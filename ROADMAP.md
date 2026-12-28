@@ -4,11 +4,11 @@ The current release is a source build for Linux x86-64. You can create an island
 
 ## 1. Frame pacing and moving objects
 
-The renderer offers [temporal reconstruction](CINEMATIC.md) and delayed GPU timings. Offscreen replays are useful for repeatable comparisons. They leave the cost and regularity of real display presentation unresolved.
+**Available now.** The [windowed profiler](LAPTOP.md) separates host work, software limiting and swap calls. It matches delayed GPU queries to the right swaps. [High Cinematic](CINEMATIC.md) follows ordered rigid parts across frames, discards old pixels on gate edges and supports an explicit camera-only comparison. The [replay checker](tools/motion_check.py) records matched frame crops and verifies the game outcome. Linux checks cover the three sample games, island changes, both directions of the crossing and the million-star journey.
 
-- Measure windowed presentation alongside CPU submission, GPU time, terrain updates and uploads. Compare repeat runs at fixed settings on integrated and discrete graphics. Publish medians, p95, p99, worst frames and hitch counts with the scene, hardware and timing boundaries.
-- Track previous object transforms for fast motion. Inspect gates, propellers and silhouettes against high-contrast backgrounds. Reset history on cuts, edits, teleports and island changes.
-- Keep the fallback path. Compare the same flight, crossing in both directions and million-star journey at all three quality levels. Include moving footage alongside stills.
+- Measure foreground display presentation alongside CPU submission and GPU time. The current two-GPU windowed measurements stop at the driver return on a background workspace. Add actual presentation timestamps where supported, including during rapid streaming and resize.
+- Profile integrated graphics at reduced resolution, then isolate storm, shadow and contact-lighting costs. Compare the same locations and camera paths, including worst frames.
+- Carry stable instance IDs through reordering, add coverage for particles and foliage, and test thin silhouettes in motion. Keep the camera-only and spatial paths available.
 
 ## 2. Animated characters and world building
 

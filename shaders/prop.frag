@@ -16,6 +16,7 @@ in vec2 tex;
 flat in int activeProp;
 flat in int plank;
 out vec4 color;
+flat in int surfaceTag;
 uniform int cinematic;
 float airColumn(float distanceM,float y0,float y1);
 vec3 daylight(float elevation,float ice,float desert);
@@ -169,5 +170,5 @@ void main() {
     float fog=1.-exp(-length(eye-pos)*.00019);
     if(cinematic!=0) fog=airColumn(length(eye-pos),eye.y,pos.y);
     if(storm>0.) fog=1.-(1.-fog)*exp(-storm*length(eye-pos)*.00062);
-    color=vec4(mix(c,haze,fog),1.);
+    color=vec4(mix(c,haze,fog),float(surfaceTag));
 }

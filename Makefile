@@ -103,6 +103,11 @@ asan: require-blood
 	env -u __GLX_VENDOR_LIBRARY_NAME "$(BLOOD)" test --asan
 	clang -std=c17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined tools/test_storm.c -lm -o bin/test_storm
 	./bin/test_storm
+	@set -e; for name in present motion credit; do \
+		clang -std=c17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined tools/test_$$name.c -lm -o bin/test_$$name; \
+		./bin/test_$$name; \
+	done
+	python3 -I -B tools/motion_check.py --self-test
 
 .PHONY: measure
 measure: $(APP) bin/routes

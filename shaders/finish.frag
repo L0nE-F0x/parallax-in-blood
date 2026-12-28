@@ -202,7 +202,13 @@ void main() {
     float t=smoothstep(0.,1.,transition);
     vec2 at=direction<0. && t<1. ? .5+p*(.49+.51*t) : uv;
     vec3 c=textureLod(image,at,0.).rgb;
-    if(hasHistory==2) c=textureLod(accumulation,at,0.).rgb;
+    if(hasHistory==2) {
+        vec4 resolved=textureLod(accumulation,at,0.);
+        // Fast moving edges often have no usable samples from last frame.
+        // Restore partial coverage locally without blurring static terrain.
+        if(resolved.a<0.) resolved.rgb=max(vec3(0.),resolved.rgb+.72*(edgeFilter(at,c)-c));
+        c=resolved.rgb;
+    }
     else if(quality>0) {
         vec3 spatial=edgeFilter(at,c);
         c=hasHistory==1?max(vec3(0.),spatial+textureLod(accumulation,at,0.).rgb-c):spatial;
@@ -210,6 +216,8 @@ void main() {
     bool graded=cinematic!=0 && coast && quality>0;
     if(graded) {
         float tilt=textureLod(image,at,0.).a;
+        // Each additive gate may add 2. Keep the water normal below it.
+        if(tilt>=2. && tilt<6.) tilt=mod(tilt,2.);
         if(tilt<.81 && textureLod(sceneDepth,at,0.).r==1.)
             c=waterReturn(at,c,(tilt-.4)*.5);
         c*=contact(at,quality==2?18:9,1.35);

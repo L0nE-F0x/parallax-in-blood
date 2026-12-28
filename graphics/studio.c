@@ -1,6 +1,7 @@
 #include "studio.h"
 #include "material.h"
 #include "ui.h"
+#include "credit.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +22,8 @@ enum {
     OPEN=220, NEW, TEMPLATE, PROJECT, HARBOR, EXPLORE, BEACON, STORM, ICE,
     UPDATE, QUIT, CANCEL, DISCARD, CONFIRM, PREV, NEXT,
     REGION=250, LOOK=254, ASSET_BACK, ASSET_NEXT,
-    ENTITY=300, ADD_A=500, ADD_B, ASSIGN_A=510, IMPORT_A=520, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760
+    ENTITY=300, ADD_A=500, ADD_B, ASSIGN_A=510, IMPORT_A=520, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760,
+    CREDIT=770
 };
 enum {
     INK=0x0e1219ff, PANEL=0x171d27ff, TILE=0x202937ff, RULE=0x313c4bff,
@@ -37,7 +39,7 @@ static struct {
     float goal[8];
     int region, asset_page, slots;
     int handle, offset;
-    bool moved,close_after_drag;
+    bool moved,close_after_drag,credit_pressed;
     float axis_x[3],axis_y[3],start_x,start_y,rate_x,rate_y;
     int undo,redo;
     float scale,w,h,mx,my;
@@ -193,6 +195,19 @@ static bool inside(float x,float y,float w,float h) {
 static void hit(float x,float y,float w,float h,int action) {
     if(action && s.nhits<(int)SDL_arraysize(s.hits)) s.hits[s.nhits++]=(Hit){x,y,w,h,action};
 }
+static int hovered(void) {
+    for(int i=s.nhits-1;i>=0;i--) {
+        Hit r=s.hits[i];
+        if(inside(r.x,r.y,r.w,r.h)) return r.action;
+    }
+    return 0;
+}
+static float footer_credit(float right,float y,float size) {
+    float width=px_credit_width(size),x=right-width;
+    hit(x-5,y-5,width+10,size+12,CREDIT);
+    px_credit_draw(x,y,size,inside(x-5,y-5,width+10,size+12));
+    return x;
+}
 static void label(float x,float y,float size,unsigned color,const char *t) {
     ui_label(UI_SANS,x,y+size,size,color,t);
 }
@@ -313,7 +328,8 @@ static void hub(void) {
         bold(xx+14,yy+42,14,WHITE,names[i]);
         hit(xx,yy,155,81,EXPLORE+i);
     }
-    clipped(x-526,s.h-39,1000,14,*s.log[0]?GOLD:DIM,*s.log[0]?s.log[0]:"N   New project         O   Open project         Enter   Open Harbor         Esc   Quit");
+    float credit=footer_credit(x+650,s.h-39,14);
+    clipped(x-526,s.h-39,credit-(x-526)-24,14,*s.log[0]?GOLD:DIM,*s.log[0]?s.log[0]:"N   New project         O   Open project         Enter   Open Harbor         Esc   Quit");
     if(!s.naming) return;
     s.nhits=0;
     ui_rect(0,0,s.w,s.h,0,0x020609bf);
@@ -530,12 +546,15 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         mono(20,bottom+150,13,DIM,buf);
     }
     bool recent=SDL_GetTicks()-s.last<4500;
-    clipped(17,s.h-24,s.w-350,13,recent || s.external?GOLD:DIM,recent?s.log[0]:
+    float credit=footer_credit(s.w-17,s.h-24,13);
+    ui_rect(credit-17,s.h-22,1,14,0,RULE);
+    SDL_snprintf(buf,sizeof(buf),"%s    CPU %.2f ms    GPU %.2f ms",s.dirty?"Modified":"Ready",stats[1]/1000.,stats[4]/1000.);
+    float metrics=credit-34-ui_measure(UI_MONO,12,buf);
+    mono(metrics,s.h-24,12,TEAL,buf);
+    clipped(17,s.h-24,metrics-40,13,recent || s.external?GOLD:DIM,recent?s.log[0]:
         s.external?"Project changed on disk. Reload (Ctrl+O) to review the latest scene and models.":
         edit?"Drag X H Z   Transform     Right click   Place     WASD   Fly     F5   Play     Ctrl+S   Save":
         "WASD   Move      E / C   Altitude      Enter   Land      J   Jump      G   Crate      Esc   Stop");
-    SDL_snprintf(buf,sizeof(buf),"%s    CPU %.2f ms    GPU %.2f ms",s.dirty?"Modified":"Ready",stats[1]/1000.,stats[4]/1000.);
-    mono(s.w-326,s.h-24,12,TEAL,buf);
     if(s.pending) {
         s.nhits=0;
         ui_rect(0,0,s.w,s.h,0,0x020509bf);
@@ -763,11 +782,17 @@ static int hotkey(const SDL_KeyboardEvent *e) {
 static void pointer(float x,float y) {
     int w,h;
     if(SDL_GetWindowSize(s.window,&w,&h) && w>0 && h>0) { s.mx=x*s.w/w; s.my=y*s.h/h; }
+    else s.mx=s.my=-1;
+}
+static bool credit_target(void) {
+    return !s.focus_lost && !s.drag && !s.naming && !s.pending && !board.open &&
+           !waiting && !s.task && hovered()==CREDIT;
 }
 static int click(int button,float *delta) {
-    if(button==SDL_BUTTON_LEFT) for(int i=s.nhits-1;i>=0;i--) {
-        Hit r=s.hits[i];
-        if(inside(r.x,r.y,r.w,r.h)) return activate(r.action);
+    if(button==SDL_BUTTON_LEFT) {
+        int action=hovered();
+        // Only a matching SDL press and release may launch an external URL.
+        if(action) return action==CREDIT?0:activate(action);
     }
     if(board.open || s.kind!=2 || s.pending || s.task || waiting) return 0;
     float x=s.mx*s.scale-s.vx,y=s.my*s.scale-s.vy;
@@ -821,6 +846,11 @@ int studio_input(SDL_Window *window,float *delta) {
     SDL_Event e;
     while(SDL_PollEvent(&e)) {
         int a=0;
+        if(e.type==SDL_EVENT_KEY_DOWN || e.type==SDL_EVENT_WINDOW_FOCUS_LOST ||
+           e.type==SDL_EVENT_WINDOW_HIDDEN || e.type==SDL_EVENT_WINDOW_MINIMIZED || e.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+           e.type==SDL_EVENT_WINDOW_MOUSE_LEAVE || e.type==SDL_EVENT_WINDOW_RESIZED ||
+           e.type==SDL_EVENT_DROP_FILE || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+           e.type==SDL_EVENT_QUIT) s.credit_pressed=false;
         if(s.handle) {
             int action=0;
             if(e.type==SDL_EVENT_QUIT || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -860,13 +890,22 @@ int studio_input(SDL_Window *window,float *delta) {
             break;
         case SDL_EVENT_MOUSE_MOTION:
             pointer(e.motion.x,e.motion.y);
+            if(s.credit_pressed && !credit_target()) s.credit_pressed=false;
             if(s.drag && !s.pending) { delta[0]+=e.motion.xrel; delta[1]+=e.motion.yrel; }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             pointer(e.button.x,e.button.y);
-            a=click(e.button.button,delta);
+            s.credit_pressed=e.button.button==SDL_BUTTON_LEFT && credit_target();
+            if(!s.credit_pressed) a=click(e.button.button,delta);
             break;
-        case SDL_EVENT_MOUSE_BUTTON_UP: s.drag=false; break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if(s.credit_pressed && e.button.button==SDL_BUTTON_LEFT) {
+                pointer(e.button.x,e.button.y);
+                if(credit_target() && !px_credit_open()) notice("Could not open the ApexForge website.");
+            }
+            s.credit_pressed=false;
+            s.drag=false;
+            break;
         case SDL_EVENT_MOUSE_WHEEL:
             if(board.open) { team_action(e.wheel.y<0?TEAM_DOWN:TEAM_UP); break; }
             if(s.mx<232) s.scroll+=e.wheel.y<0?1:-1;
@@ -914,6 +953,8 @@ int px_game_hud(const char *title,size_t n,const int *state,size_t count,const f
     memcpy(s.goal,xyz,sizeof(s.goal));
     return 0;
 }
+
+bool game_at_rest(void) { return *s.game && s.progress[4]!=0 && !s.pending; }
 
 const float *game_gates(void) {
     return *s.game && s.progress[4]!=2 && !s.progress[5] ? s.goal : NULL;

@@ -7,6 +7,8 @@ uniform mat4 lightSpace;
 uniform mat3 basis,prior_basis,tree_basis;
 uniform vec3 eye,prior_eye,sun,tree_origin;
 uniform vec2 jitter;
+uniform sampler2D priorTransforms;
+uniform bool trackObjects;
 uniform float mist;
 uniform int village,lampCount;
 uniform vec3 lampCenters[8];
@@ -108,18 +110,38 @@ void main() {
     vec4 raw=textureLod(image,uv,0.);
     vec3 c=scatter(raw.rgb,normalize(ray),length(ray)*z);
     if(village!=0 && lampCount>0 && mist>0.) c+=lamplight(normalize(ray),length(ray)*z);
-    color=vec4(c,z);
+    // Half floats encode 8+3*instance exactly, up to 1541. Each of the
+    // two gates can add 2 without aliasing any instance. Signed depth
+    // distinguishes a newly uncovered surface even at a stationary camera.
+    float tag=trackObjects?texelFetch(image,ivec2(gl_FragCoord.xy),0).a:1.;
+    bool moving=tag>=2.;
+    color=vec4(c,moving?-z:z);
     if(steps<1) return;
-    vec3 past=(eye-prior_eye+ray*z)*prior_basis;
+    vec3 point=eye+ray*z;
+    if(moving) {
+        int id=int(tag)-8;
+        if(id<0 || id>1533 || id%3!=0) return;
+        int row=id/3;
+        vec4 a=texelFetch(priorTransforms,ivec2(0,row),0);
+        if(dot(a.xyz,a.xyz)==0.) return;
+        vec4 b=texelFetch(priorTransforms,ivec2(1,row),0);
+        vec4 d=texelFetch(priorTransforms,ivec2(2,row),0);
+        vec4 p=vec4(point,1.);
+        point=vec3(dot(a,p),dot(b,p),dot(d,p));
+    }
+    vec3 past=(moving?point-prior_eye:eye-prior_eye+ray*z)*prior_basis;
     if(past.z<.1) return;
     vec2 oldUV=(.5+.5*past.xy/(past.z*scale))+jitter/dim;
     if(any(greaterThan(abs(oldUV-.5),vec2(.4999)))) return;
     vec4 previous=textureLod(accumulation,oldUV,0.);
     float motion=length((oldUV-uv)*dim);
-    float dz=abs(previous.a-past.z)/max(1.,past.z);
+    // A far background dominates a bilinear depth sample at a blade tip.
+    // Test the nearest surface before mixing any filtered history.
+    if(trackObjects && (texelFetch(accumulation,ivec2(oldUV*dim),0).a<0.)!=moving) return;
+    float dz=abs(abs(previous.a)-past.z)/max(1.,past.z);
     // Newly exposed geometry loses its old sample. Preserve alternating
     // silhouette coverage when the camera itself has barely moved.
-    float reject=smoothstep(.015,.075,dz)*smoothstep(.02,.8,motion);
+    float reject=smoothstep(.015,.075,dz)*(moving?1.:smoothstep(.02,.8,motion));
     vec3 lo=raw.rgb,hi=raw.rgb;
     for(int i=-1;i<=1;i++) for(int j=-1;j<=1;j++) {
         vec3 tap=textureLod(image,uv+vec2(i,j)/dim,0.).rgb;

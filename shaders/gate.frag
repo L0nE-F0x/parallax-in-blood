@@ -2,6 +2,7 @@
 in vec2 local;
 flat in int preview;
 uniform float seconds;
+uniform bool reactive;
 out vec4 color;
 void main() {
     float r=length(local), d=abs(r-1.);
@@ -18,5 +19,7 @@ void main() {
     vec3 light=cyan*(glow*.34+line*1.7+rim*.42+ticks*.47)+gold*fins*2.2;
     light+=(vec3(.72,1.,1.)*line+cyan*glow)*hot*2.;
     if(preview==1) light=(line+.16*glow)*vec3(.16,.32,.42);
-    color=vec4(light,0.);
+    // Additive and depth-tested, but no depth write. Do not reproject the
+    // moving rim using the stationary landscape behind it.
+    color=vec4(light,reactive && max(light.g,light.r)>.045?2.:0.);
 }

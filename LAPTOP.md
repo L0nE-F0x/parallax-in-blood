@@ -1,6 +1,55 @@
 # Benchmarking Parallax
 
-These historical measurements come from an earlier development build with different sample assets. Re-run the commands on your checkout to establish a local baseline.
+## Windowed timing on 28 December 2026
+
+Open the same new Rime Sound project at its default Tempest start. These commands exercise the live event loop with a finite run. Omit `prime-run` on the integrated GPU. Use `--quality low --fps 30` for the lighter profile.
+
+```sh
+make all
+python3 -I -B tools/px.py new projects/windowtest --template tempest --world rime --look cinematic
+PARALLAX_PRESENT=1 SDL_VIDEO_DRIVER=x11 prime-run ./bin/parallax --play-project projects/windowtest --quality high --safe-fx --mute --fps 60 --frames 264 --profile
+```
+
+The optional [presentation log](graphics/present.h) measures wall time between SDL swap returns. `before_draw` includes input, simulation and streaming before the host draw call. `draw` includes submission and any driver waits in that call. `limiter` is time spent at the software cap, and `swap` covers SDL_GL_SwapWindow. The GPU column uses delayed GL_TIME_ELAPSED samples matched to the original swap. GPU work overlaps CPU time. The newest queries may be pending at exit. No forced GPU drain occurs. The existing Blood profile has its own window and counts presentation inside draw.
+
+The first 24 swaps warm up. Up to 10,000 subsequent samples are retained. A hitch exceeds 1.5 times the cap period, or the initial display period when uncapped (60 Hz fallback for unknown refresh). The separate 16,666,667 ns counter is sensitive to even small variations at a 60 FPS cap. A noninteractive benchmark or replay produces no presentation log.
+
+### Recorded results
+
+Linux x86-64 on AC power, Blood 0.0.24 release. SDL3 used X11 through Xwayland on an inactive Hyprland workspace to avoid interrupting the desktop. Refresh reported 143.89 Hz, swap interval 0. The window resized to 1890 × 1140 pixels during warm-up. High rendered at full size and Low at 1134 × 684. The CPU stamps measure driver return times. They cannot establish visible scanout regularity, input latency or performance during a busy flight.
+
+Each row summarizes three complete runs of 240 intervals. Times are milliseconds. The table uses the median of the three run statistics except for the largest single interval and total hitch count. Each run returned 236 GPU samples. Two earlier Intel High probes reached a 20-second harness timeout before 264 frames. Extending the timeout allowed all three complete runs.
+
+| GPU and profile | Median | p95 | p99 | Worst | Hitches / 720 | GPU median | Swap median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RTX 4050 Laptop, High 60 | 16.670 | 16.760 | 16.823 | 17.599 | 0 | 10.891 | 0.236 |
+| Intel RPL-P, High 60 | 81.057 | 84.298 | 87.079 | 89.754 | 720 | 80.119 | 80.713 |
+| Intel RPL-P, Low 30 | 33.334 | 33.423 | 33.471 | 33.693 | 0 | 22.150 | 0.230 |
+
+NVIDIA 620.85.02 enabled eight-phase temporal filtering. Mesa 26.3.1 used the spatial fallback with mist on High. These samples preceded the last moving-edge smoothing adjustment. They support **High at 60 on this RTX laptop** and **Low at 30 on this Intel GPU** for this particular starting view. Measure other drivers, gameplay, streaming and foreground presentation separately.
+
+### Matched motion check
+
+The release renderer and the initial public build (`9e27036`) ran a fixed Rime Sound Tempest view on the RTX 4050 Laptop GPU. SDL offscreen, High Cinematic, 1600 × 900, 100% storm. Each build ran three times in the order old, new, new, old, old, new. This workload includes a one-pixel synchronizing readback every frame. It freezes simulation and tests overhead in this view only.
+
+```sh
+prime-run ./bin/parallax --play-project projects/windowtest --shot wide --focus-id 3 --quality high --weather 100 --size 1600x900 --bench 240 --profile
+```
+
+| Build | Three frame medians, ms | Median p95 | Median p99 | Worst | Frames over 16.67 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Camera-only | 7.116, 7.540, 7.544 | 7.717 | 7.772 | 7.894 | 0 / 720 |
+| Motion-aware | 6.895, 7.570, 7.370 | 7.663 | 7.839 | 7.952 | 0 / 720 |
+
+Run-to-run ranges overlap. The data supports no speedup claim. In the separate [moving replay check](CINEMATIC.md#compare-a-recorded-flight), spatial, current and initial public renderers completed with identical scores and tick counts. All used High at 1600 × 900 on Rime. Each pair of values below gives the crop’s mean absolute RGB channel distance to the spatial pass (0–255), before and after. This measures a change in rendering, including the effect of jitter.
+
+| Game | Frames sampled | Ticks | Score | Initial | Current |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Salvage | 42–49 | 2441 | 500 | 1.3664 | 1.2651 |
+| Circuit | 119–122 | 1244 | 500 | 2.9398 | 2.1665 |
+| Tempest | 986–989 | 4068 | 500 | 2.3121 | 2.2664 |
+
+The older offscreen results below come from a development build with different sample assets. Re-run the commands on your checkout to establish a local baseline.
 
 ## Tempest · 28 December 2026
 

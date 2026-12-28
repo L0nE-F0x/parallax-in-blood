@@ -1,7 +1,10 @@
 // Owned by desktop.c's GL context. Two bounded half-float targets store
 // resolved linear RGB plus forward distance in metres, never the HUD.
+#include "motion.h"
 typedef struct {
-    GLuint fbo, images[2], program;
+    GLuint fbo, images[2], program, transforms;
+    PxMotion *motion;
+    GLint trackObjects;
     PFNGLVIEWPORTINDEXEDFPROC viewport;
     GLint basis,eye,prior_basis,prior_eye,jitter,steps,sun,mist,biome,trees,tree_basis,tree_origin;
     int phase,age,last_sun,last_cover,last_world;
@@ -11,6 +14,8 @@ typedef struct {
 static Temporal temporal;
 
 static void history_release(void) {
+    free(temporal.motion);
+    if(temporal.transforms) glDeleteTextures(1,&temporal.transforms);
     if(temporal.images[0]) glDeleteTextures(2,temporal.images);
     if(temporal.fbo) glDeleteFramebuffers(1,&temporal.fbo);
     if(temporal.program) { storm_forget(temporal.program); prop_forget_receiver(temporal.program); glDeleteProgram(temporal.program); }
@@ -43,7 +48,30 @@ static void history_init(int width,int height) {
     PX_HISTORY_LOC(prior_eye); PX_HISTORY_LOC(jitter); PX_HISTORY_LOC(steps);
     PX_HISTORY_LOC(sun); PX_HISTORY_LOC(mist); PX_HISTORY_LOC(biome);
     PX_HISTORY_LOC(trees); PX_HISTORY_LOC(tree_basis); PX_HISTORY_LOC(tree_origin);
+    PX_HISTORY_LOC(trackObjects);
     #undef PX_HISTORY_LOC
+    // The RGB image already has a half-float alpha channel. Use the exact
+    // integer range above 1 for instance IDs, leaving water tilt untouched.
+    const char *toggle=getenv("PARALLAX_MOTION");
+    if(t->viewport && (!toggle || strcmp(toggle,"0"))) {
+        t->motion=calloc(1,sizeof(*t->motion));
+        if(t->motion) {
+            glGenTextures(1,&t->transforms);
+            if(t->transforms) {
+                glBindTexture(GL_TEXTURE_2D,t->transforms);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+                glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA32F,3,PX_MOTION_MAX,0,GL_RGBA,GL_FLOAT,NULL);
+            }
+        }
+        if(!t->transforms || glGetError()!=GL_NO_ERROR) {
+            if(t->transforms) glDeleteTextures(1,&t->transforms);
+            free(t->motion); t->motion=NULL; t->transforms=0;
+            for(int i=0;i<8 && glGetError()!=GL_NO_ERROR;i++) {}
+            fprintf(stderr,"Motion unavailable, keeping camera reprojection\n");
+        }
+    }
+    if(t->motion) fprintf(stderr,"Motion | per-instance | %zu bytes GPU table\n",sizeof(t->motion->rows));
     t->enabled=true;
     fprintf(stderr,"High | temporal %s | mist %d | history %zu bytes\n",t->viewport?"8-phase":"off",app.mist,(size_t)width*height*16);
     glBindFramebuffer(GL_FRAMEBUFFER,0);
@@ -83,7 +111,8 @@ static void history_basis(GLint location,const float *pose) {
     glUniformMatrix3fv(location,1,GL_FALSE,basis);
 }
 
-static GLuint history_draw(const float *pose,float time) {
+// Called only after prop_draw has validated the packed draw counts.
+static GLuint history_draw(const float *pose,float time,const float *motion,size_t n,const int *groups) {
     Temporal *t=&temporal;
     if(!t->active) return 0;
     GLuint target=t->images[t->phase&1];
@@ -101,6 +130,16 @@ static GLuint history_draw(const float *pose,float time) {
     glBindTexture(GL_TEXTURE_2D,app.depth);
     glActiveTexture(GL_TEXTURE4);
     glBindTexture(GL_TEXTURE_2D,t->images[1-(t->phase&1)]);
+    if(t->motion) {
+        bool valid=motion_update(t->motion,motion,n,groups,t->age>0);
+        if(!valid) t->age=0; // Preserve ping-pong target parity.
+        glActiveTexture(GL_TEXTURE13);
+        glBindTexture(GL_TEXTURE_2D,t->transforms);
+        if(valid && n && t->age>0)
+            glTexSubImage2D(GL_TEXTURE_2D,0,0,0,3,(GLsizei)(n/16),GL_RGBA,GL_FLOAT,t->motion->rows);
+        glActiveTexture(GL_TEXTURE4);
+    }
+    glUniform1i(t->trackObjects,t->motion!=NULL);
     glUniform3fv(t->eye,1,pose);
     glUniform3fv(t->prior_eye,1,t->last_pose);
     history_basis(t->basis,pose);

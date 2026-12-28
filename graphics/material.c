@@ -62,7 +62,7 @@ static GLsizei lampCount;
 static bool wasMoving;
 
 static struct {
-    GLint mat_basis, mat_eye, mat_aspect, mat_seconds, mat_sun, mat_kind, mat_selected;
+    GLint mat_basis, mat_eye, mat_aspect, mat_seconds, mat_sun, mat_kind, mat_selected, mat_tag;
     GLint overrides, mat_baseFactor, mat_surfaceFactor, mat_emission;
     GLint mat_biome, mat_connected, mat_worldEyeX, mat_cover;
     GLint sh_lightSpace, sh_textured, sh_alphaFactor;
@@ -146,6 +146,7 @@ int prop_init(int quality, GLuint (*build)(const char *,const char *)) {
     prop_loc.mat_aspect = glGetUniformLocation(material, "aspect");
     prop_loc.mat_seconds = glGetUniformLocation(material, "seconds");
     prop_loc.mat_sun = glGetUniformLocation(material, "sun");
+    prop_loc.mat_tag = glGetUniformLocation(material, "motionBase");
     prop_loc.mat_kind = glGetUniformLocation(material, "kind");
     prop_loc.mat_selected = glGetUniformLocation(material, "selected");
     prop_loc.overrides = glGetUniformLocation(material,"materialOverride");
@@ -202,8 +203,8 @@ void prop_warmup(void) {
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
     glViewport(0, 0, 1, 1);
     static const int zero_groups[6] = {0};
-    prop_draw(eye, identity, 16, 0.3f, 16.f/9.f, -1, 0, 0.f, NULL, 0, zero_groups);
-    prop_draw(eye, identity, 16, 0.3f, 16.f/9.f, -1, 1, 0.f, NULL, 0, zero_groups);
+    prop_draw(eye, identity, 16, 0.3f, 16.f/9.f, -1, 0, 0.f, NULL, 0, zero_groups,false);
+    prop_draw(eye, identity, 16, 0.3f, 16.f/9.f, -1, 1, 0.f, NULL, 0, zero_groups,false);
     glDisable(GL_DEPTH_TEST);
     glViewport(vp[0], vp[1], vp[2], vp[3]);
 }
@@ -417,7 +418,7 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
 
 int prop_draw(const float *eye,const float *models,size_t n,float sun,
               float aspect,int selected,int wire,float seconds,
-              const float *motion,size_t nm,const int *groups) {
+              const float *motion,size_t nm,const int *groups,bool track) {
     if(!n && !nm) return 0;
     if(n%16 || n>PROP_LIMIT*16 || !assets[0].mesh.count) return -1;
     float s=sinf(eye[3]),c=cosf(eye[3]),p=sinf(eye[4]),q=cosf(eye[4]);
@@ -436,6 +437,7 @@ int prop_draw(const float *eye,const float *models,size_t n,float sun,
     glEnable(GL_DEPTH_TEST);
     if(wire) glPolygonMode(GL_FRONT_AND_BACK,GL_LINE);
     glUniform1i(prop_loc.mat_kind,0);
+    glUniform1i(prop_loc.mat_tag,0);
     draw_models(models,n/16,selected,false);
     glUniform1i(prop_loc.mat_selected,-1);
     size_t offset=0;
@@ -443,6 +445,7 @@ int prop_draw(const float *eye,const float *models,size_t n,float sun,
         if(groups[i]<0 || groups[i]>256 || (size_t)groups[i]>(nm-offset)/16) return -1;
         if(!groups[i]) continue;
         glUniform1i(prop_loc.mat_kind,i+1);
+        if(track) glUniform1i(prop_loc.mat_tag,8+3*(int)(offset/16));
         geometry_draw(&cube,motion+offset,groups[i]);
         offset+=16*groups[i];
     }

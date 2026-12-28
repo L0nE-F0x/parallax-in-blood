@@ -10,7 +10,7 @@ void prop_warmup(void);
 void prop_close(void);
 int prop_draw(const float *eye, const float *models, size_t n, float sun,
               float aspect, int selected, int wire, float seconds,
-              const float *motion, size_t nm, const int *groups);
+              const float *motion, size_t nm, const int *groups,bool track);
 
 int prop_shadow(const float *batch, size_t n, unsigned mask,const float *motion,size_t nm);
 void prop_lights(const float *records,size_t n,float time);

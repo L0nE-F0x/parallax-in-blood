@@ -114,6 +114,7 @@ class StudioFlow(unittest.TestCase):
                         process.kill()
             output = "".join(logs)
             for message in ("Studio flow reached final Hub", "Invalid or oversized material image",
+                            "Studio | Could not open the ApexForge website.",
                             "Studio | Paused", "Studio | Resumed", "Studio | Import failed.",
                             "Studio | Save refused.", "Studio | Reloaded scene and models"):
                 self.assertIn(message, output)

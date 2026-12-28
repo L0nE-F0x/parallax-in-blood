@@ -34,7 +34,27 @@ Vary **--mist** from 0 to 100. The default is 35. Eight depth samples per ray co
 
 [Temporal resolve](graphics/temporal.h) alternates two RGBA16F targets storing linear light and view depth. At 1600 × 900 they need 23,040,000 bytes plus driver overhead. It checks viewport precision and the floating-point viewport entry point before offsetting geometry across eight subpixel positions. [History](shaders/history.frag) reprojects the last resolved image from the camera transform, rejects newly exposed samples and clamps to a 3 × 3 neighborhood. Camera jumps, scene changes and resize discard history. Lighting and filtering precede the HUD. Missing optional history resources keep the spatial path. **--temporal off --mist 0** avoids both history targets. Balanced and Low skip this pass.
 
-Very fast moving parts can leave short trails because the renderer lacks per-object motion vectors. The effect can soften small waves. Distant billboards can flatten from overhead. Balanced now estimates contact normals from adjacent depth texels even when several display pixels share a depth texel. This removes repeating stripes on snow.
+## Moving parts and gates
+
+High Cinematic with eight-phase filtering follows the previous transform of the tug, rotor blades, trawlers and other ordered rigid parts. The renderer stores a tag in the linear scene alpha channel. Each of up to 512 parts uses three rows of four 32-bit floats to map a point to the previous frame. The [table](graphics/motion.h) occupies 24,576 GPU bytes plus driver overhead. No additional full-screen velocity buffer is needed. The camera still supplies the background motion.
+
+The two additive Circuit gates never write depth. Their bright edges mark the sample for a fresh resolve, preserving the underlying water normal. The filter checks the sign of the nearest old depth to reject newly uncovered surfaces. A local spatial pass softens moving edges. The previous matrices are ignored after camera cuts, resize, changed batch counts, singular transforms and large jumps. Debris can reorder, so it always receives a fresh sample. A same-count reorder of other parts still needs a cut. The host expects six ordered batches and column-major transforms in metres.
+
+Set `PARALLAX_MOTION=0` before launch to compare camera-only reprojection. `--temporal off` selects spatial filtering. Missing transform storage retains the camera path. Motion tracking does not cover every particle or wave. Fast thin silhouettes can still shimmer and distant billboards can flatten from overhead.
+
+### Compare a recorded flight
+
+From a Linux checkout with a working offscreen GL driver, use a fresh project name and output path.
+
+```sh
+make all
+python3 -I -B tools/px.py new projects/tug --template salvage --world rime --look cinematic
+prime-run python3 -I -B tools/motion_check.py projects/tug --start 42 --count 8 --crop 475,275,650,560 --output bin/tug-motion
+```
+
+The [checker](tools/motion_check.py) renders the full route twice from a temporary project snapshot. The left panel uses spatial filtering and the second uses temporal filtering. Add `--baseline /path/to/older/bin/parallax` for a third panel with the earlier renderer and its own adjacent shaders. Only pass a trusted local executable. The checker requires eight-phase support for the temporal run. It rejects truncated films, mismatched outcomes and changed inputs.
+
+Inspect the PNGs and `report.json`. Coordinates start at the top left of a 1600 × 900 frame. Frame zero starts gameplay after the three-second introduction. Differences include camera jitter and shading, so a smaller pixel difference alone does not establish better image quality. For the Rime Circuit try `--start 119 --count 4 --crop 432,202,740,550`. For the returning fleet in Tempest use `--start 986 --count 4 --crop 450,285,900,520`.
 
 ## Inspect nearby trees
 

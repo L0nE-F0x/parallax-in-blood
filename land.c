@@ -620,7 +620,8 @@ void land_snow(int quality) {
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    // Snow changes radiance only. Preserve the surface tag underneath.
+    glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
     glDrawArrays(GL_POINTS,0,quality==0?1500:4300);
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);

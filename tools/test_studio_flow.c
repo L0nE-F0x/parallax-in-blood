@@ -27,6 +27,14 @@ static void require_flow(bool ok, const char *what) {
         exit(81);
     }
 }
+// Interpose SDL's browser service in this Linux-only executable. A hidden
+// integration test must never hand a real URI to the desktop.
+static int site_visits;
+bool SDLCALL SDL_OpenURL(const char *url) {
+    require_flow(url && !strcmp(url,"https://ame-apexforge.org/"),"unexpected URL");
+    require_flow(++site_visits<=2,"unintended browser request");
+    return site_visits==1 || SDL_SetError("No browser in fixture");
+}
 static void push(SDL_Event event) {
     require_flow(SDL_PushEvent(&event),"push event");
 }
@@ -37,6 +45,24 @@ static void key(SDL_Keycode code, SDL_Keymod mods) {
 static void click_at(float x, float y) {
     push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_DOWN,.button=SDL_BUTTON_LEFT,.down=true,.x=x,.y=y}});
     push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_UP,.button=SDL_BUTTON_LEFT,.x=x,.y=y}});
+}
+static void credit_gestures(float x,float y) {
+    // A release on its own, another mouse button, a cancelled drag, and
+    // focus loss must leave the browser alone. Finish with one real click.
+    SDL_Event down={.button={.type=SDL_EVENT_MOUSE_BUTTON_DOWN,.button=SDL_BUTTON_LEFT,.down=true,.x=x,.y=y}};
+    SDL_Event up={.button={.type=SDL_EVENT_MOUSE_BUTTON_UP,.button=SDL_BUTTON_LEFT,.x=x,.y=y}};
+    push(up);
+    push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_DOWN,.button=SDL_BUTTON_RIGHT,.down=true,.x=x,.y=y}});
+    push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_UP,.button=SDL_BUTTON_RIGHT,.x=x,.y=y}});
+    push(down);
+    push((SDL_Event){.motion={.type=SDL_EVENT_MOUSE_MOTION,.x=30,.y=y}});
+    push(up);
+    push(down);
+    push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_LOST});
+    push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_GAINED});
+    push(up);
+    push(down);
+    push(up);
 }
 
 // Only the Python parent writes the isolated project. Wait for its atomic
@@ -108,14 +134,23 @@ static bool flow_present(SDL_Window *w) {
     }
     fprintf(stderr,"Studio flow %d | %s\n",step,SDL_GetWindowTitle(w));
     switch (step) {
-    case 0: require_flow(hub,"start in Hub"); key(SDLK_N,0); break;
-    case 1: push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text="studio_test"}}); break;
-    case 2: key(SDLK_RETURN,0); break;
+    case 0:
+        require_flow(hub && !site_visits,"start in Hub without opening a browser");
+        credit_gestures(1330,868);
+        key(SDLK_N,0);
+        break;
+    case 1:
+        require_flow(site_visits==1,"Hub credit click");
+        click_at(1330,868); // blocked by naming dialog
+        push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text="studio_test"}});
+        break;
+    case 2: require_flow(site_visits==1,"modal overlay intercepted click"); key(SDLK_RETURN,0); break;
     case 3:
         require_flow(edit && app.placing && !app.editor[1],"blank project");
+        credit_gestures(1520,883);
         key(SDLK_INSERT,0);
         break;
-    case 4: require_flow(app.editor[1]==1,"insert"); key(SDLK_RIGHT,0); break;
+    case 4: require_flow(site_visits==2 && app.editor[1]==1,"insert after browser failure"); key(SDLK_RIGHT,0); break;
     case 5: key(SDLK_2,0); break;
     case 6: click_at(1568,661); break; // roughness +
     case 7:
@@ -144,7 +179,7 @@ static bool flow_present(SDL_Window *w) {
         require_flow(edit && app.placing && app.editor[2]==31,"restored unsaved height");
         key(SDLK_ESCAPE,0); // dirty close must ask
         break;
-    case 23: require_flow(edit,"discard confirmation"); key(SDLK_ESCAPE,0); break; // cancel
+    case 23: require_flow(edit,"discard confirmation"); click_at(1520,883); key(SDLK_ESCAPE,0); break; // blocked link, cancel
     case 24: key(SDLK_Z,SDL_KMOD_CTRL); break;
     case 25: require_flow(app.editor[2]==30,"undo"); key(SDLK_Y,SDL_KMOD_CTRL); break;
     case 26: require_flow(app.editor[2]==31,"redo"); key(SDLK_S,SDL_KMOD_CTRL); break;
@@ -204,7 +239,7 @@ static bool flow_present(SDL_Window *w) {
         key(SDLK_Z,SDL_KMOD_CTRL); break;
     case 47: key(SDLK_ESCAPE,0); break;
     case 48:
-        require_flow(hub,"return after play");
+        require_flow(hub && site_visits==2,"return after play");
         fprintf(stderr,"Studio flow reached final Hub\n");
         key(SDLK_ESCAPE,0);
         break;

@@ -11,4 +11,5 @@ bool studio_draw(int w,int h,const int *config,const int *telemetry,const float 
 
 // Project HUD stays inside the active 3D pane during Play and Pause.
 const float *game_gates(void);
+bool game_at_rest(void);
 bool game_overlay(int width,int height,int vx,int vy,int vw,int vh,const float *eye);

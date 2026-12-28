@@ -48,6 +48,10 @@ Press **F4**. Switch between **Saved**, **Proposed** and **Difference**, then ap
 | A million stars and a seeded travel network | [Swarm](swarm/) · [Routes](routes/) · `make journey` |
 | Edit, undo, play and export | [Workbench](STUDIO.md) · [Player packaging](PORTABILITY.md) |
 
+## Inspect motion and frame pacing
+
+Run `PARALLAX_PRESENT=1 ./bin/parallax --play-project projects/stormlab --fps 60 --frames 264 --profile` after creating the example above. The [timing guide](LAPTOP.md) explains the results on integrated and discrete graphics. To check moving rotor blades or the gate lights frame by frame, use the [matched replay example](CINEMATIC.md#compare-a-recorded-flight).
+
 ## Verify a change
 
 ```sh

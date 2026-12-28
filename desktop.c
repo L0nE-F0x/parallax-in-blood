@@ -7,6 +7,8 @@
 #include "scenery.h"
 #include "land.h"
 #include "graphics/material.h"
+#include "graphics/present.h"
+#include "graphics/credit.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,12 +27,15 @@ typedef struct {
     SDL_GLContext context;
     GLuint cloud, hdr, hud, framebuffer, depth, previous;
     GLuint volume, stars, links, finish, gate;
-    GLint gate_eye, gate_basis, gate_aspect, gate_data, gate_time;
+    GLint gate_eye, gate_basis, gate_aspect, gate_data, gate_time, gate_reactive;
     GalaxyLocs volume_loc, stars_loc, links_loc;
     FinishLocs finish_loc;
     GLuint vao[3], buffer[2];
     GLuint gpu_queries[4];
     bool gpu_q_pending[4];
+    uint64_t gpu_swap[4];
+    PxCredit credit;
+    PresentLog *present;
     int gpu_q_cursor;
     uint64_t last_gpu_ns;
     int width, height, count, edges;
@@ -151,7 +156,7 @@ static GLuint program(const char *vertex, const char *fragment) {
         { "hud", 1 }, { "previous", 2 }, { "accumulation", 4 }, { "treeShadow", 11 },
         { "albedoMap", 3 }, { "sceneDepth", 3 },
         { "detailMap", 4 }, { "surfaceMap", 5 }, { "shadowMap", 6 },
-        { "island", 7 }, { "emissionMap", 8 }, { "horizons", 9 }, { "nearby", 10 }
+        { "island", 7 }, { "emissionMap", 8 }, { "horizons", 9 }, { "nearby", 10 }, { "priorTransforms", 13 }
     };
     glUseProgram(id);
     GLint look=glGetUniformLocation(id,"cinematic");
@@ -261,6 +266,7 @@ static bool draw_gates(const float *pose, float time) {
         app.gate_aspect=glGetUniformLocation(app.gate,"aspect");
         app.gate_data=glGetUniformLocation(app.gate,"gates[0]");
         app.gate_time=glGetUniformLocation(app.gate,"seconds");
+        app.gate_reactive=glGetUniformLocation(app.gate,"reactive");
     }
     float s=sinf(pose[3]),c=cosf(pose[3]),p=sinf(pose[4]),q=cosf(pose[4]);
     float basis[]={c,0,s,-p*s,q,p*c,s*q,p,-c*q};
@@ -270,6 +276,7 @@ static bool draw_gates(const float *pose, float time) {
     glUniform1f(app.gate_aspect,(float)app.rw/app.rh);
     glUniform4fv(app.gate_data,2,gates);
     glUniform1f(app.gate_time,time);
+    glUniform1i(app.gate_reactive,temporal.active && temporal.motion);
     glBindVertexArray(app.vao[0]);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -283,6 +290,10 @@ static bool draw_gates(const float *pose, float time) {
 }
 
 void px_close(void) {
+    if(app.present) {
+        present_report(app.present,stderr);
+        free(app.present);
+    }
     storm_reset();
     // The context owns all GL objects, including partially built programs.
     history_release();
@@ -352,6 +363,20 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
             px_gl_is_gl41_compat()?"4.1 compat":"4.3",
             glGetString(GL_RENDERER),SDL_GetCurrentVideoDriver());
     SDL_GL_SetSwapInterval(interactive && cap==0?1:0);
+    const char *present=getenv("PARALLAX_PRESENT");
+    if(interactive && present && !strcmp(present,"1")) {
+        app.present=calloc(1,sizeof(*app.present));
+        if(app.present) {
+            const SDL_DisplayMode *display=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(app.window));
+            double refresh=display?display->refresh_rate:0;
+            app.present->hitch_ns=present_hitch_ns(cap,refresh);
+            fprintf(stderr,"Present | CPU swap returns | %s | refresh %.3f Hz | cap %d | swap interval ",
+                    SDL_GetCurrentVideoDriver(),refresh,cap);
+            int interval;
+            if(SDL_GL_GetSwapInterval(&interval)) fprintf(stderr,"%d\n",interval);
+            else fprintf(stderr,"unknown\n");
+        } else fprintf(stderr,"Present | diagnostic allocation failed\n");
+    }
     if(interactive) SDL_SetWindowMinimumSize(app.window,800,450);
     glGenVertexArrays(3,app.vao);
     glGenBuffers(2,app.buffer);
@@ -1076,11 +1101,30 @@ int px_root(unsigned char *buf,size_t n) {
     return (int)strlen(dir);
 }
 
+static bool player_credit(int flags) {
+    bool mission=app.game && app.show_hud && ((flags&2) || app.rescue[0]==4);
+    if(studio_active() || app.view!=8 || (!mission && !game_at_rest())) {
+        app.credit=(PxCredit){0};
+        return true;
+    }
+    float scale=fminf(app.width/1100.f,app.height/610.f);
+    if(scale<=0 || !ui_begin(app.width,app.height,scale)) return false;
+    float w=px_credit_width(13)+24, h=31;
+    float x=mission?(app.width/scale-w)*.5f:app.width/scale-22-w;
+    float y=app.height/scale-(mission?68:53);
+    app.credit=(PxCredit){x*scale,y*scale,w*scale,h*scale,app.credit.pressed};
+    ui_rect(x,y,w,h,7,0x081623ed);
+    px_credit_draw(x+12,y+7,13,app.credit.pressed);
+    ui_end();
+    return true;
+}
+
 int px_input(float *delta,size_t len) {
     if(len!=10) return -1;
     if(studio_active()) return studio_input(app.window,delta);
     SDL_Event e;
     while(SDL_PollEvent(&e)) {
+        if(app.credit.w && px_credit_event(&app.credit,app.window,app.width,app.height,&e)) continue;
         switch(e.type) {
         case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: return 'q';
         case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -1197,6 +1241,7 @@ static void galaxy(const float *axes,float distance,float t,float front,int flag
 int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             const float *extra,size_t nx,const int *tiles,size_t nt,
             const float *motion,size_t nm,const int *config,size_t nc,const int *status,size_t nh,const float *l,size_t nl,float time,float front) {
+    Uint64 draw_start=app.present?SDL_GetTicksNS():0;
     if(nc!=33 || (unsigned)config[22]>2 || (unsigned)config[23]>2 ||
        (unsigned)config[6]>=PROP_LIMIT || (unsigned)config[7]>PROP_LIMIT || config[0]<0 || config[0]>8 || resize()<0) return -1;
     if((nh!=0 && nh!=sizeof(app.rescue)/sizeof(app.rescue[0])) || nl%4 || nl>12) return -1;
@@ -1233,6 +1278,8 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     }
     if(app.show_hud && !instruments((unsigned)flags,(unsigned)config[2])) return failure("HUD draw");
     int qslot=app.gpu_q_cursor;
+    // Blood interprets zero as unavailable. Never attribute a delayed sample twice.
+    app.last_gpu_ns=0;
     if(app.gpu_q_pending[qslot]) {
         GLuint ready=0;
         glGetQueryObjectuiv(app.gpu_queries[qslot],GL_QUERY_RESULT_AVAILABLE,&ready);
@@ -1240,6 +1287,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             GLuint64 ns=0;
             glGetQueryObjectui64v(app.gpu_queries[qslot],GL_QUERY_RESULT,&ns);
             app.last_gpu_ns=(uint64_t)ns;
+            if(app.present) present_gpu(app.present,app.gpu_swap[qslot],app.last_gpu_ns);
             app.gpu_q_pending[qslot]=false;
         }
     }
@@ -1280,14 +1328,14 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             if(land_draw(data,5,time,app.sunlight*.1f,app.rw,app.rh,tiles,nt,config+26)<0) return failure("terrain");
             prop_atmosphere(app.chart[3],config[28]!=0,config[28]!=0?(float)(app.chart[3]-1)*4096.f+data[0]:0.f,app.clouds*.1f);
             if(prop_draw(data,extra+16,nx-16,app.sunlight*.1f,(float)app.rw/app.rh,
-                         app.placing?config[6]:-1,flags&16,time,motion,nm,config+13)<0) return failure("prop");
+                         app.placing?config[6]:-1,flags&16,time,motion,nm,config+13,temporal.active && temporal.motion)<0) return failure("prop");
             if(!draw_gates(data,time)) return failure("gate");
             if(!passage && data[1]<350.f) land_snow(app.quality);
         }
     } else if(sky_draw(app.cloud,app.vao[0],data,n,ships,ns,extra,nx,app.rw,app.rh,
                        app.view,flags&16,app.chart[3],(flags&4096)!=0)<0) return failure("3D scene");
     glBindFramebuffer(GL_FRAMEBUFFER,0);
-    GLuint resolved=history_draw(data,time);
+    GLuint resolved=history_draw(data,time,motion,nm,config+13);
     if(resolved) {
         glBindFramebuffer(GL_FRAMEBUFFER,0);
         glActiveTexture(GL_TEXTURE4);
@@ -1330,20 +1378,24 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     }
     if(app.view==8 && !game_overlay(app.width,app.height,app.vx,app.vy,app.vw,app.vh,data))
         return failure("game overlay");
+    if(!player_credit(flags)) return failure("player credit");
     glActiveTexture(GL_TEXTURE0);
     if(timing_gpu) {
         glEndQuery(GL_TIME_ELAPSED);
         app.gpu_q_pending[qslot]=true;
+        if(app.present) app.gpu_swap[qslot]=app.present->swaps+1;
         app.gpu_q_cursor=(qslot+1)&3;
     }
     if(app.windowed) {
+        Uint64 ready=0;
         if(app.cap && app.presented) {
             Uint64 next=app.presented+1000000000u/app.cap;
-            Uint64 now=SDL_GetTicksNS();
-            if(next>now) SDL_DelayPrecise(next-now);
+            ready=SDL_GetTicksNS();
+            if(next>ready) SDL_DelayPrecise(next-ready);
         }
         app.presented=SDL_GetTicksNS();
         if(!SDL_GL_SwapWindow(app.window)) return failure("present");
+        if(app.present) present_record(app.present,draw_start,ready?ready:app.presented,app.presented,SDL_GetTicksNS());
     } else {
         unsigned char pixel[4];
         glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);

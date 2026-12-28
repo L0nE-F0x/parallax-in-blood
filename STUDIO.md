@@ -1,5 +1,7 @@
 # Project Hub and Scene Workbench
 
+The **Built by ApexForge** footer opens [ApexForge](https://ame-apexforge.org/) in the system browser when you press and release the left mouse button over the link. Drag off or switch focus to cancel. Standalone Circuit, Salvage and Tempest players show the same link when paused or complete. Playing and launching a project work offline.
+
 Start `./bin/parallax` in a release build. The Hub opens a live sample preview and lists local projects. The blank coast has no objects. Harbor includes a lighthouse and a lookout. **Circuit** starts a playable five-gate flight. [Build and modify it in Blood](GAMEPLAY.md). **[Salvage](SALVAGE.md)** challenges you to bring suspended cargo home under control. [Tempest](TEMPEST.md) generates a village with a five-step repair mission. Its initial island is Rime unless you choose another.
 
 ## First project
