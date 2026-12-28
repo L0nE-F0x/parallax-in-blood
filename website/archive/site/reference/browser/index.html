@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Build a browser player · Parallax</title>
+<link rel="canonical" href="https://parallaxinblood.com/reference/browser/">
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/main.css">
+<link rel="stylesheet" href="/reference/reference.css">
+</head>
+<body id="top">
+<a href="#text" class="skip">Skip to content</a>
+<header class="wrap bar"><a class="brand" href="/"><img src="/mark.svg" width="35" height="30" alt="">PARALLAX</a><a class="btn" href="/#start">Get Parallax</a></header>
+<main class="wrap">
+<aside>
+<div class="label">On this page</div>
+<a href="#stream-a-three-level-game">Stream a three-level game</a><a href="#try-it-from-the-sdk">Try it from the SDK</a><a href="#start-with-a-playable-game">Start with a playable game</a><a href="#build-a-game-over-mcp">Build a game over MCP</a><a href="#runner-authoring-contract">Runner authoring contract</a><a href="#write-your-own-rules">Write your own rules</a><a href="#architecture-and-checks">Architecture and checks</a>
+<div class="label">More guides</div>
+<a href="/editor/">Your first scene</a><a href="/reference/characters/">Character animation</a><a href="/reference/levels/">Level loading</a><a href="/reference/editor/">Workbench</a><a href="/reference/agents/">Agent setup</a><a href="/reference/performance/">Performance</a><a href="/reference/roadmap/">Roadmap</a>
+</aside>
+<article id="text">
+<div class="label">Reference &nbsp; / &nbsp; Browser games</div>
+<h1>Build a browser player</h1>
+<p>Open a saved free grid and select <strong>Browser</strong> in the bottom tray, or use <strong>Ctrl+K → Browser inspector</strong>. Select a scene object to inspect its game role and stable ID. Missing role assignments, missing camera or character targets and stale references appear here. The build still checks the complete saved settings, assets and game rules. Save edits before launching. <strong>F5</strong> plays the native grid.</p>
+<p>Choose <strong>Play in browser</strong> to make an offline HTML preview. Cycle <strong>Preview renderer</strong> to try WebGL 2 or WebGPU. Press F3 in the player to check the active renderer. The <strong>Export package</strong> control picks the saved format, a standalone HTML file or a folder for a static web host. <strong>Export player</strong> and the top <strong>Web</strong> button use that choice. Overrides last until you close the project. They leave the manifest and agent defaults alone.</p>
+<p>The authoring host needs Python 3.11+ and Node.js 22.7+ on PATH. Chrome on Linux is the tested player. It needs ES modules, import maps, WebAssembly and WebGL 2 or a supported WebGPU device. Local storage and sound depend on browser permissions. Stay in the tab for play. Open <strong>F3</strong> for counters. Add <code>?backend=webgpu</code> or <code>?backend=webgl2</code> to select a backend for a test. Check the actual backend in the overlay, since WebGPU falls back to WebGL 2 when initialization or device recovery requires it.</p>
+<p>The default view is an interactive 3D gallery. Drag to orbit, Shift-drag to pan and scroll to zoom. Select an object to frame it. <strong>G</strong> toggles the grid, <strong>T</strong> switches to plan and <strong>F</strong> frames everything. In runner mode choose a character with Left and Right. <strong>Enter</strong> starts or retries. Steer with Left and Right, jump with Up or Space and slide with Down. Swipes work too. <strong>Esc</strong> pauses, <strong>M</strong> mutes, <strong>R</strong> shows records from the menu and <strong>F3</strong> shows renderer counters during a run. The diagnostic shows submitted draws, geometry and frame cadence. It cannot tell you GPU time.</p>
+<h2 id="stream-a-three-level-game">Stream a three-level game</h2>
+<p>These commands use a fresh directory beside the SDK. The first level starts before the others are downloaded. Pick another level from the menu or win to progress. Open F3 to inspect asset transfer and the active level. See the <a href="/reference/levels/">level guide</a> for load limits, cancellation and recovery.</p>
+<pre tabindex="0"><code class="language-sh">python3 -IB tools/px.py new ../Relay --template relay
+python3 -IB tools/px.py new ../Keeper --template keeper
+python3 -IB tools/px.py new ../Vale --template vale
+python3 -IB tools/web_campaign.py --out ../Play ../Relay ../Keeper ../Vale
+python3 -IB tools/web_serve.py ../Play --open
+</code></pre>
+<p>The games use a shared Blood guest interface. A native island game requires a port. A campaign switches complete levels and does not stream an unbounded landscape. For live agent review, follow the <a href="/reference/agents/#inspect-browser-gameplay">MCP browser rehearsal</a>.</p>
+<h2 id="try-it-from-the-sdk">Try it from the SDK</h2>
+<p>Run in an extracted SDK with a fresh output path. A new grid starts empty and exports immediately. Add shapes in Studio, save and export again to see them.</p>
+<pre tabindex="0"><code class="language-sh">python3 -I -B tools/px.py new SkyWorkshop --world grid
+python3 -I -B tools/px.py web SkyWorkshop --out Workshop.html
+python3 -I -B tools/px.py web SkyWorkshop
+</code></pre>
+<p>The CLI reports a SHA-256, size, revision and geometry counts. The last command picks a unique name. Existing outputs are preserved. A locked project, changes during the build, an invalid placement or an unsupported GLB stop the export. Resolve unsaved edits and reload external changes in Studio before exporting. The gallery uses the saved light settings, slot roughness and metallic, placement transforms and any browser-only tints.</p>
+<h2 id="start-with-a-playable-game">Start with a playable game</h2>
+<p>Use fresh paths in a writable directory. Set the SDK path to the unpacked kit. Use an installed build or run <code>make all</code> for Studio and the native MCP previews.</p>
+<pre tabindex="0"><code class="language-sh">sdk="$PWD"
+python3 -IB "$sdk/tools/px.py" new ../MyStars --template keeper
+python3 -IB "$sdk/tools/px.py" web ../MyStars --out ../Stars.html
+python3 -IB "$sdk/tools/px.py" web ../MyStars --format folder --out ../StarsWeb --replay "$sdk/browser/guest/keeper-run.json"
+python3 -IB "$sdk/tools/web_serve.py" ../StarsWeb --open
+</code></pre>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>Template</th>
+<th>What to try</th>
+<th>Starting point</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>vale</code></td>
+<td>Move with WASD or arrows, dash through pink wisps with Space, collect five fireflies, visit the shrine and go home</td>
+<td>The garden uses typed roles per ID. Move a firefly in the grid. Automatic pilot checks the route.</td>
+</tr>
+<tr>
+<td><code>relay</code></td>
+<td>Move with A/D or arrows and hold Space to sprint. Return the orb three times</td>
+<td>Two objects with imported meshes and a short editable paddle simulation</td>
+</tr>
+<tr>
+<td><code>keeper</code></td>
+<td>Catch six falling stars before three land. Use WASD and dash with Space</td>
+<td>A skinned player, three falling objects and the Meridian observatory, a decorative GLB</td>
+</tr>
+</tbody>
+</table></div>
+<p>Press Enter to start, Esc to pause and M to mute. The SDK templates include effects. A soundtrack is opt-in. The local recording projects can contain separate licensed media.</p>
+<p>A standalone HTML embeds its resources and opens from disk. A folder contains <code>index.html</code>, a SHA-256 manifest (<code>parallax-web.json</code>), content-addressed assets, a scene JSON file and a versioned module tree. Serve the whole folder from one origin with correct JS, Wasm and media types. Use localhost or HTTPS for WebGPU. Keep the entry page and manifest fresh when caching content-addressed files. The bundled POSIX preview server verifies a bounded 128 MiB snapshot and listens only on loopback. Ctrl+C stops it. Its checks detect damaged files and missing scene resources. A digest does not prove author identity. The exporter still preflights and loads a bounded level. Large-scale streaming and incremental level loading remain future work.</p>
+<h2 id="build-a-game-over-mcp">Build a game over MCP</h2>
+<p>Use the <a href="/reference/agents/">local stdio host</a> with a separate project library. Only the trusted writer makes committed changes or exports. Give worker agents the proposal-only profile. Use <code>project_inspect</code> for IDs, browser defaults and the latest revision. Pass the returned revision into each subsequent write. Keep the project name in every call.</p>
+<ol>
+<li>Call <code>project_create</code> with <code>{"project":"SkyRun","template":"blank","world":"grid"}</code>.</li>
+<li>Call <code>project_patch</code> with the following data, replacing REV. The three placements receive IDs 1, 2 and 3 in this fresh project.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project": "SkyRun", "revision": "REV",
+  "operations": [
+    {"op":"add","x":0,"z":4,"height":1,"yaw":0,"slot":0,"group":"Track/Launch"},
+    {"op":"add","x":0,"z":0,"height":2,"yaw":0,"slot":1,"group":"Track/Loop"},
+    {"op":"add","x":7,"z":0,"height":3,"yaw":0,"slot":2,"group":"Props/Loop"}
+  ]
+}
+</code></pre>
+<ol start="3">
+<li>Call <code>project_web</code> with the returned revision. Add <code>"dry_run":true</code> to check the pilot before committing.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"SkyRun", "revision":"REV",
+  "web":{
+    "mode":"runner", "title":"Sky Run",
+    "markers":[
+      {"id":1,"kind":"coin","guide":true},
+      {"id":2,"kind":"gate","guide":true}
+    ],
+    "tints":[{"id":3,"color":"#00E1EC"}]
+  }
+}
+</code></pre>
+<ol start="4">
+<li>Call <code>project_export</code> with <code>{"project":"SkyRun","revision":"REV","target":"browser"}</code>. Open the returned <code>player</code> relative to the configured library. The pilot uses the same Blood collision rules as the player. Verify the HTML in a real browser too.</li>
+<li>To see the board as a 3D scene, call the same export with <code>"web":{"mode":"gallery"}</code>. The override applies once. <code>project_web</code> replaces the entire saved browser settings object in <code>parallax.json</code>. Restore its snapshot with <code>project_revert</code>. The native scene export remains the default for calls without <code>target</code>.</li>
+</ol>
+<h2 id="runner-authoring-contract">Runner authoring contract</h2>
+<ul>
+<li>Use up to 128 placements in total across eight model slots. Give each track placement an explicit marker ID, kind and guide flag. Changing the visible name or mesh leaves collision rules intact. Use exactly one guide per row. Kinds are <code>coin</code>, <code>magnet</code>, <code>double</code>, <code>shield</code>, <code>gate</code> for sliding, <code>barrier</code> for jumping and <code>train</code>. A train cannot guide. Pickups must guide.</li>
+<li>Start with <code>Track/Launch</code> and at least one more section. Use ASCII letters, digits or underscores for the section name. X equals −3, 0 or 3 metres. Within a section, rows run from highest Z to lowest Z in 4–8 metre increments scaled to 40–80 running metres. The first encounter is 32 metres away. Later sections repeat and mirror. See the simulation for timing and seeding.</li>
+<li>A <code>Props/Loop</code> placement shares its Z with a <code>Track/Loop</code> row. The exporter associates it with the guide's stable ID. Mirrored repeats reverse X and yaw. Keep the nearest edge at least 4.9 metres from the centre, the absolute X coordinate at most 12 m, height at most 10 m and rotated depth at most 12 m. Props are decorative. Clearance is checked against the track. Inspect placement against arches and other scenery. Use tints on props or gallery objects and material operations for slot roughness and metallic. Native Studio displays the board with the original materials.</li>
+<li>To import reviewed artwork, put a local GLB in the project's <code>imports/</code> folder. Call <code>project_add_asset</code> with project, revision, <code>"asset":"project_glb"</code>, <code>"file":"hachi.glb"</code> and <code>"sha256":"…"</code> from <code>sha256sum</code>. Use the returned <code>added_slot</code> in a placement or as the runner's optional <code>companion</code> slot. The original file stays in place. The host copies validated bytes to a new model binding. MCP has no arbitrary file upload. Use static indexed triangles with normals and an opaque base colour or an embedded PNG/JPEG base texture. Check both hosts. Unsupported inputs include skins, animation clips and external resources.</li>
+<li>Optional runner <code>title</code> takes two words of 1–8 ASCII letters or digits. The default title and art are Railrift. To include permitted audio, place <code>browser.mp3</code> in the project root and set <code>music</code> to its lowercase SHA-256. No pin means no music file is read. Keep licensing records with the project.</li>
+<li>Normal exports run reviewed SDK or operator-approved guest code and read project data. The file limit is 32 MiB per embedded GLB, 48 MiB total and 12 MiB for the optional MP3. Preflight checks bounds, resource totals and the course. Geometry caps include 1.5 million combined vertices, 1.5 million combined triangles and 5 million triangles after conservative instancing. For props the estimate assumes eight concurrent repeats. Browsers decode compressed media at runtime. An audio failure leaves the game playable.</li>
+<li>The runner preflight drives seed 0 at 30 updates per second for 120 simulated seconds. It rejects crashes and shield impacts. Passing one seed does not certify every route. Re-test guide changes, including high-speed transitions, after moving objects. When a scene patch adds or removes IDs, update browser settings to match before export.</li>
+</ul>
+<h2 id="write-your-own-rules">Write your own rules</h2>
+<p>The Guest ABI v1 guide describes the object table, input, fixed 120 Hz updates, events and limits. Review the starter’s <code>rules/</code> and try changing a speed or scoring rule. The normal export uses a known compiled module. To compile the edited package and export in one operation, use the explicit local command below. It needs Blood 0.0.24 and wasm-ld. Set <code>BLOOD</code> and <code>BLOOD_WASM_LD</code> if discovery fails.</p>
+<pre tabindex="0"><code class="language-sh">python3 -IB tools/px.py web ../MyStars --build-rules --trust-source --out ../Variant.html
+python3 -IB browser/guest/build.py ../MyStars/rules --trust-source --test --out ../Variant.wasm
+python3 -IB tools/px.py web ../MyStars --module ../Variant.wasm --trust-module --format folder --out ../VariantWeb
+</code></pre>
+<p>Each override applies to one build. Inspect the reported module digest. The commands leave the project's saved pin intact. Never give the trust flags to unreviewed sources or binaries. Compilation and initialization execute code. Guest validation checks the ABI and snapshots, and cannot protect against a malicious program or infinite loop. A custom game needs to implement this interface. Existing native projects, island missions, SDL services and custom shaders require separate porting work.</p>
+<h3 id="connect-the-game-to-a-grid">Connect the game to a grid</h3>
+<p>Inspect an existing starter with <code>project_inspect</code>. Send its entire updated <code>browser</code> object as <code>web</code> to <code>project_web</code> on a trusted connection. Request <code>dry_run</code> before committing. A fresh grid without browser settings defaults to an interactive gallery.</p>
+<ul>
+<li>In <code>mode=guest</code>, set <code>module</code> to the SHA-256 of the approved Wasm. The SDK includes Relay and Keeper. To authorize another reviewed module, the operator places it as <code>&lt;sha256&gt;.wasm</code> in a separate trusted directory and sets <code>PARALLAX_GUEST_LIBRARY</code> to that absolute directory for Studio or the MCP server. Keep it outside the project and worker-writable storage. Only exact pins are accepted. The server takes no source or executable path from the agent.</li>
+<li><code>models</code> maps each used slot to a unique <code>kind</code> from 1 to 255. Defaults are slot + 1. Use <code>kind: 0</code> for one or more decorative slots. These render with authored heights and yaw, outside gameplay and collision. Optional <code>glow</code> is 0–100. Choose <code>stage: "court"</code> for the neon court or <code>stage: "scene"</code> for your own artwork. Choose a camera such as <code>{"height":16,"distance":9,"follow":1}</code>. Units are metres. Optional x/z parameters are offsets from the tracked object's position or the origin. Omit follow for a fixed shot.</li>
+<li>For one deforming character, put a supported GLB in <code>imports/&lt;sha256&gt;.glb</code>. Set <code>character</code> to <code>{"id":1,"sha256":"DIGEST","clips":{"idle":"Rest","move":"Run","dash":"Burst"}}</code>. The ID must be a gameplay placement. The renderer replaces the Studio model using the bind pose height. The <a href="/reference/characters/">skin guide</a> covers mapping, supported interpolation, weights and restrictions. One 8 MiB character may have up to 16 skinned mesh nodes, 32 opaque indexed primitives and eight embedded base-colour textures totalling up to 8,388,608 pixels. Skinning runs on the CPU. The character and its editor proxy both count toward preflight budgets.</li>
+<li>Presentation settings include a two-word <code>title</code>, <code>goal</code>, <code>hint</code>, <code>instructions</code> and <code>dash</code> button label. The host supplies movement axes, dash and a secondary action (E or gamepad B), touch stick and dash, pause, retry, score storage, audio and rendering. UI text is plain text. The default HUD assumes a goal count and health.</li>
+<li>In <code>mode=vale</code>, supply <code>actors</code> entries with stable IDs and roles player, firefly, rock, shrine or wisp. This mode owns its visuals. The garden uses the bundled skinned fox. For layout validation and gameplay details see the guest examples.</li>
+</ul>
+<h3 id="verify-before-publishing-a-local-build">Verify before publishing a local build</h3>
+<p>Pass <code>replay</code> beside <code>web</code> or <code>target</code> in an MCP call, or use the CLI's <code>--replay FILE</code>. The paddle example and star example run with seed 1. An input step holds x/z from −100 through 100 and boolean dash/action for 1–7,200 ticks. Omitted controls are neutral. There are at most 512 steps and 72,000 ticks. A terminal state ends playback. Require <code>status</code> (won, lost or playing) and/or <code>min_score</code> to gate the build. The receipt gives the final state and event counts. No replay inputs enter the exported bytes. A mismatched expectation aborts publication.</p>
+<p>Without a replay, generic guest validation only exercises startup and four ticks. Vale and Railrift additionally run their own pilots. A replay checks a specific path through game logic. Inspect the actual exported view and controls separately.</p>
+<h2 id="architecture-and-checks">Architecture and checks</h2>
+<p>The JavaScript host handles input, animation, graphics, HTML/CSS menus and Web Audio. Parallax supplies WebGL 2 with GLSL and WebGPU with WGSL. The runner and guest games use freestanding Blood compiled to Wasm. The browser host is independent of the SDL desktop renderer.</p>
+<p>Run <code>make prepare web-test</code> with the pinned compiler and linker. For full browser checks use <code>node browser/checks/keeper.cjs Stars.html evidence webgl2</code> and repeat with webgpu or with the relay and vale scripts on their respective games. Rebuild and compare the trusted Wasm with <code>python3 -I -B browser/runner/build.py --verify --test</code>. Optional Playwright checks require local Chrome and the Playwright Node module. Use <code>node browser/gallery/check.cjs Workshop.html evidence</code> for a populated gallery. For the original Railrift course use <code>HW=1 node browser/checks/play.cjs Railrift.html evidence</code> and <code>node browser/checks/live.cjs Railrift.html evidence</code>. The former controls the clock in a temporary copy. The latter drives the unchanged file via keyboard and touch with gamepad access denied. Use <code>HW=0</code> to request software rendering.</p>
+<p><a href="https://ame-apexforge.org/">Built by ApexForge</a></p>
+<a href="#top">Back to top ↑</a>
+</article>
+</main>
+<footer class="wrap"><a href="/">← Parallax</a><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong></a></footer>
+</body></html>

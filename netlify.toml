@@ -1,6 +1,6 @@
 [build]
-  publish = "site"
-  command = "python3 -B tools/pack.py && cp bin/parallax-kit.tar.gz site/Parallax.tar.gz"
+  publish = "website/dist"
+  command = "python3 -IB website/tools/campaign/build.py && python3 -IB website/tools/campaign/verify.py"
 
 [build.environment]
   PYTHON_VERSION = "3.12"
@@ -8,7 +8,24 @@
 [[headers]]
   for = "/*"
   [headers.values]
-    Content-Security-Policy = "default-src 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'none'"
+    Content-Security-Policy = "default-src 'self'; script-src 'self'; img-src 'self' data:; base-uri 'self'; frame-ancestors 'none'; object-src 'none'; form-action 'none'"
     Referrer-Policy = "strict-origin-when-cross-origin"
     X-Content-Type-Options = "nosniff"
     Permissions-Policy = "camera=(), microphone=(), geolocation=()"
+
+[[redirects]]
+  from = "/editor/*"
+  to = "/docs/"
+  status = 301
+[[redirects]]
+  from = "/play/*"
+  to = "/reference/browser/"
+  status = 301
+[[redirects]]
+  from = "/reference/roadmap/*"
+  to = "/#engine"
+  status = 301
+[[redirects]]
+  from = "/reference/performance/*"
+  to = "/reference/editor/"
+  status = 301

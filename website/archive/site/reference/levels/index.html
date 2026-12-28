@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stream a guest campaign · Parallax</title>
+<link rel="canonical" href="https://parallaxinblood.com/reference/levels/">
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/main.css">
+<link rel="stylesheet" href="/reference/reference.css">
+</head>
+<body id="top">
+<a href="#text" class="skip">Skip to content</a>
+<header class="wrap bar"><a class="brand" href="/"><img src="/mark.svg" width="35" height="30" alt="">PARALLAX</a><a class="btn" href="/#start">Get Parallax</a></header>
+<main class="wrap">
+<aside>
+<div class="label">On this page</div>
+<a href="#packaging-and-serving">Packaging and serving</a><a href="#transition-contract-and-limits">Transition contract and limits</a><a href="#verification">Verification</a>
+<div class="label">More guides</div>
+<a href="/editor/">Your first scene</a><a href="/reference/browser/">Browser games</a><a href="/reference/characters/">Character animation</a><a href="/reference/editor/">Workbench</a><a href="/reference/agents/">Agent setup</a><a href="/reference/performance/">Performance</a><a href="/reference/roadmap/">Roadmap</a>
+</aside>
+<article id="text">
+<div class="label">Reference &nbsp; / &nbsp; Level loading</div>
+<h1>Stream a guest campaign</h1>
+<p>Package 2–12 distinct saved <strong>Guest ABI v1</strong> or <strong>Vale</strong> projects in play order. Each level can use different Blood rules, art and music. One campaign uses a single page and a single copy of the Parallax browser runtime. Try this from the SDK root with unused names.</p>
+<pre tabindex="0"><code class="language-sh">python3 -IB tools/px.py new ../Orbit --template relay
+python3 -IB tools/px.py new ../Stars --template keeper
+python3 -IB tools/px.py new ../Garden --template vale
+python3 -IB tools/web_campaign.py --out ../Tour ../Orbit ../Stars ../Garden
+python3 -IB tools/web_serve.py ../Tour --open
+</code></pre>
+<p>Use the arrows on the menu or press <strong>←</strong> and <strong>→</strong>. <strong>Enter</strong> starts play or continues after a win. <strong>Esc</strong> cancels a pending switch. During play it pauses the game. Choose <strong>Main menu</strong> to browse again. <strong>F3</strong> shows the active backend, level, elapsed time to swap, source bytes read, staged bytes, largest upload, yields, completed loads, cancellations and failures. Wins and best scores remain local to each project name. Mute carries over while switching levels. Game state starts fresh for each level.</p>
+<p>Open <code>?level=2</code> on the campaign URL for a direct link to Stars, or <code>?level=2&amp;backend=webgpu</code> to request WebGPU. The level number starts at 1. Invalid values start at the first level. The default renderer selection follows each project's settings. A browser may fall back to WebGL 2. Confirm with F3.</p>
+<h2 id="packaging-and-serving">Packaging and serving</h2>
+<p>The builder takes saved projects through the <a href="/reference/browser/">regular exporter</a>, including its module allowlist, preflight and content pins. Only supply trusted projects. To check wins against fixed inputs before packaging, use the regular per-project <code>web --replay</code> command and compare each source revision with the campaign's build receipt. Every project must still match its own revision when the campaign is published locally. Use distinct project names and a new folder outside the input projects. Failed builds leave the destination unused.</p>
+<p>Serve the whole directory from one origin over HTTPS or localhost. The browser needs Web Crypto for the asset checks. The bundled loopback server verifies and holds the complete folder in memory. The browser requests the small index, shared runtime, stylesheet, font and <strong>only the selected level</strong>. Identical content addresses share files. Keep the entry HTML and manifest fresh and cache content-addressed resources. Serve Wasm as <code>application/wasm</code> and JavaScript with the appropriate MIME type. The campaign uses external scripts. A tested Content Security Policy for these samples is</p>
+<pre tabindex="0"><code>default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'
+</code></pre>
+<h2 id="transition-contract-and-limits">Transition contract and limits</h2>
+<ul>
+<li>The guest host accepts a level inventory with content-addressed scene JSON, Wasm, GLB and optional MP3 resources. Each request is same-origin with redirects disabled. The loader checks the decoded body length and SHA-256 before use. A digest detects damaged or stale files. Trust in the catalog and its code depends on the publisher.</li>
+<li>Existing per-project limits still apply. A level inventory is capped at 65 MiB, including up to 48 MiB of models, a 4 MiB module, 12 MiB music and 128 KiB scene JSON. The whole folder is limited to 128 MiB of manifest-listed content. Music is optional and loaded after a play gesture. F3's read count covers verified level payloads at preparation time, including cache hits. It excludes music, transport overhead and initial page resources.</li>
+<li>One active session and one staging session can coexist. A private canvas and guest are prepared while the old menu remains available. New requests abort pending fetches and coalesce while an in-progress decoder drains. The latest selection wins. Completion requires a successful first draw submission before replacement. On failure the previous playable scene stays active. An initial failure shows a retry prompt. A 45-second watchdog requests cancellation.</li>
+<li>Staging slices vertex, index and base texture transfers at <strong>2 MiB per batch</strong>, using aligned buffers or whole rows. The loader also checks elapsed time between work items and yields to animation frames after a 4 ms target. Shader compilation, geometry packing, individual image decodes, mip generation, dynamic draws and driver allocation can exceed that time. F3's stage timings include I/O and yields through draw submission. They do not measure GPU completion, presentation latency or total resident memory.</li>
+<li>Session retirement closes owned bitmaps, releases GPU resources and the Wasm session, stops audio and closes its audio context. A WebGL context is explicitly retired when the browser exposes the lose-context extension. The active renderer still handles device loss.</li>
+<li>This is discrete level streaming. Continuous terrain paging, shared inventory between levels and native-project conversion remain separate work. Runner and gallery projects have different host contracts and cannot join this campaign format.</li>
+</ul>
+<h2 id="verification">Verification</h2>
+<p>Run <code>python3 -IB tools/test_web_campaign.py</code> and <code>node browser/levels/test.mjs</code>. With the example campaign served above, local Chrome and the Playwright Node module, run the following in another terminal from the SDK root. Replace PORT with the printed port. Keep each output path fresh. Omit the last argument to skip the optional standalone canvas comparison.</p>
+<pre tabindex="0"><code class="language-sh">mkdir ../Solo
+python3 -IB tools/px.py web ../Orbit --out ../Solo/relay.html
+python3 -IB tools/px.py web ../Stars --out ../Solo/keeper.html
+python3 -IB tools/px.py web ../Garden --out ../Solo/vale.html
+node browser/levels/check.cjs http://127.0.0.1:PORT/ ../ProofGL webgl2 ../Solo
+node browser/levels/check.cjs http://127.0.0.1:PORT/ ../ProofGPU webgpu ../Solo
+</code></pre>
+<p>The optional browser test assumes stock examples in the given order and a compatible hardware backend. It exercises delayed I/O, corruption recovery, a keyboard-driven Relay win, mid-upload retargeting, resource release across repeated switches, simulated touch layouts, direct links, initial renderer failure and retry. Canvas checks compare the initial 1280 × 720 scene on the same backend before UI composition. Inspect the captures separately for layout or device issues. The test uses an isolated browser and local server and leaves the user's browser settings untouched.</p>
+<p><a href="https://ame-apexforge.org/">Built by ApexForge</a></p>
+<a href="#top">Back to top ↑</a>
+</article>
+</main>
+<footer class="wrap"><a href="/">← Parallax</a><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong></a></footer>
+</body></html>

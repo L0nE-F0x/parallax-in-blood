@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skeletal animation in Parallax for browsers · Parallax</title>
+<link rel="canonical" href="https://parallaxinblood.com/reference/characters/">
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/main.css">
+<link rel="stylesheet" href="/reference/reference.css">
+</head>
+<body id="top">
+<a href="#text" class="skip">Skip to content</a>
+<header class="wrap bar"><a class="brand" href="/"><img src="/mark.svg" width="35" height="30" alt="">PARALLAX</a><a class="btn" href="/#start">Get Parallax</a></header>
+<main class="wrap">
+<aside>
+<div class="label">On this page</div>
+<a href="#add-the-fox-to-a-scene">Add the fox to a scene</a><a href="#bind-actions-on-another-character">Bind actions on another character</a><a href="#drive-a-different-rig">Drive a different rig</a><a href="#supported-glb-subset">Supported GLB subset</a><a href="#rebuild-and-inspect">Rebuild and inspect</a>
+<div class="label">More guides</div>
+<a href="/editor/">Your first scene</a><a href="/reference/browser/">Browser games</a><a href="/reference/levels/">Level loading</a><a href="/reference/editor/">Workbench</a><a href="/reference/agents/">Agent setup</a><a href="/reference/performance/">Performance</a><a href="/reference/roadmap/">Roadmap</a>
+</aside>
+<article id="text">
+<div class="label">Reference &nbsp; / &nbsp; Character animation</div>
+<h1>Skeletal animation in Parallax for browsers</h1>
+<p>Lantern Vale uses an original skinned fox facing +Z, standing at Y = 0. Its
+undeformed height is 1.4645 m. The generated asset has 30 joints, 4,707
+vertices, 9,084 triangles and five motion clips. Of these vertices, 586
+carry more than one nonzero weight. The chest, legs, ears, plume and scarf
+share motion between adjacent bones.</p>
+<p>Star Keeper uses the same rig, clip timings and topology. Its body, outfit
+and mask span three mesh nodes and five primitives. The silk scarf and
+ribbons share an embroidered star texture. The clasp has a separate
+engraved dial. To play the textured version, use a fresh project name
+from the SDK root.</p>
+<pre tabindex="0"><code class="language-sh">python3 -IB tools/px.py new ../SkyWatcher --template keeper
+python3 -IB tools/px.py web ../SkyWatcher --out ../SkyWatcher.html --replay browser/guest/keeper-run.json
+</code></pre>
+<p>Open the resulting HTML in Chrome. The menu shows the scarf moving in
+close-up. Press Enter, steer with the arrows and dash with Space. Press F3
+to see the active backend. Existing projects keep their pinned characters.</p>
+<p>The native Studio preview uses one base-colour atlas for both characters.
+New <code>fox-idle.glb</code> proxies embed sampled joint palettes for all five motions.
+The native preview shares the pose across placements and omits the
+embroidered details. To regenerate the proxy in a new file, run
+<code>node browser/skin/proxy.mjs browser/skin ../fox-idle.glb</code> from the SDK root.
+The browser exporter strips the native motion cache only on an exact match
+to the bundled proxy. The project file stays intact.</p>
+<h2 id="add-the-fox-to-a-scene">Add the fox to a scene</h2>
+<pre tabindex="0"><code class="language-js">import {createFox} from './fox.js';
+const fox = await createFox(await (await fetch('./fox.glb')).arrayBuffer());
+scene.add(fox.root);
+fox.root.position.set(2, 0, 4);
+fox.root.rotation.y = Math.PI / 2;
+fox.pose(0, 0, 'idle');
+fox.pose(1 / 60, 5, 'move');
+// Render as usual. When leaving the level, call fox.dispose().
+</code></pre>
+<p>The example assumes an HTTP origin. The offline game receives the same
+GLB bytes embedded in the exported HTML. Use one actor per character.
+Pass elapsed seconds and speed in metres per second each frame. The
+controller integrates distance for a 1.35 m stride up to 5 m/s, with
+250 ms maximum per update. A decreasing clock resets movement phase.
+Use <code>idle</code> and <code>move</code> for locomotion. Hold <code>dash</code> for 0.2 s, <code>hurt</code> for
+0.35 s or <code>cheer</code> to loop a victory hop. The two short reactions start
+on entry and fade into locomotion at the end. Gameplay owns translation,
+turning and collision.</p>
+<h2 id="bind-actions-on-another-character">Bind actions on another character</h2>
+<p>Use <code>loadActor(bytes, animations)</code> in the browser. Supply a supported GLB as
+an ArrayBuffer or Uint8Array. Match each action to the exact name in the
+GLB, including capitals and spaces. Only <code>idle</code> is required.</p>
+<pre tabindex="0"><code class="language-js">import {loadActor} from './actors.js';
+const actor = await loadActor(bytes, {
+  idle:'Look around', move:'Trot', dash:'Burst', hurt:'Flinch', cheer:'Celebrate'
+});
+scene.add(actor.root);
+actor.pose(0, 0, 'idle');
+actor.pose(1 / 60, 5, 'move');
+actor.dispose();
+</code></pre>
+<p>The example assumes matching named clips. A prop with just a <code>Sway</code> clip
+can use <code>{idle:'Sway'}</code>. Omitted actions use the available movement or
+idle clip. Invalid keys, empty names and missing clip references throw
+during construction. Each actor owns its pose arrays and local clock.
+Create separate actors to play independent poses.</p>
+<p>For geometry inspection in Node, use synchronous <code>createActor</code> with the same
+arguments. It checks image headers and snapshots the embedded image bytes.
+Call <code>await actor.prepareTextures()</code> before rendering a textured actor.
+The async <code>loadActor</code> above includes this step and cleans up on failure.</p>
+<p>The same stride, timing units and movement speed cap apply as for the
+fox. One movement loop is one stride, regardless of clip length. The
+controller fades into full movement by 2 m/s. Pass nonnegative speed
+and the current action each frame. Holding <code>dash</code> or <code>hurt</code> plays a
+reaction once. Return to locomotion before triggering it again.
+Use the lower-level sampler below for other timing policies.</p>
+<p>Author in metres, +Y up and +Z forward. A single primitive retains its
+original mesh root. A multi-part character has a group root. Use
+<code>actor.parts</code> to get the ordered mesh array in either case. Place the
+whole actor using <code>actor.root</code>. Both <code>actor.bounds</code> and
+<code>actor.root.bounds</code> describe its bind pose with <code>min</code>, <code>max</code>, <code>center</code> and
+X-axis <code>width</code>. To fit a Studio placement, divide target height by
+<code>max[1] - min[1]</code> after checking it is positive. Translate the root by
+<code>[-center[0], -min[1], -center[2]]</code> inside a parent node and apply
+world scale, yaw and position to that parent. The bounds stay fixed
+as the character moves.</p>
+<h2 id="drive-a-different-rig">Drive a different rig</h2>
+<pre tabindex="0"><code class="language-js">import {loadSkin} from './skin.js';
+const actor = loadSkin(bytes);
+await actor.prepareTextures();
+scene.add(actor.root);
+const duration = actor.clips.get('swing');
+actor.pose([{clip:'swing', time:duration/2, loop:false, mix:0.75}]);
+actor.pose([]);  // Return to bind pose
+actor.dispose();
+</code></pre>
+<p><code>clips</code> maps names to seconds. Supply at most eight layers in order.
+Each samples from the rest transforms, then blends into the previous
+result. Defaults are time zero, looping enabled and full weight.
+Translation and scale interpolate linearly. Quaternion interpolation
+follows the shortest arc. A non-looping track holds its final key.
+Each call evaluates the hierarchy once, multiplies joint world matrices
+by the inverse bind matrices, and skins positions and normals on the CPU.
+The ordered <code>bindings</code> array exposes each mesh, bind data and palette
+for pose baking. Treat these as read-only views. Matrix arrays change
+in place on each new pose. Each part retains its vertex arrays and
+increments its geometry version in sync. Disposing detaches the actor
+and closes all decoded images. The renderer owns GPU resources.</p>
+<h2 id="supported-glb-subset">Supported GLB subset</h2>
+<ul>
+<li>One self-contained glTF 2 binary up to 8 MiB with up to 1 MiB of JSON,
+one embedded buffer, up to 16 skinned mesh nodes and 32 indexed triangle
+primitives combined. All mesh nodes must be skinned. Several nodes can
+share a palette, or use distinct palettes in the same hierarchy.
+No extensions, sparse accessors, morphs or external resources.</li>
+<li>Up to 65,535 vertices and 65,536 triangles per character. Float32 positions and
+normals, four unsigned byte or unsigned short joint indices, four float
+or normalized unsigned byte or unsigned short weights per vertex.
+Supply the weights within 0.01 of unity. Optional RGB or RGBA
+vertex colours and UVs use floats or normalized unsigned byte or short
+channels. Repeated primitives also count against geometry budgets.</li>
+<li>Each primitive has an opaque material. Optional base-colour, metallic
+and roughness factors combine with vertex colours and the sRGB
+base-colour map. Alpha is ignored. Use <code>TEXCOORD_0</code>, with repeat wrapping
+and SDK filtering. No other maps or emissive materials. At most eight
+embedded PNG or JPEG images per character. At most 4,096 pixels per axis
+and 8,388,608 pixels total. Repeated image references decode only once.
+A damaged compressed payload may fail when the browser decodes it.</li>
+<li>One active scene containing every node. Up to 128 nodes and 96 joints per skin,
+with translation, unit quaternion and positive scale, plus a float
+inverse bind matrix for each joint. At most 64 named clips with
+LINEAR or STEP translation, rotation or scale channels. Use ascending
+nonnegative times, at most 4,096 keys per channel and 100,000 overall.</li>
+<li>Bounds violations, invalid joints and weights, unsupported channels
+and invalid sample requests throw. Keep the last good pose and surface
+the error in the host. Collision and the simulation never depend on
+these vertices. The native static model importer and browser gallery
+remain separate from this runtime.</li>
+</ul>
+<h2 id="rebuild-and-inspect">Rebuild and inspect</h2>
+<p>From this directory use Node 22.7+ and run <code>node test.mjs</code>. This compares
+the checked-in GLB to a fresh in-memory build, samples every clip, checks
+a separate two-joint fixture, exercises failures and compares locomotion
+at 30 and 120 updates per second. Run <code>node test_actors.mjs</code> to verify
+clip remapping, timing and idle-only playback. Run <code>node test_parts.mjs</code>
+to compare the single and multiple mesh poses, validation and image
+ownership. Use <code>node generate.mjs</code> or <code>node generate.mjs --keeper</code> only to
+replace the adjacent <code>fox.glb</code> or <code>keeper.glb</code> respectively.</p>
+<p>From the SDK root with Chrome and Playwright installed, run the checks
+below on a new export. These use controlled frame times, real keyboard
+input and actual browser image decoding. WebGPU requires a compatible device.</p>
+<pre tabindex="0"><code class="language-sh">KEEPER_SILK=1 node browser/checks/keeper.cjs ../SkyWatcher.html ../KeeperGL webgl2
+KEEPER_SILK=1 node browser/checks/keeper.cjs ../SkyWatcher.html ../KeeperGPU webgpu
+</code></pre>
+<p>For offline inspection, import <code>keeper.glb</code> in Blender, select one of the
+five armature actions and enable material preview to examine the texture.</p>
+<p><a href="https://ame-apexforge.org/">Built by ApexForge</a></p>
+<a href="#top">Back to top ↑</a>
+</article>
+</main>
+<footer class="wrap"><a href="/">← Parallax</a><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong></a></footer>
+</body></html>
