@@ -1,9 +1,11 @@
 """Build the Split Sun campaign. No dependency on a running engine or the network."""
+from functools import cache
 import hashlib
 import html
 import json
 import re
 import shutil
+import tarfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +22,19 @@ LAYOUT = (SRC/'layout.html').read_text()
 ICONS = {name: f'<svg class="icon" aria-hidden="true"><use href="#{name}"/></svg>'
          for name in re.findall(r'<symbol id="([a-z]+)"', LAYOUT)}
 PAGES = []
+
+
+@cache
+def kit_toolchain(archive):
+    """Use the compiler specified by the archive visitors actually download."""
+    with tarfile.open(archive, 'r:gz') as kit:
+        workspace = kit.extractfile('parallax/workspace.blood')
+        if workspace is None:
+            raise ValueError('Missing workspace in the Parallax source kit')
+        pins = re.findall(r'^\s*toolchain:\s*"(\d+\.\d+\.\d+)"\s*$', workspace.read(65536).decode(), re.M)
+    if len(pins) != 1:
+        raise ValueError('Expected a single Blood version in the source kit')
+    return pins[0]
 
 
 def write(url, text):
@@ -52,7 +67,7 @@ def build_page(url, key, content):
     guides = '<nav aria-label="Reference"><strong>Public kit reference</strong>'+links+'</nav>'
     logo = (ROOT/'brand/vectors/lockup-ink.svg').read_text().replace('#f5f5f3','currentColor')
     values = dict(ICONS, metadata=metadata(url, key),
-                  guides=guides, logo=logo, digest=DIGEST,
+                  guides=guides, logo=logo, digest=DIGEST, blood=kit_toolchain(KIT/'Parallax.tar.gz'),
                   commands=html.escape((SRC/'commands.txt').read_text().strip()),
                   proposal=html.escape((SRC/'proposal.json').read_text().strip()))
     shell = LAYOUT.replace('{{content}}',content)

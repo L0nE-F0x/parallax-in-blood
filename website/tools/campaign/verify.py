@@ -106,6 +106,11 @@ def check():
         assert len(scene)==20 and scene[0].startswith(b'0 3 4 0 6 1 East~Spire ')
         assert (root/'reference/MIT.txt').read_bytes()==z.read('LICENSE')
     assert build.hashlib.sha256((root/'Parallax.tar.gz').read_bytes()).hexdigest()==build.DIGEST
+    blood=build.kit_toolchain(root/'Parallax.tar.gz')
+    for page in (root/'index.html',root/'docs/index.html'):
+        links_to_blood=re.findall(r'href="https://github.com/anomalyco/blood/releases/tag/v([0-9.]+)">Blood ([0-9.]+)</a>',page.read_text())
+        assert (blood,blood) in links_to_blood,(page,blood)
+    print('Verified compiler links against the downloaded source kit',blood)
     print(len(ids),'HTML documents,',len(links),'references,',len(cards),'link previews checked')
     print('External links to verify separately',*sorted(external),sep='\n')
 

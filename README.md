@@ -36,11 +36,19 @@ After approval, all 19 other objects stay put. Give the stairs one more metre of
 
 ## Build on Linux
 
-The instructions below are for **`main`**. This checkout supports scene editing, local agent proposals, playtesting and native player exports. The [website’s source kit](https://parallaxinblood.com/docs/#linux) also includes browser exports for supported grid projects. Use the guide that matches your build.
+Choose the compiler for the version of Parallax you have. Each source tree specifies its version in [`workspace.blood`](workspace.blood).
+
+| Parallax build | Blood version | What you can try |
+| --- | --- | --- |
+| This checkout (`main`) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit scenes, review local agent proposals, playtest and export native players. |
+| [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Try the Meridian edit and export supported grid projects for the web. |
+| Studio development build shown above | [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) | Explore the [recorded walkthrough](https://parallaxinblood.com/#studio). |
+
+### Build this checkout
 
 Use **Linux x86-64** with Git, GNU Make, Clang, Python 3.11+ and the development packages for SDL3 and OpenGL. The renderer targets OpenGL 4.3 with a 4.1 fallback.
 
-Keep the [Blood 0.0.24 distribution](https://github.com/anomalyco/blood/releases/tag/v0.0.24) together. Add its executable directory to `PATH` or set `BLOOD` to the compiler’s absolute path. The compiler needs a writable cache outside Git.
+Keep the **Blood 0.0.24** distribution together. Add its executable directory to `PATH` or set `BLOOD` to the compiler’s absolute path. The compiler needs a writable cache outside Git.
 
 ```sh
 git clone https://github.com/L0nE-F0x/parallax-in-blood.git
