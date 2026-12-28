@@ -18,8 +18,13 @@ Keep the **[Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.2
 git clone https://github.com/L0nE-F0x/parallax-in-blood.git
 cd parallax-in-blood
 make all
-./bin/parallax --hub
+mkdir -p .studio
+PARALLAX_HOME="$PWD/.studio" ./bin/parallax --hub
 ```
+
+Choose **Enter Parallax** to open your project library. Use **Ctrl+K** to find a project or command. **Settings** (**Ctrl+,**) lets you choose Ink (dark) or Proof (light), set camera sensitivity and decide whether to show Welcome at startup. Press **F1** in the Hub or editor for a tour that highlights the controls in that window.
+
+![Parallax Welcome with shortcuts for new projects, agent setup and the guided tour](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/welcome-ink.webp)
 
 ### Your first edit
 

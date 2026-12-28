@@ -911,3 +911,6 @@ static const Glyph glyphs[4][FONT_CHARS] = {
         {1928,875,29,27,0,-27,462},
     },
 };
+#define UI_TITLE_TEXT "Parallax"
+enum { UI_TITLE_EM = 256, UI_TITLE_W = 1184, UI_TITLE_H = 207,
+       UI_TITLE_LEFT = -4, UI_TITLE_TOP = -199 };

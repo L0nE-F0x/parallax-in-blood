@@ -30,11 +30,11 @@ typedef struct {
 
 enum { CAPACITY = 6 * 2048 };
 typedef struct {
-    GLuint program, vao, buffer, atlas, fbo, texture;
+    GLuint program, vao, buffer, atlas, fbo, texture, title;
     GLint projection;
     int count;
     float scale;
-    bool active;
+    bool active, tried_title;
     SavedGL saved;
 } UiState;
 static UiState ui;
@@ -44,6 +44,7 @@ void ui_close(void) {
     if (ui.active) ui_end();
     if (ui.fbo) glDeleteFramebuffers(1,&ui.fbo);
     if (ui.atlas) glDeleteTextures(1,&ui.atlas);
+    if (ui.title) glDeleteTextures(1,&ui.title);
     if (ui.buffer) glDeleteBuffers(1,&ui.buffer);
     if (ui.vao) glDeleteVertexArrays(1,&ui.vao);
     if (ui.program) glDeleteProgram(ui.program);
@@ -306,6 +307,52 @@ void ui_label(UiFont face,float x,float baseline,float size,unsigned color,const
         }
         pen+=g->advance*scale/16;
     }
+}
+
+// One optional mask per context. The editor and player never load it unless
+// they actually draw the welcome heading. Reuse the normal glyph shader so
+// the palette and premultiplied alpha match the adjacent text.
+static void load_title(void) {
+    ui.tried_title=true;
+    char path[4096];
+    const char *base=SDL_GetBasePath();
+    SDL_PathInfo info;
+    if (!base || snprintf(path,sizeof path,"%s../shaders/title.bin",base)>=(int)sizeof path ||
+        !SDL_GetPathInfo(path,&info) || info.type!=SDL_PATHTYPE_FILE ||
+        info.size!=UI_TITLE_W*UI_TITLE_H) return;
+    size_t bytes;
+    void *pixels=SDL_LoadFile(path,&bytes);
+    if (!pixels || bytes!=info.size) { SDL_free(pixels); return; }
+    GLint old,row;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D,&old);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH,&row);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
+    glGenTextures(1,&ui.title);
+    glBindTexture(GL_TEXTURE_2D,ui.title);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_R8,UI_TITLE_W,UI_TITLE_H,0,GL_RED,GL_UNSIGNED_BYTE,pixels);
+    SDL_free(pixels);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,2);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D,(GLuint)old);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH,row);
+}
+
+void ui_heading(float x,float baseline,float size,unsigned color,const char *text) {
+    if (!ui.active || !text || !(size>0) || !isfinite(size)) return;
+    if (size*ui.scale>FONT_EM && !SDL_strcmp(text,UI_TITLE_TEXT)) {
+        if (!ui.tried_title) load_title();
+        if (ui.title) {
+            float ratio=ui.scale*size/UI_TITLE_EM;
+            image(ui.title,ui.scale*x+UI_TITLE_LEFT*ratio,roundf(ui.scale*baseline)+UI_TITLE_TOP*ratio,
+                  UI_TITLE_W*ratio,UI_TITLE_H*ratio,0,0,1,1,color,true);
+            return;
+        }
+    }
+    ui_label(UI_BOLD,x,baseline,size,color,text);
 }
 
 void ui_text(float x,float y,float size,unsigned rgba,const char *text) {

@@ -26,7 +26,7 @@ def copy_runtime(destination):
                              "tools/px_release.py", "tools/parallax_mcp.py", "tools/refine_blender.py",
                              "tools/project_mcp.py", "tools/project_review.py", "tools/player.py"):
                 continue
-        elif path.suffix not in (".blood", ".c", ".h", ".vert", ".frag", ".bin", ".glb", ".pxs"):
+        elif path.suffix not in (".blood", ".c", ".h", ".vert", ".frag", ".bin", ".png", ".glb", ".pxs"):
             continue
         source = ROOT / path
         if source.is_symlink() or not source.resolve().is_relative_to(ROOT):
@@ -71,12 +71,93 @@ class StudioFlow(unittest.TestCase):
             SDL_VIDEO_DRIVER="offscreen", SDL_AUDIO_DRIVER="dummy",
             PARALLAX_PYTHON=sys.executable,
             PARALLAX_HOME=str(scratch / "home"),
+            PARALLAX_SKIP_WELCOME="1",
         )
-        for key in ("PARALLAX_THEME", "PX_TEST_THEME", "PX_TEST_GRID"):
+        for key in ("PARALLAX_THEME", "PARALLAX_UPDATE_KEY", "PARALLAX_SHOW_WELCOME",
+                    "PX_TEST_THEME", "PX_TEST_GRID",
+                    "PX_TEST_ONBOARD", "PX_TEST_DRAFT", "PX_TEST_CHECKPOINT", "PX_TEST_FEED"):
             env.pop(key, None)
         subprocess.run([BLOOD, "build", "--release", "parallax.main", "-o", binary],
                        cwd=app, env=env, timeout=180, check=True)
         cls.scratch, cls.app, cls.binary, cls.env = scratch, app, binary, env
+
+    @staticmethod
+    def _captures(env, label):
+        if shots := env.get("PX_TEST_SCREENSHOTS"):
+            destination = Path(shots).resolve()
+            destination.mkdir(parents=True, mode=0o700, exist_ok=True)
+            env["PX_TEST_SCREENSHOTS"] = tempfile.mkdtemp(prefix=label + "-", dir=destination)
+            print(label, "flow screenshots in", env["PX_TEST_SCREENSHOTS"], file=sys.stderr)
+
+    def test_first_launch_welcome_settings_and_guided_tour(self):
+        home = self.scratch / "Welcome profile"
+        library = self.scratch / "Empty library"
+        home.mkdir()
+        library.mkdir()
+        env = dict(self.env, PARALLAX_HOME=str(home), PARALLAX_PROJECTS=str(library))
+        del env["PARALLAX_SKIP_WELCOME"]
+        self._captures(env, "welcome")
+        settings = home / "studio-settings.txt"
+        theme = home / "studio-theme.txt"
+        normal = b"PARALLAX 1\nseen 1\nwelcome 0\nspeed 4\ninvert 0\n"
+
+        def launch(phase):
+            # Exercise the ordinary no-argument entry once, then start the
+            # same profile again in fresh processes to check persistence.
+            args = [] if phase == "first" else ["--hub", "--quality", "low", "--mute", "--fps", "60"]
+            run = subprocess.run([self.binary, *args], cwd=self.app, env=dict(env, PX_TEST_ONBOARD=phase),
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Welcome flow complete", run.stderr)
+            if phase == "revisit":
+                self.assertIn("Hub palette passed", run.stderr)
+            self.assertEqual(list(library.iterdir()), [], "modal input must not create a project")
+
+        launch("first")
+        self.assertEqual(settings.read_bytes(), normal)
+        launch("settings")
+        self.assertEqual(settings.read_bytes(), b"PARALLAX 1\nseen 1\nwelcome 1\nspeed 5\ninvert 1\n")
+        self.assertEqual(theme.read_bytes(), b"proof\n")
+        launch("repeat")
+        self.assertEqual(settings.read_bytes(), normal)
+        self.assertEqual(theme.read_bytes(), b"ink\n")
+        launch("revisit")
+        self.assertEqual(settings.read_bytes(), normal)
+        # A malformed camera setting cannot silently suppress Welcome.
+        settings.write_bytes(normal.replace(b"speed 4", b"speed 9"))
+        launch("fallback")
+        self.assertEqual(settings.read_bytes(), normal)
+        # Refuse to follow or replace a linked preference in a shared home.
+        target = home / "sentinel"
+        target.write_bytes(normal)
+        settings.unlink()
+        settings.symlink_to(target)
+        launch("fallback")
+        self.assertTrue(settings.is_symlink())
+        self.assertEqual(target.read_bytes(), normal)
+
+    def test_cancel_offline_update(self):
+        home = self.scratch / "Update profile"
+        library = self.scratch / "Update library"
+        home.mkdir()
+        library.mkdir()
+        key, feed = home / "test.pem", home / "parallax-release.json"
+        feed.write_bytes(b"{}\n")
+        env = dict(self.env, PARALLAX_HOME=str(home), PARALLAX_PROJECTS=str(library),
+                   PARALLAX_UPDATE_KEY=str(key), PX_TEST_FEED=str(feed),
+                   PARALLAX_PYTHON=str(home / "no-installer"))
+        self._captures(env, "update")
+        # Header preflight only. No actual key or installation is needed.
+        pem = b"-----BEGIN PUBLIC KEY-----\n" + b"A"*64 + b"\n-----END PUBLIC KEY-----\n"
+        for phase, data in (("bad-key", b"invalid"), ("update", pem)):
+            key.write_bytes(data)
+            run = subprocess.run([self.binary, "--hub", "--quality", "low", "--mute", "--fps", "60"],
+                                 cwd=self.app, env=dict(env, PX_TEST_ONBOARD=phase),
+                                 capture_output=True, text=True, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Welcome flow complete", run.stderr)
+            self.assertEqual({p: p.read_bytes() for p in home.iterdir()}, {key:data, feed:b"{}\n"})
+            self.assertEqual(list(library.iterdir()), [])
 
     def test_grid_new_drag_save_reopen_play_and_help(self):
         library = self.scratch / 'Grid "projects"'
@@ -84,16 +165,12 @@ class StudioFlow(unittest.TestCase):
         home = self.scratch / "Grid profile"
         home.mkdir()
         env = dict(self.env, PARALLAX_HOME=str(home), PARALLAX_PROJECTS=str(library), PX_TEST_GRID="1")
-        if shots := env.get("PX_TEST_SCREENSHOTS"):
-            destination = Path(shots).resolve()
-            destination.mkdir(parents=True, mode=0o700, exist_ok=True)
-            env["PX_TEST_SCREENSHOTS"] = tempfile.mkdtemp(prefix="grid-", dir=destination)
-            print("Grid flow screenshots in", env["PX_TEST_SCREENSHOTS"], file=sys.stderr)
+        self._captures(env, "grid")
         run = subprocess.run([self.binary, "--hub", "--quality", "low", "--mute", "--fps", "60"],
                              cwd=self.app, env=env, capture_output=True, text=True, timeout=90)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual((home / "studio-theme.txt").read_bytes(), b"proof\n")
-        for message in ("Grid flow reached final Hub", "Studio | Saved scene",
+        for message in ("Editor palette passed", "Grid flow reached final Hub", "Studio | Saved scene",
                         "Studio | Playing a copy", "Studio | Stopped."):
             self.assertIn(message, run.stderr)
         copies = [json.loads(chunk.partition("\nGrid clipboard end")[0])
@@ -143,8 +220,8 @@ class StudioFlow(unittest.TestCase):
         setting = home / "studio-theme.txt"
 
         def launch(sequence, override=None):
-            # I and P are rendered Ink and Proof frames, with a real Hub
-            # button activation between each pair. Each launch starts fresh.
+            # I and P are rendered Ink and Proof frames, with an F12 event
+            # between each pair. Each launch starts fresh.
             env = dict(self.env, PARALLAX_PROJECTS=str(library), PARALLAX_HOME=str(home),
                        PX_TEST_THEME=sequence)
             if override:

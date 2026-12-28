@@ -24,7 +24,7 @@ forge/beacon.blood forge/rowboat.blood forge/village.blood tools/team_demo.py te
 SALVAGE.md salvage.blood salvage_tests.blood engine/rig.blood engine/rig_tests.blood engine/tow.blood engine/tow_tests.blood
 tools/project_review.py CINEMATIC.md GAMEPLAY.md environment.blood game_host.blood game.blood engine/triggers.blood engine/triggers_tests.blood
 studio.blood recovery.blood project.blood project_tests.blood
-graphics/studio.c graphics/studio.h graphics/blood_mark.h graphics/welcome.h graphics/studio_theme.h graphics/credit.h graphics/motion.h graphics/present.h tools/test_credit.c tools/test_motion.c tools/test_present.c tools/motion_check.py
+graphics/studio.c graphics/studio.h graphics/blood_mark.h graphics/welcome.h graphics/studio_theme.h graphics/studio_home.h graphics/studio_search.h graphics/studio_settings.h graphics/studio_tour.h shaders/welcome.png shaders/title.bin tools/render_welcome.py graphics/credit.h graphics/motion.h graphics/present.h tools/test_credit.c tools/test_motion.c tools/test_present.c tools/motion_check.py
 graphics/temporal.h shaders/history.frag shaders/stage.frag graphics/stb_image.h
 graphics/ui.c graphics/ui.h graphics/ui_font.h graphics/ui_font_license.txt graphics/build_font.py
 shaders/ui.vert shaders/ui.frag shaders/ui_font.bin

@@ -26,10 +26,18 @@ enum {
     UPDATE, QUIT, CANCEL, DISCARD, CONFIRM, PREV, NEXT,
     REGION=250, LOOK=254, ASSET_BACK, ASSET_NEXT,
     ENTITY=300, ADD_A=500, ADD_B, ASSIGN_A=510, IMPORT_A=520, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760,
-    CREDIT=770, CHECK_SITE=771, SAMPLES, OPTIONS, TOUR, CONNECT, COPY_MCP, THEME=777
+    CREDIT=770, CHECK_SITE=771, SAMPLES, OPTIONS, TOUR, CONNECT, COPY_MCP, THEME=777,
+    SETTINGS=780, ABOUT, UPDATES, ENTER_APP, SHOW_WELCOME, THEME_MENU,
+    SET_INK, SET_PROOF, TOGGLE_START
 };
 typedef struct { float x,y,w,h; int action; } Hit;
+typedef struct { const char *name, *shortcut; int action; } SearchResult;
 static struct {
+    bool searching;
+    char query[80];
+    int results,cursor,first,hint;
+    Uint64 hint_since;
+    SearchResult matches[96];
     int kind, grid, mode, tab, selected, count, pending, scroll, page, slot;
     bool external, dirty, wire, naming, harbor, drag, focus_lost, classic, circuit, salvage, tempest, picked_world;
     char game[80];
@@ -38,7 +46,8 @@ static struct {
     int progress[8];
     float goal[8];
     int region, asset_page, slots, guide, copied, payload;
-    bool samples, options, proof;
+    bool samples, options, proof, welcome;
+    int settings;
     int handle, offset;
     bool moved,close_after_drag,credit_pressed;
     float axis_x[3],axis_y[3],start_x,start_y,rate_x,rate_y;
@@ -132,8 +141,15 @@ static SDL_EnumerationResult SDLCALL collect(void *user,const char *dir,const ch
 }
 static int cmp_name(const void *a,const void *b) { return SDL_strcasecmp(a,b); }
 
+static bool welcome_on_start(void);
+static bool started;
+static void window_title(void) {
+    if(s.window) SDL_SetWindowTitle(s.window,s.welcome?"Parallax  /  Welcome":
+        s.kind==1?"Parallax  /  Project Hub":"Parallax  /  Scene Workbench");
+}
+
 int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
-              const char *a,size_t na,const char *b,size_t nb,int world) {
+              const char *a,size_t na,const char *b,size_t nb,int world,int interactive) {
     if(kind!=1 && kind!=2) return -1;
     if(!copy(s.name,sizeof(s.name),title,nt) || !copy(s.root,sizeof(s.root),root,nr)) return -1;
     char path[4096];
@@ -144,6 +160,12 @@ int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
     if(s.kind) return 0;
     s.proof=load_theme();
     s.kind=kind; s.grid=world==3; s.slots=2;
+    const char *skip=SDL_getenv("PARALLAX_SKIP_WELCOME");
+    const char *force=SDL_getenv("PARALLAX_SHOW_WELCOME");
+    bool show=welcome_on_start();
+    s.welcome=kind==1 && !started && !(skip && !strcmp(skip,"1")) &&
+              ((interactive && show) || (force && !strcmp(force,"1")));
+    started=true;
     const char *dir=SDL_getenv("PARALLAX_PROJECTS");
     const char *base=SDL_GetBasePath();
     if(dir && *dir) {
@@ -192,13 +214,15 @@ int px_chosen(char *out,size_t n) {
     return (int)len;
 }
 bool studio_active(void) { return s.kind!=0; }
-bool studio_needs_world(void) { return s.kind!=1 || s.samples; }
+bool studio_needs_world(void) { return s.kind!=1 || (!s.welcome && s.samples); }
 bool studio_proof(void) { return s.kind==2 && !s.mode && s.proof; }
 static void end_build(void) { px_project_unlock(build_lock); build_lock=-1; }
 static void team_close(void);
 static void close_brand(void);
+static void close_art(void);
 static void blood(float x,float y,float w);
 void studio_close(void) {
+    close_art();
     close_brand();
     team_close();
     end_build();
@@ -427,7 +451,12 @@ static void handles(const int *c,const float *eye) {
     ui_rect(px-4,py-4,8,8,4,palette_ui->text);
 }
 #include "team.h"
+static void tour_mark(int action,float x,float y,float w,float h);
+#include "studio_search.h"
 #include "welcome.h"
+#include "studio_settings.h"
+#include "studio_tour.h"
+#include "studio_home.h"
 
 static void workspace(const int *c,const int *stats,const float *eye) {
     char buf[160];
@@ -442,6 +471,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     clipped(282,17,220,16,palette_ui->text,s.name);
     if(s.dirty) mono(504,19,13,palette_ui->warning,"●");
     float x=s.w/2-114;
+    tour_mark(PLAY,x,10,266,36);
     button(x,11,95,34,s.mode==2?"▶ Resume":"▶ Play",s.mode==1?0:PLAY,true);
     button(x+101,11,81,34,"Pause",s.mode==1?PAUSE:0,false);
     button(x+188,11,77,34,"■ Stop",s.mode?STOP:0,false);
@@ -451,6 +481,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     button(s.w-171,11,76,34,"Reload",edit && saved?RELOAD:0,false);
     button(s.w-89,11,73,34,"Build",edit && saved && !s.external && !s.task?BUILD:0,false);
     ui_rect(0,58,232,bottom-60,0,palette_ui->panel);
+    tour_mark(ENTITY,0,58,232,bottom-60);
     panel_tag(14,65,"OUTLINER");
     SDL_snprintf(buf,sizeof(buf),"%d / 128",n);
     mono(145,69,13,palette_ui->muted,buf);
@@ -480,6 +511,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     button(119,bottom-45,97,31,"Remove",edit && n?'x':0,false);
     palette_ui=body_palette();
     ui_rect(234,58,s.w-526,38,0,palette_ui->panel);
+    tour_mark(550,234,58,s.w-526,38);
     if(edit) panel_tag(249,65,"VIEWPORT");
     else mono(251,70,12,palette_ui->warning,s.mode==1?"● PLAYING":"PAUSED");
     const char *camera[]={"Hero", "Wide", "Plan", "Vista"};
@@ -499,7 +531,9 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     ui_rect(right,58,290,s.h-87,0,palette_ui->panel);
     x=right+16;
     panel_tag(x,65,"INSPECTOR");
-    button(x+135,63,122,28,s.proof?"Use Ink   F12":"Use Proof   F12",THEME,false);
+    tour_mark(CHECK_SITE,right,58,290,331);
+    button(x+105,63,73,28,"Theme ▾",THEME_MENU,false);
+    button(x+184,63,81,28,"Settings",SETTINGS,false);
     ui_rect(right,95,290,1,0,palette_ui->line);
     cube(x,117,22,palette_ui->accent);
     clipped(x+34,117,219,16,palette_ui->text,n?s.label[s.slot]:"No selection");
@@ -540,10 +574,12 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         if(i==s.tab) ui_rect(x,bottom+39,74,2,0,palette_ui->accent);
         hit(x-4,bottom,99,42,ASSETS+i);
     }
-    clipped(480,bottom+13,right-498,13,palette_ui->muted,s.grid && !s.tab?
-        "Click or drag to place    /    Assign to selected    /    Swap replaces model":
+    if(edit) search_button(right-204,bottom+5);
+    clipped(466,bottom+13,right-(edit?682:484),13,palette_ui->muted,s.grid && !s.tab?
+        "Click or drag a shape to place it.":
         *s.root?s.root:"In-memory sample");
     ui_rect(0,bottom+42,right-2,1,0,palette_ui->line);
+    if(!s.tab) tour_mark(ASSETS,0,bottom,right-2,199);
     if(!s.tab && s.grid) {
         palette(right,bottom,edit,saved,n);
     } else if(!s.tab) {
@@ -601,7 +637,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         s.grid?"WASD   Move      E / C   Altitude      Enter   Land or fly      J   Jump      Esc   Stop":
         "WASD   Move      E / C   Altitude      Enter   Land      J   Jump      G   Crate      Esc   Stop");
     palette_ui=body_palette();
-    if(s.pending) {
+    if(s.pending && s.pending!=UPDATE) {
         s.nhits=0;
         ui_rect(0,0,s.w,s.h,0,0x020509bf);
         x=s.w/2-212; float y=s.h/2-96;
@@ -626,8 +662,10 @@ bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye
     if(!ui_begin(w,h,s.scale)) return false;
     s.nhits=0;
     palette_ui=body_palette();
+    tour_mark(0,0,0,0,0);
     fill_outside();
-    if(s.kind==1) hub();
+    if(s.welcome) landing();
+    else if(s.kind==1) hub();
     else workspace(config,stats,eye);
     if(s.payload) {
         float x=SDL_clamp(s.mx+15,0,s.w-166),y=SDL_clamp(s.my-46,0,s.h-40);
@@ -636,7 +674,12 @@ bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye
         clipped(x+35,y+8,117,14,palette_ui->text,s.label[s.payload-1]);
     }
     if(board.open) team_draw();
-    if(s.guide) guide();
+    if(s.guide==99) agent_setup();
+    else if(s.guide) tour_draw();
+    if(s.settings) settings_draw();
+    if(s.searching) search_draw();
+    if(s.pending==UPDATE) update_confirm();
+    hover_help();
     ui_end();
     return true;
 }
@@ -682,6 +725,11 @@ static void task(int id) {
     }
     s.task=SDL_CreateProcess(args,false);
     s.task_id=id;
+    if(id==UPDATE) {
+        settings_action(UPDATES);
+        options_ui.message=s.task?"Checking signature and installing...":"Cannot start the updater. Check Python 3.";
+        return;
+    }
     notice(s.task?"Working...":"Tool unavailable. Check Python 3.");
 }
 
@@ -702,16 +750,37 @@ static int activate(int a) {
         // A window close still needs the ordinary unsaved-edit prompt.
     }
     if(s.pending) {
-        if(a==DISCARD) { int v=s.pending; s.pending=0; return v; }
-        if(a==CANCEL || a==QUIT) s.pending=0;
+        if(s.pending==UPDATE && a==CONFIRM) { s.pending=0; s.nhits=0; task(UPDATE); return 0; }
+        if(a==DISCARD && s.pending!=UPDATE) { int v=s.pending; s.pending=0; return v; }
+        if(a==CANCEL || a==QUIT) { s.pending=0; s.nhits=0; }
         return 0;
     }
-    if(s.guide) {
+    if(s.searching || a==SEARCH) {
+        a=search_action(a);
+        if(!a) return 0;
+    }
+    if(s.guide==99) {
         if(a==CANCEL || a==QUIT) { s.guide=0; s.nhits=0; }
-        else if(a==PREV && s.guide>1) s.guide--;
-        else if(a==NEXT && s.guide<5) s.guide++;
-        else if(a==COPY_MCP && s.guide==5) s.copied=copy_mcp()?1:-1;
+        else if(a==COPY_MCP) s.copied=copy_mcp()?1:-1;
         if(a!=QUIT) return 0;
+    } else if(s.guide) {
+        a=tour_action(a);
+        if(!a) return 0;
+    }
+    if(s.settings || (!s.naming && (a==SETTINGS || a==ABOUT || a==UPDATES || a==THEME_MENU))) {
+        s.drag=false;
+        a=settings_action(a);
+        if(a==UPDATE) { choose(UPDATE); return 0; }
+        if(a!=QUIT) return 0;
+    }
+    if(s.kind==1 && !s.naming) {
+        if(a==SHOW_WELCOME) {
+            s.welcome=true; s.samples=false; s.nhits=0; window_title(); return 0;
+        }
+        if(s.welcome && (a==ENTER_APP || a==NEW || a==OPEN || a==TOUR || a==SAMPLES || (a>=LIBRARY && a<LIBRARY+s.nprojects))) {
+            s.welcome=false; s.nhits=0; entered_app(); window_title();
+            if(a==ENTER_APP) return 0;
+        }
     }
     if(s.naming) {
         if(a==OPTIONS) {
@@ -740,7 +809,8 @@ static int activate(int a) {
     }
     if(a==SAMPLES && s.kind==1) { s.samples=!s.samples; s.nhits=0; return 0; }
     if(a==TOUR || a==CONNECT) {
-        s.guide=a==CONNECT?5:1; s.nhits=0; s.copied=0; s.drag=false;
+        if(a==TOUR) s.samples=false;
+        s.guide=a==CONNECT?99:1; s.nhits=0; s.copied=0; s.drag=false;
         return 0;
     }
     if(a==NEW) {
@@ -779,7 +849,7 @@ static int activate(int a) {
         return 0;
     }
     if(a>=ASSETS && a<=PROFILE) { s.tab=a-ASSETS; return 0; }
-    if(a==OPEN || (a>=IMPORT_A && a<IMPORT_A+PROP_SLOTS) || a==UPDATE) { choose(a); return 0; }
+    if(a==OPEN || (a>=IMPORT_A && a<IMPORT_A+PROP_SLOTS)) { choose(a); return 0; }
     if(a==FORGE_ADD) { s.pending=a; return 0; }
     if(a==BUILD) {
         if(s.mode || build_lock>=0) return 0;
@@ -803,7 +873,7 @@ static int file_result(int a,const char *p) {
         s.path[f-s.path-1]=0;
         return PROJECT;
     }
-    if(a==UPDATE) { task(a); return 0; }
+    if(a==UPDATE) { s.pending=UPDATE; s.nhits=0; return 0; }
     if((a>=IMPORT_A && a<IMPORT_A+PROP_SLOTS)) { s.pending=a; return 0; }
     return a;
 }
@@ -818,13 +888,13 @@ static int hotkey(const SDL_KeyboardEvent *e) {
         if(k>='1' && k<='3') return TEAM_OLD+(int)k-'1';
         return k==SDLK_R?TEAM_REFRESH:0;
     }
-    if(s.guide) {
-        if(k==SDLK_ESCAPE || k==SDLK_F1) return CANCEL;
-        if(k==SDLK_LEFT) return PREV;
-        if(k==SDLK_C && s.guide==5) return COPY_MCP;
-        if(k==SDLK_RIGHT || k==SDLK_RETURN) return s.guide==5?0:NEXT;
-        return 0;
+    if(s.searching) return search_key(k,ctrl);
+    if(s.settings) return settings_key(k);
+    if(s.guide==99) {
+        if(k==SDLK_ESCAPE || k==SDLK_F2) return CANCEL;
+        return k==SDLK_C?COPY_MCP:0;
     }
+    if(s.guide) return tour_key(k);
     if(k==SDLK_ESCAPE) return s.pending || s.naming ? CANCEL : s.mode ? STOP : s.kind==1?QUIT:HOME;
     if(s.pending) return k==SDLK_RETURN && s.pending>=IMPORT_A && s.pending<=FORGE_ADD?DISCARD:0;
     if(s.naming) {
@@ -835,13 +905,16 @@ static int hotkey(const SDL_KeyboardEvent *e) {
         if(s.options && k==SDLK_F2) s.classic=!s.classic;
         return k==SDLK_RETURN?CONFIRM:0;
     }
+    if(ctrl && !s.mode && k==SDLK_K) return SEARCH;
+    if(ctrl && k==SDLK_COMMA) return SETTINGS;
     if(k==SDLK_F12) return THEME;
     if(!s.mode && k==SDLK_F1) return TOUR;
     if(!s.mode && k==SDLK_F2) return CONNECT;
     if(s.kind==1) {
         if(k==SDLK_O) return OPEN;
         if(k==SDLK_N) return NEW;
-        if(k==SDLK_RETURN) return HARBOR;
+        if(k==SDLK_RETURN || k==SDLK_KP_ENTER) return s.welcome?ENTER_APP:HARBOR;
+        if(s.welcome) return 0;
         if(k>='1' && k<='4') return EXPLORE+(int)k-'1';
         return 0;
     }
@@ -875,7 +948,7 @@ static void pointer(float x,float y) {
     else s.mx=s.my=-1;
 }
 static bool credit_target(void) {
-    return !s.focus_lost && !s.guide && !s.payload && !s.drag && !s.naming && !s.pending && !board.open &&
+    return !s.focus_lost && !s.searching && (!s.settings || s.settings==ABOUT) && !s.guide && !s.payload && !s.drag && !s.naming && !s.pending && !board.open &&
            !waiting && !s.task && hovered()==CREDIT;
 }
 static int click(int button,float *delta) {
@@ -884,7 +957,7 @@ static int click(int button,float *delta) {
         // Only a matching SDL press and release may launch an external URL.
         if(action) return action==CREDIT?0:activate(action);
     }
-    if(s.guide || s.focus_lost || board.open || s.kind!=2 || s.pending || s.task || waiting) return 0;
+    if(s.searching || s.settings || s.guide || s.focus_lost || board.open || s.kind!=2 || s.pending || s.task || waiting) return 0;
     float x=s.mx*s.scale-s.vx,y=s.my*s.scale-s.vy;
     if(x<0 || x>=s.vw || y<0 || y>=s.vh) return 0;
     if(button==SDL_BUTTON_LEFT) s.drag=true;
@@ -907,7 +980,7 @@ int px_studio_click(int action) {
 int studio_input(SDL_Window *window,float *delta) {
     if(!s.window) {
         s.window=window;
-        SDL_SetWindowTitle(window,s.kind==1?"Parallax  /  Project Hub":"Parallax  /  Scene Workbench");
+        window_title();
     }
     if(waiting) {
         char *path=SDL_SetAtomicPointer(&answer,NULL);
@@ -929,9 +1002,11 @@ int studio_input(SDL_Window *window,float *delta) {
     if(s.task && SDL_WaitProcess(s.task,false,&status)) {
         SDL_DestroyProcess(s.task); s.task=NULL;
         end_build();
-        if(status) notice(s.task_id==NEW?"Choose a new valid name. The destination must be empty.":"Tool failed. Check the terminal log.");
+        if(s.task_id==UPDATE) {
+            options_ui.message=status?"Update failed. Check the bundle and trusted key.":"Verified and installed. The running editor is unchanged.";
+        } else if(status) notice(s.task_id==NEW?"Choose a new valid name. The destination must be empty.":"Tool failed. Check the terminal log.");
         else if(s.task_id==NEW) { SDL_StopTextInput(window); return PROJECT; }
-        else notice(s.task_id==BUILD?"Player exported to the project's builds directory.":"Verified update installed side by side. Current session unchanged.");
+        else notice("Player exported to the project's builds directory.");
     }
     SDL_Event e;
     while(SDL_PollEvent(&e)) {
@@ -999,14 +1074,19 @@ int studio_input(SDL_Window *window,float *delta) {
         case SDL_EVENT_WINDOW_FOCUS_LOST: s.focus_lost=true; s.drag=false; memset(delta,0,10*sizeof(float)); break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: s.focus_lost=false; break;
         case SDL_EVENT_DROP_FILE:
-            if(!s.guide && !board.open && !s.task && !s.naming && !waiting && !s.pending && e.drop.data &&
+            if(!s.searching && !s.settings && !s.guide && !board.open && !s.task && !s.naming && !waiting && !s.pending && e.drop.data &&
                (s.kind==1 || (!s.mode && *s.root)))
                 a=file_result(s.kind==1?OPEN:IMPORT_A+s.slot,e.drop.data);
             break;
         case SDL_EVENT_MOUSE_MOTION:
+            s.hint_since=SDL_GetTicks();
             pointer(e.motion.x,e.motion.y);
             if(s.credit_pressed && !credit_target()) s.credit_pressed=false;
-            if(s.drag && !s.pending) { delta[0]+=e.motion.xrel; delta[1]+=e.motion.yrel; }
+            if(s.drag && !s.settings && !s.guide && !s.pending) {
+                float gain=s.mode?1.f:editor_sensitivity();
+                delta[0]+=e.motion.xrel*gain;
+                delta[1]+=e.motion.yrel*gain*(!s.mode && editor_invert()?-1.f:1.f);
+            }
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             pointer(e.button.x,e.button.y);
@@ -1025,11 +1105,13 @@ int studio_input(SDL_Window *window,float *delta) {
             s.drag=false;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
-            if(s.guide || s.naming || s.pending) break;
+            if(s.searching) { search_action(e.wheel.y<0?SEARCH_DOWN:SEARCH_UP); break; }
+            if(s.settings || s.guide || s.naming || s.pending) break;
             if(board.open) { team_action(e.wheel.y<0?TEAM_DOWN:TEAM_UP); break; }
             if(s.mx<232) s.scroll+=e.wheel.y<0?1:-1;
             break;
         case SDL_EVENT_TEXT_INPUT:
+            if(s.searching) { search_input(e.text.text); break; }
             if(s.naming && !s.task) for(const char *p=e.text.text;*p;p++) {
                 size_t n=strlen(s.input);
                 if(n+1<sizeof(s.input) && (SDL_isalpha((unsigned char)*p) ||
@@ -1045,7 +1127,7 @@ int studio_input(SDL_Window *window,float *delta) {
         }
         if(a) return a;
     }
-    if(!s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
+    if(!s.searching && !s.settings && !s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
         const bool *keys=SDL_GetKeyboardState(NULL);
         if(!keys[SDL_SCANCODE_LCTRL] && !keys[SDL_SCANCODE_RCTRL] && !keys[SDL_SCANCODE_LGUI] && !keys[SDL_SCANCODE_RGUI]) {
             delta[3]=keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S];

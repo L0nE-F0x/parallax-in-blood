@@ -1,6 +1,6 @@
 # Project Hub and Scene Workbench
 
-Run `make all` from the SDK root, then start `./bin/parallax`. The Hub opens your local project library. **F1** gives a five-page tour. Use **←/→** to turn pages and **Esc** to close it.
+Run `make all` from the SDK root, then start `./bin/parallax`. Choose **Enter Parallax** on Welcome to open the Project Hub. After the first visit, the Hub opens directly when the app can save preferences. **Welcome** in its top bar brings the start screen back. Press **N** or **O** on either screen to create or open a project.
 
 ## Build a first scene
 
@@ -26,7 +26,13 @@ Height scales the whole model between 1 and 100 m tall. Objects sit on the floor
 
 ## Appearance and agent setup
 
-**Ink** is the default. Click **Use Proof** in the Hub or Inspector, or press **F12**, to try a light canvas with an ivory construction grid. Toggle again to return to Ink. Your choice follows you between the Hub and editor. It leaves play lighting, project files, selection and undo history intact. For a temporary preview, launch with `PARALLAX_THEME=proof ./bin/parallax` or `PARALLAX_THEME=ink ./bin/parallax`. See [saving your preference](PORTABILITY.md#studio-appearance).
+Press **F1** on Welcome or in the Hub for five stops around the project library. Press it again while editing for six different stops around the Workbench. The tour points to each live control and blocks background edits. Use arrows to move, number keys to jump, Home or End to skip, Enter or Space to advance and finish, and Esc to leave.
+
+Use **Ctrl+K** to find an action by name. Welcome and the Hub also search the current library, including projects on other pages, up to the existing limit of 64. Type a few letters, choose a row with the mouse or arrow keys and press Enter. Ctrl+Backspace clears the query. Esc cancels. While editing, try `camera`, `site` or `guided tour`. Hover over **Assign** and **Swap** for help before changing a model.
+
+Open **Settings** with **Ctrl+,**. Choose **Ink** (dark, default) or **Proof** (light) from **Theme**. **F12** switches instantly. Set **Show Welcome at startup**, adjust editor look sensitivity from 25% to 200%, invert vertical look or copy the project library path. The camera and palette settings leave play controls, scene files, lighting and undo history intact. **About** shows the running versions. **Updates** checks for a writable installation folder and trusted local key before enabling the signed file chooser. It makes no online checks.
+
+To persist these settings in a Linux source build, run `mkdir -p .studio` in the SDK root and start with `PARALLAX_HOME="$PWD/.studio" ./bin/parallax --hub`. The installed launcher supplies its own home. Preferences are local to that installation. Without a writable home they last for the session. Set `PARALLAX_THEME=proof` or `PARALLAX_THEME=ink` to preview a theme temporarily. See [local releases](PORTABILITY.md) for updates.
 
 In the Hub or editor, **F2** opens **Connect agents**. With a local project library in place, **C** copies a proposal-only MCP configuration. Merge the entry into your client, reconnect and try the [first grid proposal](tools/MCP.md#propose-a-cube-from-the-editor). Review pending changes with **F4**. The editor leaves client files untouched.
 

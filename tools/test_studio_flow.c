@@ -35,6 +35,19 @@ bool SDLCALL SDL_OpenURL(const char *url) {
     require_flow(++site_visits<=2,"unintended browser request");
     return site_visits==1 || SDL_SetError("No browser in fixture");
 }
+// Only the configured update probe may open a picker. Reply with the
+// synthetic feed without ever reaching the desktop's file chooser.
+static int picker_calls;
+void SDLCALL SDL_ShowOpenFileDialog(SDL_DialogFileCallback callback,void *data,SDL_Window *window,
+                                    const SDL_DialogFileFilter *filters,int count,const char *path,bool many) {
+    (void)path;
+    const char *phase=SDL_getenv("PX_TEST_ONBOARD");
+    const char *files[]={SDL_getenv("PX_TEST_FEED"),NULL};
+    require_flow(phase && !strcmp(phase,"update") && !picker_calls++ && files[0] && callback &&
+                 (SDL_GetWindowFlags(window)&SDL_WINDOW_HIDDEN) && !many && count==1 &&
+                 !strcmp(filters[0].pattern,"json"),"unexpected native file dialog");
+    callback(data,files,0);
+}
 static void push(SDL_Event event) {
     require_flow(SDL_PushEvent(&event),"push event");
 }
@@ -123,10 +136,194 @@ static bool theme_flow(SDL_Window *w,const char *sequence) {
     require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN) && strstr(SDL_GetWindowTitle(w),"Project Hub") &&
                  step>=0 && (size_t)step<strlen(sequence),"hidden theme probe");
     check_theme(true,sequence[step]=='P');
-    if(sequence[++step]) require_flow(px_studio_click(777)==0,"Hub theme button");
+    if(sequence[++step]) key(SDLK_F12,0);
     else key(SDLK_ESCAPE,0);
     return SDL_GL_SwapWindow(w);
 }
+
+// px_studio_click uses the current hidden window's live button rectangles.
+// These IDs are private native actions and never pass through to Blood.
+enum {
+    FLOW_SETTINGS=780, FLOW_ABOUT=781, FLOW_UPDATES=782, FLOW_ENTER=783, FLOW_WELCOME=784,
+    FLOW_THEME_MENU=785, FLOW_PROOF=787, FLOW_TOGGLE_START=788, FLOW_FASTER=801,
+    FLOW_INVERT=802, FLOW_LIBRARY=804, FLOW_INSTALL=805, FLOW_RECHECK=806, FLOW_VERSION=807
+};
+static void activate_button(int id,const char *description) {
+    require_flow(px_studio_click(id)==0,description);
+}
+static void check_clipboard(const char *expected) {
+    char *value=SDL_GetClipboardText();
+    require_flow(value && expected && !strcmp(value,expected),"settings clipboard");
+    SDL_free(value);
+}
+static void type_command(SDL_Window *w,const char *query) {
+    require_flow(SDL_TextInputActive(w),"palette must accept text");
+    push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text=query}});
+}
+static void tour_page(bool hub,int page) {
+    char name[48];
+    SDL_snprintf(name,sizeof(name),"%s-guide-%d",hub?"hub":"editor",page);
+    grid_snapshot(name);
+    // Neither a keyboard shortcut nor a click in the underlying UI should
+    // add an object or create a project while these controls are highlighted.
+    require_flow(px_studio_click(hub?221:500)==-1,"tour leaked background controls");
+    if (page==1) {
+        click_at(hub?600:124,hub?180:765);
+        key(hub?SDLK_N:SDLK_INSERT,0);
+        if(!hub) push((SDL_Event){.drop={.type=SDL_EVENT_DROP_FILE,.data="models/lookout.glb"}});
+    }
+    key(page==1?SDLK_RIGHT:page==2?SDLK_SPACE:SDLK_RETURN,0);
+}
+static bool welcome_flow(SDL_Window *w,const char *phase) {
+    const char *title=SDL_GetWindowTitle(w);
+    bool welcome=strstr(title,"Welcome")!=NULL;
+    bool hub=!welcome && strstr(title,"Project Hub")!=NULL;
+    require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN) && (welcome || hub),"hidden welcome session");
+    fprintf(stderr,"Welcome flow %s %d | %s\n",phase,step,title);
+    bool done=false;
+    if(!strcmp(phase,"first")) {
+        switch(step) {
+        case 0:
+            require_flow(welcome,"first launch should welcome");
+            grid_snapshot("welcome"); key(SDLK_COMMA,SDL_KMOD_CTRL); break;
+        case 1:
+            require_flow(welcome,"settings should preserve welcome");
+            grid_snapshot("welcome-settings");
+            activate_button(FLOW_LIBRARY,"copy library"); break;
+        case 2:
+            check_clipboard(SDL_getenv("PARALLAX_PROJECTS"));
+            key(SDLK_ESCAPE,0); break;
+        case 3:
+            require_flow(welcome,"close settings on welcome");
+            activate_button(FLOW_ENTER,"Enter Parallax button"); break;
+        case 4:
+            require_flow(hub,"first entry to Hub");
+            check_theme(true,false); grid_snapshot("hub-first");
+            key(SDLK_F1,0); break;
+        case 5: case 6: case 7: case 8: case 9:
+            require_flow(hub,"Hub tour"); tour_page(true,step-4); break;
+        case 10:
+            activate_button(FLOW_WELCOME,"return to welcome after tour"); break;
+        case 11:
+            require_flow(welcome,"show welcome again"); key(SDLK_RETURN,0); break;
+        case 12: done=true; break;
+        default: require_flow(false,"unexpected first launch frame");
+        }
+    } else if(!strcmp(phase,"settings")) {
+        require_flow(hub,"accepted welcome must not repeat by default");
+        switch(step) {
+        case 0: activate_button(FLOW_SETTINGS,"Hub settings"); break;
+        case 1:
+            grid_snapshot("general"); key(SDLK_N,0);
+            activate_button(FLOW_FASTER,"increase camera speed"); break;
+        case 2: activate_button(FLOW_INVERT,"invert Y"); break;
+        case 3: activate_button(FLOW_TOGGLE_START,"show welcome on launch"); break;
+        case 4: activate_button(FLOW_THEME_MENU,"theme menu"); break;
+        case 5:
+            grid_snapshot("theme-menu"); key(SDLK_DOWN,0); key(SDLK_RETURN,0); break;
+        case 6:
+            grid_snapshot("general-proof");
+            activate_button(FLOW_ABOUT,"About tab"); break;
+        case 7:
+            grid_snapshot("about");
+            require_flow(SDL_SetClipboardText(""),"clear offscreen clipboard");
+            activate_button(FLOW_VERSION,"copy version"); break;
+        case 8:
+            check_clipboard("Parallax 0.1.0 / Blood 0.0.24");
+            activate_button(FLOW_UPDATES,"Updates tab"); break;
+        case 9:
+            grid_snapshot("updates");
+            require_flow(px_studio_click(FLOW_INSTALL)==-1,"no installer without trusted key");
+            activate_button(FLOW_RECHECK,"refresh local update status"); break;
+        case 10: key(SDLK_ESCAPE,0); break;
+        case 11: check_theme(true,true); done=true; break;
+        default: require_flow(false,"unexpected settings frame");
+        }
+    } else if(!strcmp(phase,"repeat")) {
+        switch(step) {
+        case 0:
+            require_flow(welcome,"show welcome preference");
+            grid_snapshot("welcome-proof"); key(SDLK_RETURN,0); break;
+        case 1:
+            require_flow(hub,"enter on repeated welcome");
+            check_theme(true,true); key(SDLK_COMMA,SDL_KMOD_CTRL); break;
+        case 2: key(SDLK_W,0); key(SDLK_R,0); key(SDLK_T,0); break;
+        case 3: key(SDLK_ESCAPE,0); break; // Dismiss only the dropdown.
+        case 4: activate_button(FLOW_THEME_MENU,"reopen dropdown"); break;
+        case 5: key(SDLK_UP,0); key(SDLK_RETURN,0); break;
+        case 6: key(SDLK_ESCAPE,0); break;
+        case 7: check_theme(true,false); done=true; break;
+        default: require_flow(false,"unexpected repeated welcome frame");
+        }
+    } else if(!strcmp(phase,"revisit")) {
+        switch(step) {
+        case 0:
+            require_flow(hub,"start directly in Hub");
+            activate_button(FLOW_WELCOME,"revisit welcome"); break;
+        case 1: require_flow(welcome,"open welcome from Hub"); key(SDLK_F1,0); break;
+        case 2:
+            require_flow(hub && px_studio_click(FLOW_WELCOME)==-1,"start Hub tour from welcome");
+            key(SDLK_ESCAPE,0); break;
+        case 3: activate_button(FLOW_WELCOME,"welcome after dismissed tour"); break;
+        case 4: require_flow(welcome,"revisit again"); key(SDLK_RETURN,0); break;
+        case 5: require_flow(hub,"re-enter Hub"); key(SDLK_K,SDL_KMOD_CTRL); break;
+        case 6: type_command(w,"settings"); break;
+        case 7: grid_snapshot("commands-settings"); key(SDLK_RETURN,0); break;
+        case 8:
+            require_flow(!SDL_TextInputActive(w),"settings retained palette text input");
+            activate_button(FLOW_LIBRARY,"Settings opened from palette");
+            key(SDLK_ESCAPE,0); break;
+        case 9: check_theme(true,false); key(SDLK_K,SDL_KMOD_CTRL); break;
+        case 10:
+            // A real key press precedes its text event. N must not open
+            // New project until Return deliberately selects the command.
+            key(SDLK_N,0); type_command(w,"new project"); break;
+        case 11: grid_snapshot("commands-new"); key(SDLK_RETURN,0); break;
+        case 12:
+            require_flow(SDL_TextInputActive(w),"naming field did not acquire text input");
+            activate_button(773,"New project's template picker");
+            key(SDLK_ESCAPE,0); break;
+        case 13:
+            require_flow(!SDL_TextInputActive(w),"escaped project name retained text input");
+            check_theme(true,false);
+            fprintf(stderr,"Hub palette passed\n"); done=true; break;
+        default: require_flow(false,"unexpected revisit frame");
+        }
+    } else if(!strcmp(phase,"update") || !strcmp(phase,"bad-key")) {
+        require_flow(hub,"update test must stay in Hub");
+        switch(step) {
+        case 0: activate_button(FLOW_SETTINGS,"open update settings"); break;
+        case 1: activate_button(FLOW_UPDATES,"local updates"); break;
+        case 2:
+            if(!strcmp(phase,"bad-key")) {
+                require_flow(px_studio_click(FLOW_INSTALL)==-1 && !picker_calls,"malformed key opened picker");
+                key(SDLK_ESCAPE,0);
+            } else activate_button(FLOW_INSTALL,"choose synthetic local feed");
+            break;
+        case 3:
+            if(!strcmp(phase,"bad-key")) { done=true; break; }
+            require_flow(picker_calls==1,"expected one mocked feed picker");
+            grid_snapshot("update-confirmation");
+            require_flow(px_studio_click(FLOW_SETTINGS)==-1,"confirmation leaked Hub controls");
+            activate_button(231,"cancel local update"); break;
+        case 4: check_theme(true,false); done=true; break;
+        default: require_flow(false,"unexpected update frame");
+        }
+    } else if(!strcmp(phase,"fallback")) {
+        if(!step) {
+            require_flow(welcome,"invalid preferences should open welcome");
+            key(SDLK_RETURN,0);
+        } else done=true;
+    } else require_flow(false,"unknown welcome phase");
+    if(done) {
+        require_flow(hub && !site_visits,"finished in Hub without browser");
+        fprintf(stderr,"Welcome flow complete\n");
+        key(SDLK_ESCAPE,0);
+    }
+    ++step;
+    return SDL_GL_SwapWindow(w);
+}
+
 static bool grid_flow(SDL_Window *w) {
     bool hub=strstr(SDL_GetWindowTitle(w),"Project Hub")!=NULL;
     bool edit=strstr(SDL_GetWindowTitle(w),"Scene Workbench")!=NULL;
@@ -135,6 +332,56 @@ static bool grid_flow(SDL_Window *w) {
     static int waiting;
     if (step==4 && hub) {
         require_flow(++waiting<1800,"grid creation did not complete");
+        return SDL_GL_SwapWindow(w);
+    }
+    // After visiting and dismissing the first pages, replay the complete
+    // editor tour, including its final Enter action, before opening F2.
+    static int page;
+    if(step==8 && page<=6) {
+        require_flow(edit && app.placing && !app.editor[1],"tour edited empty project");
+        if(!page) key(SDLK_F1,0);
+        else tour_page(false,page);
+        ++page;
+        return SDL_GL_SwapWindow(w);
+    }
+    // Exercise the palette on a dirty scene. The next normal step must
+    // still undo the wall placement with one Ctrl+Z.
+    static int command_step,selection[4],position[3];
+    if(step==17 && command_step<7) {
+        if(!command_step) {
+            memcpy(selection,app.editor,sizeof(selection));
+            memcpy(position,app.editor_xyz,sizeof(position));
+        }
+        require_flow(edit && app.placing && !memcmp(selection,app.editor,sizeof(selection)) &&
+                     !memcmp(position,app.editor_xyz,sizeof(position)),"palette changed the scene");
+        switch(command_step++) {
+        case 0: key(SDLK_K,SDL_KMOD_CTRL); break;
+        case 1:
+            require_flow(SDL_TextInputActive(w),"open editor palette");
+            grid_snapshot("commands-editor"); key(SDLK_INSERT,0); key(SDLK_ESCAPE,0); break;
+        case 2:
+            require_flow(!SDL_TextInputActive(w),"dismiss editor palette");
+            key(SDLK_K,SDL_KMOD_CTRL); break;
+        case 3: type_command(w,"guided tour"); break;
+        case 4: grid_snapshot("commands-guide"); key(SDLK_RETURN,0); break;
+        case 5:
+            require_flow(!SDL_TextInputActive(w),"tour retained palette text input");
+            activate_button(840,"first page of editor tour");
+            key(SDLK_ESCAPE,0); break;
+        case 6: check_theme(false,false); fprintf(stderr,"Editor palette passed\n"); break;
+        }
+        return SDL_GL_SwapWindow(w);
+    }
+    static int settings;
+    if(step==20 && settings<3) {
+        switch(settings++) {
+        case 0: check_theme(false,false); key(SDLK_COMMA,SDL_KMOD_CTRL); break;
+        case 1:
+            grid_snapshot("editor-settings");
+            click_at(124,765); key(SDLK_INSERT,0);
+            activate_button(FLOW_THEME_MENU,"editor theme menu"); break;
+        case 2: activate_button(FLOW_PROOF,"choose Proof"); break;
+        }
         return SDL_GL_SwapWindow(w);
     }
     // Only the middle of the workbench is compared. The performance
@@ -202,8 +449,8 @@ static bool grid_flow(SDL_Window *w) {
     case 18: require_flow(app.editor[1]==1 && prop_id_at(0)==1,"single undo"); key(SDLK_Y,SDL_KMOD_CTRL); break;
     case 19: require_flow(app.editor[1]==2 && prop_id_at(1)==2,"redo"); key(SDLK_S,SDL_KMOD_CTRL); break;
     case 20:
-        check_theme(false,false);
-        require_flow(px_studio_click(777)==0,"editor theme button"); break;
+        require_flow(app.editor[1]==2 && prop_id_at(1)==2,"settings blocked edits");
+        key(SDLK_ESCAPE,0); break;
     case 21:
         // A clean scene must still close directly without a discard prompt.
         check_theme(false,true); key(SDLK_ESCAPE,0); break;
@@ -237,6 +484,8 @@ static bool grid_flow(SDL_Window *w) {
 // context and starts a fresh window. Wait for actual presentation before
 // interacting with each new screen, including after the async px new process.
 static bool flow_present(SDL_Window *w) {
+    const char *onboard=SDL_getenv("PX_TEST_ONBOARD");
+    if (onboard) return welcome_flow(w,onboard);
     const char *theme=SDL_getenv("PX_TEST_THEME");
     if (theme) return theme_flow(w,theme);
     if (SDL_getenv("PX_TEST_GRID")) return grid_flow(w);

@@ -117,14 +117,18 @@ static void hub(void) {
     if(!s.samples) ui_rect(0,0,s.w,s.h,0,palette_ui->canvas);
     topbar();
     mono(198,20,13,palette_ui->muted,"PROJECT HUB");
-    button(s.w-659,11,144,34,s.proof?"Use Ink   F12":"Use Proof   F12",THEME,false);
-    button(s.w-505,11,147,34,s.samples?"Back to welcome":"Quick tour   F1",s.samples?SAMPLES:TOUR,false);
-    button(s.w-348,11,156,34,"Connect agents",CONNECT,false);
-    button(s.w-182,11,160,34,"Install update",UPDATE,false);
+    search_button(327,12);
+    button(s.w-738,11,116,34,"Welcome",SHOW_WELCOME,false);
+    button(s.w-612,11,126,34,s.samples?"Back to Hub":"Tour   F1",s.samples?SAMPLES:TOUR,false);
+    button(s.w-476,11,146,34,"Connect agents",CONNECT,false);
+    button(s.w-320,11,113,34,"Theme   ▾",THEME_MENU,false);
+    button(s.w-197,11,95,34,"Settings",SETTINGS,false);
+    button(s.w-92,11,72,34,"About",ABOUT,false);
     palette_ui=body_palette();
     bold(x,y-61,30,palette_ui->text,"Projects");
     button(x+220,y-60,115,38,"Open...",OPEN,false);
     button(x+345,y-60,145,38,"+  New project",NEW,true);
+    tour_mark(LIBRARY,x,y,490,545);
     ui_rect(x,y,490,545,4,palette_ui->panel);
     mono(x+22,y+18,12,palette_ui->accent,"LOCAL LIBRARY");
     clipped(x+22,y+42,450,13,palette_ui->muted,s.directory);
@@ -227,52 +231,35 @@ static bool copy_mcp(void) {
         "        \"PARALLAX_PROPOSALS_ONLY\": \"1\"\n      }\n    }\n  }\n}",command,server,library);
     return n>0 && n<(int)sizeof json && SDL_SetClipboardText(json);
 }
-static void guide(void) {
-    static const char *head[]={"Name your project","Block out a scene","Find your angle","Test your level","Connect agents"};
-    static const char *steps[][3]={
-        {"In the Hub, press N. Type a name and press Enter.",
-         "The editor opens an empty grid with one metre squares.",
-         "Use Browse templates only if you want a landscape or sample."},
-        {"Drag a shape from the tray onto the grid. Insert adds a cube.",
-         "Select an object. Drag X or Z to move it, or H to resize it.",
-         "Use 1 and 2 to rotate. Ctrl+Z undoes the last edit."},
-        {"Drag in the viewport to look. Fly with W A S D and E / C.",
-         "Select an object in the list and press B to frame it.",
-         "Use F6 to F9 for camera presets. I checks the selected site."},
-        {"F5 plays a copy of the level. Press F5 again to pause.",
-         "Escape returns to the editor with the scene intact.",
-         "Save with Ctrl+S before building or reviewing proposals."},
-        {"Copy the JSON. Merge the parallax entry into your client's mcpServers.",
-         "Restart the client. Ask it to run project_list, then project_propose.",
-         "Press F4 in a saved project to compare, approve or reject edits."}
-    };
-    int i=s.guide-1;
-    const char *issue=i==4?mcp_issue():NULL;
-    float x=s.w/2-372,y=s.h/2-228;
+static void agent_setup(void) {
+    float x=s.w/2-383,y=s.h/2-246;
+    const char *issue=mcp_issue();
     s.nhits=0;
     ui_rect(0,0,s.w,s.h,0,0x050506d6);
-    ui_rect(x,y,744,456,5,palette_ui->panel);
-    ui_outline(x,y,744,456,5,1,palette_ui->line);
-    mono(x+34,y+28,13,palette_ui->accent,i==4?"AGENT SETUP  /  LOCAL STDIO":"PARALLAX  /  QUICK TOUR");
-    for(int k=0;k<5;k++) ui_rect(x+534+k*36,y+33,30,4,1,i==k?palette_ui->accent:palette_ui->line);
-    bold(x+34,y+68,27,palette_ui->text,head[i]);
+    ui_rect(x,y,766,492,8,palette_ui->panel);
+    ui_outline(x,y,766,492,8,1,palette_ui->line);
+    mono(x+34,y+30,13,palette_ui->accent,"LOCAL MCP  /  PROPOSALS ONLY");
+    bold(x+34,y+62,27,palette_ui->text,"Connect your agents");
+    const char *steps[]={"Copy the settings","Connect a client","Review the edits"};
+    const char *details[]={"Add the parallax entry to mcpServers in your agent client's settings.",
+        "Restart the client. Ask it to list projects, then propose a scene edit.",
+        "Open a saved project and press F4 to compare, approve or reject edits."};
     for(int k=0;k<3;k++) {
-        char n[8]; SDL_snprintf(n,sizeof n,"0%d",k+1);
-        mono(x+34,y+136+47*k,14,palette_ui->accent,n);
-        label(x+77,y+134+47*k,16,palette_ui->text,steps[i][k]);
+        char number[8]; SDL_snprintf(number,sizeof number,"%02d",k+1);
+        float yy=y+128+k*67;
+        ui_rect(x+34,yy,40,40,6,palette_ui->selected);
+        mono(x+45,yy+10,14,palette_ui->accent,number);
+        bold(x+91,yy-4,16,palette_ui->text,steps[k]);
+        label(x+91,yy+21,14,palette_ui->muted,details[k]);
     }
-    if(i==4) {
-        mono(x+34,y+286,12,palette_ui->muted,"PROPOSALS ONLY  /  LIBRARY");
-        clipped(x+34,y+308,672,14,palette_ui->text,s.directory);
-        label(x+34,y+337,13,issue || s.copied<0?palette_ui->warning:palette_ui->muted,issue?issue:s.copied<0?"Check the server file and clipboard. Use an existing absolute projects directory.":
-            s.copied?"Copied. Each agent can use the same entry in its own client.":
-            "Only this MCP connection is restricted. Separate shell and file access are unchanged.");
-    } else {
-        mono(x+34,y+313,13,palette_ui->muted,"LEFT / RIGHT    Navigate       ESC    Close       F1    Reopen tour");
-    }
-    button(x+34,y+383,105,42,"Close",CANCEL,false);
-    button(x+350,y+383,112,42,"Previous",i?PREV:0,false);
-    button(x+477,y+383,233,42,i==4?"Copy MCP settings   C":"Next   →",issue?0:i==4?COPY_MCP:NEXT,true);
+    ui_rect(x+34,y+330,698,1,0,palette_ui->line);
+    mono(x+34,y+350,12,palette_ui->muted,"LIBRARY");
+    clipped(x+117,y+346,607,14,palette_ui->text,s.directory);
+    clipped(x+34,y+381,696,14,issue || s.copied<0?palette_ui->warning:palette_ui->muted,
+        issue?issue:s.copied<0?"Could not copy settings. Check your clipboard and SDK installation.":
+        s.copied?"Copied. Use the same entry for each client.":"This limits only the MCP connection. Other shell and file access stays unchanged.");
+    button(x+34,y+423,111,42,"Close",CANCEL,false);
+    button(x+507,y+423,225,42,s.copied>0?"Copy again   C":"Copy MCP settings   C",issue?0:COPY_MCP,true);
 }
 static void palette(float right,float bottom,bool edit,bool saved,int n) {
     const char *names[]={"Cube","Wall","Pillar","Ramp","Slab"};
@@ -301,5 +288,5 @@ static void palette(float right,float bottom,bool edit,bool saved,int n) {
     bool space=edit && saved && s.slots<PROP_SLOTS;
     button(right-186,y,168,38,"+  Import GLB",space?IMPORT_A+s.slots:0,false);
     button(right-186,y+45,168,38,"+  Forge station",space?FORGE_ADD:0,false);
-    button(right-186,y+90,168,33,"Quick tour   F1",edit?TOUR:0,false);
+    button(right-186,y+90,168,33,"Guided tour   F1",edit?TOUR:0,false);
 }

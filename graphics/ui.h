@@ -22,4 +22,6 @@ void ui_image(unsigned texture, float x, float y, float w, float h);
 typedef enum { UI_SANS, UI_BOLD, UI_MONO, UI_MONO_BOLD } UiFont;
 float ui_measure(UiFont face, float size, const char *text);
 void ui_label(UiFont face, float x, float baseline, float size, unsigned rgba, const char *text);
+// Large bold headings may use a pre-rendered mask. The ordinary atlas is the fallback.
+void ui_heading(float x, float baseline, float size, unsigned rgba, const char *text);
 void ui_triangle(float x0, float y0, float x1, float y1, float x2, float y2, unsigned rgba);

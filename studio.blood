@@ -204,7 +204,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     if hub { j.settings.open=false }
     if player {
         if !project_play(mut p,mut j) { return 1 }
-    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second,world)!=0 || !studio_labels(p) { return 1 }
+    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second,world,if hidden || failed { 0i32 } else { 1i32 })!=0 || !studio_labels(p) { return 1 }
     if failed { notify_studio("Open failed. Check project files and engine versions in the terminal.") }
     let prof=engine.profiler(256,if o.cap==30 { 35000000u64 } else { 18500000u64 })
     if o.studio_test {

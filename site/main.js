@@ -44,12 +44,16 @@ viewer.onclick = event => {
 
 const views = {
   workbench: [$('#ui').alt, $('#workbench .caption').textContent],
+  grid: ['An empty Workbench scene with a metre grid, coloured axes and the Shapes tray.',
+         'Drag your first shape onto the grid. Each square measures one metre.'],
   blockout: ['Switchyard, a 32-piece graybox with steps, columns, a ramp and a tray of shapes.',
-             'Switchyard uses five shapes. Select the first cube and press F7 to get this wide view.'],
-  hub: ['The Parallax Project Hub with the local library, guided tour, agent setup and optional samples.',
-        'Name a project to start with an empty grid. The tour and agent setup are built in.'],
+             'Switchyard uses all five starter shapes. Select the first cube and press F7 for this wide view.'],
   approach: ['Site check outlines the boathouse and the entrance blocked by the chandlery.',
-             'The boathouse sits on dry ground, but building #4 blocks its approach. Press I to check a site.'],
+             'Building #4 blocks the boathouse entrance. Press I to check the ground and approach.'],
+  hub: ['The Project Hub with a local project library, agent setup, samples and Settings.',
+        'Search for a project with Ctrl+K. Use Settings to change the camera, startup screen or theme.'],
+  welcome: ['The Parallax welcome screen with shortcuts to create a project, open one or take a tour.',
+            'Press Enter to open the Project Hub or F1 for a guided tour of its controls.'],
   'agent-saved': ['Saved lookout in the Workbench agent review panel.', 'The saved scene before the edit.'],
   'agent-proposed': ['The proposed lookout stands taller in the same scene.', 'The proposed scene with the taller lookout.'],
   'agent-difference': ['The agent review panel highlights the changed pixels in orange.',
@@ -80,6 +84,7 @@ for (const gallery of document.querySelectorAll('[data-gallery]')) {
   const current = () => options.find(b => b.getAttribute('aria-pressed') === 'true');
   const preview = () => {
     $('#description').textContent = current().textContent + ' / ' + (theme === 'ink' ? 'Ink' : 'Proof');
+    $('#viewer-caption').textContent = caption.textContent;
     large.classList.remove('zoomed');
     large.setAttribute('aria-pressed', 'false');
     large.src = shot.src;
@@ -93,20 +98,34 @@ for (const gallery of document.querySelectorAll('[data-gallery]')) {
     caption.textContent = views[key][1];
     const download = $('.download', gallery);
     if (download) {
-      const project = key === 'blockout' ? 'Switchyard' : 'Northpoint';
-      download.href = 'media/' + project + '.zip';
-      $('b', download).textContent = project + ' project';
+      const project = button.dataset.project;
+      download.hidden = !project;
+      $('.guide-link', gallery).hidden = Boolean(project);
+      if (project) {
+        download.href = 'media/' + project + '.zip';
+        $('b', download).textContent = project + ' project';
+      }
     }
   }
   galleries.push(() => select(current()));
-  function navigate(event, expanded) {
-    const dir = {'ArrowLeft': -1, 'ArrowRight': 1}[event.key];
-    if (!dir || (expanded && large.classList.contains('zoomed'))) return;
-    event.preventDefault();
-    const next = options[(options.indexOf(current()) + dir + options.length) % options.length];
+  function move(key, expanded) {
+    const index = options.indexOf(current());
+    const target = {
+      ArrowLeft: (index + options.length - 1) % options.length,
+      ArrowRight: (index + 1) % options.length,
+      Home: 0,
+      End: options.length - 1
+    }[key];
+    const next = options[target];
     select(next);
     if (expanded) preview();
     else next.focus();
+  }
+  function navigate(event, expanded) {
+    if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return;
+    if (expanded && large.classList.contains('zoomed')) return;
+    event.preventDefault();
+    move(event.key, expanded);
   }
   options.forEach(button => {
     button.onclick = () => select(button);
@@ -115,6 +134,8 @@ for (const gallery of document.querySelectorAll('[data-gallery]')) {
   $('.screen', gallery).onclick = $('.expand', gallery).onclick = () => {
     activePreview = preview;
     preview();
+    $('#previous-view').onclick = () => move('ArrowLeft', true);
+    $('#next-view').onclick = () => move('ArrowRight', true);
     viewer.onkeydown = event => navigate(event, true);
     viewer.showModal();
   };

@@ -4,7 +4,7 @@ Parallax is available as a source build for Linux x86-64. The [native editor](ST
 
 ## First priority · Editor usability
 
-**Available now.** The Hub and Scene Workbench offer Ink and Proof themes, an **F1** tour and **F2** agent setup. The grid starts with five reusable models. Dragging one into the viewport creates a single undoable edit. **F4** compares a proposal against the saved scene.
+**Available now.** Welcome leads to the Hub. **Ctrl+K** finds actions and projects. **F1** highlights five Hub controls and six Workbench areas. **Settings** includes the Ink and Proof themes, camera controls, startup preferences, About and signed local updates. **F2** opens agent setup. The grid starts with five reusable models. Dragging one into the viewport creates a single undoable edit. **F4** compares a proposal against the saved scene.
 
 - Observe a first-time user create, save, reopen and play a level with and without an agent. Record where they pause, lose a selection or need help. Repeat after each interface revision.
 - Check both palettes on narrow and high-DPI windows, including keyboard-only navigation, canceled drags, imports and modal dialogs. Keep the selected object and scene history intact when changing appearance.
