@@ -9,9 +9,9 @@ Parallax in Blood is released under the [MIT license](LICENSE). The text below a
 - Blood 0.0.24 supplies the compiler, runtime and standard library. Compiler bundles keep its original archive, including `LICENSE`, `THIRD-PARTY-NOTICES.md` and `UNICODE-LICENSE.txt`. The Blood MIT notice follows below. For redistribution of an application review which runtime or standard-library components ship, and carry the additional notices from the pinned compiler as appropriate.
 - SDL3 (Simple DirectMedia Layer, zlib license) and the platform OpenGL implementation are system dependencies. This kit does not bundle their libraries. Consult their installed release notices before shipping copies. The [SDL license](https://github.com/libsdl-org/SDL/blob/main/LICENSE.txt) is maintained upstream.
 
-## Samples and website
+## Artwork, samples and website
 
-The showcase uses the original [Blood wordmark](https://github.com/anomalyco/blood/blob/v0.0.24/docs/assets/blood.svg), copyright © 2026 Anomaly. It appears on the home page and in the social preview. The [upstream MIT notice](https://parallax-in-blood.netlify.app/media/blood-LICENSE.txt) ships alongside the unchanged SVG. Parallax in Blood is an independent project.
+The [Blood wordmark](https://github.com/anomalyco/blood/blob/v0.0.24/docs/assets/blood.svg) is copyright © 2026 Anomaly and distributed under the [Blood MIT license](#blood-0024) reproduced below. The Hub and editor use a 306 × 87 pixel rasterization embedded in [graphics/blood_mark.h](graphics/blood_mark.h), produced with `rsvg-convert -w 306`. The website distributes the unchanged SVG alongside the [upstream notice](https://parallax-in-blood.netlify.app/media/blood-LICENSE.txt). Parallax in Blood is an independent project.
 
 All three example models in this distribution are procedural Parallax Forge assets, licensed under MIT with the source. To regenerate in a fresh empty directory, run these commands from the project root after `make all`.
 
@@ -22,7 +22,7 @@ mkdir -p bin/rebuilt
 ./bin/forge bin/rebuilt/rowboat.glb --kind rowboat --seed 42
 ```
 
-Tempest generates six models on project creation. The project includes original gameplay footage, captures and synthesized game effects. Website fonts are [DM Sans](https://github.com/google/fonts/tree/main/ofl/dmsans) and [Instrument Serif](https://github.com/google/fonts/tree/main/ofl/instrumentserif), with the SIL Open Font License texts alongside them in the website directory. The static site is separate from player exports and the engine source kit.
+The [grid generator](tools/grid_primitives.py) creates five original primitive GLBs for blank construction projects. These starter assets use the same MIT license as Parallax. Tempest generates six models on project creation. The project includes original gameplay footage, captures and synthesized game effects. Website fonts are [DM Sans](https://github.com/google/fonts/tree/main/ofl/dmsans) and [Instrument Serif](https://github.com/google/fonts/tree/main/ofl/instrumentserif), with the SIL Open Font License texts alongside them in the website directory. The static site is separate from player exports and the engine source kit.
 
 Review the rights to any assets you import before distributing your own project. Exported players inventory actual files in `REVIEW.json`.
 

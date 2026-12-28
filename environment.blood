@@ -13,7 +13,8 @@ priv fn environment_fields(text:str) -> Option<(i32,i32,i32)> {
         while doc.next_field()? is .Some(field) {
             if field.key_eq("world") {
                 let name=field.value.as_str()?
-                if name=="rime" { world=surface.RIME }
+                if name=="grid" { world=surface.GRID }
+                else if name=="rime" { world=surface.RIME }
                 else if name=="ember" { world=surface.EMBER }
                 else if name!="aster" { return .None }
             } else if field.key_eq("play") {
@@ -28,6 +29,7 @@ priv fn environment_fields(text:str) -> Option<(i32,i32,i32)> {
                 else if name!="classic" { return .None }
             }
         }
+        if world==surface.GRID && play!=0 { return .None }
         .Some((world,look,play))
     } catch {
         std.json.Bad { .. } => .None
@@ -50,6 +52,7 @@ priv fn review_camera(mut j:Journey,shot:i32,id:i32) -> bool {
         j.editor.scene.selected=found.to_u64()
         focus_prop(mut j)
     }
+    if j.islands.stream.active==surface.GRID && shot!=0 { frame_grid(mut j,shot); return true }
     if shot==4 {
         j.pilot=flight_start(j.heights,j.islands.stream.active)
         j.transit=surface.idle()

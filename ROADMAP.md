@@ -1,6 +1,16 @@
 # Parallax roadmap
 
-The current release is a source build for Linux x86-64. You can create an island project, fly through it, review an agent’s proposal, run a playtest and export a native player. [Tempest](TEMPEST.md) ties these pieces together in one short rescue. The goals below describe future work. Each has a playable or measurable check for completion.
+Parallax is available as a source build for Linux x86-64. The [native editor](STUDIO.md) opens an empty construction grid when you create a project by name. Place shapes, inspect a site, play the scene, review an [agent proposal](tools/MCP.md) and export a native player. Landscapes and sample games are optional starting points.
+
+## First priority · Editor usability
+
+**Available now.** The Hub and Scene Workbench offer Ink and Proof themes, an **F1** tour and **F2** agent setup. The grid starts with five reusable models. Dragging one into the viewport creates a single undoable edit. **F4** compares a proposal against the saved scene.
+
+- Observe a first-time user create, save, reopen and play a level with and without an agent. Record where they pause, lose a selection or need help. Repeat after each interface revision.
+- Check both palettes on narrow and high-DPI windows, including keyboard-only navigation, canceled drags, imports and modal dialogs. Keep the selected object and scene history intact when changing appearance.
+- Expand the current floor-based placement tools. Test vertical placement, stacking and slope-aware collision against picking, site reports, undo and exported play. The current ramp has a box collider.
+
+The longer-term engineering goals below each have a playable or measurable check for completion.
 
 ## 1. Frame pacing and moving objects
 
@@ -26,7 +36,7 @@ The [clip player](ANIMATION.md) animates Mara’s rigid joints. The GLB importer
 - Test interrupted writes, concurrent proposals and stale approvals on each supported filesystem. Keep unsupported operations explicit until equivalent safeguards exist.
 - Run a clean-machine install and a full mission from the distributed player. Publish the corresponding source revision, notices and checksums with any future binary release.
 
-## 4. A longer Tempest adventure
+## 4. Sample game testing
 
 Today the player meets Mara, collects two parts, repairs a lens and guides the trawlers home. Standalone players can save and restore an exact scene’s objectives, inventory and timer above the harbor.
 

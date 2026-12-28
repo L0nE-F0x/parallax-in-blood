@@ -1,7 +1,7 @@
 namespace parallax
 
 extern service Desktop {
-    fn studio(kind:i32, title:[u8], root:[u8], a:[u8], b:[u8]) -> i32 = "px_studio"
+    fn studio(kind:i32, title:[u8], root:[u8], a:[u8], b:[u8], world:i32) -> i32 = "px_studio"
     fn entities(pairs:[i32],materials:[i32]) -> i32 = "px_entities"
     fn game_hud(title:[u8],info:[i32],target:[f32]) -> i32 = "px_game_hud"
     fn cut() = "px_cut"
@@ -442,13 +442,15 @@ priv fn draw_timed(mut j: Journey, net: Network, mut prof: engine.Profiler) -> b
             }
         }
         if front>0.0 {
-            let aspect=Desktop.aspect()
-            let (base_tiles,canopy)=surface.tiles_with_canopy(j.terrain,p,aspect,j.islands.stream.active)
-            tiles=move base_tiles
-            primary=tiles.len().to_i32()
-            secondary=other_coasts(j,p,aspect,mut tiles)
-            canopy_count=(canopy.len()/4).to_i32()
-            tiles.append_copy(canopy)
+            if j.islands.stream.active!=surface.GRID {
+                let aspect=Desktop.aspect()
+                let (base_tiles,canopy)=surface.tiles_with_canopy(j.terrain,p,aspect,j.islands.stream.active)
+                tiles=move base_tiles
+                primary=tiles.len().to_i32()
+                secondary=other_coasts(j,p,aspect,mut tiles)
+                canopy_count=(canopy.len()/4).to_i32()
+                tiles.append_copy(canopy)
+            }
             extra=prop_frame(j)
             motion=surface.crate_frame(j.debris)
             groups[0]=(motion.len()/16).to_i32()
@@ -488,7 +490,7 @@ priv fn draw_timed(mut j: Journey, net: Network, mut prof: engine.Profiler) -> b
     }
     let e=j.editor.scene.clone()
     let prop=e.items[e.selected]
-    let prop_y=if j.view==COAST { base(prop,j.heights).round().to_i32() } else { 0i32 }
+    let prop_y=if j.view==COAST { placement_floor(j,prop).round().to_i32() } else { 0i32 }
     let config=[j.view,flags,count,j.settings.exposure,j.settings.sun,j.settings.cover,
                 e.selected.to_i32(),e.count.to_i32(),prop.height,prop.yaw,j.editor.status,j.editor.revision,model_mask(e),
                 groups[0],groups[1],groups[2],groups[3],groups[4],groups[5],j.landing.state,j.landing.x,j.landing.z,

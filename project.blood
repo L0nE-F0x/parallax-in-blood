@@ -42,9 +42,20 @@ priv struct PlayState {
     effects_only: bool
 }
 
+// GLBs are normalized to unit height by the importer. Restore the native
+// size of starter blocks on creation only. Saved heights remain authoritative.
+priv fn block_height(path:str) -> i32 {
+    if path=="models/wall.glb" { return 2 }
+    if path=="models/pillar.glb" { return 3 }
+    1
+}
+
 pub fn project_begin(mut p:Project,mut j:Journey) {
     j.editor.project=true
     j.editor.slots=p.slots
+    if j.islands.stream.active==surface.GRID {
+        for slot in 0i32..p.slots { j.editor.initial_height[slot.to_u64()]=block_height(project_asset_path(p,slot)) }
+    }
     j.settings.open=true
     p.saved=edit_state(j)
 }
@@ -122,9 +133,31 @@ pub fn project_pick(mut j:Journey,screen_x:f64,screen_y:f64) -> bool {
     project_select(mut j,hit.solid_index)
 }
 
+priv fn project_item(j:Journey,slot:i32) -> Option<Placement> {
+    if !j.settings.open || j.view!=COAST || slot<0 || slot>=j.editor.slots || slot>=MAX_SLOTS { return .None }
+    if j.islands.stream.active==surface.GRID {
+        return .Some(Placement { x:0,z:0,slot,height:j.editor.initial_height[slot.to_u64()] })
+    }
+    .Some(Placement { slot, height:if slot==0 { 30i32 } else { 12i32 } })
+}
+
 pub fn project_add(mut j:Journey,slot:i32) -> bool {
-    if !j.settings.open || j.view!=COAST || slot<0 || slot>=j.editor.slots || slot>=MAX_SLOTS { return false }
-    place_near_selection(mut j,Placement { slot, height:if slot==0 { 30i32 } else { 12i32 } })
+    let item=project_item(j,slot) ?? return false
+    place_near_selection(mut j,item)
+}
+
+// Resolve a palette drop in world space on release. One successful drop
+// owns one stable identity and one undo step. Misses preserve the camera.
+pub fn project_drop(mut j:Journey,slot:i32,screen_x:f64,screen_y:f64) -> bool {
+    let item=project_item(j,slot) ?? return false
+    if !screen_x.is_finite() || !screen_y.is_finite() || screen_y.abs()>1.0 ||
+       surface.moving(j.transit) || j.passage.direction!=0 { return false }
+    let (dx,dy,dz)=pointer_direction(j.pilot,screen_x,screen_y)
+    let .Some(hit)=surface.raycast_terrain_accel(j.terrain,j.heights,j.pilot.x,j.pilot.y,j.pilot.z,dx,dy,dz,3000.0)
+        else { j.editor.status=4; return false }
+    item.x=hit.x.round().to_i32()
+    item.z=hit.z.round().to_i32()
+    set_placement(mut j,item,true)
 }
 
 // Enclose the rotated collision box in a disk. Height alone is misleading
@@ -141,13 +174,15 @@ priv fn place_near_selection(mut j:Journey,item:Placement) -> bool {
     if !space_available(mut j.editor) { return false }
     // Find a free, dry site near the selected placement. Use the same
     // deterministic anchor as the Harbor camera for a new or emptied scene.
-    let anchor=j.editor.scene.items[j.editor.scene.selected]
+    let grid=j.islands.stream.active==surface.GRID
+    let anchor=if grid && j.editor.scene.count==0 { item } else { j.editor.scene.items[j.editor.scene.selected] }
     let radius=placement_radius(j.editor,item)
     let gaps=[0i32;128]
     for i in 0u64..j.editor.scene.count {
         gaps[i]=(placement_radius(j.editor,j.editor.scene.items[i])+radius).ceil().to_i32()
     }
-    let spacing=std.num.max(18i32,gaps[j.editor.scene.selected]+4)
+    let spacing=if grid { std.num.max(2i32,gaps[j.editor.scene.selected]) }
+                else { std.num.max(18i32,gaps[j.editor.scene.selected]+4) }
     for step in 0i32..129i32 {
         let distance=((step+7)/8)*spacing
         let dir=((step+7)%8).to_u64()
@@ -357,7 +392,8 @@ pub fn project_open(mut p:Project,mut j:Journey,root:str) -> bool needs { Deskto
     j.lantern=false
     project_begin(mut next,mut j)
     p=move next
-    focus_prop(mut j)
+    if j.islands.stream.active==surface.GRID { frame_grid(mut j,0) }
+    else { focus_prop(mut j) }
     true
 }
 
@@ -456,6 +492,7 @@ priv fn import_bytes(mut p:Project,mut j:Journey,slot:i32,leaf:str,bytes:Vec<u8>
         return false
     }
     Desktop.finish_assets(1)
+    if j.islands.stream.active==surface.GRID { j.editor.initial_height[index]=block_height(relative) }
     j.editor.radii[index]=editor.radii[index]
     j.editor.half_x[index]=editor.half_x[index]
     j.editor.half_z[index]=editor.half_z[index]

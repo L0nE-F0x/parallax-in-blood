@@ -144,3 +144,11 @@ vec3 localLight(vec3 surface,vec3 n) {
     }
     return sum;
 }
+
+// Pull the veil back as the camera climbs so that a kilometre-wide layout
+// stays readable in the same overview used for a single building.
+vec3 stageVeil(vec3 c,float distanceM,float eyeY) {
+    float scale=max(1.,(eyeY-1.)/16.);
+    float t=max(0.,distanceM/scale-15.)*.007;
+    return mix(c,vec3(.182,.195,.214),1.-exp(-t));
+}

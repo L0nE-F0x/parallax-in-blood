@@ -49,7 +49,7 @@ typedef struct {
     int mist;
     bool antialias, cinematic, in_studio, windowed, show_hud, replay, placing, focus_lost, incoming_valid;
     int editor[6], editor_xyz[3], rescue[13], telemetry[14];
-    bool game, has_telemetry;
+    bool game, has_telemetry, grid;
     int chart[7]; // state, pin X/Z, resident, requested, rows uploaded, depart
     GLuint island, incoming, trail;
     int destination, heading;
@@ -137,7 +137,7 @@ static GLuint program(const char *vertex, const char *fragment) {
     glAttachShader(id,fs);
     glDeleteShader(vs);
     glDeleteShader(fs);
-    if(!strcmp(fragment,"prop.frag") || !strcmp(fragment,"land.frag") || !strcmp(fragment,"landsea.frag")) {
+    if(!strcmp(fragment,"stage.frag") || !strcmp(fragment,"prop.frag") || !strcmp(fragment,"land.frag") || !strcmp(fragment,"landsea.frag")) {
         GLuint lights=shader("lighting.frag",GL_FRAGMENT_SHADER);
         if(!lights) { glDeleteProgram(id); return 0; }
         glAttachShader(id,lights);
@@ -499,6 +499,14 @@ int px_publish(int id) {
 }
 
 int px_world_init(int id,const float *heights,size_t n) {
+    if(id==LAND_GRID) {
+        if(!heights || n!=2049*2049) return failure("grid height field");
+        app.grid=true;
+        app.mist=0;
+        if(land_stage_init(program)<0 || prop_init(app.quality,program)<0)
+            return failure("grid initialization");
+        return 0;
+    }
     if(n && (n!=2049*2049 || !chart_band(&app.island,id,0,heights,n))) return failure("landing chart");
     if(sky_init(program)<0 || (n && (land_init(heights,n,program,app.cinematic && app.quality==2)<0 || prop_init(app.quality,program)<0))) return failure("scene initialization");
     if(n) {
@@ -679,7 +687,7 @@ static void draw_telemetry_card(Hud *c, int resident, int requested, int rows) {
     snprintf(buf, sizeof(buf), "Patches  %d total  %d near  %d canopy", t[10], t[11], t[12]);
     rgb(c, .56, .95, .89);
     text(c, x + 16, y + 164, 12.5, buf, false);
-    const char *names[] = {"Aster", "Rime", "Ember"};
+    const char *names[] = {"Aster", "Rime", "Ember", "Grid"};
     if (resident != requested) {
         snprintf(buf, sizeof(buf), "Stream   %s -> %s (%d%%)", names[resident], names[requested], 100 * rows / 2049);
     } else {
@@ -831,7 +839,7 @@ static void rescue_panel(Hud *c,unsigned flags,double width,double height){
 }
 
 static void draw_compass_box(Hud *c, double width, int resident, unsigned flags) {
-    const char *names[]={"Cape Aster","Rime Sound","Ember Cay"};
+    const char *names[]={"Cape Aster","Rime Sound","Ember Cay","Grid"};
     const char *compass[]={"N","NE","E","SE","S","SW","W","NW"};
     int octant=((app.heading+22)/45)%8;
     char bearing[32];
@@ -864,7 +872,7 @@ static void draw_compass_box(Hud *c, double width, int resident, unsigned flags)
 }
 
 static void format_subtitle(char *info, size_t cap, int view, unsigned flags, int resident, unsigned colonies) {
-    const char *types[]={"Temperate forest","Glacier fjords","Sandstone mesas"};
+    const char *types[]={"Temperate forest","Glacier fjords","Sandstone mesas","Drafting grid"};
     const char *detail[]={"","FOUR PLANETS   /   ONE MOON","OCEAN WORLD   /   CAPE ASTER BELOW",
         "GAS GIANT   /   ICE AND DUST RINGS","ROCKY MOON   /   ORBITS NERIS","SURVEY FORMATION",
         "INNER PLANET   /   BASALT","ICE WORLD   /   OUTER ORBIT",""};
@@ -910,8 +918,8 @@ static bool instruments(unsigned flags,unsigned colonies) {
     }
     ui_rect(65,58,12,12,6,c->ink);
     text(c,112,70,19,"P A R A L L A X",true);
-    const char *names[]={"Cape Aster","Rime Sound","Ember Cay"};
-    const char *types[]={"Temperate forest","Glacier fjords","Sandstone mesas"};
+    const char *names[]={"Cape Aster","Rime Sound","Ember Cay","Grid"};
+    const char *types[]={"Temperate forest","Glacier fjords","Sandstone mesas","Drafting grid"};
     int resident=app.chart[3],selected=app.chart[4];
     bool loading=resident!=selected;
     const char *titles[]={"Tidal","Helion","Neris","Vesper","Luma","Kite 01","Cinder","Frost",names[resident]};
@@ -1262,11 +1270,23 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             const float *extra,size_t nx,const int *tiles,size_t nt,
             const float *motion,size_t nm,const int *config,size_t nc,const int *status,size_t nh,const float *l,size_t nl,float time,float front) {
     Uint64 draw_start=app.present?SDL_GetTicksNS():0;
-    if(nc!=33 || (unsigned)config[22]>2 || (unsigned)config[23]>2 ||
-       (unsigned)config[6]>=PROP_LIMIT || (unsigned)config[7]>PROP_LIMIT || config[0]<0 || config[0]>8 || resize()<0) return -1;
+    if(!config || nc!=33) return -1;
+    if(app.grid) {
+        // The stage never accepts an island transfer, an orbital camera or a
+        // tile stream. Reject stale submissions before starting a GPU query.
+        if(config[22]!=LAND_GRID || config[23]!=LAND_GRID || config[0]!=8 ||
+           config[19] || (config[1]&128) || front!=1.f || !data || n!=5 ||
+           !extra || nx<16 || nx%16 || nx>(PROP_LIMIT+1)*16 ||
+           nt || config[26]!=-1 || config[27] || config[28] || config[29]) return -1;
+    } else if((unsigned)config[22]>2 || (unsigned)config[23]>2) return -1;
+    if((unsigned)config[6]>=PROP_LIMIT || (unsigned)config[7]>PROP_LIMIT || config[0]<0 || config[0]>8 || resize()<0) return -1;
     if((nh!=0 && nh!=sizeof(app.rescue)/sizeof(app.rescue[0])) || nl%4 || nl>12) return -1;
-    storm_upload(app.storm,time,app.safe_fx,app.village);
-    prop_lights(l,nl,time);
+    bool render_world=studio_needs_world();
+    if(render_world) {
+        if(app.grid) storm_upload(0.f,time,1,0);
+        else storm_upload(app.storm,time,app.safe_fx,app.village);
+        prop_lights(l,nl,time);
+    }
     app.game=nh!=0;
     if(memcmp(app.chart,config+19,sizeof(app.chart))) {
         memcpy(app.chart,config+19,sizeof(app.chart));
@@ -1313,9 +1333,19 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     }
     bool timing_gpu=!app.gpu_q_pending[qslot];
     if(timing_gpu) glBeginQuery(GL_TIME_ELAPSED,app.gpu_queries[qslot]);
+    if(!render_world) {
+        // The welcome page covers the whole window. Drop old samples before
+        // reopening the live preview and keep UI timing and swaps intact.
+        history_begin(false,data,time);
+        passes_begin(app.passes,false);
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        glClear(GL_COLOR_BUFFER_BIT);
+        goto overlays;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER,app.framebuffer);
     glViewport(0,0,app.rw,app.rh);
     bool passage=app.view==8 && (flags&128);
+    if(app.grid && land_stage_proof(studio_proof())) px_cut();
     history_begin(app.view==8 && n>=5 && front>=1.f && !(flags&(128|16)),data,time);
     if(passage || (app.view==2 && app.hdr_view==8)) app.changed=0;
     else if ((app.windowed || app.replay) && app.hdr_view>=0 && app.hdr_view!=app.view) {
@@ -1399,6 +1429,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     glUniform1i(app.finish_loc.overlay,(flags&1)!=0);
     triangle(app.finish);
     passes_end(app.passes,P_FINISH);
+overlays:
     if(studio_active()) {
         if(app.view!=8 || n<5 || !studio_draw(app.width,app.height,config,app.telemetry,data))
             return failure("workbench pass");

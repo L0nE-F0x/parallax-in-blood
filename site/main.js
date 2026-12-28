@@ -44,8 +44,10 @@ viewer.onclick = event => {
 
 const views = {
   workbench: [$('#ui').alt, $('#workbench .caption').textContent],
-  hub: ['Project Hub with a library on the left and a live scene preview on the right.',
-        'Create a project, open a local folder or explore the built-in Harbor scene.'],
+  blockout: ['Switchyard, a 32-piece graybox with steps, columns, a ramp and a tray of shapes.',
+             'Switchyard uses five shapes. Select the first cube and press F7 to get this wide view.'],
+  hub: ['The Parallax Project Hub with the local library, guided tour, agent setup and optional samples.',
+        'Name a project to start with an empty grid. The tour and agent setup are built in.'],
   approach: ['Site check outlines the boathouse and the entrance blocked by the chandlery.',
              'The boathouse sits on dry ground, but building #4 blocks its approach. Press I to check a site.'],
   'agent-saved': ['Saved lookout in the Workbench agent review panel.', 'The saved scene before the edit.'],
@@ -54,13 +56,30 @@ const views = {
                        'The difference view highlights the taller lookout and its reflection. Press F4 to review a proposal.']
 };
 
+let theme = 'ink';
+const themes = [...document.querySelectorAll('[data-theme]')];
+const other = $('#toggle-theme');
+const galleries = [];
+let activePreview;
+function setTheme(key) {
+  theme = key;
+  document.documentElement.classList.toggle('proof', theme === 'proof');
+  document.querySelector('meta[name=theme-color]').content = theme === 'ink' ? '#0e0d0f' : '#f5f0e9';
+  themes.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.theme === key)));
+  other.textContent = theme === 'ink' ? 'View in Proof' : 'View in Ink';
+  galleries.forEach(refresh => refresh());
+  if (viewer.open) activePreview();
+}
+themes.forEach(button => button.onclick = () => setTheme(button.dataset.theme));
+other.onclick = () => setTheme(theme === 'ink' ? 'proof' : 'ink');
+
 for (const gallery of document.querySelectorAll('[data-gallery]')) {
   const options = Array.from(gallery.querySelectorAll('[data-view]'));
   const shot = $('.screen img', gallery);
   const caption = $('.caption', gallery);
   const current = () => options.find(b => b.getAttribute('aria-pressed') === 'true');
   const preview = () => {
-    $('#description').textContent = current().textContent + '   /   Parallax';
+    $('#description').textContent = current().textContent + ' / ' + (theme === 'ink' ? 'Ink' : 'Proof');
     large.classList.remove('zoomed');
     large.setAttribute('aria-pressed', 'false');
     large.src = shot.src;
@@ -69,9 +88,17 @@ for (const gallery of document.querySelectorAll('[data-gallery]')) {
   function select(button) {
     const key = button.dataset.view;
     options.forEach(b => b.setAttribute('aria-pressed', String(b === button)));
-    shot.src = 'media/' + key + '.webp';
-    [shot.alt, caption.textContent] = views[key];
+    shot.src = 'media/' + key + '-' + theme + '.webp';
+    shot.alt = (theme === 'ink' ? 'Ink. ' : 'Proof. ') + views[key][0];
+    caption.textContent = views[key][1];
+    const download = $('.download', gallery);
+    if (download) {
+      const project = key === 'blockout' ? 'Switchyard' : 'Northpoint';
+      download.href = 'media/' + project + '.zip';
+      $('b', download).textContent = project + ' project';
+    }
   }
+  galleries.push(() => select(current()));
   function navigate(event, expanded) {
     const dir = {'ArrowLeft': -1, 'ArrowRight': 1}[event.key];
     if (!dir || (expanded && large.classList.contains('zoomed'))) return;
@@ -86,6 +113,7 @@ for (const gallery of document.querySelectorAll('[data-gallery]')) {
     button.onkeydown = event => navigate(event, false);
   });
   $('.screen', gallery).onclick = $('.expand', gallery).onclick = () => {
+    activePreview = preview;
     preview();
     viewer.onkeydown = event => navigate(event, true);
     viewer.showModal();

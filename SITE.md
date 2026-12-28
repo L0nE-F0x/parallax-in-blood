@@ -1,6 +1,6 @@
 # Check a building and its approach
 
-In Studio edit mode, select a placement and click **Site check** in the inspector or press **I**. The check covers the model's ground footprint and an 8 m long, 2 m wide strip starting at the middle of its local +Z face. At zero yaw the strip extends toward increasing Z. At 90° it extends toward increasing X. A solid outline marks the footprint and a dashed outline marks the approach. The outlines follow sampled ground and remain visible through the model. The panel reports each area's lowest elevation, steepest grade and warnings. A # identifies the first blocking object by stable ID. Teal means clear and amber flags a warning.
+In Studio edit mode, select a placement and click **Site check** in the inspector or press **I**. The check covers the model's ground footprint and an 8 m long, 2 m wide strip starting at the middle of its local +Z face. At zero yaw the strip extends toward increasing Z. At 90° it extends toward increasing X. A solid outline marks the footprint and a dashed outline marks the approach. The outlines follow sampled ground and remain visible through the model. The panel reports each area's lowest elevation, steepest grade and warnings. A # identifies the first blocking object by stable ID. Read the status and blocker ID in the panel to distinguish a clear area from a warning in either theme.
 
 Rotate, move, resize, select another model or undo a change. The report updates after each edit and hides during a drag. Use **F8** for a plan view or **B** to focus. Press **I** again to dismiss.
 
@@ -11,6 +11,12 @@ For a repeatable capture of the third building in a fresh Rime Sound Tempest pro
 ```sh
 ./bin/parallax --project projects/stormlab --site-check --shot hero --focus-id 3 --quality high --safe-fx --size 1600x900 --capture bin/site.png
 ```
+
+## Inspect the construction grid
+
+In a new grid project, click **Cube**, then press **I**. With no other objects, the footprint and approach are clear. The flat floor is 1 m above Y = 0 and the grade is zero. Place a wall in front of the cube, select the cube again and check its approach for the wall's ID.
+
+To sample the same plane without a window, run `./bin/survey --sites grid 0 0 1` after building Survey. This samples surface elevations around the origin. Use `--audit-site` with the saved scene and its model files to include obstacles.
 
 ## Reproduce a blocked entrance
 
@@ -33,11 +39,11 @@ done
 
 Both scenes put an 8 m lookout on Rime Sound above 3.95 m of elevation. In the first result the footprint passes but `approach.blocker` is 2. The second moves that obstacle 10 m west. Both areas should now report `clear: true`.
 
-The arguments are world (`aster`, `rime`, `ember`), stable placement ID, approach length (1–48), full width (1–20), a version 4 scene and one to eight GLBs **in model slot order**. Use whole metres. Supply the files from `parallax.json` in the order `model`, `second`, `asset2` through `asset7` as present. Survey decodes each GLB with the same normalized vertex layout as Studio. Scene size is limited to 16 KiB and each GLB to 128 MiB. An invalid scene, missing ID, unsupported model or invalid dimensions give a nonzero exit. A blocked site returns valid JSON and exits successfully.
+The arguments are world (`grid`, `aster`, `rime`, `ember`), stable placement ID, approach length (1–48), full width (1–20), a version 4 scene and one to eight GLBs **in model slot order**. Use whole metres. Supply the files from `parallax.json` in the order `model`, `second`, `asset2` through `asset7` as present. Survey decodes each GLB with the same normalized vertex layout as Studio. Scene size is limited to 16 KiB and each GLB to 128 MiB. An invalid scene, missing ID, unsupported model or invalid dimensions give a nonzero exit. A blocked site returns valid JSON and exits successfully.
 
 ## Check a proposal before handing it to a reviewer
 
-The [project MCP server](tools/MCP.md) supports this check even in proposal-only mode. Create a fresh Rime Harbor project called `fjord`, inspect it, then call `project_audit_site` with the revision and next placement ID from `project_inspect`. On a fresh Harbor project the next ID is 3.
+The [project MCP server](tools/MCP.md) supports this check even in proposal-only mode. Use Studio or a trusted project server to create a fresh Rime Harbor project called `fjord`, inspect it, then call `project_audit_site` with the revision and next placement ID from `project_inspect`. On a fresh Harbor project the next ID is 3.
 
 ```json
 {
@@ -67,6 +73,6 @@ Survey clips the actual 2 m terrain triangles against each rotated rectangle. On
 
 ## Reuse the Blood query
 
-Call `surface.audit_site(heights, site, others, length, width)` with a `surface.island_map` grid and dimensions in metres. Use `surface.Site { id, x, z, half_x, half_z, yaw }` with yaw in **radians**. Each ID must be unique and positive. Exclude the selected site from the vector of at most 127 other boxes. Both the footprint and corridor must fit inside the ±2048 m island. Half-extents start at 0.001 m and are capped at 100 m for the selected placement and 4096 m for peers. Invalid sizes, nonfinite inputs in the queried region and unsupported bounds return `.None`. On success, read `SiteAudit.footprint` and `SiteAudit.approach` as `SiteArea` values.
+Call `surface.audit_site(heights, site, others, length, width)` with heights from `surface.grid_map()` or `surface.island_map` and dimensions in metres. Use `surface.Site { id, x, z, half_x, half_z, yaw }` with yaw in **radians**. Each ID must be unique and positive. Exclude the selected site from the vector of at most 127 other boxes. Both the footprint and corridor must fit inside the ±2048 m height field. Half-extents start at 0.001 m and are capped at 100 m for the selected placement and 4096 m for peers. Invalid sizes, nonfinite inputs in the queried region and unsupported bounds return `.None`. On success, read `SiteAudit.footprint` and `SiteAudit.approach` as `SiteArea` values.
 
 Run `blood test surface survey` to exercise geometry and parsing, then `python3 -I -B tools/test_project_mcp.py -v` after building Survey for the real stdio workflow.

@@ -41,6 +41,7 @@ pub struct Editor {
     project: bool = false
     slots: i32 = 2
     status: i32 = 0
+    initial_height: [i32;8] = [1i32;8]
     radii: [f64;8] = [0.393,0.48,0.48,0.48,0.48,0.48,0.48,0.48]
     half_x: [f64;8] = [0.0;8]
     half_z: [f64;8] = [0.0;8]
@@ -156,6 +157,13 @@ priv fn base(p: Placement, h: Vec<f32>) -> f64 {
     surface.height(h,p.x.to_f64(),p.z.to_f64())-p.height.to_f64()*0.042
 }
 
+// Coastal props sink slightly into uneven terrain. Grid pieces share a
+// precise base plane across drawing, selection, shadow fitting and contact.
+priv fn placement_floor(j:Journey,p:Placement) -> f64 {
+    if j.islands.stream.active==surface.GRID { return surface.GRID_Y }
+    base(p,j.heights)
+}
+
 pub fn attach_props(mut j: Journey) {
     surface.clear_obstacles(mut j.pilot)
     for i in 0u64..j.editor.scene.count {
@@ -164,7 +172,7 @@ pub fn attach_props(mut j: Journey) {
         let slot=p.slot.to_u64()
         let x=p.x.to_f64()
         let z=p.z.to_f64()
-        let top=base(p,j.heights)+scale
+        let top=placement_floor(j,p)+scale
         if j.editor.half_x[slot]>0.0 && j.editor.half_z[slot]>0.0 {
             surface.box_obstacle(mut j.pilot,x,z,j.editor.half_x[slot]*scale,j.editor.half_z[slot]*scale,p.yaw.to_f64()*std.f64.PI/180.0,top)
         } else { surface.obstacle(mut j.pilot,x,z,j.editor.radii[slot]*scale,top) }
@@ -174,16 +182,84 @@ pub fn attach_props(mut j: Journey) {
 
 pub fn prop_frame(j: Journey) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity((j.editor.scene.count+1)*16)
-    shadow_projection(mut out,j.editor.scene,j.heights,j.settings.sun)
+    shadow_projection(mut out,j.editor.scene,j,j.settings.sun)
     for i in 0u64..j.editor.scene.count {
         let p=j.editor.scene.items[i]
-        let m=engine.trs_y(p.x.to_f32(),base(p,j.heights).to_f32(),p.z.to_f32(),p.yaw.to_f64()*std.f64.PI/180.0,p.height.to_f32())
+        let m=engine.trs_y(p.x.to_f32(),placement_floor(j,p).to_f32(),p.z.to_f32(),p.yaw.to_f64()*std.f64.PI/180.0,p.height.to_f32())
         for v in m { out.push(v) }
     }
     out
 }
 
+priv fn grid_camera(x:f64,z:f64,target:f64,radius:f64) -> surface.Pilot {
+    let yaw:f64= -0.63
+    let px=std.num.clamp(x-radius*yaw.sin(),-1969.0,1969.0)
+    let pz=std.num.clamp(z+radius*yaw.cos(),-1969.0,1969.0)
+    let elevation=radius*0.60
+    let span=((x-px)*(x-px)+(z-pz)*(z-pz)).sqrt()
+    let eye=surface.start([])
+    eye.x=px
+    eye.y=target+elevation
+    eye.z=pz
+    eye.yaw=std.f64.atan2(x-px,pz-z)
+    eye.pitch=std.f64.atan2(-elevation,span)
+    eye
+}
+
+// Camera distances are derived from collision extents, including wide slabs.
+// Empty scenes never use the placeholder lighthouse coordinates.
+priv fn frame_grid(mut j:Journey,shot:i32) {
+    let x=0.0
+    let z=0.0
+    let target=surface.GRID_Y
+    let r:f64=11.0
+    // Vista (4) keeps the empty grid's fixed pose for before/after pixel
+    // comparisons. Opening a scene (0) and framing a selection still adapt.
+    if shot==0 && j.editor.scene.count>1 {
+        // On reopen, frame the authored cluster instead of just its first
+        // model. The selection stays unchanged until the user picks a prop.
+        let lo_x=1e10
+        let hi_x= -1e10
+        let lo_z=1e10
+        let hi_z= -1e10
+        let height=0.0
+        for i in 0u64..j.editor.scene.count {
+            let p=j.editor.scene.items[i]
+            let extent=placement_radius(j.editor,p)
+            lo_x=std.num.min(lo_x,p.x.to_f64()-extent)
+            hi_x=std.num.max(hi_x,p.x.to_f64()+extent)
+            lo_z=std.num.min(lo_z,p.z.to_f64()-extent)
+            hi_z=std.num.max(hi_z,p.z.to_f64()+extent)
+            height=std.num.max(height,p.height.to_f64())
+        }
+        x=(lo_x+hi_x)*0.5
+        z=(lo_z+hi_z)*0.5
+        target+=height*0.5
+        let dx=hi_x-lo_x
+        let dz=hi_z-lo_z
+        r=std.num.clamp((dx*dx+dz*dz+height*height).sqrt(),6.0,1800.0)
+    } else if shot!=4 && j.editor.scene.count>0 {
+        let p=j.editor.scene.items[j.editor.scene.selected]
+        x=p.x.to_f64()
+        z=p.z.to_f64()
+        target+=p.height.to_f64()*0.5
+        r=std.num.max(4.5,std.num.max(2.5*p.height.to_f64(),2.7*placement_radius(j.editor,p)))
+    }
+    if shot==2 { r*=2.4f64 }
+    j.pilot=if shot==3 {
+        let eye=surface.start([])
+        eye.x=x
+        eye.y=target+1.5*r
+        eye.z=z+0.05*r
+        eye.pitch=std.f64.atan2(-1.5,0.05)
+        eye
+    } else { grid_camera(x,z,target,r) }
+    j.transit=surface.idle()
+    attach_props(mut j)
+}
+
 pub fn focus_prop(mut j: Journey) {
+    if j.islands.stream.active==surface.GRID { frame_grid(mut j,1); return }
     let p=j.editor.scene.items[j.editor.scene.selected]
     let height=p.height.to_f64()
     j.pilot=surface.start(j.heights)
@@ -418,7 +494,7 @@ priv fn write_atomic(path: str, data: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn file_command(mut j: Journey, key: i32) needs { Desktop, std.sys.Fs, std.sys.Stdio } {
-    if j.editor.project { return }
+    if j.editor.project || j.islands.stream.active==surface.GRID { return }
     j.editor.status=7
     let dir=bin_dir() ?? return
     let slot=["coast","rime","ember"][j.islands.stream.active.to_u64()]
@@ -497,7 +573,7 @@ priv fn load_world(mut j: Journey, o: Options) -> bool needs { std.sys.Fs, Deskt
 
 // Orthographic light camera shared by every receiver. Center the depth map
 // on authored geometry, independent of the player's movement.
-priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, heights: Vec<f32>, sun: i32) {
+priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, j: Journey, sun: i32) {
     let a=0.247
     let u0=sun.to_f64()*0.1
     let b=0.025+0.30*u0+1.40*u0*u0*u0
@@ -509,7 +585,7 @@ priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, heights: Vec<f32>, s
     for i in 0u64..scene.count {
         let p=scene.items[i]
         x+=p.x.to_f64()
-        y+=base(p,heights)+0.5*p.height.to_f64()
+        y+=placement_floor(j,p)+0.5*p.height.to_f64()
         z+=p.z.to_f64()
     }
     let divisor=std.num.max(1u64,scene.count).to_f64()
@@ -520,9 +596,12 @@ priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, heights: Vec<f32>, s
     for i in 0u64..scene.count {
         let p=scene.items[i]
         let dx=p.x.to_f64()-x
-        let dy=base(p,heights)-y
+        let dy=placement_floor(j,p)-y
         let dz=p.z.to_f64()-z
-        span=std.num.max(span,(dx*dx+dy*dy+dz*dz).sqrt()+p.height.to_f64()*1.5)
+        let margin=if j.islands.stream.active==surface.GRID {
+            placement_radius(j.editor,p)+p.height.to_f64()
+        } else { p.height.to_f64()*1.5 }
+        span=std.num.max(span,(dx*dx+dy*dy+dz*dz).sqrt()+margin)
     }
     let near=span*6.0
     let u=[1.0/(r*span),0.0,a/(r*span)]

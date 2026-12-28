@@ -4,27 +4,27 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Parallax in Blood — Open-source 3D game engine and editor</title>
-<meta name="description" content="Meet Parallax, an open-source 3D game engine built in Blood. Explore the native editor, playtest a scene and review proposals from MCP agents.">
-<meta name="theme-color" content="#090d12">
+<meta name="description" content="Build a 3D game in Blood. Try the Ink and Proof editor themes, block out a level on an empty grid and review proposed changes from local MCP agents.">
+<meta name="theme-color" content="#0e0d0f">
 <link rel="canonical" href="https://parallax-in-blood.netlify.app/">
 <meta property="og:site_name" content="Parallax in Blood">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://parallax-in-blood.netlify.app/">
 <meta property="og:title" content="Parallax — Open-source 3D game engine and editor">
 <meta property="og:description" content="Build, playtest and export from a native editor built in Blood. Work solo or review changes from your coding agents.">
-<meta property="og:image" content="https://parallax-in-blood.netlify.app/media/social.jpg">
+<meta property="og:image" content="https://parallax-in-blood.netlify.app/media/parallax-studio.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="The Parallax editor with a lighthouse selected in the 3D viewport, a scene tree and a live inspector.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Parallax in Blood — 3D game engine and editor">
 <meta name="twitter:description" content="Build and playtest in a native open-source editor. Review changes from MCP agents and export a standalone game.">
-<meta name="twitter:image" content="https://parallax-in-blood.netlify.app/media/social.jpg">
-<meta name="twitter:image:alt" content="Parallax Scene Workbench editing a coastal scene on Linux">
+<meta name="twitter:image" content="https://parallax-in-blood.netlify.app/media/parallax-studio.jpg">
+<meta name="twitter:image:alt" content="The Parallax editor in Ink, editing a lighthouse on Linux">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/dm-sans.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="fonts/instrument-italic.ttf" as="font" type="font/ttf" crossorigin>
-<link rel="preload" href="media/workbench.webp" as="image">
+<link rel="preload" href="media/workbench-ink.webp" as="image">
 <link rel="stylesheet" href="main.css">
 <script defer src="main.js"></script>
 </head>
@@ -37,6 +37,7 @@
 <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="7" y="7" width="14" height="14" rx="2"/><path d="M3 15V5a2 2 0 0 1 2-2h10"/></symbol>
 <symbol id="expand-icon" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></symbol>
 <symbol id="box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 20V12L3 7m9 5 9-5"/></symbol>
+<symbol id="blocks" viewBox="0 0 24 24"><path d="M2 21V9h6v12m0 0V3h7v18m0 0v-8h7v8H2"/></symbol>
 <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
 <symbol id="site" viewBox="0 0 24 24"><path d="M2 18 10 5l5 8 3-5 5 10zM7 10l3 2 3-2"/></symbol>
 <symbol id="merge" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 7.5v9M18 7.5v1q0 5-5 5H9q-3 0-3 3"/></symbol>
@@ -67,39 +68,43 @@
    <div class="toolbar">
     <div class="choices" role="group" aria-label="Explore the Parallax app">
      <button data-view="workbench" aria-pressed="true"><svg><use href="#box"/></svg>Workbench</button>
+     <button data-view="blockout" aria-pressed="false"><svg><use href="#blocks"/></svg>Blockout</button>
      <button data-view="hub" aria-pressed="false"><svg><use href="#grid"/></svg>Project Hub</button>
      <button data-view="approach" aria-pressed="false"><svg><use href="#site"/></svg>Site check</button>
-     <button data-view="agent-difference" aria-pressed="false"><svg><use href="#merge"/></svg>Agent review</button>
+    </div>
+    <div class="themes" role="group" aria-label="Editor theme">
+     <button data-theme="ink" aria-pressed="true">Ink</button>
+     <button data-theme="proof" aria-pressed="false">Proof</button>
     </div>
     <button class="expand" aria-label="Expand editor screenshot"><svg><use href="#expand-icon"/></svg></button>
    </div>
    <button class="screen" aria-label="View full-size editor screenshot">
-    <img src="media/workbench.webp" id="ui" alt="Parallax Workbench with the Northpoint lighthouse selected, transform handles, scene tree and inspector." width="1600" height="900" fetchpriority="high">
+    <img src="media/workbench-ink.webp" id="ui" alt="Parallax Workbench with the Northpoint lighthouse selected, transform handles, scene tree and inspector." width="1600" height="900" fetchpriority="high">
    </button>
    <div class="figure-note">
-    <p class="caption" aria-live="polite">Northpoint in the Scene Workbench. Drag a handle to move the lighthouse, then press F5 to play.</p>
-    <a class="download" href="media/Northpoint.zip" download><svg><use href="#download"/></svg>Northpoint project <span>ZIP</span></a>
+    <p class="caption" aria-live="polite">Northpoint in the Workbench. Drag a handle to move the lighthouse. Press F5 to play.</p>
+    <a class="download" href="media/Northpoint.zip" download><svg><use href="#download"/></svg><b>Northpoint project</b> <span>ZIP</span></a>
    </div>
   </div>
  </div>
 </section>
 <section class="wrap workflow block">
  <div class="heading">
-  <div><div class="label">01 / Native editor</div><h2>From project to <em>play.</em></h2></div>
+  <div><div class="label">01 / Native editor</div><h2>From blank grid to <em>play.</em></h2></div>
   <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/STUDIO.md">Read the editor guide <svg><use href="#out"/></svg></a>
  </div>
  <div class="steps">
-  <div><div class="shortcut"><kbd>N</kbd></div><h3>Start in the Hub</h3><p>Choose a blank coast or a working template. Each project lives in its own folder, with editable scene data and local assets.</p></div>
-  <div><div class="shortcut"><kbd>B</kbd><kbd>I</kbd></div><h3>Shape the scene</h3><p>Focus a model with B. Adjust its position, lighting and materials in the inspector. Press I to check the slope and clearance at the entrance.</p></div>
-  <div><div class="shortcut"><kbd>F5</kbd></div><h3>Play, iterate, export</h3><p>Play a copy of the scene. Stop to restore the camera, selection and undo history. Save your edits and choose Build to export a standalone player.</p></div>
+  <div><div class="shortcut"><kbd>N</kbd></div><h3>Name your project</h3><p>Press N in the Hub, type a name and press Enter. You start on an empty metre grid. Landscapes and sample games are optional.</p><p>Press <kbd>F1</kbd> for the tour or <kbd>F12</kbd> to switch between dark Ink and light Proof.</p></div>
+  <div><div class="shortcut"><kbd>B</kbd></div><h3>Block out a level</h3><p>Drag a cube, wall, pillar, ramp or slab onto the grid. Select a shape and press B to frame it. Move it with the handles or bring in your own GLB models.</p><p><a href="media/Switchyard.zip" download>Try the Switchyard blockout</a></p></div>
+  <div><div class="shortcut"><kbd>F5</kbd></div><h3>Play and export</h3><p>Play a copy of the scene. Stop to restore your camera, selection and undo history. Save with Ctrl+S, then choose Build to export a standalone player.</p></div>
  </div>
 </section>
 <section class="shade" id="agents">
  <div class="wrap block split">
   <div class="copy"><div class="label">02 / Agent workflow</div>
    <h2>Review changes <em>in context.</em></h2>
-   <p>Connect local agents over MCP. Let them survey the terrain, propose edits and run playtests. Use proposal-only mode to keep the decision to save with you.</p>
-   <p>Press <kbd>F4</kbd> in the Workbench to compare a proposal with the saved scene. Here an agent proposes raising the lookout from 13 to 25 metres. Choose Difference to see the tower and its reflection change.</p>
+   <p>Press <kbd>F2</kbd> to copy the local MCP setup for your project library. Add it to your agent client so it can inspect the scene and propose edits. You decide what gets saved.</p>
+   <p>Use <kbd>F4</kbd> to review a proposal. Here an agent raises the lookout from 13 to 25 metres. Select Difference to see the tower and its reflection change.</p>
    <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/tools/MCP.md">Connect your agents <svg><use href="#out"/></svg></a>
   </div>
   <div class="comparison" data-gallery>
@@ -111,7 +116,7 @@
     </div>
     <button class="expand" aria-label="Expand comparison"><svg><use href="#expand-icon"/></svg></button>
    </div>
-   <button class="screen" aria-label="View full-size comparison"><img src="media/agent-saved.webp" alt="Saved lookout in the Workbench agent review panel." width="1600" height="900" loading="lazy"></button>
+   <button class="screen" aria-label="View full-size comparison"><img src="media/agent-saved-ink.webp" alt="Saved lookout in the Workbench agent review panel." width="1600" height="900" loading="lazy"></button>
    <p class="caption" aria-live="polite">The saved scene before the edit.</p>
   </div>
  </div>
@@ -145,18 +150,19 @@
 <section class="shade" id="start">
  <div class="wrap block split">
   <div class="copy"><div class="label">04 / Get started</div><h2>Open <em>Parallax.</em></h2>
-   <p>Build from source on Linux x86-64. Install Git, Make, Clang, Python 3.11+ and the SDL3 and OpenGL development packages. Add <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.24">Blood 0.0.24</a> to your PATH.</p>
-   <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood#start-on-linux">Full setup guide <svg><use href="#out"/></svg></a>
+   <p>Build the native editor from source on Linux x86-64. Install Make, Clang, Python 3.11+ and the SDL3 and OpenGL development packages. Add <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.24">Blood 0.0.24</a> to your PATH.</p>
+   <a class="link" href="Parallax.tar.gz" download><svg><use href="#download"/></svg>Download the source kit</a>
   </div>
   <div class="install">
    <div class="cli">
     <div><span>Linux / Terminal</span><button id="copy"><svg><use href="#copy-icon"/></svg><span aria-live="polite">Copy commands</span></button></div>
-    <pre tabindex="0"><code id="commands">git clone https://github.com/L0nE-F0x/parallax-in-blood.git
-cd parallax-in-blood
+    <pre tabindex="0"><code id="commands">curl -fLO https://parallax-in-blood.netlify.app/Parallax.tar.gz
+tar -xzf Parallax.tar.gz
+cd parallax
 make all
 ./bin/parallax --hub</code></pre>
    </div>
-   <p>To edit the scene above, <a href="media/Northpoint.zip" download>download Northpoint</a> and extract the ZIP. In the Hub choose <strong>Open</strong> and select <code>Northpoint/parallax.json</code>.</p>
+   <p>Download <a href="media/Northpoint.zip" download>Northpoint</a> or <a href="media/Switchyard.zip" download>Switchyard</a> and extract the ZIP. In the Hub choose <strong>Open</strong> and select the project’s <code>parallax.json</code>.</p>
   </div>
  </div>
 </section>
@@ -167,7 +173,7 @@ make all
  <a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong> <svg><use href="#out"/></svg></a>
 </footer>
 <dialog id="viewer" aria-label="Parallax screenshot viewer">
- <div class="viewer-bar"><span id="description"></span><button id="dismiss" aria-label="Close viewer"><svg><use href="#close"/></svg></button></div>
+ <div class="viewer-bar"><span id="description"></span><button id="toggle-theme" type="button">View in Proof</button><button id="dismiss" aria-label="Close viewer"><svg><use href="#close"/></svg></button></div>
  <div class="viewer-scroll"><img id="large" alt=""></div>
 </dialog>
 </body>

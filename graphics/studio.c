@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "studio.h"
 #include "material.h"
 #include "ui.h"
@@ -23,23 +26,19 @@ enum {
     UPDATE, QUIT, CANCEL, DISCARD, CONFIRM, PREV, NEXT,
     REGION=250, LOOK=254, ASSET_BACK, ASSET_NEXT,
     ENTITY=300, ADD_A=500, ADD_B, ASSIGN_A=510, IMPORT_A=520, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760,
-    CREDIT=770, CHECK_SITE=771
-};
-enum {
-    INK=0x0e1219ff, PANEL=0x171d27ff, TILE=0x202937ff, RULE=0x313c4bff,
-    TEAL=0x73e7d2ff, ACTIVE=0x21413fff, WHITE=0xedf2faff, DIM=0x9faec2ff,
-    GOLD=0xffc486ff, CORAL=0xff958dff, BLUE=0x90baffff
+    CREDIT=770, CHECK_SITE=771, SAMPLES, OPTIONS, TOUR, CONNECT, COPY_MCP, THEME=777
 };
 typedef struct { float x,y,w,h; int action; } Hit;
 static struct {
-    int kind, mode, tab, selected, count, pending, scroll, page, slot;
+    int kind, grid, mode, tab, selected, count, pending, scroll, page, slot;
     bool external, dirty, wire, naming, harbor, drag, focus_lost, classic, circuit, salvage, tempest, picked_world;
     char game[80];
     int site[10], site_state;
     float outline[384];
     int progress[8];
     float goal[8];
-    int region, asset_page, slots;
+    int region, asset_page, slots, guide, copied, payload;
+    bool samples, options, proof;
     int handle, offset;
     bool moved,close_after_drag,credit_pressed;
     float axis_x[3],axis_y[3],start_x,start_y,rate_x,rate_y;
@@ -55,6 +54,7 @@ static struct {
     int task_id;
     unsigned long long last;
 } s;
+#include "studio_theme.h"
 
 static const char *leaf(const char *p) {
     const char *name=p;
@@ -106,7 +106,7 @@ int px_label_asset(int index,const char *v,size_t n) {
     if(!index) { s.slots=2; s.asset_page=0; }
     if(index>=s.slots) {
         s.slots=index+1;
-        s.asset_page=index/2;
+        if(!s.grid) s.asset_page=index/2;
     }
     return 0;
 }
@@ -133,7 +133,7 @@ static SDL_EnumerationResult SDLCALL collect(void *user,const char *dir,const ch
 static int cmp_name(const void *a,const void *b) { return SDL_strcasecmp(a,b); }
 
 int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
-              const char *a,size_t na,const char *b,size_t nb) {
+              const char *a,size_t na,const char *b,size_t nb,int world) {
     if(kind!=1 && kind!=2) return -1;
     if(!copy(s.name,sizeof(s.name),title,nt) || !copy(s.root,sizeof(s.root),root,nr)) return -1;
     char path[4096];
@@ -142,11 +142,25 @@ int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
         SDL_strlcpy(s.label[k],*path?leaf(path):k?"lookout.glb":"lighthouse.glb",sizeof(s.label[k]));
     }
     if(s.kind) return 0;
-    s.kind=kind; s.slots=2;
+    s.proof=load_theme();
+    s.kind=kind; s.grid=world==3; s.slots=2;
+    const char *dir=SDL_getenv("PARALLAX_PROJECTS");
+    const char *base=SDL_GetBasePath();
+    if(dir && *dir) {
+        if(SDL_strlcpy(s.directory,dir,sizeof s.directory)>=sizeof s.directory) return -1;
+    } else {
+        // SDL supplies the directory containing bin/parallax with its final
+        // separator. Make the default sibling path canonical even before the
+        // first project exists. The MCP server rejects ".." and symlinks.
+        if(!base || SDL_strlcpy(s.directory,base,sizeof s.directory)>=sizeof s.directory) return -1;
+        size_t n=strlen(s.directory);
+        if(n<2) return -1;
+        s.directory[n-1]=0;
+        size_t prefix=(size_t)(leaf(s.directory)-s.directory);
+        if(!prefix || prefix+sizeof "projects">sizeof s.directory) return -1;
+        memcpy(s.directory+prefix,"projects",sizeof "projects");
+    }
     if(kind==1) {
-        const char *dir=SDL_getenv("PARALLAX_PROJECTS");
-        if(dir && *dir) SDL_strlcpy(s.directory,dir,sizeof(s.directory));
-        else SDL_snprintf(s.directory,sizeof(s.directory),"%s../projects",SDL_GetBasePath());
         SDL_EnumerateDirectory(s.directory,collect,NULL);
         qsort(s.projects,(size_t)s.nprojects,sizeof(s.projects[0]),cmp_name);
     } else notice(*s.root?"Scene loaded  /  project ready":"Harbor sandbox  /  create a project in the Hub to save edits");
@@ -178,9 +192,14 @@ int px_chosen(char *out,size_t n) {
     return (int)len;
 }
 bool studio_active(void) { return s.kind!=0; }
+bool studio_needs_world(void) { return s.kind!=1 || s.samples; }
+bool studio_proof(void) { return s.kind==2 && !s.mode && s.proof; }
 static void end_build(void) { px_project_unlock(build_lock); build_lock=-1; }
 static void team_close(void);
+static void close_brand(void);
+static void blood(float x,float y,float w);
 void studio_close(void) {
+    close_brand();
     team_close();
     end_build();
     if(s.task) SDL_DestroyProcess(s.task);
@@ -221,7 +240,9 @@ static int hovered(void) {
 static float footer_credit(float right,float y,float size) {
     float width=px_credit_width(size),x=right-width;
     hit(x-5,y-5,width+10,size+12,CREDIT);
-    px_credit_draw(x,y,size,inside(x-5,y-5,width+10,size+12));
+    ui_label(UI_SANS,x,y+size,size,palette_ui->muted,"Built by ");
+    ui_label(UI_BOLD,x+ui_measure(UI_SANS,size,"Built by "),y+size,size,
+         inside(x-5,y-5,width+10,size+12)?palette_ui->text:palette_ui->accent,"ApexForge");
     return x;
 }
 static void label(float x,float y,float size,unsigned color,const char *t) {
@@ -239,7 +260,7 @@ static void site_outline(const float *eye) {
     float sy=sinf(eye[3]),cy=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]);
     for(int area=0;area<2;area++) {
         int *v=s.site+5*area;
-        unsigned color=v[2] || v[3] || v[4]?GOLD:TEAL;
+        unsigned color=v[2] || v[3] || v[4]?palette_ui->warning:palette_ui->accent;
         float u=0,w=0;
         bool previous=false;
         for(int i=0;i<=64;i++) {
@@ -263,28 +284,28 @@ static void site_outline(const float *eye) {
 
 static void site_card(float x,float y) {
     char line[128];
-    ui_rect(x,y,476,s.site_state<0?42:94,7,0x09131ff5);
+    ui_rect(x,y,476,s.site_state<0?42:94,7,s.proof?0xfffbf5fb:0x09131ff5);
     if(s.site_state<0) {
-        mono(x+15,y+12,13,GOLD,"Site unavailable. Check island and model bounds.");
+        mono(x+15,y+12,13,palette_ui->warning,"Site unavailable. Check island and model bounds.");
         return;
     }
-    mono(x+15,y+11,12,TEAL,"SITE CHECK");
-    mono(x+128,y+11,12,DIM,"MIN Y");
-    mono(x+211,y+11,12,DIM,"GRADE");
-    mono(x+291,y+11,12,DIM,"8 x 2 m APPROACH  /  +Z");
-    ui_rect(x+15,y+32,446,1,0,RULE);
+    mono(x+15,y+11,12,palette_ui->accent,"SITE CHECK");
+    mono(x+128,y+11,12,palette_ui->muted,"MIN Y");
+    mono(x+211,y+11,12,palette_ui->muted,"GRADE");
+    mono(x+291,y+11,12,palette_ui->muted,"8 x 2 m APPROACH  /  +Z");
+    ui_rect(x+15,y+32,446,1,0,palette_ui->line);
     for(int i=0;i<2;i++) {
         float row=y+39+24*i;
         int *v=s.site+5*i;
         bool clear=!v[2] && !v[3] && !v[4];
-        mono(x+15,row,13,WHITE,i?"Approach":"Footprint");
+        mono(x+15,row,13,palette_ui->text,i?"Approach":"Footprint");
         SDL_snprintf(line,sizeof line,"%.1f m",v[0]/10.);
-        mono(x+128,row,13,WHITE,line);
+        mono(x+128,row,13,palette_ui->text,line);
         SDL_snprintf(line,sizeof line,"%.1f%%",v[1]/10.);
-        mono(x+211,row,13,WHITE,line);
+        mono(x+211,row,13,palette_ui->text,line);
         if(v[4]) SDL_snprintf(line,sizeof line,"%s%s#%d",v[2]?"Wet ":"",v[3]?"Steep ":v[2]?"":"Blocked ",v[4]);
         else SDL_snprintf(line,sizeof line,"%s",clear?"Clear":v[2]?(v[3]?"Wet and steep":"Wet"):"Steep");
-        mono(x+291,row,13,clear?TEAL:GOLD,line);
+        mono(x+291,row,13,clear?palette_ui->accent:palette_ui->warning,line);
     }
 }
 
@@ -305,18 +326,20 @@ static void clipped(float x,float y,float w,float size,unsigned color,const char
 }
 static void button(float x,float y,float w,float h,const char *title,int cmd,bool accent) {
     bool over=cmd && inside(x,y,w,h);
-    unsigned bg=accent && cmd?(over?0x9ef8e6ff:TEAL):(over?0x324155ff:TILE);
+    bool light=palette_ui==&ivory;
+    unsigned primary=light?(over?0xb80d28ff:0xcc1230ff):(over?0xff5b6eff:0xf43752ff);
+    unsigned bg=accent && cmd?primary:(over?palette_ui->hover:palette_ui->tile);
     ui_rect(x,y,w,h,5,bg);
-    if(!accent) ui_outline(x,y,w,h,5,1,RULE);
+    if(!accent) ui_outline(x,y,w,h,5,1,palette_ui->line);
     float sz=13;
     float tw=ui_measure(UI_BOLD,sz,title);
-    bold(x+(w-tw)*.5f,y+(h-sz)*.5f-1,sz,!cmd?0x708196ff:accent?INK:WHITE,title);
+    bold(x+(w-tw)*.5f,y+(h-sz)*.5f-1,sz,!cmd?palette_ui->disabled:accent?(light?0xffffffff:0x0a0607ff):palette_ui->text,title);
     hit(x,y,w,h,cmd);
 }
 static void emblem(float x,float y,float r) {
     for(int i=0;i<3;i++) {
         float yy=y+i*r*.26f;
-        unsigned c=i==0?TEAL:i==1?0x55b4bfff:0x507cb1ff;
+        unsigned c=i==0?palette_ui->accent:i==1?0xe82742ff:0xab1532ff;
         ui_line(x,yy+r*.25f,x+r*.5f,yy,r*.12f,c);
         ui_line(x+r*.5f,yy,x+r,yy+r*.25f,r*.12f,c);
     }
@@ -334,106 +357,36 @@ static void cube(float x,float y,float r,unsigned c) {
     ui_line(x,y+r*.75f,x+h,y+r,1.4f,c);
     ui_line(x+h,y+r,x+r,y+r*.75f,1.4f,c);
 }
+static void panel_tag(float x,float y,const char *name) {
+    float w=ui_measure(UI_MONO_BOLD,13,name);
+    ui_rect(x,y,w+19,23,2,palette_ui==&ivory?0xcc1230ff:0xf13b53ff);
+    ui_label(UI_MONO_BOLD,x+9,y+16,13,palette_ui->canvas,name);
+}
 static void topbar(void) {
-    ui_rect(0,0,s.w,56,0,PANEL);
-    ui_rect(0,55,s.w,1,0,RULE);
-    emblem(23,18,26);
-    bold(61,16,17,WHITE,"PARALLAX");
-    ui_rect(176,17,1,22,0,RULE);
+    palette_ui=&charcoal;
+    ui_rect(0,0,s.w,56,0,palette_ui->canvas);
+    ui_rect(0,55,s.w,1,0,palette_ui->line);
+    emblem(14,16,30);
+    bold(54,2,20,palette_ui->text,"PARALLAX");
+    mono(55,33,10,palette_ui->text,"BUILT WITH");
+    blood(119,29,52);
+    ui_rect(176,17,1,22,0,palette_ui->line);
 }
 static void fill_outside(void) {
     float x=s.vx/s.scale,y=s.vy/s.scale,w=s.vw/s.scale,h=s.vh/s.scale;
-    ui_rect(0,0,s.w,y+.15f,0,INK);
-    ui_rect(0,y+h-.15f,s.w,s.h-y-h+1,0,INK);
-    ui_rect(0,y,x+.15f,h,0,INK);
-    ui_rect(x+w-.15f,y,s.w-x-w+1,h,0,INK);
+    ui_rect(0,0,s.w,y+.15f,0,palette_ui->canvas);
+    ui_rect(0,y+h-.15f,s.w,s.h-y-h+1,0,palette_ui->canvas);
+    ui_rect(0,y,x+.15f,h,0,palette_ui->canvas);
+    ui_rect(x+w-.15f,y,s.w-x-w+1,h,0,palette_ui->canvas);
 }
-static void hub(void) {
-    float x=(s.w-1176)*.5f,y=(s.h-630)*.5f+80;
-    topbar();
-    label(196,18,15,DIM,"Project Hub");
-    mono(s.w-452,20,12,DIM,"ENGINE 0.1.0    /    BLOOD 0.0.24");
-    button(s.w-167,11,144,34,"Install update",UPDATE,false);
-    bold(x,y-61,31,WHITE,"Projects");
-    button(x+220,y-60,115,38,"Open...",OPEN,false);
-    button(x+345,y-60,145,38,"+  New project",NEW,true);
-    ui_rect(x,y,490,545,9,PANEL);
-    mono(x+22,y+18,12,TEAL,"LOCAL LIBRARY");
-    clipped(x+22,y+42,450,13,DIM,s.directory);
-    if(!s.nprojects) {
-        cube(x+214,y+156,62,TEAL);
-        bold(x+115,y+255,20,WHITE,"Create your first project");
-        label(x+64,y+296,15,DIM,"Choose a template or create a blank scene.");
-        label(x+82,y+322,15,DIM,"Drop a parallax.json here to open a project.");
-        button(x+126,y+383,238,43,"+  New project",NEW,true);
-    }
-    for(int i=0;i<6 && i+s.page<s.nprojects;i++) {
-        float yy=y+79+i*68;
-        ui_rect(x+10,yy,470,60,6,inside(x+10,yy,470,60)?TILE:PANEL);
-        ui_rect(x+22,yy+9,42,42,6,ACTIVE);
-        cube(x+33,yy+19,20,TEAL);
-        clipped(x+83,yy+10,350,16,WHITE,s.projects[i+s.page]);
-        mono(x+83,yy+33,11,DIM,"PARALLAX PROJECT");
-        label(x+449,yy+15,18,DIM,"→");
-        hit(x+10,yy,470,60,LIBRARY+i+s.page);
-    }
-    if(s.nprojects>6) {
-        button(x+20,y+497,100,32,"Previous",s.page?PREV:0,false);
-        button(x+370,y+497,100,32,"Next",s.page+6<s.nprojects?NEXT:0,false);
-    }
-    x+=526;
-    bold(x,y-57,24,WHITE,"Explore the engine");
-    ui_rect(x+16,y+15,120,26,5,0x09171cdb);
-    mono(x+27,y+21,11,TEAL,"● LIVE VIEW");
-    ui_rect(x,y+316,650,88,0,PANEL);
-    bold(x+19,y+329,19,WHITE,"Cape Aster");
-    label(x+19,y+359,14,DIM,"Harbor  /  editable sample scene");
-    button(x+454,y+337,176,42,"Open in editor  →",HARBOR,true);
-    mono(x,y+433,12,DIM,"PLAY SAMPLES");
-    const char *names[]={"Tidal","Beacon Rescue","Storm Signal","Icebound"};
-    const char *tags[]={"GALAXY","COAST","STORM","FJORD"};
-    unsigned colors[]={0xb7a8faff,TEAL,GOLD,BLUE};
-    for(int i=0;i<4;i++) {
-        float xx=x+165*i,yy=y+464;
-        ui_rect(xx,yy,155,81,6,inside(xx,yy,155,81)?TILE:PANEL);
-        mono(xx+14,yy+14,11,colors[i],tags[i]);
-        bold(xx+14,yy+42,14,WHITE,names[i]);
-        hit(xx,yy,155,81,EXPLORE+i);
-    }
-    float credit=footer_credit(x+650,s.h-39,14);
-    clipped(x-526,s.h-39,credit-(x-526)-24,14,*s.log[0]?GOLD:DIM,*s.log[0]?s.log[0]:"N   New project         O   Open project         Enter   Open Harbor         Esc   Quit");
-    if(!s.naming) return;
-    s.nhits=0;
-    ui_rect(0,0,s.w,s.h,0,0x020609bf);
-    x=s.w/2-257; y=s.h/2-244;
-    ui_rect(x,y,514,488,10,PANEL);
-    bold(x+28,y+23,23,WHITE,"New project");
-    label(x+28,y+70,14,DIM,"Name");
-    ui_rect(x+28,y+96,458,43,5,INK);
-    ui_outline(x+28,y+96,458,43,5,1.5f,TEAL);
-    mono(x+43,y+107,15,WHITE,*s.input?s.input:"_");
-    clipped(x+28,y+150,458,13,DIM,s.directory);
-    button(x+28,y+187,86,48,"Blank",TEMPLATE,!s.harbor && !s.circuit && !s.salvage && !s.tempest);
-    button(x+121,y+187,86,48,"Harbor",TEMPLATE+50,s.harbor);
-    button(x+214,y+187,86,48,"Circuit",TEMPLATE+51,s.circuit);
-    button(x+307,y+187,86,48,"Salvage",TEMPLATE+52,s.salvage);
-    button(x+400,y+187,86,48,"Tempest",TEMPLATE+53,s.tempest);
-    const char *worlds[]={"Cape Aster","Rime Sound","Ember Cay"};
-    for(int i=0;i<3;i++) button(x+28+155*i,y+249,148,40,worlds[i],REGION+i,s.region==i);
-    button(x+28,y+306,458,39,s.classic?"Look    /    Classic":"Look    /    Cinematic",LOOK,false);
-    clipped(x+28,y+368,458,13,GOLD,s.log[0]);
-    button(x+28,y+416,130,41,"Cancel",CANCEL,false);
-    button(x+310,y+416,176,41,"Create project",*s.input && !s.task?CONFIRM:0,true);
-}
-
 static void property(float x,float y,const char *name,int value,const char *unit,int less,int more) {
-    label(x,y+5,14,DIM,name);
+    label(x,y+5,14,palette_ui->muted,name);
     button(x+107,y,30,29,"−",s.mode?0:less,false);
     button(x+227,y,30,29,"+",s.mode?0:more,false);
     char buf[32];
     if(less>=240 && value<0) SDL_strlcpy(buf,"GLB",sizeof(buf));
     else SDL_snprintf(buf,sizeof(buf),"%d%s",value,unit);
-    mono(x+181-ui_measure(UI_MONO,14,buf)/2,y+5,14,WHITE,buf);
+    mono(x+181-ui_measure(UI_MONO,14,buf)/2,y+5,14,palette_ui->text,buf);
 }
 
 // Project the selected pivot and world axes with the same camera as prop.vert.
@@ -454,7 +407,7 @@ static void handles(const int *c,const float *eye) {
         float dy=(sp<=0?-.34f:.34f);
         yy[0]=dy*sy; yy[2]=-dy*cy;
     }
-    const unsigned col[]={CORAL,TEAL,BLUE};
+    const unsigned col[]={palette_ui->coral,s.proof?0x137751ff:0x8fe6bcff,palette_ui->blue};
     const char *t[]={"X","H","Z"};
 
     for(int i=0;i<3;i++) {
@@ -465,15 +418,16 @@ static void handles(const int *c,const float *eye) {
         ui_line(px,py,u,v,4,0x101824aa);
         ui_line(px,py,u,v,2,col[i]);
         ui_rect(u-11,v-11,22,22,11,col[i]);
-        bold(u-5,v-8,13,INK,t[i]);
+        bold(u-5,v-8,13,palette_ui->canvas,t[i]);
         float length=fmaxf(1.f,hypotf(u-px,v-py));
         float speed=1.f/fmaxf(5.f,unit*hypotf(xx[i],yy[i])*(i==1?.48f:1.f));
         s.axis_x[i]=(u-px)*speed/length; s.axis_y[i]=(v-py)*speed/length;
         hit(u-12,v-12,24,24,HANDLE_X+i);
     }
-    ui_rect(px-4,py-4,8,8,4,WHITE);
+    ui_rect(px-4,py-4,8,8,4,palette_ui->text);
 }
 #include "team.h"
+#include "welcome.h"
 
 static void workspace(const int *c,const int *stats,const float *eye) {
     char buf[160];
@@ -485,8 +439,8 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     float right=s.w-290,bottom=s.h-229;
     topbar();
     button(190,11,74,34,"Hub",HOME,false);
-    clipped(282,17,220,16,WHITE,s.name);
-    if(s.dirty) mono(504,19,13,GOLD,"●");
+    clipped(282,17,220,16,palette_ui->text,s.name);
+    if(s.dirty) mono(504,19,13,palette_ui->warning,"●");
     float x=s.w/2-114;
     button(x,11,95,34,s.mode==2?"▶ Resume":"▶ Play",s.mode==1?0:PLAY,true);
     button(x+101,11,81,34,"Pause",s.mode==1?PAUSE:0,false);
@@ -496,17 +450,17 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     button(s.w-239,11,62,34,"Save",edit && saved && !s.external?SAVE:0,false);
     button(s.w-171,11,76,34,"Reload",edit && saved?RELOAD:0,false);
     button(s.w-89,11,73,34,"Build",edit && saved && !s.external && !s.task?BUILD:0,false);
-    ui_rect(0,58,232,bottom-60,0,PANEL);
-    mono(16,72,12,DIM,"SCENE");
+    ui_rect(0,58,232,bottom-60,0,palette_ui->panel);
+    panel_tag(14,65,"OUTLINER");
     SDL_snprintf(buf,sizeof(buf),"%d / 128",n);
-    mono(151,72,12,DIM,buf);
-    ui_rect(0,95,232,1,0,RULE);
-    bold(15,109,14,WHITE,"▾  World");
-    const char *worlds[]={"Cape Aster","Rime Sound","Ember Cay"};
-    SDL_snprintf(buf,sizeof(buf),"Terrain  /  %s",worlds[c[22]]);
-    label(35,140,14,DIM,buf);
-    label(35,168,14,DIM,"Sun & atmosphere");
-    bold(15,208,14,WHITE,"▾  Objects");
+    mono(145,69,13,palette_ui->muted,buf);
+    ui_rect(0,95,232,1,0,palette_ui->line);
+    bold(15,109,14,palette_ui->text,"▾  World");
+    const char *worlds[]={"Cape Aster","Rime Sound","Ember Cay","Construction grid"};
+    SDL_snprintf(buf,sizeof(buf),"Terrain  /  %s",(unsigned)c[22]<4?worlds[c[22]]:"Unknown");
+    label(35,140,14,palette_ui->muted,s.grid?"Construction grid":buf);
+    label(35,168,14,palette_ui->muted,s.grid?"1 metre spacing":"Sun & atmosphere");
+    bold(15,208,14,palette_ui->text,"▾  Objects");
     int rows=(int)((bottom-293)/29);
     if(changed && (selected<s.scroll || selected>=s.scroll+rows)) s.scroll=selected-rows/2;
     if(s.scroll>n-rows) s.scroll=n-rows;
@@ -515,17 +469,19 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         float y=239+(i-s.scroll)*29;
         int slot=prop_slot_at((size_t)i);
         bool active=i==selected;
-        if(active || inside(8,y,216,28)) ui_rect(8,y,216,28,4,active?ACTIVE:TILE);
-        cube(21,y+7,14,active?TEAL:DIM);
+        if(active || inside(8,y,216,28)) ui_rect(8,y,216,28,4,active?palette_ui->selected:palette_ui->tile);
+        cube(21,y+7,14,active?palette_ui->accent:palette_ui->muted);
         SDL_snprintf(buf,sizeof(buf),"#%d   %s",prop_id_at((size_t)i),s.label[slot]);
-        clipped(47,y+4,166,13,active?TEAL:WHITE,buf);
+        clipped(47,y+4,166,13,active?palette_ui->accent:palette_ui->text,buf);
         hit(8,y,216,28,edit?ENTITY+i:0);
     }
-    if(!n) label(31,248,13,DIM,"Add an asset below");
+    if(!n) label(31,248,13,palette_ui->muted,s.grid?"No objects yet":"Add an asset below");
     button(15,bottom-45,97,31,"Duplicate",edit && n && n<PROP_LIMIT?'n':0,false);
     button(119,bottom-45,97,31,"Remove",edit && n?'x':0,false);
-    ui_rect(234,58,s.w-526,38,0,PANEL);
-    mono(251,70,12,edit?TEAL:GOLD,edit?"SCENE VIEW":s.mode==1?"● PLAYING":"PAUSED");
+    palette_ui=body_palette();
+    ui_rect(234,58,s.w-526,38,0,palette_ui->panel);
+    if(edit) panel_tag(249,65,"VIEWPORT");
+    else mono(251,70,12,palette_ui->warning,s.mode==1?"● PLAYING":"PAUSED");
     const char *camera[]={"Hero", "Wide", "Plan", "Vista"};
     for(int i=0;i<4;i++) button(373+73*i,63,68,28,camera[i],edit?550+i:0,false);
     button(right-212,63,94,28,"Focus  B",edit && n?'b':0,false);
@@ -535,18 +491,19 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     if(edit && n && s.site_state && !s.handle) site_card(248,109);
     if(s.handle) {
         SDL_snprintf(buf,sizeof(buf),"%c   %+d m     /     Esc   Cancel","XHZ"[s.handle-1],s.offset);
-        ui_rect(248,bottom-48,265,32,6,0x071520ed);
-        mono(260,bottom-41,13,TEAL,buf);
+        ui_rect(248,bottom-48,265,32,6,s.proof?0xfffbf5fa:0x071520ed);
+        mono(260,bottom-41,13,palette_ui->accent,buf);
     }
-    if(!edit) ui_outline(235,97,s.w-528,bottom-101,2,2,GOLD);
+    if(!edit) ui_outline(235,97,s.w-528,bottom-101,2,2,palette_ui->warning);
 
-    ui_rect(right,58,290,s.h-87,0,PANEL);
+    ui_rect(right,58,290,s.h-87,0,palette_ui->panel);
     x=right+16;
-    mono(x,72,12,DIM,"INSPECTOR");
-    ui_rect(right,95,290,1,0,RULE);
-    cube(x,117,22,TEAL);
-    clipped(x+34,117,219,16,WHITE,n?s.label[s.slot]:"No selection");
-    mono(x,166,12,TEAL,"TRANSFORM");
+    panel_tag(x,65,"INSPECTOR");
+    button(x+135,63,122,28,s.proof?"Use Ink   F12":"Use Proof   F12",THEME,false);
+    ui_rect(right,95,290,1,0,palette_ui->line);
+    cube(x,117,22,palette_ui->accent);
+    clipped(x+34,117,219,16,palette_ui->text,n?s.label[s.slot]:"No selection");
+    mono(x,166,12,palette_ui->accent,"TRANSFORM");
     button(x+140,157,117,29,"Site check   I",edit && n?CHECK_SITE:0,s.site_state!=0);
     if(n) {
         property(x,197,"Position X",c[30]," m",128,129);
@@ -554,43 +511,53 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         property(x,271,"Height",c[8]," m",'3','4');
         property(x,308,"Rotation",c[9],"°",'1','2');
         SDL_snprintf(buf,sizeof(buf),"Ground Y     %d m",c[31]);
-        mono(x,355,12,DIM,buf);
-    } else label(x,208,14,DIM,"Add a model from Assets.");
-    ui_rect(x,388,257,1,0,RULE);
-    mono(x,406,12,TEAL,"ATMOSPHERE");
+        mono(x,355,12,palette_ui->muted,buf);
+    } else {
+        label(x,208,14,palette_ui->muted,s.grid?"Drag a shape onto the grid.":"Add a model from Assets.");
+        if(s.grid && edit) {
+            label(x,241,14,palette_ui->muted,"Or click a shape to place it.");
+            button(x,295,257,36,"Connect agents   F2",CONNECT,false);
+        }
+    }
+    ui_rect(x,388,257,1,0,palette_ui->line);
+    mono(x,406,12,palette_ui->accent,s.grid?"STUDIO LIGHT":"ATMOSPHERE");
     property(x,437,"Sun height",c[4]*10,"%",',','.');
-    property(x,474,"Cloud cover",c[5]*10,"%",'-','+');
-    property(x,511,"Exposure",c[3]," /10",'[',']');
-    ui_rect(x,563,257,1,0,RULE);
-    mono(x,585,12,TEAL,"MATERIAL SOURCE");
-    clipped(x,614,257,14,WHITE,n?s.label[s.slot]:"No selection");
+    if(!s.grid) property(x,474,"Cloud cover",c[5]*10,"%",'-','+');
+    property(x,s.grid?474:511,"Exposure",c[3]," /10",'[',']');
+    ui_rect(x,563,257,1,0,palette_ui->line);
+    mono(x,585,12,palette_ui->accent,"MATERIAL SOURCE");
+    clipped(x,614,257,14,palette_ui->text,n?s.label[s.slot]:"No selection");
     if(n) {
         property(x,647,"Roughness",10*prop_override(s.slot,0),"%",240,241);
         property(x,687,"Metallic",10*prop_override(s.slot,1),"%",242,243);
     }
 
-    ui_rect(0,bottom,right-2,199,0,PANEL);
-    const char *labels[]={"Assets","Console","Profiler","Agents  F4"};
+    ui_rect(0,bottom,right-2,199,0,palette_ui->panel);
+    const char *labels[]={s.grid?"Shapes":"Assets","Console","Profiler","Agents  F4"};
     for(int i=0;i<4;i++) {
         x=17+111*i;
-        bold(x,bottom+12,14,i==s.tab?TEAL:DIM,labels[i]);
-        if(i==s.tab) ui_rect(x,bottom+39,74,2,0,TEAL);
+        bold(x,bottom+12,14,i==s.tab?palette_ui->accent:palette_ui->muted,labels[i]);
+        if(i==s.tab) ui_rect(x,bottom+39,74,2,0,palette_ui->accent);
         hit(x-4,bottom,99,42,ASSETS+i);
     }
-    clipped(480,bottom+13,right-498,13,DIM,*s.root?s.root:"In-memory sample");
-    ui_rect(0,bottom+42,right-2,1,0,RULE);
-    if(!s.tab) {
+    clipped(480,bottom+13,right-498,13,palette_ui->muted,s.grid && !s.tab?
+        "Click or drag to place    /    Assign to selected    /    Swap replaces model":
+        *s.root?s.root:"In-memory sample");
+    ui_rect(0,bottom+42,right-2,1,0,palette_ui->line);
+    if(!s.tab && s.grid) {
+        palette(right,bottom,edit,saved,n);
+    } else if(!s.tab) {
         float card=(right-245)/2;
         for(int column=0;column<2;column++) {
             int i=s.asset_page*2+column;
             if(i>=s.slots) break;
             x=16+column*(card+12);
             float y=bottom+57;
-            ui_rect(x,y,card,122,6,TILE);
-            cube(x+17,y+20,25,i?BLUE:TEAL);
-            clipped(x+59,y+12,card-70,15,WHITE,s.label[i]);
+            ui_rect(x,y,card,122,6,palette_ui->tile);
+            cube(x+17,y+20,25,i?palette_ui->blue:palette_ui->accent);
+            clipped(x+59,y+12,card-70,15,palette_ui->text,s.label[i]);
             SDL_snprintf(buf,sizeof(buf),"SLOT %c   /   GLB",'A'+i);
-            mono(x+59,y+36,11,n && i==s.slot?TEAL:DIM,buf);
+            mono(x+59,y+36,11,n && i==s.slot?palette_ui->accent:palette_ui->muted,buf);
             button(x+14,y+71,72,35,"+ Add",edit && n<PROP_LIMIT?ADD_A+i:0,true);
             button(x+94,y+71,80,35,"Assign",edit && n?ASSIGN_A+i:0,false);
             button(x+182,y+71,card-195,35,"Import...",saved && edit?IMPORT_A+i:0,false);
@@ -598,54 +565,58 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         x=right-191;
         button(x,bottom+55,35,31,"<",s.asset_page?ASSET_BACK:0,false);
         SDL_snprintf(buf,sizeof(buf),"%d / %d",s.asset_page+1,(s.slots+1)/2);
-        mono(x+59,bottom+64,13,WHITE,buf);
+        mono(x+59,bottom+64,13,palette_ui->text,buf);
         button(x+133,bottom+55,35,31,">",s.asset_page*2+2<s.slots?ASSET_NEXT:0,false);
         bool space=edit && saved && s.slots<PROP_SLOTS;
         button(x,bottom+94,168,34,"+ Import GLB",space?IMPORT_A+s.slots:0,false);
         button(x,bottom+136,168,35,"+ Forge station",space?FORGE_ADD:0,false);
     } else if(s.tab==1) {
-        for(int i=0;i<4;i++) if(*s.log[i]) clipped(19,bottom+59+i*31,right-45,14,i?DIM:WHITE,s.log[i]);
+        for(int i=0;i<4;i++) if(*s.log[i]) clipped(19,bottom+59+i*31,right-45,14,i?palette_ui->muted:palette_ui->text,s.log[i]);
     } else {
         const char *metrics[]={"CPU wall","GPU","Simulation","Streaming","Culling","Draw + wait"};
         int at[]={1,4,6,7,8,9};
         for(int i=0;i<6;i++) {
             x=20+i*(right-34)/6;
-            label(x,bottom+59,14,DIM,metrics[i]);
+            label(x,bottom+59,14,palette_ui->muted,metrics[i]);
             SDL_snprintf(buf,sizeof(buf),"%.2f ms",stats[at[i]]/1000.);
-            mono(x,bottom+84,16,WHITE,buf);
-            ui_rect(x,bottom+117,(right-90)/6,4,2,RULE);
-            ui_rect(x,bottom+117,(right-90)/6*fminf(1,stats[at[i]]/16667.f),4,2,TEAL);
+            mono(x,bottom+84,16,palette_ui->text,buf);
+            ui_rect(x,bottom+117,(right-90)/6,4,2,palette_ui->line);
+            ui_rect(x,bottom+117,(right-90)/6*fminf(1,stats[at[i]]/16667.f),4,2,palette_ui->accent);
         }
         SDL_snprintf(buf,sizeof(buf),"p95   CPU %.2f ms    GPU %.2f ms      /      Hitches %d      /      Terrain %d    Canopy %d",
             stats[2]/1000.,stats[5]/1000.,stats[13],stats[10],stats[12]);
-        mono(20,bottom+150,13,DIM,buf);
+        mono(20,bottom+150,13,palette_ui->muted,buf);
     }
+    palette_ui=&charcoal;
+    ui_rect(0,s.h-30,s.w,30,0,palette_ui->canvas);
     bool recent=SDL_GetTicks()-s.last<4500;
     float credit=footer_credit(s.w-17,s.h-24,13);
-    ui_rect(credit-17,s.h-22,1,14,0,RULE);
+    ui_rect(credit-17,s.h-22,1,14,0,palette_ui->line);
     SDL_snprintf(buf,sizeof(buf),"%s    CPU %.2f ms    GPU %.2f ms",s.dirty?"Modified":"Ready",stats[1]/1000.,stats[4]/1000.);
     float metrics=credit-34-ui_measure(UI_MONO,12,buf);
-    mono(metrics,s.h-24,12,TEAL,buf);
-    clipped(17,s.h-24,metrics-40,13,recent || s.external?GOLD:DIM,recent?s.log[0]:
+    mono(metrics,s.h-24,12,palette_ui->accent,buf);
+    clipped(17,s.h-24,metrics-40,13,recent || s.external?palette_ui->warning:palette_ui->muted,recent?s.log[0]:
         s.external?"Project changed on disk. Reload (Ctrl+O) to review the latest scene and models.":
         edit?"Drag X H Z   Transform     Right click   Place     WASD   Fly     F5   Play     Ctrl+S   Save":
+        s.grid?"WASD   Move      E / C   Altitude      Enter   Land or fly      J   Jump      Esc   Stop":
         "WASD   Move      E / C   Altitude      Enter   Land      J   Jump      G   Crate      Esc   Stop");
+    palette_ui=body_palette();
     if(s.pending) {
         s.nhits=0;
         ui_rect(0,0,s.w,s.h,0,0x020509bf);
         x=s.w/2-212; float y=s.h/2-96;
-        ui_rect(x,y,424,192,9,PANEL);
+        ui_rect(x,y,424,192,9,palette_ui->panel);
         bool replace=s.pending>=IMPORT_A && s.pending<=FORGE_ADD;
         bool append=s.pending==FORGE_ADD || s.pending==IMPORT_A+s.slots;
         if(replace) {
             int slot=s.pending==FORGE_ADD?s.slots:s.pending-IMPORT_A;
             SDL_snprintf(buf,sizeof(buf),append?"Add model to slot %c?":"Replace slot %c in this project?",'A'+slot);
-            bold(x+25,y+21,19,WHITE,buf);
-            clipped(x+25,y+54,375,14,TEAL,s.pending==FORGE_ADD?"Forge station.glb":leaf(s.path));
-            label(x+25,y+81,13,DIM,append?"Saves the asset reference. Use Add to place it.":"Updates all uses now. Undo excludes imports.");
+            bold(x+25,y+21,19,palette_ui->text,buf);
+            clipped(x+25,y+54,375,14,palette_ui->accent,s.pending==FORGE_ADD?"Forge station.glb":leaf(s.path));
+            label(x+25,y+81,13,palette_ui->muted,append?"Saves the asset reference. Use Add to place it.":"Updates all uses now. Undo excludes imports.");
         } else {
-            bold(x+25,y+26,20,WHITE,"Discard unsaved changes?");
-            label(x+25,y+70,14,DIM,"Cancel to return to your scene.");
+            bold(x+25,y+26,20,palette_ui->text,"Discard unsaved changes?");
+            label(x+25,y+70,14,palette_ui->muted,"Cancel to return to your scene.");
         }
         button(x+24,y+123,169,42,"Cancel",CANCEL,true);
         button(x+227,y+123,170,42,append?"Add model":replace?"Replace":"Discard",DISCARD,false);
@@ -654,10 +625,18 @@ static void workspace(const int *c,const int *stats,const float *eye) {
 bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye) {
     if(!ui_begin(w,h,s.scale)) return false;
     s.nhits=0;
+    palette_ui=body_palette();
     fill_outside();
     if(s.kind==1) hub();
     else workspace(config,stats,eye);
+    if(s.payload) {
+        float x=SDL_clamp(s.mx+15,0,s.w-166),y=SDL_clamp(s.my-46,0,s.h-40);
+        ui_rect(x,y,162,37,4,palette_ui->selected);
+        cube(x+9,y+9,18,palette_ui->accent);
+        clipped(x+35,y+8,117,14,palette_ui->text,s.label[s.payload-1]);
+    }
     if(board.open) team_draw();
+    if(s.guide) guide();
     ui_end();
     return true;
 }
@@ -689,8 +668,8 @@ static void task(int id) {
     if(id==NEW) {
         if(SDL_snprintf(s.path,sizeof(s.path),"%s/%s",s.directory,s.input)>=(int)sizeof(s.path)) return;
         args[4]="new"; args[5]=s.path; args[6]="--template"; args[7]=s.tempest?"tempest":s.salvage?"salvage":s.circuit?"circuit":s.harbor?"harbor":"blank";
-        args[8]="--world"; args[9]=s.region==2?"ember":s.region==1?"rime":"aster";
-        args[10]="--look"; args[11]=s.classic?"classic":"cinematic";
+        args[8]="--world"; args[9]=!s.options?"grid":s.region==2?"ember":s.region==1?"rime":"aster";
+        args[10]="--look"; args[11]=s.options && s.classic?"classic":"cinematic";
     } else if(id==BUILD) args[4]=s.root;
     else {
         const char *key=SDL_getenv("PARALLAX_UPDATE_KEY"),*home=SDL_getenv("PARALLAX_HOME");
@@ -727,9 +706,21 @@ static int activate(int a) {
         if(a==CANCEL || a==QUIT) s.pending=0;
         return 0;
     }
+    if(s.guide) {
+        if(a==CANCEL || a==QUIT) { s.guide=0; s.nhits=0; }
+        else if(a==PREV && s.guide>1) s.guide--;
+        else if(a==NEXT && s.guide<5) s.guide++;
+        else if(a==COPY_MCP && s.guide==5) s.copied=copy_mcp()?1:-1;
+        if(a!=QUIT) return 0;
+    }
     if(s.naming) {
-        if(a==CANCEL || a==QUIT) {
-            s.naming=false;
+        if(a==OPTIONS) {
+            s.options=!s.options;
+            s.harbor=s.circuit=s.tempest=s.salvage=s.classic=s.picked_world=false;
+            s.region=0;
+            s.nhits=0;
+        } else if(a==CANCEL || a==QUIT) {
+            s.naming=false; s.nhits=0;
             SDL_StopTextInput(s.window);
             s.log[0][0]=0;
         } else if(a==TEMPLATE || a==TEMPLATE+50 || a==TEMPLATE+51 || a==TEMPLATE+52 || a==TEMPLATE+53) {
@@ -742,10 +733,22 @@ static int activate(int a) {
         return 0;
     }
     if((a==HOME || a==QUIT || a==RELOAD) && s.dirty) { s.pending=a; return 0; }
+    if(a==THEME) {
+        theme.light=s.proof=!s.proof;
+        if(!theme.override && !store_theme()) notice("Theme changed for this session. Set PARALLAX_HOME to a writable app directory to remember it.");
+        return 0;
+    }
+    if(a==SAMPLES && s.kind==1) { s.samples=!s.samples; s.nhits=0; return 0; }
+    if(a==TOUR || a==CONNECT) {
+        s.guide=a==CONNECT?5:1; s.nhits=0; s.copied=0; s.drag=false;
+        return 0;
+    }
     if(a==NEW) {
-        s.naming=true;
+        s.naming=true; s.nhits=0;
+        s.options=s.harbor=s.circuit=s.tempest=s.salvage=s.classic=s.picked_world=false;
+        s.region=0;
         *s.input=0;
-        notice("Use letters, digits and underscores. Start with a letter.");
+        *s.log[0]=0;
         SDL_StartTextInput(s.window);
         return 0;
     }
@@ -815,15 +818,26 @@ static int hotkey(const SDL_KeyboardEvent *e) {
         if(k>='1' && k<='3') return TEAM_OLD+(int)k-'1';
         return k==SDLK_R?TEAM_REFRESH:0;
     }
+    if(s.guide) {
+        if(k==SDLK_ESCAPE || k==SDLK_F1) return CANCEL;
+        if(k==SDLK_LEFT) return PREV;
+        if(k==SDLK_C && s.guide==5) return COPY_MCP;
+        if(k==SDLK_RIGHT || k==SDLK_RETURN) return s.guide==5?0:NEXT;
+        return 0;
+    }
     if(k==SDLK_ESCAPE) return s.pending || s.naming ? CANCEL : s.mode ? STOP : s.kind==1?QUIT:HOME;
     if(s.pending) return k==SDLK_RETURN && s.pending>=IMPORT_A && s.pending<=FORGE_ADD?DISCARD:0;
     if(s.naming) {
         if(k==SDLK_BACKSPACE && *s.input) s.input[strlen(s.input)-1]=0;
+        if(!s.options && (k==SDLK_LEFT || k==SDLK_RIGHT || k==SDLK_TAB)) return OPTIONS;
         if(k==SDLK_TAB) { bool blank=!s.harbor && !s.circuit && !s.salvage && !s.tempest; s.tempest=s.salvage; if(!s.picked_world) s.region=s.tempest?1:0; s.salvage=s.circuit; s.circuit=s.harbor; s.harbor=blank; }
         if(k==SDLK_LEFT || k==SDLK_RIGHT) { s.picked_world=true; s.region=(s.region+(k==SDLK_RIGHT?1:2))%3; }
-        if(k==SDLK_F2) s.classic=!s.classic;
+        if(s.options && k==SDLK_F2) s.classic=!s.classic;
         return k==SDLK_RETURN?CONFIRM:0;
     }
+    if(k==SDLK_F12) return THEME;
+    if(!s.mode && k==SDLK_F1) return TOUR;
+    if(!s.mode && k==SDLK_F2) return CONNECT;
     if(s.kind==1) {
         if(k==SDLK_O) return OPEN;
         if(k==SDLK_N) return NEW;
@@ -861,7 +875,7 @@ static void pointer(float x,float y) {
     else s.mx=s.my=-1;
 }
 static bool credit_target(void) {
-    return !s.focus_lost && !s.drag && !s.naming && !s.pending && !board.open &&
+    return !s.focus_lost && !s.guide && !s.payload && !s.drag && !s.naming && !s.pending && !board.open &&
            !waiting && !s.task && hovered()==CREDIT;
 }
 static int click(int button,float *delta) {
@@ -870,7 +884,7 @@ static int click(int button,float *delta) {
         // Only a matching SDL press and release may launch an external URL.
         if(action) return action==CREDIT?0:activate(action);
     }
-    if(board.open || s.kind!=2 || s.pending || s.task || waiting) return 0;
+    if(s.guide || s.focus_lost || board.open || s.kind!=2 || s.pending || s.task || waiting) return 0;
     float x=s.mx*s.scale-s.vx,y=s.my*s.scale-s.vy;
     if(x<0 || x>=s.vw || y<0 || y>=s.vh) return 0;
     if(button==SDL_BUTTON_LEFT) s.drag=true;
@@ -927,6 +941,31 @@ int studio_input(SDL_Window *window,float *delta) {
            e.type==SDL_EVENT_WINDOW_MOUSE_LEAVE || e.type==SDL_EVENT_WINDOW_RESIZED ||
            e.type==SDL_EVENT_DROP_FILE || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
            e.type==SDL_EVENT_QUIT) s.credit_pressed=false;
+        if(s.payload) {
+            // Drag is purely visual until release. Cancellation never touches history.
+            if(e.type==SDL_EVENT_MOUSE_MOTION) { pointer(e.motion.x,e.motion.y); continue; }
+            if(e.type==SDL_EVENT_MOUSE_BUTTON_UP && e.button.button==SDL_BUTTON_LEFT) {
+                int slot=s.payload-1;
+                s.payload=0;
+                pointer(e.button.x,e.button.y);
+                float x=s.mx*s.scale-s.vx,y=s.my*s.scale-s.vy;
+                if(hovered()==ADD_A+slot) return ADD_A+slot;
+                if(x>=0 && x<s.vw && y>=0 && y<s.vh) {
+                    delta[8]=(2*x-s.vw)/s.vh;
+                    delta[9]=1-2*y/s.vh;
+                    return 532+slot;
+                }
+                continue;
+            }
+            if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN || e.type==SDL_EVENT_KEY_DOWN || e.type==SDL_EVENT_DROP_FILE) {
+                s.payload=0; continue;
+            }
+            if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST || e.type==SDL_EVENT_WINDOW_HIDDEN ||
+               e.type==SDL_EVENT_WINDOW_MINIMIZED || e.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+               e.type==SDL_EVENT_WINDOW_RESIZED || e.type==SDL_EVENT_WINDOW_MOUSE_LEAVE ||
+               e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED || e.type==SDL_EVENT_QUIT) s.payload=0;
+            else continue;
+        }
         if(s.handle) {
             int action=0;
             if(e.type==SDL_EVENT_QUIT || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -960,7 +999,7 @@ int studio_input(SDL_Window *window,float *delta) {
         case SDL_EVENT_WINDOW_FOCUS_LOST: s.focus_lost=true; s.drag=false; memset(delta,0,10*sizeof(float)); break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: s.focus_lost=false; break;
         case SDL_EVENT_DROP_FILE:
-            if(!board.open && !s.task && !s.naming && !waiting && !s.pending && e.drop.data &&
+            if(!s.guide && !board.open && !s.task && !s.naming && !waiting && !s.pending && e.drop.data &&
                (s.kind==1 || (!s.mode && *s.root)))
                 a=file_result(s.kind==1?OPEN:IMPORT_A+s.slot,e.drop.data);
             break;
@@ -972,7 +1011,10 @@ int studio_input(SDL_Window *window,float *delta) {
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             pointer(e.button.x,e.button.y);
             s.credit_pressed=e.button.button==SDL_BUTTON_LEFT && credit_target();
-            if(!s.credit_pressed) a=click(e.button.button,delta);
+            if(!s.credit_pressed && !s.focus_lost) a=click(e.button.button,delta);
+            if(s.grid && a>=ADD_A && a<ADD_A+PROP_SLOTS) {
+                s.drag=false; s.payload=a-ADD_A+1; a=0;
+            }
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if(s.credit_pressed && e.button.button==SDL_BUTTON_LEFT) {
@@ -983,6 +1025,7 @@ int studio_input(SDL_Window *window,float *delta) {
             s.drag=false;
             break;
         case SDL_EVENT_MOUSE_WHEEL:
+            if(s.guide || s.naming || s.pending) break;
             if(board.open) { team_action(e.wheel.y<0?TEAM_DOWN:TEAM_UP); break; }
             if(s.mx<232) s.scroll+=e.wheel.y<0?1:-1;
             break;
@@ -1002,7 +1045,7 @@ int studio_input(SDL_Window *window,float *delta) {
         }
         if(a) return a;
     }
-    if(!s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
+    if(!s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
         const bool *keys=SDL_GetKeyboardState(NULL);
         if(!keys[SDL_SCANCODE_LCTRL] && !keys[SDL_SCANCODE_RCTRL] && !keys[SDL_SCANCODE_LGUI] && !keys[SDL_SCANCODE_RGUI]) {
             delta[3]=keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S];
@@ -1013,6 +1056,10 @@ int studio_input(SDL_Window *window,float *delta) {
     return 0;
 }
 
+// The original player overlay is independent of editor preferences.
+enum {
+    WHITE=0xedf2faff, ACCENT=0x73e7d2ff, DIM=0x9faec2ff, GOLD=0xffc486ff, CORAL=0xff958dff, BLUE=0x90baffff
+};
 // Game rules send two spheres in world metres plus progress and elapsed tenths.
 // Project code controls the data. GL projection and typography stay on the host.
 int px_game_hud(const char *title,size_t n,const int *state,size_t count,const float *xyz,size_t length) {
@@ -1053,15 +1100,15 @@ static void tempest_overlay(float l,float t,float w,float h,const float *eye) {
     bold(l+41,t+30,19,brass,"TEMPEST");
     SDL_snprintf(buf,sizeof(buf),"%02d : %02d",clock/600,clock/10%60);
     mono(l+173,t+34,13,WHITE,buf);
-    for(int i=0;i<5;i++) ui_rect(l+41+i*40,t+64,36,4,2,i<done?TEAL:0x455865ff);
+    for(int i=0;i<5;i++) ui_rect(l+41+i*40,t+64,36,4,2,i<done?ACCENT:0x455865ff);
     ui_rect(l+w-268,t+22,244,44,7,ink);
     const char *parts[]={"COIL","GLASS","LENS"};
     for(int i=0;i<3;i++) {
         bool have=(bits&(8<<i))!=0;
         float x=l+w-251+76*i;
-        ui_outline(x,t+39,10,10,5,2,have?TEAL:DIM);
-        if(have) ui_rect(x+2,t+41,6,6,3,TEAL);
-        mono(x+17,t+35,13,have?TEAL:DIM,parts[i]);
+        ui_outline(x,t+39,10,10,5,2,have?ACCENT:DIM);
+        if(have) ui_rect(x+2,t+41,6,6,3,ACCENT);
+        mono(x+17,t+35,13,have?ACCENT:DIM,parts[i]);
     }
     if(phase==2) {
         ui_rect(cx-257,t+22,514,67,9,ink);
@@ -1074,7 +1121,7 @@ static void tempest_overlay(float l,float t,float w,float h,const float *eye) {
         centered(cx,cy-59,26,brass,"Rescue paused");
         SDL_snprintf(buf,sizeof(buf),"%d / 5     •     %d points     •     %d.%d s",done,s.progress[0],clock/10,clock%10);
         centered(cx,cy-11,17,WHITE,buf);
-        centered(cx,cy+35,14,TEAL,player?"K   Save      L   Load      Space   Resume":"Space   Resume");
+        centered(cx,cy+35,14,ACCENT,player?"K   Save      L   Load      Space   Resume":"Space   Resume");
         if(player) {
             const char *feedback=*s.log[0]?s.log[0]:"Save your progress or return to the last checkpoint.";
             float width=ui_measure(UI_SANS,14,feedback);
@@ -1102,7 +1149,7 @@ static void tempest_overlay(float l,float t,float w,float h,const float *eye) {
         float width=fmaxf(582,ui_measure(UI_BOLD,17,s.game)+48);
         ui_rect(cx-width/2,t+h-93,width,71,8,ink);
         centered(cx,t+h-83,17,in_range?brass:WHITE,s.game);
-        centered(cx,t+h-51,13,TEAL,hint);
+        centered(cx,t+h-51,13,ACCENT,hint);
     }
 }
 
@@ -1116,16 +1163,16 @@ bool game_overlay(int width,int height,int vx,int vy,int vw,int vh,const float *
     if(tow>=3) { tempest_overlay(left,top,w,h,eye); ui_end(); return true; }
     int score=s.progress[0],done=s.progress[1],total=s.progress[2],time=s.progress[3],mode=s.progress[4];
     ui_rect(left+23,top+21,254,62,8,0x071520e6);
-    ui_rect(left+23,top+32,3,40,1,TEAL);
+    ui_rect(left+23,top+32,3,40,1,ACCENT);
     clipped(left+39,top+28,218,16,WHITE,s.game);
     SDL_snprintf(buf,sizeof(buf),"%s  %02d / %02d    %d PTS",tow?"PODS":"GATES",done,total,score);
-    mono(left+40,top+54,13,TEAL,buf);
+    mono(left+40,top+54,13,ACCENT,buf);
     ui_rect(left+w-152,top+21,129,42,8,0x071520e6);
     SDL_snprintf(buf,sizeof(buf),"%02d:%02d.%d",time/600,time/10%60,time%10);
     mono(left+w-133,top+29,19,WHITE,buf);
     if(mode) {
         ui_rect(cx-213,cy-79,426,158,14,0x081623ed);
-        centered(cx,cy-57,25,mode==1?WHITE:TEAL,mode==1?(tow?"Tow paused":"Flight paused"):(tow?"Salvage complete":"Course complete"));
+        centered(cx,cy-57,25,mode==1?WHITE:ACCENT,mode==1?(tow?"Tow paused":"Flight paused"):(tow?"Salvage complete":"Course complete"));
         SDL_snprintf(buf,sizeof(buf),"%d points    /    %d.%d s",score,time/10,time%10);
         centered(cx,cy-12,18,WHITE,buf);
         centered(cx,cy+33,14,DIM,mode==1?"Space   Resume":tow?"R   Tow again       Esc   Exit":"R   Fly again       Esc   Exit");
@@ -1146,9 +1193,9 @@ bool game_overlay(int width,int height,int vx,int vy,int vw,int vh,const float *
         float u=cx+dx,v=cy+dy,r=on?fminf(88,fmaxf(31,k*s.goal[3])):22;
         if(!on) {
         ui_outline(u-r,v-r,2*r,2*r,r,6,0x062e36aa);
-        ui_outline(u-r,v-r,2*r,2*r,r,3,TEAL);
+        ui_outline(u-r,v-r,2*r,2*r,r,3,ACCENT);
             float angle=atan2f(dy,dx),a=cosf(angle),b=sinf(angle);
-            ui_triangle(u+12*a,v+12*b,u-7*a+9*b,v-7*b-9*a,u-7*a-9*b,v-7*b+9*a,TEAL);
+            ui_triangle(u+12*a,v+12*b,u-7*a+9*b,v-7*b-9*a,u-7*a-9*b,v-7*b+9*a,ACCENT);
         }
         float tag=on?fmaxf(top+86,v-r-45):v-r-45;
         if(tow && !on && dy>0 && fabsf(dx)<130) tag=v+r+8;
@@ -1156,7 +1203,7 @@ bool game_overlay(int width,int height,int vx,int vy,int vw,int vh,const float *
         ui_rect(u-78,tag,156,26,5,0x061a22e8);
         if(tow) SDL_snprintf(buf,sizeof(buf),"%s    /    %d m",tow==1?"PICK UP":"DEPOT",s.progress[6]);
         else SDL_snprintf(buf,sizeof(buf),"%02d     /     %.0f m",done+1,distance);
-        centered(u,tag+5,13,TEAL,buf);
+        centered(u,tag+5,13,ACCENT,buf);
         ui_rect(cx-233,top+h-53,466,31,7,0x081623dc);
         centered(cx,top+h-47,13,WHITE,tow?"WASD   Pilot     E   Brake     Auto tow & unload     R   Restart":"WASD   Fly      Drag   Steer      E/C   Climb / dive      R   Restart");
     }

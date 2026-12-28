@@ -4,6 +4,8 @@
 // Host side of the workbench. Blood owns the scene, history and game clock.
 // Each hit region is emitted with its visual and consumed before the next draw.
 bool studio_active(void);
+bool studio_needs_world(void);
+bool studio_proof(void);
 void studio_close(void);
 void studio_view(int w,int h,int *x,int *y,int *width,int *height);
 int studio_input(SDL_Window *window,float *delta);

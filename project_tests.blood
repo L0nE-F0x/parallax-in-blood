@@ -466,3 +466,131 @@ test "handle previews commit once and reject a bad release without losing histor
     assert !project_drag(mut drag,mut j,209,3,2)
     assert project_drag(mut drag,mut j,210,1,-99) && j.editor.scene.items[0].height==1
 }
+
+priv const GRID_PROJECT:str = """
+{"schema":1,"project":"blocks","engine_version":"0.1.0","blood_toolchain":"0.0.24",
+ "world":"grid","scene":"scene.pxs","model":"models/cube.glb","second":"models/wall.glb",
+ "asset2":"models/pillar.glb","asset3":"models/ramp.glb","asset4":"models/slab.glb"}
+"""
+
+priv fn grid_fixture() -> Journey {
+    let j=start_journey(Options { scene:COAST,edit:true,island:surface.GRID,traffic:0 },surface.grid_map())
+    j.editor.half_x=[0.5,1.0,0.16666667,1.0,2.0,0.0,0.0,0.0]
+    j.editor.half_z=[0.5,0.0625,0.16666667,1.5,2.0,0.0,0.0,0.0]
+    j
+}
+
+test "grid is a static project plane with no archipelago, scripted actors or weather" {
+    assert environment_fields(GRID_PROJECT)==.Some((surface.GRID,0i32,0i32))
+    for invalid in ["circuit","salvage","tempest"] {
+        assert environment_fields("{\"world\":\"grid\",\"play\":\"$invalid\"}") is .None
+    }
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    setup_weather(mut j,p,0,Options { weather:100 })
+    assert j.editor.scene.count==0 && prop_frame(j).len()==16 && !project_dirty(p,j)
+    assert weather_strength(j)==0.0 && !j.weather.village && light_frame(j).is_empty()
+    assert j.heights.len()==surface.SIDE*surface.SIDE && surface.height(j.heights,0.0,0.0)==1.0
+    assert !streaming(j) && adjacent(j)== -1 && j.islands.stream.active==surface.GRID
+    request_island(mut j,surface.ASTER)
+    assert !streaming(j) && !j.landing.open
+    assert !project_pick(mut j,0.0,0.0) && !review_camera(mut j,1,1)
+    for shot in 1i32..5i32 {
+        assert review_camera(mut j,shot,0)
+        let (x,y,z)=pointer_direction(j.pilot,0.0,0.0)
+        let t=(surface.GRID_Y-j.pilot.y)/y
+        assert t>0.0 && (j.pilot.x+x*t).abs()<1e-6 && (j.pilot.z+z*t).abs()<1e-6
+    }
+    assert project_play(mut p,mut j)
+    let keys:[i32;5]=['g','u','l','p','y']
+    for key in keys { assert command(mut j,key) }
+    assert !j.lantern && j.view==COAST && !j.landing.open && j.passage.direction==0
+    assert surface.crate_frame(j.debris).is_empty() && project_stop(mut p,mut j)
+}
+
+test "grid Vista stays fixed across edits while Hero and opening a project frame distant placements" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert review_camera(mut j,4,0)
+    let fixed=j.pilot.clone()
+    for x in [800i32,840] {
+        assert set_placement(mut j,Placement { x,z:0,slot:0,height:1 },true)
+        frame_grid(mut j,0)
+        assert j.pilot.x>800.0
+        assert review_camera(mut j,4,0)
+        assert j.pilot.x==fixed.x && j.pilot.y==fixed.y && j.pilot.z==fixed.z
+        assert j.pilot.yaw==fixed.yaw && j.pilot.pitch==fixed.pitch
+    }
+    assert review_camera(mut j,1,1) && j.pilot.x>800.0 && j.pilot.x<810.0
+    assert review_camera(mut j,2,2) && j.pilot.x>840.0
+    assert command(mut j,129) && review_camera(mut j,4,0)
+    assert j.pilot.x==fixed.x && j.pilot.y==fixed.y && j.pilot.z==fixed.z
+}
+
+test "grid palette clicks and viewport drops anchor blocks on the visible plane with one undo step" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    for slot in 0i32..5i32 {
+        assert project_add(mut j,slot)
+        let q=j.editor.scene.items[0]
+        assert q.x==0 && q.z==0 && q.slot==slot && q.height==[1i32,2,3,1,1][slot.to_u64()]
+        assert command(mut j,'x') && j.editor.scene.count==0
+    }
+    assert block_height("models/import.glb")==1 && block_height("models/wall-1.glb")==1
+    let before=j.editor.undo.len()
+    let px=j.pilot.x
+    assert !project_drop(mut j,5,0.0,0.0) && !project_drop(mut j,0,0.0,1.1)
+    j.pilot.pitch=0.3
+    assert !project_drop(mut j,0,0.0,0.0) && j.editor.undo.len()==before
+    frame_grid(mut j,0)
+    assert project_drop(mut j,0,0.0,0.0) && j.editor.undo.len()==before+1
+    let item=j.editor.scene.items[0]
+    assert item.x==0 && item.z==0 && j.pilot.x==px && project_pick(mut j,0.0,0.0)
+    let frame=prop_frame(j)
+    for v in frame { assert v.is_finite() }
+    assert frame.len()==32 && frame[29]==1.0f32
+    let .Some(audit)=inspect_site(j) else { assert false; return }
+    assert audit.footprint.clear && audit.approach.clear && audit.footprint.grade==0.0
+    let .Some(hit)=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,0.0,20.0,0.0,0.0,-1.0,0.0,30.0)
+        else { assert false; return }
+    assert hit.solid_index==0 && hit.y==2.0
+    assert command(mut j,'z') && j.editor.scene.count==0
+    assert command(mut j,142) && j.editor.scene.items[0].id==item.id
+    assert project_drop(mut j,1,0.5,0.0)
+    assert j.editor.scene.items[1].x!=0 && j.editor.scene.items[1].height==2
+    assert project_play(mut p,mut j) && !project_drop(mut j,0,0.0,0.0)
+    let delta=Vec.filled(10,0.0f32)
+    delta[3]=1.0f32
+    update(mut j,100000000,delta)
+    assert j.pilot.x<px && j.pilot.x>px-1.0 && j.viewer.clock.ticks==12
+    j.pilot.x=0.0
+    j.pilot.z=0.0
+    surface.land(mut j.pilot,j.heights)
+    assert (j.pilot.y-3.78).abs()<1e-6
+    assert project_stop(mut p,mut j) && j.pilot.x==px && j.editor.scene.count==2
+}
+
+test "grid projects persist authored sizes and stable IDs after emptying, editing and reloading" {
+    provide { std.sys.Host } {
+        let root="bin/grid-test-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        std.sys.write_text("$root/parallax.json",GRID_PROJECT)?
+        std.sys.write_text("$root/scene.pxs",encode_project_scene(j.editor.scene,j.settings))?
+        assert project_reload(mut p,mut j) && j.editor.scene.count==0 && !project_dirty(p,j)
+        assert project_add(mut j,2) && j.editor.scene.items[0].height==3
+        assert command(mut j,'4') && command(mut j,'2') && project_save(mut p,j)
+        let saved=j.editor.scene.items[0]
+        assert command(mut j,'x') && j.editor.scene.count==0
+        assert project_reload(mut p,mut j) && j.editor.scene.items[0]==saved && saved.height==4
+        assert command(mut j,'x') && project_save(mut p,j) && project_reload(mut p,mut j)
+        assert project_add(mut j,0) && j.editor.scene.items[0].id>saved.id
+    }
+}

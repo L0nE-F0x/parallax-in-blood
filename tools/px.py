@@ -123,7 +123,13 @@ def copy_sdk_packages(sdk_root, dest_sdk_dir):
             shutil.copy2(entry, dst_dir / name)
 
 
-def render_starter_main(pkg_name):
+def render_starter_main(pkg_name, grid):
+    if grid:
+        terrain_setup = "    let _ = seed\n    let heights = surface.grid_map()"
+    else:
+        terrain_setup = """    let heights = Vec.filled(surface.SIDE * surface.SIDE, 0.0f32)
+    let ok = surface.fill_strip_serial(seed, surface.ASTER, 0, surface.SIDE, mut heights.view_of_mut())
+    if !ok { return (clock.ticks, vis_count, -1.0) }"""
     return f"""namespace {pkg_name}
 
 pub fn run_probe(seed: u64) -> (u64, u64, f64) {{
@@ -139,11 +145,9 @@ pub fn run_probe(seed: u64) -> (u64, u64, f64) {{
     let visible: Vec<u32> = Vec.with_capacity(2)
     let vis_count = engine.cull_spheres(f, spheres.view_of(), mut visible)
 
-    let heights = Vec.filled(surface.SIDE * surface.SIDE, 0.0f32)
-    let ok = surface.fill_strip_serial(seed, surface.ASTER, 0, surface.SIDE, mut heights.view_of_mut())
-    if !ok {{ return (clock.ticks, vis_count, -1.0) }}
+{terrain_setup}
     let terrain = surface.index(heights)
-    let hit = surface.raycast_terrain_accel(terrain, heights, -218.0, 400.0, 1202.0, 0.0, -1.0, 0.0, 600.0)
+    let hit = surface.raycast_terrain_accel(terrain, heights, {0.0 if grid else -218.0}, 400.0, {0.0 if grid else 1202.0}, 0.0, -1.0, 0.0, 600.0)
     let hit_y = match hit {{
         .Some(h) => h.y
         .None => -1.0
@@ -153,20 +157,20 @@ pub fn run_probe(seed: u64) -> (u64, u64, f64) {{
 }}
 
 pub fn main() -> u8 needs {{ std.sys.Stdio }} {{
-    let (ticks, visible, hit_y) = run_probe(42u64)
+    let (ticks, visible, hit_y) = run_probe({0 if grid else 42}u64)
     if ticks != 6 || visible != 1 || !(hit_y > 0.0) {{
         std.sys.Stdio.eprintln("{pkg_name} probe failed")
         return 1
     }}
     try {{
-        std.sys.Stdio.write_out("Parallax SDK project {pkg_name} | ticks ${{ticks}} | visible ${{visible}} | beacon_y ${{hit_y.round().to_i32()}} m\\n")?
+        std.sys.Stdio.write_out("Parallax SDK project {pkg_name} | ticks ${{ticks}} | visible ${{visible}} | {"grid_y" if grid else "beacon_y"} ${{hit_y.round().to_i32()}} m\\n")?
         0
     }} catch {{ std.sys.IoError {{ .. }} => 1 }}
 }}
 """
 
 
-def render_starter_tests(pkg_name):
+def render_starter_tests(pkg_name, grid):
     return f"""namespace {pkg_name}
 
 test "fixed 120 Hz clock and frustum culling" {{
@@ -187,17 +191,19 @@ test "fixed 120 Hz clock and frustum culling" {{
 }}
 
 test "terrain generation and pyramid-DDA raycast" {{
-    let (ticks, visible, hit_y) = run_probe(42u64)
+    let (ticks, visible, hit_y) = run_probe({0 if grid else 42}u64)
     assert(ticks == 6)
     assert(visible == 1)
-    assert(hit_y > 1.0 && hit_y < 200.0)
+    assert({"hit_y == surface.GRID_Y" if grid else "hit_y > 1.0 && hit_y < 200.0"})
 }}
 """
 
 
 def cmd_new(args):
     if not args.world:
-        args.world = "rime" if args.template == "tempest" else "aster"
+        args.world = {"blank": "grid", "tempest": "rime"}.get(args.template, "aster")
+    if args.world == "grid" and args.template != "blank":
+        raise ValueError("The grid requires the blank template. Choose an island for a sample.")
     if args.mass is not None and args.template != "salvage":
         raise ValueError("--mass requires a Salvage project")
     target = Path(args.dir).resolve()
@@ -234,17 +240,21 @@ def cmd_new(args):
         "min_opengl": MIN_OPENGL,
         "sdk_packages": list(SDK_PACKAGES),
         "scene": "scene.pxs",
-        "model": "models/lighthouse.glb",
-        "second": "models/lookout.glb",
     }
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".px-new-") as tmp:
         staged = Path(tmp) / "project"
         copy_sdk_packages(sdk_root, staged / "sdk")
         (staged / "models").mkdir()
-        if args.template != "tempest":
+        if args.world != "grid" and args.template != "tempest":
+            manifest.update(model="models/lighthouse.glb", second="models/lookout.glb")
             for field in ("model", "second"):
                 shutil.copy2(sdk_root / manifest[field], staged / manifest[field])
-        if args.template == "circuit":
+        if args.world == "grid":
+            import grid_primitives
+            for index, path in enumerate(grid_primitives.write_models(staged / "models")):
+                manifest[("model", "second")[index] if index < 2 else f"asset{index}"] = path
+            atomic_write_text(staged / "scene.pxs", "PARALLAX 4\n0 6 0 1" + " -1" * 16 + "\n")
+        elif args.template == "circuit":
             manifest["play"] = "circuit"
             (staged / "logic").mkdir()
             # Host-only game hooks refer to Journey. Keep them out of the
@@ -289,8 +299,8 @@ def cmd_new(args):
             atomic_write_text(staged / "scene.pxs", f"PARALLAX {2 if rows else 1}\n{light}\n{rows}")
         atomic_write_text(staged / "workspace.blood", workspace)
         atomic_write_text(staged / "package.blood", package)
-        atomic_write_text(staged / "main.blood", render_starter_main(pkg_name))
-        atomic_write_text(staged / "game_tests.blood", render_starter_tests(pkg_name))
+        atomic_write_text(staged / "main.blood", render_starter_main(pkg_name, args.world == "grid"))
+        atomic_write_text(staged / "game_tests.blood", render_starter_tests(pkg_name, args.world == "grid"))
         atomic_write_json(staged / "parallax.json", manifest)
         if target.exists() and os.name == "nt":
             target.rmdir()  # Windows cannot move a directory over an empty one.
@@ -572,7 +582,8 @@ def build_parser():
     n.add_argument("dir", help="Target directory for the new project")
     n.add_argument("--name", help="Blood package name (defaults to directory basename)")
     n.add_argument("--sdk", help="Path to Parallax SDK root")
-    n.add_argument("--world", choices=("aster", "rime", "ember"))
+    n.add_argument("--world", choices=("grid", "aster", "rime", "ember"),
+                   help="Default grid for blank, Rime for Tempest, Aster for other samples")
     n.add_argument("--look", choices=("classic", "cinematic"), default="cinematic")
     n.add_argument("--mass", type=int, choices=range(1, 6), help="Salvage payload mass (default 2)")
     n.add_argument("--template", choices=("blank", "harbor", "circuit", "salvage", "tempest"), default="blank")

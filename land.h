@@ -3,6 +3,11 @@
 #include <stddef.h>
 #include "graphics/gl_api.h"
 
+enum { LAND_GRID=3 };
+// The drafting stage consumes no chart, height textures or patch stream.
+int land_stage_init(GLuint (*build)(const char *, const char *));
+// Report palette changes so the host can discard stale temporal samples.
+bool land_stage_proof(bool enabled);
 void land_bind_atlas(void);
 void land_snow(int quality);
 int land_init(const float *map, size_t n, GLuint (*build)(const char *, const char *),int detailed);

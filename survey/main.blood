@@ -1,9 +1,9 @@
 namespace survey
 
 priv const HELP: str = """
-survey [--all] [--island aster|rime|ember] [--seed N] [--route AX AZ BX BZ] [--forge lookout|station] [--glb FILE.glb]
-survey --sites aster|rime|ember X Z STEP
-survey --audit-site aster|rime|ember ID LENGTH WIDTH SCENE.pxs SLOT0.glb [SLOT1.glb ...]
+survey [--all] [--island aster|rime|ember|grid] [--seed N] [--route AX AZ BX BZ] [--forge lookout|station] [--glb FILE.glb]
+survey --sites aster|rime|ember|grid X Z STEP
+survey --audit-site aster|rime|ember|grid ID LENGTH WIDTH SCENE.pxs SLOT0.glb [SLOT1.glb ...]
   --audit-site checks a v4 placement and its +Z approach against terrain and
   other placements. Use whole metres (length 1..48, width 1..20) and GLBs in slot order.
   Headless Blood engine verification tool using engine, surface, assets and forge
@@ -32,12 +32,14 @@ priv struct Options {
 }
 
 priv fn default_seed(island: i32) -> u64 {
+    if island==surface.GRID { return 0u64 }
     if island==surface.RIME { return 731u64 }
     if island==surface.EMBER { return 1804u64 }
     42u64
 }
 
 priv fn island_name(island: i32) -> str {
+    if island==surface.GRID { return "Grid" }
     if island==surface.RIME { return "Rime Sound" }
     if island==surface.EMBER { return "Ember Cay" }
     "Cape Aster"
@@ -50,6 +52,7 @@ priv fn parse_coord(text: str) -> Option<i32> {
 }
 
 priv fn world_id(name:str) -> Option<i32> {
+    if name=="grid" { return .Some(surface.GRID) }
     if name=="aster" { return .Some(surface.ASTER) }
     if name=="rime" { return .Some(surface.RIME) }
     if name=="ember" { return .Some(surface.EMBER) }
@@ -117,7 +120,7 @@ pub fn parse_options(args: Vec<str>) -> Option<Options> {
 // Relief estimates variation around a small foundation. Dry only describes
 // the centre and does not imply clearance for any particular model.
 priv fn site_grid(o:Options,heights:Vec<f32>) -> str {
-    let world=["aster","rime","ember"][o.island.to_u64()]
+    let world=["aster","rime","ember","grid"][o.island.to_u64()]
     let out="{\"world\":\"$world\",\"seed\":${o.seed},\"x\":${o.ax},\"z\":${o.az},\"step\":${o.site_step},\"sites\":["
     let first=true
     for row in 0i32..9i32 {
@@ -166,12 +169,13 @@ pub struct Report {
 pub fn run_survey(o: Options, glb_bytes: Option<Vec<u8>>) -> Option<Report> needs { std.tasks.Tasks } {
     let prof=engine.profiler(16,16666667)
     let t0=std.perf.now_ns()
-    let heights=surface.island_map(o.seed,o.island)
+    let heights=surface.project_map(o.seed,o.island)
     let t1=std.perf.now_ns()
     engine.record_stage(mut prof,engine.STAGE_STREAM,t1-t0)
 
     let hs=heights.view_of()
     let n=hs.len()
+    if n!=surface.SIDE*surface.SIDE { return .None }
     let vmin=std.simd.f32x8.splat(hs[0])
     let vmax=vmin
     let zero=std.simd.f32x8.splat(0.0f32)
@@ -270,7 +274,7 @@ priv fn execute(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sy
         return 0
     }
     if o.site_step>0 {
-        let heights=surface.island_map(o.seed,o.island)
+        let heights=surface.project_map(o.seed,o.island)
         std.sys.Stdio.write_out(site_grid(o,heights))?
         return 0
     }

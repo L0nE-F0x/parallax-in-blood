@@ -76,6 +76,32 @@ class Player(unittest.TestCase):
         (moved / "FONT_LICENSE.txt").unlink()
         self.invoke(*BUILD, "--verify", moved, ok=False)
 
+    def test_grid_stays_empty_and_all_primitives_travel_with_player(self):
+        source = self.work / "sandbox"
+        self.invoke(*PX, "new", source)
+        blank, placed, replay = [self.work / (label + ".png") for label in ("blank", "placed", "replay")]
+        live = [HOST, "--play-project", source, "--size", "800x450"]
+        self.invoke(*live, "--capture", blank)
+        self.invoke(*BUILD, source, "--out", self.out)
+        self.assertTrue((self.out / "shaders/stage.frag").is_file())
+        self.assertEqual(len(list((self.out / "project/models").glob("*.glb"))), 5)
+        help_text = (self.out / "PLAY.txt").read_text()
+        self.assertNotIn("G throws", help_text)
+        self.assertNotIn("M toggles", help_text)
+        self.assertIn("Enter lands", help_text)
+        empty = self.out.rename(self.work / "empty grid")
+        self.invoke(empty / "bin" / ("sandbox" + EXT), "--capture", replay, "--size", "800x450")
+        self.assertTrue(blank.read_bytes() == replay.read_bytes())
+        (source / "scene.pxs").write_text("PARALLAX 4\n0 6 0 6" + " -1"*16 +
+            "\n0 0 1 0 0 1\n-3 -3 2 0 1 2\n3 -3 3 15 2 3\n3 0 1 0 3 4\n-5 3 1 0 4 5\n")
+        self.invoke(*live, "--capture", placed)
+        self.assertTrue(blank.read_bytes() != placed.read_bytes(), "Placed primitives did not render")
+        self.invoke(*BUILD, source, "--out", self.out)
+        shutil.rmtree(source)
+        self.invoke(self.out / "bin" / ("sandbox" + EXT), "--capture", replay, "--size", "800x450")
+        self.assertTrue(placed.read_bytes() == replay.read_bytes())
+        self.invoke(*BUILD, "--verify", self.out)
+
     def test_cinematic_resolve_repeats_and_respects_quality(self):
         def capture(quality, temporal, mist):
             path = self.work / "result.png"

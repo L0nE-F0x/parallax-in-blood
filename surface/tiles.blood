@@ -413,7 +413,7 @@ pub fn tiles(terrain: Terrain, p: Pilot, aspect: f64) -> Vec<i32> {
 /// Biome-aware canopy patch list for visible LOD 0..2 patches whose elevation
 /// overlaps the biome's tree band and lies within billboard draw distance.
 pub fn canopy_tiles(terrain: Terrain, p: Pilot, aspect: f64, biome: i32) -> Vec<i32> {
-    if biome==EMBER || terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
+    if biome==GRID || biome==EMBER || terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
         return []
     }
     let levels=[0u64;1024]
@@ -425,7 +425,7 @@ pub fn canopy_tiles(terrain: Terrain, p: Pilot, aspect: f64, biome: i32) -> Vec<
 /// Build both the terrain patch stream and biome-culled canopy batch from a
 /// single frustum + horizon occlusion pass.
 pub fn tiles_with_canopy(terrain: Terrain, p: Pilot, aspect: f64, biome: i32) -> (Vec<i32>, Vec<i32>) {
-    if terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
+    if biome==GRID || terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
         return (Vec.filled(LEVELS,0i32), [])
     }
     let levels=[0u64;1024]

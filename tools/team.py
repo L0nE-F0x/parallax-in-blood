@@ -147,7 +147,10 @@ def lookup(board, token):
 
 def make_patch(current, staged, args):
     p.check(any(c.isalnum() for c in args["task"]), "Describe your task in a few words.")
-    camera = {"shot": "wide" if current.scene.instances else "vista",
+    # Grid Vista stays fixed at the origin across edits. Supplying a focus
+    # ID opts into a selection-relative view for work elsewhere in the scene.
+    fixed_grid = current.doc.get("world") == "grid" and "focus_id" not in args
+    camera = {"shot": "vista" if fixed_grid or not current.scene.instances else "wide",
               **{k: args[k] for k in p.CAMERA if k in args}}
     p.check("focus_id" not in camera or any(row["id"] == camera["focus_id"] for row in current.scene.instances),
             "Focus on a placement present both before and after the change.")

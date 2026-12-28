@@ -183,32 +183,32 @@ static void team_draw(void) {
     float x=(s.w-1190)/2,y=(s.h-662)/2,r=x+850;
     bool busy=board.process!=NULL,preview=board.valid && !board.conflict;
     ui_rect(0,0,s.w,s.h,0,0x02070adf);
-    ui_rect(x,y,1190,662,12,PANEL);
-    bold(x+26,y+21,21,WHITE,"Agent review");
-    clipped(x+205,y+26,380,15,DIM,s.name);
+    ui_rect(x,y,1190,662,12,palette_ui->panel);
+    bold(x+26,y+21,21,palette_ui->text,"Agent review");
+    clipped(x+205,y+26,380,15,palette_ui->muted,s.name);
     SDL_snprintf(buf,sizeof(buf),"%02d / %02d",board.total?board.index+1:0,board.total);
-    mono(x+678,y+26,14,TEAL,buf);
+    mono(x+678,y+26,14,palette_ui->accent,buf);
     button(x+764,y+15,94,38,"Previous",board.valid && board.index?TEAM_PREV:0,false);
     button(x+867,y+15,85,38,"Next",board.valid && board.index+1<board.total?TEAM_NEXT:0,false);
     button(x+961,y+15,100,38,"Refresh",busy?0:TEAM_REFRESH,false);
     button(x+1070,y+15,94,38,"Close",busy && board.command!=TEAM_REFRESH?0:CANCEL,false);
-    ui_rect(x+26,y+73,800,450,7,INK);
+    ui_rect(x+26,y+73,800,450,7,palette_ui->canvas);
     if(preview) ui_image(board.image[board.pane],x+26,y+73,800,450);
     else {
         const char *state=busy?(board.command==TEAM_REFRESH?"Rendering the comparison...":"Recording your decision..."):
             board.conflict?"Conflict with the saved project":"Agent inbox";
-        bold(x+56,y+243,22,WHITE,state);
-        clipped(x+56,y+287,733,15,GOLD,board.message);
+        bold(x+56,y+243,22,palette_ui->text,state);
+        clipped(x+56,y+287,733,15,palette_ui->warning,board.message);
     }
     const char *panes[]={"Saved","Proposed","Difference"};
     for(int i=0;i<3;i++) button(x+26+134*i,y+540,124,39,panes[i],preview?TEAM_OLD+i:0,preview && board.pane==i);
-    mono(x+467,y+551,12,DIM,"1 / 2 / 3    Compare at the same camera");
-    ui_rect(r,y+73,314,506,7,INK);
+    mono(x+467,y+551,12,palette_ui->muted,"1 / 2 / 3    Compare at the same camera");
+    ui_rect(r,y+73,314,506,7,palette_ui->canvas);
     if(board.valid) {
-        mono(r+17,y+88,14,board.conflict?CORAL:TEAL,board.status);
+        mono(r+17,y+88,14,board.conflict?palette_ui->coral:palette_ui->accent,board.status);
         SDL_snprintf(buf,sizeof(buf),"%.12s",board.revision);
-        mono(r+194,y+89,12,DIM,buf);
-        clipped(r+17,y+118,282,18,WHITE,board.author);
+        mono(r+194,y+89,12,palette_ui->muted,buf);
+        clipped(r+17,y+118,282,18,palette_ui->text,board.author);
         const char *task=board.task;
         for(int line=0;line<5 && *task;line++) {
             size_t n=strlen(task);
@@ -217,24 +217,24 @@ static void team_draw(void) {
                 for(size_t k=34;k>17;k--) if(task[k]==' ') { n=k; break; }
             }
             copy(buf,sizeof(buf),task,n);
-            mono(r+17,y+151+18*line,13,DIM,buf);
+            mono(r+17,y+151+18*line,13,palette_ui->muted,buf);
             task+=n;
             while(*task==' ') task++;
         }
-        ui_rect(r+17,y+245,280,1,0,RULE);
+        ui_rect(r+17,y+245,280,1,0,palette_ui->line);
         for(int i=0;i<TEAM_ROWS;i++) {
             int row=i+board.page*TEAM_ROWS;
-            if(row<board.lines) mono(r+17,y+258+21*i,11,board.conflict?CORAL:WHITE,board.text[row]);
+            if(row<board.lines) mono(r+17,y+258+21*i,11,board.conflict?palette_ui->coral:palette_ui->text,board.text[row]);
         }
         int pages=(board.lines+TEAM_ROWS-1)/TEAM_ROWS;
         SDL_snprintf(buf,sizeof(buf),"Page %d / %d",board.page+1,pages);
-        mono(r+18,y+532,13,DIM,buf);
+        mono(r+18,y+532,13,palette_ui->muted,buf);
         button(r+196,y+521,45,34,"<",board.page?TEAM_UP:0,false);
         button(r+248,y+521,45,34,">",board.page+1<pages?TEAM_DOWN:0,false);
     }
     const char *note=s.dirty?"Save your edits before approving.":s.external?"Project changed on disk. Close and reload before approval.":
         board.conflict?"Conflicting changes cannot be approved.":"Approval saves a recovery snapshot and reloads the scene.";
-    clipped(x+26,y+610,790,14,team_clean()?DIM:GOLD,note);
+    clipped(x+26,y+610,790,14,team_clean()?palette_ui->muted:palette_ui->warning,note);
     button(r,y+599,123,42,"Reject",board.valid?TEAM_REJECT:0,false);
     button(r+134,y+599,180,42,"Approve",preview && team_clean()?TEAM_APPROVE:0,true);
 }

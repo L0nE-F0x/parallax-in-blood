@@ -4,6 +4,13 @@ Use this guide for changes to the engine, editor or sample games. Read the [over
 
 ## Start here
 
+Run `make all`, then `./bin/parallax --hub`. In a disposable project library press **N**, enter a fresh name and press **Enter**. This should create an empty grid with five model slots. Legacy manifests with no world still select Aster. Keep the default consistent across [Studio](STUDIO.md), [px new](tools/px.py) and [project MCP](tools/project_mcp.py). Grid projects support free play. Existing island games retain their own lighting, terrain and rules.
+
+- Keep `surface.GRID` separate from the three-region streamer. The plane at Y = 1 m is shared by rendering, collision, picking and Survey. Use `surface.grid_map()` for a standalone plane or `surface.project_map(seed, world)` in the task-enabled host. Run `./bin/survey --sites grid 0 0 1` separately from `--all`, which covers the islands.
+- Keep [starter shapes](tools/grid_primitives.py), slot order and initial placement heights in sync. Check that clicking the first shape anchors it at the origin. A canceled drag must preserve the scene, selection and undo history.
+- Test **F1**, **F2** and **F12** in the Hub and editor. On Linux, `tools/test_studio_flow.py` exercises real SDL events, rendered theme changes, private preferences, the copied MCP command and saved scenes. Set `PX_TEST_SCREENSHOTS` to a private output directory for review frames. Check captures for local paths before sharing.
+- Keep the original Forge models, [Blood wordmark attribution](THIRD_PARTY_LICENSES.md) and explicit [source kit manifest](tools/pack.py) together. Keep the project library, Studio preferences and private MCP configuration out of the kit.
+
 For [Tempest](TEMPEST.md), keep the SDK host, Forge and Survey together. `make all` builds all three. The six village GLBs come from Forge at project creation. Keep the five mission IDs stable when editing and exercise `--tempest-replay` on each terrain. Run the [team demo](tools/MCP.md) against a new disposable library. Use proposal-only servers for workers. F4 is the local review point. Test native viewport gestures and unsaved-edit guards with `tools/test_team_flow.py`.
 
 For [Circuit](GAMEPLAY.md), keep the built-in data-only path independent from the explicitly trusted source build. Keep shaders in both the kit and the player manifest. [Project MCP](tools/MCP.md) is selected by PARALLAX_PROJECTS. Keep its stdio output clean and run checkout tests with that variable unset. The editor and MCP cooperate via POSIX directory locks. Test conflict, rollback, reload and export while editing. [Cinematic](CINEMATIC.md) is a project look with a Classic fallback. Preserve the sample renderer and v1–v3 readers.

@@ -2,6 +2,26 @@
 
 Use one local stdio server per agent. Set `PARALLAX_PROJECTS` for a shared project library. Leaving it unset selects the original five checkout tools for models, Blender and layouts. These modes are separate. Neither starts a network listener, calls Tripo or needs an API key.
 
+## Propose a cube from the editor
+
+1. Build the SDK with `make all` on Linux. Open the Hub with `./bin/parallax`. Press **N**, type `Blockout`, then press **Enter**. The empty grid has five generated models. Use a dedicated local project library with no symlinked components.
+2. In the Hub or editor, press **F2**, then **C** to copy the MCP settings. Merge the `parallax` entry under your client's `mcpServers`. If your client uses a different format, copy the command, arguments and environment into its stdio settings. Restart the client. Studio leaves your client's files alone.
+3. Ask the agent to call `project_list` and then `project_inspect` with `{"project":"Blockout"}`. Replace `REV` below with the returned revision and call `project_propose` once.
+
+```json
+{
+  "project": "Blockout", "revision": "REV",
+  "author": "Layout", "task": "Place a metre cube at the origin",
+  "operations": [
+    {"op":"add", "x":0, "z":0, "height":1, "yaw":0, "slot":0}
+  ]
+}
+```
+
+4. Open **F4** in the saved project. Compare **1** Saved, **2** Proposed and **3** Difference. Check the operation and click **Approve** or **Reject**. The copied configuration sets `PARALLAX_PROPOSALS_ONLY=1`. Agents using that connection can inspect and propose. Creating projects or directly committing edits requires other permissions. Separate shell and filesystem access remains unchanged.
+
+Grid proposals default to **Vista**, a fixed camera aimed at the origin. This keeps the view stable when geometry changes. For a distant object, give a `focus_id` that exists both before and after the edit and omit `shot` to use a relative Wide view. A moving camera can also produce pixel differences. Read the operations even when the preview looks unchanged.
+
 ## Try the local team workflow
 
 Build the SDK, then use an unused output path from its root on Linux.
@@ -117,7 +137,7 @@ The fixed offscreen benchmark warms up for 24 draws. `frame_ms` reports median, 
 
 ### Build and review a scene together with trusted clients
 
-1. Call `project_list` with `{}`, then `project_create` with `{"project":"port","template":"harbor"}`. Use a fresh directory name with 1–127 ASCII letters, digits, underscores or hyphens, starting with a letter. The default blank template has no props. For a playable route, try `{"project":"race","template":"circuit","world":"rime"}`. Circuit checkpoints follow placement order and require at least two placements. Worlds are `aster` (default), `rime` and `ember`. Looks are `cinematic` (default) and `classic`.
+1. Call `project_list` with `{}`, then `project_create` with `{"project":"port","template":"harbor"}`. Use a fresh directory name with 1–127 ASCII letters, digits, underscores or hyphens, starting with a letter. A name alone, such as `{"project":"blocks"}`, creates an empty grid. Its unplaced slots 0–4 are cube, wall, pillar, ramp and slab. See [grid dimensions](../STUDIO.md#grid-dimensions-and-limits). For a playable route, try `{"project":"race","template":"circuit","world":"rime"}`. Circuit checkpoints follow placement order and require at least two placements. Only `blank` accepts `grid`, its default world. Choose `aster`, `rime` or `ember` explicitly for an empty island. Other templates choose Aster by default, except Tempest which chooses Rime. Looks are `cinematic` (default) and `classic`.
 2. Each worker calls `project_inspect` with `{"project":"port"}`. The result includes `revision`, `instances` with stable IDs, `next_id`, `assets` with material overrides, `light`, `world`, `look` and `play`. Use the returned revision unchanged where the examples show `REV`. Success data is available in `structuredContent` and as JSON in the first text block.
 3. A level designer calls `project_sites` with `{"project":"port","x":-218,"z":1202,"step":20}`. The native Blood survey samples a 9 × 9 grid clipped to the placement bounds in the project's world. Step is 1–100 metres. The centre must be at least 0.5 m above water for `dry` to be true. Smaller `relief` means less height variation across nine samples on an 8 m square. Use `project_audit_site` to check the full model and entrance against terrain and other placements.
 4. An artist calls `project_patch` with the following arguments. The real player renders the proposed scene and returns an inline 800 × 450 PNG. Remove `dry_run` to commit the same operations if satisfied. A dry run leaves the original revision, files and history untouched.

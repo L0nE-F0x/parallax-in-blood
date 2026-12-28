@@ -24,6 +24,7 @@ void atmoWeights(int connected, int biome, float worldEyeX, out float ice, out f
 vec3 horizonColor(float mu, float ice, float desert);
 float cloudShadow(vec2 worldXZ, float y, vec3 light, float cover, float time);
 float castShadow(vec3 pos);
+vec3 stageVeil(vec3 c,float distanceM,float eyeY);
 vec3 localLight(vec3 surface,vec3 n);
 const float PI=3.14159265;
 
@@ -121,6 +122,24 @@ void main() {
     vec3 f0=mix(vec3(.04),base.rgb,m);
     vec3 F=f0+(1.-f0)*pow(1.-clamp(dot(H,V),0.,1.),5.);
     vec3 direct=((1.-F)*(1.-m)*base.rgb/PI+D*vis*F)*nl;
+    if(biome==3) {
+        // Studio key uses the actual shadow camera. Softboxes keep both
+        // sides legible without sampling any island atlas or outdoor light.
+        vec3 R=reflect(-V,N);
+        float side=dot(N,normalize(vec3(-.75,.4,.65)));
+        float gap=max(0.,pos.y-1.);
+        float ao=mix(.44,1.,smoothstep(0.,.58,gap));
+        vec3 fill=mix(vec3(.16,.16,.17),vec3(.59,.63,.69),.5+.5*N.y);
+        fill+=vec3(.32,.33,.35)*max(0.,side);
+        vec3 box=vec3(.20,.235,.27)+vec3(1.42)*smoothstep(.25,.88,R.y);
+        box+=vec3(.84)*smoothstep(.73,.94,abs(R.x));
+        vec3 spec=box*(f0+(max(vec3(1.-r),f0)-f0)*pow(1.-nv,5.))*(1.-r*.68);
+        vec3 c=glow+cavity*ao*(base.rgb*(1.-m)*fill+spec);
+        if(nl>0.) c+=direct*vec3(4.8,4.63,4.42)*castShadow(pos);
+        if(activeProp!=0) c+=vec3(.03,.54,.46)*(.08+pow(1.-nv,3.)*.67);
+        color=vec4(stageVeil(c,length(eye-pos),eye.y),float(surfaceTag));
+        return;
+    }
     float sunVis=0.;
     if(nl>0.) {
         vec2 worldXZ=pos.xz+vec2(connected!=0?float(biome-1)*4096.:0.,0.);

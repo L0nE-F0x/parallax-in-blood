@@ -4,9 +4,9 @@
 
 [Website](https://parallax-in-blood.netlify.app/) · [Start on Linux](#start-on-linux) · [Editor guide](STUDIO.md) · [MCP guide](tools/MCP.md) · [Roadmap](ROADMAP.md)
 
-![Parallax Scene Workbench editing a lighthouse in Northpoint, with the scene tree, transform handles, inspector and asset library](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/workbench.webp)
+![Parallax Scene Workbench editing a lighthouse in Northpoint, with the scene tree, transform handles, inspector and asset library](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/workbench-ink.webp)
 
-**Try the scene above.** [Download Northpoint](https://parallax-in-blood.netlify.app/media/Northpoint.zip), extract the ZIP and choose **Open** in the Hub. Select `Northpoint/parallax.json`. All eight models and the editable scene are included.
+**Open Northpoint.** [Download Northpoint](https://parallax-in-blood.netlify.app/media/Northpoint.zip), extract the ZIP and choose **Open** in the Hub. Select `Northpoint/parallax.json`. All eight models and the editable scene are included.
 
 ## Start on Linux
 
@@ -23,18 +23,24 @@ make all
 
 ### Your first edit
 
-1. In **Project Hub**, choose **New project**. Enter an unused name such as `tideline`, select **Harbor** and **Cape Aster**, then click **Create project**.
-2. Select the lookout in the scene tree and press **B** to frame it. Drag a colored handle to move it. Press **I** to [check the site](SITE.md) for steep ground, water and obstacles along the approach.
-3. Adjust sun height and cloud cover in the inspector. Press **F5** to play. Use **WASD** to fly and drag to look around. **Shift+F5** stops play and restores your camera, selection, unsaved edits and undo history.
+1. In **Project Hub**, press **N**, enter an unused name such as `tideline` and press **Enter**. You start with a blank metre grid. **Browse templates** offers optional landscapes and examples.
+2. Drag a shape from the tray onto the grid. Select it and press **B** to frame it. Drag a handle to move or resize it. **F1** opens the guided tour and **F12** switches between Ink and Proof.
+3. Press **F5** to play. Use **WASD** to fly and drag to look around. **Shift+F5** stops play and restores your camera, selection, unsaved edits and undo history.
 4. Press **Ctrl+S**, then choose **Build**. Open the newest folder under `projects/tideline/builds/` and run `bin/tideline` there. Keep the export together. The player needs the same platform, SDL3 and OpenGL.
+
+![The Switchyard graybox in Proof, with 32 placements built from the five starter shapes](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/blockout-proof.webp)
+
+**[Download Switchyard](https://parallax-in-blood.netlify.app/media/Switchyard.zip)** and open its `parallax.json` to edit the blockout. Select the first cube and press **F7** for the view above. In landscape projects, **I** checks [slope, water and approach clearance](SITE.md).
 
 To explore without creating a project, press **Enter** in the Hub to open the Harbor sandbox. The [Workbench guide](STUDIO.md) covers GLB imports, material editing, draft recovery and command-line exports.
 
 | Project Hub | Agent review |
 | --- | --- |
-| ![The Hub shows local projects alongside a live scene preview](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/hub.webp) | ![The Difference view highlights a proposed change to a lookout in orange](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/agent-difference.webp) |
+| ![Project Hub in the light Proof theme with a tour, sample gallery and agent setup](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/hub-proof.webp) | ![The Difference view highlights a proposed change to a lookout in orange](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/agent-difference-ink.webp) |
 
 ## Review changes from MCP agents
+
+Press **F2** in the Hub or Workbench to copy a local, proposal-only setup for your MCP client. Press **F4** to review pending edits. The [MCP guide](tools/MCP.md) covers client setup and permissions.
 
 In this local demo a scripted lead and two workers use the Model Context Protocol over stdio. They propose new lighting and a taller lookout, playtest the proposed scene and measure frame times. Your saved scene stays untouched. Run from the repository root with a fresh output directory. No model account is required.
 

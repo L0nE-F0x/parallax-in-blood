@@ -81,6 +81,20 @@ pub const ASTER: i32 = 0
 pub const RIME: i32 = 1
 pub const EMBER: i32 = 2
 
+/// A project-only stage, never a member of the streaming archipelago.
+/// Keep the plane above the dry-site threshold and align every mesh to it.
+pub const GRID: i32 = 3
+pub const GRID_Y: f64 = 1.0
+
+pub fn grid_map() -> Vec<f32> {
+    Vec.filled(SIDE*SIDE,GRID_Y.to_f32())
+}
+
+pub fn project_map(seed:u64,world:i32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if world==GRID { return grid_map() }
+    island_map(seed,world)
+}
+
 @inline
 priv fn fade(t: f32) -> f32 {
     let u=std.num.clamp(t,0.0f32,1.0f32)

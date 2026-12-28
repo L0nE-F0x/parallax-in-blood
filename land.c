@@ -20,7 +20,8 @@ static struct {
     GLuint sky, land, canopy, snow, atlas, incoming, horizons, vao, tiles, canopy_vao, canopy_vbo;
     LandLocs sky_loc, land_loc, canopy_loc, snow_loc;
     int rows, biome, connected;
-    bool wire, ready, near_trees, shadows_valid, sky_first;
+    bool wire, ready, near_trees, shadows_valid, sky_first, stage, proof;
+    GLint proof_loc;
     GLuint tree_vao, tree_indices, tree_depth, tree_fbo;
     float light_basis[9],light_origin[3];
     float cover, world_eye_x;
@@ -231,6 +232,13 @@ static void forest_close(void) {
 }
 
 void land_close(void) {
+    if(world.stage) {
+        if(world.vao) glDeleteVertexArrays(1,&world.vao);
+        if(world.land) {
+            prop_forget_receiver(world.land);
+            glDeleteProgram(world.land);
+        }
+    }
     forest_close();
     memset(&world, 0, sizeof(world));
 }
@@ -313,6 +321,23 @@ int land_tree_shadows(float basis[9],float origin[3]) {
     memcpy(basis,world.light_basis,sizeof(world.light_basis));
     memcpy(origin,world.light_origin,sizeof(world.light_origin));
     return 1;
+}
+
+int land_stage_init(GLuint (*build)(const char *, const char *)) {
+    if(!build || world.land) return -1;
+    world.stage=true;
+    world.land=build("screen.vert","stage.frag");
+    if(!world.land) return -1;
+    cache_locs(world.land,&world.land_loc);
+    world.proof_loc=glGetUniformLocation(world.land,"proof");
+    glGenVertexArrays(1,&world.vao);
+    return world.vao && glGetError()==GL_NO_ERROR?0:-1;
+}
+
+bool land_stage_proof(bool enabled) {
+    if(!world.stage || world.proof==enabled) return false;
+    world.proof=enabled;
+    return true;
 }
 
 int land_init(const float *map, size_t n, GLuint (*build)(const char *, const char *),int detailed) {
@@ -576,7 +601,27 @@ static int patches(const float *eye,const float *basis,float aspect,float time,f
 int land_draw(const float *pose, size_t n, float time, float sun, int w, int h,
               const int *batch, size_t length, const int *regions) {
     world.shadows_valid=false;
-    if (!world.land || !pose || n!=5 || w<=0 || h<=0 || !regions || !batch) return -1;
+    if (!world.land || !pose || n!=5 || w<=0 || h<=0 || !regions) return -1;
+    float s=sinf(pose[3]), c=cosf(pose[3]), p=sinf(pose[4]), q=cosf(pose[4]);
+    float basis[]={c,0,s,-p*s,q,p*c,s*q,p,-c*q};
+    float aspect=(float)w/h;
+    if(world.stage) {
+        if(world.biome!=LAND_GRID || length || regions[1] || regions[2] || regions[3]) return -1;
+        // Write floor depth analytically, including 1.0 for empty background.
+        // Restore the conventional GL_LESS test for imported geometry.
+        glBindVertexArray(world.vao);
+        glDisable(GL_BLEND);
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_ALWAYS);
+        camera(world.land,&world.land_loc,pose,basis,aspect,time,sun);
+        glUniform1i(world.proof_loc,world.proof);
+        glDrawArrays(GL_TRIANGLES,0,3);
+        glDepthFunc(GL_LESS);
+        glDisable(GL_DEPTH_TEST);
+        return glGetError()==GL_NO_ERROR?0:-1;
+    }
+    if(!batch) return -1;
     int neighbor=regions[0];
     size_t primary=(size_t)regions[1],second=(size_t)regions[2];
     if (regions[3] < 0) return -1;
@@ -589,9 +634,6 @@ int land_draw(const float *pose, size_t n, float time, float sun, int w, int h,
        (second && !world.horizons) || (neighbor!=-1 && ((unsigned)neighbor>2 || !world.ready))) return -1;
     world.connected = second != 0 ? 1 : 0;
     world.world_eye_x = world.connected ? (float)(world.biome - 1) * 4096.f + pose[0] : 0.f;
-    float s=sinf(pose[3]), c=cosf(pose[3]), p=sinf(pose[4]), q=cosf(pose[4]);
-    float basis[]={c,0,s,-p*s,q,p*c,s*q,p,-c*q};
-    float aspect=(float)w/h;
     if(world.near_trees && !world.wire && world.biome!=2 && pose[1]<490.f) {
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D,world.atlas);

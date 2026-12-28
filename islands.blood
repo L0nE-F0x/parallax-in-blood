@@ -14,16 +14,18 @@ pub struct Islands {
 }
 
 priv fn island_seed(id: i32) -> u64 {
-    [42u64,731,1804][id.to_u64()]
+    [42u64,731,1804,0][id.to_u64()]
 }
 
 priv fn island_settings(id: i32) -> Settings {
+    if id==surface.GRID { return Settings { sun:6,cover:0 } }
     if id==surface.RIME { return Settings { sun: 2, cover: 3 } }
     if id==surface.EMBER { return Settings { sun: 5, cover: 4 } }
     Settings {}
 }
 
 priv fn flight_start(h: Vec<f32>,id: i32) -> surface.Pilot {
+    if id==surface.GRID { return grid_camera(0.0,0.0,surface.GRID_Y,11.0) }
     let p=surface.start(h)
     if id==surface.RIME {
         p.x= -10.0
@@ -45,7 +47,7 @@ priv fn flight_start(h: Vec<f32>,id: i32) -> surface.Pilot {
 priv fn streaming(j: Journey) -> bool { surface.is_streaming(j.islands.stream) }
 
 priv fn request_island(mut j: Journey,id: i32) {
-    if id<surface.ASTER || id>surface.EMBER { return }
+    if j.islands.stream.active==surface.GRID || id<surface.ASTER || id>surface.EMBER { return }
     if id==j.islands.stream.requested {
         if !streaming(j) { j.landing=Landing { open: true,state: 1 } }
         return

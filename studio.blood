@@ -94,6 +94,8 @@ priv fn handle_studio(mut p:Project,mut j:Journey,key:i32,delta:Vec<f32>) needs 
         let _=project_select(mut j,key-300)
     } else if key>=500 && key<508 {
         if project_add(mut j,key-500) { focus_prop(mut j) }
+    } else if key>=532 && key<540 {
+        let _=project_drop(mut j,key-532,delta[8].to_f64(),delta[9].to_f64())
     } else if key>=510 && key<518 {
         let _=project_asset(mut j,key-510)
     } else if (key>=520 && key<528) || key==531 {
@@ -113,7 +115,10 @@ priv fn handle_studio(mut p:Project,mut j:Journey,key:i32,delta:Vec<f32>) needs 
             notify_studio("Imported model and saved the project-wide slot reference.")
         } else { notify_studio("Import failed. Check the GLB, models directory and manifest.") }
     } else { let _=command(mut j,key) }
-    if j.editor.status==4 { notify_studio("Select a dry site inside the island.") }
+    if j.editor.status==4 {
+        notify_studio(if j.islands.stream.active==surface.GRID { "Choose a point on the grid within 1850 m of the origin." }
+                      else { "Select a dry site inside the island." })
+    }
     if j.editor.status==8 { notify_studio("Entity ID range exhausted.") }
     if j.editor.status==5 { notify_studio("Scene limit reached (128 placements).") }
 }
@@ -169,7 +174,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     o.island=world
     let look=if o.look<0 { style } else { o.look }
     Desktop.look(look,o.temporal,o.mist)
-    let j=start_journey(o,surface.island_map(island_seed(world),world))
+    let j=start_journey(o,surface.project_map(island_seed(world),world))
     let p=Project {}
     defer Desktop.close()
     if Desktop.open(if hidden { 0i32 } else { 1i32 },o.quality,o.cap,o.width,o.height,stars,net.lines.view_of())<0 { return 1 }
@@ -199,7 +204,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     if hub { j.settings.open=false }
     if player {
         if !project_play(mut p,mut j) { return 1 }
-    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second)!=0 || !studio_labels(p) { return 1 }
+    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second,world)!=0 || !studio_labels(p) { return 1 }
     if failed { notify_studio("Open failed. Check project files and engine versions in the terminal.") }
     let prof=engine.profiler(256,if o.cap==30 { 35000000u64 } else { 18500000u64 })
     if o.studio_test {
@@ -273,7 +278,10 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
             if checking { refresh_site=true }
             if !player && !hub && p.mode==0 && key>=209 && key<=211 {
                 let valid=project_drag(mut drag,mut j,key,delta[8].to_i32(),delta[9].to_i32())
-                if !valid && key==210 { notify_studio("Move cancelled. Choose dry land within the island.") }
+                if !valid && key==210 {
+                    notify_studio(if world==surface.GRID { "Move cancelled. Keep X and Z within 1850 m of the origin." }
+                                  else { "Move cancelled. Choose dry land within the island." })
+                }
                 if recovering && key==210 { sync_draft(mut draft,p,j,false) }
                 set_panel(p,j)
                 Desktop.cut()
@@ -369,12 +377,13 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
         else if p.mode==0 {
             // Camera navigation works without advancing the authored world.
             let dt=std.num.min(now-last,100000000u64).to_f64()*1e-9
-            surface.fly(mut j.pilot,j.heights,dt*0.32,delta[3].to_f64(),delta[4].to_f64(),
+            let speed=if world==surface.GRID { 0.065 } else { 0.32 }
+            surface.fly(mut j.pilot,j.heights,dt*speed,delta[3].to_f64(),delta[4].to_f64(),
                         delta[5].to_f64(),delta[0].to_f64()*0.005,-delta[1].to_f64()*0.005)
         }
         last=now
         engine.record_stage(mut prof,engine.STAGE_SIM,std.perf.now_ns()-before)
-        if !hidden && !muted && p.mode==1 {
+        if !hidden && !muted && p.mode==1 && world!=surface.GRID {
             if !audio { audio=Desktop.audio_open()==0; muted=!audio }
             if audio && !sound_tick(mut sound,j,true) { Desktop.audio_close(); audio=false; muted=true }
         } else if audio { Desktop.audio_close(); audio=false; sound=Sound {} }

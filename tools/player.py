@@ -24,7 +24,7 @@ SHADERS = """
 clouds.frag history.frag gate.vert gate.frag cosmos.frag finish.frag land.frag land.vert landsea.frag
 landtrees.frag landtrees.vert lighting.frag links.frag links.vert path.frag
 path.vert planet.frag planet.vert prop.frag prop.vert screen.vert shadow.frag
-shadow.vert snow.vert snow.frag stars.frag stars.vert traffic.frag traffic.vert
+shadow.vert snow.vert snow.frag stage.frag stars.frag stars.vert traffic.frag traffic.vert
 ui.frag ui.vert ui_font.bin volume.frag
 """.split()
 
@@ -143,6 +143,8 @@ def stage_project(root, out, cleanup):
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     if not isinstance(doc, dict) or type(doc.get("schema")) is not int or doc["schema"] != 1:
         raise ValueError("Unknown project schema")
+    if doc.get("world") == "grid" and doc.get("play", "free") != "free":
+        raise ValueError("The grid requires free play")
     name = doc.get("project")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Missing project name")
@@ -207,7 +209,7 @@ def stage_project(root, out, cleanup):
         # read_source validates before using a manifest entry as an output path.
         version, _ = read_source(root, relative, ext, limit, target=data / relative)
         snapshot[relative] = (ext, limit, version)
-    return stage, out, name, snapshot, doc.get("play", "free")
+    return stage, out, name, snapshot, doc.get("play", "free"), doc.get("world") == "grid"
 
 
 def inventory(folder):
@@ -262,7 +264,7 @@ def export(root, out=None):
     with ExitStack() as cleanup:
         with project_reader(root):
             project_id = root.lstat()
-            stage, out, name, snapshot, play = stage_project(root, out, cleanup)
+            stage, out, name, snapshot, play, grid = stage_project(root, out, cleanup)
             parent_id = out.parent.stat()
         tmp = stage.parent
         binary = stage / "bin" / (name + EXT)
@@ -278,7 +280,10 @@ def export(root, out=None):
         shutil.copyfile(ROOT / "THIRD_PARTY_LICENSES.md", stage / "THIRD_PARTY_LICENSES.md")
         controls = ("Fly through the gates in order. R restarts the circuit.\n" if play == "circuit" else
                     "Enter lands or takes off. J jumps. G throws a crate.\n")
-        if play == "tempest":
+        if grid:
+            controls = ("Drag to look. WASD moves. E/C changes altitude in flight.\n"
+                        "Enter lands or takes off. J jumps. This workspace is silent.\n")
+        elif play == "tempest":
             controls = ("Drag to look. WASD moves. E/C changes altitude in flight. J jumps.\n"
                         "Enter lands, interacts nearby or takes off away from a task. R restarts.\n"
                         "Talk to Mara, collect both parts, craft a lens and relight the beacon.\n"
@@ -292,7 +297,7 @@ def export(root, out=None):
         (stage / "PLAY.txt").write_text(
             f"Run bin/{binary.name} on the build platform with SDL3 and OpenGL 4.1 or newer.\n"
             "Keep the project and shaders directories beside bin.\n"
-            f"{controls}Space pauses. M toggles sound. Esc quits.\n",
+            f"{controls}Space pauses. " + ("" if grid else "M toggles sound. ") + "Esc quits.\n",
             encoding="utf-8")
         (stage / "REVIEW.json").write_text(json.dumps(inventory(stage), indent=2, sort_keys=True) + "\n",
                                            encoding="utf-8")

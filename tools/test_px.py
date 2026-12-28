@@ -1,6 +1,8 @@
 """Integration tests for the Parallax SDK manager (tools/px.py)."""
 
 import json
+import math
+import struct
 import os
 from pathlib import Path
 import shutil
@@ -27,7 +29,7 @@ def make_sdk(target, version="0.2.0", blood="0.0.25"):
     """Synthetic pin changes for offline transactions, independent of a shared bin/kit."""
     px.copy_sdk_packages(ROOT, target)
     for name in ("models/lighthouse.glb", "models/lookout.glb", "layouts/harbor.pxs",
-                 "tools/px.py", "tools/px_release.py"):
+                 "tools/px.py", "tools/px_release.py", "tools/grid_primitives.py"):
         (target / name).parent.mkdir(exist_ok=True)
         shutil.copy2(ROOT / name, target / name)
     for name, current, new in (("workspace.blood", "0.0.24", blood), ("package.blood", "0.1.0", version)):
@@ -80,9 +82,8 @@ class TestPxCli(unittest.TestCase):
 
             manifest = json.loads((proj / "parallax.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["project"], "star_beacon")
-            self.assertEqual((proj / manifest["scene"]).read_bytes(), b"PARALLAX 1\n0 3 8\n")
-            for field in ("model", "second"):
-                self.assertEqual(release.sha256_file(proj / manifest[field]), release.sha256_file(ROOT / manifest[field]))
+            self.assertEqual(manifest["world"], "grid")
+            self.assertEqual((proj / manifest["scene"]).read_bytes(), b"PARALLAX 4\n0 6 0 1" + b" -1"*16 + b"\n")
             self.assertEqual(manifest["engine_version"], "0.1.0")
             self.assertEqual(manifest["blood_toolchain"], "0.0.24")
             for pkg in ("engine", "surface", "assets", "swarm"):
@@ -114,7 +115,68 @@ class TestPxCli(unittest.TestCase):
             self.assertEqual(build.returncode, 0, f"build failed:\n{build.stdout}\n{build.stderr}")
             run_out = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
             self.assertEqual(run_out.returncode, 0, f"run failed:\n{run_out.stdout}\n{run_out.stderr}")
-            self.assertIn("Parallax SDK project star_beacon | ticks 6 | visible 1 | beacon_y", run_out.stdout)
+            self.assertIn("Parallax SDK project star_beacon | ticks 6 | visible 1 | grid_y 1 m", run_out.stdout)
+
+    def test_grid_assets_are_solid_metre_meshes_and_portable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "blockout", Path(tmp) / "second"
+            run_px("new", first)
+            run_px("new", second, "--template", "blank", "--world", "grid")
+            self.assertEqual(files(first / "models"), files(second / "models"))
+            doc = json.loads((first / "parallax.json").read_bytes())
+            self.assertEqual(len(list((first / "models").iterdir())), 5)
+            expected = [("cube", 1, 1, 1), ("wall", 4, 2, 0.25), ("pillar", 1, 3, 1),
+                        ("ramp", 2, 1, 3), ("slab", 4, 1, 4)]
+            for slot, (name, width, height, depth) in zip(("model", "second", "asset2", "asset3", "asset4"), expected):
+                self.assertEqual(doc[slot], f"models/{name}.glb")
+                raw = (first / doc[slot]).read_bytes()
+                self.assertEqual(struct.unpack_from("<4sII", raw), (b"glTF", 2, len(raw)))
+                length, tag = struct.unpack_from("<I4s", raw, 12)
+                self.assertEqual((length % 4, tag), (0, b"JSON"))
+                gltf = json.loads(raw[20:20+length])
+                data = raw[28+length:]
+                self.assertEqual(struct.unpack_from("<I4s", raw, 20+length), (len(data), b"BIN\0"))
+                offsets = [b.get("byteOffset", 0) for b in gltf["bufferViews"]]
+                positions = list(struct.iter_unpack("<3f", data[:offsets[1]]))
+                normals = list(struct.iter_unpack("<3f", data[offsets[1]:offsets[2]]))
+                indices = struct.unpack_from(f'<{gltf["accessors"][2]["count"]}H', data, offsets[2])
+                self.assertEqual(len(positions), len(normals))
+                self.assertEqual(list(map(min, zip(*positions))), [-width/2, 0, -depth/2])
+                self.assertEqual(list(map(max, zip(*positions))), [width/2, height, depth/2])
+                if name == "ramp":
+                    self.assertTrue(all(z > 0 for x, y, z in positions if y > 0))
+                # Check winding, normals and one reverse edge per directed
+                # edge after welding duplicated face vertices by position.
+                edges = set()
+                for i in range(0, len(indices), 3):
+                    a, b, c = (positions[k] for k in indices[i:i+3])
+                    x, y, z = (b[k]-a[k] for k in range(3))
+                    u, v, w = (c[k]-a[k] for k in range(3))
+                    n = (y*w - z*v, z*u - x*w, x*v - y*u)
+                    self.assertGreater(sum(k*(p-q) for k,p,q in zip(n, a, (0, height/4, 0))), 0)
+                    for ident in indices[i:i+3]:
+                        self.assertAlmostEqual(math.hypot(*normals[ident]), 1.0, places=6)
+                        self.assertAlmostEqual(sum(k*v for k,v in zip(n, normals[ident])), math.hypot(*n), places=6)
+                    for edge in [(a,b), (b,c), (c,a)]:
+                        self.assertNotIn(edge, edges)
+                        edges.add(edge)
+                self.assertEqual(edges, {(b,a) for a,b in edges})
+
+    def test_grid_rejects_game_templates_and_keeps_explicit_blank_islands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "invalid"
+            for template in ("harbor", "circuit", "salvage", "tempest"):
+                result = run_px("new", target, "--template", template, "--world", "grid", check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(target.exists())
+            for island, light in [("aster", "0 3 8"), ("rime", "0 2 3"), ("ember", "0 5 4")]:
+                room = Path(tmp) / island
+                run_px("new", room, "--template", "blank", "--world", island)
+                manifest = json.loads((room / "parallax.json").read_bytes())
+                self.assertEqual(manifest["world"], island)
+                self.assertEqual((room / "scene.pxs").read_text(), f"PARALLAX 1\n{light}\n")
+                for field in ("model", "second"):
+                    self.assertEqual((room / manifest[field]).read_bytes(), (ROOT / manifest[field]).read_bytes())
 
     def test_release_manifest_slot_update_and_tamper_rejection(self):
         with tempfile.TemporaryDirectory(prefix="px_hub_") as tmp:
@@ -237,7 +299,7 @@ class TestPxCli(unittest.TestCase):
             make_sdk(broken)
             (broken / "models" / "lookout.glb").unlink()
             new = Path(tmp) / "new"
-            self.assertNotEqual(run_px("new", new, "--sdk", broken, check=False).returncode, 0)
+            self.assertNotEqual(run_px("new", new, "--world", "aster", "--sdk", broken, check=False).returncode, 0)
             self.assertFalse(new.exists())
 
     def test_upgrade_failed_rename_restores_project_and_previous_backups(self):

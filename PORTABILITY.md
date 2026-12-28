@@ -45,18 +45,31 @@ The [loader](graphics/gl_api.c) resolves recent OpenGL entry points through SDL3
 
 The generated atlas in [shaders/ui_font.bin](shaders/ui_font.bin) and its [glyph metrics](graphics/ui_font.h) require no system fonts. [build_font.py](graphics/build_font.py) uses Pillow for optional regeneration. Python handles project scaffolding, local updates and packaging. The compiled scene runtime has no Python dependency. The tested host uses SDL 3.4.22 and Clang 23.1.5. Source-kit generation currently uses Linux file descriptor operations in [pack.py](tools/pack.py).
 
-## Local projects
+## Studio appearance
 
-[Game authoring](GAMEPLAY.md) covers the third template, the explicitly trusted local build and its relationship to ordinary scene players. [Studio](STUDIO.md) covers project v4 and migration limits. The verifier checks matching times for the two shared layouts and per-world timings for the shorter Aster village and its Rime and Ember counterparts. Project MCP needs POSIX directory locking. The non-POSIX editor and exporter use file checks and require single-writer discipline.
+The Hub and editor start in **Ink**. Use **F12** or the theme button to switch to **Proof**. On POSIX, set `PARALLAX_HOME` to an existing, writable absolute directory to keep your choice across launches. The editor stores `ink` or `proof` followed by one newline in `studio-theme.txt` there. It replaces the file atomically on a switch. A missing or malformed file starts in Ink. If the directory is unavailable or the platform lacks this persistence path, a switch applies for the session.
+
+To compare both palettes without reading or changing your saved preference, run these commands separately from the SDK root. Either override still allows switching while Studio runs.
 
 ```sh
-python3 -I -B tools/px.py new projects/first_coast
+PARALLAX_THEME=ink ./bin/parallax --hub
+PARALLAX_THEME=proof ./bin/parallax --hub
+```
+
+The theme is independent of a project's lighting, gameplay, revisions and exported player. See [Studio](STUDIO.md) for the tour, shortcuts and project formats.
+
+## Local projects
+
+[Game authoring](GAMEPLAY.md) covers the Circuit template, the explicitly trusted local build and its relationship to ordinary scene players. [Studio](STUDIO.md) covers project v4 and migration limits. The verifier checks matching times for the two shared layouts and per-world timings for the shorter Aster village and its Rime and Ember counterparts. Project MCP needs POSIX directory locking. The non-POSIX editor and exporter use file checks and require single-writer discipline.
+
+```sh
+python3 -I -B tools/px.py new projects/first_grid
 python3 -I -B tools/px.py new projects/harbor_demo --template harbor
-./bin/parallax --project projects/first_coast
+./bin/parallax --project projects/first_grid
 ./bin/parallax --play-project projects/harbor_demo
 ```
 
-Use empty destinations. The default scene starts with zero placements. Harbor starts with the two example objects. Both copy the lighthouse and lookout and store their relative paths and `scene.pxs` in the schema 1 `parallax.json`. Keep the full project together. The four vendored packages are `engine`, `surface`, `assets` and `swarm`. The generated `main.blood` is a separately compilable headless SDK probe. Opening an authored scene does not execute arbitrary project code. Legacy headless-only projects still build independently. To author a scene, start a fresh scene project and migrate any application logic deliberately.
+Use empty destinations. A name alone creates an empty construction grid with five generated GLBs ready to place. Pass `--world aster` for a blank island. Harbor starts with a lighthouse and a lookout. Each project stores relative model paths and `scene.pxs` in a schema 1 `parallax.json`. Hosts predating the grid require an island world. Legacy manifests with no world retain Aster. Keep the full project together. The four vendored packages are `engine`, `surface`, `assets` and `swarm`. The generated `main.blood` is a separately compilable headless SDK probe. Opening an authored scene does not execute arbitrary project code. Legacy headless-only projects still build independently. To author a scene, start a fresh scene project and migrate any application logic deliberately.
 
 ## Signed offline bundles
 
@@ -97,10 +110,10 @@ Alternatively, start the Hub with both exported variables set, choose **Install 
 Close the project in the editor and stop any writers. Give the upgrade command the actual target SDK directory. It reads the engine version and toolchain pin from its manifests and rejects inconsistent project pins before touching files.
 
 ```sh
-python3 -I -B tools/px.py upgrade-project projects/first_coast --sdk "$PARALLAX_HOME/engines/0.1.0"
-python3 -I -B tools/px.py rollback-project projects/first_coast --snapshot "$SNAPSHOT_ID"
+python3 -I -B tools/px.py upgrade-project projects/first_grid --sdk "$PARALLAX_HOME/engines/0.1.0"
+python3 -I -B tools/px.py rollback-project projects/first_grid --snapshot "$SNAPSHOT_ID"
 ```
 
-Use the snapshot ID printed by the upgrade to undo it. A reverse operation also prints a new ID. The transaction replaces only the vendored SDK, `workspace.blood`, `parallax.json` and their two manifest backups. Previous files remain under `.px-history/<id>/old/`. A failed rename restores the prior state. If the process stops during the swap, confirm no writer is running and run `python3 -I -B tools/px.py recover-project projects/first_coast`. An unrecognized staging directory without a journal requires inspection. The tests exercise process interruption, not sudden loss of storage power.
+Use the snapshot ID printed by the upgrade to undo it. A reverse operation also prints a new ID. The transaction replaces only the vendored SDK, `workspace.blood`, `parallax.json` and their two manifest backups. Previous files remain under `.px-history/<id>/old/`. A failed rename restores the prior state. If the process stops during the swap, confirm no writer is running and run `python3 -I -B tools/px.py recover-project projects/first_grid`. An unrecognized staging directory without a journal requires inspection. The tests exercise process interruption, not sudden loss of storage power.
 
 Run `python3 -I -B tools/test_px.py -v` to repeat the CLI and recovery checks. The full signing and compiler test needs OpenSSL plus the original matching compiler archive. Set `PX_BLOOD_ARCHIVE` to its absolute path when testing an extracted kit. Tests use temporary copies and a temporary signing key. Nothing is published. Public distribution remains gated on native verification, asset provenance and the creator's license decision.

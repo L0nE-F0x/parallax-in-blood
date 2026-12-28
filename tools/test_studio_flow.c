@@ -75,10 +75,171 @@ static void external_edit(const char *kind) {
 }
 int px_studio_click(int action);
 
+// Optional evidence from the real back buffer, before SDL swaps it. The
+// Python harness creates a private destination for each invocation.
+static void grid_snapshot(const char *name) {
+    const char *dir=SDL_getenv("PX_TEST_SCREENSHOTS");
+    if (!dir || !*dir) return;
+    char path[4096];
+    int n=SDL_snprintf(path,sizeof(path),"%s/%02d-%s.png",dir,step,name);
+    require_flow(n>0 && (size_t)n<sizeof(path),"grid capture path");
+    SDL_Surface *image=SDL_CreateSurface(app.width,app.height,SDL_PIXELFORMAT_RGBA32);
+    require_flow(image && image->pitch==app.width*4,"grid capture size");
+    glReadPixels(0,0,app.width,app.height,GL_RGBA,GL_UNSIGNED_BYTE,image->pixels);
+    require_flow(glGetError()==GL_NO_ERROR && SDL_FlipSurface(image,SDL_FLIP_VERTICAL) &&
+                 SDL_SavePNG(image,path),"grid capture");
+    SDL_DestroySurface(image);
+}
+static void start_drop(float from,float x,float y) {
+    push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_DOWN,.button=SDL_BUTTON_LEFT,.down=true,.x=from,.y=765}});
+    push((SDL_Event){.motion={.type=SDL_EVENT_MOUSE_MOTION,.state=SDL_BUTTON_LMASK,
+                              .x=x,.y=y,.xrel=x-from,.yrel=y-765}});
+}
+static void end_drop(float x,float y) {
+    push((SDL_Event){.button={.type=SDL_EVENT_MOUSE_BUTTON_UP,.button=SDL_BUTTON_LEFT,.x=x,.y=y}});
+}
+static void read_config(void) {
+    // flow_window restricts this fixture to SDL's offscreen driver.
+    char *json=SDL_GetClipboardText();
+    require_flow(json && *json,"copy agent configuration");
+    fprintf(stderr,"Grid clipboard begin\n%s\nGrid clipboard end\n",json);
+    SDL_free(json);
+}
+// Sample empty panel space in the actual frame. Both styles keep the
+// topbar dark, while the Hub background and inspector change together.
+static void check_theme(bool hub,bool proof) {
+    unsigned char pixel[4];
+    glReadPixels(hub?70:1570,app.height-1-(hub?110:376),1,1,GL_RGBA,GL_UNSIGNED_BYTE,pixel);
+    require_flow(glGetError()==GL_NO_ERROR,"theme readback");
+    bool ok=proof ? pixel[0]>200 && pixel[1]>180 && pixel[2]>180
+                  : pixel[0]<60 && pixel[1]<60 && pixel[2]<60;
+    if(!ok) fprintf(stderr,"Expected %s on %s, got RGB %u %u %u\n",proof?"Proof":"Ink",
+                    hub?"Hub":"inspector",pixel[0],pixel[1],pixel[2]);
+    require_flow(ok,"rendered theme");
+}
+// A short sequence of expected Hub colours in a fresh process exercises
+// loading and saving preferences independently of editor navigation.
+static bool theme_flow(SDL_Window *w,const char *sequence) {
+    require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN) && strstr(SDL_GetWindowTitle(w),"Project Hub") &&
+                 step>=0 && (size_t)step<strlen(sequence),"hidden theme probe");
+    check_theme(true,sequence[step]=='P');
+    if(sequence[++step]) require_flow(px_studio_click(777)==0,"Hub theme button");
+    else key(SDLK_ESCAPE,0);
+    return SDL_GL_SwapWindow(w);
+}
+static bool grid_flow(SDL_Window *w) {
+    bool hub=strstr(SDL_GetWindowTitle(w),"Project Hub")!=NULL;
+    bool edit=strstr(SDL_GetWindowTitle(w),"Scene Workbench")!=NULL;
+    require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN)!=0 && (hub || edit),"hidden grid session");
+    require_flow(app.width==1600 && app.height==900,"grid test size");
+    static int waiting;
+    if (step==4 && hub) {
+        require_flow(++waiting<1800,"grid creation did not complete");
+        return SDL_GL_SwapWindow(w);
+    }
+    // Only the middle of the workbench is compared. The performance
+    // counters and notifications in the footer legitimately change.
+    if (step>=5 && step<=7) {
+        static unsigned char first[640*360*4], current[sizeof(first)];
+        glReadPixels(480,270,640,360,GL_RGBA,GL_UNSIGNED_BYTE,current);
+        require_flow(glGetError()==GL_NO_ERROR,"tour readback");
+        if (step==5) memcpy(first,current,sizeof(first));
+        else require_flow((memcmp(first,current,sizeof(first))!=0)==(step==6),"tour page navigation");
+    }
+    fprintf(stderr,"Grid flow %d | %s\n",step,SDL_GetWindowTitle(w));
+    switch (step) {
+    case 0:
+        require_flow(hub,"initial Hub"); check_theme(true,false);
+        grid_snapshot("hub"); key(SDLK_F12,0); break;
+    case 1:
+        check_theme(true,true); grid_snapshot("hub-proof"); key(SDLK_N,0); break;
+    case 2: push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text="grid_test"}}); break;
+    case 3: grid_snapshot("new"); key(SDLK_RETURN,0); break;
+    case 4:
+        require_flow(edit && app.placing && !app.editor[1],"empty grid");
+        check_theme(false,true); grid_snapshot("grid-proof"); key(SDLK_F1,0); break;
+    case 5: grid_snapshot("tour"); key(SDLK_RIGHT,0); break;
+    case 6: grid_snapshot("tour-next"); key(SDLK_LEFT,0); break;
+    case 7: click_at(124,765); key(SDLK_INSERT,0); key(SDLK_ESCAPE,0); break;
+    case 8:
+        require_flow(edit && app.placing && !app.editor[1],"tour must block edits");
+        key(SDLK_F2,0); break;
+    case 9: grid_snapshot("agents"); key(SDLK_C,0); break;
+    case 10:
+        read_config();
+        click_at(344,765); key(SDLK_INSERT,0); key(SDLK_ESCAPE,0); break;
+    case 11:
+        require_flow(edit && app.placing && !app.editor[1],"agent setup must block edits");
+        click_at(124,765); break;
+    case 12:
+        require_flow(app.editor[1]==1 && app.editor[2]==1 && prop_slot_at(0)==0 && prop_id_at(0)==1 &&
+                     !app.editor_xyz[0] && app.editor_xyz[1]==1 && !app.editor_xyz[2],"cube at origin");
+        check_theme(false,true); grid_snapshot("cube-proof");
+        start_drop(784,1500,340); end_drop(1500,340); break;
+    case 13:
+        require_flow(app.editor[1]==1,"release outside viewport");
+        start_drop(784,685,462); key(SDLK_ESCAPE,0); end_drop(685,462);
+        start_drop(784,500,390);
+        push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_LOST});
+        push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_GAINED});
+        end_drop(500,390); break;
+    case 14:
+        require_flow(edit && app.placing && app.editor[1]==1,"escape or lost focus during palette drag");
+        start_drop(344,1090,405); break;
+    case 15:
+        require_flow(app.editor[1]==1,"drag preview must not commit");
+        grid_snapshot("drag"); end_drop(1090,405); break;
+    case 16:
+        require_flow(app.editor[1]==2 && app.editor[0]==1 && app.editor[2]==2 &&
+                     prop_slot_at(1)==1 && prop_id_at(1)==2 && (app.editor_xyz[0] || app.editor_xyz[2]),
+                     "drop wall at cursor");
+        check_theme(false,true); grid_snapshot("wall-proof"); key(SDLK_F12,0); break;
+    case 17:
+        check_theme(false,false);
+        require_flow(app.editor[1]==2 && app.editor[0]==1 && prop_id_at(1)==2,
+                     "theme switch preserved unsaved wall and selection");
+        grid_snapshot("wall-ink"); key(SDLK_Z,SDL_KMOD_CTRL); break;
+    case 18: require_flow(app.editor[1]==1 && prop_id_at(0)==1,"single undo"); key(SDLK_Y,SDL_KMOD_CTRL); break;
+    case 19: require_flow(app.editor[1]==2 && prop_id_at(1)==2,"redo"); key(SDLK_S,SDL_KMOD_CTRL); break;
+    case 20:
+        check_theme(false,false);
+        require_flow(px_studio_click(777)==0,"editor theme button"); break;
+    case 21:
+        // A clean scene must still close directly without a discard prompt.
+        check_theme(false,true); key(SDLK_ESCAPE,0); break;
+    case 22: require_flow(hub,"return to Hub"); check_theme(true,true); click_at(434,322); break;
+    case 23:
+        require_flow(edit && app.placing && app.editor[1]==2 && prop_slot_at(1)==1 &&
+                     prop_id_at(1)==2,"reopen saved grid");
+        check_theme(false,true); grid_snapshot("reopen-proof"); key(SDLK_F5,0); break;
+    case 24: require_flow(!app.placing,"play grid"); grid_snapshot("play"); key(SDLK_ESCAPE,0); break;
+    case 25:
+        require_flow(edit && app.placing && app.editor[1]==2 && prop_id_at(1)==2,"stop grid playback");
+        key(SDLK_ESCAPE,0); break;
+    case 26:
+        require_flow(hub && !site_visits,"finished grid session");
+        check_theme(true,true);
+        require_flow(SDL_SetClipboardText("pending"),"reset offscreen clipboard");
+        key(SDLK_F2,0); break;
+    case 27: grid_snapshot("hub-agents"); key(SDLK_C,0); break;
+    case 28: read_config(); key(SDLK_ESCAPE,0); break;
+    case 29:
+        require_flow(hub,"exit agent setup");
+        fprintf(stderr,"Grid flow reached final Hub\n");
+        key(SDLK_ESCAPE,0); break;
+    default: require_flow(false,"grid failed to quit");
+    }
+    ++step;
+    return SDL_GL_SwapWindow(w);
+}
+
 // Queue one gesture per presented frame. Navigation tears down the GL
 // context and starts a fresh window. Wait for actual presentation before
 // interacting with each new screen, including after the async px new process.
 static bool flow_present(SDL_Window *w) {
+    const char *theme=SDL_getenv("PX_TEST_THEME");
+    if (theme) return theme_flow(w,theme);
+    if (SDL_getenv("PX_TEST_GRID")) return grid_flow(w);
     // The player is a separate process. Only its own queue receives keys.
     const char *checkpoint=SDL_getenv("PX_TEST_CHECKPOINT");
     if (checkpoint) {
@@ -171,6 +332,7 @@ static bool flow_present(SDL_Window *w) {
         require_flow(site_visits==1,"Hub credit click");
         click_at(1330,868); // blocked by naming dialog
         push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text="studio_test"}});
+        key(SDLK_RIGHT,0); // select Aster explicitly instead of the default construction grid
         break;
     case 2: require_flow(site_visits==1,"modal overlay intercepted click"); key(SDLK_RETURN,0); break;
     case 3:

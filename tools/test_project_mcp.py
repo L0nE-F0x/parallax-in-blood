@@ -604,6 +604,29 @@ class Storage(unittest.TestCase):
         self.call("preview", error=True)
         self.render.assert_not_called()
 
+    def test_grid_vista_default_on_populated_projects_and_focus_override(self):
+        request_edit = dict(author="Crew 7", task="Move lookout", operations=[dict(op="edit", id=2, x=880)])
+        self.call("propose", revision=self.rev, **request_edit)
+        self.assertEqual(self.render.call_args.args[2], {"shot": "wide"})
+        project = self.call("create", project="blocks")
+        scene = self.call("patch", project="blocks", revision=project["revision"],
+                          operations=[dict(ADD, x=810, z=0), dict(ADD, x=850, z=0)])
+        for args, expected in [({}, {"shot": "vista"}), ({"focus_id": 1}, {"shot": "wide", "focus_id": 1}),
+                               ({"shot": "plan"}, {"shot": "plan"})]:
+            self.call("propose", project="blocks", revision=scene["revision"], **request_edit, **args)
+            self.assertEqual(self.render.call_args.args[2], expected)
+
+    def test_grid_creation_rejects_mixed_samples_and_preserves_legacy_world(self):
+        for template in ("harbor", "circuit", "salvage", "tempest"):
+            self.call("create", project="bad", world="grid", template=template, error=True)
+            self.assertFalse((self.library / "bad").exists())
+        original = json.loads(self.meta.read_bytes())
+        del original["world"]
+        self.meta.write_text(json.dumps(original))
+        self.assertEqual(self.call("inspect")["world"], "aster")
+        self.meta.write_text(json.dumps(dict(original, world="grid", play="circuit")))
+        self.call("inspect", error=True)
+
     def test_terrain_uses_project_world_and_circuit_order(self):
         doc = {**json.loads(self.meta.read_bytes()), "play": "circuit", "world": "rime"}
         self.meta.write_text(json.dumps(doc))
@@ -618,7 +641,7 @@ class Storage(unittest.TestCase):
                 self.call("sites", **{**args, **extra}, error=True)
             self.call("sites", **args, revision=self.rev, error=True)
             run.assert_not_called()
-            for raw in [b"{}", b"!" * 32769, b'{"sites": 0}']:
+            for raw in [b"{}", b"!" * 32769, b'{"sites": 0}', json.dumps(dict(data, seed=0)).encode()]:
                 run.return_value = subprocess.CompletedProcess([], 0, raw)
                 self.call("sites", **args, error=True)
             run.return_value = subprocess.CompletedProcess([], 0, json.dumps(data).encode())
@@ -1013,6 +1036,43 @@ class PlayerIntegration(unittest.TestCase):
         controls = (out.parent.parent / "PLAY.txt").read_text()
         self.assertIn("R restarts", controls)
         self.assertNotIn("Enter lands", controls)
+
+    def test_grid_default_empty_site_queries_and_proposal_only_workflow(self):
+        library = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        lead = Stdio(self, library)
+        with patch.dict(os.environ, PARALLAX_PROPOSALS_ONLY="1"):
+            worker = Stdio(self, library)
+
+        def run(client, tool, **args):
+            response = client.call(tool, project="blockout", **args)
+            self.assertFalse(response.get("isError"), response["content"][0])
+            return response["structuredContent"]
+
+        scene = run(lead, "create")
+        self.assertEqual((scene["world"], scene["play"], scene["instances"], scene["next_id"]),
+                         ("grid", "free", [], 1))
+        self.assertEqual([item["model"] for item in scene["assets"]],
+                         [f"models/{name}.glb" for name in ("cube", "wall", "pillar", "ramp", "slab")])
+        rev = scene["revision"]
+        sampled = run(worker, "sites", revision=rev, x=0, z=0, step=1)
+        self.assertEqual((sampled["world"], sampled["seed"], len(sampled["sites"])), ("grid", 0, 81))
+        self.assertTrue(all((p["height"], p["relief"], p["dry"]) == (1, 0, True) for p in sampled["sites"]))
+        draft = [dict(ADD, slot=0, x=0, z=0, height=1), dict(ADD, slot=1, x=0, z=4, height=2)]
+        check = run(worker, "audit_site", id=1, operations=draft, revision=rev)
+        self.assertEqual((check["world"], check["seed"], check["half_x"], check["half_z"]),
+                         ("grid", 0, 0.5, 0.5))
+        self.assertTrue(check["footprint"]["clear"])
+        self.assertEqual(check["approach"]["blocker"], 2)
+        wall = run(worker, "audit_site", id=2, operations=draft, revision=rev)
+        self.assertEqual((wall["half_x"], wall["half_z"]), (2, 0.125))
+        proposal = run(worker, "propose", author="Builder", task="Place a cube and wall",
+                       operations=draft, revision=rev)
+        self.assertEqual(run(lead, "inspect"), scene)
+        reviewed = run(lead, "review", revision=rev, token=proposal["token"], difference=True)
+        self.assertGreater(reviewed["difference"]["changed_pixels"], 0)
+        self.assertLess(reviewed["difference"]["changed_pixels"], 800*450//4)
+        team.decide(SDK, library / "blockout", proposal["token"], rev, True)
+        self.assertEqual(len(run(lead, "inspect")["instances"]), 2)
 
     def test_blank_preview_unbound_focus_and_rowboat(self):
         library = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

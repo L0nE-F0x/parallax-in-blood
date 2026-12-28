@@ -68,7 +68,8 @@ BOOL = {"type": "boolean"}
 CAMERA = {"shot": choice("hero", "wide", "plan", "vista", "play"), "focus_id": IDENTIFIER,
           "weather": integer(0, 100), "safe_fx": BOOL}
 PATCH = {**WRITE, **CAMERA, "dry_run": BOOL, "include_image": BOOL}
-CREATE = {"template": choice("blank", "harbor", "circuit", "salvage", "tempest"), "world": choice("aster", "rime", "ember"),
+WORLD_SEEDS = {"grid": 0, "aster": 42, "rime": 731, "ember": 1804}
+CREATE = {"template": choice("blank", "harbor", "circuit", "salvage", "tempest"), "world": choice(*WORLD_SEEDS),
           "look": choice("classic", "cinematic")}
 ASSET = choice("lighthouse", "lookout", "rowboat", "forge_station", "forge_lookout",
                "forge_beacon", "forge_rowboat", "forge_cottage", "forge_chandlery", "forge_boathouse", "forge_lamp")
@@ -106,7 +107,8 @@ TOOLS = {
                             "project", "revision")),
     "project_list": ("List project names in the configured library. Page with after.",
                      obj({"after": pattern(NAME)})),
-    "project_create": ("Create and validate a new SDK project. Defaults to blank, aster, cinematic. Tempest defaults to Rime. "
+    "project_create": ("Create a blank grid with cube, wall, pillar, ramp and slab assets. Only blank accepts grid. "
+                       "Choose an island explicitly for a blank coast. Samples default to Aster except Tempest on Rime. "
                        "Salvage only accepts an optional integer cargo mass from 1 to 5 (default 2).",
                        obj({**PROJECT, **CREATE, "mass": integer(1, 5), "include_image": BOOL}, "project")),
     "project_inspect": ("Read the revision, stable placement IDs, active model slots and settings.",
@@ -339,6 +341,7 @@ def manifest(raw):
         if key in doc:
             validate({key: doc[key]}, obj(CREATE))
     check(doc.get("play", "free") in ("free", *PLAYABLE), "Invalid project play mode.")
+    check(doc.get("world") != "grid" or doc.get("play", "free") == "free", "The grid requires free play.")
     if doc.get("play") == "tempest":
         roles = doc.get("tempest")
         check(isinstance(roles, dict) and set(roles) == set(TEMPEST)
@@ -517,7 +520,7 @@ def sites(sdk, project, args):
     message = "Unexpected terrain survey result."
     check(isinstance(data, dict) and data.get("world") == world and data.get("x") == x
           and data.get("z") == z and data.get("step") == step and type(data.get("seed")) is int
-          and isinstance(data.get("sites"), list) and 1 <= len(data["sites"]) <= 81, message)
+          and data["seed"] == WORLD_SEEDS[world] and isinstance(data.get("sites"), list) and 1 <= len(data["sites"]) <= 81, message)
     for site in data["sites"]:
         check(isinstance(site, dict) and type(site.get("dry")) is bool
               and all(type(site.get(k)) is int and abs(site[k]) <= 1850 for k in ("x", "z"))
@@ -540,7 +543,7 @@ def audit_site(sdk, candidate, args):
           "Site audit failed. Check bin/survey, model support and footprint limits in SITE.md.")
     data = json.loads(result.stdout, object_pairs_hook=unique)
     message = "Unexpected site audit result."
-    expected = {"seed": {"aster": 42, "rime": 731, "ember": 1804}[world],
+    expected = {"seed": WORLD_SEEDS[world],
                 "id": ident, "length": length, "width": width}
     check(isinstance(data, dict) and set(data) == {*expected, "world", "half_x", "half_z", "footprint", "approach"}
           and data["world"] == world
@@ -636,8 +639,12 @@ def playtest(sdk, project):
 def scaffold(sdk, dest, args):
     command = [sys.executable, "-I", "-B", sdk / "tools/px.py", "new", dest,
                "--name", args["project"], "--template", args.get("template", "blank"),
-               "--world", args.get("world", "rime" if args.get("template") == "tempest" else "aster"),
                "--look", args.get("look", "cinematic")]
+    # px new owns world defaults for the Hub, CLI and agents.
+    if "world" in args:
+        check(args["world"] != "grid" or args.get("template", "blank") == "blank",
+              "The grid requires the blank template.")
+        command += ["--world", args["world"]]
     if "mass" in args:
         check(args.get("template") == "salvage", "Only Salvage accepts cargo mass.")
         command += ["--mass", str(args["mass"])]

@@ -105,12 +105,12 @@ priv fn run_audit(island:i32,seed:u64,job:AuditJob) -> Option<str> needs { std.t
         std.sys.Stdio.eprintln("Expected a valid v4 scene, matching GLB slots and a known placement ID.")
         return .None
     }
-    let h=surface.island_map(seed,island)
+    let h=surface.project_map(seed,island)
     let audit=surface.audit_site(h,site,others,job.length.to_f64(),job.width.to_f64()) ?? {
         std.sys.Stdio.eprintln("Unsupported footprint or approach bounds. See SITE.md.")
         return .None
     }
-    let world=["aster","rime","ember"][island.to_u64()]
+    let world=["aster","rime","ember","grid"][island.to_u64()]
     let out="{\"world\":\"$world\",\"seed\":$seed,\"id\":${site.id},\"length\":${job.length},\"width\":${job.width},"
     out.push("\"half_x\":${site.half_x},\"half_z\":${site.half_z},\"footprint\":${area_json(audit.footprint)},\"approach\":${area_json(audit.approach)}}\n")
     .Some(move out)
