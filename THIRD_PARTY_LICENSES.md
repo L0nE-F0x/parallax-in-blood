@@ -11,6 +11,8 @@ Parallax in Blood is released under the [MIT license](LICENSE). The text below a
 
 ## Samples and website
 
+The showcase uses the original [Blood wordmark](https://github.com/anomalyco/blood/blob/v0.0.24/docs/assets/blood.svg), copyright © 2026 Anomaly. It appears on the home page and in the social preview. The [upstream MIT notice](https://parallax-in-blood.netlify.app/media/blood-LICENSE.txt) ships alongside the unchanged SVG. Parallax in Blood is an independent project.
+
 All three example models in this distribution are procedural Parallax Forge assets, licensed under MIT with the source. To regenerate in a fresh empty directory, run these commands from the project root after `make all`.
 
 ```sh
