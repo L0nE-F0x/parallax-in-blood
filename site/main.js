@@ -1,132 +1,140 @@
 'use strict';
 
-const $ = selector => document.querySelector(selector);
-function showNav(open) {
+const $ = (selector, root = document) => root.querySelector(selector);
+const menu = $('#menu');
+function showMenu(open) {
   $('header').classList.toggle('open', open);
-  $('#menu').setAttribute('aria-expanded', String(open));
+  menu.setAttribute('aria-expanded', String(open));
+  $('use', menu).setAttribute('href', open ? '#close' : '#menu-icon');
 }
-$('#menu').onclick = () => showNav(!$('header').classList.contains('open'));
-$('nav').onclick = () => showNav(false);
+menu.onclick = () => showMenu(menu.getAttribute('aria-expanded') !== 'true');
 document.addEventListener('click', e => {
-  if (!e.target.closest('header')) showNav(false);
+  if (!menu.contains(e.target)) showMenu(false);
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && $('header').classList.contains('open')) {
-    showNav(false);
-    $('#menu').focus();
+  if (e.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
+    showMenu(false);
+    menu.focus();
   }
 });
 
-// The still is the same camera as the loop. Keep it if autoplay is blocked.
-const scenes = [['rime', 'Rime Sound'], ['rings', 'Outer rings'], ['galaxy', 'Spiral galaxy']];
-const scene = $('.scene');
-const ambient = $('#ambient');
-const motion = $('#motion');
 const viewer = $('#viewer');
-let current = 0, visible = false;
-let animate = !matchMedia('(prefers-reduced-motion: reduce)').matches && !navigator.connection?.saveData;
-
-function showMotion(playing) {
-  motion.setAttribute('aria-label', playing ? 'Pause scene animation' : 'Play scene animation');
-  motion.querySelector('use').setAttribute('href', playing ? '#pause' : '#play');
+const large = $('#large');
+function zoom() {
+  const enlarged = large.classList.toggle('zoomed');
+  const panel = $('.viewer-scroll');
+  panel.scrollLeft = (panel.scrollWidth - panel.clientWidth) / 2;
+  panel.scrollTop = (panel.scrollHeight - panel.clientHeight) / 2;
+  large.setAttribute('aria-pressed', String(enlarged));
 }
-function syncMotion() {
-  if (current || !animate || !visible || viewer.open || document.hidden) {
-    ambient.pause();
-    showMotion(false);
-    return;
+large.onclick = zoom;
+large.setAttribute('role', 'button');
+large.setAttribute('aria-label', 'Toggle actual pixel size');
+large.tabIndex = 0;
+large.onkeydown = e => {
+  if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    zoom();
   }
-  if (!ambient.src) ambient.src = 'media/rime.mp4';
-  ambient.play().catch(() => showMotion(false));
-}
-ambient.onplaying = () => {
-  if (!current) $('.stage').classList.add('playing');
-  showMotion(true);
 };
-motion.onclick = () => {
-  animate = ambient.paused;
-  syncMotion();
-};
-new IntersectionObserver(([entry]) => {
-  visible = entry.isIntersecting;
-  syncMotion();
-}).observe($('.hero'));
-document.addEventListener('visibilitychange', syncMotion);
-function step(direction) {
-  current = (current + direction + scenes.length) % scenes.length;
-  const [key, label] = scenes[current];
-  $('.stage').classList.remove('playing');
-  $('.stage').classList.toggle('alt', current !== 0);
-  scene.src = 'media/' + key + '.webp';
-  $('.number b').textContent = String(current + 1).padStart(2, '0');
-  $('#location').textContent = label;
-  motion.hidden = current !== 0;
-  syncMotion();
-}
-$('#prev').onclick = () => step(-1);
-$('#next').onclick = () => step(1);
-
-function bindChoices(id, onSelect) {
-  const buttons = $(id).querySelectorAll('button');
-  for (const button of buttons) {
-    button.onclick = () => {
-      for (const item of buttons) item.setAttribute('aria-pressed', String(item === button));
-      onSelect(button.dataset.key, button.textContent);
-    };
-  }
-}
-bindChoices('#coasts', (key, name) => {
-  for (const weather of ['clear', 'storm']) {
-    const img = $('#' + weather);
-    img.alt = name + (weather === 'clear' ? ' in clear weather' : ' in a storm');
-    img.src = 'media/' + key + '-' + weather + '.webp';
-  }
-});
-$('#weather').oninput = e => {
-  const split = e.target.value + '%';
-  $('#comparison').style.setProperty('--split', split);
-  e.target.setAttribute('aria-valuetext', split + ' clear');
+$('#dismiss').onclick = () => viewer.close();
+viewer.onclick = event => {
+  if (event.target === viewer) viewer.close();
 };
 
 const views = {
-  editor: [$('#ui').alt, $('#caption').textContent],
-  'site-check': ['Site check outlines a chandlery and its entrance in Rime Sound', 'Press I to check the ground. The solid line marks the building and the dashed line shows the approach. Agents can run the same test with project_audit_site.'],
-  'agent-saved': ['Quay before the proposed edit', 'Start with the saved scene. The agent’s proposal has its own preview.'],
-  'agent-proposed': ['A taller lookout above Quay', 'The scenery agent proposes raising the lookout above the rooftops.'],
-  'agent-difference': ['Pixels changed by the lookout highlighted in orange', 'Compare both frames from the same camera before approving or rejecting the change.']
+  workbench: [$('#ui').alt, $('#workbench .caption').textContent],
+  hub: ['Project Hub with a library on the left and a live scene preview on the right.',
+        'Create a project, open a local folder or explore the built-in Harbor scene.'],
+  approach: ['Site check outlines the boathouse and the entrance blocked by the chandlery.',
+             'The boathouse sits on dry ground, but building #4 blocks its approach. Press I to check a site.'],
+  'agent-saved': ['Saved lookout in the Workbench agent review panel.', 'The saved scene before the edit.'],
+  'agent-proposed': ['The proposed lookout stands taller in the same scene.', 'The proposed scene with the taller lookout.'],
+  'agent-difference': ['The agent review panel highlights the changed pixels in orange.',
+                       'The difference view highlights the taller lookout and its reflection. Press F4 to review a proposal.']
 };
-bindChoices('#tools', key => {
-  $('#ui').src = 'media/' + key + '.webp';
-  [$('#ui').alt, $('#caption').textContent] = views[key];
+
+for (const gallery of document.querySelectorAll('[data-gallery]')) {
+  const options = Array.from(gallery.querySelectorAll('[data-view]'));
+  const shot = $('.screen img', gallery);
+  const caption = $('.caption', gallery);
+  const current = () => options.find(b => b.getAttribute('aria-pressed') === 'true');
+  const preview = () => {
+    $('#description').textContent = current().textContent + '   /   Parallax';
+    large.classList.remove('zoomed');
+    large.setAttribute('aria-pressed', 'false');
+    large.src = shot.src;
+    large.alt = shot.alt;
+  };
+  function select(button) {
+    const key = button.dataset.view;
+    options.forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+    shot.src = 'media/' + key + '.webp';
+    [shot.alt, caption.textContent] = views[key];
+  }
+  function navigate(event, expanded) {
+    const dir = {'ArrowLeft': -1, 'ArrowRight': 1}[event.key];
+    if (!dir || (expanded && large.classList.contains('zoomed'))) return;
+    event.preventDefault();
+    const next = options[(options.indexOf(current()) + dir + options.length) % options.length];
+    select(next);
+    if (expanded) preview();
+    else next.focus();
+  }
+  options.forEach(button => {
+    button.onclick = () => select(button);
+    button.onkeydown = event => navigate(event, false);
+  });
+  $('.screen', gallery).onclick = $('.expand', gallery).onclick = () => {
+    preview();
+    viewer.onkeydown = event => navigate(event, true);
+    viewer.showModal();
+  };
+}
+// Load a matched pair before displaying either side. A late response may
+// never replace the camera picked by a more recent click.
+let request = 0;
+const cameras = [...document.querySelectorAll('[data-camera]')];
+const statusText = $('.cam-status');
+async function selectCamera(button) {
+  const ticket = ++request;
+  const key = button.dataset.camera;
+  const pair = [100, 0].map(amount => {
+    const image = new Image();
+    image.src = 'media/north-' + key + '-' + amount + '.webp';
+    return image;
+  });
+  statusText.textContent = 'Loading ' + key + ' view…';
+  try {
+    await Promise.all(pair.map(image => image.decode()));
+    if (ticket !== request) return;
+    document.querySelectorAll('.weather img').forEach((img, i) => {
+      img.src = pair[i].src;
+      img.alt = 'Northpoint, ' + key + ' camera in ' + (i ? 'clear weather' : 'rain');
+    });
+    cameras.forEach(b => b.setAttribute('aria-pressed', String(b === button)));
+    statusText.textContent = 'Cape Aster / ' + button.firstChild.textContent.trim();
+  } catch {
+    if (ticket === request) statusText.textContent = 'Camera unavailable. Try again.';
+  }
+}
+cameras.forEach((button, i) => {
+  button.onclick = () => selectCamera(button);
+  button.onkeydown = event => {
+    if (!['ArrowLeft','ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    const next = cameras[(i + (event.key === 'ArrowRight' ? 1 : -1) + cameras.length) % cameras.length];
+    next.focus();
+    selectCamera(next);
+  };
 });
 
-const movie = $('#movie');
-const large = $('#large');
-function openViewer(video) {
-  movie.hidden = !video;
-  large.hidden = video;
-  if (video) {
-    $('#description').textContent = 'Tempest · Automated playthrough · Contains lightning';
-    if (!movie.src) movie.src = 'media/tempest.mp4';
-    movie.currentTime = 0;
-    movie.play().catch(() => { /* Native controls remain available. */ });
-  } else {
-    large.src = $('#ui').src;
-    large.alt = $('#ui').alt;
-    $('#description').textContent = $('#caption').textContent;
-  }
-  viewer.showModal();
-  syncMotion();
-}
-for (const button of document.querySelectorAll('.watch')) button.onclick = () => openViewer(true);
-$('.screen').onclick = $('#expand').onclick = () => openViewer(false);
-$('#dismiss').onclick = () => viewer.close();
-viewer.onclick = e => { if (e.target === viewer) viewer.close(); };
-viewer.onclose = () => {
-  movie.pause();
-  syncMotion();
+const weather = $('#weather');
+weather.oninput = () => {
+  $('.weather').style.setProperty('--pos', weather.value + '%');
+  weather.setAttribute('aria-valuetext', weather.value + '% clear');
 };
-
+weather.oninput();
 let reset;
 $('#copy').onclick = async () => {
   const commands = $('#commands');
@@ -138,9 +146,10 @@ $('#copy').onclick = async () => {
   } catch {
     const range = document.createRange();
     range.selectNodeContents(commands);
-    getSelection().removeAllRanges();
-    getSelection().addRange(range);
-    label.textContent = 'Selected';
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    label.textContent = 'Selected for copying';
   }
-  reset = setTimeout(() => { label.textContent = 'Copy'; }, 2500);
+  reset = setTimeout(() => { label.textContent = 'Copy commands'; }, 2500);
 };

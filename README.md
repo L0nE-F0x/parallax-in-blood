@@ -1,14 +1,18 @@
-# Parallax in Blood
+# Parallax
 
-[![The Rime Sound lighthouse beneath the aurora](https://parallax-in-blood.netlify.app/media/social.jpg)](https://parallax-in-blood.netlify.app/)
+**An open-source 3D game engine and native editor built in [Blood](https://github.com/anomalyco/blood).** Build a scene in the Workbench, press **F5** to play it, then return to your edits. Review changes from local coding agents in the same window.
 
-**An open-source 3D game engine written in [Blood](https://github.com/anomalyco/blood).** Build a coastal village, play your scene in the editor and review changes proposed by local AI agents. The same simulation runs in the editor, the standalone player and automated playtests.
+[Website](https://parallax-in-blood.netlify.app/) · [Start on Linux](#start-on-linux) · [Editor guide](STUDIO.md) · [MCP guide](tools/MCP.md) · [Roadmap](ROADMAP.md)
 
-[Explore the engine](https://parallax-in-blood.netlify.app/) · [Watch Tempest](https://parallax-in-blood.netlify.app/#tempest) · [Editor guide](STUDIO.md) · [MCP guide](tools/MCP.md) · [Roadmap](ROADMAP.md)
+![Parallax Scene Workbench editing a lighthouse in Northpoint, with the scene tree, transform handles, inspector and asset library](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/workbench.webp)
+
+**Try the scene above.** [Download Northpoint](https://parallax-in-blood.netlify.app/media/Northpoint.zip), extract the ZIP and choose **Open** in the Hub. Select `Northpoint/parallax.json`. All eight models and the editable scene are included.
 
 ## Start on Linux
 
-Use Linux x86-64 with a working OpenGL driver, SDL3 and OpenGL development headers and libraries, Clang, GNU Make, Git and Python 3.11+. The renderer targets OpenGL 4.3 and has a 4.1 fallback. Install **[Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)**, keeping its distribution together. Add the directory containing `blood` to your PATH or use `make all BLOOD=/absolute/path/to/blood`.
+Parallax is tested on **Linux x86-64**. Install Git, GNU Make, Clang, Python 3.11+ and the development packages for SDL3 and OpenGL. The renderer targets OpenGL 4.3 with a 4.1 fallback.
+
+Keep the **[Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)** distribution together and add its executable directory to your `PATH`. You can also set `BLOOD` to the compiler’s absolute path.
 
 ```sh
 git clone https://github.com/L0nE-F0x/parallax-in-blood.git
@@ -17,59 +21,70 @@ make all
 ./bin/parallax --hub
 ```
 
-Choose **New project**, enter a fresh name, select **Tempest** and press **Enter**. Use **F5** to play. Fly with **WASD**, land near Mara with **Enter**, then approach her and press **Enter** again. Recover two parts, rebuild the lens and light the harbor. **Stop** returns to editing. Read [the controls and mission guide](TEMPEST.md) for the full route.
+### Your first edit
 
-Press **I** in the editor to check the [building footprint and approach](SITE.md). A proposal-only worker can check the same site with `project_audit_site`. Watch [Mara’s joint animation](ANIMATION.md) as you land. In the standalone player, press **Space** to pause and **K** to save or **L** to load.
+1. In **Project Hub**, choose **New project**. Enter an unused name such as `tideline`, select **Harbor** and **Cape Aster**, then click **Create project**.
+2. Select the lookout in the scene tree and press **B** to frame it. Drag a colored handle to move it. Press **I** to [check the site](SITE.md) for steep ground, water and obstacles along the approach.
+3. Adjust sun height and cloud cover in the inspector. Press **F5** to play. Use **WASD** to fly and drag to look around. **Shift+F5** stops play and restores your camera, selection, unsaved edits and undo history.
+4. Press **Ctrl+S**, then choose **Build**. Open the newest folder under `projects/tideline/builds/` and run `bin/tideline` there. Keep the export together. The player needs the same platform, SDL3 and OpenGL.
 
-To start a separate playable project with lightning flashes disabled, run these commands from the repository root.
+To explore without creating a project, press **Enter** in the Hub to open the Harbor sandbox. The [Workbench guide](STUDIO.md) covers GLB imports, material editing, draft recovery and command-line exports.
 
-```sh
-python3 -I -B tools/px.py new projects/stormlab --template tempest --world rime --look cinematic
-./bin/parallax --play-project projects/stormlab --quality high --fps 60 --safe-fx
-```
+| Project Hub | Agent review |
+| --- | --- |
+| ![The Hub shows local projects alongside a live scene preview](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/hub.webp) | ![The Difference view highlights a proposed change to a lookout in orange](https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/site/media/agent-difference.webp) |
 
-## Try an agent team
+## Review changes from MCP agents
 
-This example runs locally without a model account. A scripted lead and two workers use the real Model Context Protocol servers over stdio. One proposes lighting changes and one raises a lookout. The team plays the proposed scene, measures it, and renders a comparison without changing the saved project. Use a fresh output directory for each run.
+In this local demo a scripted lead and two workers use the Model Context Protocol over stdio. They propose new lighting and a taller lookout, playtest the proposed scene and measure frame times. Your saved scene stays untouched. Run from the repository root with a fresh output directory. No model account is required.
 
 ```sh
 python3 -I -B tools/team_demo.py bin/crew-example
 ./bin/parallax --project bin/crew-example/library/Quay --fps 60
 ```
 
-Press **F4**. Switch between **Saved**, **Proposed** and **Difference**, then approve or reject a proposal. Inspect `bin/crew-example/qa.json` and `profile.json` alongside the captures. To connect your own clients, follow the [project MCP setup](tools/MCP.md). Set `PARALLAX_PROPOSALS_ONLY=1` for workers using `PARALLAX_PROJECTS`. The default trusted project server can edit directly. Agent names are self-reported, and a process with filesystem access can write independently of the server.
+Press **F4** to open **Agents**. Compare **Saved**, **Proposed** and **Difference**, read the edits, then approve or reject each proposal. The demo writes `qa.json`, `profile.json` and `review.png` in `bin/crew-example/`.
 
-## Explore the code
+To [connect your own clients](tools/MCP.md), set `PARALLAX_PROJECTS` to the absolute path of a shared local library. Set `PARALLAX_PROPOSALS_ONLY=1` for workers that should submit edits for review. The trusted server can edit directly. MCP permissions only govern tool calls. Clients with filesystem access can still write independently. Project coordination uses POSIX directory locks.
 
-| Interest | Entry point |
+## Build with Blood
+
+New projects include a Blood workspace with local copies of the engine, surface, assets and swarm packages. The editor and ordinary player export use built-in game rules. To change scoring or triggers in source, follow the [Circuit example](GAMEPLAY.md#change-the-rules-in-blood) and review the code before using the separate trusted build.
+
+| What you want to work on | Where to start |
 | --- | --- |
-| Fixed 120 Hz simulation, geometry, triggers, quests and traffic | [Engine](engine/) · [Build a flight circuit](GAMEPLAY.md) · [Tow cargo](SALVAGE.md) |
-| Terrain streaming, collision, pathfinding and island flight | [Surface](surface/) · [Exploration and rescue](GUIDE.md) · `make crossing` |
-| Procedural villages, seeded GLBs and terrain surveys | [Forge](forge/) · [Survey](survey/) · `./bin/survey --all` |
-| SDL3 host, OpenGL passes, storm lighting and sound | [Desktop](desktop.c) · [Rendering](CINEMATIC.md) · [Weather](STORM.md) · [Audio](sound.blood) |
-| A million stars and a seeded travel network | [Swarm](swarm/) · [Routes](routes/) · `make journey` |
-| Edit, undo, play and export | [Workbench](STUDIO.md) · [Player packaging](PORTABILITY.md) |
+| Editor input, scene history and play mode | [Workbench](studio.blood) · [Project model](project.blood) · [Native widgets](graphics/studio.c) |
+| Fixed 120 Hz simulation, triggers, quests and animation | [Engine](engine/) · [Joint clips](ANIMATION.md) · [Cargo physics](SALVAGE.md) |
+| Terrain streaming, collision and pathfinding | [Surface](surface/) · [Site checks](SITE.md) · [Survey](survey/) |
+| Procedural models and GLB loading | [Forge](forge/) · [Assets](assets/) |
+| SDL3, OpenGL and audio | [Desktop host](desktop.c) · [Rendering](CINEMATIC.md) · [Weather](STORM.md) · [Sound](sound.blood) |
+| Large scenes and travel routes | [Swarm](swarm/) · [Routes](routes/) · [Exploration guide](GUIDE.md) |
+| Player packaging and platform support | [Export a scene](STUDIO.md#command-line) · [Portability](PORTABILITY.md) |
 
-## Inspect motion and frame pacing
+## Measure and verify
 
-Run `PARALLAX_PRESENT=1 ./bin/parallax --play-project projects/stormlab --fps 60 --frames 264 --profile` after creating the example above. The [timing guide](LAPTOP.md) explains the results on integrated and discrete graphics. To check moving rotor blades or the gate lights frame by frame, use the [matched replay example](CINEMATIC.md#compare-a-recorded-flight).
+Press **F3** in the Workbench for CPU and GPU timing. To inspect frame pacing for `tideline` in the default library, run a short session from the repository root.
 
-## Verify a change
+```sh
+PARALLAX_PRESENT=1 ./bin/parallax --play-project projects/tideline --fps 60 --frames 264 --profile
+```
+
+The [timing guide](LAPTOP.md) explains how to interpret swap intervals and GPU stage timings. The [flight replay guide](CINEMATIC.md#compare-a-recorded-flight) shows how to compare motion frame by frame.
 
 ```sh
 make check all
 BLOOD_NO_VERDICT_CACHE=1 make test asan
-make smoke integration
+SDL_VIDEODRIVER=offscreen make smoke integration
 make kit
 ```
 
-Rendering tests need an offscreen-capable OpenGL driver. `make blender-test` additionally uses Blender. See [working on the engine](AGENTS.md), [benchmark methodology](LAPTOP.md) and [source kit instructions](tools/PACK.md). The static showcase lives in the repository’s `site/` directory and is deployed by Netlify from `main`. To preview it locally, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory site`. The source kit omits the website.
+Rendering tests need an offscreen-capable OpenGL driver. The optional `make blender-test` also requires Blender. See [contributor notes](AGENTS.md) and [source kit instructions](tools/PACK.md).
 
-Parallax is in active development. Linux x86-64 is the tested host. The project agent workflow relies on POSIX filesystem features. Tempest is a short rescue with one local checkpoint per matching scene. See the [roadmap](ROADMAP.md) for current boundaries and planned work.
+Netlify deploys `site/` from `main`. To preview it locally, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory site`. The source kit omits the website.
 
 ## License
 
-[MIT](LICENSE) for the original engine, website and generated samples. The [third-party notices](THIRD_PARTY_LICENSES.md) cover included libraries and fonts. Check the rights to your own assets when exporting a game.
+The original engine, website and generated samples use the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_LICENSES.md) for bundled libraries, fonts and artwork. Check the rights to your own assets before distributing a game.
 
 ---
 

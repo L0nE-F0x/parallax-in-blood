@@ -3,133 +3,172 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Parallax in Blood — Open-source 3D game engine</title>
-<meta name="description" content="Build 3D worlds in Blood. Fly from orbit to a fishing village, edit scenes live and review changes from MCP agents. Open source under MIT.">
-<meta name="theme-color" content="#0c1014">
+<title>Parallax in Blood — Open-source 3D game engine and editor</title>
+<meta name="description" content="Meet Parallax, an open-source 3D game engine built in Blood. Explore the native editor, playtest a scene and review proposals from MCP agents.">
+<meta name="theme-color" content="#090d12">
 <link rel="canonical" href="https://parallax-in-blood.netlify.app/">
 <meta property="og:site_name" content="Parallax in Blood">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://parallax-in-blood.netlify.app/">
-<meta property="og:title" content="Parallax in Blood">
-<meta property="og:description" content="An open-source 3D game engine for humans and agents. See the editor and play Tempest.">
+<meta property="og:title" content="Parallax — Open-source 3D game engine and editor">
+<meta property="og:description" content="Build, playtest and export from a native editor built in Blood. Work solo or review changes from your coding agents.">
 <meta property="og:image" content="https://parallax-in-blood.netlify.app/media/social.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Parallax in Blood. A lighthouse shines over the snow-covered village of Rime Sound.">
+<meta property="og:image:alt" content="The Parallax editor with a lighthouse selected in the 3D viewport, a scene tree and a live inspector.">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Parallax in Blood">
-<meta name="twitter:description" content="Build a village in Blood, play Tempest and review changes from local MCP agents. Open source under MIT.">
+<meta name="twitter:title" content="Parallax in Blood — 3D game engine and editor">
+<meta name="twitter:description" content="Build and playtest in a native open-source editor. Review changes from MCP agents and export a standalone game.">
 <meta name="twitter:image" content="https://parallax-in-blood.netlify.app/media/social.jpg">
-<meta name="twitter:image:alt" content="The lighthouse at Rime Sound beneath the aurora in Parallax in Blood">
+<meta name="twitter:image:alt" content="Parallax Scene Workbench editing a coastal scene on Linux">
 <link rel="icon" href="mark.svg" type="image/svg+xml">
 <link rel="preload" href="fonts/dm-sans.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="preload" href="fonts/instrument-italic.ttf" as="font" type="font/ttf" crossorigin>
-<link rel="preload" href="media/rime.webp" as="image">
+<link rel="preload" href="media/workbench.webp" as="image">
 <link rel="stylesheet" href="main.css">
 <script defer src="main.js"></script>
 </head>
-<body>
+<body id="top">
 <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
 <symbol id="arr" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
 <symbol id="out" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
 <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .65a11.6 11.6 0 0 0-3.67 22.6c.58.11.79-.25.79-.55v-2.14c-3.21.7-3.89-1.36-3.89-1.36-.52-1.34-1.28-1.7-1.28-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.04 1.77 2.71 1.26 3.38.97.1-.75.4-1.26.74-1.55-2.57-.3-5.28-1.29-5.28-5.73 0-1.27.45-2.3 1.19-3.11-.12-.3-.52-1.48.11-3.08 0 0 .97-.31 3.19 1.19a11.13 11.13 0 0 1 5.8 0c2.22-1.5 3.19-1.19 3.19-1.19.63 1.6.23 2.78.11 3.08.74.81 1.19 1.84 1.19 3.11 0 4.45-2.71 5.43-5.3 5.72.42.37.79 1.07.79 2.16v3.14c0 .3.21.67.8.55A11.6 11.6 0 0 0 12 .65Z"/></symbol>
-<symbol id="play" viewBox="0 0 24 24"><path d="M6 4.7v14.6c0 .9 1 1.36 1.73.92l11.6-7.3c.67-.44.67-1.4 0-1.84l-11.6-7.3C7 3.32 6 3.8 6 4.7Z" fill="currentColor" stroke="none"/></symbol>
-<symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.4" d="M8 5v14M16 5v14"/></symbol>
 <symbol id="close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
 <symbol id="copy-icon" viewBox="0 0 24 24"><rect x="7" y="7" width="14" height="14" rx="2"/><path d="M3 15V5a2 2 0 0 1 2-2h10"/></symbol>
 <symbol id="expand-icon" viewBox="0 0 24 24"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></symbol>
+<symbol id="box" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm0 20V12L3 7m9 5 9-5"/></symbol>
+<symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+<symbol id="site" viewBox="0 0 24 24"><path d="M2 18 10 5l5 8 3-5 5 10zM7 10l3 2 3-2"/></symbol>
+<symbol id="merge" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 7.5v9M18 7.5v1q0 5-5 5H9q-3 0-3 3"/></symbol>
+<symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+<symbol id="menu-icon" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+<symbol id="handle" viewBox="0 0 24 24"><path d="M3 12h18M8 7l-5 5 5 5m8-10 5 5-5 5"/></symbol>
 </svg>
-<a class="skip" href="#engine">Skip to the engine</a>
+<a class="skip" href="#workbench">Skip to editor tour</a>
 <header>
  <div class="wrap bar">
-  <a class="brand" href="#top" aria-label="Parallax in Blood home"><img width="42" height="36" src="mark.svg" alt="">PARALLAX</a>
-  <nav id="nav"><a href="#engine">Engine</a><a href="#workbench">Workbench</a><a href="#tempest">Tempest</a><a href="#roadmap">Roadmap</a><a href="https://github.com/L0nE-F0x/parallax-in-blood#readme">Docs <svg><use href="#out"/></svg></a></nav>
-  <a class="gh" href="https://github.com/L0nE-F0x/parallax-in-blood"><svg><use href="#github"/></svg>GitHub<svg><use href="#out"/></svg></a>
-  <button id="menu" aria-expanded="false" aria-controls="nav" aria-label="Navigation"><span></span><span></span></button>
+  <a class="brand" href="#top"><img src="mark.svg" alt="" width="35" height="30">PARALLAX</a>
+  <nav id="nav" aria-label="Main"><a href="#workbench">Editor</a><a href="#agents">MCP agents</a><a href="#engine">Engine</a><a href="https://github.com/L0nE-F0x/parallax-in-blood#readme">Docs <svg><use href="#out"/></svg></a></nav>
+  <div class="actions">
+   <a class="git" href="https://github.com/L0nE-F0x/parallax-in-blood" aria-label="Parallax on GitHub"><svg><use href="#github"/></svg><span>GitHub</span></a>
+   <a class="btn" href="#start">Get started <svg><use href="#arr"/></svg></a>
+   <button type="button" id="menu" aria-controls="nav" aria-expanded="false" aria-label="Menu"><svg><use href="#menu-icon"/></svg></button>
+  </div>
  </div>
 </header>
-<main id="top">
- <section class="hero" aria-label="Parallax in Blood">
-  <div class="stage" aria-hidden="true">
-   <img class="scene" src="media/rime.webp" alt="" fetchpriority="high">
-   <video id="ambient" muted loop playsinline preload="none" poster="media/rime.webp"></video>
+<main>
+<section class="hero" aria-labelledby="title">
+ <div class="wrap">
+  <div class="intro">
+   <h1 id="title">Parallax <em>in</em> <a href="https://github.com/anomalyco/blood" aria-label="Blood programming language on GitHub" title="Explore the Blood language"><img src="media/blood.svg" alt="Blood" width="1307" height="371"></a></h1>
+   <p>An open-source 3D game engine and editor for you and your coding agents.</p>
   </div>
-  <div class="wrap intro">
-   <div class="tag"><i></i> Open-source 3D engine</div>
-   <h1>Parallax<span class="language"><em>in</em> <a href="https://github.com/anomalyco/blood" aria-label="Blood programming language on GitHub" title="Explore Blood on GitHub"><img src="media/blood.svg" alt="Blood" width="1307" height="371"></a></span></h1>
-   <p>A 3D engine built in Blood. Shape worlds in real time, playtest them and review edits from your AI agents.</p>
-   <div class="ctas"><a class="btn primary" href="#start">Get started <svg><use href="#arr"/></svg></a><button class="btn ghost watch" title="Gameplay with sound and lightning" aria-label="Watch Tempest gameplay with sound, contains lightning"><svg><use href="#play"/></svg>Watch Tempest</button></div>
-  </div>
-  <div class="wrap scene-controls">
-    <a href="#engine" class="explore"><svg><use href="#arr"/></svg> Explore</a>
-    <div class="scene-info">
-      <div class="number"><b>01</b><span></span>03</div><span id="location" aria-live="polite">Rime Sound</span>
-      <button class="circle" id="motion" aria-label="Play scene animation"><svg><use href="#play"/></svg></button>
-      <button class="circle" id="prev" aria-label="Previous scene"><svg><use href="#arr"/></svg></button>
-      <button class="circle" id="next" aria-label="Next scene"><svg><use href="#arr"/></svg></button>
+  <div id="workbench" class="tour" data-gallery>
+   <div class="toolbar">
+    <div class="choices" role="group" aria-label="Explore the Parallax app">
+     <button data-view="workbench" aria-pressed="true"><svg><use href="#box"/></svg>Workbench</button>
+     <button data-view="hub" aria-pressed="false"><svg><use href="#grid"/></svg>Project Hub</button>
+     <button data-view="approach" aria-pressed="false"><svg><use href="#site"/></svg>Site check</button>
+     <button data-view="agent-difference" aria-pressed="false"><svg><use href="#merge"/></svg>Agent review</button>
     </div>
-  </div>
- </section>
- <section id="engine" class="wrap block">
-  <div class="eyebrow">01 &nbsp;/&nbsp; The engine</div>
-  <div class="row">
-    <h2>One coast.<br><em>Two skies.</em></h2>
-    <div class="aside"><p>Slide between clear weather and a squall. These are captures from the same camera, with the same lighting settings and a different storm intensity.</p>
-     <div class="switch" id="coasts" aria-label="Island" role="group"><button data-key="rime" aria-pressed="true">Rime Sound</button><button data-key="aster" aria-pressed="false">Cape Aster</button><button data-key="ember" aria-pressed="false">Ember Cay</button></div>
-    </div>
-  </div>
-  <div id="comparison">
-    <img id="clear" src="media/rime-clear.webp" alt="Rime Sound in clear weather" loading="lazy" width="1600" height="900">
-    <img id="storm" src="media/rime-storm.webp" alt="Rime Sound in a storm" loading="lazy" width="1600" height="900">
-    <div class="tags"><span>Clear</span><span>Storm</span></div>
-    <div class="divider"><span><svg><use href="#arr"/></svg><svg><use href="#arr"/></svg></span></div>
-    <input type="range" min="0" max="100" value="50" id="weather" aria-label="Reveal clear weather" aria-valuetext="50% clear">
-  </div>
-  <div class="specs">
-   <div><h3>120 Hz simulation</h3><p>Flight, walking and quest logic advance on fixed ticks. Replay a route and compare completion times.</p></div>
-   <div><h3>Continuous flight</h3><p>Explore a galaxy of a million stars, descend to the surface and cross the water between three islands.</p></div>
-   <div><h3>Procedural assets</h3><p>Generate cottages, boats and beacons from a seed. Forge writes standalone GLBs for your scene.</p></div>
-  </div>
- </section>
- <section class="band" id="workbench"><div class="wrap block">
-   <div class="eyebrow">02 &nbsp;/&nbsp; Workbench</div>
-   <div class="row"><h2>Build together.<br><em>Review proposals.</em></h2>
-    <div class="aside"><p>Connect agents over the Model Context Protocol. In proposal-only mode they can check a building site, suggest edits, run playtests and measure frame costs. In the editor, inspect the changes and decide what lands.</p>
-    <a class="textlink" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/tools/MCP.md">Read the MCP guide <svg><use href="#out"/></svg></a></div>
+    <button class="expand" aria-label="Expand editor screenshot"><svg><use href="#expand-icon"/></svg></button>
    </div>
-   <div class="tool-strip"><div class="switch" id="tools" role="group" aria-label="Workbench view"><button data-key="editor" aria-pressed="true">Editor</button><button data-key="site-check" aria-pressed="false">Site check</button><button data-key="agent-saved" aria-pressed="false">Saved</button><button data-key="agent-proposed" aria-pressed="false">Proposed</button><button data-key="agent-difference" aria-pressed="false">Difference</button></div>
-   <button class="circle" id="expand" aria-label="Expand Workbench capture"><svg><use href="#expand-icon"/></svg></button></div>
-   <button class="screen" aria-label="Expand Workbench image"><img id="ui" src="media/editor.webp" alt="Parallax scene editor with a fishing village on Rime Sound" width="1600" height="900" loading="lazy"></button>
-   <p id="caption" aria-live="polite">Select a model, drag a handle and press F5 to play your scene.</p>
- </div></section>
- <section id="tempest" class="wrap block">
-  <div class="eyebrow">03 &nbsp;/&nbsp; Featured game</div>
-  <div class="row"><h2><em>Tempest</em></h2><div class="aside"><p>Three trawlers are lost in a squall. Land in the village, help Mara rebuild the lens and bring the fleet home.</p><a class="textlink" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/TEMPEST.md">How to play <svg><use href="#out"/></svg></a></div></div>
-  <button class="film watch" aria-label="Watch Tempest gameplay with sound, 38 seconds, contains lightning"><img width="1280" height="720" src="media/tempest-poster.webp" alt="The repaired lighthouse casts a beam over three trawlers returning to the village" loading="lazy"><span class="bigplay"><svg><use href="#play"/></svg></span><span class="time">Gameplay &nbsp; / &nbsp; 00:38</span></button>
-  <p class="fine">Recorded in-engine with the automated pilot. English captions available. Contains lightning. Use <code>--safe-fx</code> in the game to suppress flashes. <a href="media/tempest.mp4">Open video ↗</a></p>
- </section>
- <section class="wrap block ruled" id="roadmap">
-  <div class="eyebrow">04 &nbsp;/&nbsp; Roadmap</div>
-  <div class="row start"><div><h2>What’s <em>next</em></h2><a class="textlink" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/ROADMAP.md">Full roadmap <svg><use href="#out"/></svg></a></div>
-    <div class="aside plans">
-     <details open><summary>01 &nbsp; Frame pacing &amp; motion</summary><p>The renderer skips sky and water hidden by the coast. Next, measure when frames reach the display under load. <a href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/LAPTOP.md">See both GPUs under load ↗</a></p></details>
-     <details><summary>02 &nbsp; Animation &amp; world building</summary><p>Mara can wave and point. The editor and agents now check entrances for flooding, grade and obstacles. Next come skinned characters and connected paths. <a href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/SITE.md">Try a site check ↗</a></p></details>
-     <details><summary>03 &nbsp; Platform testing</summary><p>Run the full editor, input, sound and export checks on Windows and macOS hardware. Linux is the current test platform.</p></details>
-     <details><summary>04 &nbsp; A longer Tempest adventure</summary><p>You can save a rescue in the standalone player. Next, revisit a changed harbor and choose a second mission shaped by the first.</p></details>
-    </div>
+   <button class="screen" aria-label="View full-size editor screenshot">
+    <img src="media/workbench.webp" id="ui" alt="Parallax Workbench with the Northpoint lighthouse selected, transform handles, scene tree and inspector." width="1600" height="900" fetchpriority="high">
+   </button>
+   <div class="figure-note">
+    <p class="caption" aria-live="polite">Northpoint in the Scene Workbench. Drag a handle to move the lighthouse, then press F5 to play.</p>
+    <a class="download" href="media/Northpoint.zip" download><svg><use href="#download"/></svg>Northpoint project <span>ZIP</span></a>
+   </div>
   </div>
- </section>
- <section id="start" class="band"><div class="wrap block">
-  <div class="eyebrow">05 &nbsp;/&nbsp; Get started</div>
-  <div class="row start"><div><h2>Build <em>locally.</em></h2><p>Start on Linux with <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.24">Blood 0.0.24</a> on your PATH, Clang, GNU Make, Python 3.11+, SDL3 and OpenGL development headers. The renderer targets GL 4.3 and supports a 4.1 fallback.</p></div>
-  <div class="aside cli"><div><span>Linux &nbsp;/&nbsp; Terminal</span><button id="copy"><svg><use href="#copy-icon"/></svg><span aria-live="polite">Copy</span></button></div>
-<pre><code id="commands">git clone https://github.com/L0nE-F0x/parallax-in-blood.git
+ </div>
+</section>
+<section class="wrap workflow block">
+ <div class="heading">
+  <div><div class="label">01 / Native editor</div><h2>From project to <em>play.</em></h2></div>
+  <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/STUDIO.md">Read the editor guide <svg><use href="#out"/></svg></a>
+ </div>
+ <div class="steps">
+  <div><div class="shortcut"><kbd>N</kbd></div><h3>Start in the Hub</h3><p>Choose a blank coast or a working template. Each project lives in its own folder, with editable scene data and local assets.</p></div>
+  <div><div class="shortcut"><kbd>B</kbd><kbd>I</kbd></div><h3>Shape the scene</h3><p>Focus a model with B. Adjust its position, lighting and materials in the inspector. Press I to check the slope and clearance at the entrance.</p></div>
+  <div><div class="shortcut"><kbd>F5</kbd></div><h3>Play, iterate, export</h3><p>Play a copy of the scene. Stop to restore the camera, selection and undo history. Save your edits and choose Build to export a standalone player.</p></div>
+ </div>
+</section>
+<section class="shade" id="agents">
+ <div class="wrap block split">
+  <div class="copy"><div class="label">02 / Agent workflow</div>
+   <h2>Review changes <em>in context.</em></h2>
+   <p>Connect local agents over MCP. Let them survey the terrain, propose edits and run playtests. Use proposal-only mode to keep the decision to save with you.</p>
+   <p>Press <kbd>F4</kbd> in the Workbench to compare a proposal with the saved scene. Here an agent proposes raising the lookout from 13 to 25 metres. Choose Difference to see the tower and its reflection change.</p>
+   <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/tools/MCP.md">Connect your agents <svg><use href="#out"/></svg></a>
+  </div>
+  <div class="comparison" data-gallery>
+   <div class="toolbar">
+    <div class="choices" role="group" aria-label="Compare an agent proposal">
+     <button data-view="agent-saved" aria-pressed="true">Saved</button>
+     <button data-view="agent-proposed" aria-pressed="false">Proposed</button>
+     <button data-view="agent-difference" aria-pressed="false">Difference</button>
+    </div>
+    <button class="expand" aria-label="Expand comparison"><svg><use href="#expand-icon"/></svg></button>
+   </div>
+   <button class="screen" aria-label="View full-size comparison"><img src="media/agent-saved.webp" alt="Saved lookout in the Workbench agent review panel." width="1600" height="900" loading="lazy"></button>
+   <p class="caption" aria-live="polite">The saved scene before the edit.</p>
+  </div>
+ </div>
+</section>
+<section id="engine" class="wrap block engine">
+ <div class="heading"><div><div class="label">03 / Runtime</div><h2>See the engine <em>at work.</em></h2></div>
+  <p>Pick a Workbench camera, then drag the divider to compare clear and stormy weather in Northpoint.</p>
+ </div>
+ <div class="cameras">
+  <div class="choices" role="group" aria-label="Runtime camera">
+   <button data-camera="hero" aria-pressed="false">Hero <span>F6</span></button>
+   <button data-camera="wide" aria-pressed="true">Wide <span>F7</span></button>
+   <button data-camera="vista" aria-pressed="false">Vista <span>F9</span></button>
+  </div>
+  <span class="cam-status" role="status">Cape Aster / Wide</span>
+ </div>
+ <div class="weather">
+  <img src="media/north-wide-100.webp" alt="Rain over the Cape Aster coastline" width="1600" height="900" loading="lazy">
+  <img class="clear" src="media/north-wide-0.webp" alt="The same view in clear weather" width="1600" height="900" loading="lazy">
+  <span class="left">Clear</span><span class="right">Storm</span>
+  <div class="divider"><svg><use href="#handle"/></svg></div>
+  <input id="weather" type="range" min="0" max="100" value="52" aria-label="Reveal clear weather" aria-valuetext="52% clear">
+ </div>
+ <div class="steps specs">
+  <div><h3>Built in Blood</h3><p>Use the same engine packages for fixed-step simulation, terrain and assets. SDL3 and OpenGL handle the desktop window and graphics.</p></div>
+  <div><h3>Repeatable playtests</h3><p>Simulate at 120 Hz. Replay a route, capture the result and compare frame times across quality settings.</p></div>
+  <div><h3>Local asset pipeline</h3><p>Generate models from seeds with Forge or bring in static GLB scenes. Test placement with Survey before committing an edit.</p></div>
+ </div>
+ <div class="links"><a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/LAPTOP.md">Performance notes <svg><use href="#out"/></svg></a><a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/ROADMAP.md" id="roadmap">Roadmap <svg><use href="#out"/></svg></a></div>
+</section>
+<section class="shade" id="start">
+ <div class="wrap block split">
+  <div class="copy"><div class="label">04 / Get started</div><h2>Open <em>Parallax.</em></h2>
+   <p>Build from source on Linux x86-64. Install Git, Make, Clang, Python 3.11+ and the SDL3 and OpenGL development packages. Add <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.24">Blood 0.0.24</a> to your PATH.</p>
+   <a class="link" href="https://github.com/L0nE-F0x/parallax-in-blood#start-on-linux">Full setup guide <svg><use href="#out"/></svg></a>
+  </div>
+  <div class="install">
+   <div class="cli">
+    <div><span>Linux / Terminal</span><button id="copy"><svg><use href="#copy-icon"/></svg><span aria-live="polite">Copy commands</span></button></div>
+    <pre tabindex="0"><code id="commands">git clone https://github.com/L0nE-F0x/parallax-in-blood.git
 cd parallax-in-blood
 make all
-./bin/parallax --hub</code></pre></div></div>
-   <p class="fine">In the Hub choose <strong>New project</strong>, enter <strong>stormlab</strong>, select <strong>Tempest</strong> and press Enter. In the editor press F5 to play. <a href="https://github.com/L0nE-F0x/parallax-in-blood/issues">Report an issue ↗</a></p>
- </div></section>
+./bin/parallax --hub</code></pre>
+   </div>
+   <p>To edit the scene above, <a href="media/Northpoint.zip" download>download Northpoint</a> and extract the ZIP. In the Hub choose <strong>Open</strong> and select <code>Northpoint/parallax.json</code>.</p>
+  </div>
+ </div>
+</section>
 </main>
-<footer class="wrap"><a class="brand" href="#top"><img src="mark.svg" alt="" width="31" height="27">PARALLAX</a><a href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/LICENSE">MIT License</a><a href="https://github.com/L0nE-F0x/parallax-in-blood">GitHub ↗</a><span>© 2026 L0nE-F0x · <a href="media/blood-LICENSE.txt">Blood artwork</a></span><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong> <svg aria-hidden="true"><use href="#out"/></svg></a></footer>
-<dialog id="viewer" aria-label="Media viewer"><button class="circle" id="dismiss" aria-label="Close"><svg><use href="#close"/></svg></button><video controls playsinline preload="none" poster="media/tempest-poster.webp" id="movie"><track kind="captions" src="media/tempest.vtt" srclang="en" label="English"></video><img id="large" hidden alt=""><p id="description"></p></dialog>
-</body></html>
+<footer class="wrap">
+ <a class="brand" href="#top"><img src="mark.svg" alt="" width="31" height="27">PARALLAX</a>
+ <div><a href="https://github.com/L0nE-F0x/parallax-in-blood">GitHub</a><a href="https://github.com/L0nE-F0x/parallax-in-blood/blob/main/LICENSE">MIT License</a><a href="media/blood-LICENSE.txt">Blood artwork</a></div>
+ <a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong> <svg><use href="#out"/></svg></a>
+</footer>
+<dialog id="viewer" aria-label="Parallax screenshot viewer">
+ <div class="viewer-bar"><span id="description"></span><button id="dismiss" aria-label="Close viewer"><svg><use href="#close"/></svg></button></div>
+ <div class="viewer-scroll"><img id="large" alt=""></div>
+</dialog>
+</body>
+</html>
