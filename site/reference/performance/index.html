@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Benchmarking Parallax · Parallax</title>
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/main.css">
+<link rel="stylesheet" href="/reference/reference.css">
+</head>
+<body id="top">
+<a href="#text" class="skip">Skip to content</a>
+<header class="wrap bar"><a class="brand" href="/"><img src="/mark.svg" width="35" height="30" alt="">PARALLAX</a><a class="btn" href="/#start">Get Parallax</a></header>
+<main class="wrap">
+<aside>
+<div class="label">On this page</div>
+<a href="#coastal-depth-and-gpu-timing-28-december-2026">Coastal depth and GPU timing · 28 December 2026</a><a href="#windowed-timing-on-28-december-2026">Windowed timing on 28 December 2026</a><a href="#tempest-28-december-2026">Tempest · 28 December 2026</a><a href="#repeat-the-measurements">Repeat the measurements</a><a href="#optional-historical-comparisons">Optional historical comparisons</a>
+<div class="label">More guides</div>
+<a href="/editor/">Your first scene</a><a href="/reference/editor/">Workbench</a><a href="/reference/agents/">Agent setup</a><a href="/reference/roadmap/">Roadmap</a>
+</aside>
+<article id="text">
+<div class="label">Reference &nbsp; / &nbsp; Performance</div>
+<h1>Benchmarking Parallax</h1>
+<h2 id="coastal-depth-and-gpu-timing-28-december-2026">Coastal depth and GPU timing · 28 December 2026</h2>
+<p>The renderer draws opaque terrain and trees first, then shades sky and water where the cleared depth remains. The full-screen triangle uses equality at the far depth and leaves the depth buffer intact. Transparent actors, snow and postprocessing keep their original order. Use <code>PARALLAX_SKY_FIRST=1</code> to restore the original order for a driver comparison. Both paths keep the same models, terrain, storm, detail, shaders and output size.</p>
+<h3>Repeat the fixed-view test</h3>
+<p>Use a fresh directory name for the project. Run the loop on each GPU. On this dual-GPU Linux host SDL offscreen normally selects NVIDIA. We used <code>prime-run</code> there, and set <code>__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json</code> without the wrapper for Intel. Always verify the printed renderer.</p>
+<pre tabindex="0"><code class="language-bash">make all
+python3 -I -B tools/px.py new projects/coastlab --template tempest --world rime --look cinematic
+export SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy
+for quality in high balanced low; do
+  for first in 1 0 0 1 0 1; do
+    PARALLAX_SKY_FIRST=$first ./bin/parallax --play-project projects/coastlab \
+      --weather 100 --safe-fx --quality "$quality" --size 1600x900 --bench 120 --profile
+  done
+done
+PARALLAX_PASSES=1 ./bin/parallax --play-project projects/coastlab \
+  --weather 100 --safe-fx --quality high --size 1600x900 --bench 120 --profile
+python3 -I -B tools/test_sky.py -v
+</code></pre>
+<p>Blood 0.0.24 release, Linux x86-64, AC power, Mesa 26.3.1 Intel RPL-P and NVIDIA 620.85.02 RTX 4050 Laptop, OpenGL 4.3 path. Fixed Rime Sound start, default template and seed, no cap. Each process warms 24 frames, then times 120 draws including a blocking one-pixel readback. Startup, simulation, video encoding and display presentation are outside this interval. The fixed view disables temporal accumulation. Live play has different costs.</p>
+<p>Each cell gives original → new in milliseconds, except for hitch counts. Values are medians of the three per-run statistics, the largest observed maximum, and total frames over 16.667 ms out of 360. GPU time comes from the existing delayed draw queries. Low renders the scene at 960 × 540 and Balanced at 1280 × 720 before output at 1600 × 900. High is native.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>GPU and view</th>
+<th style="text-align:right">Median</th>
+<th style="text-align:right">p95</th>
+<th style="text-align:right">p99</th>
+<th style="text-align:right">Worst</th>
+<th style="text-align:right">Hitches</th>
+<th style="text-align:right">GPU median</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Intel High</td>
+<td style="text-align:right">54.32 → 37.56</td>
+<td style="text-align:right">55.97 → 39.42</td>
+<td style="text-align:right">60.15 → 41.83</td>
+<td style="text-align:right">63.34 → 45.20</td>
+<td style="text-align:right">360 → 360</td>
+<td style="text-align:right">53.57 → 36.84</td>
+</tr>
+<tr>
+<td>Intel Balanced</td>
+<td style="text-align:right">30.55 → 20.07</td>
+<td style="text-align:right">30.82 → 20.94</td>
+<td style="text-align:right">31.98 → 21.02</td>
+<td style="text-align:right">39.04 → 26.45</td>
+<td style="text-align:right">360 → 360</td>
+<td style="text-align:right">29.92 → 19.41</td>
+</tr>
+<tr>
+<td>Intel Low</td>
+<td style="text-align:right">15.52 → 10.35</td>
+<td style="text-align:right">16.30 → 10.58</td>
+<td style="text-align:right">17.08 → 10.68</td>
+<td style="text-align:right">20.65 → 15.09</td>
+<td style="text-align:right">9 → 0</td>
+<td style="text-align:right">14.94 → 9.73</td>
+</tr>
+<tr>
+<td>RTX High</td>
+<td style="text-align:right">7.67 → 5.14</td>
+<td style="text-align:right">7.89 → 5.23</td>
+<td style="text-align:right">8.00 → 5.29</td>
+<td style="text-align:right">10.40 → 5.44</td>
+<td style="text-align:right">0 → 0</td>
+<td style="text-align:right">7.48 → 4.94</td>
+</tr>
+<tr>
+<td>RTX Balanced</td>
+<td style="text-align:right">4.09 → 2.48</td>
+<td style="text-align:right">4.13 → 2.54</td>
+<td style="text-align:right">4.15 → 2.57</td>
+<td style="text-align:right">4.37 → 2.66</td>
+<td style="text-align:right">0 → 0</td>
+<td style="text-align:right">3.94 → 2.35</td>
+</tr>
+<tr>
+<td>RTX Low</td>
+<td style="text-align:right">2.07 → 1.29</td>
+<td style="text-align:right">2.15 → 1.32</td>
+<td style="text-align:right">2.30 → 1.37</td>
+<td style="text-align:right">2.82 → 1.42</td>
+<td style="text-align:right">0 → 0</td>
+<td style="text-align:right">1.96 → 1.19</td>
+</tr>
+<tr>
+<td>Intel High wide</td>
+<td style="text-align:right">49.58 → 35.64</td>
+<td style="text-align:right">55.48 → 39.15</td>
+<td style="text-align:right">59.37 → 40.00</td>
+<td style="text-align:right">95.42 → 71.98</td>
+<td style="text-align:right">360 → 360</td>
+<td style="text-align:right">48.66 → 34.57</td>
+</tr>
+<tr>
+<td>RTX High wide</td>
+<td style="text-align:right">6.79 → 4.45</td>
+<td style="text-align:right">6.98 → 4.58</td>
+<td style="text-align:right">7.01 → 4.62</td>
+<td style="text-align:right">7.95 → 4.71</td>
+<td style="text-align:right">0 → 0</td>
+<td style="text-align:right">6.68 → 4.35</td>
+</tr>
+</tbody>
+</table></div>
+<p>Wide adds <code>--shot wide --focus-id 3</code> and uses the review camera. Intel's three new wide medians ranged from 34.60 to 41.14 ms. Background load and clocks were uncontrolled. An earlier isolated implementation test in the same session measured 62.15 → 44.25 ms on Intel High and 9.13 → 6.03 ms on RTX High. The change helped in both rounds. Use the paired comparisons within each round. Intel High still misses a 30 fps budget.</p>
+<p>Both draw orders produced byte-identical PNGs on each GPU for the starting view, hero and wide at High, plan at Balanced and vista at Low. The review shots focus on ID 3. The automated check also compares walking, flight, Icebound and crossing on the normal and fallback GL paths. The pairs compare each GPU against itself. Motion and foreground display latency remain separate tests.</p>
+<h3>Where the time goes</h3>
+<p><code>PARALLAX_PASSES=1</code> enables optional timestamps on fully coastal frames. The host checks GL timestamp support, skips 24 eligible draws, reads complete rows eight frames later when available, and keeps the last 2,048 samples. It prints median, p95 and max per stage on closing the context. Slow or non-monotonic rows are counted as missed. It never waits at shutdown. A short session may produce zero samples. Unsupported timers leave rendering available.</p>
+<p>Separate instrumented High runs collected 112 rows each with zero misses and eight pending. Median terrain and sky went from 42.66 to 24.83 ms on Intel and from 5.42 to 2.77 ms on RTX. With the new order, Intel history and mist cost 7.04 ms, finishing 4.54 ms and shadow work 1.16 ms. The RTX figures were 1.19, 0.51 and 0.20 ms. Stage boundaries include driver scheduling and timestamp overhead. Independently computed medians need not add to total frame time. Investigate mist and terrain next, including movement near the waterline.</p>
+<h2 id="windowed-timing-on-28-december-2026">Windowed timing on 28 December 2026</h2>
+<p>Open the same new Rime Sound project at its default Tempest start. These commands exercise the live event loop with a finite run. Omit <code>prime-run</code> on the integrated GPU. Use <code>--quality low --fps 30</code> for the lighter profile.</p>
+<pre tabindex="0"><code class="language-sh">make all
+python3 -I -B tools/px.py new projects/windowtest --template tempest --world rime --look cinematic
+PARALLAX_PRESENT=1 SDL_VIDEO_DRIVER=x11 prime-run ./bin/parallax --play-project projects/windowtest --quality high --safe-fx --mute --fps 60 --frames 264 --profile
+</code></pre>
+<p>The optional presentation log measures wall time between SDL swap returns. <code>before_draw</code> includes input, simulation and streaming before the host draw call. <code>draw</code> includes submission and any driver waits in that call. <code>limiter</code> is time spent at the software cap, and <code>swap</code> covers SDL_GL_SwapWindow. The GPU column uses delayed GL_TIME_ELAPSED samples matched to the original swap. GPU work overlaps CPU time. The newest queries may be pending at exit. No forced GPU drain occurs. The existing Blood profile has its own window and counts presentation inside draw.</p>
+<p>The first 24 swaps warm up. Up to 10,000 subsequent samples are retained. A hitch exceeds 1.5 times the cap period, or the initial display period when uncapped (60 Hz fallback for unknown refresh). The separate 16,666,667 ns counter is sensitive to even small variations at a 60 FPS cap. A noninteractive benchmark or replay produces no presentation log.</p>
+<h3>Recorded results</h3>
+<p>Linux x86-64 on AC power, Blood 0.0.24 release. SDL3 used X11 through Xwayland on an inactive Hyprland workspace to avoid interrupting the desktop. Refresh reported 143.89 Hz, swap interval 0. The window resized to 1890 × 1140 pixels during warm-up. High rendered at full size and Low at 1134 × 684. The CPU stamps measure driver return times. They cannot establish visible scanout regularity, input latency or performance during a busy flight.</p>
+<p>Each row summarizes three complete runs of 240 intervals. Times are milliseconds. The table uses the median of the three run statistics except for the largest single interval and total hitch count. Each run returned 236 GPU samples. Two earlier Intel High probes reached a 20-second harness timeout before 264 frames. Extending the timeout allowed all three complete runs.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>GPU and profile</th>
+<th style="text-align:right">Median</th>
+<th style="text-align:right">p95</th>
+<th style="text-align:right">p99</th>
+<th style="text-align:right">Worst</th>
+<th style="text-align:right">Hitches / 720</th>
+<th style="text-align:right">GPU median</th>
+<th style="text-align:right">Swap median</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>RTX 4050 Laptop, High 60</td>
+<td style="text-align:right">16.670</td>
+<td style="text-align:right">16.760</td>
+<td style="text-align:right">16.823</td>
+<td style="text-align:right">17.599</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">10.891</td>
+<td style="text-align:right">0.236</td>
+</tr>
+<tr>
+<td>Intel RPL-P, High 60</td>
+<td style="text-align:right">81.057</td>
+<td style="text-align:right">84.298</td>
+<td style="text-align:right">87.079</td>
+<td style="text-align:right">89.754</td>
+<td style="text-align:right">720</td>
+<td style="text-align:right">80.119</td>
+<td style="text-align:right">80.713</td>
+</tr>
+<tr>
+<td>Intel RPL-P, Low 30</td>
+<td style="text-align:right">33.334</td>
+<td style="text-align:right">33.423</td>
+<td style="text-align:right">33.471</td>
+<td style="text-align:right">33.693</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">22.150</td>
+<td style="text-align:right">0.230</td>
+</tr>
+</tbody>
+</table></div>
+<p>NVIDIA 620.85.02 enabled eight-phase temporal filtering. Mesa 26.3.1 used the spatial fallback with mist on High. These samples preceded the last moving-edge smoothing adjustment. They support <strong>High at 60 on this RTX laptop</strong> and <strong>Low at 30 on this Intel GPU</strong> for this particular starting view. Measure other drivers, gameplay, streaming and foreground presentation separately.</p>
+<h3>Matched motion check</h3>
+<p>The release renderer and the initial public build (<code>9e27036</code>) ran a fixed Rime Sound Tempest view on the RTX 4050 Laptop GPU. SDL offscreen, High Cinematic, 1600 × 900, 100% storm. Each build ran three times in the order old, new, new, old, old, new. This workload includes a one-pixel synchronizing readback every frame. It freezes simulation and tests overhead in this view only.</p>
+<pre tabindex="0"><code class="language-sh">prime-run ./bin/parallax --play-project projects/windowtest --shot wide --focus-id 3 --quality high --weather 100 --size 1600x900 --bench 240 --profile
+</code></pre>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>Build</th>
+<th>Three frame medians, ms</th>
+<th style="text-align:right">Median p95</th>
+<th style="text-align:right">Median p99</th>
+<th style="text-align:right">Worst</th>
+<th style="text-align:right">Frames over 16.67 ms</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Camera-only</td>
+<td>7.116, 7.540, 7.544</td>
+<td style="text-align:right">7.717</td>
+<td style="text-align:right">7.772</td>
+<td style="text-align:right">7.894</td>
+<td style="text-align:right">0 / 720</td>
+</tr>
+<tr>
+<td>Motion-aware</td>
+<td>6.895, 7.570, 7.370</td>
+<td style="text-align:right">7.663</td>
+<td style="text-align:right">7.839</td>
+<td style="text-align:right">7.952</td>
+<td style="text-align:right">0 / 720</td>
+</tr>
+</tbody>
+</table></div>
+<p>Run-to-run ranges overlap. The data supports no speedup claim. In the separate moving replay check, spatial, current and initial public renderers completed with identical scores and tick counts. All used High at 1600 × 900 on Rime. Each pair of values below gives the crop’s mean absolute RGB channel distance to the spatial pass (0–255), before and after. This measures a change in rendering, including the effect of jitter.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>Game</th>
+<th>Frames sampled</th>
+<th style="text-align:right">Ticks</th>
+<th style="text-align:right">Score</th>
+<th style="text-align:right">Initial</th>
+<th style="text-align:right">Current</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Salvage</td>
+<td>42–49</td>
+<td style="text-align:right">2441</td>
+<td style="text-align:right">500</td>
+<td style="text-align:right">1.3664</td>
+<td style="text-align:right">1.2651</td>
+</tr>
+<tr>
+<td>Circuit</td>
+<td>119–122</td>
+<td style="text-align:right">1244</td>
+<td style="text-align:right">500</td>
+<td style="text-align:right">2.9398</td>
+<td style="text-align:right">2.1665</td>
+</tr>
+<tr>
+<td>Tempest</td>
+<td>986–989</td>
+<td style="text-align:right">4068</td>
+<td style="text-align:right">500</td>
+<td style="text-align:right">2.3121</td>
+<td style="text-align:right">2.2664</td>
+</tr>
+</tbody>
+</table></div>
+<p>The older offscreen results below come from a development build with different sample assets. Re-run the commands on your checkout to establish a local baseline.</p>
+<h2 id="tempest-28-december-2026">Tempest · 28 December 2026</h2>
+<p>Linux x86-64, Blood 0.0.24 release, AC connected, RTX 4050 Laptop GPU via PRIME, 620.85.02, OpenGL 4.3, SDL offscreen and dummy audio. Test the original Forge village in a new Rime Tempest project. Use the same camera, 1920 × 1080 output, default Cinematic request, uncapped, weather 0 then 100 in passes 1 and 3 and reversed in pass 2. Each cell consists of three separate launches, each with 24 warmups and 240 timed frames. The clock and simulation are fixed. Frame time includes a blocking one-pixel readback. GPU queries are delayed. Startup, first resource upload, PNG capture and monitor presentation fall outside the measurement. Low renders 1152 × 648 with the cheaper lighting path. Use the preset printed by each run.</p>
+<p>Frame and GPU columns are the median across runs of each statistic in milliseconds. Worst and process peak RSS (MiB) are the largest of three measurements. Hitches count all frames over 16.67 ms across the three runs. RSS comes from Linux wait4 and excludes GPU memory.</p>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>Quality</th>
+<th style="text-align:right">Weather</th>
+<th style="text-align:right">Frame</th>
+<th style="text-align:right">p95</th>
+<th style="text-align:right">p99</th>
+<th style="text-align:right">Worst</th>
+<th style="text-align:right">Hitches</th>
+<th style="text-align:right">GPU</th>
+<th style="text-align:right">GPU p95</th>
+<th style="text-align:right">RSS</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Low</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">2.07</td>
+<td style="text-align:right">2.11</td>
+<td style="text-align:right">2.23</td>
+<td style="text-align:right">2.89</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">2.01</td>
+<td style="text-align:right">2.05</td>
+<td style="text-align:right">179.9</td>
+</tr>
+<tr>
+<td>Low</td>
+<td style="text-align:right">100</td>
+<td style="text-align:right">2.48</td>
+<td style="text-align:right">2.53</td>
+<td style="text-align:right">2.56</td>
+<td style="text-align:right">2.61</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">2.41</td>
+<td style="text-align:right">2.46</td>
+<td style="text-align:right">180.1</td>
+</tr>
+<tr>
+<td>Balanced</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">4.40</td>
+<td style="text-align:right">4.51</td>
+<td style="text-align:right">4.55</td>
+<td style="text-align:right">4.78</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">4.32</td>
+<td style="text-align:right">4.42</td>
+<td style="text-align:right">180.2</td>
+</tr>
+<tr>
+<td>Balanced</td>
+<td style="text-align:right">100</td>
+<td style="text-align:right">5.07</td>
+<td style="text-align:right">5.18</td>
+<td style="text-align:right">5.25</td>
+<td style="text-align:right">5.67</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">4.97</td>
+<td style="text-align:right">5.10</td>
+<td style="text-align:right">180.1</td>
+</tr>
+<tr>
+<td>High</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">8.10</td>
+<td style="text-align:right">8.30</td>
+<td style="text-align:right">8.44</td>
+<td style="text-align:right">8.90</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">7.98</td>
+<td style="text-align:right">8.17</td>
+<td style="text-align:right">180.1</td>
+</tr>
+<tr>
+<td>High</td>
+<td style="text-align:right">100</td>
+<td style="text-align:right">9.53</td>
+<td style="text-align:right">9.73</td>
+<td style="text-align:right">9.84</td>
+<td style="text-align:right">10.54</td>
+<td style="text-align:right">0</td>
+<td style="text-align:right">9.39</td>
+<td style="text-align:right">9.55</td>
+<td style="text-align:right">180.3</td>
+</tr>
+</tbody>
+</table></div>
+<p>At High, the measured storm cost was 1.43 ms on the median frame. The complete final matrix had no frames above 16.67 ms. Keep the distinction between a fixed view and interactive pacing. During an earlier prototype pass with the imported tower, competing jobs and uncontrolled clocks, Low clear reached 167.25 ms and Balanced storm reached 150.14 ms. The quieter prototype repeat had no hitches. The cause remains unresolved. Record physical presentation, driver scheduling and clock state before setting a public frame-rate target.</p>
+<pre tabindex="0"><code class="language-sh">python3 -I -B tools/px.py new projects/squall --template tempest
+prime-run ./bin/parallax --play-project projects/squall --shot wide --focus-id 3 --weather 100 --bench 240 --profile --size 1920x1080 --quality high
+</code></pre>
+<p>For regression workloads the 1600 × 900 High smoke run reported 4.36 ms median and 7.73 ms p99 over the 1,920-frame million-star return trip. The 1,260-frame island transfer reached 12.67 ms worst, and the 1,380-frame Rime–Ember return crossing reached 8.39 ms worst. These are single offscreen observations. Use Weather for the shader-only comparison and Tempest for end-to-end gameplay.</p>
+<h2 id="repeat-the-measurements">Repeat the measurements</h2>
+<ol>
+<li>Build the SDK with <code>make all</code> and create one Tempest project as shown above. Keep its saved layout, seed and models unchanged.</li>
+<li>Set the SDL video driver to <code>offscreen</code> and audio driver to <code>dummy</code> for unattended tests. Choose one GPU and confirm its name in the log. The optional <code>prime-run</code> wrapper selects the discrete GPU on supported Linux hybrid systems. Omit it to use the default device.</li>
+<li>Repeat the same command at <code>--weather 0</code> and <code>--weather 100</code> for all three quality levels. Keep the pre-roll, capture policy and resolution identical. Record each launch including outliers.</li>
+<li>Run <code>make bench</code> for repeated fixed-view and simulation workloads. Use <code>make engine-bench</code> for individual CPU kernels. To test the full journeys run <code>./bin/parallax --stars 1000000 --replay</code>, <code>./bin/parallax --islands --replay</code> and <code>./bin/parallax --crossing --replay</code>. Measure physical presentation with an actual window separately.</li>
+</ol>
+<p>For interactive use, <code>make road</code> selects Low at 30 fps and <code>make rtx</code> uses PRIME with High at 60 fps. Append <code>PLAY=--storm</code> to launch Storm Signal or <code>PLAY=--hub</code> to open the project list.</p>
+<h2 id="optional-historical-comparisons">Optional historical comparisons</h2>
+<p>The archived JavaScript reference inputs are separate from this repository. <code>make compare</code> requires Node and <code>PARALLAX_SIM_JS</code>, the path to the matching reference script. The graph harness verifies a pinned digest before running the script. <code>make measure</code> also needs <code>PARALLAX_BASELINE_HTML</code> pointing to the corresponding page, a local <code>playwright-core</code> installation and Chromium. Set <code>CHROME_PATH</code> if Chromium is installed elsewhere. Only use trusted local copies. The standard test and benchmark targets work without these files.</p>
+<a href="#top">Back to top ↑</a>
+</article>
+</main>
+<footer class="wrap"><a href="/">← Parallax</a><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong></a></footer>
+</body></html>

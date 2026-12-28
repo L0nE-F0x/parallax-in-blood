@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Parallax tools for local agents · Parallax</title>
+<link rel="icon" href="/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/main.css">
+<link rel="stylesheet" href="/reference/reference.css">
+</head>
+<body id="top">
+<a href="#text" class="skip">Skip to content</a>
+<header class="wrap bar"><a class="brand" href="/"><img src="/mark.svg" width="35" height="30" alt="">PARALLAX</a><a class="btn" href="/#start">Get Parallax</a></header>
+<main class="wrap">
+<aside>
+<div class="label">On this page</div>
+<a href="#propose-a-cube-from-the-editor">Propose a cube from the editor</a><a href="#try-the-local-team-workflow">Try the local team workflow</a><a href="#start-a-project-team">Start a project team</a><a href="#original-checkout-tools">Original checkout tools</a><a href="#tool-sequence">Tool sequence</a><a href="#optional-procedural-generation-forge-model">Optional procedural generation (forge_model)</a><a href="#optional-blender-refinement">Optional Blender refinement</a><a href="#preparing-a-model">Preparing a model</a><a href="#scope">Scope</a>
+<div class="label">More guides</div>
+<a href="/editor/">Your first scene</a><a href="/reference/editor/">Workbench</a><a href="/reference/performance/">Performance</a><a href="/reference/roadmap/">Roadmap</a>
+</aside>
+<article id="text">
+<div class="label">Reference &nbsp; / &nbsp; Agent setup</div>
+<h1>Parallax tools for local agents</h1>
+<p>Use one local stdio server per agent. Set <code>PARALLAX_PROJECTS</code> for a shared project library. Leaving it unset selects the original five checkout tools for models, Blender and layouts. These modes are separate. Neither starts a network listener, calls Tripo or needs an API key.</p>
+<h2 id="propose-a-cube-from-the-editor">Propose a cube from the editor</h2>
+<ol>
+<li>Build the SDK with <code>make all</code> on Linux. Open the Hub with <code>./bin/parallax</code>. Press <strong>N</strong>, type <code>Blockout</code>, then press <strong>Enter</strong>. The empty grid has five generated models. Use a dedicated local project library with no symlinked components.</li>
+<li>In the Hub or editor, press <strong>F2</strong>, then <strong>C</strong> to copy the MCP settings. Merge the <code>parallax</code> entry under your client's <code>mcpServers</code>. If your client uses a different format, copy the command, arguments and environment into its stdio settings. Restart the client. Studio leaves your client's files alone.</li>
+<li>Ask the agent to call <code>project_list</code> and then <code>project_inspect</code> with <code>{"project":"Blockout"}</code>. Replace <code>REV</code> below with the returned revision and call <code>project_propose</code> once.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project": "Blockout", "revision": "REV",
+  "author": "Layout", "task": "Place a metre cube at the origin",
+  "operations": [
+    {"op":"add", "x":0, "z":0, "height":1, "yaw":0, "slot":0}
+  ]
+}
+</code></pre>
+<ol start="4">
+<li>Open <strong>F4</strong> in the saved project. Compare <strong>1</strong> Saved, <strong>2</strong> Proposed and <strong>3</strong> Difference. Check the operation and click <strong>Approve</strong> or <strong>Reject</strong>. The copied configuration sets <code>PARALLAX_PROPOSALS_ONLY=1</code>. Agents using that connection can inspect and propose. Creating projects or directly committing edits requires other permissions. Separate shell and filesystem access remains unchanged.</li>
+</ol>
+<p>Grid proposals default to <strong>Vista</strong>, a fixed camera aimed at the origin. This keeps the view stable when geometry changes. For a distant object, give a <code>focus_id</code> that exists both before and after the edit and omit <code>shot</code> to use a relative Wide view. A moving camera can also produce pixel differences. Read the operations even when the preview looks unchanged.</p>
+<h2 id="try-the-local-team-workflow">Try the local team workflow</h2>
+<p>Build the SDK, then use an unused output path from its root on Linux.</p>
+<pre tabindex="0"><code class="language-sh">make all
+python3 -I -B tools/team_demo.py bin/crew-example
+./bin/parallax --project bin/crew-example/library/Quay --fps 60
+</code></pre>
+<p>The demo starts one lead and two proposal-only stdio servers. It uses a new Tempest project in a private library. The lighting and scenery clients submit separate proposals. One client plays the proposed geometry through the native QA pilot and requests timings and a same-camera comparison. Check <code>qa.json</code>, <code>profile.json</code>, <code>review.png</code> and <code>pending.json</code> in the output directory. Both proposals remain pending and the program checks the saved project against its initial state. Press <strong>F4</strong> to review them. After approval the panel closes and Studio reloads the saved scene. Reopen it to check how the other proposal applies. Treat names as self-reported labels. A client with separate write access can work outside this protocol.</p>
+<h2 id="start-a-project-team">Start a project team</h2>
+<p>From the SDK root on Linux, build the host, Forge and terrain survey. Create a private directory outside the build tree. The library must already exist at an absolute path without symlinks.</p>
+<pre tabindex="0"><code class="language-sh">make bin/parallax bin/forge bin/survey
+export PARALLAX_PROJECTS="$(dirname "$PWD")/agent-projects"
+mkdir -p -m 700 "$PARALLAX_PROJECTS"
+python3 -I -B tools/parallax_mcp.py
+</code></pre>
+<p>The server waits for newline-delimited MCP requests on stdin. To have a client launch it, adjust both absolute paths in this example. On hybrid graphics systems use <code>prime-run</code> as the command with <code>python3</code> first in the argument list if needed.</p>
+<pre tabindex="0"><code class="language-json">{
+  "mcpServers": {
+    "parallax-team": {
+      "command": "python3",
+      "args": ["-I", "-B", "/path/to/parallax/tools/parallax_mcp.py"],
+      "env": {"PARALLAX_PROJECTS": "/path/to/agent-projects"}
+    }
+  }
+}
+</code></pre>
+<p>Every client points to the same library and SDK. A trusted project server exposes 21 project tools. To require human approval for scene changes, use the limited worker configuration below. It cannot access checkout imports, select arbitrary paths, execute project scripts or compile project sources. Only the trusted SDK's fixed programs run. A blank or invalid library setting fails closed.</p>
+<h3>Queue a scene edit for a human reviewer</h3>
+<p>For a supervised team, create the project once with a trusted server or use this command from the SDK root, with <code>PARALLAX_PROJECTS</code> set as above.</p>
+<pre tabindex="0"><code class="language-sh">python3 -I -B tools/px.py new "$PARALLAX_PROJECTS/fjord" --template harbor --world rime
+</code></pre>
+<p>Give each worker the same library and set <code>"PARALLAX_PROPOSALS_ONLY": "1"</code> in its MCP <code>env</code>. Workers get 13 read-only tools and <code>project_propose</code>. This hides and rejects direct scene changes, project and baseline creation, asset additions, export, merge and revert. A missing library in this mode exposes no tools. Only the local editor and review command can approve or reject proposals. The setting limits calls on that MCP connection. A worker with separate shell or filesystem access still has the operating system permissions of its account. Author labels identify work by convention and are unauthenticated.</p>
+<ol>
+<li>Call <code>project_inspect</code> with <code>{"project":"fjord"}</code>. Substitute its <code>revision</code> for <code>REV</code>.</li>
+<li>Call <code>project_query</code> with <code>{"project":"fjord","near_id":1,"radius":100,"model":"lookout"}</code>. The Rime lookout sits about 48 m from the lighthouse.</li>
+<li>Send these arguments to <code>project_propose</code>. The SDK validates the private scene in the actual player, then queues the edit and returns a token and preview. The saved scene, undo history and project revision stay unchanged.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"fjord", "revision":"REV",
+  "author":"Scenery", "task":"Give the fjord lookout a taller silhouette",
+  "shot":"wide", "focus_id":1,
+  "operations":[{"op":"edit","id":2,"height":28,"yaw":340}]
+}
+</code></pre>
+<ol start="4">
+<li>Call <code>project_proposals</code> with <code>{"project":"fjord"}</code> to recover pending tokens and recent decisions after a restart. Use <code>project_review</code> with <code>{"project":"fjord","token":"TOKEN","difference":true}</code> for the complete ordered edits, field deltas and a 2400 × 450 PNG showing the current scene, candidate and changed pixels. The strip highlights RGB differences over 8. The <code>passed</code> signal in <code>difference</code> means no pixels exceeded that threshold. Visible edits should change pixels. Both proposal calls accept <code>include_image:false</code> to omit the response image.</li>
+<li>Open <code>./bin/parallax --project "$PARALLAX_PROJECTS/fjord"</code>, save any local edits, then select <strong>Agents</strong> or press <strong>F4</strong>. Use arrow keys or <strong>Previous</strong> and <strong>Next</strong> to pick a proposal. <strong>R</strong> refreshes. Press <strong>1</strong>, <strong>2</strong> or <strong>3</strong> for Saved, Proposed or Difference. Page Up and Page Down scroll the full action list. Select <strong>Approve</strong> to save and reload, <strong>Reject</strong> to dismiss or <strong>Esc</strong> to close. If the project changed on disk, close and reload it with <strong>Ctrl+O</strong> before approving.</li>
+</ol>
+<p>A <code>ready</code> proposal matches its original revision. A <code>rebased</code> proposal includes compatible edits made by other contributors since then. Approval validates the scene again and checks both the reviewed revision and immutable token before saving. On a stale revision, refresh and inspect again. On a conflict, reject and ask the author to resubmit at the current revision. Approval saves an undo snapshot. Rejection keeps the current scene. Direct edits by a trusted client are still possible outside this queue.</p>
+<p>Authors use 1–40 ASCII characters starting with a letter or digit. Spaces, underscores, periods, hyphens and slashes are allowed. Tasks are 1–90 printable ASCII characters with a non-space first character and at least one letter or digit. Use 1–128 ordered operations. Keep a focus ID present before and after the edit. Set all fields on a new placement in its <code>add</code> operation. Guessing the next ID, deleting it in the same batch and submitting a patch with no net change fail validation.</p>
+<h4>Review without opening Studio</h4>
+<p>Use an absolute project path. The first line of <code>show</code> contains nine tab-separated fields in this order, <code>OK</code>, zero-based index, pending count, token, current revision, author, task, summary and state. The newest proposal appears first. An empty list gives state <code>empty</code>. <code>--image</code> appends a candidate PNG, <code>--difference</code> appends the comparison strip and <code>--panel</code> includes both the full action list and strip. Empty and conflicting entries have no PNG. Keep binary output out of the terminal.</p>
+<pre tabindex="0"><code class="language-sh">scene="$PARALLAX_PROJECTS/fjord"
+python3 -I -B tools/team.py "$scene" show 0
+# Copy the token and revision from columns 4 and 5.
+python3 -I -B tools/team.py "$scene" inspect TOKEN
+tmp="$(mktemp -d)"
+python3 -I -B tools/team.py "$scene" show 0 --difference &gt;"$tmp/review.bin"
+python3 -c 'from pathlib import Path
+import sys
+folder = Path(sys.argv[1])
+header, image = (folder / "review.bin").read_bytes().split(b"\n",1)
+print(header.decode())
+if image: (folder / "review.png").open("xb").write(image)' "$tmp"
+printf '%s\n' "$tmp/review.png"
+# Check that the image header still matches both values before deciding.
+python3 -I -B tools/team.py "$scene" approve TOKEN REVISION
+</code></pre>
+<p>Use <code>reject</code> in place of <code>approve</code> to dismiss an edit. Each project keeps up to 16 pending proposals and its latest 64 decisions in <code>.mcp-team.json</code>, capped at 1 MiB. It stores author labels, operations, base scenes and model fingerprints. Previews regenerate on demand. An interrupted approval leaves a journal entry. The next read compares the current revision and scene with the intended change. A pending edit survives an interrupted pre-swap. A completed swap retires it. If another writer has since changed the scene, an <code>uncertain</code> entry prompts manual inspection of the scene and any available snapshot. The next team write persists reconciliation. Back up the sidecar with the project. Player exports omit it.</p>
+<h3>Search a level and check its frame budget</h3>
+<p><code>project_query</code> filters by role, slot and case-insensitive model path fragment. Roles include <code>scenery</code>, <code>gate</code>, <code>pod</code>, <code>depot</code>, <code>keeper</code>, <code>coil</code>, <code>glass</code>, <code>bench</code> and <code>beacon</code>. Gate and pod results include a one-based order. Add <code>x</code>, <code>z</code> and <code>radius</code> in metres, or <code>near_id</code> and <code>radius</code>, for a horizontal centre-to-centre search. The latter excludes its own origin. Results sort by distance and stable ID for spatial queries, otherwise by scene order. <code>count</code> is the number of matches before <code>limit</code> (1–128). Placements report model height. Use <code>project_sites</code> to inspect terrain elevation and relief.</p>
+<p>Call <code>project_audit_site</code> with <code>{"project":"fjord","revision":"REV","id":2}</code> to check a placement and its local +Z approach. The Blood survey measures the rotated model footprint and an 8 × 2 m approach over actual terrain triangles. For each area check <code>low</code>, <code>high</code>, <code>grade</code>, <code>flooded</code>, <code>steep</code>, <code>blocker</code> (zero or the lowest intersecting ID) and <code>clear</code>. Set <code>length</code> (1–48 m) and <code>width</code> (1–20 m) in whole metres. Optional <code>operations</code> apply in a temporary copy, including for proposal-only workers. Use the inspected <code>next_id</code> for a proposed addition. Check the worked example and placement limits before interpreting the result. This query needs <code>bin/survey</code> and has a 30-second process limit. It leaves project files, history and proposals unchanged.</p>
+<p>Call <code>project_profile</code> with the inspected revision. To test proposed edits privately, pass the same <code>operations</code> array as in the proposal. For a queued edit, copy the operations, camera fields and current revision from <code>project_review</code>.</p>
+<pre tabindex="0"><code class="language-json">{
+  "project":"fjord", "revision":"REV", "shot":"wide", "focus_id":1,
+  "quality":"high", "size":"1600x900", "frames":120, "budget_ms":16,
+  "operations":[{"op":"edit","id":2,"height":28,"yaw":340}]
+}
+</code></pre>
+<p>The fixed offscreen benchmark warms up for 24 draws. <code>frame_ms</code> reports median, p95, p99 and worst wall time including one-pixel blocking readback. <code>mean_stage_ms</code> reports average simulation, streaming, culling and drawing costs supplied by the native profiler. Fixed views skip simulation and travel. <code>gpu_ms</code> uses delayed GPU timings where available. Window presentation, startup and full PNG capture are outside the measurement. Compare repeated runs on the same SDK, GPU, camera and workload.</p>
+<p><code>within_budget</code> checks frame p95 against <code>budget_ms</code> (integer 1–100, default 1000/60). The native hitch count always uses 16,666,667 ns. Use 30–600 frames at <code>800x450</code>, <code>1280x720</code>, <code>1600x900</code> or <code>1920x1080</code>, with <code>low</code>, <code>balanced</code> or <code>high</code> quality. Defaults are 120 frames at 1600 × 900 high. Benchmark timeout is 90 seconds.</p>
+<h3>Build and review a scene together with trusted clients</h3>
+<ol>
+<li>Call <code>project_list</code> with <code>{}</code>, then <code>project_create</code> with <code>{"project":"port","template":"harbor"}</code>. Use a fresh directory name with 1–127 ASCII letters, digits, underscores or hyphens, starting with a letter. A name alone, such as <code>{"project":"blocks"}</code>, creates an empty grid. Its unplaced slots 0–4 are cube, wall, pillar, ramp and slab. See <a href="/reference/editor/#grid-dimensions-and-limits">grid dimensions</a>. For a playable route, try <code>{"project":"race","template":"circuit","world":"rime"}</code>. Circuit checkpoints follow placement order and require at least two placements. Only <code>blank</code> accepts <code>grid</code>, its default world. Choose <code>aster</code>, <code>rime</code> or <code>ember</code> explicitly for an empty island. Other templates choose Aster by default, except Tempest which chooses Rime. Looks are <code>cinematic</code> (default) and <code>classic</code>.</li>
+<li>Each worker calls <code>project_inspect</code> with <code>{"project":"port"}</code>. The result includes <code>revision</code>, <code>instances</code> with stable IDs, <code>next_id</code>, <code>assets</code> with material overrides, <code>light</code>, <code>world</code>, <code>look</code> and <code>play</code>. Use the returned revision unchanged where the examples show <code>REV</code>. Success data is available in <code>structuredContent</code> and as JSON in the first text block.</li>
+<li>A level designer calls <code>project_sites</code> with <code>{"project":"port","x":-218,"z":1202,"step":20}</code>. The native Blood survey samples a 9 × 9 grid clipped to the placement bounds in the project's world. Step is 1–100 metres. The centre must be at least 0.5 m above water for <code>dry</code> to be true. Smaller <code>relief</code> means less height variation across nine samples on an 8 m square. Use <code>project_audit_site</code> to check the full model and entrance against terrain and other placements.</li>
+<li>An artist calls <code>project_patch</code> with the following arguments. The real player renders the proposed scene and returns an inline 800 × 450 PNG. Remove <code>dry_run</code> to commit the same operations if satisfied. A dry run leaves the original revision, files and history untouched.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"port", "revision":"REV", "dry_run":true, "include_image":true,
+  "shot":"wide",
+  "operations":[
+    {"op":"light","exposure":7},
+    {"op":"edit","id":1,"height":60}
+  ]
+}
+</code></pre>
+<ol start="5">
+<li>A modeler calls <code>project_add_asset</code> with <code>{"project":"port","revision":"REV","asset":"forge_station","seed":42,"bays":2}</code> using the latest revision. This appends one model. Use its <code>added_slot</code> in the next patch. On a fresh harbor the slot is 2. Use <code>project_patch</code> with the new revision to place the station and set its material.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"port", "revision":"REV",
+  "operations":[
+    {"op":"edit","id":1,"slot":2},
+    {"op":"material","slot":2,"roughness":3,"metallic":8}
+  ]
+}
+</code></pre>
+<ol start="6">
+<li>A reviewer calls <code>project_preview</code> with <code>{"project":"port","shot":"plan","focus_id":1}</code> for an inline image. Use <code>hero</code> (default), <code>wide</code>, <code>plan</code> or <code>vista</code>. A focus ID must exist in the scene being rendered. Preview and terrain queries accept an optional revision.</li>
+<li>Call <code>project_export</code> with <code>{"project":"port","revision":"REV"}</code>. The SDK verifies a local player in a hidden capture before publishing to a fresh <code>port/builds/</code> subdirectory. The returned <code>player</code> path is relative to the library. Keep the binary with its packaged project and shaders. The target needs compatible SDL3 and OpenGL.</li>
+</ol>
+<p>To open the saved project in Studio, run <code>./bin/parallax --project "$PARALLAX_PROJECTS/port"</code>. Reopen after asset binding changes so the editor reads the new manifest.</p>
+<h3>Fly a circuit, retrieve cargo or relight the beacon</h3>
+<p>Create the <code>race</code> example above. Call <code>project_preview</code> with <code>{"project":"race","shot":"play"}</code> to see the player's start view and HUD. This camera requires Circuit, Salvage or Tempest and takes no <code>focus_id</code>. Camera settings also accept <code>weather</code> (0–100) and <code>safe_fx:true</code> to suppress lightning. These preview overrides leave project data unchanged. Then call <code>project_playtest</code> with <code>{"project":"race","revision":"REV"}</code> using the inspected revision. The revision is optional for a read-only playtest. Add <code>operations</code> to run the pilot on a private candidate scene. The response marks this with <code>proposed:true</code>.</p>
+<p>The native QA pilot follows the authored sequence using movement controls. It runs hidden at 800 × 450 on balanced quality. A successful result includes <code>status</code> of <code>complete</code>, <code>completed</code>, <code>total</code>, <code>score</code>, <code>ticks</code>, <code>ticks_per_second</code> and an inline finish screenshot. Divide the ticks by 120 for simulated seconds. The engine verifies restart before returning success. A course timeout or the 45-second process limit yields <code>inconclusive</code>. The pilot may struggle with a route that a human can fly. Verify it manually with <code>./bin/parallax --play-project "$PARALLAX_PROJECTS/race"</code>.</p>
+<p>For Salvage, call <code>project_create</code> with <code>{"project":"depot","template":"salvage","mass":5}</code> and use the same preview and playtest calls with the project name <code>depot</code>. The optional cargo mass defaults to 2. The inspector exposes <code>salvage</code> with a stable depot ID, one to eight distinct pod IDs and integer mass 1–5. Position these with normal scene edits. Keep each pod at least 12 m horizontally from the depot. Deleting referenced placements fails validation. The pilot earns 250 points per delivery.</p>
+<p>For Tempest, call <code>project_create</code> with <code>{"project":"quay","template":"tempest"}</code>. This uses the local Forge to populate a village on Rime by default. The <code>tempest</code> object contains five distinct stable IDs for <code>keeper</code>, <code>coil</code>, <code>glass</code>, <code>bench</code> and <code>beacon</code>. They must all remain present. Try <code>project_query</code> with <code>{"project":"quay","role":"scenery","model":"lamp","near_id":1,"radius":40}</code>. Preview the storm with <code>{"project":"quay","shot":"play","weather":85,"safe_fx":true}</code>. A complete playtest reports five tasks and 500 points.</p>
+<p>The preview, playtest and export tools use built-in game rules. A project's editable <code>logic/game.blood</code> is never loaded by the server. Review custom game code separately in a trusted build.</p>
+<h3>Review and merge work from two agents</h3>
+<p>Use a separate project for this example. Call <code>project_create</code> with <code>{"project":"review","template":"harbor","world":"rime"}</code>. Save its revision as <code>REV</code>.</p>
+<ol>
+<li>Call <code>project_baseline</code> with <code>{"project":"review","revision":"REV","shot":"wide","focus_id":1}</code>. Inspect the returned PNG and share the <code>baseline</code> token, shown as <code>BASE</code> below. This freezes the approved scene, camera selection, manifest and model fingerprint, and native screenshot. It leaves the project revision unchanged.</li>
+<li>Call <code>project_compare</code> with <code>{"project":"review","baseline":"BASE","tolerance":0,"include_image":false}</code> to check repeatability. Then call it with the candidate below to see how a taller lookout changes the view. Proposed operations are applied to a private copy of the current revision. They never write a scene or history entry.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"review", "baseline":"BASE", "revision":"REV",
+  "tolerance":8, "max_changed_pixels":0,
+  "operations":[{"op":"edit","id":2,"height":28,"yaw":340}]
+}
+</code></pre>
+<ol start="3">
+<li>While the reviewer works, a second agent can call <code>project_patch</code> with <code>{"project":"review","revision":"REV","operations":[{"op":"edit","id":1,"yaw":52}]}</code>. Obtain the new revision using <code>project_inspect</code>. Supply that revision as <code>HEAD</code> to <code>project_merge</code> with the original baseline and proposed edits.</li>
+</ol>
+<pre tabindex="0"><code class="language-json">{
+  "project":"review", "baseline":"BASE", "revision":"HEAD",
+  "dry_run":true, "include_image":true, "shot":"wide", "focus_id":1,
+  "operations":[{"op":"edit","id":2,"height":28,"yaw":340}]
+}
+</code></pre>
+<ol start="4">
+<li>Check <code>changes_since_base</code>, the proposed instances and the image. Use the same call with <code>dry_run</code> removed to publish and receive a recovery snapshot. Both edits survive. A later attempt to set ID 1's yaw to 87 from the old baseline at the new head yields <code>merge_conflict</code> with the base, current and requested values. Inspect the underlying intent before resolving.</li>
+</ol>
+<p>The comparison image shows approved, candidate and difference panels from left to right. Gold highlights large changes and violet marks smaller ones. A pixel changes when <strong>any</strong> RGB byte differs by more than <code>tolerance</code> (0–255, default 8). The result sets <code>passed</code> when <code>changed_pixels</code> is within <code>max_changed_pixels</code> (0–360000, default 0). Read <code>bounds</code> as the top-left origin and size of the affected area in one 800 × 450 frame. It is null when nothing exceeds tolerance. Mean and peak absolute channel errors include every RGB sample. Alpha is ignored. Check <code>changes</code> for semantic edits and <code>dependencies_changed</code> for manifest or model drift even when the image passes.</p>
+<p>Use the same GPU, driver and SDK for repeatability tests. Renderer and driver updates can move pixels without changing the project revision. Use multiple baselines to cover different views. The default <code>vista</code> starts from a fixed world view. Specifying only a focus ID selects <code>hero</code>. Focused cameras track the chosen placement, so changing its position or height can reframe the image. A missing focus ID requires a new camera. <code>include_image:false</code> skips the response image on baseline and compare.</p>
+<p>Merge checks placement fields by stable ID, lights by field and materials by slot and field. It rejects competing values, edited deletions, missing or guessed IDs, a rewound counter, concurrent Circuit sequence edits, changed legacy files with positional IDs, and manifest or model drift. Additions receive fresh IDs on the latest head. Use returned <code>added_ids</code> in a subsequent edit. A merge that already matches the stored v4 bytes returns <code>unchanged:true</code>. A conflicting batch publishes nothing and returns up to 64 <code>conflicts</code> with <code>more</code> for truncation. A newer write during review still yields <code>stale_revision</code>.</p>
+<p>List baselines using <code>project_history</code> with <code>{"project":"review","baselines":true}</code>. Page with <code>before</code> from the same list. Each <code>.pxb</code> file under <code>.mcp-baselines/</code> stores a bounded scene and PNG with a SHA-256 integrity check. These local references are retained until removed manually and stay outside player exports. Keep the project and its models in your backups. Use recovery snapshots for undo.</p>
+<h3>Diagnose a failed proposal</h3>
+<p>Call <code>project_diagnose</code> with <code>{"project":"review","operations":[{"op":"add","x":1850,"z":1850,"height":48,"yaw":12}]}</code> to test a wet location on Rime. Omit <code>operations</code> to check the saved project. The optional revision pins the check. Read <code>status</code> and <code>stage</code> before acting.</p>
+<ul>
+<li><code>invalid</code> identifies load or patch errors, or a confirmed wet site. Use the placement ID and coordinates in <code>issues</code> with <code>project_sites</code> to find a dry alternative.</li>
+<li><code>warning</code> flags shared ground points and consecutive Circuit gates at most 24 m apart. Validate clearance in the player.</li>
+<li><code>inconclusive</code> means the native host could not validate the scene. The server probes up to eight placements after a render failure, prioritizing edited and added IDs. Inspect <code>sampled_ids</code>, then check the host, survey binary, models and offscreen GL.</li>
+<li><code>ok</code> means the staged vista rendered and no layout warning fired. Run <code>project_playtest</code> separately for a playable route.</li>
+</ul>
+<h3>Edit contract and conflict recovery</h3>
+<ul>
+<li>Submit 1–128 operations in order. <code>{"op":"add","x":-218,"z":1202,"height":30,"yaw":0,"slot":0}</code> appends a placement and returns its stable ID in <code>added_ids</code>. Slot defaults to 0. <code>edit</code> accepts an ID and any changed placement fields. <code>{"op":"remove","id":1}</code> removes only that ID. Surviving IDs stay unchanged. Projects allow up to 128 placements across eight active model slots.</li>
+<li>X and Z are integer metres in −1850…1850, height 1…100 m and yaw 0…359 degrees. <code>light</code> accepts exposure −20…20, sun and cover 0…10. <code>material</code> controls roughness and metallic per slot in tenths from 0…10. Set either to −1 to inherit the GLB value.</li>
+<li>Additional assets are <code>lighthouse</code>, <code>lookout</code>, <code>rowboat</code>, <code>forge_station</code> (1–4 bays), <code>forge_lookout</code> (1–5 stories), <code>forge_beacon</code>, <code>forge_rowboat</code>, <code>forge_cottage</code>, <code>forge_boathouse</code>, <code>forge_chandlery</code> and <code>forge_lamp</code>. Forge accepts a seed from 0…2147483647. Asset additions and scene patches are separate transactions. Both support <code>dry_run</code>. Only a committed addition publishes a model path.</li>
+<li>Each scene change writes PXS v4 by atomic replacement. Older layouts receive IDs starting at 1 in file order. A new model becomes active when the manifest switches. A malformed operation, failed render or stale revision prevents publication. An error with <code>structuredContent.error</code> equal to <code>stale_revision</code> includes the current revision. Inspect again, reconcile changed IDs and values, then submit a fresh batch. Blind retries can overwrite another agent's intent.</li>
+<li><code>project_history</code> with <code>{"project":"port"}</code> returns recovery tokens newest first. Successful edits also return a <code>snapshot</code>. To undo, call <code>project_revert</code> with <code>{"project":"port","revision":"REV","snapshot":"TOKEN"}</code>. Reverting saves a new snapshot, so that operation can itself be undone. A <code>.pxs</code> snapshot restores scene settings and placements while keeping the ID counter high. A <code>.json</code> snapshot restores asset bindings and requires compatible project metadata. Undo placements referencing a new slot before reverting its addition. Model files remain available for redo. History and project lists return up to 64 entries. When <code>more</code> is true, pass the last item as <code>before</code> for history or <code>after</code> for projects.</li>
+</ul>
+<p><code>project_history</code> also reports <code>capacity</code> and <code>remaining</code>. At 2,048 history entries or 256 baselines, the corresponding writes stop. Archive older files with the project closed before adding more. The server never prunes recovery files automatically.</p>
+<h3>Boundaries and verification</h3>
+<p>Use trusted project data on a private local filesystem with POSIX directory locks. The server checks revisions again under an exclusive project lock after rendering. Separate agents may plan, query and stage work concurrently. GPU launches serialize per library. The lock protects cooperating writers. Keep unrelated processes from changing paths or files during an operation. This is local tooling without OS sandboxing. Only direct project directories with valid manifests and regular, unlinked scene and GLB files qualify. Manifests are limited to 64 KiB, scenes to 16 KiB, GLBs to 128 MiB each and requests to 64 KiB. Previews and validation require offscreen OpenGL and have a 60-second process limit. Exports allow 120 seconds. Agent histories live under <code>.mcp-history/</code> in the project. Keep that directory with local backups.</p>
+<p>Run the full project suite using a fresh temporary library. It tests two independent stdio servers racing a write, merge conflicts, visual comparisons, failure diagnosis, dry land rejection, terrain sampling, Forge, undo, human approval, interrupted transactions, performance profiling, Circuit, Salvage, Tempest and exported players. Omit <code>PARALLAX_MCP_GL_TEST</code> for storage and protocol tests without native rendering.</p>
+<pre tabindex="0"><code class="language-sh">PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_project_mcp.py -v
+</code></pre>
+<h2 id="original-checkout-tools">Original checkout tools</h2>
+<p>Unset <code>PARALLAX_PROJECTS</code> and <code>PARALLAX_PROPOSALS_ONLY</code> before running the following tests or configuring a checkout client.</p>
+<p>From the Parallax directory on Linux with Python 3.11 or later, run these commands.</p>
+<pre tabindex="0"><code class="language-sh">make
+PARALLAX_MCP_GL_TEST=1 python3 -B tools/test_mcp.py -v
+</code></pre>
+<p>The integration test uses a temporary copy of the executable, shaders, lighthouse and lookout. It saves both layout versions through stdio, checks the 1600 × 900 previews and verifies that swapping the second model changes the image. Without the environment variable it runs the protocol and file tests only. To include a real offline Blender pass, run the following command.</p>
+<pre tabindex="0"><code class="language-sh">PARALLAX_MCP_GL_TEST=1 PARALLAX_MCP_BLENDER_TEST=1 python3 -B tools/test_mcp.py -v
+</code></pre>
+<p>The Blender integration test uses a temporary copy of <code>imports/local-beacon.glb</code> if available, otherwise the bundled lookout. It checks that the source stays unchanged, the mesh gets smaller, embedded images survive and the original and refined props produce distinct previews on the same version 1 layout.</p>
+<p>Register this command in a local MCP client that supports stdio. Clients using an <code>mcpServers</code> JSON object can use this example.</p>
+<pre tabindex="0"><code class="language-json">{
+  "mcpServers": {
+    "parallax": {
+      "command": "python3",
+      "args": ["-I", "/absolute/path/to/parallax/tools/parallax_mcp.py"]
+    }
+  }
+}
+</code></pre>
+<p>Try asking your agent to “List my local models. Make a new layout called beacon01. Show me the lighthouse there and send the image inline.”</p>
+<h2 id="tool-sequence">Tool sequence</h2>
+<ol>
+<li>Call <code>list_models</code> with <code>{}</code>. Results include direct child GLB files from <code>models/</code> and <code>imports/</code>, plus layouts from <code>layouts/</code>. Listing checks file names. The engine validates the actual GLB at render time.</li>
+<li>Call <code>create_layout</code> with a new name without a suffix. For example, use <code>{"name":"beacon01","sun":4,"instances":[{"x":-218,"z":1202,"height":30,"yaw":25}]}</code>. Omit instances to use the harbor placement. Use 1–16 placements across two model slots. All settings are integers.</li>
+</ol>
+<div class="wide" tabindex="0"><table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Range</th>
+<th>Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>x, z in metres</td>
+<td>−1850 to 1850</td>
+<td>−218, 1202</td>
+</tr>
+<tr>
+<td>height in metres</td>
+<td>1 to 100</td>
+<td>30</td>
+</tr>
+<tr>
+<td>yaw in degrees</td>
+<td>0 to 359</td>
+<td>0</td>
+</tr>
+<tr>
+<td>slot</td>
+<td>0 for <code>model</code>, 1 for <code>second</code></td>
+<td>0</td>
+</tr>
+<tr>
+<td>exposure</td>
+<td>−20 to 20</td>
+<td>0</td>
+</tr>
+<tr>
+<td>sun, cloud</td>
+<td>0 to 10</td>
+<td>3, 8</td>
+</tr>
+</tbody>
+</table></div>
+<ol start="3">
+<li>Call <code>render_preview</code> with <code>{"model":"models/lighthouse.glb","layout":"layouts/beacon01.pxs","include_image":true}</code>. Omit <code>layout</code> for the default location. Omit <code>include_image</code> for the local PNG path only. The engine checks that every location is on land when rendering. If placement fails, try the default coordinates under a new name.</li>
+<li>Open it interactively with <code>./bin/parallax --scene harbor --model models/lighthouse.glb --layout layouts/beacon01.pxs</code>.</li>
+</ol>
+<h3>Place two different models</h3>
+<p>Call <code>create_layout</code> with the following arguments.</p>
+<pre tabindex="0"><code class="language-json">{"name":"harbor_pair","instances":[
+  {"x":-218,"z":1202,"height":30,"yaw":0},
+  {"x":-194,"z":1240,"height":12,"yaw":105,"slot":1}
+]}
+</code></pre>
+<p>Preview it with <code>render_preview</code> using <code>{"model":"models/lighthouse.glb","second":"models/lookout.glb","layout":"layouts/harbor_pair.pxs"}</code>. The second model defaults to the lookout. To compare a refined model in its place, change only <code>second</code>. For interactive use, pass the same paths with <code>--model</code>, <code>--second</code> and <code>--layout</code>.</p>
+<p>Layouts save placements and lighting. Each preview supplies the model paths. Primary-only layouts keep the version 1 format. When any placement uses slot 1, the tool writes version 2 with a fifth column for the slot on every placement.</p>
+<h2 id="optional-procedural-generation-forge-model">Optional procedural generation (<code>forge_model</code>)</h2>
+<p>Call <code>forge_model</code> to generate a self-contained procedural GLB under <code>imports/</code> using the local <code>bin/forge</code>. This example creates a station.</p>
+<pre tabindex="0"><code class="language-json">{
+  "name": "harbor_station",
+  "kind": "station",
+  "seed": 77,
+  "bays": 2
+}
+</code></pre>
+<ul>
+<li><code>kind</code> accepts <code>"lookout"</code> (timber tower, optional <code>stories</code> 1–5), <code>"station"</code> (optional <code>bays</code> 1–4), <code>"beacon"</code>, <code>"rowboat"</code>, <code>"cottage"</code>, <code>"boathouse"</code>, <code>"chandlery"</code> or <code>"lamp"</code>.</li>
+<li><code>seed</code> is an integer in <code>0..2147483647</code> (default <code>42</code>). Existing files are never overwritten.</li>
+<li>Pass the returned <code>"imports/&lt;name&gt;.glb"</code> directly to <code>render_preview</code> as <code>model</code> or <code>second</code>.</li>
+</ul>
+<h2 id="optional-blender-refinement">Optional Blender refinement</h2>
+<p>Use <code>refine_model</code> between listing models and previewing one. The input is a self-contained, single-mesh, textured GLB already suitable for Parallax. Blender must be installed with offline mode and the glTF add-on. This was tested with Blender 5.3.1 on Linux.</p>
+<pre tabindex="0"><code class="language-json">{
+  "model": "imports/local-beacon.glb",
+  "name": "beacon-game",
+  "triangles": 12000,
+  "smooth": 2
+}
+</code></pre>
+<p>The response gives the new <code>model</code> path, <code>input_triangles</code>, actual <code>triangles</code>, embedded <code>textures</code> count and output <code>bytes</code>. Pass that path to <code>render_preview</code> with the same layout as the original for a direct comparison. The example above creates <code>imports/beacon-game.glb</code>. In a clean source kit, try <code>models/lookout.glb</code> with a 4,000 triangle target.</p>
+<ul>
+<li>Use a fresh name of up to 48 letters, digits, underscores or hyphens, starting with a letter or digit.</li>
+<li>The triangle target defaults to 12,000 and accepts integers from 500 through 100,000. It is an approximate upper budget. Smaller meshes keep their existing detail.</li>
+<li>Smoothing defaults to two passes. Set <code>smooth</code> to an integer from 0 through 4. Start with 0 on small mechanical details or sharp architecture.</li>
+<li>Blender welds coincident vertices, clears degenerate edges, recalculates normals, smooths gently curved regions and simplifies geometry. Always inspect rails, narrow features and texture seams. The tool cannot infer missing details.</li>
+</ul>
+<p>For command-line examples, see local refinement.</p>
+<h2 id="preparing-a-model">Preparing a model</h2>
+<p>An agent with separate Tripo access can export a GLB and save it locally. Tripo jobs can spend credits. Keep the original file. For a compressed single-mesh prop with Meshopt or quantized vertices, use the project's offline Blender helper from the Parallax directory with a fresh name.</p>
+<pre tabindex="0"><code class="language-sh">python3 tools/prepare_glb.py "/path/to/source.glb" --name mydock
+</code></pre>
+<p>This puts the prepared model at <code>imports/mydock.glb</code>. Ask the agent to list models again and preview that file. For a plain compatible GLB, place it directly under <code>imports/</code>. Use one static indexed triangle mesh with normals, UVs and any textures embedded as PNG or JPEG. The importer does not handle character rigs, animations or external resource files.</p>
+<h2 id="scope">Scope</h2>
+<p>The server works in a trusted local checkout with trusted <code>bin/parallax</code>, Blender and local tool scripts. It handles one operation at a time. Offscreen rendering has a 30-second limit. Blender has a 120-second limit. Refinement copies the input into a private project directory, rejects external references, runs a fixed script using factory settings with auto-execution disabled and checks the GLB before publishing. Blender runs in offline mode. This is intended for trusted art files and does not sandbox Blender. It accepts only project-relative paths to regular files and rejects symlinked inputs and directories. It creates new <code>imports/*.glb</code>, <code>layouts/*.pxs</code> and <code>bin/previews/*.png</code> files, with no overwrite or delete tool. Keep the checkout private to avoid other processes replacing files while a preview is in progress.</p>
+<a href="#top">Back to top ↑</a>
+</article>
+</main>
+<footer class="wrap"><a href="/">← Parallax</a><a class="maker" href="https://ame-apexforge.org/">Built by <strong>ApexForge</strong></a></footer>
+</body></html>
