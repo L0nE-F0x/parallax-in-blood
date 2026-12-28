@@ -39,7 +39,7 @@ The server waits for newline-delimited MCP requests on stdin. To have a client l
 }
 ```
 
-Every client points to the same library and SDK. A trusted project server exposes 20 project tools. To require human approval for scene changes, use the limited worker configuration below. It cannot access checkout imports, select arbitrary paths, execute project scripts or compile project sources. Only the trusted SDK's fixed programs run. A blank or invalid library setting fails closed.
+Every client points to the same library and SDK. A trusted project server exposes 21 project tools. To require human approval for scene changes, use the limited worker configuration below. It cannot access checkout imports, select arbitrary paths, execute project scripts or compile project sources. Only the trusted SDK's fixed programs run. A blank or invalid library setting fails closed.
 
 ### Queue a scene edit for a human reviewer
 
@@ -49,7 +49,7 @@ For a supervised team, create the project once with a trusted server or use this
 python3 -I -B tools/px.py new "$PARALLAX_PROJECTS/fjord" --template harbor --world rime
 ```
 
-Give each worker the same library and set `"PARALLAX_PROPOSALS_ONLY": "1"` in its MCP `env`. Workers get 12 read-only tools and `project_propose`. This hides and rejects direct scene changes, project and baseline creation, asset additions, export, merge and revert. A missing library in this mode exposes no tools. Only the local editor and review command can approve or reject proposals. The setting limits calls on that MCP connection. A worker with separate shell or filesystem access still has the operating system permissions of its account. Author labels identify work by convention and are unauthenticated.
+Give each worker the same library and set `"PARALLAX_PROPOSALS_ONLY": "1"` in its MCP `env`. Workers get 13 read-only tools and `project_propose`. This hides and rejects direct scene changes, project and baseline creation, asset additions, export, merge and revert. A missing library in this mode exposes no tools. Only the local editor and review command can approve or reject proposals. The setting limits calls on that MCP connection. A worker with separate shell or filesystem access still has the operating system permissions of its account. Author labels identify work by convention and are unauthenticated.
 
 1. Call `project_inspect` with `{"project":"fjord"}`. Substitute its `revision` for `REV`.
 2. Call `project_query` with `{"project":"fjord","near_id":1,"radius":100,"model":"lookout"}`. The Rime lookout sits about 48 m from the lighthouse.
@@ -99,6 +99,8 @@ Use `reject` in place of `approve` to dismiss an edit. Each project keeps up to 
 
 `project_query` filters by role, slot and case-insensitive model path fragment. Roles include `scenery`, `gate`, `pod`, `depot`, `keeper`, `coil`, `glass`, `bench` and `beacon`. Gate and pod results include a one-based order. Add `x`, `z` and `radius` in metres, or `near_id` and `radius`, for a horizontal centre-to-centre search. The latter excludes its own origin. Results sort by distance and stable ID for spatial queries, otherwise by scene order. `count` is the number of matches before `limit` (1–128). Placements report model height. Use `project_sites` to inspect terrain elevation and relief.
 
+Call `project_audit_site` with `{"project":"fjord","revision":"REV","id":2}` to check a placement and its local +Z approach. The Blood survey measures the rotated model footprint and an 8 × 2 m approach over actual terrain triangles. For each area check `low`, `high`, `grade`, `flooded`, `steep`, `blocker` (zero or the lowest intersecting ID) and `clear`. Set `length` (1–48 m) and `width` (1–20 m) in whole metres. Optional `operations` apply in a temporary copy, including for proposal-only workers. Use the inspected `next_id` for a proposed addition. Check the [worked example and placement limits](../SITE.md) before interpreting the result. This query needs `bin/survey` and has a 30-second process limit. It leaves project files, history and proposals unchanged.
+
 Call `project_profile` with the inspected revision. To test proposed edits privately, pass the same `operations` array as in the proposal. For a queued edit, copy the operations, camera fields and current revision from `project_review`.
 
 ```json
@@ -117,7 +119,7 @@ The fixed offscreen benchmark warms up for 24 draws. `frame_ms` reports median, 
 
 1. Call `project_list` with `{}`, then `project_create` with `{"project":"port","template":"harbor"}`. Use a fresh directory name with 1–127 ASCII letters, digits, underscores or hyphens, starting with a letter. The default blank template has no props. For a playable route, try `{"project":"race","template":"circuit","world":"rime"}`. Circuit checkpoints follow placement order and require at least two placements. Worlds are `aster` (default), `rime` and `ember`. Looks are `cinematic` (default) and `classic`.
 2. Each worker calls `project_inspect` with `{"project":"port"}`. The result includes `revision`, `instances` with stable IDs, `next_id`, `assets` with material overrides, `light`, `world`, `look` and `play`. Use the returned revision unchanged where the examples show `REV`. Success data is available in `structuredContent` and as JSON in the first text block.
-3. A level designer calls `project_sites` with `{"project":"port","x":-218,"z":1202,"step":20}`. The native Blood survey samples a 9 × 9 grid clipped to the placement bounds in the project's world. Step is 1–100 metres. The centre must be at least 0.5 m above water for `dry` to be true. Smaller `relief` means less height variation across nine samples on an 8 m square. Check clearance against existing placements separately.
+3. A level designer calls `project_sites` with `{"project":"port","x":-218,"z":1202,"step":20}`. The native Blood survey samples a 9 × 9 grid clipped to the placement bounds in the project's world. Step is 1–100 metres. The centre must be at least 0.5 m above water for `dry` to be true. Smaller `relief` means less height variation across nine samples on an 8 m square. Use `project_audit_site` to check the full model and entrance against terrain and other placements.
 4. An artist calls `project_patch` with the following arguments. The real player renders the proposed scene and returns an inline 800 × 450 PNG. Remove `dry_run` to commit the same operations if satisfied. A dry run leaves the original revision, files and history untouched.
 
 ```json

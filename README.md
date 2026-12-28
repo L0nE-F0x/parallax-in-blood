@@ -19,6 +19,8 @@ make all
 
 Choose **New project**, enter a fresh name, select **Tempest** and press **Enter**. Use **F5** to play. Fly with **WASD**, land near Mara with **Enter**, then approach her and press **Enter** again. Recover two parts, rebuild the lens and light the harbor. **Stop** returns to editing. Read [the controls and mission guide](TEMPEST.md) for the full route.
 
+Press **I** in the editor to check the [building footprint and approach](SITE.md). A proposal-only worker can check the same site with `project_audit_site`. Watch [Mara’s joint animation](ANIMATION.md) as you land. In the standalone player, press **Space** to pause and **K** to save or **L** to load.
+
 To start a separate playable project with lightning flashes disabled, run these commands from the repository root.
 
 ```sh
@@ -63,7 +65,7 @@ make kit
 
 Rendering tests need an offscreen-capable OpenGL driver. `make blender-test` additionally uses Blender. See [working on the engine](AGENTS.md), [benchmark methodology](LAPTOP.md) and [source kit instructions](tools/PACK.md). The static showcase lives in the repository’s `site/` directory and is deployed by Netlify from `main`. To preview it locally, run `python3 -m http.server 8000 --bind 127.0.0.1 --directory site`. The source kit omits the website.
 
-Parallax is in active development. Linux x86-64 is the tested host. The project agent workflow relies on POSIX filesystem features. Tempest is a short, single-session game. See the [roadmap](ROADMAP.md) for current boundaries and planned work.
+Parallax is in active development. Linux x86-64 is the tested host. The project agent workflow relies on POSIX filesystem features. Tempest is a short rescue with one local checkpoint per matching scene. See the [roadmap](ROADMAP.md) for current boundaries and planned work.
 
 ## License
 

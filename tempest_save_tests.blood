@@ -1,0 +1,122 @@
+namespace parallax
+
+priv fn tempest_test_record(p:Project,line:str) -> str {
+    "${tempest_header(p)}$line ${std.hash.crc32(line)}\n"
+}
+
+test "Tempest checkpoints verify both pickups, recipe order, timing and record integrity" {
+    let p=Project { manifest:TEMPEST_TEST,original:TEMPEST_LAYOUT }
+    for mask in 0u32..32u32 {
+        let last=if mask==0 { 0u64 } else { 123u64 }
+        let data=tempest_test_record(p,"$mask 300 $last 0")
+        let saved=parse_tempest_record(p,data)
+        let valid=mask==0 || mask==1 || mask==3 || mask==5 || mask==7 || mask==15 || mask==31
+        assert (saved is .Some)==valid
+        if saved is .Some(s) {
+            assert tempest_record(p,s)==data
+            assert engine.item_count(s.quest,0)==.Some(if mask==3 || mask==7 { 1u16 } else { 0u16 })
+            assert engine.item_count(s.quest,1)==.Some(if mask==5 || mask==7 { 1u16 } else { 0u16 })
+            assert engine.item_count(s.quest,2)==.Some(if mask==15 { 1u16 } else { 0u16 })
+        }
+    }
+    for line in ["","0 0 0","0 0 0 0 1","0 3 1 0","1 0 1 0","3 30 29 0","31 843 120 0",
+                 "9 30 30 0","-1 0 0 0","0 2147483648 0 0","0 0 0 1000000000","0 1 0 0","01 0 0 0"] {
+        assert parse_tempest_record(p,tempest_test_record(p,line)) is .None
+    }
+    let data=tempest_test_record(p,"5 301 123 80")
+    assert parse_tempest_record(p,data) is .Some
+    for bad in ["",data.trim(),"$data!",data.replace("5 301","3 301"),data.replace("TEMPEST 1","TEMPEST 2")] {
+        assert parse_tempest_record(p,bad) is .None
+    }
+    let changed=Project { manifest:TEMPEST_TEST,original:"$TEMPEST_LAYOUT\n" }
+    assert tempest_path("bin",p)!=tempest_path("bin",changed)
+    assert parse_tempest_record(changed,data) is .None
+    changed.original=TEMPEST_LAYOUT
+    changed.manifest=TEMPEST_TEST.replace(":9",":8")
+    assert tempest_path("bin",p)!=tempest_path("bin",changed)
+    assert parse_tempest_record(changed,data) is .None
+}
+
+test "Tempest checkpoints survive restart, finish the rescue and protect existing files" {
+    provide { std.sys.Host } {
+        let root="bin/tempest-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let p=Project { root:std.path.resolve(root)?,scene:"level.pxs",manifest:TEMPEST_TEST,original:TEMPEST_LAYOUT }
+        std.sys.write_text("$root/parallax.json",p.manifest)?
+        std.sys.write_text("$root/level.pxs",p.original)?
+        let path=tempest_path(root,p)
+        let j=project_fixture()
+        assert install_layout(mut j,TEMPEST_LAYOUT,true)
+        project_begin(mut p,mut j)
+        assert project_play(mut p,mut j)
+        let run=RunState { tempest:true,manifest:TEMPEST_TEST }
+        let sound=Sound {}
+        reset_run(mut run,mut j)
+        let start=j.pilot.x
+        let _=tempest_file(path,p,mut run,mut j,mut sound,true)
+        assert !std.sys.Fs.exists(path)?
+        let resumed=false
+        for frame in 0u64..2400u64 {
+            let input=Vec.filled(10,0.0f32)
+            tempest_demo(mut j,mut input)
+            let dt=(frame+1)*1000000000/30-frame*1000000000/30
+            advance_run(mut run,mut j,dt,mut input,mut sound)
+            if !resumed && j.tempest.actions==2 {
+                advance_run(mut run,mut j,10000001,mut input,mut sound)
+                let ticks=run.clock.ticks
+                let remainder=run.clock.remainder
+                let last=j.tempest.last
+                let coil=engine.step_done(j.tempest.quest,1)
+                assert project_pause(mut p,mut j) && remainder!=0
+                assert tempest_file(path,p,mut run,mut j,mut sound,false) is .Some
+                assert tempest_file(path,p,mut run,mut j,mut sound,true) is .None
+                std.sys.write_text("$path.tmp","interrupted")?
+                assert project_stop(mut p,mut j) && project_play(mut p,mut j)
+                reset_run(mut run,mut j)
+                assert j.tempest.actions==0 && project_pause(mut p,mut j)
+                j.pilot.x+=5.0
+                assert tempest_file(path,p,mut run,mut j,mut sound,false) is .None
+                assert j.pilot.x==start && j.viewer.clock.paused && j.tempest.actions==2
+                assert engine.step_done(j.tempest.quest,1)==coil && j.tempest.last==last
+                assert j.tempest.ticks==ticks && run.clock.ticks==ticks && run.clock.remainder==remainder
+                advance_run(mut run,mut j,50000000,mut input,mut sound)
+                assert j.tempest.ticks==ticks && project_play(mut p,mut j)
+                resumed=true
+            }
+            if tempest_finished(j.tempest) { break }
+        }
+        assert resumed && tempest_finished(j.tempest) && j.lantern
+        assert project_pause(mut p,mut j)
+        assert tempest_file(path,p,mut run,mut j,mut sound,true) is .None
+        assert std.sys.Fs.read_text("$path.tmp")?=="interrupted"
+        let data=std.sys.Fs.read_text(path)?
+        reset_run(mut run,mut j)
+        std.sys.write_text("$root/level.pxs","replaced")?
+        for saving in [false,true] {
+            assert tempest_file(path,p,mut run,mut j,mut sound,saving) is .Some
+        }
+        assert j.tempest.actions==0 && std.sys.Fs.read_text(path)?==data
+        std.sys.write_text("$root/level.pxs",p.original)?
+        assert tempest_file(path,p,mut run,mut j,mut sound,false) is .None
+        assert tempest_finished(j.tempest) && j.lantern
+        for bad in ["",data.trim(),data.replace("TEMPEST 1","TEMPEST 2"),data.replace(":9",":8"),
+                    std.text.repeat("x",65536+PROJECT_SCENE_BYTES+129)] {
+            std.sys.write_text(path,bad)?
+            for saving in [false,true] {
+                assert tempest_file(path,p,mut run,mut j,mut sound,saving) is .Some
+            }
+            assert j.lantern && std.sys.Fs.read_text(path)?==bad
+        }
+        std.sys.Fs.write_atomic(path,[255u8,254u8])?
+        assert tempest_slot(path,p) is .Invalid
+        if std.os.linux() {
+            std.sys.Fs.remove(path)?
+            std.sys.write_text("$root/other",data)?
+            std.sys.Fs.symlink("other",path)?
+            assert tempest_slot(path,p) is .Invalid
+            let _=tempest_file(path,p,mut run,mut j,mut sound,true)
+            assert std.sys.Fs.lstat(path)?.kind is .Symlink && std.sys.Fs.read_text("$root/other")?==data
+        }
+    }
+}

@@ -19,7 +19,19 @@ Omit `--safe-fx` to enable lightning. Use `--weather 0` for a dry run. [Coastal 
 3. Use **Enter** at the repair bench to turn both parts into one lens. Bring it to the lighthouse switch. Each successful interaction is worth 100 points. **J** jumps. Away from a prompt, **Enter** takes off.
 4. Release the controls and install the lens. The storm clears as the light sweeps over the harbor. Movement, dragging, turning, **J** or **Enter** cancels the six-second guided departure. A takeoff already in progress finishes its short transition. Press **Enter** again to change travel mode. You can keep exploring after the score appears.
 
-**Space** pauses or resumes. **M** mutes sound. **R** restarts while playing. **Esc** or **Q** exits the standalone player. In the editor, use **Stop** to restore the pre-play scene. Progress and inventory last for one run.
+**Space** pauses or resumes. **M** mutes sound. **R** restarts while playing. **Esc** or **Q** exits the standalone player. In the editor, use **Stop** to restore the pre-play scene.
+
+Mara’s [joint animation](ANIMATION.md) uses the same fixed clock as the rescue. Watch her wave as you approach, then look for her pointing gesture after the conversation.
+
+## Save a rescue
+
+In `--play-project` or an exported Tempest game, press **Space** to pause, then **K** to save. Look for the objective count below the controls. After restarting or reopening the game, pause and press **L** to load. **Space** resumes above the harbor with the same objectives, inventory, score and rescue clock. You fly in again from the starting approach. Momentum, exact position and guided camera motion reset.
+
+Only **K** replaces the checkpoint. Restarting, quitting, editor play and automated replays leave it alone. Identical copies of the manifest and scene share one local slot. Changing either file, even its formatting, selects a different slot. An exported game may have a different manifest from its source project. Save files use SDL’s ApexForge/Parallax preferences folder, normally `~/.local/share/ApexForge/Parallax/` on Linux.
+
+Version 1 stores both input files and a checksummed progress line in `tempest-*.pxsave`. A load replays the objective rules to rebuild the inventory and rejects invalid timing or damaged data before changing play. Saves use atomic replacement. If a slot is unreadable, the player preserves it. Back it up and move it out of the folder before creating a fresh slot. The checksum detects accidental corruption. Treat save files as local data that can include project metadata.
+
+Concurrent checkpoint writers have only been tested with POSIX locks. Avoid simultaneous saves to a shared slot on Windows.
 
 ## Build a village
 

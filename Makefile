@@ -103,7 +103,7 @@ asan: require-blood
 	env -u __GLX_VENDOR_LIBRARY_NAME "$(BLOOD)" test --asan
 	clang -std=c17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined tools/test_storm.c -lm -o bin/test_storm
 	./bin/test_storm
-	@set -e; for name in present motion credit; do \
+	@set -e; for name in present motion credit passes; do \
 		clang -std=c17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined tools/test_$$name.c -lm -o bin/test_$$name; \
 		./bin/test_$$name; \
 	done
@@ -163,6 +163,7 @@ integration: $(APP) bin/forge bin/survey bin/test_ui bin/test_material
 	$(MAKE) studio-test
 	./bin/survey --all
 	python3 -B tools/test_layout.py -v
+	python3 -I -B tools/test_sky.py -v
 	env -u PARALLAX_PROJECTS PARALLAX_MCP_GL_TEST=1 python3 -B tools/test_mcp.py -v
 	python3 -B tools/test_px.py -v
 kit: prepare

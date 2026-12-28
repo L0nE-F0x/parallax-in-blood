@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 BLOOD = Path(os.environ.get("BLOOD") or ROOT.parent / ".blood-tools/0.0.24/blood").resolve()
@@ -59,7 +60,7 @@ class StudioFlow(unittest.TestCase):
             binary = app / "bin/flow"
             env = dict(
                 os.environ,
-                HOME=str(scratch), TMPDIR=str(scratch),
+                HOME=str(scratch), TMPDIR=str(scratch), XDG_DATA_HOME=str(scratch / "data"),
                 BLOOD_TOOLCHAIN="local", BLOOD_OFFLINE="1", BLOOD_NO_VERDICT_CACHE="1",
                 BLOOD_CACHE_DIR=str(scratch / "blood"), XDG_CACHE_HOME=str(scratch / "cache"),
                 __GL_SHADER_DISK_CACHE_PATH=str(scratch), SDL_VIDEODRIVER="offscreen",
@@ -146,6 +147,61 @@ class StudioFlow(unittest.TestCase):
                 self.assertEqual(scene.read_text(), latest)
                 self.assertEqual(draft.is_file(), phase == "interrupt")
             self.assertIn("Recovered unsaved edits", probe.stderr)
+            self._tempest_players(scratch, app, library, binary, env)
+
+    def _tempest_players(self, scratch, app, library, binary, env):
+        # Reuse the test host for both entry points. Each process starts with
+        # a new in-memory journey and a profile outside the player inventory.
+        for entry in ("tools/player.py", "graphics/ui_font_license.txt", "THIRD_PARTY_LICENSES.md"):
+            shutil.copyfile(ROOT / entry, app / entry)
+        shutil.copy2(binary, app / "bin/parallax")
+        subprocess.run([BLOOD, "build", "--release", "forge.main", "-o", app / "bin/forge"],
+                       cwd=app, env=env, timeout=180, check=True)
+        project = library / "TempestProbe"
+        export = scratch / "Player copy"
+
+        def tool(name, *args):
+            subprocess.run([sys.executable, "-I", "-B", app / "tools" / name, *args],
+                           cwd=app, env=env, timeout=90, check=True)
+
+        tool("px.py", "new", project, "--template", "tempest")
+        tool("player.py", project, "--out", export)
+        self.assertIn("K saves", (export / "PLAY.txt").read_text())
+        for label, command in (("live", [binary, "--play-project", project]),
+                               ("export", [export / "bin/tempestprobe"])):
+            data = scratch / (label + " preferences")
+
+            def sequence(keys):
+                result = subprocess.run(
+                    [*command, "--quality", "low", "--safe-fx", "--mute", "--fps", "60"],
+                    cwd=app, env=dict(env, PX_TEST_CHECKPOINT=keys, XDG_DATA_HOME=str(data)),
+                    capture_output=True, text=True, timeout=45)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stderr
+
+            # K/L while flying must be inert. R also queues Space on the
+            # same frame to exercise restart before the next simulation tick.
+            log = sequence("kl lk Rl q")
+            self.assertEqual(log.count("No checkpoint for this scene."), 1, log)
+            self.assertEqual(log.count("Saved 0/5 objectives."), 1, log)
+            self.assertEqual(log.count("Loaded 0/5. Resume above the harbor."), 1, log)
+            slot, = (data / "ApexForge/Parallax").glob("tempest-*.pxsave")
+            record = slot.read_bytes()
+            self.assertIn("Loaded 0/5. Resume above the harbor.", sequence(" l q"))
+            self.assertEqual(slot.read_bytes(), record)
+            # Independent v1 fixture. Keeper and glass, 21 s at 120 Hz.
+            line = b"5 2520 2400 0"
+            mid = record.rsplit(b"\n", 2)[0] + b"\n" + line + f" {zlib.crc32(line)}\n".encode()
+            slot.write_bytes(mid)
+            log = sequence(" lk q")
+            self.assertIn("Loaded 2/5. Resume above the harbor.", log)
+            self.assertIn("Saved 2/5 objectives.", log)
+            self.assertEqual(slot.read_bytes(), mid)
+            slot.write_bytes(mid[:-1])
+            log = sequence(" lk q")
+            self.assertEqual(log.count("Unreadable checkpoint. File preserved."), 2, log)
+            self.assertEqual(slot.read_bytes(), mid[:-1])
+        tool("player.py", export, "--verify")
 
 
 if __name__ == "__main__":

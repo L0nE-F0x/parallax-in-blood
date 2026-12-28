@@ -1,0 +1,117 @@
+namespace survey
+
+priv struct AuditJob {
+    id: u64
+    length: i32
+    width: i32
+    scene: str
+    models: Vec<str>
+}
+
+priv fn audit_number(text:str,low:i32,high:i32) -> Option<i32> {
+    let n=std.num.parse_i64(text) ?? return .None
+    if n<low.to_i64() || n>high.to_i64() { return .None }
+    .Some(n.to_i32())
+}
+
+priv fn audit_job(args:Vec<str>) -> Option<AuditJob> {
+    let id=audit_number(args[2],1,2147483646) ?? return .None
+    let length=audit_number(args[3],1,48) ?? return .None
+    let width=audit_number(args[4],1,20) ?? return .None
+    if !args[5].ends_with(".pxs") { return .None }
+    let models:Vec<str> = []
+    for i in 6u64..args.len() {
+        if !args[i].ends_with(".glb") { return .None }
+        models.push(args[i].clone())
+    }
+    .Some(AuditJob { id:id.to_u64(),length,width,scene:args[5].clone(),models:move models })
+}
+
+@derive(Copy)
+priv struct Extents {
+    x: f64 = 0.0
+    z: f64 = 0.0
+}
+
+// Match the editor's upload_slot scan. Drop each decoded model before
+// opening the next so the audit only retains two numbers per GLB.
+priv fn model_extents(path:str) -> Option<Extents> needs { std.sys.Fs } {
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,134217728) ?? return .None
+    let m=assets.decode(bytes.view_of()) ?? return .None
+    let box=Extents {}
+    for i in 0u64..m.vertices.len()/8 {
+        box.x=std.num.max(box.x,m.vertices[i*8].to_f64().abs())
+        box.z=std.num.max(box.z,m.vertices[i*8+2].to_f64().abs())
+    }
+    .Some(box)
+}
+
+// Survey accepts the stable-ID interchange format only. MCP stages older
+// input via Scene.encode(), so the source project is never migrated here.
+priv fn audit_scene(text:str,models:Vec<Extents>,id:u64) -> Option<(surface.Site,Vec<surface.Site>)> {
+    let rows=text.trim().lines()
+    if rows.len()<3 || rows.len()>130 || rows[0]!="PARALLAX 4" || models.is_empty() || models.len()>8 { return .None }
+    let cfg=rows[1].split(" ")
+    if cfg.len()!=20 { return .None }
+    let _=audit_number(cfg[0],-20,20) ?? return .None
+    let _=audit_number(cfg[1],0,10) ?? return .None
+    let _=audit_number(cfg[2],0,10) ?? return .None
+    let next=audit_number(cfg[3],1,2147483647) ?? return .None
+    for i in 4u64..20 { let _=audit_number(cfg[i],-1,10) ?? return .None }
+    let selected:Option<surface.Site> = .None
+    let others:Vec<surface.Site> = []
+    let ids:Set<i32> = []
+    for i in 2u64..rows.len() {
+        let row=rows[i].split(" ")
+        if row.len()!=6 { return .None }
+        let slot=audit_number(row[4],0,models.len().to_i32()-1) ?? return .None
+        let key=audit_number(row[5],1,next-1) ?? return .None
+        if ids.contains(key) { return .None }
+        ids.insert(key)
+        let x=audit_number(row[0],-1850,1850) ?? return .None
+        let z=audit_number(row[1],-1850,1850) ?? return .None
+        let h=audit_number(row[2],1,100) ?? return .None
+        let yaw=audit_number(row[3],0,359) ?? return .None
+        let model=models[slot.to_u64()]
+        let site=surface.Site { id:key.to_u64(),x:x.to_f64(),z:z.to_f64(),yaw:yaw.to_f64()*std.f64.PI/180.0,
+                                half_x:h.to_f64()*model.x,half_z:h.to_f64()*model.z }
+        if site.id==id { selected=.Some(site) } else { others.push(site) }
+    }
+    .Some((selected ?? return .None,move others))
+}
+
+priv fn area_json(a:surface.SiteArea) -> str {
+    "{\"low\":${a.low},\"high\":${a.high},\"grade\":${a.grade},\"flooded\":${a.flooded},\"steep\":${a.steep},\"blocker\":${a.blocker},\"clear\":${a.clear}}"
+}
+
+priv fn run_audit(island:i32,seed:u64,job:AuditJob) -> Option<str> needs { std.tasks.Tasks,std.sys.Fs,std.sys.Stdio } {
+    let models:Vec<Extents> = []
+    for path in job.models {
+        let box=model_extents(path) ?? {
+            std.sys.Stdio.eprintln("Cannot read or decode GLB at slot ${models.len()}.")
+            return .None
+        }
+        models.push(box)
+    }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(job.scene,16384) ?? {
+        std.sys.Stdio.eprintln("Cannot read scene (limit 16 KiB).")
+        return .None
+    }
+    let text=bytes.to_str() ?? {
+        std.sys.Stdio.eprintln("Scene must be UTF-8.")
+        return .None
+    }
+    let (site,others)=audit_scene(text,models,job.id) ?? {
+        std.sys.Stdio.eprintln("Expected a valid v4 scene, matching GLB slots and a known placement ID.")
+        return .None
+    }
+    let h=surface.island_map(seed,island)
+    let audit=surface.audit_site(h,site,others,job.length.to_f64(),job.width.to_f64()) ?? {
+        std.sys.Stdio.eprintln("Unsupported footprint or approach bounds. See SITE.md.")
+        return .None
+    }
+    let world=["aster","rime","ember"][island.to_u64()]
+    let out="{\"world\":\"$world\",\"seed\":$seed,\"id\":${site.id},\"length\":${job.length},\"width\":${job.width},"
+    out.push("\"half_x\":${site.half_x},\"half_z\":${site.half_z},\"footprint\":${area_json(audit.footprint)},\"approach\":${area_json(audit.approach)}}\n")
+    .Some(move out)
+}

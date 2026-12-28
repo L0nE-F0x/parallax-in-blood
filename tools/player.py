@@ -282,6 +282,7 @@ def export(root, out=None):
             controls = ("Drag to look. WASD moves. E/C changes altitude in flight. J jumps.\n"
                         "Enter lands, interacts nearby or takes off away from a task. R restarts.\n"
                         "Talk to Mara, collect both parts, craft a lens and relight the beacon.\n"
+                        "While paused, K saves progress. L loads it above the harbor. Space resumes.\n"
                         "Use --safe-fx to disable lightning. --weather 0..100 adjusts the storm.\n")
         elif play == "salvage":
             controls = ("WASD pilots the tug. E brakes. R restarts.\n"

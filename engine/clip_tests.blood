@@ -1,0 +1,65 @@
+namespace engine
+
+test "bone tracks ease, hold, reverse and loop at exact simulation ticks" {
+    let a=BoneKey { tick:0,pose:Bone { parent:0 } }
+    let b=BoneKey { tick:40,pose:Bone { parent:0,offset:vec3(4.0,-2.0,1.0),roll:1.0 } }
+    let c=BoneKey { tick:60,pose:Bone { parent:0,roll:2.0 },ease:false }
+    let keys=[a,b,c]
+    let early=sample_bone(keys,10,0) ?? { assert false; return }
+    assert early.offset.x==0.625 && early.offset.y== -0.3125 && early.roll==0.15625
+    let half=sample_bone(keys,50,0) ?? { assert false; return }
+    assert half.roll==1.5 && half.offset.z==0.5
+    let held=sample_bone(keys,10000,0) ?? { assert false; return }
+    assert held.roll==2.0
+    let back=sample_bone(keys,65,80) ?? { assert false; return }
+    assert back.roll==1.5
+    let wrapped=sample_bone(keys,8000000000000000040,80) ?? { assert false; return }
+    assert wrapped.offset.x==4.0 && wrapped.roll==1.0
+    let zero=sample_bone(keys,160,80) ?? { assert false; return }
+    assert zero.roll==0.0 && zero.offset.x==0.0
+    let one=sample_bone([a],234,10) ?? { assert false; return }
+    assert one.parent==0
+}
+
+test "shortest rotation and keyed translation drive a child without scaling its parent" {
+    let near=std.f64.PI-0.17
+    let a=Bone { yaw:near }
+    let b=Bone { yaw: -near,offset:vec3(2.0,0.0,0.0) }
+    let rig=empty_rig()
+    let root=blend_bone(a,b,0.5) ?? { assert false; return }
+    assert pose_bone(mut rig,root)
+    assert pose_bone(mut rig,Bone { parent:0,offset:vec3(0.0,0.0,2.0) })
+    let m=bone_frame(rig,1) ?? { assert false; return }
+    assert (m[12]-1.0).abs()<0.0001 && (m[14]+2.0).abs()<0.0001
+    let final=blend_bone(a,b,1.0) ?? { assert false; return }
+    assert final.yaw==b.yaw
+}
+
+test "invalid tracks fail even when a bad key is outside the sampled interval" {
+    let a=BoneKey { tick:0,pose:Bone {} }
+    let b=BoneKey { tick:1,pose:Bone {} }
+    let c=BoneKey { tick:2,pose:Bone { pitch:std.f64.INFINITY } }
+    let wrong=BoneKey { tick:2,pose:Bone { parent:0 } }
+    assert sample_bone([],0,0) is .None
+    assert sample_bone([b],0,0) is .None
+    assert sample_bone([a,a],0,0) is .None
+    assert sample_bone([a,b,a],1,0) is .None
+    assert sample_bone([a,b,c],0,0) is .None
+    assert sample_bone([a,b,wrong],0,0) is .None
+    assert sample_bone([a,b],1,1) is .None
+    let full=[a;64]
+    let long=[a;65]
+    for i in 0u64..64u64 {
+        full[i].tick=i.to_u32()
+        long[i]=full[i]
+    }
+    long[64].tick=64
+    assert sample_bone(full,63,64) is .Some(_)
+    assert sample_bone(long,63,65) is .None
+    assert sample_bone([BoneKey { tick:0,pose:Bone { parent:31 } }],0,0) is .None
+    assert blend_bone(a.pose,wrong.pose,0.0) is .None
+    assert blend_bone(a.pose,b.pose,1.1) is .None
+    assert blend_bone(a.pose,b.pose,-0.1) is .None
+    assert blend_bone(a.pose,b.pose,std.f64.INFINITY) is .None
+    assert blend_bone(a.pose,Bone { offset:vec3(std.f32.INFINITY,0.0,0.0) },0.0) is .None
+}

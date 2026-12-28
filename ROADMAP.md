@@ -7,15 +7,15 @@ The current release is a source build for Linux x86-64. You can create an island
 **Available now.** The [windowed profiler](LAPTOP.md) separates host work, software limiting and swap calls. It matches delayed GPU queries to the right swaps. [High Cinematic](CINEMATIC.md) follows ordered rigid parts across frames, discards old pixels on gate edges and supports an explicit camera-only comparison. The [replay checker](tools/motion_check.py) records matched frame crops and verifies the game outcome. Linux checks cover the three sample games, island changes, both directions of the crossing and the million-star journey.
 
 - Measure foreground display presentation alongside CPU submission and GPU time. The current two-GPU windowed measurements stop at the driver return on a background workspace. Add actual presentation timestamps where supported, including during rapid streaming and resize.
-- Profile integrated graphics at reduced resolution, then isolate storm, shadow and contact-lighting costs. Compare the same locations and camera paths, including worst frames.
+- The [coastal renderer](LAPTOP.md) now skips hidden sky and water fragments. Use its GPU stage timings to isolate storm, shadow and contact-lighting costs on integrated graphics. Compare the same locations and camera paths, including worst frames.
 - Carry stable instance IDs through reordering, add coverage for particles and foliage, and test thin silhouettes in motion. Keep the camera-only and spatial paths available.
 
 ## 2. Animated characters and world building
 
-The importer handles static GLB scenes. The [rig](engine/rig.blood) and current animation examples provide a starting point for characters that need to move through a village.
+The [clip player](ANIMATION.md) animates Mara’s rigid joints. The GLB importer still handles static scenes. The [site inspector](SITE.md) shares exact footprint and approach tests with Survey and MCP agents.
 
 - Add a small skinned GLB fixture, validate joint and weight bounds and test blending, looping and deformation in both editor and player. Reject unsupported inputs with an actionable message.
-- Give the editor road and path tools. Survey grade, clearance and flooding before placing buildings. Use the same terrain queries as the game and show why a proposed approach fails.
+- Extend the single entrance strip to connected paths. Check slope and turning clearance for a walking character, then draw editable roads along feasible routes.
 - Exercise undo, save and reopen on all three islands. Have an automated pilot complete the edited route and compare what the agent, editor and exported player see.
 
 ## 3. Native platform and release testing
@@ -28,9 +28,9 @@ The importer handles static GLB scenes. The [rig](engine/rig.blood) and current 
 
 ## 4. A longer Tempest adventure
 
-Today the player meets Mara, collects two parts, repairs a lens and guides the trawlers home. Inventory and mission progress last one run.
+Today the player meets Mara, collects two parts, repairs a lens and guides the trawlers home. Standalone players can save and restore an exact scene’s objectives, inventory and timer above the harbor.
 
-1. Add versioned, recoverable quest saves with stable object IDs. Exercise interruption, restart, old projects and manual takeover during replay. Preserve existing rescue checkpoints.
+1. Add a recoverable backup for a damaged slot and a migration policy for revised scenes. Exercise interrupted writes, storage failures and manual takeover during replay. Preserve existing rescue checkpoints.
 2. Let the player revisit a changed harbor and choose a second rescue. Make the weather, available equipment and survivor dialogue reflect the first trip.
 3. Build both routes in the editor, playtest them through MCP and finish them manually in an exported game. Check that the route remains legible with flashes suppressed and sound muted.
 

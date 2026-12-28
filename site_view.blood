@@ -1,0 +1,68 @@
+namespace parallax
+
+// Only the inspector needs this conversion. Keep the query and all
+// placement decisions in Blood, with the same dimensions as collision.
+priv fn site_box(e:Editor,p:Placement) -> surface.Site {
+    let slot=p.slot.to_u64()
+    let h=p.height.to_f64()
+    surface.Site { id:p.id.to_u64(),x:p.x.to_f64(),z:p.z.to_f64(),
+                   half_x:e.half_x[slot]*h,half_z:e.half_z[slot]*h,
+                   yaw:p.yaw.to_f64()*std.f64.PI/180.0 }
+}
+
+priv fn inspect_site(j:Journey) -> Option<surface.SiteAudit> {
+    let n=j.editor.scene.count
+    let selected=j.editor.scene.selected
+    if selected>=n { return .None }
+    let peers:Vec<surface.Site> = Vec.with_capacity(n-1)
+    for i in 0u64..n {
+        if i!=selected { peers.push(site_box(j.editor,j.editor.scene.items[i])) }
+    }
+    surface.audit_site(j.heights,site_box(j.editor,j.editor.scene.items[selected]),peers,8.0,2.0)
+}
+
+// A preview polyline follows the ground at 16 intervals per edge.
+// Clearance above uses exact clipped triangles, independent of these samples.
+priv fn site_outline(j:Journey,box:surface.Site) -> Vec<f32> {
+    let points:Vec<f32> = Vec.with_capacity(384)
+    let (s,c)=box.yaw.sin_cos()
+    for corridor in [false,true] {
+        let w=if corridor { 1.0 } else { box.half_x }
+        let near=if corridor { box.half_z } else { -box.half_z }
+        let far=if corridor { box.half_z+8.0 } else { box.half_z }
+        let xs=[-w,w,w,-w,-w]
+        let zs=[near,near,far,far,near]
+        for i in 0u64..4u64 {
+            for step in 0u64..16u64 {
+                let t=step.to_f64()/16.0
+                let u=xs[i]+(xs[i+1]-xs[i])*t
+                let v=zs[i]+(zs[i+1]-zs[i])*t
+                let x=box.x+c*u+s*v
+                let z=box.z-s*u+c*v
+                points.push(x.to_f32())
+                points.push(surface.height(j.heights,x,z).to_f32())
+                points.push(z.to_f32())
+            }
+        }
+    }
+    move points
+}
+
+// A single sentinel disables the panel (0) or indicates missing coverage
+// (-1). Otherwise each area gets decimetres, tenths of a percent and flags.
+priv fn send_site(j:Journey,visible:bool) -> bool needs { Desktop } {
+    if !visible || j.editor.scene.count==0 { return Desktop.site([0i32],[0.0f32])==0 }
+    let audit=inspect_site(j) ?? return Desktop.site([-1i32],[0.0f32])==0
+    let data=[0i32;10]
+    let index=0u64
+    for zone in [audit.footprint,audit.approach] {
+        data[index]=(zone.low*10.0).round().to_i32()
+        data[index+1]=(zone.grade*1000.0).round().to_i32()
+        data[index+2]=if zone.flooded { 1i32 } else { 0i32 }
+        data[index+3]=if zone.steep { 1i32 } else { 0i32 }
+        data[index+4]=zone.blocker.to_i32()
+        index+=5
+    }
+    let points=site_outline(j,site_box(j.editor,j.editor.scene.items[j.editor.scene.selected]))
+    Desktop.site(data,points.view_of())==0
+}

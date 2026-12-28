@@ -115,6 +115,11 @@ TOOLS = {
                       "Coordinates, height, local relief and grid step are in metres.",
                       obj({**WRITE, "x": LOCATION["x"], "z": LOCATION["z"], "step": integer(1, 100)},
                           "project", "x", "z", "step")),
+    "project_audit_site": ("Check a placement footprint and local +Z approach against terrain and other models. "
+                           "Defaults to length 8 and width 2 metres. Optional operations are private. "
+                           "Use the next_id from inspect to audit a proposed addition.",
+                           obj({**WRITE, "id": IDENTIFIER, "length": integer(1, 48),
+                                "width": integer(1, 20), "operations": OPERATIONS}, "project", "id")),
     "project_patch": (
         "Apply ordered operations atomically at the inspected revision. Metres, yaw in degrees, "
         "material tenths (-1 inherits GLB). dry_run renders without saving. include_image returns PNG.",
@@ -152,7 +157,7 @@ TOOLS = {
                        obj(WRITE, "project", "revision")),
 }
 READ_ONLY = {"project_query", "project_profile", "project_review", "project_proposals", "project_list", "project_inspect", "project_history", "project_preview",
-             "project_sites", "project_playtest", "project_compare", "project_diagnose"}
+             "project_sites", "project_audit_site", "project_playtest", "project_compare", "project_diagnose"}
 MANIFEST_LIMIT, SCENE_LIMIT, MODEL_LIMIT = 65536, 16384, 128 << 20
 EXT = ".exe" if os.name == "nt" else ""
 
@@ -519,6 +524,39 @@ def sites(sdk, project, args):
               and all(type(site.get(k)) in (int, float) and abs(site[k]) < 1e9
                       for k in ("height", "relief")), message)
     return {**data, "project": project.root.name, "revision": project.revision}
+
+
+def audit_site(sdk, candidate, args):
+    rows = {p["id"]: p for p in candidate.scene.instances}
+    ident = args["id"]
+    check(ident in rows, "Unknown placement ID after applying the proposed operations.")
+    world = candidate.doc.get("world", "aster")
+    length, width = args.get("length", 8), args.get("width", 2)
+    cmd = [sdk / "bin" / ("survey" + EXT), "--audit-site", world, str(ident), str(length), str(width),
+           candidate.path, *candidate.models()]
+    result = subprocess.run(cmd, cwd=sdk, timeout=30, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    check(not result.returncode and len(result.stdout) <= 4096,
+          "Site audit failed. Check bin/survey, model support and footprint limits in SITE.md.")
+    data = json.loads(result.stdout, object_pairs_hook=unique)
+    message = "Unexpected site audit result."
+    expected = {"seed": {"aster": 42, "rime": 731, "ember": 1804}[world],
+                "id": ident, "length": length, "width": width}
+    check(isinstance(data, dict) and set(data) == {*expected, "world", "half_x", "half_z", "footprint", "approach"}
+          and data["world"] == world
+          and all(type(data[k]) is int and data[k] == v for k, v in expected.items())
+          and all(type(data[k]) in (int, float) and 0.001 <= data[k] <= 100 for k in ("half_x", "half_z")), message)
+    for key in ("footprint", "approach"):
+        area = data[key]
+        check(isinstance(area, dict)
+              and set(area) == {"low", "high", "grade", "flooded", "steep", "blocker", "clear"}
+              and all(type(area[k]) in (int, float) and abs(area[k]) < 1e9 for k in ("low", "high", "grade"))
+              and area["low"] <= area["high"] and area["grade"] >= 0
+              and type(area["blocker"]) is int and area["blocker"] != ident
+              and (area["blocker"] == 0 or area["blocker"] in rows)
+              and area["flooded"] is (area["low"] < 0.5) and area["steep"] is (area["grade"] > 0.5)
+              and area["clear"] is (not (area["flooded"] or area["steep"] or area["blocker"])), message)
+    return {**data, "placement": rows[ident], "proposed": "operations" in args}
 
 
 def runtime_env():
@@ -981,7 +1019,15 @@ def call(sdk, configured, name, args):
             staged.path.write_bytes(staged.scene.encode())
         elif name == "project_add_asset":
             extra = add_asset(sdk, staged, args)
+        elif name == "project_audit_site":
+            # Convert older layouts to the Survey interchange format in the private copy only.
+            staged.path.write_bytes(staged.scene.encode())
         candidate = Project(stage)
+        if name == "project_audit_site":
+            extra.update(audit_site(sdk, candidate, args))
+            with lock(root):
+                Project(root).expect(current.revision)
+            return {"project": root.name, "revision": current.revision, **extra}, None
         # Serialize offscreen GPU launches per library. Leave the project lock
         # free during rendering, then compare the original revision once more.
         with lock(library, True):

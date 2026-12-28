@@ -626,6 +626,75 @@ class Storage(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][1:], ["--sites", "rime", "-218", "1202", "20"])
         self.render.assert_not_called()
 
+    def test_site_audit_rejects_bad_dimensions_untrusted_reports_and_stale_results(self):
+        area = dict(low=0.5, high=2, grade=0.5, flooded=False, steep=False, blocker=0, clear=True)
+        report = dict(world="aster", seed=42, id=1, length=8, width=2, half_x=2, half_z=3,
+                      footprint=area, approach=area)
+        with patch.object(subprocess, "run") as run:
+            for bad in [{"id": 0}, {"id": 99}, {"length": 49}, {"width": False}, {"world": "aster"},
+                        {"revision": "0" * 64}, {"operations": [dict(op="remove", id=1)]}]:
+                self.call("audit_site", **{"id": 1, **bad}, error=True)
+            run.assert_not_called()
+            for change in [{"world": "rime"}, {"id": True}, {"half_x": 0}, {"extra": "unexpected"},
+                           *({"approach": {**area, **bad}} for bad in
+                             [{"grade": float("inf")}, {"low": 3}, {"steep": True}, {"blocker": 1},
+                              {"blocker": 99}, {"clear": False}, {"flooded": 0}])]:
+                run.return_value = subprocess.CompletedProcess([], 0, json.dumps({**report, **change}).encode())
+                self.call("audit_site", id=1, error=True)
+            for failed, raw in [(1, b""), (0, b"!"), (0, b" " * 4097)]:
+                run.return_value = subprocess.CompletedProcess([], failed, raw)
+                self.call("audit_site", id=1, error=True)
+
+            def change_during_audit(cmd, **kwargs):
+                self.assertEqual(cmd[1:6], ["--audit-site", "aster", "1", "8", "2"])
+                self.assertNotEqual(cmd[6], self.scene)
+                self.assertTrue(cmd[6].read_bytes().startswith(b"PARALLAX 4"))
+                self.scene.write_bytes(self.scene.read_bytes() + b"\n")
+                return subprocess.CompletedProcess([], 0, json.dumps(report).encode())
+
+            run.side_effect = change_during_audit
+            conflict = self.call("audit_site", id=1, revision=self.rev, error=True)
+            self.assertEqual(conflict["structuredContent"]["error"], "stale_revision")
+        self.render.assert_not_called()
+        self.assertFalse((self.root / ".mcp-history").exists())
+
+    @unittest.skipUnless((SDK / "bin" / ("survey" + project.EXT)).is_file(), "Build bin/survey")
+    def test_stdio_site_audit_reads_real_glbs_and_stages_private_placements_on_rime(self):
+        self.meta.write_text(json.dumps({**json.loads(self.meta.read_bytes()), "world": "rime"}))
+        before = self.call("inspect")
+        original = self.scene.read_bytes()
+        self.assertTrue(original.startswith(b"PARALLAX 2"))
+        with patch.dict(os.environ, PARALLAX_PROPOSALS_ONLY="1"):
+            client = Stdio(self, self.library)
+
+        def audit(**args):
+            result = client.call("audit_site", project="test", revision=before["revision"], **args)
+            self.assertFalse(result.get("isError"), result)
+            return result["structuredContent"]
+
+        existing = audit(id=1)
+        self.assertEqual(existing["seed"], 731)
+        self.assertFalse(existing["proposed"])
+        move = dict(op="edit", id=1, x=-218, z=1208, height=3, yaw=20)
+        add = dict(ADD, height=8, slot=1)
+        ident = before["next_id"]
+        check = audit(id=ident, operations=[move, add])
+        self.assertEqual(check["added_ids"], [ident])
+        self.assertTrue(check["proposed"] and check["footprint"]["clear"])
+        self.assertAlmostEqual(check["half_x"], 1.7593565, places=5)
+        self.assertAlmostEqual(check["footprint"]["low"], 3.9552, places=3)
+        self.assertEqual(check["approach"]["blocker"], 1)
+        self.assertFalse(check["approach"]["clear"])
+        shorter = audit(id=ident, operations=[move, add], length=2, width=1)
+        self.assertTrue(shorter["approach"]["clear"])
+        water = audit(id=ident, operations=[dict(add, x=0, z=1850)])
+        self.assertTrue(water["footprint"]["flooded"])
+        self.assertEqual(self.call("inspect"), before)
+        self.assertEqual(self.scene.read_bytes(), original)
+        self.assertFalse((self.root / ".mcp-history").exists())
+        self.assertFalse(list(self.library.glob(".mcp-*")))
+        self.render.assert_not_called()
+
     def test_playtest_timeouts_invalid_proof_and_concurrent_change(self):
         self.call("playtest", revision=self.rev, error=True)
         self.meta.write_text(json.dumps({**json.loads(self.meta.read_bytes()), "play": "circuit"}))

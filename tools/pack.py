@@ -16,6 +16,9 @@ REQUIRED = """
 .gitignore LICENSE AGENTS.md README.md ROADMAP.md STUDIO.md GUIDE.md LAPTOP.md PORTABILITY.md THIRD_PARTY_LICENSES.md Makefile checkpoint.blood
 islands.blood islands_tests.blood surface/trail.blood surface/trail_tests.blood
 crossing.blood crossing_tests.blood
+SITE.md ANIMATION.md engine/clip.blood engine/clip_tests.blood keeper_tests.blood
+surface/site.blood surface/site_tests.blood site_view.blood survey/audit.blood
+tempest_save.blood tempest_save_tests.blood graphics/passes.h tools/test_passes.c tools/test_sky.py
 TEMPEST.md graphics/team.h tools/test_storm.c graphics/storm.h STORM.md tools/team.py tools/test_team_flow.c tools/test_team_flow.py
 forge/beacon.blood forge/rowboat.blood forge/village.blood tools/team_demo.py tempest.blood tempest_tests.blood weather.blood engine/quest.blood engine/quest_tests.blood
 SALVAGE.md salvage.blood salvage_tests.blood engine/rig.blood engine/rig_tests.blood engine/tow.blood engine/tow_tests.blood

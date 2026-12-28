@@ -20,7 +20,7 @@ static struct {
     GLuint sky, land, canopy, snow, atlas, incoming, horizons, vao, tiles, canopy_vao, canopy_vbo;
     LandLocs sky_loc, land_loc, canopy_loc, snow_loc;
     int rows, biome, connected;
-    bool wire, ready, near_trees, shadows_valid;
+    bool wire, ready, near_trees, shadows_valid, sky_first;
     GLuint tree_vao, tree_indices, tree_depth, tree_fbo;
     float light_basis[9],light_origin[3];
     float cover, world_eye_x;
@@ -316,6 +316,8 @@ int land_tree_shadows(float basis[9],float origin[3]) {
 }
 
 int land_init(const float *map, size_t n, GLuint (*build)(const char *, const char *),int detailed) {
+    const char *order=SDL_getenv("PARALLAX_SKY_FIRST");
+    world.sky_first=order && !strcmp(order,"1");
     if (!map || n!=SIDE*SIDE || !build) return -1;
     world.cover=.8f;
     world.sky=build("screen.vert","landsea.frag");
@@ -394,6 +396,25 @@ static void camera(GLuint id, const LandLocs *loc, const float *eye, const float
     if (loc->sun >= 0) glUniform3f(loc->sun,.247f,sun_y(sun),-1.f);
 }
 
+static void draw_sky(const float *pose,const float *basis,float aspect,float time,float sun,int neighbor,bool warmup) {
+    if(!world.sky_first) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glDepthRange(1.,1.);
+        glDepthFunc(GL_EQUAL);
+    }
+    glBindVertexArray(world.vao);
+    camera(world.sky,&world.sky_loc,pose,basis,aspect,time,sun);
+    if(warmup && world.sky_loc.connected>=0) glUniform1i(world.sky_loc.connected,0);
+    if(world.sky_loc.neighbor>=0) glUniform1i(world.sky_loc.neighbor,neighbor);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    if(!world.sky_first) {
+        glDepthFunc(GL_LESS);
+        glDepthRange(0.,1.);
+        glDepthMask(GL_TRUE);
+    }
+}
+
 // Pre-warm all surface shaders on a 1x1 offscreen pixel during initialization
 // so the NVIDIA driver finalizes pipeline state before the first descent frame.
 void land_warmup(void) {
@@ -408,10 +429,9 @@ void land_warmup(void) {
     glBindTexture(GL_TEXTURE_2D, world.atlas);
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
-    camera(world.sky, &world.sky_loc, eye, basis, 16.f/9.f, 0.f, 0.3f);
-    if (world.sky_loc.connected >= 0) glUniform1i(world.sky_loc.connected, 0);
-    if (world.sky_loc.neighbor >= 0) glUniform1i(world.sky_loc.neighbor, -1);
-    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDepthMask(GL_TRUE);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    draw_sky(eye,basis,16.f/9.f,0.f,0.3f,-1,true);
 
     glEnable(GL_DEPTH_TEST);
     glBindBuffer(GL_ARRAY_BUFFER, world.tiles);
@@ -588,9 +608,7 @@ int land_draw(const float *pose, size_t n, float time, float sun, int w, int h,
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glClear(GL_DEPTH_BUFFER_BIT);
-    camera(world.sky,&world.sky_loc,pose,basis,aspect,time,sun);
-    if (world.sky_loc.neighbor >= 0) glUniform1i(world.sky_loc.neighbor,neighbor);
-    glDrawArrays(GL_TRIANGLES,0,3);
+    if(world.sky_first) draw_sky(pose,basis,aspect,time,sun,neighbor,false);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LESS);
     if(patches(pose,basis,aspect,time,sun,batch,primary,world.biome,world.atlas,canopy_batch,canopy_count)<0) return -1;
@@ -606,6 +624,10 @@ int land_draw(const float *pose, size_t n, float time, float sun, int w, int h,
     }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,world.atlas);
+    // GL_LESS leaves uncovered pixels at exactly the depth clear value.
+    // Testing the full-screen triangle there lets early depth rejection skip
+    // the expensive water and sky shader behind opaque terrain and trees.
+    if(!world.sky_first) draw_sky(pose,basis,aspect,time,sun,neighbor,false);
     if (world.biome==1 && !world.wire) camera(world.snow,&world.snow_loc,pose,basis,aspect,time,sun);
     glDisable(GL_DEPTH_TEST);
     return glGetError()==GL_NO_ERROR?0:-1;

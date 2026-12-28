@@ -23,7 +23,7 @@ enum {
     UPDATE, QUIT, CANCEL, DISCARD, CONFIRM, PREV, NEXT,
     REGION=250, LOOK=254, ASSET_BACK, ASSET_NEXT,
     ENTITY=300, ADD_A=500, ADD_B, ASSIGN_A=510, IMPORT_A=520, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760,
-    CREDIT=770
+    CREDIT=770, CHECK_SITE=771
 };
 enum {
     INK=0x0e1219ff, PANEL=0x171d27ff, TILE=0x202937ff, RULE=0x313c4bff,
@@ -35,6 +35,8 @@ static struct {
     int kind, mode, tab, selected, count, pending, scroll, page, slot;
     bool external, dirty, wire, naming, harbor, drag, focus_lost, classic, circuit, salvage, tempest, picked_world;
     char game[80];
+    int site[10], site_state;
+    float outline[384];
     int progress[8];
     float goal[8];
     int region, asset_page, slots;
@@ -150,6 +152,20 @@ int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
     } else notice(*s.root?"Scene loaded  /  project ready":"Harbor sandbox  /  create a project in the Hub to save edits");
     return 0;
 }
+int px_site(const int *v,size_t n,const float *outline,size_t length) {
+    if(!v || !outline) return -1;
+    if(n==1 && length==1 && (*v==0 || *v==-1)) {
+        s.site_state=*v;
+        return 0;
+    }
+    if(n!=10 || length!=384) return -1;
+    for(size_t i=0;i<length;i++) if(!isfinite(outline[i])) return -1;
+    memcpy(s.outline,outline,sizeof s.outline);
+    memcpy(s.site,v,sizeof s.site);
+    s.site_state=1;
+    return 0;
+}
+
 void px_changed(int value) { s.external=value!=0; }
 void px_panel(int mode,int dirty,int undo,int redo,int slot) {
     s.mode=mode; s.dirty=dirty!=0; s.undo=undo; s.redo=redo;
@@ -217,6 +233,62 @@ static void bold(float x,float y,float size,unsigned color,const char *t) {
 static void mono(float x,float y,float size,unsigned color,const char *t) {
     ui_label(UI_MONO,x,y+size,size,color,t);
 }
+// Overlay the exact same world axes as the transform handles. Skip segments
+// crossing the near plane or panels. The approach uses a dashed contour.
+static void site_outline(const float *eye) {
+    float sy=sinf(eye[3]),cy=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]);
+    for(int area=0;area<2;area++) {
+        int *v=s.site+5*area;
+        unsigned color=v[2] || v[3] || v[4]?GOLD:TEAL;
+        float u=0,w=0;
+        bool previous=false;
+        for(int i=0;i<=64;i++) {
+            const float *p=s.outline+3*(64*area+i%64);
+            float x=p[0]-eye[0],y=p[1]-eye[1],z=p[2]-eye[2];
+            float fx=x*sy-z*cy,depth=fx*cp+y*sp;
+            if(depth<1) { previous=false; continue; }
+            float unit=s.vh/(1.18f*depth*s.scale);
+            float a=(s.vx+s.vw*.5f)/s.scale+(cy*x+sy*z)*unit;
+            float b=(s.vy+s.vh*.5f)/s.scale-(cp*y-sp*fx)*unit;
+            bool visible=a>238 && a<s.w-296 && b>99 && b<s.h-235;
+            if(visible && previous && (!area || i%4!=0)) {
+                ui_line(u,w,a,b,4,0x02111fbd);
+                ui_line(u,w,a,b,2,color);
+            }
+            previous=visible;
+            u=a; w=b;
+        }
+    }
+}
+
+static void site_card(float x,float y) {
+    char line[128];
+    ui_rect(x,y,476,s.site_state<0?42:94,7,0x09131ff5);
+    if(s.site_state<0) {
+        mono(x+15,y+12,13,GOLD,"Site unavailable. Check island and model bounds.");
+        return;
+    }
+    mono(x+15,y+11,12,TEAL,"SITE CHECK");
+    mono(x+128,y+11,12,DIM,"MIN Y");
+    mono(x+211,y+11,12,DIM,"GRADE");
+    mono(x+291,y+11,12,DIM,"8 x 2 m APPROACH  /  +Z");
+    ui_rect(x+15,y+32,446,1,0,RULE);
+    for(int i=0;i<2;i++) {
+        float row=y+39+24*i;
+        int *v=s.site+5*i;
+        bool clear=!v[2] && !v[3] && !v[4];
+        mono(x+15,row,13,WHITE,i?"Approach":"Footprint");
+        SDL_snprintf(line,sizeof line,"%.1f m",v[0]/10.);
+        mono(x+128,row,13,WHITE,line);
+        SDL_snprintf(line,sizeof line,"%.1f%%",v[1]/10.);
+        mono(x+211,row,13,WHITE,line);
+        if(v[4]) SDL_snprintf(line,sizeof line,"%s%s#%d",v[2]?"Wet ":"",v[3]?"Steep ":v[2]?"":"Blocked ",v[4]);
+        else SDL_snprintf(line,sizeof line,"%s",clear?"Clear":v[2]?(v[3]?"Wet and steep":"Wet"):"Steep");
+        mono(x+291,row,13,clear?TEAL:GOLD,line);
+    }
+}
+
+
 static void clipped(float x,float y,float w,float size,unsigned color,const char *t) {
     char buf[256];
     size_t n=0;
@@ -458,7 +530,9 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     for(int i=0;i<4;i++) button(373+73*i,63,68,28,camera[i],edit?550+i:0,false);
     button(right-212,63,94,28,"Focus  B",edit && n?'b':0,false);
     button(right-111,63,96,28,"Wire  V",edit?'v':0,s.wire);
+    if(edit && n && s.site_state>0 && !s.handle) site_outline(eye);
     if(edit && n) handles(c,eye);
+    if(edit && n && s.site_state && !s.handle) site_card(248,109);
     if(s.handle) {
         SDL_snprintf(buf,sizeof(buf),"%c   %+d m     /     Esc   Cancel","XHZ"[s.handle-1],s.offset);
         ui_rect(248,bottom-48,265,32,6,0x071520ed);
@@ -473,6 +547,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     cube(x,117,22,TEAL);
     clipped(x+34,117,219,16,WHITE,n?s.label[s.slot]:"No selection");
     mono(x,166,12,TEAL,"TRANSFORM");
+    button(x+140,157,117,29,"Site check   I",edit && n?CHECK_SITE:0,s.site_state!=0);
     if(n) {
         property(x,197,"Position X",c[30]," m",128,129);
         property(x,234,"Position Z",c[32]," m",130,131);
@@ -764,6 +839,7 @@ static int hotkey(const SDL_KeyboardEvent *e) {
         if(k==SDLK_RETURN || k==SDLK_J || k==SDLK_G || k==SDLK_U || k==SDLK_M || k==SDLK_R) return (int)k;
         return 0;
     }
+    if(k==SDLK_I && !ctrl && s.count) return CHECK_SITE;
     if(k==SDLK_F10 && *s.root) return RECOVER;
     if(k>=SDLK_F6 && k<=SDLK_F9) return 550+(int)(k-SDLK_F6);
     if(ctrl && k==SDLK_S) return SAVE;
@@ -993,11 +1069,18 @@ static void tempest_overlay(float l,float t,float w,float h,const float *eye) {
         SDL_snprintf(buf,sizeof(buf),"%d points    /    %d.%d s         R   Play again        Esc   Exit",s.progress[0],clock/10,clock%10);
         centered(cx,t+60,13,WHITE,buf);
     } else if(phase==1) {
-        ui_rect(cx-245,cy-80,490,160,12,ink);
+        bool player=!studio_active();
+        ui_rect(cx-264,cy-80,528,player?198:160,12,ink);
         centered(cx,cy-59,26,brass,"Rescue paused");
         SDL_snprintf(buf,sizeof(buf),"%d / 5     •     %d points     •     %d.%d s",done,s.progress[0],clock/10,clock%10);
         centered(cx,cy-11,17,WHITE,buf);
-        centered(cx,cy+35,14,TEAL,"Space   Resume");
+        centered(cx,cy+35,14,TEAL,player?"K   Save      L   Load      Space   Resume":"Space   Resume");
+        if(player) {
+            const char *feedback=*s.log[0]?s.log[0]:"Save your progress or return to the last checkpoint.";
+            float width=ui_measure(UI_SANS,14,feedback);
+            if(width>488) clipped(cx-244,cy+75,488,14,brass,feedback);
+            else ui_label(UI_SANS,cx-width*.5f,cy+89,14,brass,feedback);
+        }
     } else if(target<5 && !in_range && !transition) {
         float x=s.goal[0]-eye[0],y=s.goal[1]-eye[1],z=s.goal[2]-eye[2];
         float sy=sinf(eye[3]),co=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]);

@@ -225,7 +225,7 @@ priv fn tempest_hud(j:Journey,paused:bool) -> bool needs { Desktop } {
     let g=tempest_display(j)
     let role=tempest_target(j.tempest,g.following)
     let info=[g.score,g.completed,g.total,(g.ticks/12).to_i32(),
-              if g.finished { 2i32 } else if paused { 1i32 } else { 0i32 },
+              if paused { 1i32 } else if g.finished { 2i32 } else { 0i32 },
               if j.tempest.actions==5 { 8i32 } else { 3i32+role.to_i32() },
               ground_distance(g.target,g.following).round().to_i32(),tempest_flags(j,role)]
     Desktop.game_hud(g.title,info,[g.target.x,g.target.y,g.target.z,g.radius,g.following.x,g.following.y,g.following.z,0.0])==0
@@ -312,27 +312,81 @@ priv fn tempest_demo(mut j:Journey,mut input:Vec<f32>) {
     }
 }
 
-// Mara is the harbor service automaton. The same rigid hierarchy used by
-// the tug also handles idle breathing, a nod, gaze tracking and a wave.
-priv fn keeper_pose(s:Tempest,eye:engine.Vec3,time:f64) -> engine.Rig {
+// The keeper raises the hand nearest the first repair site. Every key is
+// local to its parent. No animation cursor survives a frame or a seek.
+priv fn keeper_key(tick:u32,parent:i32,pitch:f64,roll:f64) -> engine.BoneKey {
+    engine.BoneKey { tick,pose:engine.Bone { parent,pitch,roll } }
+}
+
+priv fn keeper_fade(age:u64,duration:u64) -> f64 {
+    let t=std.num.min(age,duration).to_f64()/duration.to_f64()
+    t*t*(3.0-2.0*t)
+}
+
+priv fn keeper_pose(s:Tempest,eye:engine.Vec3) -> engine.Rig {
+    let time=s.ticks.to_f64()/120.0
     let rig=engine.empty_rig()
     let p=s.sites[0]
-    let face=std.f64.atan2((eye.x-p.x).to_f64(),(eye.z-p.z).to_f64())
-    let look=std.num.clamp(face,-1.0,1.0)
-    let bob=0.025*(time*2.1).sin()
-    let greet=if s.actions==0 || s.actions==5 { 1.0f64 }
-              else if s.actions==1 { std.num.max(0.0,1.0-(s.ticks-s.last).to_f64()/130.0) }
-              else { 0.0f64 }
+    // Keep the torso facing out of the cottage and avoid a head snap
+    // when the player passes through the rear +/-pi discontinuity.
+    let dx=eye.x-p.x
+    let dz=eye.z-p.z
+    let look=std.f64.atan2(dx.to_f64(),std.num.max(0.18,dz.to_f64()))
+    let first=if ground_distance(p,s.sites[2])<ground_distance(p,s.sites[1]) { s.sites[2] } else { s.sites[1] }
+    let x=(first.x-p.x).to_f64()
+    let z=(first.z-p.z).to_f64()
+    let side=if x<0.0 { -1.0f64 } else { 1.0f64 }
+    let age=s.ticks-std.num.min(s.last,s.ticks)
+    let bob=0.021*(time*2.1).sin()
+    let guide=if s.actions==1 { keeper_fade(age,28) } else { 0.0f64 }
+    let lower=if age<=208 { 0.0f64 } else { keeper_fade(age-208,58) }
+    let signal=guide*(1.0-lower)
+    let cheering=s.actions==5
+    let wave=if s.actions==0 || s.actions==1 { 1.0f64 }
+             else if cheering { keeper_fade(age,52) }
+             else { 0.0f64 }
+    let yaw=std.num.clamp(look,-0.98,0.98)*(1.0-signal)+signal*side*0.99
+    let nod=[keeper_key(0,1,0.0,0.0),keeper_key(15,1,0.26,side*0.1),
+             keeper_key(40,1,-0.085,0.0),keeper_key(60,1,0.0,0.0)]
+    let head=engine.sample_bone(nod,age,0) ?? return rig
+    let talk=if s.actions==1 { 1.0f64 } else { 0.0f64 }
     let _=engine.pose_bone(mut rig,engine.Bone { offset:p })
-    let _=engine.pose_bone(mut rig,engine.Bone { parent:0,offset:engine.vec3(0.0,0.87,0.0),yaw:look*0.38,pitch:0.05+bob })
-    let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(0.0,0.74,0.0),yaw:look*0.6,pitch:bob*2.6-0.08 })
-    for side in [-1.0f32,1.0f32] {
-        let sign=side.to_f64()
-        let reach=if sign>0.0 { greet } else { 0.0f64 }
-        let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(side*0.32,0.42,0.0),
-            roll:sign*(0.14+reach*1.29+bob),pitch: -0.14+bob })
-        let _=engine.pose_bone(mut rig,engine.Bone { parent:if sign<0.0 { 3i32 } else { 5i32 },
-            offset:engine.vec3(0.0,-0.36,0.0),roll:reach*(1.54+0.4*(time*6.5).sin()),pitch: -0.25+bob })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:0,offset:engine.vec3(0.0,0.87,0.0),yaw:yaw*0.38,pitch:0.05+bob })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(0.0,0.74,0.0),
+        yaw:yaw*0.6,pitch:bob*2.6-0.08+head.pitch*talk,roll:head.roll*talk })
+    for i in 0u64..2u64 {
+        let sign=if i==0 { -1.0f64 } else { 1.0f64 }
+        let lead=side==sign
+        let parent=if i==0 { 3i32 } else { 5i32 }
+        let arm_rest=engine.Bone { parent:1,pitch: -0.14+bob,roll:sign*(0.14+bob) }
+        let hand_rest=engine.Bone { parent,pitch: -0.25+bob }
+        let active=if lead || cheering { wave } else { 0.0f64 }
+        let arm=arm_rest
+        let hand=hand_rest
+        if active>0.0 && guide<1.0 {
+            let shoulder=[keeper_key(0,1,-0.22,sign*1.36),keeper_key(36,1,-0.18,sign*1.63),
+                          keeper_key(82,1,-0.27,sign*1.30),keeper_key(120,1,-0.17,sign*1.58)]
+            let wrist=[keeper_key(0,parent,-0.21,sign*1.94),keeper_key(44,parent,-0.18,sign*0.92),
+                       keeper_key(90,parent,-0.29,sign*2.01),keeper_key(131,parent,-0.19,sign*0.86)]
+            let phase=s.ticks%172+if lead { 0u64 } else { 48u64 }
+            let arm_wave=engine.sample_bone(shoulder,phase,172) ?? return rig
+            let hand_wave=engine.sample_bone(wrist,phase,172) ?? return rig
+            arm=engine.blend_bone(arm_rest,arm_wave,active) ?? return rig
+            hand=engine.blend_bone(hand_rest,hand_wave,active) ?? return rig
+        }
+        if lead && signal>0.0 {
+            let bearing=std.f64.atan2(-sign*z,std.num.max(x.abs(),0.01))
+            let point=engine.Bone { parent:1,yaw:bearing-yaw*0.38,roll:sign*1.46 }
+            let reach=engine.Bone { parent,roll:sign*0.18 }
+            arm=engine.blend_bone(arm,point,guide) ?? return rig
+            hand=engine.blend_bone(hand,reach,guide) ?? return rig
+            arm=engine.blend_bone(arm,arm_rest,lower) ?? return rig
+            hand=engine.blend_bone(hand,hand_rest,lower) ?? return rig
+        }
+        arm.offset=engine.vec3(sign.to_f32()*0.32,0.42,0.0)
+        hand.offset=engine.vec3(0.0,-0.36,0.0)
+        let _=engine.pose_bone(mut rig,arm)
+        let _=engine.pose_bone(mut rig,hand)
     }
     rig
 }
@@ -345,6 +399,10 @@ priv fn keeper_parts(mut out:Vec<f32>,layer:u64,rig:engine.Rig,t:f64) {
         rigid_part(mut out,body,0.0,0.22,0.19,0.42,0.075,0.036)
         rigid_part(mut out,head,0.0,0.105,0.034,0.50,0.055,0.45)
         rigid_part(mut out,head,0.0,-0.108,0.05,0.36,0.064,0.34)
+        // The lighthouse insignia shares the vest's reflective paint.
+        rigid_part(mut out,head,0.0,0.169,0.217,0.038,0.054,0.018)
+        rigid_part(mut out,head,0.0,0.193,0.217,0.085,0.014,0.018)
+        rigid_part(mut out,head,0.0,0.208,0.217,0.047,0.02,0.018)
     } else if layer==2 {
         rigid_part(mut out,body,0.0,0.22,0.0,0.54,0.55,0.38)
         rigid_part(mut out,head,0.0,0.17,0.018,0.445,0.12,0.38)
@@ -379,9 +437,14 @@ priv fn keeper_parts(mut out:Vec<f32>,layer:u64,rig:engine.Rig,t:f64) {
             rigid_part(mut out,arm,0.0,-0.18,0.0,0.085,0.40,0.10)
             rigid_part(mut out,wrist,0.0,-0.18,0.0,0.11,0.46,0.11)
             rigid_part(mut out,wrist,0.0,-0.38,0.0,0.139,0.158,0.14)
+            for finger in [-1.0f32,0.0f32,1.0f32] {
+                rigid_part(mut out,wrist,finger*0.052,-0.488,0.023,0.04,0.11-finger.abs()*0.03,0.094)
+            }
+            rigid_part(mut out,wrist,side*0.082,-0.411,0.052,0.045,0.121,0.07)
             rigid_part(mut out,feet,0.146*side,0.456,0.0,0.134,0.75,0.164)
             rigid_part(mut out,feet,0.146*side,0.066,0.04,0.20,0.182,0.325)
         } else if layer==4 {
+            rigid_part(mut out,wrist,0.0,-0.148,0.081,0.068,0.021,0.014)
             let blink=if (t*1.62).sin()>0.997 { 0.015f32 } else { 0.075f32 }
             rigid_part(mut out,head,0.098*side,0.018,0.228,0.047,blink,0.025)
         }
@@ -588,7 +651,7 @@ priv fn trawler_parts(mut out:Vec<f32>,layer:u64,m:[f32;16],index:u64,lit:bool,t
 priv fn append_tempest(j:Journey,mut motion:Vec<f32>,mut groups:[i32;6]) {
     let t=j.tempest.ticks.to_f64()/120.0
     let at=player_position(j)
-    let rig=keeper_pose(j.tempest,at,t)
+    let rig=keeper_pose(j.tempest,at)
     let target=tempest_target(j.tempest,at)
     for layer in 1u64..6u64 {
         let start=motion.len()

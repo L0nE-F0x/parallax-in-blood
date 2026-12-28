@@ -1,0 +1,69 @@
+namespace engine
+
+/// One key of a joint's local track. The easing flag applies to the
+/// interval starting at this key. All tracks in a clip share a time base.
+@derive(Copy)
+pub struct BoneKey {
+    pub tick:u32
+    pub pose:Bone
+    pub ease:bool = true
+}
+
+priv fn track_valid(b:Bone) -> bool {
+    b.parent>= -1 && b.parent<31 &&
+    b.offset.x.is_finite() && b.offset.y.is_finite() && b.offset.z.is_finite() &&
+    b.yaw.is_finite() && b.pitch.is_finite() && b.roll.is_finite()
+}
+
+priv fn track_distance(a:f32,b:f32,t:f64) -> f32 {
+    (a.to_f64()*(1.0-t)+b.to_f64()*t).to_f32()
+}
+
+// Shortest signed arc on each of Rig's Y, X and Z channels.
+priv fn track_angle(a:f64,b:f64,t:f64) -> f64 {
+    let delta=b-a
+    if delta.abs()<=std.f64.PI { return a+delta*t }
+    let (s,c)=delta.sin_cos()
+    a+std.f64.atan2(s,c)*t
+}
+
+/// Interpolate two local poses before FK. Reject an invalid weight or a
+/// change of parent rather than interpolating between reference frames.
+pub fn blend_bone(a:Bone,b:Bone,weight:f64) -> Option<Bone> {
+    if !(weight>=0.0 && weight<=1.0) || a.parent!=b.parent || !track_valid(a) || !track_valid(b) { return .None }
+    if weight==0.0 { return .Some(a) }
+    if weight==1.0 { return .Some(b) }
+    let p=a.offset
+    let q=b.offset
+    let blended=Bone {
+        parent:a.parent,
+        offset:vec3(track_distance(p.x,q.x,weight),track_distance(p.y,q.y,weight),track_distance(p.z,q.z,weight)),
+        yaw:track_angle(a.yaw,b.yaw,weight),
+        pitch:track_angle(a.pitch,b.pitch,weight),
+        roll:track_angle(a.roll,b.roll,weight)
+    }
+    if !track_valid(blended) { return .None }
+    .Some(blended)
+}
+
+/// Sample a borrowed track at an absolute simulation tick. Zero period
+/// holds the final pose. A positive period blends the final key back to
+/// the first, with integer phase even for long-running clocks.
+pub fn sample_bone(keys:[BoneKey],tick:u64,period:u32) -> Option<Bone> {
+    if keys.len()==0 || keys.len()>64 || keys[0].tick!=0 { return .None }
+    let phase=if period==0 { tick } else { tick%period.to_u64() }
+    let slot=0u64
+    for i in 0u64..keys.len() {
+        let key=keys[i]
+        if !track_valid(key.pose) || key.pose.parent!=keys[0].pose.parent ||
+           (i!=0 && key.tick<=keys[i-1].tick) || (period!=0 && key.tick>=period) { return .None }
+        if key.tick.to_u64()<=phase { slot=i }
+    }
+    let start=keys[slot]
+    if phase==start.tick.to_u64() || keys.len()==1 { return .Some(start.pose) }
+    let end=if slot+1<keys.len() { keys[slot+1] }
+            else if period==0 { return .Some(start.pose) }
+            else { BoneKey { tick:period,pose:keys[0].pose } }
+    let u=(phase-start.tick.to_u64()).to_f64()/(end.tick-start.tick).to_f64()
+    blend_bone(start.pose,end.pose,if start.ease { u*u*(3.0-2.0*u) } else { u })
+}

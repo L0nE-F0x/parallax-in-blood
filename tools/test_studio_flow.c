@@ -79,6 +79,18 @@ int px_studio_click(int action);
 // context and starts a fresh window. Wait for actual presentation before
 // interacting with each new screen, including after the async px new process.
 static bool flow_present(SDL_Window *w) {
+    // The player is a separate process. Only its own queue receives keys.
+    const char *checkpoint=SDL_getenv("PX_TEST_CHECKPOINT");
+    if (checkpoint) {
+        require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN)!=0,"visible player");
+        require_flow(SDL_getenv("XDG_DATA_HOME") && step>=0 && (size_t)step<strlen(checkpoint),
+                     "checkpoint fixture requires an isolated profile and a bounded key sequence");
+        if (!SDL_GL_SwapWindow(w)) return false;
+        char command=checkpoint[step++];
+        if (command=='R') { key(SDLK_R,0); key(SDLK_SPACE,0); }
+        else key((SDL_Keycode)command,0);
+        return true;
+    }
     // A malformed embedded PNG fails after mesh upload. A failed replacement
     // must keep the previous prop on screen. Compare only the fixed viewport
     // center, outside the status bar and transient error messages.
@@ -90,6 +102,22 @@ static bool flow_present(SDL_Window *w) {
         if (step==9) require_flow(!memcmp(prior,current,sizeof(prior)),"cancelled import changed viewport");
         if (step==11) require_flow(!memcmp(prior,current,sizeof(prior)),"failed import changed viewport");
         if (step==13) require_flow(memcmp(prior,current,sizeof(prior))!=0,"replacement did not render");
+    }
+    // Hold the camera still. Toggle the actual site report with I and the
+    // inspector button, then require a pixel-exact return to the previous view.
+    static int inspection;
+    if (step==32 && inspection<3) {
+        static unsigned char clear[436*76*4], report[sizeof(clear)];
+        glReadPixels(258,708,436,76,GL_RGBA,GL_UNSIGNED_BYTE,report);
+        require_flow(glGetError()==GL_NO_ERROR,"site readback");
+        if (!inspection) memcpy(clear,report,sizeof(clear));
+        else require_flow((memcmp(clear,report,sizeof(clear))!=0)==(inspection==1),"site toggle");
+        if (inspection++<2) {
+            if (!SDL_GL_SwapWindow(w)) return false;
+            if (inspection==1) key(SDLK_I,0);
+            else click_at(1519,170);
+            return true;
+        }
     }
     if (step>=32 && step<=36) {
         static unsigned char hero[sizeof(prior)];

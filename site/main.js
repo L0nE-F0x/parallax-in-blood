@@ -90,6 +90,7 @@ $('#weather').oninput = e => {
 
 const views = {
   editor: [$('#ui').alt, $('#caption').textContent],
+  'site-check': ['Site check outlines a chandlery and its entrance in Rime Sound', 'Press I to check the ground. The solid line marks the building and the dashed line shows the approach. Agents can run the same test with project_audit_site.'],
   'agent-saved': ['Quay before the proposed edit', 'Start with the saved scene. The agent’s proposal has its own preview.'],
   'agent-proposed': ['A taller lookout above Quay', 'The scenery agent proposes raising the lookout above the rooftops.'],
   'agent-difference': ['Pixels changed by the lookout highlighted in orange', 'Compare both frames from the same camera before approving or rejecting the change.']

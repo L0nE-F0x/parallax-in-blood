@@ -1,5 +1,53 @@
 # Benchmarking Parallax
 
+## Coastal depth and GPU timing · 28 December 2026
+
+The renderer draws opaque terrain and trees first, then shades sky and water where the cleared depth remains. The full-screen triangle uses equality at the far depth and leaves the depth buffer intact. Transparent actors, snow and postprocessing keep their original order. Use `PARALLAX_SKY_FIRST=1` to restore the original order for a driver comparison. Both paths keep the same models, terrain, storm, detail, shaders and output size.
+
+### Repeat the fixed-view test
+
+Use a fresh directory name for the project. Run the loop on each GPU. On this dual-GPU Linux host SDL offscreen normally selects NVIDIA. We used `prime-run` there, and set `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json` without the wrapper for Intel. Always verify the printed renderer.
+
+```bash
+make all
+python3 -I -B tools/px.py new projects/coastlab --template tempest --world rime --look cinematic
+export SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy
+for quality in high balanced low; do
+  for first in 1 0 0 1 0 1; do
+    PARALLAX_SKY_FIRST=$first ./bin/parallax --play-project projects/coastlab \
+      --weather 100 --safe-fx --quality "$quality" --size 1600x900 --bench 120 --profile
+  done
+done
+PARALLAX_PASSES=1 ./bin/parallax --play-project projects/coastlab \
+  --weather 100 --safe-fx --quality high --size 1600x900 --bench 120 --profile
+python3 -I -B tools/test_sky.py -v
+```
+
+Blood 0.0.24 release, Linux x86-64, AC power, Mesa 26.3.1 Intel RPL-P and NVIDIA 620.85.02 RTX 4050 Laptop, OpenGL 4.3 path. Fixed Rime Sound start, default template and seed, no cap. Each process warms 24 frames, then times 120 draws including a blocking one-pixel readback. Startup, simulation, video encoding and display presentation are outside this interval. The fixed view disables temporal accumulation. Live play has different costs.
+
+Each cell gives original → new in milliseconds, except for hitch counts. Values are medians of the three per-run statistics, the largest observed maximum, and total frames over 16.667 ms out of 360. GPU time comes from the existing delayed draw queries. Low renders the scene at 960 × 540 and Balanced at 1280 × 720 before output at 1600 × 900. High is native.
+
+| GPU and view | Median | p95 | p99 | Worst | Hitches | GPU median |
+|---|---:|---:|---:|---:|---:|---:|
+| Intel High | 54.32 → 37.56 | 55.97 → 39.42 | 60.15 → 41.83 | 63.34 → 45.20 | 360 → 360 | 53.57 → 36.84 |
+| Intel Balanced | 30.55 → 20.07 | 30.82 → 20.94 | 31.98 → 21.02 | 39.04 → 26.45 | 360 → 360 | 29.92 → 19.41 |
+| Intel Low | 15.52 → 10.35 | 16.30 → 10.58 | 17.08 → 10.68 | 20.65 → 15.09 | 9 → 0 | 14.94 → 9.73 |
+| RTX High | 7.67 → 5.14 | 7.89 → 5.23 | 8.00 → 5.29 | 10.40 → 5.44 | 0 → 0 | 7.48 → 4.94 |
+| RTX Balanced | 4.09 → 2.48 | 4.13 → 2.54 | 4.15 → 2.57 | 4.37 → 2.66 | 0 → 0 | 3.94 → 2.35 |
+| RTX Low | 2.07 → 1.29 | 2.15 → 1.32 | 2.30 → 1.37 | 2.82 → 1.42 | 0 → 0 | 1.96 → 1.19 |
+| Intel High wide | 49.58 → 35.64 | 55.48 → 39.15 | 59.37 → 40.00 | 95.42 → 71.98 | 360 → 360 | 48.66 → 34.57 |
+| RTX High wide | 6.79 → 4.45 | 6.98 → 4.58 | 7.01 → 4.62 | 7.95 → 4.71 | 0 → 0 | 6.68 → 4.35 |
+
+Wide adds `--shot wide --focus-id 3` and uses the review camera. Intel's three new wide medians ranged from 34.60 to 41.14 ms. Background load and clocks were uncontrolled. An earlier isolated implementation test in the same session measured 62.15 → 44.25 ms on Intel High and 9.13 → 6.03 ms on RTX High. The change helped in both rounds. Use the paired comparisons within each round. Intel High still misses a 30 fps budget.
+
+Both draw orders produced byte-identical PNGs on each GPU for the starting view, hero and wide at High, plan at Balanced and vista at Low. The review shots focus on ID 3. The [automated check](tools/test_sky.py) also compares walking, flight, Icebound and crossing on the normal and fallback GL paths. The pairs compare each GPU against itself. Motion and foreground display latency remain separate tests.
+
+### Where the time goes
+
+`PARALLAX_PASSES=1` enables optional timestamps on fully coastal frames. The host checks GL timestamp support, skips 24 eligible draws, reads complete rows eight frames later when available, and keeps the last 2,048 samples. It prints median, p95 and max per stage on closing the context. Slow or non-monotonic rows are counted as missed. It never waits at shutdown. A short session may produce zero samples. Unsupported timers leave rendering available.
+
+Separate instrumented High runs collected 112 rows each with zero misses and eight pending. Median terrain and sky went from 42.66 to 24.83 ms on Intel and from 5.42 to 2.77 ms on RTX. With the new order, Intel history and mist cost 7.04 ms, finishing 4.54 ms and shadow work 1.16 ms. The RTX figures were 1.19, 0.51 and 0.20 ms. Stage boundaries include driver scheduling and timestamp overhead. Independently computed medians need not add to total frame time. Investigate mist and terrain next, including movement near the waterline.
+
 ## Windowed timing on 28 December 2026
 
 Open the same new Rime Sound project at its default Tempest start. These commands exercise the live event loop with a finite run. Omit `prime-run` on the integrated GPU. Use `--quality low --fps 30` for the lighter profile.

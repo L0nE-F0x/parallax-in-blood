@@ -8,6 +8,7 @@
 #include "land.h"
 #include "graphics/material.h"
 #include "graphics/present.h"
+#include "graphics/passes.h"
 #include "graphics/credit.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,7 @@ typedef struct {
     uint64_t gpu_swap[4];
     PxCredit credit;
     PresentLog *present;
+    PassTimer *passes;
     int gpu_q_cursor;
     uint64_t last_gpu_ns;
     int width, height, count, edges;
@@ -290,6 +292,7 @@ static bool draw_gates(const float *pose, float time) {
 }
 
 void px_close(void) {
+    passes_close(app.passes);
     if(app.present) {
         present_report(app.present,stderr);
         free(app.present);
@@ -378,6 +381,7 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
         } else fprintf(stderr,"Present | diagnostic allocation failed\n");
     }
     if(interactive) SDL_SetWindowMinimumSize(app.window,800,450);
+    app.passes=passes_init();
     glGenVertexArrays(3,app.vao);
     glGenBuffers(2,app.buffer);
     glGenFramebuffers(1,&app.framebuffer);
@@ -1119,6 +1123,22 @@ static bool player_credit(int flags) {
     return true;
 }
 
+// Called only for an explicit save/load. SDL creates the platform-specific
+// preferences directory. The caller owns the output and receives a byte count.
+int px_save_dir(unsigned char *out,size_t capacity) {
+    if(!out || capacity<2) return -1;
+    char *dir=SDL_GetPrefPath("ApexForge","Parallax");
+    if(!dir) return -1;
+    size_t n=strlen(dir);
+    int result=-1;
+    if(n>0 && n<capacity && n<=INT32_MAX) {
+        memcpy(out,dir,n+1);
+        result=(int)n;
+    }
+    SDL_free(dir);
+    return result;
+}
+
 int px_input(float *delta,size_t len) {
     if(len!=10) return -1;
     if(studio_active()) return studio_input(app.window,delta);
@@ -1305,6 +1325,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
         app.prior=app.hdr_view;
     }
     app.hdr_view=app.view;
+    passes_begin(app.passes,app.view==8 && front>=1.f);
     if(app.view==0) {
         if(n!=10) return -1;
         galaxy(data,data[9],time*.018f,front,flags);
@@ -1324,18 +1345,22 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
         if(front>0.f) {
             land_options(flags&16,app.clouds*.1f,app.chart[3]);
             if(prop_shadow(extra,nx,(unsigned)config[12],motion,nm)<0) return failure("shadow map");
+            passes_end(app.passes,P_SHADOW);
             if(temporal.active) px_scene_viewport(app.rw,app.rh);
             if(land_draw(data,5,time,app.sunlight*.1f,app.rw,app.rh,tiles,nt,config+26)<0) return failure("terrain");
+            passes_end(app.passes,P_LAND);
             prop_atmosphere(app.chart[3],config[28]!=0,config[28]!=0?(float)(app.chart[3]-1)*4096.f+data[0]:0.f,app.clouds*.1f);
             if(prop_draw(data,extra+16,nx-16,app.sunlight*.1f,(float)app.rw/app.rh,
                          app.placing?config[6]:-1,flags&16,time,motion,nm,config+13,temporal.active && temporal.motion)<0) return failure("prop");
             if(!draw_gates(data,time)) return failure("gate");
             if(!passage && data[1]<350.f) land_snow(app.quality);
+            passes_end(app.passes,P_ACTORS);
         }
     } else if(sky_draw(app.cloud,app.vao[0],data,n,ships,ns,extra,nx,app.rw,app.rh,
                        app.view,flags&16,app.chart[3],(flags&4096)!=0)<0) return failure("3D scene");
     glBindFramebuffer(GL_FRAMEBUFFER,0);
     GLuint resolved=history_draw(data,time,motion,nm,config+13);
+    passes_end(app.passes,P_HISTORY);
     if(resolved) {
         glBindFramebuffer(GL_FRAMEBUFFER,0);
         glActiveTexture(GL_TEXTURE4);
@@ -1345,6 +1370,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,app.hdr);
     glGenerateMipmap(GL_TEXTURE_2D);
+    passes_end(app.passes,P_MIPS);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D,app.hud);
     glActiveTexture(GL_TEXTURE2);
@@ -1372,6 +1398,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     glUniform1f(app.finish_loc.direction,app.view>app.prior?1.f:-1.f);
     glUniform1i(app.finish_loc.overlay,(flags&1)!=0);
     triangle(app.finish);
+    passes_end(app.passes,P_FINISH);
     if(studio_active()) {
         if(app.view!=8 || n<5 || !studio_draw(app.width,app.height,config,app.telemetry,data))
             return failure("workbench pass");
@@ -1379,6 +1406,7 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     if(app.view==8 && !game_overlay(app.width,app.height,app.vx,app.vy,app.vw,app.vh,data))
         return failure("game overlay");
     if(!player_credit(flags)) return failure("player credit");
+    passes_end(app.passes,P_OVERLAY);
     glActiveTexture(GL_TEXTURE0);
     if(timing_gpu) {
         glEndQuery(GL_TIME_ELAPSED);

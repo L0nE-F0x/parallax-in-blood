@@ -10,9 +10,11 @@ extern service Desktop {
     fn label_asset(index:i32,path:[u8]) -> i32 = "px_label_asset"
     fn project_lock(root:[u8]) -> i32 = "px_project_lock"
     fn project_unlock(fd:i32) = "px_project_unlock"
+    fn save_dir(mut buf:[u8]) -> i32 = "px_save_dir"
     fn approve_build(current:i32) = "px_approve_build"
     fn changed(value:i32) = "px_changed"
     fn panel(mode:i32,dirty:i32,undo:i32,redo:i32,slot:i32) = "px_panel"
+    fn site(values:[i32],outline:[f32]) -> i32 = "px_site"
     fn begin_assets(complete:i32) = "px_begin_assets"
     fn finish_assets(commit:i32) = "px_finish_assets"
     fn studio_click(action:i32) -> i32 = "px_studio_click"
@@ -56,6 +58,7 @@ Parallax   /   Tidal to Cape Aster
   --circuit-replay DIR             Fly course. --film for RGBA, --ambience for s16le
   --play-project DIR --bench N     Time a fixed project view after 24 warm-up frames
   --shot hero|wide|plan|vista      Frame a project for review or capture
+  --site-check                     Show footprint and approach in the editor
   --focus-id N                     Select a stable project entity ID
   --temporal on|off                High Cinematic temporal accumulation
   --mist 0..100                    High Cinematic volumetric light (default 35)
@@ -120,6 +123,7 @@ pub struct Options {
     weather:i32 = -1
     safe_fx:bool = false
     shot: i32 = 0
+    site_check: bool = false
     focus_id: i32 = 0
     look: i32 = -1
     temporal:i32 = -1
@@ -174,6 +178,7 @@ priv fn parse_options(args:Vec<str>,move o:Options) -> Option<Options> {
     while i<args.len() {
         let key = args[i]
         i+=1
+        if key=="--site-check" { o.site_check=true; continue }
         if key=="--help" || key=="-h" { return .Some(Options { mode: .Help }) }
         if key=="--hub" || key=="--editor" || key=="--editor-replay" {
             if o.studio!=0 { return .None }
@@ -291,6 +296,7 @@ priv fn parse_options(args:Vec<str>,move o:Options) -> Option<Options> {
             o.mode=if key=="--bench" { .Render } else { .Physics }
         } else { return .None }
     }
+    if o.site_check && (o.studio!=2 || o.studio_test) { return .None }
     if o.studio!=0 {
         let film=o.course_test && ((o.mode is .Film) || o.ambience)
         let timing=o.studio==3 && !o.course_test && (o.mode is .Render)

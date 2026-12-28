@@ -124,13 +124,18 @@ priv fn studio_check(mut p:Project,mut j:Journey,net:Network,mut prof:engine.Pro
     let input=Vec.filled(10,0.0f32)
     let _=Desktop.input(mut input.view_of_mut())
     let original=encode_layout(j.editor.scene,j.settings)
-    for key in [120i32,500,241,243,129,200,201,200,202,122,142] {
+    let checking=false
+    for key in [120i32,500,771,241,243,129,200,201,200,202,122,142] {
         set_panel(p,j)
         if !send_entities(j) || !draw_timed(mut j,net,mut prof) || Desktop.studio_click(key)!=key {
             std.sys.Stdio.eprintln("Missing action $key")
             return false
         }
-        handle_studio(mut p,mut j,key,input)
+        if key==771 {
+            if inspect_site(j) is .None { return false }
+            checking=true
+        } else { handle_studio(mut p,mut j,key,input) }
+        if !send_site(j,checking && p.mode==0) { return false }
         if key=='x' && j.editor.scene.count!=0 { return false }
         if key==200 {
             if p.mode!=1 { return false }
@@ -199,7 +204,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     let prof=engine.profiler(256,if o.cap==30 { 35000000u64 } else { 18500000u64 })
     if o.studio_test {
         if !studio_check(mut p,mut j,net,mut prof) { std.sys.Stdio.eprintln("Workbench replay failed"); return 1 }
-        std.sys.Stdio.eprintln("Workbench replay passed | blank / add / material / move / play / pause / stop / undo / redo")
+        std.sys.Stdio.eprintln("Workbench replay passed | blank / add / site / material / move / play / pause / stop / undo / redo")
     }
     let run=RunState { tempest:play==3,salvage:play==2,manifest:p.manifest.clone() }
     let playable=play!=0 && (!hidden || (o.shot==0 && o.focus_id==0))
@@ -244,6 +249,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     }
     j.weather.safe=o.safe_fx
     let drag=HandleDrag {}
+    let checking=o.site_check
     let street_revision=j.editor.revision
     let audio=false
     let muted=o.mute
@@ -253,11 +259,18 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
     let frames=0u64
     loop {
         let now=std.perf.now_ns()
+        let refresh_site=frames==0 && (checking || o.studio_test)
         for i in 0u64..10u64 { delta[i]=0.0 }
         loop {
             let key=Desktop.input(mut delta.view_of_mut())
             if key<0 { return 1 }
             if key==0 { break }
+            if key==771 && !player && !hub && p.mode==0 && j.editor.scene.count>0 {
+                checking=!checking
+                refresh_site=true
+                continue
+            }
+            if checking { refresh_site=true }
             if !player && !hub && p.mode==0 && key>=209 && key<=211 {
                 let valid=project_drag(mut drag,mut j,key,delta[8].to_i32(),delta[9].to_i32())
                 if !valid && key==210 { notify_studio("Move cancelled. Choose dry land within the island.") }
@@ -291,6 +304,10 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
                     set_panel(p,j)
                     notify_studio("Recovered unsaved edits. Ctrl+S saves. Ctrl+Z undoes recovery.")
                 } else { notify_studio("Recovery refused. Need a clean scene and a matching valid draft.") }
+            } else if player && !hidden && !recording && (o.mode is .Interactive) &&
+                      run.tempest && run.started && p.mode==2 && (key=='k' || key=='l') {
+                let message=tempest_checkpoint(p,mut run,mut j,mut sound,key=='k')
+                notify_studio(message)
             } else if playable && run.tempest && run.started && p.mode==1 && (key==13 || key=='j') {
                 tempest_key(mut j,key)
             } else if playable && p.mode!=0 && (key==13 || key=='g' || key=='j' || key=='u') {
@@ -308,6 +325,11 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
                 notify_studio("Add at least two targets before saving or playing a circuit.")
             } else if key=='m' { muted=!muted }
             else if !player || key==' ' || key==13 || key=='g' || key=='j' || key=='u' {
+                // Space can arrive in the same event batch as Restart, before
+                // the normal first tick has installed the quest and pause HUD.
+                if player && run.tempest && !run.started && key==' ' && p.mode==1 {
+                    reset_run(mut run,mut j)
+                }
                 let was_edit=p.mode==0
                 handle_studio(mut p,mut j,key,delta)
                 if recovering && was_edit && p.mode==0 && key!=205 {
@@ -357,6 +379,9 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs {
             if audio && !sound_tick(mut sound,j,true) { Desktop.audio_close(); audio=false; muted=true }
         } else if audio { Desktop.audio_close(); audio=false; sound=Sound {} }
         set_panel(p,j)
+        // Refresh on selection, edits, undo, reload and mode transitions.
+        // Idle camera frames reuse the report. Drag previews hide it.
+        if refresh_site && drag.axis<0 && !send_site(j,checking && p.mode==0) { return 1 }
         if playable && !send_game(run,j,p.mode==2) { return 1 }
         if !o.ambience && (!send_entities(j) || !draw_timed(mut j,net,mut prof)) { return 1 }
         if frames>0 { engine.end_frame(mut prof,std.perf.now_ns()-now,Desktop.gpu_time_ns()) }

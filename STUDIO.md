@@ -27,6 +27,7 @@ This panel requires Python 3, a local SDK with the host in `bin/` and POSIX dire
 | Task | Input |
 | --- | --- |
 | Open existing project | **O** or Open in Hub, then select `parallax.json`. Dropping the manifest also works. |
+| Check a site | **I** toggles the [footprint and entrance report](SITE.md). Move, rotate or resize the selection to update it. **F8** gives a plan view. |
 | Preview without saving | **Enter** in Hub or `--editor` opens the Harbor sandbox. |
 | Fly and look | Hold **WASD**, climb or descend with **E/C**, drag the left mouse button. |
 | Select and reframe | Click, **Tab** cycles, **B** focuses, **V** toggles wireframe. |
