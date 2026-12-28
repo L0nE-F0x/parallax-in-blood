@@ -64,3 +64,7 @@ Parallax is in active development. Linux x86-64 is the tested host. The project 
 ## License
 
 [MIT](LICENSE) for the original engine, website and generated samples. The [third-party notices](THIRD_PARTY_LICENSES.md) cover included libraries and fonts. Check the rights to your own assets when exporting a game.
+
+---
+
+[Built by ApexForge](https://ame-apexforge.org/)
