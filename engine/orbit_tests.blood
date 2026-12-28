@@ -1,0 +1,30 @@
+namespace engine
+
+test "ticks carry between frames, pause exactly and bound a stall" {
+    let c = Clock {}
+    for _ in 0..1000 { advance(mut c, 1000000) }
+    assert c.ticks == 120 && c.remainder == 0
+    c.paused = true
+    advance(mut c, 500000000)
+    assert seconds(c) == 1.0
+    c.paused = false
+    advance(mut c, 2000000000)
+    assert seconds(c) == 1.25
+}
+
+test "orbit stays bounded and has an orthonormal basis" {
+    let c = Orbit {}
+    navigate(mut c,1.8,40.0,-80.0)
+    assert c.distance == 360.0 && c.elevation == 1.56
+    navigate(mut c,0.4,-5.0,80.0)
+    assert c.distance == 8.0 && c.elevation == -1.56
+    let b = basis(c)
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 {
+            let dot = 0.0f32
+            for k in 0u64..3u64 { dot += b[3*i+k]*b[3*j+k] }
+            let expected = if i==j { 1.0f32 } else { 0.0f32 }
+            assert (dot-expected).abs()<0.000001f32
+        }
+    }
+}

@@ -1,0 +1,135 @@
+namespace forge
+
+// A gabled fishing village kit. Metres, Y up, entrances on local +Z.
+// Hand out stable identifiers before placing any non-interactive scenery.
+priv fn pane(mut m:engine.Mesh,side:u64,r:f64,x:f64,y:f64,lit:bool) {
+    let glass=if lit { LIGHT } else { GLASS }
+    post(mut m,side,r,x,y-0.63,1.26,1.2,INK)
+    let face=r+0.615
+    beam(mut m,at(side,face,x-0.52,y),at(side,face,x+0.52,y),0.045,1.08,glass)
+    for t in [-0.57f64,0.0,0.57] {
+        post(mut m,side,face+0.05,x+t,y-0.61,1.22,if t==0.0 { 0.046 } else { 0.105 },TRIM)
+        beam(mut m,at(side,face+0.05,x-0.63,y+t),at(side,face+0.05,x+0.63,y+t),0.12,if t==0.0 { 0.05 } else { 0.1 },TRIM)
+    }
+    beam(mut m,at(side,face+0.1,x-0.71,y-0.69),at(side,face+0.1,x+0.71,y-0.69),0.32,0.13,PINE)
+}
+
+priv fn pier_lamp(mut m:engine.Mesh) {
+    beam(mut m,[0.0,0.0,0.0],[0.0,0.5,0.0],0.58,0.58,STONE)
+    beam(mut m,[0.0,0.42,0.0],[0.0,3.72,0.0],0.20,0.20,DARK)
+    beam(mut m,[0.0,3.55,-0.25],[0.0,3.55,1.02],0.16,0.18,OAK)
+    beam(mut m,[0.0,2.84,0.0],[0.0,3.55,0.56],0.11,0.11,CEDAR)
+    beam(mut m,[0.0,2.83,0.81],[0.0,3.45,0.81],0.32,0.32,LIGHT)
+    for y in [2.82f64,3.38] {
+        beam(mut m,[0.0,y-0.05,0.81],[0.0,y+0.05,0.81],0.46,0.46,BRASS)
+    }
+    for a in [-0.16f64,0.16] {
+        for b in [0.65f64,0.97] {
+            beam(mut m,[a,2.83,b],[a,3.40,b],0.032,0.032,INK)
+        }
+    }
+}
+
+priv fn lodge(seed:u64,kind:str) -> engine.Mesh {
+    let m=engine.Mesh { vertices:[],indices:[] }
+    if kind=="lamp" { pier_lamp(mut m); return m }
+    let shed=kind=="boathouse"
+    let color=if shed { BLUE } else if kind=="chandlery" { PINE } else { RED }
+    let roof_tile=if kind=="chandlery" { DARK } else { ROOF }
+    let top=if shed { 3.54 } else { 4.45 }
+    let peak=top+2.65
+    let w=4.0
+    let d=2.94
+    // Stone skirt, clapboard walls and independent vertical corner boards.
+    beam(mut m,[-w,0.45,0.0],[w,0.45,0.0],2.0*d,0.9,STONE)
+    for side in 0u64..4u64 {
+        let r=if side%2==0 { d } else { w }
+        let span=if side%2==0 { w } else { d }
+        let n=if shed { 13u64 } else { 17u64 }
+        let pitch=(top-0.78)/n.to_f64()
+        for k in 0u64..n {
+            edge(mut m,side,r+0.008*(k%2).to_f64(),0.78+(k.to_f64()+0.5)*pitch,span,0.134,pitch-0.006,color)
+        }
+        edge(mut m,side,r-0.08,(0.78+top)*0.5,span,0.12,top-0.78,DARK)
+        for a in [-1.0f64,1.0] { post(mut m,side,r+0.07,a*(span-0.04),0.7,top-0.60,0.23,TRIM) }
+        edge(mut m,side,r+0.05,0.79,span,0.23,0.18,TRIM)
+        edge(mut m,side,r+0.05,top-0.01,span,0.23,0.18,TRIM)
+        if side%2==0 {
+            for k in 0u64..14u64 {
+                let u=(k.to_f64()+0.5)/14.0
+                edge(mut m,side,r,top+2.65*u,w*(1.0-u)+0.14,0.13,0.20,color)
+            }
+            pane(mut m,side,r-0.46,0.0,top+0.99,true)
+        }
+        for j in 0u64..2u64 {
+            let offset=(if j==0 { -1.0 } else { 1.0 })*span*0.61
+            pane(mut m,side,r-0.46,offset,2.20,(seed%4+side+j)%4!=0)
+        }
+    }
+    for sign in [-1.0f64,1.0] {
+        let a=[sign*4.56,top-0.33,0.0]
+        let b=[0.0f64,peak,0.0]
+        beam(mut m,a,b,6.94,0.22,roof_tile)
+        for k in 0u64..20u64 {
+            let z= -3.42+k.to_f64()*0.36
+            beam(mut m,[a[0],a[1]+0.13,z],[0.0,peak+0.13,z],0.047,0.055,INK)
+        }
+        for z in [-3.51f64,3.51] {
+            beam(mut m,[a[0],a[1],z],[0.0,peak,z],0.17,0.34,TRIM)
+        }
+    }
+    beam(mut m,[0.0,peak+0.08,-3.63],[0.0,peak+0.08,3.63],0.27,0.23,RIDGE)
+    if !shed {
+        beam(mut m,[1.45,peak-1.50,-1.27],[1.45,peak+0.62,-1.27],0.59,0.55,STONE)
+        beam(mut m,[1.45,peak+0.53,-1.27],[1.45,peak+0.75,-1.27],0.76,0.72,INK)
+    }
+    let door=if shed { 1.37 } else { 0.76 }
+    for s in [-1.0f64,1.0] {
+        post(mut m,0,d+0.13,door*s,0.68,2.47,0.17,TRIM)
+        beam(mut m,[0.0,1.89,d+0.12],[door*s,1.89,d+0.12],0.13,2.38,DARK)
+        beam(mut m,[0.07*s,1.0,d+0.23],[s*(door-0.09),2.83,d+0.23],0.09,0.10,PINE)
+    }
+    edge(mut m,0,d+0.17,3.12,door+0.1,0.21,0.18,TRIM)
+    edge(mut m,0,d+0.37,3.31,door+0.42,1.04,0.14,roof_tile)
+    for i in 0u64..4u64 {
+        let t=i.to_f64()
+        edge(mut m,0,d+0.31+0.34*t,0.68-0.184*t,door+0.36,0.38,0.18,OAK)
+    }
+    m
+}
+
+pub fn coastal_prop(seed:u64,kind:str) -> Option<Vec<u8>> {
+    if kind=="rowboat" { return .Some(pack("Dory",dory(seed),atlas(seed,false),atlas(seed,true))) }
+    if kind=="beacon" { return .Some(pack("Beacon",beacon_tower(seed),atlas(seed,false),atlas(seed,true))) }
+    if kind!="lamp" && kind!="cottage" && kind!="boathouse" && kind!="chandlery" { return .None }
+    .Some(pack(kind,lodge(seed,kind),atlas(seed,false),atlas(seed,true)))
+}
+
+pub fn village(world:str) -> Option<str> {
+    let aster=world=="aster"
+    if !aster && world!="rime" && world!="ember" { return .None }
+    let x=if aster { -1524i32 } else { -270i32 }
+    let z=if aster { 680i32 } else { 1200i32 }
+    let step=if aster { 16i32 } else { 20i32 }
+    let rows=""
+    let id=1i32
+    for i in 0i32..5i32 {
+        let slot=[2i32,3,4,3,0][i.to_u64()]
+        let height=[7i32,5,7,6,24][i.to_u64()]
+        rows.push("${x+i*step} $z $height 0 $slot $id\n")
+        id+=1
+    }
+    for i in 0i32..5i32 {
+        let a=x+i*step
+        let slot=[4i32,1,2,4,3][i.to_u64()]
+        let height=[7i32,12,8,6,6][i.to_u64()]
+        rows.push("${a+4} ${z-18-i%2*3} $height ${[12i32,45,338,5,350][i.to_u64()]} $slot $id\n")
+        id+=1
+        rows.push("${a-5} ${z+3} 4 0 5 $id\n")
+        id+=1
+    }
+    let out="PARALLAX 4\n0 3 7 $id"
+    for _ in 0u64..16u64 { out.push(" -1") }
+    out.push("\n$rows")
+    .Some(move out)
+}

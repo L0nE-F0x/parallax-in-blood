@@ -1,0 +1,17 @@
+namespace engine
+
+test "joint hierarchy propagates rotation and translation without accumulating mesh scale" {
+    let rig=Rig {}
+    assert !pose_bone(mut rig,Bone { parent:0 })
+    assert pose_bone(mut rig,Bone { offset:vec3(1.0,2.0,3.0),yaw:std.f64.PI*0.5 })
+    assert !pose_bone(mut rig,Bone { parent:1 })
+    assert !pose_bone(mut rig,Bone {})
+    assert pose_bone(mut rig,Bone { parent:0,offset:vec3(0.0,0.0,2.0),pitch:std.f64.PI*0.5 })
+    assert pose_bone(mut rig,Bone { parent:1,offset:vec3(0.0,0.0,2.0),roll:std.f64.PI*0.5 })
+    let .Some(m)=bone_frame(rig,2) else { assert false; return }
+    assert (m[12]-3.0).abs()<0.0001 && m[13].abs()<0.0001 && (m[14]-3.0).abs()<0.0001
+    assert (m[0]-1.0).abs()<0.0001
+    assert bone_frame(rig,3) is .None
+    for _ in 3u64..32u64 { assert pose_bone(mut rig,Bone { parent:0 }) }
+    assert !pose_bone(mut rig,Bone { parent:0 }) && bone_frame(rig,31) is .Some
+}

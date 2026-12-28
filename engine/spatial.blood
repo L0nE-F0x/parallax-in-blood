@@ -1,0 +1,204 @@
+namespace engine
+
+/// 3D vector in single precision (metres, right-handed Y-up).
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+}
+
+/// Axis-aligned 3D bounding box.
+@derive(Copy)
+pub struct Aabb3 {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+/// 3D bounding sphere for fast frustum culling and spatial queries.
+@derive(Copy)
+pub struct Sphere {
+    pub center: Vec3
+    pub radius: f32
+}
+
+/// Normalized inward-facing plane `nx*x + ny*y + nz*z + d >= 0` for inside.
+@derive(Copy)
+priv struct Plane {
+    nx: f32
+    ny: f32
+    nz: f32
+    d: f32
+}
+
+/// Six-plane view frustum (near, far, left, right, bottom, top).
+pub struct Frustum {
+    priv planes: [Plane; 6]
+}
+
+@inline
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+@inline
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+@inline
+pub fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+@inline
+pub fn vec3_len(v: Vec3) -> f32 { vec3_dot(v, v).sqrt() }
+
+@inline
+pub fn vec3_norm(v: Vec3) -> Vec3 {
+    let l = vec3_len(v)
+    if l <= 1e-12f32 { return Vec3 {} }
+    let inv = 1.0f32 / l
+    Vec3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+}
+
+/// Build a column-major 4x4 transform matrix for translation `(x, y, z)`,
+/// yaw about +Y (`yaw_rad` radians) and uniform `scale`.
+@inline
+pub fn trs_y(x: f32, y: f32, z: f32, yaw_rad: f64, scale: f32) -> [f32; 16] {
+    let (s0, c0) = yaw_rad.sin_cos()
+    let c = c0.to_f32() * scale
+    let s = s0.to_f32() * scale
+    [
+        c, 0.0f32, -s, 0.0f32,
+        0.0f32, scale, 0.0f32, 0.0f32,
+        s, 0.0f32, c, 0.0f32,
+        x, y, z, 1.0f32,
+    ]
+}
+
+/// Column-major 4x4 matrix product `a * b`.
+pub fn mul_mat4(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let out = [0.0f32; 16]
+    for col in 0u64..4u64 {
+        let b0 = b[col * 4]
+        let b1 = b[col * 4 + 1]
+        let b2 = b[col * 4 + 2]
+        let b3 = b[col * 4 + 3]
+        for row in 0u64..4u64 {
+            out[col * 4 + row] = a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3
+        }
+    }
+    out
+}
+
+/// Transform a local-space AABB by a column-major 4x4 affine matrix using
+/// Arvo's center/extent projection (exact tight world-space AABB).
+pub fn transform_aabb(m: [f32; 16], b: Aabb3) -> Aabb3 {
+    let cx = 0.5f32 * (b.min.x + b.max.x)
+    let cy = 0.5f32 * (b.min.y + b.max.y)
+    let cz = 0.5f32 * (b.min.z + b.max.z)
+    let ex = 0.5f32 * (b.max.x - b.min.x)
+    let ey = 0.5f32 * (b.max.y - b.min.y)
+    let ez = 0.5f32 * (b.max.z - b.min.z)
+    let wcx = m[0] * cx + m[4] * cy + m[8] * cz + m[12]
+    let wcy = m[1] * cx + m[5] * cy + m[9] * cz + m[13]
+    let wcz = m[2] * cx + m[6] * cy + m[10] * cz + m[14]
+    let wex = m[0].abs() * ex + m[4].abs() * ey + m[8].abs() * ez
+    let wey = m[1].abs() * ex + m[5].abs() * ey + m[9].abs() * ez
+    let wez = m[2].abs() * ex + m[6].abs() * ey + m[10].abs() * ez
+    Aabb3 {
+        min: Vec3 { x: wcx - wex, y: wcy - wey, z: wcz - wez },
+        max: Vec3 { x: wcx + wex, y: wcy + wey, z: wcz + wez },
+    }
+}
+
+priv fn make_plane(normal: Vec3, point: Vec3) -> Plane {
+    let n = vec3_norm(normal)
+    Plane { nx: n.x, ny: n.y, nz: n.z, d: -vec3_dot(n, point) }
+}
+
+/// Construct a six-plane frustum matching Parallax's camera basis:
+/// yaw = 0 faces -Z, +yaw rotates clockwise toward +X, +pitch looks upward,
+/// `fov_slope = tan(vertical_fov / 2)`.
+pub fn frustum(ex: f32, ey: f32, ez: f32, yaw: f64, pitch: f64,
+               fov_slope: f64, aspect: f64, near: f32, far: f32) -> Frustum {
+    let (sy, cy) = yaw.sin_cos()
+    let (sp, cp) = pitch.sin_cos()
+    let eye = Vec3 { x: ex, y: ey, z: ez }
+    let right = Vec3 { x: cy.to_f32(), y: 0.0f32, z: sy.to_f32() }
+    let forward = Vec3 { x: (sy * cp).to_f32(), y: sp.to_f32(), z: (-cy * cp).to_f32() }
+    let up = Vec3 { x: (-sy * sp).to_f32(), y: cp.to_f32(), z: (cy * sp).to_f32() }
+    let hs = (fov_slope * aspect).to_f32()
+    let vs = fov_slope.to_f32()
+
+    let near_pt = Vec3 { x: ex + forward.x * near, y: ey + forward.y * near, z: ez + forward.z * near }
+    let far_pt = Vec3 { x: ex + forward.x * far, y: ey + forward.y * far, z: ez + forward.z * far }
+    let left_n = Vec3 { x: right.x + forward.x * hs, y: right.y + forward.y * hs, z: right.z + forward.z * hs }
+    let right_n = Vec3 { x: -right.x + forward.x * hs, y: -right.y + forward.y * hs, z: -right.z + forward.z * hs }
+    let bot_n = Vec3 { x: up.x + forward.x * vs, y: up.y + forward.y * vs, z: up.z + forward.z * vs }
+    let top_n = Vec3 { x: -up.x + forward.x * vs, y: -up.y + forward.y * vs, z: -up.z + forward.z * vs }
+    Frustum {
+        planes: [
+            make_plane(forward, near_pt),
+            make_plane(Vec3 { x: -forward.x, y: -forward.y, z: -forward.z }, far_pt),
+            make_plane(left_n, eye),
+            make_plane(right_n, eye),
+            make_plane(bot_n, eye),
+            make_plane(top_n, eye),
+        ],
+    }
+}
+
+/// True iff sphere `s` intersects or lies inside all 6 frustum planes.
+@inline
+pub fn frustum_contains_sphere(f: Frustum, s: Sphere) -> bool {
+    let cx = s.center.x
+    let cy = s.center.y
+    let cz = s.center.z
+    let neg_r = -s.radius
+    for p in f.planes {
+        if p.nx * cx + p.ny * cy + p.nz * cz + p.d < neg_r { return false }
+    }
+    true
+}
+
+/// True iff axis-aligned box `b` intersects or lies inside all 6 frustum planes.
+@inline
+pub fn frustum_contains_aabb(f: Frustum, b: Aabb3) -> bool {
+    for p in f.planes {
+        let px = if p.nx >= 0.0f32 { b.max.x } else { b.min.x }
+        let py = if p.ny >= 0.0f32 { b.max.y } else { b.min.y }
+        let pz = if p.nz >= 0.0f32 { b.max.z } else { b.min.z }
+        if p.nx * px + p.ny * py + p.nz * pz + p.d < 0.0f32 { return false }
+    }
+    true
+}
+
+/// Batch frustum culling of bounding spheres into a reusable index buffer
+/// (`visible_indices` is cleared without releasing capacity). Returns count.
+pub fn cull_spheres(f: Frustum, spheres: [Sphere], mut visible_indices: Vec<u32>) -> u64 {
+    visible_indices.clear()
+    let p0 = f.planes[0]
+    let p1 = f.planes[1]
+    let p2 = f.planes[2]
+    let p3 = f.planes[3]
+    let p4 = f.planes[4]
+    let p5 = f.planes[5]
+    let n = spheres.len()
+    for i in 0u64..n {
+        let s = spheres[i]
+        let cx = s.center.x
+        let cy = s.center.y
+        let cz = s.center.z
+        let nr = -s.radius
+        if p0.nx * cx + p0.ny * cy + p0.nz * cz + p0.d < nr { continue }
+        if p1.nx * cx + p1.ny * cy + p1.nz * cz + p1.d < nr { continue }
+        if p2.nx * cx + p2.ny * cy + p2.nz * cz + p2.d < nr { continue }
+        if p3.nx * cx + p3.ny * cy + p3.nz * cz + p3.d < nr { continue }
+        if p4.nx * cx + p4.ny * cy + p4.nz * cz + p4.d < nr { continue }
+        if p5.nx * cx + p5.ny * cy + p5.nz * cz + p5.d < nr { continue }
+        visible_indices.push(i.to_u32())
+    }
+    visible_indices.len()
+}

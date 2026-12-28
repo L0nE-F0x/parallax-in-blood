@@ -1,0 +1,745 @@
+namespace parallax
+
+extern service Desktop {
+    fn studio(kind:i32, title:[u8], root:[u8], a:[u8], b:[u8]) -> i32 = "px_studio"
+    fn entities(pairs:[i32],materials:[i32]) -> i32 = "px_entities"
+    fn game_hud(title:[u8],info:[i32],target:[f32]) -> i32 = "px_game_hud"
+    fn cut() = "px_cut"
+    fn weather(amount:f32,safe:i32,village:i32,street:[f32]) = "px_weather"
+    fn look(enabled:i32,aa:i32,mist:i32) = "px_look"
+    fn label_asset(index:i32,path:[u8]) -> i32 = "px_label_asset"
+    fn project_lock(root:[u8]) -> i32 = "px_project_lock"
+    fn project_unlock(fd:i32) = "px_project_unlock"
+    fn approve_build(current:i32) = "px_approve_build"
+    fn changed(value:i32) = "px_changed"
+    fn panel(mode:i32,dirty:i32,undo:i32,redo:i32,slot:i32) = "px_panel"
+    fn begin_assets(complete:i32) = "px_begin_assets"
+    fn finish_assets(commit:i32) = "px_finish_assets"
+    fn studio_click(action:i32) -> i32 = "px_studio_click"
+    fn chosen(mut buf:[u8]) -> i32 = "px_chosen"
+    fn message(text:[u8]) -> i32 = "px_message"
+    fn open(mode: i32, quality: i32, cap: i32, width: i32, height: i32, stars: [f32], links: [f32]) -> i32 = "px_open"
+    fn audio_open() -> i32 = "px_audio_open"
+    fn audio_queue(samples: [f32]) -> i32 = "px_audio_queue"
+    fn audio_close() = "px_audio_close"
+    fn input(mut motion: [f32]) -> i32 = "px_input"
+    fn mesh(index: i32, vertices: [f32], indices: [u32]) -> i32 = "px_mesh"
+    fn world_init(id: i32, heights: [f32]) -> i32 = "px_world_init"
+    fn band(id: i32, first: i32, rows: [f32]) -> i32 = "px_band"
+    fn publish(id: i32) -> i32 = "px_publish"
+    fn horizons(samples: [f32]) -> i32 = "px_horizons"
+    fn prepare_neighbor(id: i32) -> i32 = "px_prepare_neighbor"
+    fn exchange(old: i32,id: i32) -> i32 = "px_exchange"
+    fn trail_map(heights: [f32], route: [f32]) -> i32 = "px_trail_map"
+    fn prop(slot: i32, radius: f32, v: [f32], indices: [u32], albedo: [u8], normal: [u8], orm: [u8], emissive: [u8], factors: [f32]) -> i32 = "px_prop"
+    fn cube(v: [f32], indices: [u32]) -> i32 = "px_cube"
+    fn aspect() -> f64 = "px_aspect"
+    fn root(mut buf: [u8]) -> i32 = "px_root"
+    fn draw(data: [f32], ships: [f32], extra: [f32], tiles: [i32], motion: [f32], config: [i32], status: [i32], lights: [f32], time: f32, front: f32) -> i32 = "px_draw"
+    fn telemetry(stats: [i32]) = "px_telemetry"
+    fn gpu_time_ns() -> u64 = "px_gpu_time_ns"
+    fn save(path: [u8]) -> i32 = "px_save"
+    fn read(mut frame: [u8]) -> i32 = "px_read"
+    fn close() = "px_close"
+}
+
+priv const HELP: str = """
+Parallax   /   Tidal to Cape Aster
+  parallax  /  --hub               Open the Project Hub
+  --editor                         Open the Harbor sandbox
+  --project DIR                    Edit a parallax.json project
+  --play-project DIR               Play the saved scene without editor panels
+  --tempest-replay DIR             Restore the coastal beacon. --film or --ambience
+  --weather 0..100                 Project storm intensity (Tempest defaults to 100)
+  --safe-fx                        Suppress lightning flashes
+  --salvage-replay DIR             Tow every pod. Supports --film and --ambience
+  --circuit-replay DIR             Fly course. --film for RGBA, --ambience for s16le
+  --play-project DIR --bench N     Time a fixed project view after 24 warm-up frames
+  --shot hero|wide|plan|vista      Frame a project for review or capture
+  --focus-id N                     Select a stable project entity ID
+  --temporal on|off                High Cinematic temporal accumulation
+  --mist 0..100                    High Cinematic volumetric light (default 35)
+  --look cinematic|classic         Override project lighting for this session
+  --editor-replay                  Exercise the workbench in a hidden window
+  --scene galaxy                   Orbit the galaxy
+  parallax --capture FILE.png      Render a still (default 1600 x 900; optional --size WxH)
+  parallax --bench N               Measure N fixed-view draws after 24 warm-ups
+  parallax --physics N             Compare N CPU steps in serial and parallel
+  parallax --film                  Write a 12s camera move as bottom-up 1600 x 900 RGBA, 30 fps
+  parallax --replay                Measure a 32s round trip with controls visible
+  parallax --tour                  Write a 42s tour in the same raw format
+  parallax --ambience              Write the tour effects as 24 kHz stereo s16le
+  --scene NAME                     galaxy, system, planet, rings, moon, scout,
+                                   cinder, frost, descent, flight, walk, harbor or robot
+  --model FILE.glb                 Use an uncompressed static GLB on the island
+  --second FILE.glb                Set the second model slot (default timber lookout)
+  --chart                          Open the landing map with --scene planet
+  --island aster|rime|ember        Choose the island for a surface scene or map
+  --islands                        Open Neris island selector. Pair with --replay or --tour for all three.
+  --crossing                       Fly east from Rime to Ember. Add --autoplay, --tour or --replay.
+  --game                           Play Beacon Rescue on Cape Aster
+  --storm                          Play Storm Signal, Pip's two-leg rescue
+  --icebound                       Guide Pip around the inlet on Rime Sound
+  --autoplay                       Fly the crossing or play a mission. Move or press Enter to take over.
+  K / L                            Save / load mission progress. Space resumes.
+  --quality low|balanced|high      Choose GPU detail (default high)
+  --fps 0|30|60                    Live frame limit, 0 uses display timing
+  --layout FILE.pxs                Open a saved layout of objects
+  --traffic 0..32768               Autonomous craft around Neris (default 10000)
+  --edit                           Open the live inspector
+  --effects-only                   Start without ambient sound. 9 toggles ambience.
+  --mute                           Disable sound. M toggles audio during play.
+  --frames N                       Close and report live pacing after N frames
+  --profile                        Print engine CPU stage and async GPU telemetry
+  --telemetry   --controls         Open the live F3 profiler or F1 controls HUD card
+  --stars 1..1000000               Visible stars or CPU bodies (default 150000)
+  --view 1..3   --time 0..3600     Camera preset and initial time in seconds
+  --hud   --routes                 Show instruments or probe expansion
+Drag or WASD to orbit, wheel or +/- to zoom, 1/2/3 to frame.
+Space pauses, G launches or hides probes, H toggles the display, R resets.
+Enter visits the system, Neris and the coast, then lands or takes off.
+Tab cycles targets. Backspace returns. Drag to look, WASD to move, E/C to fly up/down.
+L opens the landing map at Neris or from the surface. Use 1/2/3 to switch islands.
+Click dry land for a pin or Enter for the scenic approach. U toggles the lighthouse.
+Fly across the open sea at 090° east or 270° west. From west to east the
+islands are Cape Aster, Rime Sound and Ember Cay. H toggles the compass.
+P flies to orbit. Y finds the robot. B frames a building. J jumps. G throws a crate.
+T toggles orbital traffic. I toggles the inspector. F toggles fullscreen. Q exits.
+"""
+
+@derive(Copy)
+pub enum Mode { Interactive, Capture, Render, Physics, Film, Tour, Replay, Help }
+
+pub struct Options {
+    studio: i32 = 0 // 1 Hub, 2 editor, 3 standalone player
+    project: str = ""
+    studio_test: bool = false
+    course_test: bool = false
+    salvage_test: bool = false
+    tempest_test: bool = false
+    weather:i32 = -1
+    safe_fx:bool = false
+    shot: i32 = 0
+    focus_id: i32 = 0
+    look: i32 = -1
+    temporal:i32 = -1
+    mist:i32 = -1
+    mode: Mode = .Interactive
+    frames: u64 = 0
+    count: u64 = 150000
+    steps: u64 = 0
+    view: u64 = 1
+    time: u64 = 0
+    hud: bool = false
+    probes: bool = false
+    scene: i32 = 0
+    island: i32 = 0
+    islands: bool = false
+    crossing: bool = false
+    game: bool = false
+    storm: bool = false
+    icebound: bool = false
+    autoplay: bool = false
+    chart: bool = false
+    walk: bool = false
+    edit: bool = false
+    mute: bool = false
+    effects_only: bool = false
+    profile: bool = false
+    telemetry: bool = false
+    controls: bool = false
+    ambience: bool = false
+    focus: bool = false
+    robot: bool = false
+    descent: bool = false
+    model: str = ""
+    layout: str = ""
+    second: str = ""
+    quality: i32 = 2
+    cap: i32 = 0
+    width: i32 = 1600
+    height: i32 = 900
+    sized: bool = false
+    traffic: u64 = 10000
+    path: str = ""
+}
+
+pub fn options(args: Vec<str>) -> Option<Options> {
+    parse_options(args,Options {})
+}
+
+priv fn parse_options(args:Vec<str>,move o:Options) -> Option<Options> {
+    if args.is_empty() && o.studio==0 { o.studio=1 }
+    let i = 0u64
+    while i<args.len() {
+        let key = args[i]
+        i+=1
+        if key=="--help" || key=="-h" { return .Some(Options { mode: .Help }) }
+        if key=="--hub" || key=="--editor" || key=="--editor-replay" {
+            if o.studio!=0 { return .None }
+            o.studio=if key=="--hub" { 1i32 } else { 2i32 }
+            o.studio_test=key=="--editor-replay"
+            continue
+        }
+        if key=="--project" || key=="--play-project" || key=="--circuit-replay" || key=="--salvage-replay" || key=="--tempest-replay" {
+            if o.studio!=0 || i>=args.len() || args[i].is_empty() { return .None }
+            o.salvage_test=key=="--salvage-replay"
+            o.tempest_test=key=="--tempest-replay"
+            o.course_test=key=="--circuit-replay" || o.salvage_test || o.tempest_test
+            o.studio=if key=="--project" { 2i32 } else { 3i32 }
+            o.project=args[i].clone()
+            i+=1
+            continue
+        }
+        if key=="--film" && (o.mode is .Interactive) { o.mode=.Film; continue }
+        if key=="--replay" && (o.mode is .Interactive) { o.mode=.Replay; continue }
+        if key=="--ambience" && (o.mode is .Interactive) { o.mode=.Tour; o.ambience=true; continue }
+        if key=="--tour" && (o.mode is .Interactive) { o.mode=.Tour; continue }
+        if key=="--chart" { o.chart=true; o.hud=true; continue }
+        if key=="--islands" { o.islands=true; continue }
+        if key=="--crossing" { o.crossing=true; continue }
+        if key=="--game" { o.game=true; continue }
+        if key=="--storm" { o.storm=true; o.game=true; continue }
+        if key=="--icebound" { o.icebound=true; o.game=true; continue }
+        if key=="--autoplay" { o.autoplay=true; continue }
+        if key=="--edit" { o.edit=true; o.hud=true; continue }
+        if key=="--effects-only" { o.effects_only=true; continue }
+        if key=="--profile" { o.profile=true; continue }
+        if key=="--telemetry" { o.telemetry=true; o.hud=true; continue }
+        if key=="--controls" { o.controls=true; o.hud=true; continue }
+        if key=="--safe-fx" { o.safe_fx=true; continue }
+        if key=="--mute" { o.mute=true; continue }
+        if key=="--hud" { o.hud=true; continue }
+        if key=="--routes" { o.probes=true; continue }
+        if i>=args.len() { return .None }
+        let value = args[i]
+        i+=1
+        if key=="--shot" {
+            if value=="hero" { o.shot=1 }
+            else if value=="wide" { o.shot=2 }
+            else if value=="plan" { o.shot=3 }
+            else if value=="vista" { o.shot=4 }
+            else { return .None }
+            continue
+        }
+        if key=="--temporal" {
+            if value=="on" { o.temporal=1 }
+            else if value=="off" { o.temporal=0 }
+            else { return .None }
+            continue
+        }
+        if key=="--look" {
+            if value=="cinematic" { o.look=1 }
+            else if value=="classic" { o.look=0 }
+            else { return .None }
+            continue
+        }
+        if key=="--island" {
+            if value=="aster" { o.island=surface.ASTER }
+            else if value=="rime" { o.island=surface.RIME }
+            else if value=="ember" { o.island=surface.EMBER }
+            else { return .None }
+            continue
+        }
+        if key=="--scene" {
+            o.scene=destination(value) ?? return .None
+            o.walk=value=="walk"
+            o.focus=value=="harbor"
+            o.robot=value=="robot"
+            o.descent=value=="descent"
+            continue
+        }
+        if key=="--quality" {
+            if value=="low" { o.quality=0 }
+            else if value=="balanced" { o.quality=1 }
+            else if value=="high" { o.quality=2 }
+            else { return .None }
+            continue
+        }
+        if key=="--second" && value.ends_with(".glb") { o.second=value.clone(); continue }
+        if key=="--model" && value.ends_with(".glb") { o.model=value.clone(); continue }
+        if key=="--layout" && value.ends_with(".pxs") { o.layout=value.clone(); continue }
+        if key=="--capture" {
+            if !(o.mode is .Interactive) || value.is_empty() { return .None }
+            o.mode=.Capture
+            o.path=value.clone()
+            continue
+        }
+        if key=="--size" {
+            let parts=value.split("x")
+            if parts.len()!=2 { return .None }
+            let w=std.num.parse_u64(parts[0]) ?? return .None
+            let h=std.num.parse_u64(parts[1]) ?? return .None
+            if w<800 || w>3840 || h<450 || h>2160 { return .None }
+            o.width=w.to_i32()
+            o.height=h.to_i32()
+            o.sized=true
+            continue
+        }
+        let n = std.num.parse_u64(value) ?? return .None
+        if key=="--fps" && (n==30 || n==60 || n==0) { o.cap=n.to_i32() }
+        else if key=="--weather" && n<=100 { o.weather=n.to_i32() }
+        else if key=="--mist" && n<=100 { o.mist=n.to_i32() }
+        else if key=="--focus-id" && n>0 && n<2147483647 { o.focus_id=n.to_i32() }
+        else if key=="--traffic" && n<=engine.MAX_TRAFFIC { o.traffic=n }
+        else if key=="--view" && n>=1 && n<=3 { o.view=n }
+        else if key=="--frames" && n>0 && n<=10000 { o.frames=n }
+        else if key=="--time" && n<=3600 { o.time=n }
+        else if key=="--stars" && n>0 && n<=swarm.MAX_STARS { o.count=n }
+        else if (key=="--bench" || key=="--physics") && n>0 && n<=10000 && (o.mode is .Interactive) {
+            o.steps=n
+            o.mode=if key=="--bench" { .Render } else { .Physics }
+        } else { return .None }
+    }
+    if o.studio!=0 {
+        let film=o.course_test && ((o.mode is .Film) || o.ambience)
+        let timing=o.studio==3 && !o.course_test && (o.mode is .Render)
+        if o.course_test && (o.shot!=0 || o.focus_id!=0 || o.frames>0) { return .None }
+        if o.crossing || o.islands || o.island!=surface.ASTER || o.game || o.edit || o.chart || o.scene!=GALAXY || o.autoplay ||
+           o.probes || !o.model.is_empty() || !o.second.is_empty() || !o.layout.is_empty() ||
+           (!film && !timing && !(o.mode is .Interactive) && !(o.mode is .Capture)) ||
+           (o.sized && !timing && !(o.mode is .Capture)) || (o.frames>0 && !(o.mode is .Interactive)) { return .None }
+        o.scene=COAST
+        o.focus=true
+        o.count=1
+        o.traffic=0
+        return .Some(move o)
+    }
+    if o.focus_id!=0 || o.shot!=0 || o.look>=0 || o.temporal>=0 || o.mist>=0 || o.weather>=0 || o.safe_fx { return .None }
+    if o.crossing {
+        if o.islands || o.game || o.edit || o.chart || o.scene!=GALAXY || o.island!=0 ||
+            o.probes || o.view!=1 || (o.mode is .Film) || (o.mode is .Physics) { return .None }
+        o.island=surface.RIME
+        o.scene=COAST
+    }
+    if o.islands {
+        if o.scene!=GALAXY || o.edit || o.game || o.probes || o.view!=1 || (o.mode is .Film) || (o.mode is .Physics) { return .None }
+        if ((o.mode is .Replay) || (o.mode is .Tour)) && o.island!=surface.ASTER { return .None }
+        o.chart=true
+        o.hud=true
+        o.scene=NERIS
+    }
+    if o.chart && (o.scene!=NERIS || o.edit) { return .None }
+    if o.island!=surface.ASTER && !o.chart && o.scene!=COAST { return .None }
+    if o.autoplay && ((!o.game && !o.crossing) || !(o.mode is .Interactive)) { return .None }
+    if o.game {
+        if o.icebound {
+            if o.storm { return .None }
+            o.island=surface.RIME
+        }
+        if o.scene!=GALAXY || o.edit || !o.model.is_empty() || !o.second.is_empty() || !o.layout.is_empty() ||
+           o.probes || o.time!=0 || o.view!=1 || (!(o.mode is .Interactive) && !(o.mode is .Capture) && !(o.mode is .Render) && !(o.mode is .Tour)) {
+            return .None
+        }
+        o.scene=COAST
+        o.hud=true
+        o.traffic=0
+        o.count=1
+    }
+    if (!o.layout.is_empty() || !o.model.is_empty() || !o.second.is_empty()) && !(o.mode is .Interactive) && !(o.mode is .Tour) && o.scene!=COAST { return .None }
+    if o.frames>0 && !(o.mode is .Interactive) { return .None }
+    if o.sized && !(o.mode is .Capture) { return .None }
+    if (o.mode is .Physics) && (o.hud || o.probes || o.view!=1 || o.time>0) { return .None }
+    if o.scene!=GALAXY && (o.view!=1 || o.probes || (o.mode is .Physics)) { return .None }
+    if (o.mode is .Replay) && ((!o.islands && !o.crossing && o.scene!=GALAXY) || o.view!=1 || o.probes || o.time>0 || o.edit) { return .None }
+    if !o.game && !o.islands && !o.crossing && ((o.mode is .Film) || (o.mode is .Tour)) && (o.view!=1 || o.scene!=GALAXY) { return .None }
+    .Some(move o)
+}
+
+pub fn preset(view: u64) -> engine.Orbit {
+    if view==2 { return engine.Orbit { azimuth: -0.8, elevation: 1.52, distance: 221.0 } }
+    if view==3 { return engine.Orbit { azimuth: 1.8, elevation: 0.13, distance: 128.0 } }
+    engine.Orbit {}
+}
+
+@derive(Copy)
+pub struct Viewer {
+    clock: engine.Clock
+    camera: engine.Orbit
+    hud: bool = true
+    probes: bool = false
+    launch: f64 = 0.0
+}
+
+pub fn control(mut v: Viewer, key: i32) -> bool {
+    if key<=0 || key>127 { return true }
+    let ch = key.to_u8()
+    if ch=='q' { return false }
+    if ch=='r' { v=Viewer { clock: engine.Clock {}, camera: preset(1) } }
+    if ch=='h' { v.hud=!v.hud }
+    if ch=='g' { v.probes=!v.probes; v.launch=engine.seconds(v.clock) }
+    if ch==' ' { v.clock.paused=!v.clock.paused }
+    if ch>='1' && ch<='3' { v.camera=preset(ch.to_u64()-48) }
+    if ch=='a' { engine.navigate(mut v.camera,-0.09,0.0,0.0) }
+    if ch=='d' { engine.navigate(mut v.camera,0.09,0.0,0.0) }
+    if ch=='w' { engine.navigate(mut v.camera,0.0,0.07,0.0) }
+    if ch=='s' { engine.navigate(mut v.camera,0.0,-0.07,0.0) }
+    if ch=='=' || ch=='+' { engine.navigate(mut v.camera,0.0,0.0,1.0) }
+    if ch=='-' { engine.navigate(mut v.camera,0.0,0.0,-1.0) }
+    true
+}
+
+priv fn upload(slot: i32, mesh: engine.Mesh) -> bool needs { Desktop } {
+    Desktop.mesh(slot,mesh.vertices.view_of(),mesh.indices.view_of())==0
+}
+
+priv fn draw(mut j: Journey, net: Network) -> bool needs { Desktop } {
+    let dummy = engine.profiler(16, 0)
+    draw_timed(mut j, net, mut dummy)
+}
+
+priv fn draw_timed(mut j: Journey, net: Network, mut prof: engine.Profiler) -> bool needs { Desktop } {
+    let v=j.viewer
+    let primary=0i32
+    let secondary=0i32
+    let canopy_count=0i32
+    let t=engine.seconds(v.clock)
+    let front=(t-v.launch)*2.0
+    let flags=0i32
+    if v.hud { flags+=1 }
+    if v.clock.paused { flags+=2 }
+    if v.probes { flags+=4 }
+    if j.settings.open { flags+=8 }
+    if j.settings.wire { flags+=16 }
+    if surface.grounded(j.pilot) { flags+=32 }
+    if surface.moving(j.transit) { flags+=64 }
+    if j.islands.autopilot { flags+=512 }
+    if j.settings.help { flags+=1024 }
+    if j.settings.telemetry { flags+=2048 }
+    let count=0i32
+    let data: Vec<f32> = []
+    let ships: Vec<f32> = []
+    let extra: Vec<f32> = []
+    let tiles: Vec<i32> = []
+    let motion: Vec<f32> = []
+    let groups=[0i32;6]
+    let upload_traffic=false
+    let t_cull = std.perf.now_ns()
+    if j.view==GALAXY {
+        for k in engine.basis(v.camera) { data.push(k) }
+        data.push(v.camera.distance.to_f32())
+        if v.probes {
+            let level=std.num.min(front.to_u64(),net.reached.len()-1)
+            count=net.reached[level].to_i32()
+        }
+    } else if j.view==COAST {
+        let p=passage_position(j.passage,j.pilot)
+        data=surface.pose(p)
+        front=1.0
+        if j.passage.direction!=0 {
+            flags+=128
+            if j.passage.direction<0 { flags+=256 }
+            front=island_weight(p.y)
+            if front<1.0 {
+                ships=engine.transforms(j.fleet)
+                for v in system_frame(j,mut ships) { data.push(v) }
+            }
+        }
+        if front>0.0 {
+            let aspect=Desktop.aspect()
+            let (base_tiles,canopy)=surface.tiles_with_canopy(j.terrain,p,aspect,j.islands.stream.active)
+            tiles=move base_tiles
+            primary=tiles.len().to_i32()
+            secondary=other_coasts(j,p,aspect,mut tiles)
+            canopy_count=(canopy.len()/4).to_i32()
+            tiles.append_copy(canopy)
+            extra=prop_frame(j)
+            motion=surface.crate_frame(j.debris)
+            groups[0]=(motion.len()/16).to_i32()
+            if j.salvage.active { append_salvage(j,mut motion,mut groups) }
+            if j.tempest.active { append_tempest(j,mut motion,mut groups) }
+            if !j.editor.project && (p.x+183.0).abs()<400.0 && (p.z-1247.0).abs()<400.0 && p.y<350.0 {
+                for i in 1u64..5u64 {
+                    let joints=robot_frame(j,p,t,i.to_i32())
+                    if j.rescue.active && i==3 { cells(j,i,mut joints) }
+                    groups[i]=(joints.len()/16).to_i32()
+                    for k in joints { motion.push(k) }
+                }
+                if j.rescue.active {
+                    let start=motion.len()
+                    cells(j,4,mut motion)
+                    groups[5]=((motion.len()-start)/16).to_i32()
+                }
+            }
+        }
+        count=surface.altitude(p,j.heights).to_i32()
+    } else {
+        ships=engine.transforms(j.fleet)
+        data=system_frame(j,mut ships)
+        if j.show_traffic && (j.view==SCOUT || j.view==NERIS) {
+            count=engine.traffic_stats(j.traffic).count.to_i32()
+            if count>0 {
+                let rev=engine.traffic_revision(j.traffic)
+                if rev!=j.last_traffic_rev {
+                    let _=engine.traffic_cached(mut j.traffic)
+                    j.last_traffic_rev=rev
+                    upload_traffic=true
+                } else {
+                    flags+=4096
+                }
+            }
+        }
+    }
+    let e=j.editor.scene.clone()
+    let prop=e.items[e.selected]
+    let prop_y=if j.view==COAST { base(prop,j.heights).round().to_i32() } else { 0i32 }
+    let config=[j.view,flags,count,j.settings.exposure,j.settings.sun,j.settings.cover,
+                e.selected.to_i32(),e.count.to_i32(),prop.height,prop.yaw,j.editor.status,j.editor.revision,model_mask(e),
+                groups[0],groups[1],groups[2],groups[3],groups[4],groups[5],j.landing.state,j.landing.x,j.landing.z,
+                j.islands.stream.active,j.islands.stream.requested,if streaming(j) { j.islands.stream.uploaded_rows.to_i32() } else { 0i32 },
+                if j.islands.depart { 1i32 } else { 0i32 },adjacent(j),primary,secondary,canopy_count,
+                prop.x,prop_y,prop.z]
+    if j.editor.project {
+        Desktop.weather(weather_strength(j),if j.weather.safe { 1i32 } else { 0i32 },
+                        if j.weather.village { 1i32 } else { 0i32 },j.weather.street)
+    }
+    let status=rescue_hud(j)
+    let lights=light_frame(j)
+    let t_draw = std.perf.now_ns()
+    engine.record_stage(mut prof, engine.STAGE_CULL, t_draw - t_cull)
+    if j.settings.telemetry {
+        let s = engine.summary(prof)
+        let fps10 = if s.median_ns > 0 { std.num.min(9999u64, 10000000000u64 / s.median_ns) } else { 0u64 }
+        let total_patches = if tiles.len() >= 5 { tiles[0]+tiles[1]+tiles[2]+tiles[3]+tiles[4] } else { 0i32 }
+        let near_patches = if tiles.len() >= 3 { tiles[0]+tiles[1]+tiles[2] } else { 0i32 }
+        let tel = [
+            fps10.to_i32(),
+            (s.median_ns / 1000).to_i32(),
+            (s.p95_ns / 1000).to_i32(),
+            (s.max_ns / 1000).to_i32(),
+            (s.gpu_median_ns / 1000).to_i32(),
+            (s.gpu_p95_ns / 1000).to_i32(),
+            (s.stage_mean_ns[engine.STAGE_SIM] / 1000).to_i32(),
+            (s.stage_mean_ns[engine.STAGE_STREAM] / 1000).to_i32(),
+            (s.stage_mean_ns[engine.STAGE_CULL] / 1000).to_i32(),
+            (s.stage_mean_ns[engine.STAGE_DRAW] / 1000).to_i32(),
+            total_patches,
+            near_patches,
+            canopy_count,
+            s.hitches.to_i32()
+        ]
+        Desktop.telemetry(tel)
+    }
+    let ok = if upload_traffic {
+        Desktop.draw(data.view_of(),ships.view_of(),engine.traffic_cached(mut j.traffic),tiles.view_of(),motion.view_of(),config,status.view_of(),lights.view_of(),t.to_f32(),front.to_f32())==0
+    } else {
+        Desktop.draw(data.view_of(),ships.view_of(),extra.view_of(),tiles.view_of(),motion.view_of(),config,status.view_of(),lights.view_of(),t.to_f32(),front.to_f32())==0
+    }
+    engine.record_stage(mut prof, engine.STAGE_DRAW, std.perf.now_ns() - t_draw)
+    ok
+}
+
+priv fn render_test(mut j: Journey, net: Network, steps: u64, profile: bool) -> u8 needs { Desktop, std.sys.Stdio } fails { std.sys.IoError } {
+    let samples: Vec<u64> = Vec.with_capacity(steps)
+    let prof = engine.profiler(std.num.min(steps, 4096u64), 16666667)
+    for _ in 0u64..24u64 { if !draw(mut j,net) { return 1 } }
+    for _ in 0u64..steps {
+        let start = std.perf.now_ns()
+        if !draw_timed(mut j,net,mut prof) { return 1 }
+        let elapsed = std.perf.now_ns()-start
+        samples.push(elapsed)
+        engine.end_frame(mut prof, elapsed, Desktop.gpu_time_ns())
+    }
+    samples.sort()
+    let median = (samples[(steps-1)/2]+samples[steps/2])/2
+    let p95 = samples[(steps*95+99)/100-1]
+    let p99 = samples[(steps*99+99)/100-1]
+    std.sys.Stdio.write_out("Fixed view | $steps frames | $median ns median | $p95 ns p95 | $p99 ns p99 | ${samples[steps-1]} ns max\n")?
+    if profile { std.sys.Stdio.write_out(engine.format_profile("fixed", engine.summary(prof)))? }
+    0
+}
+
+/// Derive both camera and simulation from the frame number. Seeking doesn't
+/// depend on GPU speed, a live timer or the order frames are requested.
+pub fn shot(frame: u64) -> engine.Orbit {
+    let u = frame.to_f64()/359.0
+    let arc = (u*std.f64.PI).sin()
+    engine.Orbit {
+        azimuth: 0.36 + 1.3*u,
+        elevation: 0.55 - 0.42*arc + 0.52*u*u,
+        distance: 183.0 - 69.0*arc + 21.0*u,
+    }
+}
+
+priv fn export_film(mut j: Journey, net: Network) -> u8 needs { Desktop, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Use make film or make tour to pipe raw frames to FFmpeg.")
+        return 2
+    }
+    let pixels = Vec.filled(1600*900*4,0u8)
+    let start=j.viewer.clock.ticks
+    for i in 0u64..360u64 {
+        j.viewer.clock.ticks=start+i*4
+        j.viewer.camera=shot(i)
+        if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+        std.sys.Stdio.write_out(pixels.view_of())?
+    }
+    0
+}
+
+priv fn run(o: Options) -> u8 needs { Desktop, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if o.mode is .Help { std.sys.Stdio.write_out("$HELP\n")?; return 0 }
+    if o.mode is .Physics {
+        for parallel in [false,true] {
+            std.sys.Stdio.write_out(swarm.benchmark(o.count,o.steps,parallel))?
+        }
+        return 0
+    }
+    let net = network()
+    let stars = swarm.stars(o.count,2455127194,true)
+    let interactive = o.mode is .Interactive
+    let trip=interactive || (o.mode is .Tour) || (o.mode is .Replay)
+    let heights: Vec<f32> = if trip || o.scene==COAST || o.chart { surface.island_map(island_seed(o.island),o.island) } else { [] }
+    let j=start_journey(o,move heights)
+    defer Desktop.close()
+    let show = if interactive { 1i32 } else if o.mode is .Replay { 2i32 } else { 0i32 }
+    if Desktop.open(show,o.quality,o.cap,o.width,o.height,stars.view_of(),net.lines.view_of())<0 { return 1 }
+    if trip || o.scene!=GALAXY {
+        if Desktop.world_init(o.island,j.heights.view_of())!=0 { return 1 }
+        if !upload(0,engine.sphere(128,256)) || !upload(1,engine.ring(1.26,2.17,512)) || !upload(2,engine.scout()) { return 1 }
+    }
+    if trip || o.scene==COAST {
+        if !o.game && !horizons(mut j) { return 1 }
+        let cube=engine.cube()
+        if Desktop.cube(cube.vertices.view_of(),cube.indices.view_of())!=0 { return 1 }
+        if !load_world(mut j,o) {
+            std.sys.Stdio.eprintln("Cannot open the island. Check the model and layout paths, GLB format and image sizes.")
+            return 1
+        }
+    }
+    if o.mode is .Capture {
+        if o.telemetry {
+            for _ in 0u64..8u64 { if !draw(mut j,net) { return 1 } }
+            let cap_prof = engine.profiler(32, 16666667)
+            for _ in 0u64..16u64 {
+                let s0 = std.perf.now_ns()
+                if !draw_timed(mut j,net,mut cap_prof) { return 1 }
+                engine.end_frame(mut cap_prof, std.perf.now_ns() - s0, Desktop.gpu_time_ns())
+            }
+            if !draw_timed(mut j,net,mut cap_prof) || Desktop.save(o.path)!=0 { return 1 }
+        } else if !draw(mut j,net) || Desktop.save(o.path)!=0 { return 1 }
+        return 0
+    }
+    if o.mode is .Film { return export_film(mut j,net)? }
+    if o.mode is .Tour { return export_tour(mut j,net,o.ambience,o.islands)? }
+    if (o.mode is .Replay) && o.islands { return replay_islands(mut j,net,o.profile)? }
+    if (o.mode is .Replay) && o.crossing { return replay_crossing(mut j,net,o.profile)? }
+    if o.mode is .Replay { return replay(mut j,net,o.profile)? }
+    if o.mode is .Render { return render_test(mut j,net,o.steps,o.profile)? }
+    let sound=Sound {}
+    let enabled=!o.mute
+    let available=enabled && Desktop.audio_open()==0
+    defer Desktop.audio_close()
+    let delta = Vec.filled(10,0.0f32)
+    let frames = 0u64
+    let intervals: Vec<u64> = Vec.with_capacity(o.frames)
+    let presented = 0u64
+    let demo=AutoPlay { active: o.autoplay }
+    let hitch_ns=if o.cap==30 { 35000000u64 } else if o.cap==60 { 18500000u64 } else { 16666667u64 }
+    let prof=engine.profiler(256, hitch_ns)
+    let last = std.perf.now_ns()
+    loop {
+        let now = std.perf.now_ns()
+        for i in 0u64..10u64 { delta[i]=0.0 }
+        loop {
+            let key = Desktop.input(mut delta.view_of_mut())
+            if key<0 { return 1 }
+            if key==0 { break }
+            if key==13 || key==127 || key=='j' || key=='r' || key=='l' { demo.active=false }
+            if o.crossing && key!=' ' && key!='h' && key!='m' && key!='9' && key!=134 && key!=135 && key!='?' { demo.active=false }
+            if key=='m' {
+                enabled=!enabled
+                if enabled && !available { available=Desktop.audio_open()==0 }
+                continue
+            }
+            if key==133 { pinpoint(mut j,delta[8].to_f64(),delta[9].to_f64()); continue }
+            if key==132 { point_at_land(mut j,delta[8].to_f64(),delta[9].to_f64()); continue }
+            if j.rescue.active && (key=='k' || key=='l') {
+                checkpoint_key(mut j,key)
+                continue
+            }
+            if (key=='k' || key=='l') && j.passage.direction==0 && j.view==COAST && j.settings.open && !surface.moving(j.transit) {
+                file_command(mut j,key)
+                continue
+            }
+            if !command(mut j,key) { return 0 }
+        }
+        let t_stream = std.perf.now_ns()
+        if !stream_tick(mut j) || !prefetch(mut j) { std.sys.Stdio.eprintln("Island transfer failed"); return 1 }
+        let t_sim = std.perf.now_ns()
+        engine.record_stage(mut prof, engine.STAGE_STREAM, t_sim - t_stream)
+        if !drive(mut demo,mut j,now-last,delta) {
+            std.sys.Stdio.eprintln("Autoplay did not finish")
+            return 1
+        }
+        if !cross_edge(mut j) { std.sys.Stdio.eprintln("Could not cross the strait"); return 1 }
+        if j.rescue.map_dirty {
+            j.rescue.map_dirty=false
+            let _=refresh_trail_map(j)
+        }
+        engine.record_stage(mut prof, engine.STAGE_SIM, std.perf.now_ns() - t_sim)
+        j.rescue.autoplay=demo.active && o.game
+        j.islands.autopilot=demo.active && o.crossing
+        if j.rescue.cue!=0 {
+            if enabled && available { cue(mut sound,j.rescue.cue) }
+            j.rescue.cue=0
+        }
+        last=now
+        if available && !sound_tick(mut sound,j,enabled) {
+            Desktop.audio_close()
+            available=false
+            enabled=false
+        }
+        if !draw_timed(mut j,net,mut prof) { return 1 }
+        let frame_done = std.perf.now_ns()
+        if frames>0 { engine.end_frame(mut prof, frame_done - now, Desktop.gpu_time_ns()) }
+        frames+=1
+        if o.frames>0 {
+            // Includes the frame cap, event loop, audio and swap. Skip the
+            // first presentation, which includes startup and shader caching.
+            let end=frame_done
+            if frames>1 { intervals.push(end-presented) }
+            presented=end
+            if frames==o.frames {
+                let n=intervals.len()
+                if n>0 {
+                    let total=0u64
+                    for ns in intervals { total+=ns }
+                    intervals.sort()
+                    let rate=(n*10000000000+total/2)/(total+1)
+                    std.sys.Stdio.eprintln("Live | $frames frames | ${rate/10}.${rate%10} fps | ${intervals[(n*95+99)/100-1]} ns p95 | ${intervals[n-1]} ns max")
+                    if o.profile { std.sys.Stdio.eprintln(engine.format_profile("live", engine.summary(prof))) }
+                    if o.crossing {
+                        std.sys.Stdio.eprintln("Crossing | ${j.islands.crossings} transitions | world X ${world_x(j)} m | ${demo.frame} steps")
+                    }
+                    if j.rescue.active {
+                        std.sys.Stdio.eprintln("Mission | ${mission_id(j.rescue)} | ${j.rescue.count} cells | stage ${j.rescue.stage} of 4")
+                    }
+                }
+                return 0
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { Desktop, std.tasks.PoolTasks } {
+        // Resolve the player before parsing project-only display switches.
+        // A packaged executable always uses its own adjacent data directory.
+        let defaults=Options {}
+        if bin_dir() is .Some(bin) {
+            if (try std.sys.Fs.read_regular_bounded_nofollow("${bin}player.px",32)) is .Ok(marker) &&
+               (marker.to_str() ?? "")=="PARALLAX PLAYER 1\n" {
+                defaults.studio=3
+                defaults.project="${bin}../project"
+            }
+        }
+        let player=defaults.studio==3
+        let .Some(o)=parse_options(std.os.args(),move defaults) else {
+            std.sys.Stdio.eprintln("Invalid arguments.\n$HELP")
+            return 2
+        }
+        if player && !(o.mode is .Interactive) && !(o.mode is .Capture) && !(o.mode is .Help) { return 2 }
+        try { launch(move o)? } catch { std.sys.IoError { .. } => 1 }
+    }
+}

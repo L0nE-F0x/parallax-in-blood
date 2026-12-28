@@ -1,0 +1,26 @@
+namespace parallax
+
+// Session-scoped. Weather is sampled from simulation time so an offscreen
+// render, paused frame or interrupted flight never follows the wall clock.
+@derive(Copy)
+pub struct Weather {
+    strength:f32=0.0
+    safe:bool=false
+    village:bool=false
+    street:[f32;4]=[0.0f32;4]
+}
+
+priv fn setup_weather(mut j:Journey,p:Project,play:i32,o:Options) {
+    let amount=if o.weather>=0 { o.weather } else if play==3 { 100i32 } else { 0i32 }
+    j.weather=Weather { strength:amount.to_f32()/100.0,safe:o.safe_fx,village:play==3 }
+    if play!=3 { return }
+    let route=tempest_config(p.manifest,j.editor.scene) ?? return
+    let a=j.editor.scene.items[route.indices[0]]
+    let b=j.editor.scene.items[route.indices[4]]
+    j.weather.street=[a.x.to_f32(),a.z.to_f32()+7.0,b.x.to_f32(),b.z.to_f32()+7.0]
+}
+
+priv fn weather_strength(j:Journey) -> f32 {
+    if j.tempest.active { j.weather.strength*tempest_weather(j.tempest) }
+    else { j.weather.strength }
+}

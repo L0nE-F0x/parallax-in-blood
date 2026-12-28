@@ -1,0 +1,300 @@
+"""Test the packaged host from a separate working directory with no source tree."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import player
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import player
+
+ROOT = Path(__file__).resolve().parents[1]
+EXT = ".exe" if os.name == "nt" else ""
+HOST = ROOT / "bin" / ("parallax" + EXT)
+PX = [sys.executable, "-I", "-B", ROOT / "tools/px.py"]
+BUILD = [sys.executable, "-I", "-B", ROOT / "tools/player.py"]
+
+
+class Player(unittest.TestCase):
+    def invoke(self, *args, ok=True):
+        env = dict(os.environ, SDL_AUDIO_DRIVER="dummy")
+        if sys.platform.startswith("linux"):
+            env["SDL_VIDEODRIVER"] = "offscreen"
+        p = subprocess.run(args, cwd=self.work, env=env, capture_output=True, timeout=120, text=True)
+        self.assertEqual(p.returncode == 0, ok, p.stdout + p.stderr)
+        return p
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="player test ")
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name).resolve()
+        self.project = self.work / "source project"
+        self.out = self.work / "output"
+        self.invoke(*PX, "new", self.project, "--name", "gull", "--template", "harbor")
+
+    def test_relocated_player_matches_project_without_source_or_sdk(self):
+        before = self.work / "before.png"
+        after = self.work / "after.png"
+        (self.project / "models/private.glb").write_bytes(b"unused")
+        self.invoke(HOST, "--play-project", self.project, "--capture", before, "--size", "800x450")
+        self.invoke(*BUILD, self.project, "--out", self.out)
+        self.invoke(*BUILD, self.project, "--out", self.out, ok=False)
+        shutil.rmtree(self.project)
+        moved = self.out.rename(self.work / "Moved player")
+        self.assertEqual(len(list((moved / "project").rglob("*.glb"))), 2)
+        self.assertFalse(list(moved.rglob("*.blood")))
+        self.assertFalse(list(moved.rglob("private.glb")))
+        binary = moved / "bin" / ("gull" + EXT)
+        self.invoke(binary, "--capture", after, "--size", "800x450")
+        self.assertTrue(before.read_bytes() == after.read_bytes(), "Player changed pixels after relocation")
+        report = self.invoke(binary, "--frames", "4", "--mute", "--profile")
+        self.assertIn("Profile studio", report.stderr)
+
+        self.invoke(*BUILD, "--verify", moved)
+        inventory = json.loads((moved / "REVIEW.json").read_bytes())
+        self.assertEqual(inventory["model_rights_review_required"],
+                         ["project/models/lighthouse.glb", "project/models/lookout.glb"])
+        self.assertNotIn(str(self.work), json.dumps(inventory))
+        extra = moved / "extra.txt"
+        extra.write_text("unexpected")
+        self.invoke(*BUILD, "--verify", moved, ok=False)
+        extra.unlink()
+        shader = moved / "shaders/history.frag"
+        shader.unlink()
+        fallback = self.invoke(binary, "--capture", after, "--size", "800x450", "--look", "cinematic",
+                               "--quality", "high")
+        self.assertIn("History unavailable", fallback.stderr)
+        shader.write_bytes((ROOT / "shaders/history.frag").read_bytes()[::-1])
+        self.invoke(*BUILD, "--verify", moved, ok=False)
+        (moved / "FONT_LICENSE.txt").unlink()
+        self.invoke(*BUILD, "--verify", moved, ok=False)
+
+    def test_cinematic_resolve_repeats_and_respects_quality(self):
+        def capture(quality, temporal, mist):
+            path = self.work / "result.png"
+            result = self.invoke(HOST, "--play-project", self.project, "--quality", quality,
+                                 "--temporal", temporal, "--mist", str(mist), "--shot", "hero",
+                                 "--size", "800x450", "--look", "cinematic", "--capture", path)
+            return path.read_bytes(), result.stderr
+        unfiltered, _ = capture("high", "off", 0)
+        temporal, info = capture("high", "on", 0)
+        if "temporal 8-phase" in info:
+            self.assertTrue(unfiltered != temporal, "Viewport accumulation had no effect")
+        else:
+            self.assertTrue(temporal == unfiltered, "Unavailable jitter must retain the original filter")
+        mist, info = capture("high", "on", 35)
+        self.assertIn("mist 35 | history 5760000 bytes", info)
+        self.assertTrue(mist != temporal, "Volume pass had no effect")
+        self.assertTrue(mist == capture("high", "on", 35)[0], "Changing fixed-camera capture")
+        self.assertTrue(capture("low", "on", 100)[0] == capture("low", "off", 0)[0])
+        with patch.dict(os.environ, PARALLAX_GL41="1"):
+            _, info = capture("high", "on", 35)
+            self.assertIn("4.1 compat", info)
+            self.assertIn("history 5760000 bytes", info)
+
+    def test_tempest_roles_flash_control_and_relocated_player(self):
+        coast = self.work / "tempest"
+        self.invoke(*PX, "new", coast, "--template", "tempest")
+        meta = coast / "parallax.json"
+        doc = json.loads(meta.read_bytes())
+        spec = doc["tempest"]
+        self.assertEqual(doc["world"], "rime")
+        self.assertEqual(doc["model"], "models/beacon.glb")
+        self.assertFalse((coast / "models/lighthouse.glb").exists())
+        self.assertEqual(len(list((coast / "models").glob("*.glb"))), 6)
+        for change in ({"bench": 2}, {"keeper": False}, {"glass": 0}, {"beacon": 99}, {"coil": -1}):
+            meta.write_text(json.dumps({**doc, "tempest": {**spec, **change}}))
+            self.invoke(*BUILD, coast, "--out", self.out, ok=False)
+            self.assertFalse(self.out.exists())
+        meta.write_text(json.dumps(doc))
+        (coast / ".mcp-team.json").write_text("private proposal")
+        self.invoke(HOST, "--play-project", coast, "--weather", "101", ok=False)
+        self.invoke(HOST, "--salvage-replay", coast, ok=False)
+        self.invoke(*BUILD, coast, "--out", self.out)
+        self.invoke(*BUILD, self.out, "--verify")
+        self.assertEqual(json.loads((self.out / "project/parallax.json").read_bytes())["tempest"], spec)
+        self.assertFalse(list(self.out.rglob(".mcp-team.json")))
+        self.assertIn("--safe-fx", (self.out / "PLAY.txt").read_text())
+        packaged = self.out / "bin" / ("tempest" + EXT)
+
+        def shot(name, *args):
+            path = self.work / (name + ".png")
+            self.invoke(*args, "--shot", "wide", "--focus-id", "3", "--size", "800x450",
+                        "--time", "2", "--capture", path)
+            return path.read_bytes()
+
+        live = [HOST, "--play-project", coast]
+        safe = shot("safe", *live, "--weather", "100", "--safe-fx")
+        self.assertFalse(safe == shot("lightning", *live))
+        self.assertFalse(safe == shot("clear", *live, "--weather", "0"))
+        shutil.rmtree(coast)
+        self.assertTrue(safe == shot("export", packaged, "--safe-fx"))
+
+    def test_salvage_component_and_runtime_are_bounded(self):
+        yard = self.work / "yard"
+        self.invoke(*PX, "new", yard, "--template", "blank", "--mass", "2", ok=False)
+        self.invoke(*PX, "new", yard, "--template", "salvage", "--mass", "6", ok=False)
+        self.assertFalse(yard.exists())
+        self.invoke(*PX, "new", yard, "--template", "salvage", "--mass", "5")
+        meta = yard / "parallax.json"
+        doc = json.loads(meta.read_bytes())
+        spec = doc["salvage"]
+        self.assertEqual(spec["mass"], 5)
+        for change in ({"pods": []}, {"pods": [1]}, {"pods": [2, 2]}, {"pods": [99]},
+                       {"mass": True}, {"mass": 0}, {"mass": 6}, {"other": "/private/path"}):
+            meta.write_text(json.dumps({**doc, "salvage": {**spec, **change}}))
+            self.invoke(*BUILD, yard, "--out", self.out, ok=False)
+            self.assertFalse(self.out.exists())
+        meta.write_text(json.dumps(doc))
+        self.invoke(HOST, "--circuit-replay", yard, ok=False)
+        self.invoke(*BUILD, yard, "--out", self.out)
+        self.assertEqual(json.loads((self.out / "project/parallax.json").read_bytes())["salvage"], spec)
+        self.assertIn("E brakes", (self.out / "PLAY.txt").read_text())
+        self.invoke(*BUILD, self.out, "--verify")
+
+    def test_invalid_scene_pin_and_paths_never_publish(self):
+        meta = self.project / "parallax.json"
+        doc = json.loads(meta.read_text())
+        for key, value in (("scene", "../escape.pxs"), ("engine_version", "99.0.0"), ("model", "/tmp/missing.glb")):
+            meta.write_text(json.dumps({**doc, key: value}))
+            self.invoke(*BUILD, self.project, "--out", self.out, ok=False)
+            self.assertFalse(self.out.exists())
+        meta.write_text(json.dumps(doc))
+        (self.project / doc["scene"]).write_text("PARALLAX 3\ntruncated\n")
+        self.invoke(*BUILD, self.project, "--out", self.out, ok=False)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(list(self.work.glob(".player-*")))
+
+    def test_full_scene_and_final_asset_render_export_and_reject_overflow(self):
+        meta = self.project / "parallax.json"
+        doc = json.loads(meta.read_bytes())
+        # Import six more files under distinct project-relative names. Use a
+        # single large lighthouse at the end and small lookouts on dry Aster
+        # sites so the test exercises all eight batches at modest GPU cost.
+        source = self.project / doc["second"]
+        doc["asset7"] = doc["model"]
+        for slot in (0, 2, 3, 4, 5, 6):
+            relative = f"models/lookout {slot}.glb"
+            shutil.copyfile(source, self.project / relative)
+            doc["model" if slot == 0 else f"asset{slot}"] = relative
+        scene = self.project / doc["scene"]
+        header = "PARALLAX 4\n0 3 8 2147483647" + " -1" * 14 + " 2 0\n"
+        rows = "".join(f"{-291 + i % 16 * 4} {1186 + i // 16 * 4} 2 45 {i % 7} {i + 1}\n"
+                       for i in range(127))
+        rows += "-218 1202 20 0 7 2147483646\n"
+        meta.write_text(json.dumps(doc))
+        scene.write_text(header + rows)
+        image = self.work / "last.png"
+        focus = [HOST, "--play-project", self.project, "--size", "800x450", "--capture", image,
+                 "--focus-id", "2147483646"]
+        self.invoke(*focus)
+        original = image.read_bytes()
+        scene.write_text(header.replace(" 2 0\n", " 2 10\n") + rows)
+        self.invoke(*focus)
+        self.assertTrue(image.read_bytes() != original, "Slot H metallic override did not affect pixels")
+        scene.write_text(header + rows)
+        self.invoke(*BUILD, self.project, "--out", self.out)
+        published = self.out / "project"
+        self.assertEqual(len(list(published.rglob("*.glb"))), 8)
+        self.assertEqual((published / doc["scene"]).read_bytes(), scene.read_bytes())
+        self.assertEqual(json.loads((published / "parallax.json").read_bytes())["asset7"], doc["asset7"])
+        for extra, contents in [
+            ({"asset8": doc["second"]}, header + rows),
+            ({}, header + rows + "-218 1202 2 0 0 128\n"),
+            ({}, header + rows.replace("20 0 7", "20 0 8")),
+        ]:
+            meta.write_text(json.dumps({**doc, **extra}))
+            scene.write_text(contents)
+            image.unlink(missing_ok=True)
+            self.invoke(*focus, ok=False)
+            self.assertFalse(image.exists())
+            rejected = self.work / "rejected"
+            self.invoke(*BUILD, self.project, "--out", rejected, ok=False)
+            self.assertFalse(rejected.exists())
+        meta.write_text(json.dumps(doc))
+        scene.write_text(header + rows)
+        (self.project / doc["asset7"]).write_bytes(b"not a valid GLB")
+        self.assertIn("project model", self.invoke(*focus, ok=False).stderr)
+        self.assertFalse(list(self.work.glob(".player-*")))
+
+    def test_display_name_and_authoring_extensions(self):
+        meta = self.project / "parallax.json"
+        doc = json.loads(meta.read_text())
+        doc.update(project="North Sea", authoring={"cache": "editor-only"})
+        meta.write_text(json.dumps(doc))
+        self.invoke(*BUILD, self.project, "--out", self.out)
+        self.assertTrue((self.out / "bin" / ("scene_player" + EXT)).is_file())
+        published = json.loads((self.out / "project/parallax.json").read_text())
+        self.assertEqual(published["project"], "North Sea")
+        self.assertNotIn("authoring", published)
+        self.assertEqual(json.loads(meta.read_text()), doc)
+
+    def test_source_change_during_gpu_check_cancels_publication(self):
+        for relative in ("scene.pxs", "parallax.json", "models/lookout.glb"):
+            source = self.project / relative
+            original = source.read_bytes()
+            before = source.stat()
+
+            def change(*args, **kwargs):
+                # Same length and restored mtime, including in-place model edits.
+                source.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+            with self.subTest(resource=relative), patch.object(player.subprocess, "run", side_effect=change):
+                with self.assertRaisesRegex(ValueError, "changed during export"):
+                    player.export(self.project, self.out)
+                self.assertFalse(self.out.exists())
+                self.assertFalse(list(self.work.glob(".player-*")))
+            source.write_bytes(original)
+
+    def test_output_race_preserves_competing_empty_directory(self):
+        def competing_build(*args, **kwargs):
+            self.out.mkdir()
+
+        with patch.object(player.subprocess, "run", side_effect=competing_build):
+            with self.assertRaises(FileExistsError):
+                player.export(self.project, self.out)
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertFalse(list(self.work.glob(".player-*")))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory locks")
+    def test_cooperating_writer_only_runs_outside_snapshot_and_publish(self):
+        run = subprocess.run
+        source = player.read_source
+        phases = []
+        writer = """
+import os, fcntl, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("blocked")
+else:
+    print("acquired")
+"""
+        def check_writer():
+            probe = run([sys.executable, "-I", "-B", "-c", writer, self.project],
+                        capture_output=True, text=True, check=True, timeout=10)
+            phases.append(probe.stdout.strip())
+
+        def watched_read(root, relative, *args, **kwargs):
+            if relative == "parallax.json":
+                check_writer()
+            return source(root, relative, *args, **kwargs)
+
+        with patch.object(player, "read_source", side_effect=watched_read), \
+             patch.object(player.subprocess, "run", side_effect=lambda *a, **k: check_writer()):
+            binary = player.export(self.project)
+        self.assertTrue(binary.is_file())
+        self.assertEqual(phases, ["blocked", "acquired", "blocked"])
+
+
+if __name__ == "__main__":
+    unittest.main()

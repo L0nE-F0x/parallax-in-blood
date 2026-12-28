@@ -1,0 +1,536 @@
+namespace parallax
+
+priv const PROJECT_SCENE_BYTES: u64 = 16384
+priv const MAX_PLACEMENTS: u64 = 128
+priv const MAX_SLOTS: i32 = 8
+priv const ID_LIMIT: i32 = 2147483647
+
+// Metres and degrees. The layout is independent of the model used to render it.
+@derive(Copy, Eq)
+pub struct Placement {
+    x: i32 = -218
+    z: i32 = 1202
+    height: i32 = 30
+    yaw: i32 = 0
+    slot: i32 = 0
+    id: i32 = 1
+}
+
+pub struct Layout {
+    items: [Placement;128] = [Placement {};128]
+    count: u64 = 1
+    selected: u64 = 0
+    next_id: i32 = 2
+    // Per-slot overrides in tenths. -1 uses the GLB's material.
+    roughness: [i32;8] = [-1;8]
+    metallic: [i32;8] = [-1;8]
+}
+
+// Selection is restored with a history step, but is not part of a saved file.
+pub struct EditState {
+    scene: Layout
+    exposure: i32
+    sun: i32
+    cover: i32
+}
+
+pub struct Editor {
+    scene: Layout = Layout {}
+    undo: Vec<EditState> = []
+    redo: Vec<EditState> = []
+    project: bool = false
+    slots: i32 = 2
+    status: i32 = 0
+    radii: [f64;8] = [0.393,0.48,0.48,0.48,0.48,0.48,0.48,0.48]
+    half_x: [f64;8] = [0.0;8]
+    half_z: [f64;8] = [0.0;8]
+    revision: i32 = 0
+}
+
+// The legacy two-model mask is only defined for the 16-placement demo.
+pub fn model_mask(scene: Layout) -> i32 {
+    if scene.count>16 { return 0 }
+    let bits=0i32
+    for i in 0u64..scene.count {
+        let slot=scene.items[scene.count-1-i].slot
+        if slot<0 || slot>1 { return 0 }
+        bits=bits*2+slot
+    }
+    bits
+}
+
+pub fn encode_layout(scene: Layout, s: Settings) -> str {
+    let custom=scene.roughness[0]>=0 || scene.metallic[0]>=0 ||
+               scene.roughness[1]>=0 || scene.metallic[1]>=0
+    let mixed=custom || model_mask(scene)!=0
+    let version=if custom { 3i32 } else if mixed { 2i32 } else { 1i32 }
+    let out="PARALLAX $version\n${s.exposure} ${s.sun} ${s.cover}"
+    if custom {
+        for slot in 0u64..2u64 { out.push(" ${scene.roughness[slot]} ${scene.metallic[slot]}") }
+    }
+    out.push("\n")
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        out.push("${p.x} ${p.z} ${p.height} ${p.yaw}")
+        if mixed { out.push(" ${p.slot}") }
+        out.push("\n")
+    }
+    out
+}
+
+// Unlike demo layouts, every project save records stable IDs, even for
+// a single object with inherited materials. Deletion never renumbers peers.
+priv fn encode_project_scene(scene:Layout,s:Settings) -> str {
+    let out="PARALLAX 4\n${s.exposure} ${s.sun} ${s.cover} ${scene.next_id}"
+    for slot in 0u64..MAX_SLOTS.to_u64() {
+        out.push(" ${scene.roughness[slot]} ${scene.metallic[slot]}")
+    }
+    out.push("\n")
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        out.push("${p.x} ${p.z} ${p.height} ${p.yaw} ${p.slot} ${p.id}\n")
+    }
+    out
+}
+
+priv fn number(text: str, low: i32, high: i32) -> Option<i32> {
+    let n=std.num.parse_i64(text) ?? return .None
+    if n<low.to_i64() || n>high.to_i64() { return .None }
+    .Some(n.to_i32())
+}
+
+// Commit only after validating the complete file. Never partially apply a save.
+pub fn decode_layout(text: str, mut scene: Layout, mut s: Settings) -> bool {
+    parse_layout(text,mut scene,mut s,false)
+}
+
+priv fn parse_layout(text: str, mut scene: Layout, mut s: Settings, project: bool) -> bool {
+    if text.len()>PROJECT_SCENE_BYTES || (!project && text.len()>4096) { return false }
+    let rows=text.trim().lines()
+    if rows.len()<2 || rows.len()>MAX_PLACEMENTS+2 { return false }
+    let stable=project && rows[0]=="PARALLAX 4"
+    if !stable && rows.len()>18 { return false }
+    let custom=project && rows[0]=="PARALLAX 3"
+    if rows[0]!="PARALLAX 1" && rows[0]!="PARALLAX 2" && !custom && !stable { return false }
+    if rows.len()==2 && (!project || rows[0]=="PARALLAX 2") { return false }
+    let parts=rows[1].split(" ")
+    let offset=if stable { 4u64 } else { 3u64 }
+    let materials=if stable { MAX_SLOTS.to_u64() } else if custom { 2u64 } else { 0u64 }
+    if parts.len()!=offset+materials*2 { return false }
+    let exposure=number(parts[0],-20,20) ?? return false
+    let sun=number(parts[1],0,10) ?? return false
+    let cover=number(parts[2],0,10) ?? return false
+    let next=Layout { count: rows.len()-2 }
+    next.next_id=if stable { number(parts[3],1,ID_LIMIT) ?? return false } else { next.count.to_i32()+1 }
+    for slot in 0u64..materials {
+        next.roughness[slot]=number(parts[offset+slot*2],-1,10) ?? return false
+        next.metallic[slot]=number(parts[offset+slot*2+1],-1,10) ?? return false
+    }
+    let mixed=stable || custom || rows[0]=="PARALLAX 2"
+    let cols=if stable { 6u64 } else if mixed { 5u64 } else { 4u64 }
+    let max_slot=if stable { MAX_SLOTS-1 } else { 1i32 }
+    let ids:Set<i32> = []
+    for i in 0u64..next.count {
+        let fields=rows[2+i].split(" ")
+        if fields.len()!=cols { return false }
+        let slot=if mixed { number(fields[4],0,max_slot) ?? return false } else { 0i32 }
+        let id=if stable { number(fields[5],1,next.next_id-1) ?? return false } else { i.to_i32()+1 }
+        if ids.contains(id) { return false }
+        ids.insert(id)
+        next.items[i]=Placement {
+            slot,id,
+            x: number(fields[0],-1850,1850) ?? return false,
+            z: number(fields[1],-1850,1850) ?? return false,
+            height: number(fields[2],1,100) ?? return false,
+            yaw: number(fields[3],0,359) ?? return false,
+        }
+    }
+    scene=move next
+    s.exposure=exposure
+    s.sun=sun
+    s.cover=cover
+    true
+}
+
+priv fn base(p: Placement, h: Vec<f32>) -> f64 {
+    surface.height(h,p.x.to_f64(),p.z.to_f64())-p.height.to_f64()*0.042
+}
+
+pub fn attach_props(mut j: Journey) {
+    surface.clear_obstacles(mut j.pilot)
+    for i in 0u64..j.editor.scene.count {
+        let p=j.editor.scene.items[i]
+        let scale=p.height.to_f64()
+        let slot=p.slot.to_u64()
+        let x=p.x.to_f64()
+        let z=p.z.to_f64()
+        let top=base(p,j.heights)+scale
+        if j.editor.half_x[slot]>0.0 && j.editor.half_z[slot]>0.0 {
+            surface.box_obstacle(mut j.pilot,x,z,j.editor.half_x[slot]*scale,j.editor.half_z[slot]*scale,p.yaw.to_f64()*std.f64.PI/180.0,top)
+        } else { surface.obstacle(mut j.pilot,x,z,j.editor.radii[slot]*scale,top) }
+    }
+    surface.sync_crates(mut j.debris,j.pilot)
+}
+
+pub fn prop_frame(j: Journey) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((j.editor.scene.count+1)*16)
+    shadow_projection(mut out,j.editor.scene,j.heights,j.settings.sun)
+    for i in 0u64..j.editor.scene.count {
+        let p=j.editor.scene.items[i]
+        let m=engine.trs_y(p.x.to_f32(),base(p,j.heights).to_f32(),p.z.to_f32(),p.yaw.to_f64()*std.f64.PI/180.0,p.height.to_f32())
+        for v in m { out.push(v) }
+    }
+    out
+}
+
+pub fn focus_prop(mut j: Journey) {
+    let p=j.editor.scene.items[j.editor.scene.selected]
+    let height=p.height.to_f64()
+    j.pilot=surface.start(j.heights)
+    j.transit=surface.idle()
+    let r=height*std.num.max(2.15,2.6*j.editor.radii[p.slot.to_u64()])
+    let yaw= -2.20
+    j.pilot.x=p.x.to_f64()-r*yaw.sin()
+    j.pilot.z=p.z.to_f64()+r*yaw.cos()
+    let floor=std.num.max(0.0,surface.height(j.heights,j.pilot.x,j.pilot.z))
+    let target=base(p,j.heights)+height*0.48
+    j.pilot.y=std.num.max(floor+2.0,target+height*0.12)
+    j.pilot.yaw=yaw
+    j.pilot.pitch=std.f64.atan2(target-j.pilot.y,r)
+    attach_props(mut j)
+}
+
+priv fn edit_state(j: Journey) -> EditState {
+    EditState { scene:j.editor.scene.clone(), exposure:j.settings.exposure, sun:j.settings.sun, cover:j.settings.cover }
+}
+
+priv fn push_edit(mut history:Vec<EditState>,move state:EditState) {
+    if history.len()==64 { history=history.slice(1,64) }
+    history.push(move state)
+}
+
+priv fn remember_scene(mut j: Journey) {
+    let before=edit_state(j)
+    push_edit(mut j.editor.undo,move before)
+    j.editor.redo.clear()
+}
+
+priv fn restore_edit(mut j: Journey, move state: EditState) {
+    if j.editor.project {
+        // Undo can restore a deleted object, but a branch after undo must
+        // never reuse the identity of an abandoned edit.
+        state.scene.next_id=std.num.max(state.scene.next_id,j.editor.scene.next_id)
+        j.settings.exposure=state.exposure
+        j.settings.sun=state.sun
+        j.settings.cover=state.cover
+    }
+    apply_edit(mut j,move state.scene)
+}
+
+priv fn apply_edit(mut j: Journey, move scene: Layout) {
+    j.editor.scene=move scene
+    j.editor.revision+=1
+    j.editor.status=1
+    attach_props(mut j)
+}
+
+priv fn space_available(mut editor:Editor) -> bool {
+    let limit=if editor.project { MAX_PLACEMENTS } else { 16u64 }
+    if editor.scene.count>=limit { editor.status=5; return false }
+    if editor.scene.next_id>=ID_LIMIT { editor.status=8; return false }
+    true
+}
+
+priv fn set_placement(mut j: Journey, p: Placement, duplicate: bool) -> bool {
+    let scene=j.editor.scene.clone()
+    if p.slot<0 || p.slot>=j.editor.slots || p.slot>=MAX_SLOTS ||
+       p.x< -1850 || p.x>1850 || p.z< -1850 || p.z>1850 ||
+       surface.height(j.heights,p.x.to_f64(),p.z.to_f64())<0.5 {
+        j.editor.status=4
+        return false
+    }
+    let placed=p
+    if duplicate {
+        if !space_available(mut j.editor) { return false }
+        placed.id=scene.next_id
+        scene.next_id+=1
+        scene.selected=scene.count
+        scene.count+=1
+    }
+    if !duplicate && scene.items[scene.selected]==p { return true }
+    remember_scene(mut j)
+    scene.items[scene.selected]=placed
+    apply_edit(mut j,move scene)
+    true
+}
+
+// Viewport coordinates span [-aspect, aspect] horizontally, [-1,1] vertically.
+priv fn pointer_direction(p:surface.Pilot, screen_x:f64, screen_y:f64) -> (f64,f64,f64) {
+    let yaw=p.yaw.sin_cos()
+    let pitch=p.pitch.sin_cos()
+    let dx=(screen_x*yaw.1-screen_y*pitch.0*yaw.0)*0.59+yaw.0*pitch.1
+    let dy=screen_y*pitch.1*0.59+pitch.0
+    let dz=(screen_x*yaw.0+screen_y*pitch.0*yaw.1)*0.59-yaw.1*pitch.1
+    (dx,dy,dz)
+}
+
+// Right-click moves the selected object to the first visible patch of land.
+pub fn point_at_land(mut j: Journey, screen_x: f64, screen_y: f64) {
+    if j.view!=COAST || !j.settings.open || surface.moving(j.transit) || j.passage.direction!=0 || j.editor.scene.count==0 { return }
+    let (dx,dy,dz)=pointer_direction(j.pilot,screen_x,screen_y)
+    let p=j.pilot.clone()
+    if surface.raycast_terrain_accel(j.terrain,j.heights,p.x,p.y,p.z,dx,dy,dz,3000.0) is .Some(hit) {
+        let prop=j.editor.scene.items[j.editor.scene.selected]
+        prop.x=hit.x.round().to_i32()
+        prop.z=hit.z.round().to_i32()
+        let _=set_placement(mut j,prop,false)
+        return
+    }
+    j.editor.status=4
+}
+
+priv fn edit_key(mut j: Journey, key: i32) -> bool {
+    if j.view!=COAST || !j.settings.open || surface.moving(j.transit) { return false }
+    let scene=j.editor.scene.clone()
+    let p=scene.items[scene.selected]
+    if key==9 && scene.count!=0 {
+        scene.selected=(scene.selected+1)%scene.count
+        j.editor.scene=move scene
+        j.editor.revision+=1
+        return true
+    }
+    if key=='z' {
+        let previous=j.editor.undo.pop() ?? return true
+        let before=edit_state(j)
+        push_edit(mut j.editor.redo,move before)
+        restore_edit(mut j,move previous)
+        return true
+    }
+    if key==142 {
+        let next=j.editor.redo.pop() ?? return true
+        let before=edit_state(j)
+        push_edit(mut j.editor.undo,move before)
+        restore_edit(mut j,move next)
+        return true
+    }
+    if scene.count==0 {
+        if key=='n' { return project_add(mut j,0) }
+        return false
+    }
+    if j.editor.project && key>=240 && key<=243 {
+        let slot=p.slot.to_u64()
+        let previous=if key<242 { scene.roughness[slot] } else { scene.metallic[slot] }
+        let step=if key%2==0 { -1i32 } else { 1i32 }
+        let next=std.num.clamp(previous+step,-1i32,10i32)
+        if previous==next { return true }
+        remember_scene(mut j)
+        if key<242 { j.editor.scene.roughness[slot]=next }
+        else { j.editor.scene.metallic[slot]=next }
+        j.editor.revision+=1
+        j.editor.status=1
+        return true
+    }
+    if key=='x' {
+        if scene.count==1 && !j.editor.project { j.editor.status=6; return true }
+        remember_scene(mut j)
+        scene.count-=1
+        for i in scene.selected..scene.count { scene.items[i]=scene.items[i+1] }
+        scene.items[scene.count]=Placement {}
+        if scene.count==0 { scene.selected=0; j.lantern=false }
+        else { scene.selected=std.num.min(scene.selected,scene.count-1) }
+        apply_edit(mut j,move scene)
+        return true
+    }
+    if key=='t' { p.slot=(p.slot+1)%j.editor.slots }
+    else if key=='1' { p.yaw=(p.yaw+345)%360 }
+    else if key=='2' { p.yaw=(p.yaw+15)%360 }
+    else if key==140 { p.yaw=(p.yaw+315)%360 }
+    else if key==141 { p.yaw=(p.yaw+45)%360 }
+    else if key=='3' { p.height=std.num.max(1i32,p.height-1) }
+    else if key=='4' { p.height=std.num.min(100i32,p.height+1) }
+    else if key==128 { p.x-=1 }
+    else if key==129 { p.x+=1 }
+    else if key==130 { p.z-=1 }
+    else if key==131 { p.z+=1 }
+    else if key==136 { p.x-=5 }
+    else if key==137 { p.x+=5 }
+    else if key==138 { p.z-=5 }
+    else if key==139 { p.z+=5 }
+    else if key=='n' {
+        if j.editor.project { let _=place_near_selection(mut j,p); return true }
+        p.x-=p.height
+    }
+    else { return false }
+    let _=set_placement(mut j,p,key=='n')
+    true
+}
+
+priv fn bin_dir() -> Option<str> needs { Desktop } {
+    let dir=Vec.filled(4096,0u8)
+    let len=Desktop.root(mut dir.view_of_mut())
+    if len<=0 { return .None }
+    .Some(std.text.from_utf8(dir.slice(0,len.to_u64())) ?? return .None)
+}
+
+priv fn read_layout(mut j: Journey, path: str) -> bool needs { std.sys.Fs } {
+    let raw=std.sys.Fs.read_regular_bounded(path,4096) ?? return false
+    let text=raw.to_str() ?? return false
+    install_layout(mut j,text,false)
+}
+
+priv fn validated_layout(j: Journey,text: str,project:bool,slots:i32) -> Option<(Layout,Settings)> {
+    if slots<2 || slots>MAX_SLOTS { return .None }
+    let scene=Layout {}
+    let settings=j.settings
+    let valid=if project { parse_layout(text,mut scene,mut settings,true) }
+              else { decode_layout(text,mut scene,mut settings) }
+    if !valid { return .None }
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        if p.slot>=slots || surface.height(j.heights,p.x.to_f64(),p.z.to_f64())<0.5 { return .None }
+    }
+    .Some((move scene,settings))
+}
+
+priv fn install_layout(mut j: Journey,text: str,project:bool) -> bool {
+    let (scene,settings)=validated_layout(j,text,project,j.editor.slots) ?? return false
+    j.settings=settings
+    j.editor.scene=move scene
+    j.editor.undo.clear()
+    j.editor.redo.clear()
+    j.editor.revision+=1
+    attach_props(mut j)
+    true
+}
+
+priv fn write_layout(j: Journey, path: str) -> bool needs { std.sys.Fs } {
+    write_atomic(path,encode_layout(j.editor.scene,j.settings))
+}
+
+priv fn write_atomic(path: str, data: str) -> bool needs { std.sys.Fs } {
+    let tmp="$path.${std.perf.now_ns()}.tmp"
+    std.sys.write_text(tmp,data) ?? return false
+    std.sys.Fs.rename(tmp,path) ?? {
+        std.sys.Fs.remove_tree(tmp) ?? return false
+        return false
+    }
+    true
+}
+
+priv fn file_command(mut j: Journey, key: i32) needs { Desktop, std.sys.Fs, std.sys.Stdio } {
+    if j.editor.project { return }
+    j.editor.status=7
+    let dir=bin_dir() ?? return
+    let slot=["coast","rime","ember"][j.islands.stream.active.to_u64()]
+    let path="${dir}$slot.pxs"
+    if key=='k' {
+        if write_layout(j,path) { j.editor.status=2 }
+    } else if read_layout(mut j,path) { j.editor.status=3 }
+    if j.editor.status==7 { std.sys.Stdio.eprintln("Could not save or open $path") }
+}
+
+priv fn load_slot(mut j: Journey, slot: u64, path: str) -> bool needs { std.sys.Fs, Desktop, std.sys.Stdio } {
+    let bytes=std.sys.Fs.read_regular_bounded(path,134217728) ?? return false
+    let .Some(m)=assets.decode(bytes.view_of()) else {
+        std.sys.Stdio.eprintln("Unsupported GLB. Use tools/prepare_glb.py for compressed Tripo files.")
+        return false
+    }
+    upload_slot(mut j.editor,slot,m)
+}
+
+priv fn upload_slot(mut editor:Editor,slot:u64,m:assets.Model) -> bool needs { Desktop } {
+    if slot>=MAX_SLOTS.to_u64() || Desktop.prop(slot.to_i32(),m.radius,m.vertices.view_of(),m.indices.view_of(),m.albedo.view_of(),m.normal.view_of(),m.orm.view_of(),m.emissive.view_of(),m.factors.view_of())!=0 { return false }
+    editor.radii[slot]=m.radius.to_f64()
+    editor.half_x[slot]=0.0
+    editor.half_z[slot]=0.0
+    for i in 0u64..m.vertices.len()/8 {
+        editor.half_x[slot]=std.num.max(editor.half_x[slot],m.vertices[i*8].to_f64().abs())
+        editor.half_z[slot]=std.num.max(editor.half_z[slot],m.vertices[i*8+2].to_f64().abs())
+    }
+    true
+}
+
+priv fn refresh_trail_map(j: Journey) -> bool needs { Desktop } {
+    if j.path.is_empty() { return true }
+    let points: Vec<f32> = []
+    let (ax,az)=surface.trail_position(j.path,0.0)
+    points.push(ax.to_f32())
+    points.push(az.to_f32())
+    for segment in j.path {
+        let (x,z)=surface.patrol_position(segment,surface.patrol_duration(segment))
+        points.push(x.to_f32())
+        points.push(z.to_f32())
+    }
+    Desktop.trail_map(j.heights.view_of(),points.view_of())==0
+}
+
+priv fn load_world(mut j: Journey, o: Options) -> bool needs { std.sys.Fs, Desktop, std.sys.Stdio } {
+    let dir=bin_dir() ?? return false
+    let path=if o.model.is_empty() { "${dir}../models/lighthouse.glb" } else { o.model.clone() }
+    let other=if o.storm { "${dir}../models/rowboat.glb" }
+        else if o.second.is_empty() { "${dir}../models/lookout.glb" } else { o.second.clone() }
+    if !load_slot(mut j,0,path) { return false }
+    if !o.layout.is_empty() && !read_layout(mut j,o.layout) { return false }
+    if (o.mode is .Interactive) || !o.second.is_empty() || model_mask(j.editor.scene)!=0 || o.game {
+        if !load_slot(mut j,1,other) { return false }
+    }
+    if o.game {
+        j.rescue.storm=o.storm
+        j.rescue.icebound=o.icebound
+        start_rescue(mut j)
+        if o.icebound && j.path.is_empty() {
+            std.sys.Stdio.eprintln("Pip could not find a safe crossing on Rime Sound.")
+            return false
+        }
+        if o.icebound && !refresh_trail_map(j) { return false }
+    }
+    attach_props(mut j)
+    if o.focus { focus_prop(mut j) }
+    if o.robot { watch_walker(mut j) }
+    if o.descent {
+        j.passage=Passage { elapsed: 0.0, direction: 1 }
+        advance_passage(mut j,o.time.to_f64())
+    }
+    if o.walk { j.pilot.yaw= -0.64; j.pilot.pitch=0.10 }
+    true
+}
+
+// Orthographic light camera shared by every receiver. Center the depth map
+// on authored geometry, independent of the player's movement.
+priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, heights: Vec<f32>, sun: i32) {
+    let a=0.247
+    let u0=sun.to_f64()*0.1
+    let b=0.025+0.30*u0+1.40*u0*u0*u0
+    let r=(1.0+a*a).sqrt()
+    let d=(1.0+a*a+b*b).sqrt()
+    let x=0.0
+    let y=0.0
+    let z=0.0
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        x+=p.x.to_f64()
+        y+=base(p,heights)+0.5*p.height.to_f64()
+        z+=p.z.to_f64()
+    }
+    let divisor=std.num.max(1u64,scene.count).to_f64()
+    x/=divisor
+    y/=divisor
+    z/=divisor
+    let span=10.0
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        let dx=p.x.to_f64()-x
+        let dy=base(p,heights)-y
+        let dz=p.z.to_f64()-z
+        span=std.num.max(span,(dx*dx+dy*dy+dz*dz).sqrt()+p.height.to_f64()*1.5)
+    }
+    let near=span*6.0
+    let u=[1.0/(r*span),0.0,a/(r*span)]
+    let v=[-a*b/(r*d*span),r/(d*span),b/(r*d*span)]
+    let w=[-a/(d*near),-b/(d*near),1.0/(d*near)]
+    for k in 0u64..3u64 {
+        for c in [u[k],v[k],w[k],0.0] { out.push(c.to_f32()) }
+    }
+    for axis in [u,v,w] { out.push((-(x*axis[0]+y*axis[1]+z*axis[2])).to_f32()) }
+    out.push(1.0f32)
+}

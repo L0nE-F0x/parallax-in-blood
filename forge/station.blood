@@ -1,0 +1,282 @@
+namespace forge
+
+// Coastal Research Station & Boathouse: a second procedural building family
+// sharing Forge's beam, quad and PNG texture atlas builders, exported as a
+// two-node parent-child GLB 2.0 (main pier/hall root + rotated dock crane).
+priv const DECK_Y: f64 = 1.45
+priv const WALL_H: f64 = 3.15
+priv const RIDGE_H: f64 = 2.05
+
+priv fn vpost(mut m: engine.Mesh, x: f64, z: f64, base: f64, h: f64, w: f64, tile: u64) {
+    beam(mut m, [x, base, z], [x, base + h, z], w, w, tile)
+}
+
+priv fn pier_and_deck(mut m: engine.Mesh, half_x: f64, bays: u64, mut rng: std.rand.Rng) {
+    let deck_l = -half_x - 1.55f64
+    let deck_r = half_x + 2.35f64
+    let deck_d = 3.55f64
+    // Stone and heavy oak pilings with diagonal sway braces.
+    let cols = bays + 3
+    for i in 0u64..=cols {
+        let u = i.to_f64() / cols.to_f64()
+        let x = deck_l + 0.35 + (deck_r - deck_l - 0.7) * u
+        for z in [-deck_d + 0.35, 0.0f64, deck_d - 0.35] {
+            vpost(mut m, x, z, 0.0, 0.72, 0.42, STONE)
+            vpost(mut m, x, z, 0.70, DECK_Y - 0.70, 0.26, OAK)
+        }
+        beam(mut m, [x, DECK_Y - 0.16, -deck_d + 0.12], [x, DECK_Y - 0.16, deck_d - 0.12], 0.22, 0.24, DARK)
+        if i < cols {
+            let nx = deck_l + 0.35 + (deck_r - deck_l - 0.7) * (i + 1).to_f64() / cols.to_f64()
+            beam(mut m, [x, 0.65, deck_d - 0.35], [nx, DECK_Y - 0.22, deck_d - 0.35], 0.11, 0.13, CEDAR)
+            beam(mut m, [x, 0.65, -deck_d + 0.35], [nx, DECK_Y - 0.22, -deck_d + 0.35], 0.11, 0.13, CEDAR)
+        }
+    }
+    // Longitudinal timber stringers and planked quay deck.
+    for z in [-deck_d + 0.18, -1.65, 1.65, deck_d - 0.18] {
+        beam(mut m, [deck_l, DECK_Y - 0.18, z], [deck_r, DECK_Y - 0.18, z], 0.20, 0.24, DARK)
+    }
+    let planks = ((deck_r - deck_l) / 0.24).to_u64()
+    for i in 0u64..planks {
+        let x = deck_l + 0.12 + i.to_f64() * (deck_r - deck_l) / planks.to_f64()
+        let tile = if rng.unit() < 0.52 { PINE } else { CEDAR }
+        beam(mut m, [x, DECK_Y, -deck_d], [x, DECK_Y, deck_d], 0.225, 0.13, tile)
+    }
+    // Quay edge curbs, safety railings along back & left, and brass-capped mooring bollards.
+    beam(mut m, [deck_l, DECK_Y + 0.08, -deck_d + 0.08], [deck_r, DECK_Y + 0.08, -deck_d + 0.08], 0.16, 0.12, INK)
+    beam(mut m, [deck_l, DECK_Y + 0.08, deck_d - 0.08], [deck_r, DECK_Y + 0.08, deck_d - 0.08], 0.16, 0.12, INK)
+    for bx in [deck_l + 0.38, 0.0f64, deck_r - 0.42] {
+        for bz in [-deck_d + 0.32, deck_d - 0.32] {
+            vpost(mut m, bx, bz, DECK_Y + 0.05, 0.46, 0.22, INK)
+            vpost(mut m, bx, bz, DECK_Y + 0.50, 0.07, 0.26, BRASS)
+        }
+    }
+    // Boarding steps on the western quay edge.
+    for s in 0u64..5u64 {
+        let step_x = deck_l - 0.22 - s.to_f64() * 0.26
+        let step_y = DECK_Y - (s + 1).to_f64() * (DECK_Y / 5.5)
+        beam(mut m, [step_x, step_y, -0.75], [step_x, step_y, 0.75], 0.25, 0.09, CEDAR)
+        vpost(mut m, step_x, -0.70, 0.0, step_y, 0.18, STONE)
+        vpost(mut m, step_x, 0.70, 0.0, step_y, 0.18, STONE)
+    }
+}
+
+priv fn hall_and_roof(mut m: engine.Mesh, half_x: f64, bays: u64, paint: u64, mut rng: std.rand.Rng) {
+    let half_z = 2.45
+    let y0 = DECK_Y + 0.06
+    let eave_y = y0 + WALL_H
+    let ridge_y = eave_y + RIDGE_H
+    // Structural walls with painted siding bands and white corner pilasters.
+    for side in [-1.0f64, 1.0] {
+        let z = side * half_z
+        beam(mut m, [-half_x, y0 + WALL_H * 0.5, z], [half_x, y0 + WALL_H * 0.5, z], 0.20, WALL_H, DARK)
+        for band in 0u64..8u64 {
+            let by = y0 + 0.20 + band.to_f64() * (WALL_H - 0.34) / 7.5
+            beam(mut m, [-half_x - 0.04, by, z + side * 0.08], [half_x + 0.04, by, z + side * 0.08], 0.09, 0.34, paint)
+        }
+        beam(mut m, [-half_x - 0.08, y0 + 0.10, z + side * 0.12], [half_x + 0.08, y0 + 0.10, z + side * 0.12], 0.14, 0.16, TRIM)
+        beam(mut m, [-half_x - 0.08, eave_y - 0.08, z + side * 0.12], [half_x + 0.08, eave_y - 0.08, z + side * 0.12], 0.15, 0.18, TRIM)
+        // Per-bay research windows with mullions and sills.
+        for b in 0u64..bays {
+            let cx = -half_x + (b.to_f64() + 0.5) * (2.0 * half_x) / bays.to_f64()
+            let pane_tile = if rng.unit() < 0.42 { LIGHT } else { GLASS }
+            beam(mut m, [cx - 0.85, y0 + 1.75, z + side * 0.13], [cx + 0.85, y0 + 1.75, z + side * 0.13], 0.08, 1.38, pane_tile)
+            beam(mut m, [cx - 0.94, y0 + 1.04, z + side * 0.16], [cx + 0.94, y0 + 1.04, z + side * 0.16], 0.14, 0.10, TRIM)
+            beam(mut m, [cx - 0.94, y0 + 2.46, z + side * 0.16], [cx + 0.94, y0 + 2.46, z + side * 0.16], 0.14, 0.10, TRIM)
+            for mx in [cx - 0.90, cx, cx + 0.90] {
+                vpost(mut m, mx, z + side * 0.15, y0 + 1.04, 1.44, 0.085, TRIM)
+            }
+        }
+    }
+    // End walls (gable ends) + wide boathouse cargo bay doors on +X quay side.
+    for end in [-1.0f64, 1.0] {
+        let x = end * half_x
+        beam(mut m, [x, y0 + WALL_H * 0.5, -half_z], [x, y0 + WALL_H * 0.5, half_z], 0.22, WALL_H, paint)
+        vpost(mut m, x + end * 0.06, -half_z - 0.04, y0, WALL_H + 0.06, 0.22, TRIM)
+        vpost(mut m, x + end * 0.06, half_z + 0.04, y0, WALL_H + 0.06, 0.22, TRIM)
+        // Gable triangle infill (two quads forming the triangular gable pediment).
+        let gx = x + end * 0.11
+        let a = [gx, eave_y, -half_z]
+        let b = [gx, eave_y, half_z]
+        let c = [gx, ridge_y, 0.04]
+        let d = [gx, ridge_y, -0.04]
+        if end > 0.0 { quad(mut m, a, b, c, d, paint) } else { quad(mut m, b, a, d, c, paint) }
+        // Clerestory gable attic window.
+        beam(mut m, [x + end * 0.14, eave_y + 0.72, -0.62], [x + end * 0.14, eave_y + 0.72, 0.62], 0.09, 0.58, LIGHT)
+        beam(mut m, [x + end * 0.17, eave_y + 0.42, -0.68], [x + end * 0.17, eave_y + 0.42, 0.68], 0.12, 0.08, TRIM)
+        beam(mut m, [x + end * 0.17, eave_y + 1.02, -0.68], [x + end * 0.17, eave_y + 1.02, 0.68], 0.12, 0.08, TRIM)
+    }
+    // Double cargo bay doors facing the working quay (+X).
+    beam(mut m, [half_x + 0.14, y0 + 1.24, -1.12], [half_x + 0.14, y0 + 1.24, 1.12], 0.10, 2.38, INK)
+    beam(mut m, [half_x + 0.18, y0 + 1.24, -0.02], [half_x + 0.18, y0 + 1.24, 0.02], 0.12, 2.38, TRIM)
+    vpost(mut m, half_x + 0.22, -0.18, y0 + 1.05, 0.28, 0.07, BRASS)
+    vpost(mut m, half_x + 0.22, 0.18, y0 + 1.05, 0.28, 0.07, BRASS)
+
+    // Pitched standing-seam metal gable roof with overhanging eaves and ribs.
+    let roof_x = half_x + 0.48
+    let roof_z = half_z + 0.46
+    for side in [-1.0f64, 1.0] {
+        let a = [-roof_x, eave_y - 0.14, side * roof_z]
+        let b = [roof_x, eave_y - 0.14, side * roof_z]
+        let c = [roof_x, ridge_y + 0.08, 0.0]
+        let d = [-roof_x, ridge_y + 0.08, 0.0]
+        if side > 0.0 {
+            quad(mut m, a, b, c, d, ROOF)
+            quad(mut m, d, c, b, a, DARK)
+        } else {
+            quad(mut m, b, a, d, c, ROOF)
+            quad(mut m, c, d, a, b, DARK)
+        }
+        let ribs = bays * 4 + 2
+        for i in 0u64..=ribs {
+            let rx = -roof_x + (2.0 * roof_x) * i.to_f64() / ribs.to_f64()
+            let tile = if i == 0 || i == ribs { TRIM } else { RIDGE }
+            let w = if i == 0 || i == ribs { 0.11 } else { 0.045 }
+            beam(mut m, [rx, eave_y - 0.11, side * roof_z], [rx, ridge_y + 0.11, 0.0], w, 0.06, tile)
+        }
+        beam(mut m, [-roof_x, eave_y - 0.16, side * roof_z], [roof_x, eave_y - 0.16, side * roof_z], 0.12, 0.16, INK)
+    }
+    beam(mut m, [-roof_x - 0.04, ridge_y + 0.12, 0.0], [roof_x + 0.04, ridge_y + 0.12, 0.0], 0.18, 0.16, BRASS)
+
+    // Rooftop solar panel array on the +Z slope.
+    let panels = bays * 2
+    for i in 0u64..panels {
+        let px = -half_x + 0.35 + (2.0 * half_x - 0.70) * (i.to_f64() + 0.5) / panels.to_f64()
+        beam(mut m, [px, eave_y + 0.42, 1.85], [px, ridge_y - 0.25, 0.42], 0.92, 0.07, INK)
+        beam(mut m, [px, eave_y + 0.47, 1.82], [px, ridge_y - 0.20, 0.45], 0.80, 0.05, GLASS)
+    }
+
+    // Ridge weather mast and warm harbor beacon lantern.
+    let mast_x = half_x - 0.55
+    vpost(mut m, mast_x, 0.0, ridge_y + 0.10, 2.15, 0.12, INK)
+    beam(mut m, [mast_x - 0.58, ridge_y + 1.55, 0.0], [mast_x + 0.58, ridge_y + 1.55, 0.0], 0.06, 0.06, TRIM)
+    vpost(mut m, mast_x, 0.0, ridge_y + 2.18, 0.52, 0.36, LIGHT)
+    vpost(mut m, mast_x, 0.0, ridge_y + 2.70, 0.14, 0.42, BRASS)
+}
+
+// Separate child mesh (Node 1) placed on the working quay via a glTF child transform.
+priv fn dock_crane() -> engine.Mesh {
+    let m = engine.Mesh { vertices: Vec.with_capacity(8000), indices: Vec.with_capacity(2000) }
+    // Heavy slewing base & counterweight.
+    vpost(mut m, 0.0, 0.0, 0.0, 0.55, 0.78, INK)
+    vpost(mut m, 0.0, 0.0, 0.55, 1.75, 0.34, FLAG)
+    beam(mut m, [-0.55, 1.15, 0.0], [0.15, 1.15, 0.0], 0.56, 0.48, INK)
+    // Angled crane boom, tie-back rod, and hanging hoist block.
+    beam(mut m, [0.0, 1.55, -0.14], [2.45, 3.65, -0.06], 0.12, 0.16, FLAG)
+    beam(mut m, [0.0, 1.55, 0.14], [2.45, 3.65, 0.06], 0.12, 0.16, FLAG)
+    beam(mut m, [0.0, 2.25, 0.0], [2.45, 3.65, 0.0], 0.055, 0.055, DARK)
+    beam(mut m, [2.45, 3.65, -0.14], [2.45, 3.65, 0.14], 0.14, 0.14, BRASS)
+    vpost(mut m, 2.45, 0.0, 1.95, 1.70, 0.045, DARK)
+    vpost(mut m, 2.45, 0.0, 1.62, 0.34, 0.24, BRASS)
+    m
+}
+
+priv fn station_meshes(seed: u64, bays: u64) -> (engine.Mesh, engine.Mesh, [f64;3], f64) {
+    let m = engine.Mesh { vertices: Vec.with_capacity(96000), indices: Vec.with_capacity(18000) }
+    let rng = std.rand.seeded(seed ^ 0x57a7101u64)
+    let half_x = 1.45 * bays.to_f64() + 0.55
+    pier_and_deck(mut m, half_x, bays, mut rng)
+    hall_and_roof(mut m, half_x, bays, [BLUE, RED, GREEN][seed % 3], mut rng)
+    let yaw = -0.35 + 0.90 * rng.unit()
+    (move m, dock_crane(), [half_x + 1.45, DECK_Y + 0.06, 2.25], yaw)
+}
+
+priv fn bounds_of(m: engine.Mesh) -> ([f32;3], [f32;3]) {
+    let n = m.vertices.len() / 8
+    let lo = [1e6f32, 1e6, 1e6]
+    let hi = [-1e6f32, -1e6, -1e6]
+    for i in 0u64..n {
+        for j in 0u64..3u64 {
+            lo[j] = std.num.min(lo[j], m.vertices[i * 8 + j])
+            hi[j] = std.num.max(hi[j], m.vertices[i * 8 + j])
+        }
+    }
+    (lo, hi)
+}
+
+// Pack two static indexed meshes into a two-node parent-child GLB 2.0 scene.
+priv fn pack_scene(root: engine.Mesh, child: engine.Mesh, pos: [f64;3], yaw: f64, color: Vec<u8>, surface: Vec<u8>) -> Vec<u8> {
+    let n0 = root.vertices.len() / 8
+    let c0 = root.indices.len()
+    let n1 = child.vertices.len() / 8
+    let c1 = child.indices.len()
+    let (lo0, hi0) = bounds_of(root)
+    let (lo1, hi1) = bounds_of(child)
+
+    let v0_bytes = n0 * 32
+    let i0_bytes = c0 * 4
+    let v1_off = v0_bytes + i0_bytes
+    let v1_bytes = n1 * 32
+    let i1_off = v1_off + v1_bytes
+    let i1_bytes = c1 * 4
+    let col_off = i1_off + i1_bytes
+    let surf_off = col_off + (color.len() + 3) / 4 * 4
+    let size = surf_off + (surface.len() + 3) / 4 * 4
+
+    let (qy, qw) = (yaw * 0.5).sin_cos()
+    let json = """
+    {
+      "asset":{"version":"2.0","generator":"Parallax Forge"},
+      "scene":0,"scenes":[{"nodes":[0]}],
+      "nodes":[
+        {"name":"CoastalStation","mesh":0,"children":[1]},
+        {"name":"DockCrane","mesh":1,"translation":[${pos[0]},${pos[1]},${pos[2]}],"rotation":[0,$qy,0,$qw]}
+      ],
+      "meshes":[
+        {"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]},
+        {"primitives":[{"attributes":{"POSITION":4,"NORMAL":5,"TEXCOORD_0":6},"indices":7,"material":0}]}
+      ],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":$n0,"type":"VEC3","min":[${lo0[0]},${lo0[1]},${lo0[2]}],"max":[${hi0[0]},${hi0[1]},${hi0[2]}]},
+        {"bufferView":0,"byteOffset":12,"componentType":5126,"count":$n0,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":24,"componentType":5126,"count":$n0,"type":"VEC2"},
+        {"bufferView":1,"componentType":5125,"count":$c0,"type":"SCALAR"},
+        {"bufferView":2,"componentType":5126,"count":$n1,"type":"VEC3","min":[${lo1[0]},${lo1[1]},${lo1[2]}],"max":[${hi1[0]},${hi1[1]},${hi1[2]}]},
+        {"bufferView":2,"byteOffset":12,"componentType":5126,"count":$n1,"type":"VEC3"},
+        {"bufferView":2,"byteOffset":24,"componentType":5126,"count":$n1,"type":"VEC2"},
+        {"bufferView":3,"componentType":5125,"count":$c1,"type":"SCALAR"}
+      ],
+      "buffers":[{"byteLength":$size}],
+      "bufferViews":[
+        {"buffer":0,"byteLength":$v0_bytes,"byteStride":32,"target":34962},
+        {"buffer":0,"byteOffset":$v0_bytes,"byteLength":$i0_bytes,"target":34963},
+        {"buffer":0,"byteOffset":$v1_off,"byteLength":$v1_bytes,"byteStride":32,"target":34962},
+        {"buffer":0,"byteOffset":$i1_off,"byteLength":$i1_bytes,"target":34963},
+        {"buffer":0,"byteOffset":$col_off,"byteLength":${color.len()}},
+        {"buffer":0,"byteOffset":$surf_off,"byteLength":${surface.len()}}
+      ],
+      "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}}],
+      "textures":[{"source":0},{"source":1}],
+      "images":[{"bufferView":4,"mimeType":"image/png"},{"bufferView":5,"mimeType":"image/png"}]
+    }
+    """
+    let length = (json.len() + 3) / 4 * 4
+    let total = 28 + length + size
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(length.to_u32())
+    out.push_str("JSON")
+    out.push_str(json)
+    while out.len() % 4 != 0 { out.push_byte(32) }
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(0x004e4942)
+    for v in root.vertices { out.push_u32_le(v.to_bits()) }
+    for idx in root.indices { out.push_u32_le(idx) }
+    for v in child.vertices { out.push_u32_le(v.to_bits()) }
+    for idx in child.indices { out.push_u32_le(idx) }
+    out.push_bytes(color.view_of())
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    out.push_bytes(surface.view_of())
+    while out.len() % 4 != 0 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deterministic coastal research station & boathouse, exported as a
+/// two-node GLB 2.0 (root pier/hall + child dock crane).
+pub fn station(seed: u64, bays: u64) -> Option<Vec<u8>> {
+    if bays < 1 || bays > 4 { return .None }
+    let (hall, crane, pos, yaw) = station_meshes(seed, bays)
+    let data = pack_scene(hall, crane, pos, yaw, atlas(seed, false), atlas(seed, true))
+    .Some(move data)
+}

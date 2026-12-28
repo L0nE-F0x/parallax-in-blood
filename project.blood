@@ -1,0 +1,515 @@
+namespace parallax
+
+/// A project is rooted at the directory containing parallax.json. The manifest
+/// owns model paths, the scene owns placements and lighting. An empty root
+/// denotes an in-memory sample and must never fall back to the demo save slots.
+pub struct Project {
+    root: str = ""
+    name: str = "Harbor"
+    scene: str = ""
+    model: str = "models/lighthouse.glb"
+    second: str = "models/lookout.glb"
+    slots: i32 = 2
+    priv extra: Vec<str> = []
+    mode: i32 = 0 // edit, playing, paused
+    priv manifest: str = ""
+    priv original: str = ""
+    priv saved: EditState = EditState { scene:Layout {}, exposure:0, sun:3, cover:8 }
+    priv playing: Option<PlayState> = .None
+    priv dirty_before_play: bool = false
+}
+
+pub fn project_asset_path(p:Project,slot:i32) -> str {
+    if slot<0 || slot>=p.slots { return "" }
+    if slot==0 { return p.model.clone() }
+    if slot==1 { return p.second.clone() }
+    if (slot-2).to_u64()>=p.extra.len() { return "" }
+    p.extra[(slot-2).to_u64()].clone()
+}
+
+// A local play session shares immutable terrain and GPU resources. Keep only
+// mutable state for a single coast. The workbench never streams while playing.
+priv struct PlayState {
+    editor: Editor
+    settings: Settings
+    viewer: Viewer
+    pilot: surface.Pilot
+    transit: surface.Approach
+    debris: surface.Crates
+    fleet: engine.Fleet
+    traffic: engine.Traffic
+    lantern: bool
+    effects_only: bool
+}
+
+pub fn project_begin(mut p:Project,mut j:Journey) {
+    j.editor.project=true
+    j.editor.slots=p.slots
+    j.settings.open=true
+    p.saved=edit_state(j)
+}
+
+pub fn project_dirty(p:Project,j:Journey) -> bool {
+    if p.mode!=0 { return p.dirty_before_play }
+    if p.saved.exposure!=j.settings.exposure || p.saved.sun!=j.settings.sun ||
+       p.saved.cover!=j.settings.cover || p.saved.scene.count!=j.editor.scene.count { return true }
+    for i in 0u64..MAX_SLOTS.to_u64() {
+        if p.saved.scene.roughness[i]!=j.editor.scene.roughness[i] ||
+           p.saved.scene.metallic[i]!=j.editor.scene.metallic[i] { return true }
+    }
+    for i in 0u64..p.saved.scene.count {
+        if p.saved.scene.items[i]!=j.editor.scene.items[i] { return true }
+    }
+    false
+}
+
+pub fn project_play(mut p:Project,mut j:Journey) -> bool {
+    if p.mode==2 { return project_pause(mut p,mut j) }
+    if p.mode!=0 || !j.editor.project || j.view!=COAST || j.rescue.active ||
+       streaming(j) || j.passage.direction!=0 { return false }
+    if !valid_game_scene(p.manifest,j.editor.scene) { return false }
+    p.dirty_before_play=project_dirty(p,j)
+    p.playing=.Some(PlayState {
+        editor:j.editor.clone(), settings:j.settings, viewer:j.viewer,
+        pilot:j.pilot.clone(), transit:j.transit.clone(), debris:j.debris.clone(),
+        fleet:j.fleet.clone(), traffic:j.traffic.clone(),
+        lantern:j.lantern, effects_only:j.effects_only
+    })
+    j.settings.open=false
+    j.viewer.clock.paused=false
+    p.mode=1
+    true
+}
+
+pub fn project_pause(mut p:Project,mut j:Journey) -> bool {
+    if p.mode==0 { return false }
+    p.mode=if p.mode==1 { 2i32 } else { 1i32 }
+    j.viewer.clock.paused=p.mode==2
+    true
+}
+
+pub fn project_stop(mut p:Project,mut j:Journey) -> bool {
+    let s=p.playing.take() ?? return false
+    j.settings=s.settings
+    j.viewer=s.viewer
+    j.lantern=s.lantern
+    j.effects_only=s.effects_only
+    j.salvage=Salvage {}
+    j.tempest=Tempest {}
+    std.mem.swap(mut j.editor,mut s.editor)
+    std.mem.swap(mut j.pilot,mut s.pilot)
+    std.mem.swap(mut j.transit,mut s.transit)
+    std.mem.swap(mut j.debris,mut s.debris)
+    std.mem.swap(mut j.fleet,mut s.fleet)
+    std.mem.swap(mut j.traffic,mut s.traffic)
+    j.last_traffic_rev=0
+    p.mode=0
+    true
+}
+
+pub fn project_select(mut j:Journey,index:i32) -> bool {
+    if !j.settings.open || index<0 || index.to_u64()>=j.editor.scene.count { return false }
+    j.editor.scene.selected=index.to_u64()
+    j.editor.revision+=1
+    true
+}
+
+pub fn project_pick(mut j:Journey,screen_x:f64,screen_y:f64) -> bool {
+    if !j.settings.open || j.view!=COAST || j.editor.scene.count==0 { return false }
+    let (dx,dy,dz)=pointer_direction(j.pilot,screen_x,screen_y)
+    let hit=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,j.pilot.x,j.pilot.y,j.pilot.z,
+                                        dx,dy,dz,3000.0) ?? return false
+    project_select(mut j,hit.solid_index)
+}
+
+pub fn project_add(mut j:Journey,slot:i32) -> bool {
+    if !j.settings.open || j.view!=COAST || slot<0 || slot>=j.editor.slots || slot>=MAX_SLOTS { return false }
+    place_near_selection(mut j,Placement { slot, height:if slot==0 { 30i32 } else { 12i32 } })
+}
+
+// Enclose the rotated collision box in a disk. Height alone is misleading
+// for short, wide models such as boats and platforms.
+priv fn placement_radius(editor:Editor,item:Placement) -> f64 {
+    let slot=item.slot.to_u64()
+    let hx=editor.half_x[slot]
+    let hz=editor.half_z[slot]
+    let radius=if hx>0.0 && hz>0.0 { (hx*hx+hz*hz).sqrt() } else { editor.radii[slot] }
+    std.num.max(0.5,radius)*item.height.to_f64()
+}
+
+priv fn place_near_selection(mut j:Journey,item:Placement) -> bool {
+    if !space_available(mut j.editor) { return false }
+    // Find a free, dry site near the selected placement. Use the same
+    // deterministic anchor as the Harbor camera for a new or emptied scene.
+    let anchor=j.editor.scene.items[j.editor.scene.selected]
+    let radius=placement_radius(j.editor,item)
+    let gaps=[0i32;128]
+    for i in 0u64..j.editor.scene.count {
+        gaps[i]=(placement_radius(j.editor,j.editor.scene.items[i])+radius).ceil().to_i32()
+    }
+    let spacing=std.num.max(18i32,gaps[j.editor.scene.selected]+4)
+    for step in 0i32..129i32 {
+        let distance=((step+7)/8)*spacing
+        let dir=((step+7)%8).to_u64()
+        let x=anchor.x+distance*[-1i32,1,0,0,-1,1,-1,1][dir]
+        let z=anchor.z+distance*[0i32,0,-1,1,-1,-1,1,1][dir]
+        if x< -1850 || x>1850 || z< -1850 || z>1850 ||
+           surface.height(j.heights,x.to_f64(),z.to_f64())<0.5 { continue }
+        let free=for i in 0u64..j.editor.scene.count {
+            let other=j.editor.scene.items[i]
+            if (x-other.x).abs()<gaps[i] && (z-other.z).abs()<gaps[i] { break false }
+        } else { true }
+        if free {
+            let placed=item
+            placed.x=x
+            placed.z=z
+            return set_placement(mut j,placed,true)
+        }
+    }
+    j.editor.status=4
+    false
+}
+
+pub fn project_asset(mut j:Journey,slot:i32) -> bool {
+    if !j.settings.open || j.view!=COAST || slot<0 || slot>=j.editor.slots || slot>=MAX_SLOTS { return false }
+    if j.editor.scene.count==0 { return project_add(mut j,slot) }
+    let p=j.editor.scene.items[j.editor.scene.selected]
+    p.slot=slot
+    set_placement(mut j,p,false)
+}
+
+// Portable project paths always use forward slashes, including on Windows.
+priv fn relative_file(path:str,suffix:str) -> bool {
+    if path.len()>1024 || !path.ends_with(suffix) || path.contains("\\") || path.contains(":") { return false }
+    for i in 0u64..path.len() { if path.byte(i)<32 || path.byte(i)==127 { return false } }
+    for part in path.split("/") {
+        if part.is_empty() || part=="." || part==".." || part.ends_with(".") || part.ends_with(" ") { return false }
+    }
+    true
+}
+
+priv fn slot_key(slot:i32) -> str {
+    if slot==0 { return "model" }
+    if slot==1 { return "second" }
+    "asset$slot"
+}
+
+// Reserve only numeric asset keys. Other extension fields remain opaque.
+priv fn valid_asset_key(key:str) -> bool {
+    let suffix=key.strip_prefix("asset") ?? return true
+    if suffix.is_empty() { return true }
+    for i in 0u64..suffix.len() {
+        if suffix.byte(i)<48 || suffix.byte(i)>57 { return true }
+    }
+    suffix.len()==1 && suffix.byte(0)>=50 && suffix.byte(0)<=55
+}
+
+priv fn parse_project(text:str) -> Option<Project> {
+    if text.len()>65536 { return .None }
+    try {
+        let cursor=std.json.Cursor.new(text)
+        let doc=cursor.next_doc()? ?? return .None
+        if !cursor.at_end() || doc.field("schema")?.as_u64()?!=1 ||
+           doc.field("engine_version")?.as_str()?!="0.1.0" ||
+           doc.field("blood_toolchain")?.as_str()?!="0.0.24" { return .None }
+        let fields=doc
+        let keys:Set<str> = []
+        while fields.next_field()? is .Some(field) {
+            let key=field.key_str()?
+            if keys.contains(key) || !valid_asset_key(key) { return .None }
+            keys.insert(move key)
+        }
+        let p=Project {
+            name:doc.field("project")?.as_str()?,
+            model:doc.field("model")?.as_str()?,
+            second:doc.field("second")?.as_str()?,
+            scene:doc.field("scene")?.as_str()?,
+            manifest:text.clone()
+        }
+        if p.name.trim().is_empty() || p.name.len()>128 || !relative_file(p.scene,".pxs") ||
+           !relative_file(p.model,".glb") || !relative_file(p.second,".glb") { return .None }
+        for slot in 2i32..MAX_SLOTS {
+            let key=slot_key(slot)
+            if !keys.contains(key) { continue }
+            if slot!=p.slots { return .None }
+            let path=doc.field(key)?.as_str()?
+            if !relative_file(path,".glb") { return .None }
+            p.extra.push(move path)
+            p.slots+=1
+        }
+        for i in 0u64..p.name.len() { if p.name.byte(i)<32 { return .None } }
+        .Some(move p)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// The canonical root is recorded at open. Refuse further I/O if the project
+// or one of its parents has since been redirected through a symlink.
+priv fn project_file(root:str,path:str) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() || !relative_file(path,"") { return .None }
+    let current=std.path.resolve(root) ?? return .None
+    if current!=root { return .None }
+    let full=root.clone()
+    for part in path.split("/") {
+        full=std.path.join(full,part)
+        let st=std.sys.Fs.lstat(full) ?? return .None
+        if st.kind is .Symlink { return .None }
+    }
+    .Some(move full)
+}
+
+priv fn project_text(root:str,path:str,limit:u64) -> Option<str> needs { std.sys.Fs } {
+    let file=project_file(root,path) ?? return .None
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,limit) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+priv fn project_matches(p:Project) -> bool needs { std.sys.Fs } {
+    let now=project_text(p.root,"parallax.json",65536) ?? return false
+    now==p.manifest
+}
+
+priv fn project_current(p:Project) -> bool needs { std.sys.Fs } {
+    if !project_matches(p) { return false }
+    let text=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? return false
+    text==p.original
+}
+
+pub fn project_reload(mut p:Project,mut j:Journey) -> bool needs { std.sys.Fs } {
+    if p.mode!=0 || p.slots!=j.editor.slots || !project_matches(p) { return false }
+    let text=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? return false
+    let (scene,settings)=validated_layout(j,text,true,j.editor.slots) ?? return false
+    if !valid_game_scene(p.manifest,scene) { return false }
+    j.settings=settings
+    j.editor.undo.clear()
+    j.editor.redo.clear()
+    apply_edit(mut j,move scene)
+    p.original=move text
+    j.lantern=false
+    project_begin(mut p,mut j)
+    true
+}
+
+priv fn valid_game_scene(manifest:str,scene:Layout) -> bool {
+    if manifest.is_empty() { return true }
+    let play=(environment_fields(manifest) ?? return false).2
+    if play!=0 && scene.count<2 { return false }
+    if play==3 { return tempest_config(manifest,scene) is .Some }
+    play!=2 || salvage_config(manifest,scene) is .Some
+}
+
+pub fn project_save(mut p:Project,j:Journey) -> bool needs { std.sys.Fs } {
+    if p.mode!=0 || p.slots!=j.editor.slots || j.editor.scene.count>MAX_PLACEMENTS || !project_matches(p) { return false }
+    if !valid_game_scene(p.manifest,j.editor.scene) { return false }
+    let old=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? return false
+    if old!=p.original { return false }
+    let path=project_file(p.root,p.scene) ?? return false
+    let text=encode_project_scene(j.editor.scene,j.settings)
+    if validated_layout(j,text,true,p.slots) is .None { return false }
+    std.sys.Fs.write_atomic(path,text) ?? return false
+    p.original=move text
+    p.saved=edit_state(j)
+    true
+}
+
+priv fn project_model(root:str,path:str) -> Option<assets.Model> needs { std.sys.Fs } {
+    let file=project_file(root,path) ?? return .None
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(file,134217728) ?? return .None
+    assets.decode(bytes.view_of())
+}
+
+pub fn project_open(mut p:Project,mut j:Journey,root:str) -> bool needs { Desktop,std.sys.Fs,std.sys.Stdio } {
+    if p.mode!=0 || root.is_empty() || j.view!=COAST { return false }
+    let dir=std.path.resolve(root) ?? return false
+    let manifest=project_text(dir,"parallax.json",65536) ?? return false
+    let next=parse_project(manifest) ?? {
+        std.sys.Stdio.eprintln("Expected a schema 1 scene project for Parallax 0.1.0 / Blood 0.0.24.")
+        return false
+    }
+    next.root=move dir
+    next.original=project_text(next.root,next.scene,PROJECT_SCENE_BYTES) ?? return false
+    let (scene,settings)=validated_layout(j,next.original,true,next.slots) ?? {
+        std.sys.Stdio.eprintln("Invalid layout, unknown model slot or a placement outside dry land.")
+        return false
+    }
+    if !valid_game_scene(manifest,scene) { return false }
+    // Stage GPU uploads while decoding one file at a time. A bad later slot
+    // rolls the entire transaction back, including earlier valid uploads.
+    let editor=Editor { scene:move scene, slots:next.slots }
+    Desktop.begin_assets(1)
+    for slot in 0i32..next.slots {
+        let path=project_asset_path(next,slot)
+        let model=project_model(next.root,path) ?? {
+            Desktop.finish_assets(0)
+            std.sys.Stdio.eprintln("Missing or unsupported project model: $path")
+            return false
+        }
+        if !upload_slot(mut editor,slot.to_u64(),model) {
+            Desktop.finish_assets(0)
+            std.sys.Stdio.eprintln("Unable to upload project material or geometry: $path")
+            return false
+        }
+    }
+    Desktop.finish_assets(1)
+    j.editor=move editor
+    j.settings=settings
+    j.lantern=false
+    project_begin(mut next,mut j)
+    p=move next
+    focus_prop(mut j)
+    true
+}
+
+// Replace only the selected top-level key. Copy the other values verbatim
+// (including nested SDK fields and numbers we do not understand).
+priv fn with_model(manifest:str,slot:i32,path:str) -> Option<str> {
+    if slot<0 || slot>=MAX_SLOTS || !relative_file(path,".glb") { return .None }
+    let key=slot_key(slot)
+    try {
+        let cursor=std.json.Cursor.new(manifest)
+        let doc=cursor.next_doc()? ?? return .None
+        let out="{\n"
+        let first=true
+        let found=false
+        while doc.next_field()? is .Some(field) {
+            if !first { out.push(",\n") }
+            first=false
+            out.push("  ")
+            out.push(std.json.encode(field.key_str()?))
+            out.push(": ")
+            if field.key_eq(key) { out.push(std.json.encode(path)); found=true }
+            else { out.push_utf8(field.value.raw()?) ?? return .None }
+        }
+        if !found {
+            if !first { out.push(",\n") }
+            out.push("  \"${key}\": ")
+            out.push(std.json.encode(path))
+        }
+        out.push("\n}\n")
+        if out.len()>65536 { return .None }
+        .Some(move out)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn discard_import(path:str) needs { std.sys.Fs,std.sys.Stdio } {
+    std.sys.Fs.remove(path) ?? { std.sys.Stdio.eprintln("Cannot remove incomplete import $path") }
+}
+
+// CreateNew reserves a unique destination without following existing links
+// or truncating a same-named model. Copy the exact bytes we validated.
+priv fn write_new(path:str,bytes:[u8]) -> bool needs { std.sys.Fs,std.sys.Stdio } {
+    let fd=std.sys.Fs.open(path,.CreateNew) ?? return false
+    let written=(try std.sys.Fs.write_all(fd,bytes)) is .Ok
+    let closed=(try std.sys.Fs.close(move fd)) is .Ok
+    if written && closed { return true }
+    discard_import(path)
+    false
+}
+
+/// An import changes one project-wide GLB reference immediately. It never
+/// writes a scene or mutates the original GLB. All placements retain their
+/// slot IDs, including those on the undo stack.
+pub fn project_import(mut p:Project,mut j:Journey,slot:i32,path:str) -> bool needs { std.sys.Fs,Desktop,std.sys.Stdio } {
+    if slot<0 || slot>p.slots || slot>=MAX_SLOTS || p.mode!=0 || !project_current(p) { return false }
+    let leaf=std.path.file_name(path) ?? return false
+    if !relative_file(leaf,".glb") || leaf.len()>200 { return false }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,134217728) ?? return false
+    return import_bytes(mut p,mut j,slot,leaf,std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn import_bytes(mut p:Project,mut j:Journey,slot:i32,leaf:str,bytes:Vec<u8>) -> bool needs { std.sys.Fs,Desktop,std.sys.Stdio } {
+    if slot<0 || slot>p.slots || slot>=MAX_SLOTS || p.slots!=j.editor.slots ||
+       p.mode!=0 || !project_current(p) { return false }
+    let m=assets.decode(bytes.view_of()) ?? {
+        std.sys.Stdio.eprintln("Import requires a static indexed GLB 2.0 with embedded maps.")
+        return false
+    }
+    let models=std.path.join(p.root,"models")
+    if !(std.sys.Fs.exists(models) ?? return false) { std.sys.Fs.create_dir(models) ?? return false }
+    let st=std.sys.Fs.lstat(models) ?? return false
+    if !(st.kind is .Dir) { return false }
+    let id=std.perf.now_ns()
+    let relative="models/$leaf"
+    if std.sys.Fs.exists(std.path.join(p.root,relative)) ?? return false {
+        let stem=leaf.strip_suffix(".glb") ?? return false
+        relative="models/$stem-$id.glb"
+    }
+    let target=std.path.join(p.root,relative)
+    let manifest=with_model(p.manifest,slot,relative) ?? return false
+    let staged=std.path.join(p.root,".import-$id.tmp")
+    if !write_new(staged,manifest) { return false }
+    if !write_new(target,bytes.view_of()) {
+        discard_import(staged)
+        return false
+    }
+    let index=slot.to_u64()
+    let editor=Editor {}
+    Desktop.begin_assets(0)
+    if !upload_slot(mut editor,index,m) || !project_current(p) ||
+       (try std.sys.Fs.rename(staged,std.path.join(p.root,"parallax.json"))) is .Err {
+        Desktop.finish_assets(0)
+        discard_import(staged)
+        discard_import(target)
+        return false
+    }
+    Desktop.finish_assets(1)
+    j.editor.radii[index]=editor.radii[index]
+    j.editor.half_x[index]=editor.half_x[index]
+    j.editor.half_z[index]=editor.half_z[index]
+    if slot==0 { p.model=move relative }
+    else if slot==1 { p.second=move relative }
+    else if slot==p.slots {
+        p.extra.push(move relative)
+        p.slots+=1
+        j.editor.slots=p.slots
+    } else { p.extra[index-2]=move relative }
+    p.manifest=move manifest
+    j.editor.revision+=1
+    attach_props(mut j)
+    true
+}
+
+// A drag previews absolute metre offsets from one immutable placement. Only
+// release enters history, so cancelling also preserves any redo branch.
+@derive(Copy)
+priv struct HandleDrag {
+    axis:i32 = -1
+    origin:Placement = Placement {}
+}
+
+priv fn project_drag(mut drag:HandleDrag,mut j:Journey,key:i32,axis:i32,offset:i32) -> bool {
+    if j.view!=COAST || !j.settings.open || j.editor.scene.count==0 || key<209 || key>211 { return false }
+    let i=j.editor.scene.selected
+    let current=j.editor.scene.items[i]
+    if drag.axis<0 {
+        if key==211 || axis<0 || axis>2 { return false }
+        drag=HandleDrag { axis,origin:current }
+    }
+    if current.id!=drag.origin.id { drag=HandleDrag {}; return false }
+    let next=drag.origin
+    let valid=axis==drag.axis && offset>= -4000 && offset<=4000
+    if valid && key!=211 {
+        if axis==0 { next.x+=offset }
+        if axis==1 { next.height=std.num.clamp(next.height+offset,1i32,100i32) }
+        if axis==2 { next.z+=offset }
+        valid=next.x>= -1850 && next.x<=1850 && next.z>= -1850 && next.z<=1850 &&
+              surface.height(j.heights,next.x.to_f64(),next.z.to_f64())>=0.5
+    }
+    if key==209 && !valid { return false }
+    if key!=209 {
+        let start=drag.origin
+        drag=HandleDrag {}
+        j.editor.scene.items[i]=start
+        if key==210 && valid && next!=start { return set_placement(mut j,next,false) }
+        next=start
+    }
+    if next!=current {
+        j.editor.scene.items[i]=next
+        j.editor.revision+=1
+        attach_props(mut j)
+    }
+    valid
+}

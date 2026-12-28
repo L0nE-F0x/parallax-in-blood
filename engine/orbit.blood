@@ -1,0 +1,45 @@
+namespace engine
+
+/// Simulation runs at 120 Hz. Retain integer substeps across frame boundaries.
+/// A focus change or debugger stall can advance at most a quarter second.
+@derive(Copy)
+pub struct Clock {
+    pub ticks: u64 = 0
+    pub remainder: u64 = 0
+    pub paused: bool = false
+}
+
+pub fn advance(mut clock: Clock, elapsed_ns: u64) {
+    if clock.paused { return }
+    let scaled = clock.remainder + std.num.min(elapsed_ns,250000000u64)*120
+    clock.ticks += scaled/1000000000
+    clock.remainder = scaled%1000000000
+}
+
+pub fn seconds(clock: Clock) -> f64 {
+    (clock.ticks.to_f64() + clock.remainder.to_f64()*1e-9)/120.0
+}
+
+@derive(Copy)
+pub struct Orbit {
+    pub azimuth: f64 = 0.36
+    pub elevation: f64 = 0.55
+    pub distance: f64 = 183.0
+}
+
+pub fn navigate(mut camera: Orbit, dx: f64, dy: f64, zoom: f64) {
+    camera.azimuth -= dx
+    camera.elevation = std.num.clamp(camera.elevation+dy,-1.56,1.56)
+    camera.distance = std.num.clamp(camera.distance*(-zoom*0.11).exp(),8.0,360.0)
+}
+
+/// Camera basis in column order. Eye points from the target to the viewer.
+pub fn basis(c: Orbit) -> [f32; 9] {
+    let x = c.azimuth.sin()
+    let z = c.azimuth.cos()
+    let h = c.elevation.cos()
+    let y = c.elevation.sin()
+    [z.to_f32(), 0.0f32, (-x).to_f32(),
+     (-x*y).to_f32(), h.to_f32(), (-z*y).to_f32(),
+     (x*h).to_f32(), y.to_f32(), (z*h).to_f32()]
+}

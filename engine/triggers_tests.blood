@@ -1,0 +1,14 @@
+namespace engine
+
+test "trigger sweeps catch tunnels and tangents, reject receding and short paths" {
+    let center=vec3(0.0,0.0,0.0)
+    let zone=Sphere { center,radius:1.0 }
+    let a=vec3(-10.0,0.0,0.0)
+    assert trigger_entry(a,vec3(10.0,0.0,0.0),zone)==.Some(0.45f32)
+    assert trigger_entry(vec3(-10.0,1.0,0.0),vec3(10.0,1.0,0.0),zone)==.Some(0.5f32)
+    assert trigger_entry(center,center,zone)==.Some(0.0f32)
+    assert trigger_entry(a,a,zone) is .None
+    assert trigger_entry(a,vec3(-2.0,0.0,0.0),zone) is .None
+    assert trigger_entry(a,vec3(-20.0,0.0,0.0),zone) is .None
+    assert trigger_entry(a,center,Sphere { center,radius:0.0 }) is .None
+}

@@ -1,0 +1,332 @@
+namespace survey
+
+priv const HELP: str = """
+survey [--all] [--island aster|rime|ember] [--seed N] [--route AX AZ BX BZ] [--forge lookout|station] [--glb FILE.glb]
+survey --sites aster|rime|ember X Z STEP
+  Headless Blood engine verification tool using engine, surface, assets and forge
+  with zero C, SDL3 or OpenGL dependencies.
+  --all audits all three archipelago islands, Rime route/LOS and both Forge families.
+  --sites prints a 9x9 JSON grid in metres, clipped to the placement bounds.
+  X and Z must be integers in -1850..1850, STEP in 1..100.
+  Dry means height >= 0.5 m. Relief spans nine samples on an 8 m square.
+"""
+
+priv struct Options {
+    help: bool = false
+    all: bool = false
+    island: i32 = surface.ASTER
+    seed: u64 = 42
+    custom_seed: bool = false
+    has_route: bool = false
+    site_step: i32 = 0
+    ax: i32 = 0
+    az: i32 = 0
+    bx: i32 = 0
+    bz: i32 = 0
+    forge_kind: str = ""
+    glb_path: str = ""
+}
+
+priv fn default_seed(island: i32) -> u64 {
+    if island==surface.RIME { return 731u64 }
+    if island==surface.EMBER { return 1804u64 }
+    42u64
+}
+
+priv fn island_name(island: i32) -> str {
+    if island==surface.RIME { return "Rime Sound" }
+    if island==surface.EMBER { return "Ember Cay" }
+    "Cape Aster"
+}
+
+priv fn parse_coord(text: str) -> Option<i32> {
+    let v=std.num.parse_i64(text) ?? return .None
+    if v< -1969 || v>1969 { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn world_id(name:str) -> Option<i32> {
+    if name=="aster" { return .Some(surface.ASTER) }
+    if name=="rime" { return .Some(surface.RIME) }
+    if name=="ember" { return .Some(surface.EMBER) }
+    .None
+}
+
+pub fn parse_options(args: Vec<str>) -> Option<Options> {
+    let o=Options {}
+    if args.len()>0 && args[0]=="--sites" {
+        if args.len()!=5 { return .None }
+        o.island=world_id(args[1]) ?? return .None
+        o.seed=default_seed(o.island)
+        o.ax=parse_coord(args[2]) ?? return .None
+        o.az=parse_coord(args[3]) ?? return .None
+        o.site_step=parse_coord(args[4]) ?? return .None
+        if o.ax.abs()>1850 || o.az.abs()>1850 || o.site_step<1 || o.site_step>100 { return .None }
+        return .Some(move o)
+    }
+    let i=0u64
+    while i<args.len() {
+        let key=args[i]
+        i+=1
+        if key=="--help" || key=="-h" { return .Some(Options { help: true }) }
+        if key=="--all" { o.all=true; continue }
+        if key=="--route" {
+            if i+4>args.len() { return .None }
+            o.ax=parse_coord(args[i]) ?? return .None
+            o.az=parse_coord(args[i+1]) ?? return .None
+            o.bx=parse_coord(args[i+2]) ?? return .None
+            o.bz=parse_coord(args[i+3]) ?? return .None
+            o.has_route=true
+            i+=4
+            continue
+        }
+        if i>=args.len() { return .None }
+        let val=args[i]
+        i+=1
+        if key=="--island" {
+            o.island=world_id(val) ?? return .None
+        } else if key=="--seed" {
+            o.seed=std.num.parse_u64(val) ?? return .None
+            o.custom_seed=true
+        } else if key=="--forge" {
+            if val!="lookout" && val!="station" { return .None }
+            o.forge_kind=val.clone()
+        } else if key=="--glb" {
+            if !val.ends_with(".glb") || val.is_empty() { return .None }
+            o.glb_path=val.clone()
+        } else {
+            return .None
+        }
+    }
+    if !o.custom_seed { o.seed=default_seed(o.island) }
+    .Some(move o)
+}
+
+// Use the same triangle sampler and dry threshold as project placement.
+// Relief estimates variation around a small foundation. Dry only describes
+// the centre and does not imply clearance for any particular model.
+priv fn site_grid(o:Options,heights:Vec<f32>) -> str {
+    let world=["aster","rime","ember"][o.island.to_u64()]
+    let out="{\"world\":\"$world\",\"seed\":${o.seed},\"x\":${o.ax},\"z\":${o.az},\"step\":${o.site_step},\"sites\":["
+    let first=true
+    for row in 0i32..9i32 {
+        let z=o.az+(row-4)*o.site_step
+        if z.abs()>1850 { continue }
+        for col in 0i32..9i32 {
+            let x=o.ax+(col-4)*o.site_step
+            if x.abs()>1850 { continue }
+            let height=surface.height(heights,x.to_f64(),z.to_f64())
+            let lo=height
+            let hi=height
+            for dz in [-4i32,0,4] {
+                for dx in [-4i32,0,4] {
+                    let h=surface.height(heights,(x+dx).to_f64(),(z+dz).to_f64())
+                    lo=std.num.min(lo,h)
+                    hi=std.num.max(hi,h)
+                }
+            }
+            let dry=height>=0.5
+            let relief=hi-lo
+            if !first { out.push(",") }
+            first=false
+            out.push("{\"x\":$x,\"z\":$z,\"height\":$height,\"relief\":$relief,\"dry\":$dry}")
+        }
+    }
+    out.push("]}\n")
+    out
+}
+
+pub struct Report {
+    pub min_h: f32
+    pub max_h: f32
+    pub dry_pct10: u64
+    pub terrain_patches: i32
+    pub canopy_patches: i32
+    pub route_legs: u64
+    pub route_seconds: f64
+    pub route_los: bool
+    pub model_tris: u64
+    pub model_verts: u64
+    pub model_radius: f32
+    pub model_albedo_bytes: u64
+    pub model_orm_bytes: u64
+}
+
+pub fn run_survey(o: Options, glb_bytes: Option<Vec<u8>>) -> Option<Report> needs { std.tasks.Tasks } {
+    let prof=engine.profiler(16,16666667)
+    let t0=std.perf.now_ns()
+    let heights=surface.island_map(o.seed,o.island)
+    let t1=std.perf.now_ns()
+    engine.record_stage(mut prof,engine.STAGE_STREAM,t1-t0)
+
+    let hs=heights.view_of()
+    let n=hs.len()
+    let vmin=std.simd.f32x8.splat(hs[0])
+    let vmax=vmin
+    let zero=std.simd.f32x8.splat(0.0f32)
+    let pop=[0u64,1,1,2,1,2,2,3,1,2,2,3,2,3,3,4]
+    let dry=0u64
+    let idx=0u64
+    while idx+8<=n {
+        let v=std.simd.f32x8.load_slice(hs,idx)
+        vmin=std.simd.f32x8.min(vmin,v)
+        vmax=std.simd.f32x8.max(vmax,v)
+        let mask=std.simd.boolx8.bitmask(v>zero).to_u64()
+        dry+=pop[mask&15u64]+pop[(mask>>4)&15u64]
+        idx+=8
+    }
+    let min_h=std.simd.f32x8.reduce_min(vmin)
+    let max_h=std.simd.f32x8.reduce_max(vmax)
+    while idx<n {
+        let h=hs[idx]
+        if h<min_h { min_h=h }
+        if h>max_h { max_h=h }
+        if h>0.0f32 { dry+=1 }
+        idx+=1
+    }
+    let dry_pct10=(dry*1000)/n
+
+    let terrain=surface.index(heights)
+    let pilot=surface.start(heights)
+    let t_cull=std.perf.now_ns()
+    let (visible,canopy)=surface.tiles_with_canopy(terrain,pilot,16.0/9.0,o.island)
+    let f=engine.frustum(pilot.x.to_f32(),pilot.y.to_f32(),pilot.z.to_f32(),pilot.yaw,pilot.pitch,0.59,16.0/9.0,1.0f32,3500.0f32)
+    let probe_spheres: Vec<engine.Sphere> = [
+        engine.Sphere { center: engine.vec3(-218.0f32, 12.0f32, 1202.0f32), radius: 24.0f32 },
+        engine.Sphere { center: engine.vec3(-182.0f32, 10.0f32, 1248.0f32), radius: 12.0f32 },
+    ]
+    let vis_probes: Vec<u32> = Vec.with_capacity(2)
+    let _=engine.cull_spheres(f,probe_spheres.view_of(),mut vis_probes)
+    engine.record_stage(mut prof,engine.STAGE_CULL,std.perf.now_ns()-t_cull)
+    let terrain_patches=visible[0]+visible[1]+visible[2]+visible[3]+visible[4]
+    let canopy_patches=(canopy.len()/4).to_i32()
+
+    let route_legs=0u64
+    let route_seconds=0.0
+    let route_los=false
+    if o.has_route {
+        let t_sim=std.perf.now_ns()
+        let empty: Vec<f64> = []
+        let path=surface.trail_dynamic(heights,pilot,empty.view_of(),o.ax,o.az,o.bx,o.bz,256)
+        engine.record_stage(mut prof,engine.STAGE_SIM,std.perf.now_ns()-t_sim)
+        if path.is_empty() { return .None }
+        route_legs=path.len()
+        route_seconds=surface.trail_duration(path)
+        let ha=surface.height(heights,o.ax.to_f64(),o.az.to_f64())
+        let hb=surface.height(heights,o.bx.to_f64(),o.bz.to_f64())
+        route_los=surface.line_of_sight_accel(terrain,heights,pilot,o.ax.to_f64(),ha+1.8,o.az.to_f64(),o.bx.to_f64(),hb+1.8,o.bz.to_f64())
+    }
+
+    let model_tris=0u64
+    let model_verts=0u64
+    let model_radius=0.0f32
+    let model_albedo_bytes=0u64
+    let model_orm_bytes=0u64
+    if !o.forge_kind.is_empty() {
+        let generated = if o.forge_kind=="station" { forge.station(o.seed,2) } else { forge.lookout(o.seed,3) }
+        let .Some(raw) = generated else { return .None }
+        let .Some(m)=assets.decode(raw.view_of()) else { return .None }
+        model_verts=m.vertices.len()/8
+        model_tris=m.indices.len()/3
+        model_radius=m.radius
+        model_albedo_bytes=m.albedo.len()
+        model_orm_bytes=m.orm.len()
+    } else if glb_bytes is .Some(raw) {
+        let .Some(m)=assets.decode(raw.view_of()) else { return .None }
+        model_verts=m.vertices.len()/8
+        model_tris=m.indices.len()/3
+        model_radius=m.radius
+        model_albedo_bytes=m.albedo.len()
+        model_orm_bytes=m.orm.len()
+    }
+    engine.end_frame(mut prof,std.perf.now_ns()-t0,0)
+
+    .Some(Report {
+        min_h, max_h, dry_pct10, terrain_patches, canopy_patches,
+        route_legs, route_seconds, route_los, model_tris, model_verts,
+        model_radius, model_albedo_bytes, model_orm_bytes,
+    })
+}
+
+priv fn execute(o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if o.help {
+        std.sys.Stdio.write_out("$HELP\n")?
+        return 0
+    }
+    if o.site_step>0 {
+        let heights=surface.island_map(o.seed,o.island)
+        std.sys.Stdio.write_out(site_grid(o,heights))?
+        return 0
+    }
+    if o.all {
+        let total_start=std.perf.now_ns()
+        for id in [surface.ASTER,surface.RIME,surface.EMBER] {
+            let job=Options {
+                island: id, seed: default_seed(id),
+                has_route: id==surface.RIME, ax: -182, az: 1248, bx: -208, bz: 1218,
+                forge_kind: if id==surface.ASTER { "lookout" } else if id==surface.RIME { "station" } else { "" },
+            }
+            let s0=std.perf.now_ns()
+            let .Some(r)=run_survey(job,.None) else {
+                std.sys.Stdio.eprintln("Archipelago survey failed on ${island_name(id)}")
+                return 1
+            }
+            let ms=(std.perf.now_ns()-s0)/1000000
+            std.sys.Stdio.write_out("Survey | ${island_name(id)} | seed ${job.seed} | elev ${r.min_h.round().to_i32()}..${r.max_h.round().to_i32()} m | dry ${r.dry_pct10/10}.${r.dry_pct10%10}% | patches ${r.terrain_patches} (${r.canopy_patches} canopy) | ${ms} ms\n")?
+            if job.has_route {
+                let dur10=(r.route_seconds*10.0).round().to_u64()
+                let los=if r.route_los { "LOS clear" } else { "LOS terrain-occluded" }
+                std.sys.Stdio.write_out("Route  | (${job.ax}, ${job.az}) -> (${job.bx}, ${job.bz}) | ${r.route_legs} legs | ${dur10/10}.${dur10%10} s | $los\n")?
+            }
+            if r.model_tris>0 {
+                std.sys.Stdio.write_out("Asset  | forge:${job.forge_kind} | ${r.model_verts} verts | ${r.model_tris} tris | radius ${r.model_radius} | albedo ${r.model_albedo_bytes} B | orm ${r.model_orm_bytes} B\n")?
+            }
+        }
+        let total_ms=(std.perf.now_ns()-total_start)/1000000
+        std.sys.Stdio.write_out("Archipelago audit complete | 3 islands | 2 procedural families | ${total_ms} ms\n")?
+        return 0
+    }
+    let glb: Option<Vec<u8>> = if !o.glb_path.is_empty() {
+        let info=std.sys.Fs.stat(o.glb_path) ?? {
+            std.sys.Stdio.eprintln("Could not stat ${o.glb_path}")
+            return 1
+        }
+        if info.len>134217728 {
+            std.sys.Stdio.eprintln("GLB exceeds 128 MiB limit: ${o.glb_path}")
+            return 1
+        }
+        let raw=std.sys.Fs.read(o.glb_path) ?? {
+            std.sys.Stdio.eprintln("Could not read ${o.glb_path}")
+            return 1
+        }
+        .Some(move raw)
+    } else { .None }
+
+    let start=std.perf.now_ns()
+    let .Some(r)=run_survey(o,glb) else {
+        std.sys.Stdio.eprintln("Survey failed: blocked route or invalid GLB asset.")
+        return 1
+    }
+    let ms=(std.perf.now_ns()-start)/1000000
+    std.sys.Stdio.write_out("Survey | ${island_name(o.island)} | seed ${o.seed} | elev ${r.min_h.round().to_i32()}..${r.max_h.round().to_i32()} m | dry ${r.dry_pct10/10}.${r.dry_pct10%10}% | patches ${r.terrain_patches} (${r.canopy_patches} canopy) | ${ms} ms\n")?
+    if o.has_route {
+        let dur10=(r.route_seconds*10.0).round().to_u64()
+        let los=if r.route_los { "LOS clear" } else { "LOS terrain-occluded" }
+        std.sys.Stdio.write_out("Route  | (${o.ax}, ${o.az}) -> (${o.bx}, ${o.bz}) | ${r.route_legs} legs | ${dur10/10}.${dur10%10} s | $los\n")?
+    }
+    if r.model_tris>0 {
+        let label=if !o.forge_kind.is_empty() { "forge:${o.forge_kind}" } else { o.glb_path.clone() }
+        std.sys.Stdio.write_out("Asset  | $label | ${r.model_verts} verts | ${r.model_tris} tris | radius ${r.model_radius} | albedo ${r.model_albedo_bytes} B | orm ${r.model_orm_bytes} B\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let .Some(o)=parse_options(std.os.args()) else {
+        std.sys.Stdio.eprintln("Invalid arguments.\n$HELP")
+        return 2
+    }
+    provide { std.tasks.PoolTasks } {
+        try { execute(o)? } catch { std.sys.IoError { .. } => 1 }
+    }
+}

@@ -1,0 +1,363 @@
+namespace surface
+
+/// Result of a terrain or combined scene raycast in world metres (Y up).
+@derive(Copy)
+pub struct RayHit {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub distance: f64
+    pub hit_solid: bool
+    /// Installation order in Pilot's current obstacle list, -1 for terrain.
+    pub solid_index: i32 = -1
+}
+
+@derive(Copy)
+priv enum TraceHit {
+    Miss,
+    Water,
+    Land(RayHit),
+}
+
+// Clip [0, limit] to the horizontal terrain domain [-EDGE, EDGE]^2 and stop
+// once a downward ray drops beneath sea level (-0.05 m).
+priv fn clip_domain(ox: f64, oy: f64, oz: f64, ux: f64, uy: f64, uz: f64, limit: f64) -> Option<(f64, f64)> {
+    let t0 = 0.0
+    let t1 = limit
+    if ux.abs() < 1e-12 {
+        if ox < -EDGE || ox > EDGE { return .None }
+    } else {
+        let a = (-EDGE - ox) / ux
+        let b = (EDGE - ox) / ux
+        t0 = std.num.max(t0, std.num.min(a, b))
+        t1 = std.num.min(t1, std.num.max(a, b))
+    }
+    if uz.abs() < 1e-12 {
+        if oz < -EDGE || oz > EDGE { return .None }
+    } else {
+        let a = (-EDGE - oz) / uz
+        let b = (EDGE - oz) / uz
+        t0 = std.num.max(t0, std.num.min(a, b))
+        t1 = std.num.min(t1, std.num.max(a, b))
+    }
+    if uy < -1e-12 {
+        let t_sea = (-0.05 - oy) / uy
+        if t_sea < t0 { return .None }
+        t1 = std.num.min(t1, t_sea)
+    } else if oy < -0.05 && uy <= 1e-12 {
+        return .None
+    }
+    if t1 < t0 { return .None }
+    .Some((t0, t1))
+}
+
+@inline
+priv fn eval_tri(h00: f64, h10: f64, h01: f64, h11: f64, tri1: bool, s: f64, t: f64) -> f64 {
+    if tri1 { h00 * (1.0 - s - t) + h10 * s + h01 * t }
+    else { h11 * (s + t - 1.0) + h10 * (1.0 - t) + h01 * (1.0 - s) }
+}
+
+// Analytical linear root on a single planar triangle sub-interval [s0, s1].
+priv fn test_tri_segment(ox: f64, oy: f64, oz: f64, ux: f64, uy: f64, uz: f64,
+                         ci: f64, cj: f64, h00: f64, h10: f64, h01: f64, h11: f64,
+                         tri1: bool, s0: f64, s1: f64) -> TraceHit {
+    let u0 = (ox + ux * s0 + EDGE) * 0.5 - ci
+    let v0 = (oz + uz * s0 + EDGE) * 0.5 - cj
+    let u1 = (ox + ux * s1 + EDGE) * 0.5 - ci
+    let v1 = (oz + uz * s1 + EDGE) * 0.5 - cj
+    let ha = eval_tri(h00, h10, h01, h11, tri1, u0, v0)
+    let hb = eval_tri(h00, h10, h01, h11, tri1, u1, v1)
+    let da = (oy + uy * s0) - ha
+    if da <= 0.0 {
+        let hy = oy + uy * s0
+        if ha < 0.0 || hy < -0.05 { return .Water }
+        return .Land(RayHit { x: ox + ux * s0, y: ha, z: oz + uz * s0, distance: s0, hit_solid: false })
+    }
+    let db = (oy + uy * s1) - hb
+    if db <= 0.0 {
+        let denom = da - db
+        let tau = if denom > 1e-18 { s0 + (s1 - s0) * (da / denom) } else { s1 }
+        let u = (ox + ux * tau + EDGE) * 0.5 - ci
+        let v = (oz + uz * tau + EDGE) * 0.5 - cj
+        let gh = eval_tri(h00, h10, h01, h11, tri1, u, v)
+        let hy = oy + uy * tau
+        if gh < 0.0 || hy < -0.05 { return .Water }
+        return .Land(RayHit { x: ox + ux * tau, y: gh, z: oz + uz * tau, distance: tau, hit_solid: false })
+    }
+    .Miss
+}
+
+// Exact ray intersection with both diagonal-split triangles of 2 m cell (ci, cj).
+priv fn test_cell(heights: [f32], ci: u64, cj: u64,
+                  ox: f64, oy: f64, oz: f64, ux: f64, uy: f64, uz: f64,
+                  ta: f64, tb: f64) -> TraceHit {
+    let k = ci + cj * SIDE
+    let h00 = heights[k].to_f64()
+    let h10 = heights[k + 1].to_f64()
+    let h01 = heights[k + SIDE].to_f64()
+    let h11 = heights[k + SIDE + 1].to_f64()
+    let cell_max = std.num.max(std.num.max(h00, h10), std.num.max(h01, h11))
+    let ya = oy + uy * ta
+    let yb = oy + uy * tb
+    if std.num.min(ya, yb) > cell_max + 1e-9 { return .Miss }
+    if cell_max < -0.05 {
+        if std.num.min(ya, yb) <= cell_max { return .Water }
+        return .Miss
+    }
+    let cif = ci.to_f64()
+    let cjf = cj.to_f64()
+    let ua = (ox + ux * ta + EDGE) * 0.5 - cif
+    let va = (oz + uz * ta + EDGE) * 0.5 - cjf
+    let du = ux * 0.5
+    let dv = uz * 0.5
+    let dw = du + dv
+    let wa = ua + va
+    let wb = wa + dw * (tb - ta)
+    if (wa - 1.0) * (wb - 1.0) < 0.0 && dw.abs() > 1e-12 {
+        let tm = ta + (1.0 - wa) / dw
+        if tm > ta && tm < tb {
+            let tri_first = wa <= 1.0
+            let first = test_tri_segment(ox, oy, oz, ux, uy, uz, cif, cjf, h00, h10, h01, h11, tri_first, ta, tm)
+            if !(first is .Miss) { return first }
+            return test_tri_segment(ox, oy, oz, ux, uy, uz, cif, cjf, h00, h10, h01, h11, !tri_first, tm, tb)
+        }
+    }
+    let tri1 = 0.5 * (wa + wb) <= 1.0
+    test_tri_segment(ox, oy, oz, ux, uy, uz, cif, cjf, h00, h10, h01, h11, tri1, ta, tb)
+}
+
+// 2D Amanatides-Woo DDA across 2 m terrain cells over ray interval [t_start, t_end].
+priv fn trace_fine_dda(heights: [f32], ox: f64, oy: f64, oz: f64,
+                       ux: f64, uy: f64, uz: f64, t_start: f64, t_end: f64) -> TraceHit {
+    let grid_n = (SIDE - 1).to_i64()
+    let px = ox + ux * t_start
+    let pz = oz + uz * t_start
+    let gx = ((px + EDGE) * 0.5).floor().to_i64()
+    let gz = ((pz + EDGE) * 0.5).floor().to_i64()
+    if gx >= grid_n { gx = grid_n - 1 }
+    if gx < 0 { gx = 0 }
+    if gz >= grid_n { gz = grid_n - 1 }
+    if gz < 0 { gz = 0 }
+    let step_x = if ux > 1e-12 { 1i64 } else if ux < -1e-12 { -1i64 } else { 0i64 }
+    let step_z = if uz > 1e-12 { 1i64 } else if uz < -1e-12 { -1i64 } else { 0i64 }
+    let t_dx = if step_x != 0 { 2.0 / ux.abs() } else { 1e30 }
+    let t_dz = if step_z != 0 { 2.0 / uz.abs() } else { 1e30 }
+    let t_mx = if step_x > 0 { (-EDGE + (gx + 1).to_f64() * 2.0 - ox) / ux }
+               else if step_x < 0 { (-EDGE + gx.to_f64() * 2.0 - ox) / ux }
+               else { 1e30 }
+    let t_mz = if step_z > 0 { (-EDGE + (gz + 1).to_f64() * 2.0 - oz) / uz }
+               else if step_z < 0 { (-EDGE + gz.to_f64() * 2.0 - oz) / uz }
+               else { 1e30 }
+    if t_mx < t_start { t_mx = t_start }
+    if t_mz < t_start { t_mz = t_start }
+    let t_cur = t_start
+    while t_cur <= t_end && gx >= 0 && gx < grid_n && gz >= 0 && gz < grid_n {
+        let t_next = std.num.min(t_end, std.num.min(t_mx, t_mz))
+        let res = test_cell(heights, gx.to_u64(), gz.to_u64(), ox, oy, oz, ux, uy, uz, t_cur, t_next)
+        if !(res is .Miss) { return res }
+        if t_next >= t_end { break }
+        if t_mx <= t_mz {
+            gx += step_x
+            t_cur = t_mx
+            t_mx += t_dx
+        } else {
+            gz += step_z
+            t_cur = t_mz
+            t_mz += t_dz
+        }
+    }
+    .Miss
+}
+
+// Hierarchical 128 m patch -> 16 m macro-cell -> 2 m fine triangle DDA.
+priv fn trace_macro_dda(terrain: Terrain, heights: [f32], ox: f64, oy: f64, oz: f64,
+                        ux: f64, uy: f64, uz: f64, t_start: f64, t_end: f64) -> TraceHit {
+    let grid_n = MACRO_TILES.to_i64()
+    let step_m = 16.0
+    let inv = 1.0 / step_m
+    let px = ox + ux * t_start
+    let pz = oz + uz * t_start
+    let gx = ((px + EDGE) * inv).floor().to_i64()
+    let gz = ((pz + EDGE) * inv).floor().to_i64()
+    if gx >= grid_n { gx = grid_n - 1 }
+    if gx < 0 { gx = 0 }
+    if gz >= grid_n { gz = grid_n - 1 }
+    if gz < 0 { gz = 0 }
+    let step_x = if ux > 1e-12 { 1i64 } else if ux < -1e-12 { -1i64 } else { 0i64 }
+    let step_z = if uz > 1e-12 { 1i64 } else if uz < -1e-12 { -1i64 } else { 0i64 }
+    let t_dx = if step_x != 0 { step_m / ux.abs() } else { 1e30 }
+    let t_dz = if step_z != 0 { step_m / uz.abs() } else { 1e30 }
+    let t_mx = if step_x > 0 { (-EDGE + (gx + 1).to_f64() * step_m - ox) / ux }
+               else if step_x < 0 { (-EDGE + gx.to_f64() * step_m - ox) / ux }
+               else { 1e30 }
+    let t_mz = if step_z > 0 { (-EDGE + (gz + 1).to_f64() * step_m - oz) / uz }
+               else if step_z < 0 { (-EDGE + gz.to_f64() * step_m - oz) / uz }
+               else { 1e30 }
+    if t_mx < t_start { t_mx = t_start }
+    if t_mz < t_start { t_mz = t_start }
+    let t_cur = t_start
+    while t_cur <= t_end && gx >= 0 && gx < grid_n && gz >= 0 && gz < grid_n {
+        let t_next = std.num.min(t_end, std.num.min(t_mx, t_mz))
+        let y_lo = std.num.min(oy + uy * t_cur, oy + uy * t_next)
+        let mx = gx.to_u64()
+        let mz = gz.to_u64()
+        let patch_h = terrain_patch_high(terrain, mx / 8, mz / 8)
+        if y_lo <= patch_h + 1e-9 {
+            let macro_h = terrain_macro_high(terrain, mx, mz)
+            if y_lo <= macro_h + 1e-9 {
+                let res = trace_fine_dda(heights, ox, oy, oz, ux, uy, uz, t_cur, t_next)
+                if !(res is .Miss) { return res }
+            }
+        }
+        if t_next >= t_end { break }
+        if t_mx <= t_mz {
+            gx += step_x
+            t_cur = t_mx
+            t_mx += t_dx
+        } else {
+            gz += step_z
+            t_cur = t_mz
+            t_mz += t_dz
+        }
+    }
+    .Miss
+}
+
+/// Exact analytical triangle-grid raycast against the 2049x2049 terrain
+/// heightfield (zero ridge tunneling). Stops at sea level (y < 0) without
+/// hitting submerged seabed, returning None over open water or invalid inputs.
+pub fn raycast_terrain(heights: Vec<f32>, ox: f64, oy: f64, oz: f64,
+                       dx: f64, dy: f64, dz: f64, max_dist: f64) -> Option<RayHit> {
+    if heights.len() != SIDE * SIDE || !(max_dist > 0.0) || !max_dist.is_finite() { return .None }
+    for v in [ox, oy, oz, dx, dy, dz] { if !v.is_finite() { return .None } }
+    let len2 = dx * dx + dy * dy + dz * dz
+    if !(len2 > 1e-18) { return .None }
+    let inv = 1.0 / len2.sqrt()
+    let ux = dx * inv
+    let uy = dy * inv
+    let uz = dz * inv
+    let limit = std.num.min(max_dist, 4000.0)
+    let .Some((t0, t1)) = clip_domain(ox, oy, oz, ux, uy, uz, limit) else { return .None }
+    match trace_fine_dda(heights.view_of(), ox, oy, oz, ux, uy, uz, t0, t1) {
+        .Land(hit) => .Some(hit)
+        _ => .None
+    }
+}
+
+/// Hierarchical 128 m / 16 m / 2 m DDA terrain raycast accelerated by the
+/// precomputed `Terrain` elevation pyramid. Falls back cleanly to `raycast_terrain`
+/// when `terrain` does not hold a full-resolution pyramid.
+pub fn raycast_terrain_accel(terrain: Terrain, heights: Vec<f32>, ox: f64, oy: f64, oz: f64,
+                             dx: f64, dy: f64, dz: f64, max_dist: f64) -> Option<RayHit> {
+    if !terrain_has_accel(terrain) {
+        return raycast_terrain(heights, ox, oy, oz, dx, dy, dz, max_dist)
+    }
+    if heights.len() != SIDE * SIDE || !(max_dist > 0.0) || !max_dist.is_finite() { return .None }
+    for v in [ox, oy, oz, dx, dy, dz] { if !v.is_finite() { return .None } }
+    let len2 = dx * dx + dy * dy + dz * dz
+    if !(len2 > 1e-18) { return .None }
+    let inv = 1.0 / len2.sqrt()
+    let ux = dx * inv
+    let uy = dy * inv
+    let uz = dz * inv
+    let limit = std.num.min(max_dist, 4000.0)
+    let .Some((t0, t1)) = clip_domain(ox, oy, oz, ux, uy, uz, limit) else { return .None }
+    match trace_macro_dda(terrain, heights.view_of(), ox, oy, oz, ux, uy, uz, t0, t1) {
+        .Land(hit) => .Some(hit)
+        _ => .None
+    }
+}
+
+priv fn intersect_solids(p: Pilot, ox: f64, oy: f64, oz: f64,
+                         ux: f64, uy: f64, uz: f64, mut best: Option<RayHit>, limit: f64) -> Option<RayHit> {
+    let best_t = match best {
+        .Some(hit) => hit.distance
+        .None => limit
+    }
+    for index in 0u64..p.solids.len() {
+        let solid=p.solids[index]
+        // Horizontal roof plane intersection from above.
+        if uy < -1e-9 && oy >= solid.top {
+            let tr = (solid.top - oy) / uy
+            if tr > 0.0 && tr < best_t {
+                let hx = ox + ux * tr
+                let hz = oz + uz * tr
+                if contains(solid, hx, hz, EPSILON) {
+                    best_t = tr
+                    best = .Some(RayHit { x: hx, y: solid.top, z: hz, distance: tr, hit_solid: true, solid_index:index.to_i32() })
+                }
+            }
+        }
+        // Vertical wall intersection via the exact 2D obstacle cast.
+        let hit = cast(solid, ox, oz, ux * best_t, uz * best_t, EPSILON)
+        if hit.time >= 0.0 && hit.time < 1.0 {
+            let tw = hit.time * best_t
+            let hy = oy + uy * tw
+            if tw > 0.0 && tw < best_t && hy <= solid.top && hy >= 0.0 {
+                best_t = tw
+                best = .Some(RayHit { x: ox + ux * tw, y: hy, z: oz + uz * tw, distance: tw, hit_solid: true, solid_index:index.to_i32() })
+            }
+        }
+    }
+    best
+}
+
+/// Combined raycast against both the terrain heightfield and all static
+/// building solids attached to `p` (cylinder/box walls and roof planes).
+pub fn raycast_scene(heights: Vec<f32>, p: Pilot, ox: f64, oy: f64, oz: f64,
+                     dx: f64, dy: f64, dz: f64, max_dist: f64) -> Option<RayHit> {
+    if !(max_dist > 0.0) || !max_dist.is_finite() { return .None }
+    for v in [ox, oy, oz, dx, dy, dz] { if !v.is_finite() { return .None } }
+    let len2 = dx * dx + dy * dy + dz * dz
+    if !(len2 > 1e-18) { return .None }
+    let inv = 1.0 / len2.sqrt()
+    let ux = dx * inv
+    let uy = dy * inv
+    let uz = dz * inv
+    let limit = std.num.min(max_dist, 4000.0)
+    let best = raycast_terrain(heights, ox, oy, oz, ux, uy, uz, limit)
+    intersect_solids(p, ox, oy, oz, ux, uy, uz, mut best, limit)
+}
+
+/// Pyramid-accelerated combined raycast against terrain and static solids.
+pub fn raycast_scene_accel(terrain: Terrain, heights: Vec<f32>, p: Pilot, ox: f64, oy: f64, oz: f64,
+                           dx: f64, dy: f64, dz: f64, max_dist: f64) -> Option<RayHit> {
+    if !(max_dist > 0.0) || !max_dist.is_finite() { return .None }
+    for v in [ox, oy, oz, dx, dy, dz] { if !v.is_finite() { return .None } }
+    let len2 = dx * dx + dy * dy + dz * dz
+    if !(len2 > 1e-18) { return .None }
+    let inv = 1.0 / len2.sqrt()
+    let ux = dx * inv
+    let uy = dy * inv
+    let uz = dz * inv
+    let limit = std.num.min(max_dist, 4000.0)
+    let best = raycast_terrain_accel(terrain, heights, ox, oy, oz, ux, uy, uz, limit)
+    intersect_solids(p, ox, oy, oz, ux, uy, uz, mut best, limit)
+}
+
+/// True iff the straight segment from A to B is unobstructed by terrain or
+/// static obstacles attached to `p`.
+pub fn line_of_sight(heights: Vec<f32>, p: Pilot, ax: f64, ay: f64, az: f64,
+                     bx: f64, by: f64, bz: f64) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let dist2 = dx * dx + dy * dy + dz * dz
+    if !dist2.is_finite() { return false }
+    if dist2 <= 1e-12 { return true }
+    let dist = dist2.sqrt()
+    raycast_scene(heights, p, ax, ay, az, dx, dy, dz, dist) is .None
+}
+
+/// Pyramid-accelerated line-of-sight query using `Terrain`.
+pub fn line_of_sight_accel(terrain: Terrain, heights: Vec<f32>, p: Pilot, ax: f64, ay: f64, az: f64,
+                           bx: f64, by: f64, bz: f64) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    let dist2 = dx * dx + dy * dy + dz * dz
+    if !dist2.is_finite() { return false }
+    if dist2 <= 1e-12 { return true }
+    let dist = dist2.sqrt()
+    raycast_scene_accel(terrain, heights, p, ax, ay, az, dx, dy, dz, dist) is .None
+}

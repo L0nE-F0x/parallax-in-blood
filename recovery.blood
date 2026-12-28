@@ -1,0 +1,75 @@
+namespace parallax
+
+// A draft is a complete v4 scene. Bind it to BOTH saved inputs by value, so
+// an external replacement never silently receives edits from another base.
+priv const DRAFT_NAME:str=".parallax-draft"
+priv const DRAFT_LIMIT:u64=98432
+priv struct Draft {
+    owned:str=""
+    pending:bool=false
+}
+
+priv fn draft_header(p:Project) -> str {
+    "PARALLAX DRAFT 1\n${p.manifest.len()} ${p.original.len()}\n${p.manifest}${p.original}"
+}
+
+priv fn draft_read(p:Project) -> Option<str> needs { std.sys.Fs } {
+    project_text(p.root,DRAFT_NAME,DRAFT_LIMIT)
+}
+
+// The caller holds the same project lock used by Save and agent updates.
+// Only retire bytes this session actually wrote or explicitly recovered.
+priv fn draft_forget(mut draft:Draft,p:Project) -> bool needs { std.sys.Fs } {
+    if draft.owned.is_empty() { return true }
+    if (draft_read(p) ?? return false)!=draft.owned { return false }
+    std.sys.Fs.remove(std.path.join(p.root,DRAFT_NAME)) ?? return false
+    draft.owned=""
+    true
+}
+
+priv fn draft_write(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys.Fs } {
+    if p.root.is_empty() || p.mode!=0 || !project_current(p) { return false }
+    if !project_dirty(p,j) { return draft_forget(mut draft,p) }
+    let path=std.path.join(p.root,DRAFT_NAME)
+    if draft.owned.is_empty() {
+        if (try std.sys.Fs.lstat(path)) is .Ok { return false }
+    } else if (draft_read(p) ?? return false)!=draft.owned { return false }
+    let data=draft_header(p)
+    data.push(encode_project_scene(j.editor.scene,j.settings))
+    if data.len()>DRAFT_LIMIT { return false }
+    if data!=draft.owned {
+        std.sys.Fs.write_atomic(path,data) ?? return false
+        draft.owned=move data
+    }
+    true
+}
+
+priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { std.sys.Fs } {
+    if p.mode!=0 || project_dirty(p,j) || !project_current(p) { return false }
+    let data=draft_read(p) ?? return false
+    let scene_text=data.strip_prefix(draft_header(p)) ?? return false
+    if scene_text.len()>PROJECT_SCENE_BYTES || !scene_text.starts_with("PARALLAX 4\n") { return false }
+    let (scene,settings)=validated_layout(j,scene_text,true,p.slots) ?? return false
+    if scene.next_id<p.saved.scene.next_id || encode_project_scene(scene,settings)!=scene_text { return false }
+    remember_scene(mut j)
+    j.settings.exposure=settings.exposure
+    j.settings.sun=settings.sun
+    j.settings.cover=settings.cover
+    apply_edit(mut j,move scene)
+    draft.owned=move data
+    true
+}
+
+priv fn sync_draft(mut draft:Draft,p:Project,j:Journey,discard:bool) needs { Desktop,std.sys.Fs } {
+    if !draft.pending && draft.owned.is_empty() && (discard || !project_dirty(p,j)) { return }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 {
+        if !draft.pending { notify_studio("Project busy. Recovery draft update pending.") }
+        draft.pending=true
+        return
+    }
+    defer Desktop.project_unlock(lock)
+    draft.pending=false
+    let ok=if discard { draft_forget(mut draft,p) } else { draft_write(mut draft,p,j) }
+    if !ok { notify_studio("Recovery unavailable. Check for a prior draft or external changes.") }
+}

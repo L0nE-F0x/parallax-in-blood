@@ -1,0 +1,117 @@
+namespace survey
+
+test "sites requires one known world, bounded signed coordinates and a positive grid step" {
+    let .Some(o)=parse_options(["--sites","ember","-1850","1850","100"]) else { assert false; return }
+    assert o.island==surface.EMBER && o.seed==1804 && o.ax== -1850 && o.az==1850 && o.site_step==100
+    assert parse_options(["--sites"]) is .None
+    assert parse_options(["--sites","ocean","0","0","1"]) is .None
+    assert parse_options(["--sites","aster","-1851","0","1"]) is .None
+    assert parse_options(["--sites","rime","0","1851","1"]) is .None
+    assert parse_options(["--sites","rime","0","0","0"]) is .None
+    assert parse_options(["--sites","aster","0","0","-1"]) is .None
+    assert parse_options(["--sites","aster","0","0","101"]) is .None
+    assert parse_options(["--sites","rime","0","0","1.5"]) is .None
+    assert parse_options(["--sites","rime","0","0","1","--seed","42"]) is .None
+    assert parse_options(["--all","--sites","rime","0","0","1"]) is .None
+}
+
+priv fn verify_sites(text:str,world:str,o:Options,heights:Vec<f32>,count:u64) -> bool {
+    try {
+        let cursor=std.json.Cursor.new(text)
+        let doc=cursor.next_doc()? ?? return false
+        if !cursor.at_end() || doc.field("world")?.as_str()?!=world ||
+           doc.field("seed")?.as_u64()?!=o.seed || doc.field("x")?.as_i64()?!=o.ax.to_i64() ||
+           doc.field("z")?.as_i64()?!=o.az.to_i64() || doc.field("step")?.as_u64()?!=o.site_step.to_u64() {
+            return false
+        }
+        let points=doc.field("sites")?
+        let n=0u64
+        let previous= -1i64
+        while points.next_elem()? is .Some(point) {
+            let x=point.field("x")?.as_i64()?
+            let z=point.field("z")?.as_i64()?
+            if x.abs()>1850 || z.abs()>1850 { return false }
+            let dx=x-o.ax.to_i64()
+            let dz=z-o.az.to_i64()
+            let step=o.site_step.to_i64()
+            if dx%step!=0 || dz%step!=0 || dx.abs()>4*step || dz.abs()>4*step { return false }
+            let order=(dz/step+4)*9+dx/step+4
+            if order<=previous { return false }
+            previous=order
+            let h=surface.height(heights,x.to_f64(),z.to_f64())
+            if (point.field("height")?.as_f64()?-h).abs()>1e-8 ||
+               point.field("relief")?.as_f64()?<0.0 || point.field("dry")?.as_bool()?!=(h>=0.5) { return false }
+            n+=1
+        }
+        n==count
+    } catch { std.json.Bad { .. } => false }
+}
+
+test "sites emits deterministic row-major JSON on each island and clips both boundary directions" {
+    provide { std.tasks.PoolTasks } {
+        for world in ["aster","rime","ember"] {
+            let .Some(o)=parse_options(["--sites",world.clone(),"-218","1202","15"]) else { assert false; return }
+            let heights=surface.island_map(o.seed,o.island)
+            let grid=site_grid(o,heights)
+            assert grid==site_grid(o,heights)
+            assert grid.len()<32768 && verify_sites(grid,world,o,heights,81)
+            assert surface.height(heights,-218.0,1202.0)>=0.5
+            o.ax= -1850
+            o.az=1850
+            o.site_step=100
+            assert verify_sites(site_grid(o,heights),world,o,heights,25)
+        }
+    }
+}
+
+test "sites reports the dry threshold and the full eight metre relief around a foundation" {
+    let heights=Vec.filled(surface.SIDE*surface.SIDE,0.5f32)
+    let middle=surface.SIDE/2
+    heights[(middle+2)*surface.SIDE+middle-2]= -1.5f32
+    heights[(middle-2)*surface.SIDE+middle+2]=3.0f32
+    let o=Options { site_step:1 }
+    let grid=site_grid(o,heights)
+    assert verify_sites(grid,"aster",o,heights,81)
+    try {
+        let cursor=std.json.Cursor.new(grid)
+        let .Some(doc)=cursor.next_doc()? else { assert false; return }
+        let centre=doc.field("sites")?.index(40)?
+        assert centre.field("relief")?.as_f64()?==4.5
+        assert centre.field("dry")?.as_bool()?
+    } catch { std.json.Bad { .. } => { assert false } }
+}
+
+test "survey option parser handles negative coordinates, islands and rejects invalid flags" {
+    let .Some(o)=parse_options(["--island","rime","--route","-182","1248","-208","1218","--forge","station"]) else {
+        assert false; return
+    }
+    assert o.island==surface.RIME && o.seed==731 && o.has_route
+    assert o.ax== -182 && o.az==1248 && o.bx== -208 && o.bz==1218 && o.forge_kind=="station"
+    let .Some(h)=parse_options(["--help"]) else { assert false; return }
+    assert h.help
+    let .Some(a)=parse_options(["--all"]) else { assert false; return }
+    assert a.all
+    assert parse_options(["--island","mars"]) is .None
+    assert parse_options(["--route","-182","1248"]) is .None
+    assert parse_options(["--route","-2500","0","0","0"]) is .None
+    assert parse_options(["--forge","castle"]) is .None
+    assert parse_options(["--glb","bad.obj"]) is .None
+}
+
+test "headless survey runs terrain, A* route and Forge GLB validation without C or OpenGL" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(o)=parse_options(["--island","rime","--route","-182","1248","-208","1218","--forge","station"]) else {
+            assert false; return
+        }
+        let .Some(r)=run_survey(o,.None) else { assert false; return }
+        assert r.max_h>600.0f32 && r.min_h<0.0f32 && r.dry_pct10>100
+        assert r.terrain_patches>0 && r.canopy_patches>0
+        assert r.route_legs>0 && r.route_seconds>10.0
+        assert r.model_tris>100 && r.model_verts>100 && r.model_albedo_bytes>100 && r.model_orm_bytes>100
+        // Unroutable deep-water destination cleanly returns None.
+        let .Some(bad)=parse_options(["--island","rime","--route","-182","1248","0","1850"]) else {
+            assert false; return
+        }
+        assert run_survey(bad,.None) is .None
+    }
+}

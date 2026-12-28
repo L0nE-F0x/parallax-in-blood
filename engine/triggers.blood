@@ -1,0 +1,18 @@
+namespace engine
+
+/// First contact of a segment with a closed sphere as a fraction of travel.
+/// Starting inside fires at fraction zero, even for a stationary actor.
+pub fn trigger_entry(start:Vec3,finish:Vec3,zone:Sphere) -> Option<f32> {
+    if !(zone.radius>0.0) { return .None }
+    let offset=vec3(start.x-zone.center.x,start.y-zone.center.y,start.z-zone.center.z)
+    let c=vec3_dot(offset,offset)-zone.radius*zone.radius
+    if c<=0.0 { return .Some(0.0f32) }
+    let path=vec3(finish.x-start.x,finish.y-start.y,finish.z-start.z)
+    let a=vec3_dot(path,path)
+    let b=vec3_dot(offset,path)
+    if !(a>0.0 && b<0.0) { return .None }
+    let determinant=b*b-a*c
+    if !(determinant>=0.0) { return .None }
+    let fraction=c/(-b+determinant.sqrt())
+    if fraction>=0.0 && fraction<=1.0 { .Some(fraction) } else { .None }
+}

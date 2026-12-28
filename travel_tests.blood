@@ -1,0 +1,93 @@
+namespace parallax
+
+test "Enter follows the entire trip and Backspace returns to the galaxy" {
+    let j=start_journey(Options {},Vec.filled(2049*2049,5.0f32))
+    assert j.view==GALAXY && j.viewer.hud
+    for v in [SYSTEM,NERIS,COAST] { assert command(mut j,13) && j.view==v }
+    assert j.passage.direction==1 && command(mut j,13) && j.passage.direction==0
+    assert !surface.grounded(j.pilot)
+    assert command(mut j,127) && surface.moving(j.transit)
+    let still=Vec.filled(8,0.0f32)
+    for _ in 0..8 { update(mut j,250000000,still) }
+    assert surface.grounded(j.pilot) && !surface.moving(j.transit)
+    let before=j.pilot.z
+    update(mut j,100000000,[0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0])
+    assert j.pilot.z<before && j.pilot.z>before-1.0
+    assert command(mut j,13) && surface.moving(j.transit)
+    assert command(mut j,13) && !surface.grounded(j.pilot)
+    for v in [NERIS,SYSTEM,GALAXY] { assert command(mut j,8) && j.view==v }
+    assert command(mut j,'h') && !j.viewer.hud
+    assert command(mut j,127) && j.view==GALAXY
+    assert !command(mut j,27)
+}
+
+test "Tab cycles through the bodies and tracking cameras have valid data" {
+    let j=start_journey(Options {},[])
+    for v in [SYSTEM,NERIS,RINGS,MOON,SCOUT,CINDER,FROST,NERIS] {
+        assert command(mut j,9) && j.view==v
+        let ships=engine.transforms(j.fleet)
+        let data=system_frame(j,mut ships)
+        assert data.len()==38 && ships.len()==18*16
+        for n in data { assert n.abs()<100.0 }
+        let d=j.viewer.camera.distance
+        move_camera(mut j,0.01,0.0,1.0)
+        assert j.viewer.camera.distance<d
+        assert command(mut j,'r') && j.view==v && j.viewer.camera.distance==d
+    }
+}
+
+test "pause stops movement, sector visits and the simulation clock" {
+    let j=start_journey(Options { scene: COAST },Vec.filled(2049*2049,5.0f32))
+    let delta: Vec<f32> = [3.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0]
+    let before_z=j.pilot.z
+    let before_yaw=j.pilot.yaw
+    assert command(mut j,' ')
+    for _ in 0..20 { update(mut j,250000000,delta) }
+    assert engine.visits(j.fleet)==0 && j.viewer.clock.ticks==0
+    assert j.pilot.z==before_z && j.pilot.yaw>before_yaw
+    assert command(mut j,' ')
+    for _ in 0..20 { update(mut j,250000000,delta) }
+    assert engine.visits(j.fleet)>0 && j.viewer.clock.ticks==600
+    assert j.pilot.z<before_z
+}
+
+test "live controls have scene-specific ranges, defaults and escape behavior" {
+    let j=start_journey(Options { scene: NERIS },[])
+    assert command(mut j,'i') && j.settings.open
+    let d=j.viewer.camera.distance
+    for _ in 0..33 { assert command(mut j,']') && command(mut j,'-') && command(mut j,',') }
+    assert j.settings.exposure==20 && j.settings.cover==0 && j.settings.sun==3
+    assert j.viewer.camera.distance==d && command(mut j,'v') && j.settings.wire
+    assert command(mut j,'0') && j.settings.cover==8 && !j.settings.wire
+    assert command(mut j,27) && !j.settings.open && j.view==NERIS
+    assert command(mut j,27) && j.view==SYSTEM
+}
+
+test "validate scene and mode choices before setup" {
+    assert options(["--scene","walk","--edit"]) is .Some
+    assert options(["--scene","bogus"]) is .None
+    assert options(["--scene","rings","--routes"]) is .None
+    assert options(["--scene","flight","--view","3"]) is .None
+    assert options(["--scene","planet","--physics","1"]) is .None
+    assert options(["--scene","flight","--tour"]) is .None
+    assert options(["--tour","--film"]) is .None
+    assert options(["--replay","--scene","planet"]) is .None
+    assert options(["--replay","--stars","1000000"]) is .Some
+    assert options(["--replay","--stars","1000000","--profile"]) is .Some
+    assert options(["--crossing","--replay","--profile"]) is .Some
+    assert options(["--scene","flight","--telemetry"]) is .Some
+    assert options(["--scene","flight","--controls"]) is .Some
+}
+
+test "F1 controls, F3 telemetry and Shift fast-edit keys work cleanly" {
+    let j=start_journey(Options { scene: COAST },Vec.filled(2049*2049,5.0f32))
+    assert !j.settings.help && !j.settings.telemetry
+    assert command(mut j,134) && j.settings.help
+    assert command(mut j,27) && !j.settings.help
+    assert command(mut j,135) && j.settings.telemetry
+    assert command(mut j,135) && !j.settings.telemetry
+    assert command(mut j,'i') && j.settings.open
+    let start_x=j.editor.scene.items[0].x
+    assert command(mut j,137) && j.editor.scene.items[0].x==start_x+5
+    assert command(mut j,141) && j.editor.scene.items[0].yaw==45
+}

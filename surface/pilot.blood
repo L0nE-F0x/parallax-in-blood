@@ -1,0 +1,207 @@
+namespace surface
+
+priv const EYE: f64 = 1.78
+
+pub struct Pilot {
+    pub x: f64 = 0.0
+    pub y: f64 = 189.0
+    pub z: f64 = 1235.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = -0.100
+    priv walking: bool = false
+    priv in_air: bool = false
+    priv velocity: f64 = 0.0
+    priv coyote: f32 = 0.0
+    priv jump_buf: f32 = 0.0
+    priv solids: Vec<Solid> = []
+}
+
+priv fn floor_at(heights: Vec<f32>, x: f64, z: f64) -> f64 {
+    std.num.max(0.0, height(heights,x,z))
+}
+
+pub fn start(heights: Vec<f32>) -> Pilot {
+    let p = Pilot {}
+    p.y = std.num.max(p.y, floor_at(heights,p.x,p.z)+EYE)
+    p
+}
+
+/// Walking mode remains active throughout jumps. See airborne for contact status.
+pub fn grounded(p: Pilot) -> bool { p.walking }
+
+pub fn altitude(p: Pilot, heights: Vec<f32>) -> f64 {
+    std.num.max(0.0,p.y-support(p,p.x,p.z,floor_at(heights,p.x,p.z))-EYE)
+}
+
+/// Land directly below the aircraft. If over water, find the nearest safe
+/// beach on concentric rings. Takeoff gives immediate ground clearance.
+pub fn land(mut p: Pilot, heights: Vec<f32>) {
+    p.in_air=false
+    p.velocity=0.0
+    p.coyote=0.0f32
+    p.jump_buf=0.0f32
+    if p.walking {
+        p.walking = false
+        p.y += 8.0
+        return
+    }
+    let floor=support(p,p.x,p.z,height(heights,p.x,p.z))
+    if floor<0.6 {
+        let forward = p.yaw.sin_cos()
+        for ring in 1u64..441u64 {
+            let radius = 8.0 * ring.to_f64()
+            for i in 0u64..128u64 {
+                let sc = (p.yaw + std.f64.TAU*i.to_f64()/128.0).sin_cos()
+                let x = p.x + radius*sc.0
+                let z = p.z - radius*sc.1
+                let h = height(heights,x,z)
+                if h>=1.5 && h<=5.0 && support(p,x,z,h)==h && height(heights,x+6.0*forward.0,z-6.0*forward.1)>0.6 {
+                    if x.abs()>1969.0 || z.abs()>1969.0 { continue }
+                    p.x=x
+                    p.z=z
+                    p.y=h+EYE
+                    p.walking=true
+                    p.pitch=std.num.clamp(p.pitch,-0.15,0.15)
+                    return
+                }
+            }
+        }
+        return
+    }
+    p.y = floor+EYE
+    p.walking = true
+}
+
+pub fn fly(mut p: Pilot, heights: Vec<f32>, dt: f64, forward: f64, strafe: f64, up: f64, yaw: f64, pitch: f64) {
+    fly_between(mut p,heights,dt,forward,strafe,up,yaw,pitch,-1970.0,1970.0)
+}
+
+// The caller opens an east or west boundary only over a surveyed sea
+// corridor. One frame's overshoot is carried into the next local frame.
+pub fn fly_between(mut p: Pilot, heights: Vec<f32>, dt: f64, forward: f64, strafe: f64, up: f64, yaw: f64, pitch: f64,
+                   west: f64,east: f64) {
+    p.yaw += yaw
+    p.pitch = std.num.clamp(p.pitch+pitch,-1.54,1.54)
+    let speed = if p.walking { 5.5 } else { 110.0 }
+    let elapsed=std.num.clamp(dt,0.0,0.25)
+    if elapsed==0.0 { return }
+    let travel = speed*elapsed/std.num.max(1.0,(forward*forward+strafe*strafe).sqrt())
+    let sc = p.yaw.sin_cos()
+    let dx = (forward*sc.0+strafe*sc.1)*travel
+    let dz = (strafe*sc.0-forward*sc.1)*travel
+    // Keep terrain samples at most one metre apart. On foot integrate
+    // gravity often enough for jumps over obstacles even on a slow frame.
+    let steps = if p.walking { 1u64+(elapsed*120.0).to_u64() } else { 1u64+travel.to_u64() }
+    let scale = 1.0/steps.to_f64()
+    let h=elapsed*scale
+    let h32=h.to_f32()
+    for _ in 0u64..steps {
+        let (x,z)=sweep(p,std.num.clamp(p.x+dx*scale,west,east),std.num.clamp(p.z+dz*scale,-1970.0,1970.0))
+        let ground=support(p,x,z,height(heights,x,z))
+        if !p.walking {
+            p.y=std.num.clamp(p.y+up*travel*scale*0.7,std.num.max(ground,0.0)+EYE,2200.0)
+            p.x=x
+            p.z=z
+            continue
+        }
+        if !p.in_air { p.coyote=0.11f32 } else { p.coyote=std.num.max(0.0f32,p.coyote-h32) }
+        if p.jump_buf>0.0f32 { p.jump_buf=std.num.max(0.0f32,p.jump_buf-h32) }
+        let rise=ground+EYE-p.y
+        let run=((x-p.x)*(x-p.x)+(z-p.z)*(z-p.z)).sqrt()
+        let limit=run*1.45+EPSILON
+        let floor=ground+EYE
+        if ground<0.25 || rise>limit {
+            // Even when blocked horizontally, finish the vertical arc.
+            floor=support(p,p.x,p.z,height(heights,p.x,p.z))+EYE
+        } else {
+            p.x=x
+            p.z=z
+            if rise < -limit { p.in_air=true }
+        }
+        if p.in_air {
+            p.y+=p.velocity*h-0.5*GRAVITY*h*h
+            p.velocity-=GRAVITY*h
+            if p.y>floor { continue }
+            if p.jump_buf>0.0f32 {
+                p.y=floor
+                p.velocity=5.2
+                p.in_air=true
+                p.jump_buf=0.0f32
+                p.coyote=0.0f32
+                continue
+            }
+            p.velocity=0.0
+            p.in_air=false
+            p.coyote=0.11f32
+        }
+        p.y=floor
+    }
+}
+
+/// GPU pose, packed as position in metres, yaw and pitch in radians.
+pub fn pose(p: Pilot) -> Vec<f32> {
+    [p.x.to_f32(),p.y.to_f32(),p.z.to_f32(),p.yaw.to_f32(),p.pitch.to_f32()]
+}
+
+@derive(Copy)
+priv struct Endpoint {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    pitch: f64 = 0.0
+    walking: bool = false
+}
+
+priv fn endpoint(p: Pilot) -> Endpoint {
+    Endpoint { x: p.x, y: p.y, z: p.z, pitch: p.pitch, walking: p.walking }
+}
+
+/// Keep the endpoints in world space, so a low frame rate changes neither
+/// the landing location nor the amount of clearance on the final frame.
+pub struct Approach {
+    priv start: Endpoint = Endpoint {}
+    priv finish: Endpoint = Endpoint {}
+    priv elapsed: f64 = 0.0
+    priv duration: f64 = 0.0
+}
+
+pub fn idle() -> Approach { Approach {} }
+
+pub fn moving(a: Approach) -> bool { a.elapsed<a.duration }
+
+pub fn approach(p: Pilot, heights: Vec<f32>) -> Approach {
+    let target=p.clone()
+    land(mut target,heights)
+    if target.walking==p.walking { return Approach {} }
+    let dx=target.x-p.x
+    let dz=target.z-p.z
+    let length=(dx*dx+dz*dz).sqrt()+(p.y-target.y).abs()
+    let duration=if p.walking { 0.65 } else { std.num.clamp(0.85+length/380.0,1.0,3.5) }
+    Approach { start: endpoint(p), finish: endpoint(target), duration }
+}
+
+/// Interpolate the camera with a smooth start and touchdown. The destination
+/// may be on a beach several hundred metres away when starting over water.
+pub fn approach_step(mut a: Approach, mut p: Pilot, heights: Vec<f32>, dt: f64) {
+    if !moving(a) { return }
+    a.elapsed+=std.num.max(dt,0.0)
+    if !moving(a) {
+        p.x=a.finish.x
+        p.z=a.finish.z
+        p.y=std.num.max(a.finish.y,support(p,p.x,p.z,floor_at(heights,p.x,p.z))+EYE)
+        p.pitch=a.finish.pitch
+        p.walking=a.finish.walking
+        p.in_air=false
+        p.velocity=0.0
+        p.coyote=0.0f32
+        p.jump_buf=0.0f32
+        return
+    }
+    let u=a.elapsed/a.duration
+    let t=u*u*(3.0-2.0*u)
+    p.x=a.start.x+(a.finish.x-a.start.x)*t
+    p.z=a.start.z+(a.finish.z-a.start.z)*t
+    let y=a.start.y+(a.finish.y-a.start.y)*t
+    p.y=std.num.max(y,support(p,p.x,p.z,floor_at(heights,p.x,p.z))+EYE)
+    p.pitch=a.start.pitch+(a.finish.pitch-a.start.pitch)*t
+}

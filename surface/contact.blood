@@ -1,0 +1,177 @@
+namespace surface
+
+// A footprint is either a circle or an oriented rectangle. Expand it by
+// each body's contact radius at query time. Rounded box corners let a
+// walking player slide past a building without catching on an invisible edge.
+priv const BODY_RADIUS: f64 = 0.34
+priv const GRAVITY: f64 = 9.81
+priv const EPSILON: f64 = 0.000001
+
+@derive(Copy)
+priv struct Solid {
+    x: f64
+    z: f64
+    top: f64
+    radius: f64 = 0.0
+    half_x: f64 = 0.0
+    half_z: f64 = 0.0
+    s: f64 = 0.0
+    c: f64 = 1.0
+}
+
+pub fn clear_obstacles(mut p: Pilot) { p.solids.clear() }
+
+priv fn contains(w: Solid, x: f64, z: f64, radius: f64) -> bool {
+    let dx=x-w.x
+    let dz=z-w.z
+    let r=w.radius+radius
+    if w.radius>0.0 { return dx*dx+dz*dz<r*r }
+    let u=std.num.max(0.0,(w.c*dx-w.s*dz).abs()-w.half_x)
+    let v=std.num.max(0.0,(w.s*dx+w.c*dz).abs()-w.half_z)
+    u*u+v*v<r*r
+}
+
+priv fn install(mut p: Pilot, solid: Solid) {
+    if p.solids.len()>=133 || !solid.x.is_finite() || !solid.z.is_finite() || !solid.top.is_finite() { return }
+    p.solids.push(solid)
+    if contains(solid,p.x,p.z,BODY_RADIUS) && p.y<solid.top+EYE {
+        p.y=solid.top+EYE
+        p.in_air=false
+        p.velocity=0.0
+        p.coyote=0.0f32
+        p.jump_buf=0.0f32
+    }
+}
+
+/// Up to 133 ground-rooted shapes (128 authored plus five runtime actors).
+/// Top is an absolute world Y. Extra shapes are ignored.
+pub fn obstacle(mut p: Pilot, x: f64, z: f64, radius: f64, top: f64) {
+    if radius>0.0 && radius.is_finite() { install(mut p,Solid { x,z,radius,top }) }
+}
+
+/// Half extents are metres before rotation. Positive yaw in radians rotates
+/// local +Z toward world +X, matching the desktop's instance transforms.
+pub fn box_obstacle(mut p: Pilot, x: f64, z: f64, half_x: f64, half_z: f64, yaw: f64, top: f64) {
+    if !half_x.is_finite() || !half_z.is_finite() || !yaw.is_finite() || half_x<=0.0 || half_z<=0.0 { return }
+    let (s,c)=yaw.sin_cos()
+    install(mut p,Solid { x,z,half_x,half_z,s,c,top })
+}
+
+priv fn support(p: Pilot, x: f64, z: f64, terrain: f64) -> f64 {
+    let floor=terrain
+    for solid in p.solids {
+        if contains(solid,x,z,BODY_RADIUS) { floor=std.num.max(floor,solid.top) }
+    }
+    floor
+}
+
+@derive(Copy)
+priv struct Hit {
+    time: f64 = 2.0
+    nx: f64 = 0.0
+    nz: f64 = 0.0
+    depth: f64 = 0.0
+}
+
+priv fn disk_hit(x: f64, z: f64, dx: f64, dz: f64, r: f64) -> Hit {
+    let d=x*x+z*z
+    if d<r*r {
+        let length=d.sqrt()
+        if length<1e-14 { return Hit { time: 0.0,nx: 1.0,depth: r } }
+        return Hit { time: 0.0,nx: x/length,nz: z/length,depth: r-length }
+    }
+    let along=dx*x+dz*z
+    let len=dx*dx+dz*dz
+    let det=along*along-len*(d-r*r)
+    if along>=0.0 || len<1e-16 || det<=0.0 { return Hit {} }
+    let time=std.num.max(0.0,(-along-det.sqrt())/len)
+    if time>1.0 { return Hit {} }
+    Hit { time,nx: (x+time*dx)/r,nz: (z+time*dz)/r }
+}
+
+// In local space the expanded rectangle has four flat edges and four
+// circular corners. Test just the faces approached by the motion.
+priv fn rect_hit(x: f64, z: f64, dx: f64, dz: f64, a: f64, b: f64, r: f64) -> Hit {
+    let qx=x.abs()-a
+    let qz=z.abs()-b
+    let sx=if x<0.0 { -1.0f64 } else { 1.0f64 }
+    let sz=if z<0.0 { -1.0f64 } else { 1.0f64 }
+    if qx<=0.0 && qz<=0.0 {
+        if qx>=qz { return Hit { time: 0.0,nx: sx,depth: r-qx } }
+        return Hit { time: 0.0,nz: sz,depth: r-qz }
+    }
+    if qx<r && qz<r {
+        let u=std.num.max(0.0,qx)*sx
+        let v=std.num.max(0.0,qz)*sz
+        if u*u+v*v<r*r { return disk_hit(u,v,dx,dz,r) }
+    }
+    if qx>=r && sx*dx<0.0 {
+        let time=(r-qx)/(sx*dx)
+        if time<=1.0 && (z+dz*time).abs()<=b { return Hit { time,nx: sx } }
+    }
+    if qz>=r && sz*dz<0.0 {
+        let time=(r-qz)/(sz*dz)
+        if time<=1.0 && (x+dx*time).abs()<=a { return Hit { time,nz: sz } }
+    }
+    let hit=Hit {}
+    for ox in [-a,a] {
+        for oz in [-b,b] {
+            let corner=disk_hit(x-ox,z-oz,dx,dz,r)
+            if corner.time<hit.time { hit=corner }
+        }
+    }
+    hit
+}
+
+priv fn cast(w: Solid, x: f64, z: f64, dx: f64, dz: f64, r: f64) -> Hit {
+    let u=x-w.x
+    let v=z-w.z
+    let bound=w.radius+w.half_x+w.half_z+r
+    if u.abs()>bound+dx.abs() || v.abs()>bound+dz.abs() { return Hit {} }
+    if w.radius>0.0 { return disk_hit(u,v,dx,dz,w.radius+r) }
+    let h=rect_hit(w.c*u-w.s*v,w.s*u+w.c*v,w.c*dx-w.s*dz,w.s*dx+w.c*dz,w.half_x,w.half_z,r)
+    Hit { time: h.time,nx: w.c*h.nx+w.s*h.nz,nz: w.c*h.nz-w.s*h.nx,depth: h.depth }
+}
+
+// Find the first wall hit on this line segment. Stop just outside, project
+// the remainder along its tangent and sweep again in case of a second wall.
+// Limit contacts at concave corners to avoid oscillating between two walls.
+priv fn sweep(p: Pilot, end_x: f64, end_z: f64) -> (f64,f64) {
+    let x=p.x
+    let z=p.z
+    let dx=end_x-x
+    let dz=end_z-z
+    for _ in 0..3 {
+        let length2=dx*dx+dz*dz
+        if length2<1e-16 { break }
+        let first=Hit {}
+        for solid in p.solids {
+            if p.y-EYE>=solid.top-EPSILON { continue }
+            let hit=cast(solid,x,z,dx,dz,BODY_RADIUS)
+            if hit.time<first.time { first=hit }
+        }
+        if first.time>1.0 { return (x+dx,z+dz) }
+        x+=first.time*dx+first.nx*(first.depth+EPSILON)
+        z+=first.time*dz+first.nz*(first.depth+EPSILON)
+        let inward=std.num.min(0.0,first.nx*dx+first.nz*dz)
+        dx=(dx-first.nx*inward)*(1.0-first.time)
+        dz=(dz-first.nz*inward)*(1.0-first.time)
+    }
+    (x,z)
+}
+
+/// On foot the pilot can jump once per ground contact, with 110 ms coyote time
+/// after stepping off a ledge and 110 ms pre-landing jump buffering.
+pub fn jump(mut p: Pilot) {
+    if !p.walking { return }
+    if !p.in_air || p.coyote>0.0f32 {
+        p.velocity=5.2
+        p.in_air=true
+        p.coyote=0.0f32
+        p.jump_buf=0.0f32
+    } else {
+        p.jump_buf=0.11f32
+    }
+}
+
+pub fn airborne(p: Pilot) -> bool { p.walking && p.in_air }

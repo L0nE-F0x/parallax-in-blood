@@ -1,0 +1,435 @@
+namespace surface
+
+// 32 x 32 patches of 128 m, each sharing a row and column with neighbours.
+// Full-resolution terrains also maintain a 256 x 256 (16 m) max-height
+// macro-cell pyramid for hierarchical DDA raycasting.
+priv const CELLS: u64 = 64
+priv const TILES: u64 = (SIDE-1)/CELLS
+priv const MACRO_SUB: u64 = 8
+priv const MACRO_CELLS: u64 = CELLS / MACRO_SUB
+pub const MACRO_TILES: u64 = TILES * MACRO_SUB
+priv const LEVELS: u64 = 5
+priv const PATCH: f64 = 128.0
+priv const SLOPE: f64 = 0.59
+
+@derive(Copy)
+priv struct Bounds {
+    x: f64
+    y: f64
+    z: f64
+    radius: f64
+    low: f32
+    high: f32
+}
+
+/// Immutable patch bounds plus 16 m macro-cell max-elevation pyramid.
+/// A fully submerged patch has radius zero.
+/// Non-surface scenes may skip generating heights and pass an empty vector.
+pub struct Terrain {
+    priv bounds: Vec<Bounds>
+    priv macro_high: Vec<f32>
+}
+
+pub fn index(heights: Vec<f32>) -> Terrain {
+    if heights.len()!=SIDE*SIDE { return Terrain { bounds: [], macro_high: [] } }
+    let terrain=Terrain {
+        bounds: Vec.with_capacity(TILES*TILES),
+        macro_high: Vec.filled(MACRO_TILES*MACRO_TILES, -1e9f32),
+    }
+    extend_index_rows(mut terrain, heights.view_of(), SIDE)
+    terrain
+}
+
+// Finish rows of patches as soon as the shared edge arrives. Only the
+// last two patch rows remain to be scanned on the last upload.
+pub fn extend_index(mut terrain: Terrain,heights: Vec<f32>) {
+    if heights.len()<SIDE || heights.len()>SIDE*SIDE || heights.len()%SIDE!=0 { return }
+    extend_index_rows(mut terrain, heights.view_of(), heights.len()/SIDE)
+}
+
+/// Incrementally extend patch bounds and 16 m macro-cell max-elevation table
+/// using the first `rows` rows of a pre-allocated or growing height buffer.
+pub fn extend_index_rows(mut terrain: Terrain, heights: [f32], rows: u64) {
+    if rows<SIDE/TILES+1 || rows>SIDE || heights.len()<rows*SIDE { return }
+    if terrain.macro_high.len()!=MACRO_TILES*MACRO_TILES {
+        terrain.macro_high=Vec.filled(MACRO_TILES*MACRO_TILES, -1e9f32)
+    }
+    append_bounds_simd(mut terrain, heights, rows)
+}
+
+pub fn preview_index(heights: Vec<f32>) -> Terrain {
+    let terrain=Terrain { bounds: [], macro_high: [] }
+    if heights.len()==PREVIEW_SIDE*PREVIEW_SIDE { append_bounds(mut terrain,heights.view_of(),PREVIEW_SIDE,CELLS/8) }
+    terrain
+}
+
+priv fn append_bounds_simd(mut terrain: Terrain, heights: [f32], rows: u64) {
+    let full=(rows-1)/CELLS
+    let start_z=terrain.bounds.len()/TILES
+    if full<=start_z { return }
+    for z in start_z..full {
+        for x in 0u64..TILES {
+            let patch_low=1e30f32
+            let patch_high= -1e30f32
+            let base_row=z*CELLS
+            let base_col=x*CELLS
+            for mz in 0u64..MACRO_SUB {
+                let m_row0=base_row+mz*MACRO_CELLS
+                let m_z_idx=z*MACRO_SUB+mz
+                let m_row_idx=m_z_idx*MACRO_TILES+x*MACRO_SUB
+                for mx in 0u64..MACRO_SUB {
+                    let m_col0=base_col+mx*MACRO_CELLS
+                    let r0=m_row0*SIDE+m_col0
+                    let vmin=std.simd.f32x8.load_slice(heights, r0)
+                    let vmax=vmin
+                    let tail_low=heights[r0+8]
+                    let tail_high=tail_low
+                    for j in 1u64..=MACRO_CELLS {
+                        let off=(m_row0+j)*SIDE+m_col0
+                        let v=std.simd.f32x8.load_slice(heights, off)
+                        vmin=std.simd.f32x8.min(vmin, v)
+                        vmax=std.simd.f32x8.max(vmax, v)
+                        let t=heights[off+8]
+                        if t<tail_low { tail_low=t }
+                        if t>tail_high { tail_high=t }
+                    }
+                    let m_low=std.simd.f32x8.reduce_min(vmin)
+                    let m_high=std.simd.f32x8.reduce_max(vmax)
+                    if tail_low<m_low { m_low=tail_low }
+                    if tail_high>m_high { m_high=tail_high }
+                    terrain.macro_high[m_row_idx+mx]=m_high
+                    if m_low<patch_low { patch_low=m_low }
+                    if m_high>patch_high { patch_high=m_high }
+                }
+            }
+            let half=(patch_high-patch_low).to_f64()*0.5
+            let radius=if patch_high<0.0 { 0.0 } else { (PATCH*PATCH*0.5+half*half).sqrt()+16.0 }
+            terrain.bounds.push(Bounds {
+                x: (x.to_f64()+0.5)*PATCH-EDGE,
+                y: (patch_low+patch_high).to_f64()*0.5,
+                z: (z.to_f64()+0.5)*PATCH-EDGE,
+                radius,
+                low: patch_low,
+                high: patch_high,
+            })
+        }
+    }
+}
+
+priv fn append_bounds(mut terrain: Terrain,heights: [f32],side: u64,cells: u64) {
+    let full=(heights.len()/side-1)/cells
+    for z in terrain.bounds.len()/TILES..full {
+        for x in 0u64..TILES {
+            let base=(z*side+x)*cells
+            let low=heights[base]
+            let high=low
+            for j in 0u64..=cells {
+                let row=base+j*side
+                for i in 0u64..=cells {
+                    let sample=heights[row+i]
+                    if sample<low { low=sample }
+                    if sample>high { high=sample }
+                }
+            }
+            // Include the forest canopy and overhanging billboards so the
+            // tops of trees stay visible as the terrain leaves the frustum.
+            let half=(high-low).to_f64()*0.5
+            let radius=if high<0.0 { 0.0 } else { (PATCH*PATCH*0.5+half*half).sqrt()+16.0 }
+            terrain.bounds.push(Bounds {
+                x: (x.to_f64()+0.5)*PATCH-EDGE,
+                y: (low+high).to_f64()*0.5,
+                z: (z.to_f64()+0.5)*PATCH-EDGE,
+                radius,
+                low,
+                high,
+            })
+        }
+    }
+}
+
+priv fn terrain_has_accel(t: Terrain) -> bool {
+    t.bounds.len()==TILES*TILES && t.macro_high.len()==MACRO_TILES*MACRO_TILES
+}
+
+priv fn terrain_patch_high(t: Terrain, px: u64, pz: u64) -> f64 {
+    t.bounds[pz*TILES+px].high.to_f64()
+}
+
+priv fn terrain_macro_high(t: Terrain, mx: u64, mz: u64) -> f64 {
+    t.macro_high[mz*MACRO_TILES+mx].to_f64()
+}
+
+// All band widths exceed the tile diagonal. Neighbours can differ by at
+// most one level, so one edge bit per side suffices to remove cracks.
+@inline
+priv fn detail(distance2: f64) -> u64 {
+    if distance2<430.0*430.0 { return 0 }
+    if distance2<910.0*910.0 { return 1 }
+    if distance2<1630.0*1630.0 { return 2 }
+    if distance2<2650.0*2650.0 { return 3 }
+    4
+}
+
+// Shared frustum + conservative 1D azimuthal horizon occlusion pass.
+// Only strictly solid dry patches taller than the camera raise the 64-bin
+// horizon, using a conservative inner core and distance guard so visible
+// ridges and peaks can never be falsely culled.
+priv fn compute_visibility(terrain: Terrain, p: Pilot, aspect: f64,
+                           mut levels: [u64; 1024], mut visible: [bool; 1024]) -> u64 {
+    let (s,c)=p.yaw.sin_cos()
+    let (a,b)=p.pitch.sin_cos()
+    let horizontal=SLOPE*aspect
+    let side_scale=(1.0+horizontal*horizontal).sqrt()
+    let up_scale=(1.0+SLOPE*SLOPE).sqrt()
+    let ring_head=[-1i32;16]
+    let ring_next=[-1i32;1024]
+    let dists=[0.0f64;1024]
+    let fwds=[0.0f64;1024]
+    let count=0u64
+    for i in 0u64..terrain.bounds.len() {
+        let tile=terrain.bounds[i]
+        let dx=tile.x-p.x
+        let dy=tile.y-p.y
+        let dz=tile.z-p.z
+        let horiz2=dx*dx+dz*dz
+        levels[i]=detail(horiz2+0.27*p.y*p.y)
+        if tile.radius==0.0 { continue }
+        let forward=dx*s-dz*c
+        let depth=forward*b+dy*a
+        let up=dy*b-forward*a
+        let side=dx*c+dz*s
+        if depth+tile.radius>0.0 && side.abs()<depth*horizontal+tile.radius*side_scale &&
+            up.abs()<depth*SLOPE+tile.radius*up_scale {
+            visible[i]=true
+            count+=1
+            let r=horiz2.sqrt()
+            dists[i]=r
+            fwds[i]=forward
+            let ring=std.num.min(15u64,(r/256.0).to_u64())
+            ring_next[i]=ring_head[ring]
+            ring_head[ring]=i.to_i32()
+        }
+    }
+    let hspan=horizontal*1.15
+    let horizon=[-1e9f64;64]
+    let hdist=[0.0f64;64]
+    let l_edge=[0.0f64;64]
+    let l_slope=[-1e9f64;64]
+    let l_dist=[0.0f64;64]
+    let r_edge=[65.0f64;64]
+    let r_slope=[-1e9f64;64]
+    let r_dist=[0.0f64;64]
+    let has_occluder=false
+    for ring in 0u64..16u64 {
+        if ring>=2 && has_occluder {
+            let cur=ring_head[ring]
+            while cur>=0 {
+                let i=cur.to_u64()
+                cur=ring_next[i]
+                if dists[i]<512.0 || fwds[i]<=100.0 { continue }
+                let tile=terrain.bounds[i]
+                let dx=tile.x-p.x
+                let dz=tile.z-p.z
+                let u_min=1e9f64
+                let u_max= -1e9f64
+                let r_max=0.0f64
+                let front_ok=true
+                for cx in [dx-64.0,dx+64.0] {
+                    for cz in [dz-64.0,dz+64.0] {
+                        let fc=cx*s-cz*c
+                        if fc<=20.0 { front_ok=false; break }
+                        let u=(cx*c+cz*s)/fc
+                        if u<u_min { u_min=u }
+                        if u>u_max { u_max=u }
+                        let rc=(cx*cx+cz*cz).sqrt()
+                        if rc>r_max { r_max=rc }
+                    }
+                    if !front_ok { break }
+                }
+                if !front_ok || u_min < -hspan || u_max > hspan { continue }
+                let b0=std.num.clamp(((u_min/hspan+1.0)*32.0).floor().to_i32(),0i32,63i32).to_u64()
+                let b1=std.num.clamp(((u_max/hspan+1.0)*32.0).ceil().to_i32()-1i32,0i32,63i32).to_u64()
+                if b1<b0 { b1=b0 }
+                let nx=std.num.max(0.0,dx.abs()-64.0)
+                let nz=std.num.max(0.0,dz.abs()-64.0)
+                let r_min=(nx*nx+nz*nz).sqrt()
+                if r_min<=1.0 { continue }
+                let top_dy=tile.high.to_f64()+18.0-p.y
+                let top_slope=if top_dy>0.0 { top_dy/r_min } else { top_dy/r_max }
+                let hidden=for bin in b0..=b1 {
+                    if r_min<=hdist[bin] || top_slope>=horizon[bin]-0.008 { break false }
+                } else { true }
+                if hidden {
+                    visible[i]=false
+                    count-=1
+                }
+            }
+        }
+        let cur=ring_head[ring]
+        while cur>=0 {
+            let i=cur.to_u64()
+            cur=ring_next[i]
+            if !visible[i] { continue }
+            let tile=terrain.bounds[i]
+            let low=tile.low.to_f64()-8.0
+            if tile.low<=1.0f32 || low<=p.y { continue }
+            if dists[i]<=160.0 || fwds[i]<=80.0 { continue }
+            let dx=tile.x-p.x
+            let dz=tile.z-p.z
+            let u_l=1e9f64
+            let u_r= -1e9f64
+            let r_max=0.0f64
+            let front_ok=true
+            for cx in [dx-64.0,dx+64.0] {
+                for cz in [dz-64.0,dz+64.0] {
+                    let fc=cx*s-cz*c
+                    if fc<=20.0 { front_ok=false; break }
+                    let u=(cx*c+cz*s)/fc
+                    if u<u_l { u_l=u }
+                    if u>u_r { u_r=u }
+                    let rc=(cx*cx+cz*cz).sqrt()
+                    if rc>r_max { r_max=rc }
+                }
+                if !front_ok { break }
+            }
+            if !front_ok || u_r <= -hspan || u_l >= hspan { continue }
+            let t_l=(u_l/hspan+1.0)*32.0
+            let t_r=(u_r/hspan+1.0)*32.0
+            let occ_slope=(low-p.y)/r_max
+            let i0=t_l.ceil().to_i32()
+            let i1=t_r.floor().to_i32()-1i32
+            if i0<0 { i0=0 }
+            if i1>63 { i1=63 }
+            if i0<=i1 {
+                for bin in i0.to_u64()..=i1.to_u64() {
+                    if occ_slope>horizon[bin] {
+                        horizon[bin]=occ_slope
+                        hdist[bin]=r_max
+                        has_occluder=true
+                    }
+                }
+            }
+            // Merge adjacent patches that jointly span a boundary bin without gaps.
+            let bl=t_l.floor().to_i32()
+            if bl>=0 && bl<64 && t_l>bl.to_f64() && t_r>=(bl+1).to_f64() {
+                let b=bl.to_u64()
+                if t_l<r_edge[b] || (t_l<=r_edge[b] && occ_slope>r_slope[b]) {
+                    r_edge[b]=t_l
+                    r_slope[b]=occ_slope
+                    r_dist[b]=r_max
+                }
+                if l_edge[b]>=r_edge[b]-1e-6 {
+                    let s_join=std.num.min(l_slope[b],r_slope[b])
+                    let d_join=std.num.max(l_dist[b],r_dist[b])
+                    if s_join>horizon[b] {
+                        horizon[b]=s_join
+                        hdist[b]=d_join
+                        has_occluder=true
+                    }
+                }
+            }
+            let br=t_r.floor().to_i32()
+            if br>=0 && br<64 && t_l<=br.to_f64() && t_r<(br+1).to_f64() {
+                let b=br.to_u64()
+                if t_r>l_edge[b] || (t_r>=l_edge[b] && occ_slope>l_slope[b]) {
+                    l_edge[b]=t_r
+                    l_slope[b]=occ_slope
+                    l_dist[b]=r_max
+                }
+                if l_edge[b]>=r_edge[b]-1e-6 {
+                    let s_join=std.num.min(l_slope[b],r_slope[b])
+                    let d_join=std.num.max(l_dist[b],r_dist[b])
+                    if s_join>horizon[b] {
+                        horizon[b]=s_join
+                        hdist[b]=d_join
+                        has_occluder=true
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+priv fn pack_tiles(terrain: Terrain, levels: [u64; 1024], visible: [bool; 1024], count: u64) -> Vec<i32> {
+    let stream: Vec<i32> = Vec.with_capacity(LEVELS+count*4)
+    for _ in 0u64..LEVELS { stream.push(0) }
+    for lod in 0u64..LEVELS {
+        for i in 0u64..terrain.bounds.len() {
+            if !visible[i] || levels[i]!=lod { continue }
+            let x=i%TILES
+            let z=i/TILES
+            let joins=0i32
+            if x>0 && levels[i-1]>lod { joins+=1 }
+            if x+1<TILES && levels[i+1]>lod { joins+=2 }
+            if z>0 && levels[i-TILES]>lod { joins+=4 }
+            if z+1<TILES && levels[i+TILES]>lod { joins+=8 }
+            stream[lod]+=1
+            stream.push((x*CELLS).to_i32())
+            stream.push((z*CELLS).to_i32())
+            stream.push([1i32,2,4,8,16][lod])
+            stream.push(joins)
+        }
+    }
+    stream
+}
+
+priv fn pack_canopy(terrain: Terrain, p: Pilot, levels: [u64; 1024], visible: [bool; 1024], biome: i32) -> Vec<i32> {
+    if biome==EMBER { return [] }
+    let max_y=if biome==RIME { 192.0f32 } else { 391.0f32 }
+    let out: Vec<i32> = []
+    for i in 0u64..terrain.bounds.len() {
+        if !visible[i] || levels[i]>2 { continue }
+        let tile=terrain.bounds[i]
+        if tile.radius==0.0 || tile.high<2.5f32 || tile.low>max_y { continue }
+        let dx=tile.x-p.x
+        let dy=tile.y-p.y
+        let dz=tile.z-p.z
+        let max_d=1480.0+tile.radius
+        if dx*dx+dy*dy+dz*dz>max_d*max_d { continue }
+        let x=i%TILES
+        let z=i/TILES
+        out.push((x*CELLS).to_i32())
+        out.push((z*CELLS).to_i32())
+        out.push(1i32)
+        out.push(0i32)
+    }
+    out
+}
+
+/// One compact stream per frame. Five counts in fine-to-coarse order,
+/// then four integers per visible tile (atlas x, atlas z, step, join bits).
+/// The shader collapses odd edge vertices onto the neighbouring coarse edge.
+pub fn tiles(terrain: Terrain, p: Pilot, aspect: f64) -> Vec<i32> {
+    if terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
+        return Vec.filled(LEVELS,0i32)
+    }
+    let levels=[0u64;1024]
+    let visible=[false;1024]
+    let count=compute_visibility(terrain,p,aspect,mut levels,mut visible)
+    pack_tiles(terrain,levels,visible,count)
+}
+
+/// Biome-aware canopy patch list for visible LOD 0..2 patches whose elevation
+/// overlaps the biome's tree band and lies within billboard draw distance.
+pub fn canopy_tiles(terrain: Terrain, p: Pilot, aspect: f64, biome: i32) -> Vec<i32> {
+    if biome==EMBER || terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
+        return []
+    }
+    let levels=[0u64;1024]
+    let visible=[false;1024]
+    let _=compute_visibility(terrain,p,aspect,mut levels,mut visible)
+    pack_canopy(terrain,p,levels,visible,biome)
+}
+
+/// Build both the terrain patch stream and biome-culled canopy batch from a
+/// single frustum + horizon occlusion pass.
+pub fn tiles_with_canopy(terrain: Terrain, p: Pilot, aspect: f64, biome: i32) -> (Vec<i32>, Vec<i32>) {
+    if terrain.bounds.len()!=TILES*TILES || !(aspect>0.0 && aspect.is_finite()) {
+        return (Vec.filled(LEVELS,0i32), [])
+    }
+    let levels=[0u64;1024]
+    let visible=[false;1024]
+    let count=compute_visibility(terrain,p,aspect,mut levels,mut visible)
+    (pack_tiles(terrain,levels,visible,count), pack_canopy(terrain,p,levels,visible,biome))
+}

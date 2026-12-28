@@ -1,0 +1,202 @@
+namespace engine
+
+// Distances are relative to the planet's radius, angles in radians. The
+// busiest lane holds 683 agents at the cap. Their seeded starting gaps are
+// at least 0.0041 radians, larger than the minimum gap enforced at runtime.
+pub const MAX_TRAFFIC: u64 = 32768
+priv const ROUTES: u64 = 48
+priv const MIN_GAP: f64 = 0.0036
+priv const WAYPOINT: f64 = std.f64.TAU / 8.0
+
+priv struct Lane {
+    first: u64
+    end: u64
+    radius: f64
+    u: [f64; 3]
+    v: [f64; 3]
+}
+
+@derive(Copy)
+priv struct Vehicle {
+    angle: f64
+    rate: f64
+    cruise: f64
+    gate: u32
+    kind: f32
+}
+
+@derive(Copy)
+pub struct TrafficStats {
+    pub count: u64
+    pub lanes: u64
+    pub crossings: u64 = 0
+    pub braking: u64 = 0
+}
+
+pub struct Traffic {
+    priv lanes: Vec<Lane>
+    priv ships: Vec<Vehicle>
+    priv stats: TrafficStats
+    priv revision: u64 = 1
+    priv cached_rev: u64 = 0
+    priv cache: Vec<f32> = []
+}
+
+// Four lanes per corridor, alternating directions between corridors. The
+// two shells leave the survey fleet's intermediate altitudes unobstructed.
+// Even where paths cross in projection, their radial gap is at least 0.005.
+priv fn route(index: u64, first: u64, size: u64) -> Lane {
+    let corridor=index/4
+    let tilt=0.11+0.097*corridor.to_f64()+0.018*(index%4).to_f64()
+    let (s,c)=(2.4*corridor.to_f64()).sin_cos()
+    let (up,flat)=tilt.sin_cos()
+    let sign=if corridor%2==0 { 1.0 } else { -1.0 }
+    let radius=if index<16 { 1.036+0.005*index.to_f64() } else { 1.575+0.005*(index-16).to_f64() }
+    Lane {
+        first, end: first+size, radius,
+        u: [c,0.0,s], v: [-s*flat*sign,up*sign,c*flat*sign],
+    }
+}
+
+/// Seed up to MAX_TRAFFIC ships in ascending angular order on each loop.
+/// Each ship has an independent cruise speed and eight docking waypoints.
+pub fn traffic(count: u64, seed: u64) -> Traffic {
+    let n=std.num.min(count,MAX_TRAFFIC)
+    let active=std.num.min(n,ROUTES)
+    let lanes: Vec<Lane> = Vec.with_capacity(active)
+    let ships: Vec<Vehicle> = Vec.with_capacity(n)
+    let rng=std.rand.seeded(seed)
+    for i in 0u64..active {
+        let size=(n+active-1-i)/active
+        let lane=route(i,ships.len(),size)
+        let spacing=std.f64.TAU/size.to_f64()
+        for j in 0u64..size {
+            let angle=(j.to_f64()+0.225+0.55*rng.unit())*spacing
+            let gate=(angle/WAYPOINT).to_u32()+1
+            let kind=(4.0*rng.unit()).floor()
+            let cruise=(0.087+0.018*kind+0.025*rng.unit())/lane.radius
+            ships.push(Vehicle { angle, rate: cruise*(0.6+0.4*rng.unit()), cruise, gate, kind: kind.to_f32() })
+        }
+        lanes.push(move lane)
+    }
+    Traffic { lanes: move lanes, ships: move ships, stats: TrafficStats { count: n, lanes: active } }
+}
+
+/// One fixed 30 Hz steering tick. Ordered lanes make the next vehicle the
+/// nearest obstacle. Reading forward and saving the first vehicle supplies
+/// the previous tick's leader state even at the seam, without a second buffer.
+priv fn update_lane(mut slice: [Vehicle]) -> (u64, u64) {
+    let braking=0u64
+    let crossings=0u64
+    let n=slice.len()
+    let first=slice[0]
+    for i in 0u64..n {
+        let lead=if i+1==n { first } else { slice[i+1] }
+        let ship=slice[i]
+        let prev_rate=ship.rate
+        let gap=lead.angle-ship.angle
+        if gap<=0.0 { gap+=std.f64.TAU }
+        let waypoint=WAYPOINT*ship.gate.to_f64()
+        // Slow on approach and accelerate into the next sector. Follow
+        // the leader's speed with a short time headway when congested.
+        let approach=std.num.min(1.0,(waypoint-ship.angle)/0.12)
+        let target=ship.cruise*(0.48+0.52*approach)
+        let following=lead.rate+1.8*(gap-MIN_GAP-0.065*ship.rate)
+        let demand=std.num.min(target,following)
+        let rate=ship.rate+0.12*(demand-ship.rate)
+        // Never move past the leader's previous position less a safe gap.
+        ship.rate=std.num.clamp(rate,0.0,std.num.max(0.0,(gap-MIN_GAP)*30.0))
+        if ship.rate<prev_rate { braking+=1 }
+        ship.angle+=ship.rate/30.0
+        if ship.angle>=waypoint {
+            crossings+=1
+            if ship.gate==8 {
+                ship.angle-=std.f64.TAU
+                ship.gate=1
+            } else { ship.gate+=1 }
+        }
+        slice[i]=ship
+    }
+    (braking, crossings)
+}
+
+pub fn update_traffic(mut t: Traffic) {
+    let braking=0u64
+    let crossings=0u64
+    let ships=t.ships.view_of_mut()
+    for lane in t.lanes {
+        if lane.first>=lane.end { continue }
+        let (b, c)=update_lane(mut ships[lane.first..lane.end])
+        braking+=b
+        crossings+=c
+    }
+    t.stats.braking=braking
+    t.stats.crossings+=crossings
+    t.revision+=1
+}
+
+/// Monotonic revision incremented on each 30 Hz traffic tick.
+pub fn traffic_revision(t: Traffic) -> u64 { t.revision }
+
+priv fn pack_lane(lane: Lane, ships: [Vehicle], mut dst: [f32]) {
+    let n=ships.len()
+    let ru0=lane.radius*lane.u[0]
+    let ru1=lane.radius*lane.u[1]
+    let ru2=lane.radius*lane.u[2]
+    let rv0=lane.radius*lane.v[0]
+    let rv1=lane.radius*lane.v[1]
+    let rv2=lane.radius*lane.v[2]
+    let u0=lane.u[0]; let u1=lane.u[1]; let u2=lane.u[2]
+    let v0=lane.v[0]; let v1=lane.v[1]; let v2=lane.v[2]
+    let rad=lane.radius
+    for i in 0u64..n {
+        let p=ships[i]
+        let (s,c)=p.angle.sin_cos()
+        let speed=rad*p.rate
+        let at=i*8
+        dst[at]=(c*ru0+s*rv0).to_f32()
+        dst[at+1]=(c*ru1+s*rv1).to_f32()
+        dst[at+2]=(c*ru2+s*rv2).to_f32()
+        dst[at+3]=p.kind
+        dst[at+4]=(speed*(c*v0-s*u0)).to_f32()
+        dst[at+5]=(speed*(c*v1-s*u1)).to_f32()
+        dst[at+6]=(speed*(c*v2-s*u2)).to_f32()
+        dst[at+7]=speed.to_f32()
+    }
+}
+
+/// Return a cached view of packed ship records, refilling in place only when
+/// the traffic simulation has ticked since the previous call.
+pub fn traffic_cached(mut t: Traffic) -> [f32] {
+    if t.cached_rev!=t.revision {
+        let needed=t.ships.len()*8
+        if t.cache.len()!=needed {
+            t.cache=Vec.filled(needed,0.0f32)
+        }
+        let all_ships=t.ships.view_of()
+        let dst=t.cache.view_of_mut()
+        for lane in t.lanes {
+            if lane.first>=lane.end { continue }
+            pack_lane(lane, all_ships[lane.first..lane.end], mut dst[lane.first*8..lane.end*8])
+        }
+        t.cached_rev=t.revision
+    }
+    t.cache.view_of()
+}
+
+/// Crossings accumulate since creation. Braking counts ships decelerating
+/// during the most recent tick.
+pub fn traffic_stats(t: Traffic) -> TrafficStats { t.stats }
+
+/// Two vec4 records per ship. Local position xyz and class 0..3, then
+/// tangent velocity xyz and scalar speed in planet radii per second.
+pub fn traffic_frame(t: Traffic) -> Vec<f32> {
+    let out=Vec.filled(t.ships.len()*8,0.0f32)
+    let all_ships=t.ships.view_of()
+    let dst=out.view_of_mut()
+    for lane in t.lanes {
+        if lane.first>=lane.end { continue }
+        pack_lane(lane, all_ships[lane.first..lane.end], mut dst[lane.first*8..lane.end*8])
+    }
+    out
+}

@@ -1,0 +1,337 @@
+namespace parallax
+
+/// The scene IDs also select titles and controls in the SDL overlay.
+pub const GALAXY: i32 = 0
+pub const SYSTEM: i32 = 1
+pub const NERIS: i32 = 2
+pub const RINGS: i32 = 3
+pub const MOON: i32 = 4
+pub const SCOUT: i32 = 5
+pub const CINDER: i32 = 6
+pub const FROST: i32 = 7
+pub const COAST: i32 = 8
+
+pub fn destination(name: str) -> Option<i32> {
+    for i in 0u64..9u64 {
+        if ["galaxy","system","planet","rings","moon","scout","cinder","frost","flight"][i]==name {
+            return .Some(i.to_i32())
+        }
+    }
+    if name=="walk" || name=="harbor" || name=="descent" || name=="robot" { return .Some(COAST) }
+    .None
+}
+
+@derive(Copy)
+pub struct Settings {
+    open: bool = false
+    wire: bool = false
+    help: bool = false
+    telemetry: bool = false
+    exposure: i32 = 0
+    sun: i32 = 3
+    cover: i32 = 8
+}
+
+pub struct Journey {
+    viewer: Viewer
+    view: i32 = 0
+    settings: Settings = Settings {}
+    heights: Vec<f32>
+    pilot: surface.Pilot
+    passage: Passage = Passage {}
+    landing: Landing = Landing {}
+    islands: Islands = Islands {}
+    transit: surface.Approach = surface.idle()
+    terrain: surface.Terrain
+    rescue: Rescue = Rescue {}
+    salvage: Salvage = Salvage {}
+    tempest: Tempest = Tempest {}
+    weather: Weather = Weather {}
+    path: Vec<surface.Patrol> = []
+    editor: Editor = Editor {}
+    debris: surface.Crates = surface.crates()
+    traffic: engine.Traffic
+    last_traffic_rev: u64 = 0
+    show_traffic: bool = true
+    lantern: bool = false
+    effects_only: bool = false
+    fleet: engine.Fleet
+}
+
+pub fn start_journey(o: Options, move heights: Vec<f32>) -> Journey {
+    let pilot=flight_start(heights,o.island)
+    if o.crossing { pilot=crossing_start() }
+    if o.walk { surface.land(mut pilot,heights) }
+    let viewer=Viewer {
+        clock: engine.Clock { ticks: o.time*120 },
+        camera: preset(o.view), hud: (o.mode is .Interactive) || (o.mode is .Replay) || o.hud, probes: o.probes,
+    }
+    let fleet=engine.fleet(18,42)
+    if (o.mode is .Interactive) || (o.mode is .Tour) || o.scene!=GALAXY {
+        for _ in 0u64..viewer.clock.ticks { engine.update_fleet(mut fleet,1.0/120.0) }
+    }
+    let terrain=surface.index(heights)
+    let traffic=engine.traffic(o.traffic,42)
+    let j=Journey { viewer, heights: move heights, pilot: move pilot, fleet: move fleet, terrain: move terrain, traffic: move traffic }
+    enter(mut j,o.scene)
+    j.islands.stream=surface.streamer(o.island)
+    j.islands.crossing=o.crossing
+    j.settings=island_settings(o.island)
+    j.settings.open=o.edit
+    j.settings.help=o.controls
+    j.settings.telemetry=o.telemetry
+    j.effects_only=o.effects_only
+    if o.chart { j.landing=Landing { open: true, state: 1 } }
+    j
+}
+
+priv fn enter(mut j: Journey, view: i32) {
+    let old=j.view
+    if old!=view { j.landing=Landing {} }
+    j.view=view
+    if view==GALAXY && old==GALAXY { return }
+    j.viewer.camera=match view {
+        SYSTEM => engine.Orbit { azimuth: 0.12, elevation: 0.46, distance: 38.0 }
+        NERIS => engine.Orbit { azimuth: -0.31, elevation: 0.14, distance: 3.17 }
+        RINGS => engine.Orbit { azimuth: 0.61, elevation: 0.46, distance: 6.8 }
+        MOON => engine.Orbit { azimuth: -0.57, elevation: 0.24, distance: 1.12 }
+        SCOUT => engine.Orbit { azimuth: 0.78, elevation: 0.46, distance: 0.254 }
+        CINDER => engine.Orbit { azimuth: -1.72, elevation: 0.19, distance: 1.9 }
+        FROST => engine.Orbit { azimuth: 0.75, elevation: -0.18, distance: 2.94 }
+        _ => preset(1)
+    }
+}
+
+pub fn move_camera(mut j: Journey, dx: f64, dy: f64, zoom: f64) {
+    if j.view==GALAXY { engine.navigate(mut j.viewer.camera,dx,dy,zoom); return }
+    let index=j.view.to_u64()
+    let minimum=[8.0f64,4.0,1.61,3.6,0.42,0.085,0.72,1.14,1.0][index]
+    let maximum=[360.0f64,83.0,7.2,13.0,2.5,0.29,3.6,6.3,1.0][index]
+    let distance=j.viewer.camera.distance
+    engine.navigate(mut j.viewer.camera,dx,dy,0.0)
+    j.viewer.camera.distance=std.num.clamp(distance*(-0.11*zoom).exp(),minimum,maximum)
+}
+
+priv fn change_settings(mut s: Settings, ch: u8) {
+    if ch=='0' { s=Settings { open: true, help: s.help, telemetry: s.telemetry } }
+    if ch=='v' { s.wire=!s.wire }
+    if ch=='[' { s.exposure=std.num.max(-20i32,s.exposure-1) }
+    if ch==']' { s.exposure=std.num.min(20i32,s.exposure+1) }
+    if ch==',' { s.sun=std.num.max(0i32,s.sun-1) }
+    if ch=='.' { s.sun=std.num.min(10i32,s.sun+1) }
+    if ch=='-' { s.cover=std.num.max(0i32,s.cover-1) }
+    if ch=='=' || ch=='+' { s.cover=std.num.min(10i32,s.cover+1) }
+}
+
+pub fn command(mut j: Journey, key: i32) -> bool {
+    if key<=0 { return true }
+    if key==134 || key=='?' {
+        j.settings.help=!j.settings.help
+        if j.settings.help { j.viewer.hud=true }
+        return true
+    }
+    if key==135 {
+        j.settings.telemetry=!j.settings.telemetry
+        if j.settings.telemetry { j.viewer.hud=true }
+        return true
+    }
+    if key=='9' { j.effects_only=!j.effects_only; return true }
+    if j.rescue.active { return rescue_key(mut j,key) }
+    if key==27 && j.settings.help { j.settings.help=false; return true }
+    if j.passage.direction!=0 {
+        if key=='q' { return false }
+        if key==13 || key==127 { finish_passage(mut j); return true }
+        if key==8 || key==27 || key=='p' { j.passage.direction= -j.passage.direction; return true }
+        if key==' ' || key=='h' { return control(mut j.viewer,key) }
+        return true
+    }
+    if j.view==COAST && key=='l' && !j.settings.open && !surface.moving(j.transit) { enter(mut j,NERIS) }
+    if j.view==NERIS && !j.landing.open && key=='l' {
+        j.settings.open=false
+        j.viewer.hud=true
+        j.landing=Landing { open: true, state: 1 }
+        return true
+    }
+    if j.landing.open {
+        if key=='q' { return false }
+        if key==8 || key==27 || key=='l' {
+            request_island(mut j,j.islands.stream.active)
+            j.landing=Landing {}
+        }
+        if key>='1' && key<='3' { request_island(mut j,key-'1') }
+        if (key==13 || key==127) && j.landing.state!=3 {
+            if streaming(j) { j.islands.depart=true; return true }
+            if j.landing.state==2 { approach_pin(mut j) }
+            descend(mut j)
+        }
+        return true
+    }
+    if edit_key(mut j,key) { return true }
+    if key>127 { return true }
+    let ch=key.to_u8()
+    if ch=='q' { return false }
+    if ch=='p' && j.view==COAST && !surface.moving(j.transit) {
+        j.passage.elapsed=DURATION
+        j.passage.direction= -1
+        return true
+    }
+    if ch=='y' && j.view==COAST { watch_walker(mut j); return true }
+    if ch=='b' && j.view==COAST { focus_prop(mut j); return true }
+    if ch=='u' && j.view==COAST && j.editor.scene.count>0 { j.lantern=!j.lantern; return true }
+    if ch=='g' && j.view==COAST && !surface.moving(j.transit) && !j.viewer.clock.paused {
+        surface.throw_crate(mut j.debris,j.pilot)
+        return true
+    }
+    if ch=='j' && j.view==COAST && !surface.moving(j.transit) && !j.viewer.clock.paused {
+        surface.jump(mut j.pilot)
+        return true
+    }
+    if ch=='t' && (j.view==NERIS || j.view==SCOUT) { j.show_traffic=!j.show_traffic; return true }
+    if ch=='h' { j.viewer.hud=!j.viewer.hud; j.settings.open=false; j.settings.help=false; return true }
+    if ch=='i' { j.settings.open=!j.settings.open; j.settings.help=false; j.viewer.hud=true; return true }
+    if key==27 && j.settings.open { j.settings.open=false; return true }
+    if key==13 || (key==127 && j.viewer.hud) {
+        if j.view==COAST {
+            if surface.moving(j.transit) {
+                surface.approach_step(mut j.transit,mut j.pilot,j.heights,4.0)
+            } else { j.transit=surface.approach(j.pilot,j.heights) }
+        }
+        else if j.view==NERIS { descend(mut j) }
+        else if j.view==GALAXY { enter(mut j,SYSTEM) }
+        else { enter(mut j,NERIS) }
+        return true
+    }
+    if key==8 || key==27 {
+        if j.view==GALAXY { return key!=27 }
+        if j.view==COAST { enter(mut j,NERIS) }
+        else if j.view==SYSTEM { enter(mut j,GALAXY) }
+        else { enter(mut j,SYSTEM) }
+        return true
+    }
+    if key==9 && j.view!=COAST {
+        enter(mut j,if j.view>=FROST { NERIS } else { j.view+1 })
+        return true
+    }
+    if ch=='r' {
+        j.pilot=flight_start(j.heights,j.islands.stream.active)
+        if j.islands.crossing && j.islands.stream.active==surface.RIME { j.pilot=crossing_start() }
+        j.transit=surface.idle()
+        j.fleet=engine.fleet(18,42)
+        let count=engine.traffic_stats(j.traffic).count
+        j.traffic=engine.traffic(count,42)
+        j.last_traffic_rev=0
+        j.show_traffic=true
+        j.lantern=false
+        j.debris=surface.crates()
+        attach_props(mut j)
+        j.settings=island_settings(j.islands.stream.active)
+        let _=control(mut j.viewer,key)
+        enter(mut j,j.view)
+        return true
+    }
+    if j.settings.open {
+        if ch=='0' || ch=='[' || ch==']' || (j.view!=GALAXY && ch=='v') ||
+           (j.view==COAST && (ch==',' || ch=='.')) ||
+           ((j.view==COAST || j.view==NERIS) && (ch=='-' || ch=='=' || ch=='+')) {
+            let next=j.settings
+            change_settings(mut next,ch)
+            if j.editor.project && (next.sun!=j.settings.sun || next.cover!=j.settings.cover || next.exposure!=j.settings.exposure) {
+                remember_scene(mut j)
+                j.editor.revision+=1
+                j.editor.status=1
+            }
+            j.settings=next
+            return true
+        }
+    }
+    if j.view==GALAXY || ch==' ' { return control(mut j.viewer,key) }
+    if j.view!=COAST {
+        if ch=='=' || ch=='+' { move_camera(mut j,0.0,0.0,1.0) }
+        if ch=='-' { move_camera(mut j,0.0,0.0,-1.0) }
+    }
+    true
+}
+
+/// Run the pilots at 120 Hz independently of the mouse and presentation rate.
+pub fn update(mut j: Journey, elapsed: u64, delta: Vec<f32>) {
+    let old=j.viewer.clock.ticks
+    engine.advance(mut j.viewer.clock,elapsed)
+    for _ in old..j.viewer.clock.ticks { engine.update_fleet(mut j.fleet,1.0/120.0) }
+    for _ in old/4..j.viewer.clock.ticks/4 { engine.update_traffic(mut j.traffic) }
+    let dt=std.num.min(elapsed,250000000u64).to_f64()*1e-9
+    let x=delta[0].to_f64()*0.005+delta[6].to_f64()*dt*1.35
+    let y=delta[1].to_f64()*0.005-delta[7].to_f64()*dt*1.35
+    if j.landing.open { return }
+    if j.view==COAST {
+        let travel=if j.viewer.clock.paused { 0.0 } else { dt }
+        surface.step_crates(mut j.debris,j.heights,travel)
+        if j.passage.direction!=0 { advance_passage(mut j,travel); return }
+        if surface.moving(j.transit) {
+            surface.approach_step(mut j.transit,mut j.pilot,j.heights,travel)
+            return
+        }
+        if j.rescue.active && (j.viewer.clock.paused || j.rescue.stage==4) { return }
+        let west= -airspace(j,-1)
+        let east=airspace(j,1)
+        let boost=if delta.len()>=10 && delta[9]>0.5f32 && !j.rescue.active && !j.islands.autopilot { 1.6 } else { 1.0 }
+        surface.fly_between(mut j.pilot,j.heights,travel*boost,delta[3].to_f64(),delta[4].to_f64(),delta[5].to_f64(),x,-y,west,east)
+        if j.rescue.active { advance_rescue(mut j,travel) }
+    } else if j.view==GALAXY {
+        move_camera(mut j,x,y,delta[2].to_f64())
+    } else {
+        move_camera(mut j,x+delta[4].to_f64()*dt,y+delta[3].to_f64()*dt,delta[2].to_f64())
+    }
+}
+
+priv fn body(mut out: Vec<f32>, x: f64, y: f64, z: f64, radius: f64) {
+    for k in [x,y,z,radius] { out.push(k.to_f32()) }
+}
+
+/// Model units use Neris radii. Distances and orbital periods are for display.
+pub fn system_frame(j: Journey, mut ships: Vec<f32>) -> Vec<f32> {
+    let t=engine.seconds(j.viewer.clock)
+    let m=0.075*t+0.85
+    let a=0.026*t-0.42
+    let b=0.013*t+2.60
+    let c=0.008*t+4.45
+    let moon=0.135*t+0.73
+    let x=10.0*a.cos()
+    let z=10.0*a.sin()
+    let bodies: Vec<f32> = Vec.with_capacity(24)
+    body(mut bodies,0.0,0.0,0.0,1.68)
+    body(mut bodies,5.5*m.cos(),0.0,5.5*m.sin(),0.51)
+    body(mut bodies,x,0.0,z,1.0)
+    body(mut bodies,x+2.44*moon.cos(),0.86*moon.sin(),z+2.28*moon.sin(),0.272)
+    body(mut bodies,16.0*b.cos(),0.0,16.0*b.sin(),1.58)
+    body(mut bodies,22.0*c.cos(),0.0,22.0*c.sin(),0.89)
+    for i in 0u64..ships.len()/16 {
+        ships[16*i+12]+=x.to_f32()
+        ships[16*i+14]+=z.to_f32()
+    }
+    let id=[0u64,0,2,4,3,2,1,5,2][j.view.to_u64()]
+    let camera=j.viewer.camera
+    if j.view==COAST {
+        camera=j.passage.orbit
+        camera.distance=1.0+passage_position(j.passage,j.pilot).y/METRES
+    }
+    if j.view==NERIS || j.view==MOON || j.view==COAST { camera.azimuth-=t*0.026 }
+    if j.view==CINDER { camera.azimuth-=t*0.075 }
+    if j.view==FROST { camera.azimuth-=t*0.008 }
+    if j.view==RINGS { camera.azimuth-=t*0.013 }
+    if j.view==SCOUT {
+        // Follow from outside the orbital lane as the lead craft circles.
+        camera.azimuth+=std.f64.atan2(ships[12].to_f64()-x,ships[14].to_f64()-z)
+        camera.elevation+=0.5*ships[13].to_f64()
+    }
+    let axes=engine.basis(camera)
+    let data: Vec<f32> = Vec.with_capacity(38)
+    for k in axes { data.push(k) }
+    for i in 0u64..3u64 {
+        let center=if j.view==SCOUT { ships[12+i] } else { bodies[id*4+i] }
+        data.push(center+axes[6+i]*camera.distance.to_f32())
+    }
+    for v in bodies { data.push(v) }
+    data.push(t.to_f32())
+    data.push(j.settings.cover.to_f32()*0.1)
+    data
+}

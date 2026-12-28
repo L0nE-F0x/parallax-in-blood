@@ -1,0 +1,30 @@
+namespace engine
+
+pub fn bench_traffic_32k_step_pack(mut b: std.perf.Bencher) -> u64 {
+    let t = traffic(MAX_TRAFFIC, 42)
+    let acc = 0u64
+    while b.step() {
+        update_traffic(mut t)
+        let data = traffic_cached(mut t)
+        acc += data[acc % data.len()].to_bits().to_u64().black_box()
+    }
+    acc
+}
+
+pub fn bench_frustum_cull_4k(mut b: std.perf.Bencher) -> u64 {
+    let rng = std.rand.seeded(1337)
+    let spheres: Vec<Sphere> = Vec.with_capacity(4096)
+    for _ in 0u64..4096u64 {
+        spheres.push(Sphere {
+            center: vec3((rng.unit() * 2000.0 - 1000.0).to_f32(), (rng.unit() * 400.0).to_f32(), (rng.unit() * 2000.0 - 1000.0).to_f32()),
+            radius: (1.5 + rng.unit() * 8.0).to_f32(),
+        })
+    }
+    let f = frustum(0.0f32, 120.0f32, 600.0f32, 0.15, -0.1, 0.59, 16.0 / 9.0, 1.0f32, 2200.0f32)
+    let out: Vec<u32> = Vec.with_capacity(4096)
+    let total = 0u64
+    while b.step() {
+        total += cull_spheres(f, spheres.view_of(), mut out).black_box()
+    }
+    total
+}

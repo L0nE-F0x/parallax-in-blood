@@ -1,0 +1,73 @@
+# Project Hub and Scene Workbench
+
+Start `./bin/parallax` in a release build. The Hub opens a live sample preview and lists local projects. The blank coast has no objects. Harbor includes a lighthouse and a lookout. **Circuit** starts a playable five-gate flight. [Build and modify it in Blood](GAMEPLAY.md). **[Salvage](SALVAGE.md)** challenges you to bring suspended cargo home under control. [Tempest](TEMPEST.md) generates a village with a five-step repair mission. Its initial island is Rime unless you choose another.
+
+## First project
+
+1. Choose **New project** or press **N**. Enter a fresh name such as `tideline`, choose **Harbor** and press **Enter**. **Tab** switches templates. Use **←/→** to choose Cape Aster, Rime Sound or Ember Cay. **F2** switches between [Cinematic and Classic](CINEMATIC.md). Use an ASCII letter first, then letters, digits and underscores. Scaffolding and Build use local Python 3.11+ (`PARALLAX_PYTHON` can select the executable).
+2. Click an object or its row in the scene tree. **B** frames it. Right-click dry land to move it. Click a colored handle to nudge X, height or Z. Drag along the handle to preview the new placement, then release to commit a single undo step. Hold Shift to snap in 5 m steps. **Esc** or losing focus cancels. A release in water or outside the island restores the original placement. Check the final height in the inspector, which clamps it to 1–100 m. Use the inspector for both directions, rotation, sun, cloud, exposure, roughness and metallic. A material change affects **every placement in that slot**. Decrement below zero to restore the source GLB value.
+3. Try **Play**, throw a crate with **G**, **Pause**, resume and **Stop**. Play shares the immutable terrain and uses a snapshot of mutable state. Stop restores the previous camera, scene, selection, clock and edit history including unsaved work. Paused play disables editing. Use **F3** for CPU and delayed GPU timing. CPU wall time includes presentation waits.
+4. Choose **Save** and return to the Hub. Reopen the project from the library. **Build** exports the saved scene to a fresh `builds/<name>-<timestamp>/` inside the project. Launch `bin/<name>` there. Keep the whole export together when moving it. The native scene player needs the build platform, SDL3 and OpenGL 4.1 or later. It has its own project data, GLBs, shaders, atlas and notices.
+5. For a fresh project choose **Blank coast**, then **+ Add** under either model. **Assign** changes only the selection. **Import** selects another static indexed GLB 2.0. Dropping a GLB targets the selected slot, or A if empty. **+ Import GLB** and **+ Forge station** append a new slot. Forge generates a two-bay station in Blood. Confirm with **Add model** or **Replace**, then use the page arrows to browse. **Esc** cancels.
+
+**Replacing a slot saves the new reference immediately.** All instances using that slot change together, including those in undo history. Undo and Discard operate on scene edits only. The source model is preserved, and importing a duplicate name creates a new file. Unsupported geometry or an invalid embedded texture leaves the active model in place. Save before switching projects. [MCP clients](tools/MCP.md) can author the same saved project using revision checks. Between edits, the workbench checks the scene and manifest every 750 ms. **Ctrl+O** reloads changes, asking before discarding unsaved edits. Reopen from the Hub if the game type, terrain or look changes.
+
+## Review agent proposals
+
+From Edit mode in a saved project open **Agents** or **F4**. The editor reads a local proposal queue via the trusted SDK and renders two offscreen views. Use **1**, **2** and **3** for Saved, Proposed and Difference. The heat map highlights pixels whose largest RGB channel change exceeds 8. A camera can miss an edit, so read all operations. **Page Up** and **Page Down** page through the list. Left and right switch proposals. **R** refreshes. **Esc** closes the panel.
+
+**Approve** writes a recovery snapshot and reloads the saved scene. Save or undo your own changes first. A stale revision requires a fresh review. A proposal marked **rebased** was rendered on top of compatible changes to the saved project. Conflicting proposals can only be rejected. **Reject** removes a pending proposal, leaving scene bytes alone. The two decision buttons require an explicit click. The tool rechecks the token and exact revision under lock. Approval records and unsaved local edits have different recovery paths. For an approved change use MCP history and revert. For unsaved edits use editor Undo or a compatible F10 draft.
+
+This panel requires Python 3, a local SDK with the host in `bin/` and POSIX directory locks. The saved preview renders independently of the viewport and editor camera. Review does not start a game from an untrusted project script. See [MCP](tools/MCP.md) for client permissions and the local demo.
+
+## Controls
+
+| Task | Input |
+| --- | --- |
+| Open existing project | **O** or Open in Hub, then select `parallax.json`. Dropping the manifest also works. |
+| Preview without saving | **Enter** in Hub or `--editor` opens the Harbor sandbox. |
+| Fly and look | Hold **WASD**, climb or descend with **E/C**, drag the left mouse button. |
+| Select and reframe | Click, **Tab** cycles, **B** focuses, **V** toggles wireframe. |
+| Camera presets | **F6** Hero, **F7** Wide, **F8** Plan and **F9** Vista. The last frames the landscape. |
+| Place and adjust | **Insert** adds A, **Shift+Insert** adds B, **N** duplicates, **T** switches slots, **Delete** removes. |
+| Transform | Arrows move 1 m, **1/2** turn 15°, **3/4** scale height. Shift increases move and turn steps to 5 m and 45°. |
+| Edit history | **Ctrl+Z** undoes, **Ctrl+Y** redoes. Save with **Ctrl+S** and reload with **Ctrl+O**. |
+| Play and inspect | **F5** plays, pauses or resumes. **Esc** or **Shift+F5** stops. **Enter** lands or takes off, **J** jumps, **M** toggles sound. |
+| Exit | **Esc** returns from editing to Hub, then closes the Hub. Confirm before discarding a modified scene. |
+
+## Storage and compatibility
+
+The library scans up to 64 child projects in `projects/` beside the engine's `bin/`. Set `PARALLAX_PROJECTS` to an absolute writable directory to share projects between installed versions. **Open** also works for projects elsewhere. The release kit leaves projects, saves, imports and generated builds out. Back them up separately.
+
+`parallax.json` schema 1 requires a project name, matching engine and Blood pins, and relative `scene`, `model` and `second` paths. New projects also record `world`, `look` and optionally `play`. Missing fields default to Aster, Classic and free exploration. Additional model references use consecutive keys `asset2` through `asset7`. Model slots, transforms and material values use zero-based indices. The workbench labels slots A through H.
+
+- The manifest is limited to 64 KiB, scenes to 16 KiB and each GLB to 128 MiB. Embedded PNG/JPEG textures have a limit of 8192 pixels per axis and 16,777,216 pixels per image. The set of RGBA8 material textures has a 768 MiB budget including mip levels. During reload the old set stays resident until the new one is ready. Mesh buffers, framebuffers, decode memory and driver overhead are separate.
+- A project holds up to 128 placements of eight static models. Free exploration allows zero placements. Circuit requires two or more. Salvage references one depot and 1–8 pods by stable ID. Tempest binds five distinct IDs to the keeper, two supplies, workbench and beacon. Keep those placements when editing. Height is measured from terrain in metres. The hierarchy remains a flat list.
+- **Back up projects before migration.** The editor reads v1, v2 and v3 and saves v4. Its first line is `PARALLAX 4`. Line two stores exposure, sun, cloud, the next positive entity ID and eight roughness/metallic pairs. Values are tenths from 0 to 10, or -1 to inherit a GLB value. Each following row stores X, Z, height, yaw, slot and a unique stable ID. IDs survive reordering and undo. Older hosts cannot read v4. The sample inspector's island saves and mission checkpoints stay separate.
+- The editor rejects symlinked project file references and parent traversal. Save checks the loaded manifest and scene bytes before atomic replacement. POSIX directory locks coordinate Studio, player builds and MCP. The editor expects model files to stay immutable. Use the import controls to replace a reference. Independent filesystem writers and platforms without these locks need single-writer discipline. Build checks source generation and contents again after the smoke render.
+
+## Recover after an interruption
+
+Interactive project edits maintain a local `.parallax-draft` beside the manifest. Leave the file in place when reopening after a crash. The Workbench shows the saved scene first. Press **F10** on a clean scene to recover the draft, then inspect it. Press **Ctrl+S** to save or **Ctrl+Z** to return to the saved scene. Invalid game bindings can be repaired in the editor before Play or Save.
+
+The [draft](recovery.blood) holds the exact saved manifest and scene followed by a complete v4 edit. A project directory lock coordinates local writers. A stale, symlinked, oversized or incomplete draft fails closed. A new session leaves a prior draft untouched until explicit recovery. Save, undo to a clean state and confirmed discard retire the session's own matching draft. A busy project can delay the update. On an external conflict, preserve a separate copy of the draft and the project before resolving it. There is one draft per project. A second editor should use a separate copy.
+
+Drafts include placements, materials and lighting. They omit history, camera, running game state and asset bytes. Imports still update the manifest immediately. Keep backups of models. Players, hidden previews, the Hub, in-memory samples and captures do not write drafts. The Linux SDL regression terminates a private editor without cleanup, relaunches it and checks F10, undo and saved bytes.
+
+## Command line
+
+Use fresh destinations for new projects and exports.
+
+```sh
+python3 -I -B tools/px.py new projects/tideline --template harbor
+./bin/parallax --project projects/tideline
+./bin/parallax --play-project projects/tideline
+python3 -I -B tools/player.py projects/tideline --out bin/tideline-export
+./bin/tideline-export/bin/tideline
+```
+
+Build packages the native scene host and only the declared data. It runs a hidden capture before publishing the folder. Project source files never execute when opening or exporting a scene. The separate generated Blood application in `main.blood` exercises the vendored SDK and builds independently using `blood build --release tideline.main -o tideline` from the project with the pinned compiler. To compile custom game rules, use the separate [trusted build path](GAMEPLAY.md).
+
+Exports omit editor-only manifest extensions. A manually authored display name with spaces, punctuation or a reserved Windows device name gets a portable `scene_player` executable.
+
+Use `make studio-test` for the workbench replay, export relocation and isolated Linux SDL flow. Use `--frames N` only for automated runs. It exits at the chosen frame without a save prompt. [Portability](PORTABILITY.md) covers local installation, signing, project upgrades and rollback. [Sample controls](GUIDE.md) covers the original exploration and rescue applications.

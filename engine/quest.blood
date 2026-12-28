@@ -1,0 +1,45 @@
+namespace engine
+
+/// Up to 32 one-shot objectives and eight item types. Author the objective
+/// graph and inventory slot meanings in the game. All changes go through
+/// complete_step so a failed craft cannot consume part of its recipe.
+@derive(Copy)
+pub struct Quest {
+    priv done:u32 = 0
+    priv items:[u16;8] = [0u16;8]
+}
+
+@derive(Copy)
+pub struct QuestStep {
+    pub id:u32
+    pub prerequisites:u32 = 0 // bit i requires completion of step i
+    pub consume:[u16;8] = [0u16;8]
+    pub grant:[u16;8] = [0u16;8]
+}
+
+pub fn start_quest() -> Quest { Quest {} }
+
+pub fn step_done(q:Quest,id:u32) -> bool {
+    id<32 && q.done&(1u32<<id)!=0
+}
+
+pub fn item_count(q:Quest,slot:u64) -> Option<u16> {
+    if slot<8 { .Some(q.items[slot]) } else { .None }
+}
+
+/// A craft can consume and replenish the same slot. Check availability
+/// against the input and capacity against the output without adding first.
+pub fn can_complete(q:Quest,step:QuestStep) -> bool {
+    if step.id>=32 || step_done(q,step.id) || q.done&step.prerequisites!=step.prerequisites { return false }
+    for i in 0u64..8u64 {
+        if q.items[i]<step.consume[i] || step.grant[i]>65535-(q.items[i]-step.consume[i]) { return false }
+    }
+    true
+}
+
+pub fn complete_step(mut q:Quest,step:QuestStep) -> bool {
+    if !can_complete(q,step) { return false }
+    for i in 0u64..8u64 { q.items[i]=q.items[i]-step.consume[i]+step.grant[i] }
+    q.done|=1u32<<step.id
+    true
+}

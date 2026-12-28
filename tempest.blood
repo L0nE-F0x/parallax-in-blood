@@ -1,0 +1,605 @@
+namespace parallax
+
+// Resolve by stable ID on each Play. Reordering houses or inserting scenery
+// cannot silently turn a workbench into a beacon.
+@derive(Copy)
+priv struct TempestConfig {
+    indices:[u64;5] = [0u64;5]
+}
+
+pub struct Tempest {
+    active:bool = false
+    guided:bool = false
+    route:TempestConfig = TempestConfig {}
+    channel:Option<Channel> = .None
+    sites:[engine.Vec3;5] = [engine.Vec3 {};5]
+    quest:engine.Quest = engine.start_quest()
+    ticks:u64 = 0
+    actions:i32 = 0
+    last:u64 = 0
+    sound:i32 = 0
+    ready_since:u64 = 0
+}
+
+priv fn tempest_config(manifest:str,scene:Layout) -> Option<TempestConfig> {
+    if scene.count<5 || scene.count>MAX_PLACEMENTS || manifest.len()>65536 { return .None }
+    try {
+        let reader=std.json.Cursor.new(manifest)
+        let doc=reader.next_doc()? ?? return .None
+        if !reader.at_end() { return .None }
+        let data=doc.field("tempest")?
+        let names=["keeper","coil","glass","bench","beacon"]
+        let route=TempestConfig {}
+        let seen=[false;5]
+        let used=[false;128]
+        while data.next_field()? is .Some(field) {
+            let role=for i in 0u64..5u64 {
+                if field.key_eq(names[i]) { break i }
+            } else { return .None }
+            if seen[role] { return .None }
+            let id=field.value.as_u64()?
+            if id==0 || id>=ID_LIMIT.to_u64() { return .None }
+            let index=for i in 0u64..scene.count {
+                if scene.items[i].id==id.to_i32() { break i }
+            } else { return .None }
+            if used[index] { return .None }
+            used[index]=true
+            seen[role]=true
+            route.indices[role]=index
+        }
+        for ok in seen { if !ok { return .None } }
+        .Some(route)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// The two pickups may be found in either order. Consuming both materials
+// and creating the replacement optic is one atomic operation.
+priv fn tempest_step(role:u32) -> engine.QuestStep {
+    let step=engine.QuestStep { id:role }
+    if role==1 || role==2 {
+        step.prerequisites=1
+        step.grant[role.to_u64()-1]=1
+    } else if role==3 {
+        step.prerequisites=7
+        step.consume[0]=1
+        step.consume[1]=1
+        step.grant[2]=1
+    } else if role==4 {
+        step.prerequisites=8
+        step.consume[2]=1
+    }
+    step
+}
+
+priv fn doorstep(j:Journey,item:Placement) -> engine.Vec3 {
+    let x=item.x.to_f64()
+    let z=item.z.to_f64()
+    let slot=item.slot.to_u64()
+    let (s,c)=(item.yaw.to_f64()*std.f64.PI/180.0).sin_cos()
+    let half=if j.editor.half_z[slot]>0.0 && j.editor.half_x[slot]>0.0 {
+        c.abs()*j.editor.half_z[slot]+s.abs()*j.editor.half_x[slot]
+    } else { j.editor.radii[slot] }
+    let at=z+half*item.height.to_f64()+1.6
+    engine.vec3(x.to_f32(),surface.height(j.heights,x,at).to_f32(),at.to_f32())
+}
+
+priv fn tempest_start(mut j:Journey,manifest:str) {
+    let route=tempest_config(manifest,j.editor.scene) ?? return
+    let s=Tempest { active:true,route:route }
+    for i in 0u64..5u64 { s.sites[i]=doorstep(j,j.editor.scene.items[s.route.indices[i]]) }
+    s.channel=find_channel(j.heights,j.editor.scene.items[s.route.indices[4]])
+    let first=s.sites[0]
+    j.tempest=move s
+    j.lantern=false
+    j.transit=surface.idle()
+    j.pilot=surface.start(j.heights)
+    j.pilot.x=std.num.max(-1940.0,first.x.to_f64()-31.0)
+    j.pilot.z=std.num.min(1940.0,first.z.to_f64()+108.0)
+    j.pilot.y=std.num.max(first.y.to_f64()+30.0,surface.height(j.heights,j.pilot.x,j.pilot.z)+9.0)
+    j.pilot.yaw=std.f64.atan2(first.x.to_f64()+15.0-j.pilot.x,j.pilot.z-first.z.to_f64())
+    j.pilot.pitch= -0.18
+    attach_props(mut j)
+    for i in 0u64..5u64 {
+        let p=j.tempest.sites[i]
+        if i==0 {
+            surface.obstacle(mut j.pilot,p.x.to_f64(),p.z.to_f64(),0.34,p.y.to_f64()+1.96)
+        } else {
+            surface.box_obstacle(mut j.pilot,p.x.to_f64(),p.z.to_f64(),0.73,0.4,0.0,p.y.to_f64()+1.12)
+        }
+    }
+    surface.sync_crates(mut j.debris,j.pilot)
+}
+
+priv fn tempest_target(s:Tempest,at:engine.Vec3) -> u64 {
+    if s.actions==0 { return 0 }
+    if s.actions==1 {
+        if ground_distance(at,s.sites[2])<ground_distance(at,s.sites[1]) { return 2 }
+        return 1
+    }
+    if s.actions==2 { return if engine.step_done(s.quest,1) { 2u64 } else { 1u64 } }
+    if s.actions==3 { return 3 }
+    4
+}
+
+priv fn tempest_near(j:Journey,role:u64) -> bool {
+    if surface.moving(j.transit) || !surface.grounded(j.pilot) || surface.airborne(j.pilot) { return false }
+    let p=j.tempest.sites[role]
+    ground_distance(player_position(j),p)<=3.2 && (j.pilot.y-p.y.to_f64()-1.78).abs()<=1.9
+}
+
+priv fn tempest_finished(s:Tempest) -> bool { s.actions==5 && s.ticks>=s.last+720 }
+
+priv fn tempest_weather(s:Tempest) -> f32 {
+    if !s.active { return 0.0 }
+    if s.actions<5 { return 1.0 }
+    let t=std.num.min(1.0f32,(s.ticks-s.last).to_f32()/650.0)
+    1.0-t*t*(3.0-2.0*t)
+}
+
+priv fn tempest_key(mut j:Journey,key:i32) {
+    if !j.tempest.active || j.viewer.clock.paused { return }
+    if j.tempest.guided && (key==13 || key=='j') {
+        j.tempest.guided=false
+        if key==13 { return }
+    }
+    if surface.moving(j.transit) { return }
+    if key=='j' { let _=command(mut j,key); return }
+    if key!=13 || surface.airborne(j.pilot) || (j.tempest.actions>0 && j.tempest.ticks<j.tempest.last+30) { return }
+    let at=player_position(j)
+    let role=tempest_target(j.tempest,at)
+    if j.tempest.actions<5 && tempest_near(j,role) {
+        if !engine.complete_step(mut j.tempest.quest,tempest_step(role.to_u32())) { return }
+        j.tempest.last=j.tempest.ticks
+        j.tempest.actions+=1
+        j.tempest.ready_since=0
+        j.tempest.sound=if role==4 { 4i32 } else if role==0 || role==3 { 2i32 } else { 1i32 }
+        if role==4 { j.lantern=true; j.tempest.guided=true }
+    } else {
+        let _=command(mut j,key)
+    }
+}
+
+priv fn tempest_tick(mut j:Journey) -> i32 {
+    if !j.tempest.active || tempest_finished(j.tempest) { return 0 }
+    j.tempest.ticks+=1
+    if tempest_finished(j.tempest) { j.tempest.guided=false }
+    let role=tempest_target(j.tempest,player_position(j))
+    if !tempest_near(j,role) { j.tempest.ready_since=0 }
+    else if j.tempest.ready_since==0 { j.tempest.ready_since=j.tempest.ticks }
+    let sound=j.tempest.sound
+    j.tempest.sound=0
+    sound
+}
+
+priv fn tempest_message(j:Journey,role:u64) -> str {
+    let recent=j.tempest.ticks-j.tempest.last<390
+    if j.tempest.actions==5 { return "MARA   /   I can see their lights! The trawlers are turning for home." }
+    if surface.moving(j.transit) {
+        if surface.grounded(j.pilot) { return "Lifting off" }
+        return "Coming in to land"
+    }
+    if tempest_near(j,role) {
+        if role==0 { return "Enter   Talk to Mara, the harbor keeper" }
+        if role==1 { return "Enter   Recover the copper coil" }
+        if role==2 { return "Enter   Take the spare lens glass" }
+        if role==3 { return "Enter   Fit the glass and wind a new beacon lens" }
+        return "Enter   Install the lens and light the beacon"
+    }
+    if !surface.grounded(j.pilot) {
+        if role==0 { return "A distress call from the harbor. Land near the keeper." }
+        return "Land near the marker and approach on foot."
+    }
+    if role==0 { return "Find Mara. Three trawlers are lost in the storm." }
+    if recent && j.tempest.actions==1 { return "MARA   /   The storm took our light. Find a coil and spare glass." }
+    if role==1 { return "Recover the copper coil at the net shed." }
+    if role==2 { return "Find spare lens glass by the cottage." }
+    if role==3 { return "Bring both parts to the repair bench." }
+    "Carry the repaired lens to the lighthouse switch."
+}
+
+priv fn tempest_display(j:Journey) -> GameDisplay {
+    let role=tempest_target(j.tempest,player_position(j))
+    let goal=j.tempest.sites[role]
+    goal.y+=if role==0 { 1.68f32 } else { 1.21f32 }
+    GameDisplay { title:tempest_message(j,role),target:goal,following:player_position(j),radius:3.2,
+                  completed:j.tempest.actions,total:5,score:j.tempest.actions*100,
+                  ticks:j.tempest.ticks,finished:tempest_finished(j.tempest) }
+}
+
+priv fn tempest_flags(j:Journey,role:u64) -> i32 {
+    let flags=0i32
+    if surface.grounded(j.pilot) { flags+=1 }
+    if j.tempest.actions<5 && tempest_near(j,role) { flags+=2 }
+    if surface.moving(j.transit) { flags+=4 }
+    for i in 0u64..3u64 {
+        if engine.item_count(j.tempest.quest,i)==.Some(1u16) { flags+=[8i32,16,32][i] }
+    }
+    if j.tempest.actions==5 { flags+=64 }
+    if j.tempest.guided { flags+=128 }
+    flags
+}
+
+priv fn tempest_hud(j:Journey,paused:bool) -> bool needs { Desktop } {
+    let g=tempest_display(j)
+    let role=tempest_target(j.tempest,g.following)
+    let info=[g.score,g.completed,g.total,(g.ticks/12).to_i32(),
+              if g.finished { 2i32 } else if paused { 1i32 } else { 0i32 },
+              if j.tempest.actions==5 { 8i32 } else { 3i32+role.to_i32() },
+              ground_distance(g.target,g.following).round().to_i32(),tempest_flags(j,role)]
+    Desktop.game_hud(g.title,info,[g.target.x,g.target.y,g.target.z,g.radius,g.following.x,g.following.y,g.following.z,0.0])==0
+}
+
+// Shared by the manual game and the recording. Drive the pilot at the
+// fixed rate so a slow frame cannot turn a takeoff into a larger camera cut.
+// Arrival angle is unrestricted. Convert the pullback to local axes each tick.
+priv fn tempest_departure(mut j:Journey,mut input:Vec<f32>) {
+    if surface.moving(j.transit) { return }
+    let t=j.tempest.ticks-j.tempest.last
+    let walk=surface.grounded(j.pilot)
+    if walk && t>=54 { let _=command(mut j,13); return }
+    let p=j.editor.scene.items[j.tempest.route.indices[4]]
+    let focus=engine.vec3(p.x.to_f32(),(base(p,j.heights)+p.height.to_f64()*0.65).to_f32(),p.z.to_f32())
+    let u= -0.29f64
+    let v=0.66f64
+    let up=0.16f32
+    if j.tempest.channel is .Some(lane) {
+        let k=std.num.clamp((t.to_f32()-180.0)/352.0,0.0f32,1.0f32)
+        let f=k*k*(3.0-2.0*k)
+        let lx=lane.x-focus.x
+        let lz=lane.z-focus.z
+        if lx*lx+lz*lz>76.0f32*76.0 {
+            // The two outlying anchorages need a wider, higher approach.
+            let west=lx.abs()>lz.abs()
+            u=if west { -0.60f64 } else { -0.76f64 }
+            v=if west { 0.54f64 } else { 0.42f64 }
+            up=0.44
+        }
+        focus.x+=std.num.clamp(lx*0.53,-62.0f32,62.0f32)*f
+        focus.z+=std.num.clamp(lz*0.53,-58.0f32,58.0f32)*f
+        focus.y+=(2.0-focus.y)*0.67*f
+    }
+    let x=focus.x.to_f64()-j.pilot.x
+    let z=focus.z.to_f64()-j.pilot.z
+    let turn=std.f64.atan2(x,-z)-j.pilot.yaw
+    let yaw=std.num.clamp(std.f64.atan2(turn.sin(),turn.cos())*0.0572,-0.01575,0.01575)
+    let pitch=std.f64.atan2(focus.y.to_f64()-j.pilot.y,(x*x+z*z).sqrt())
+    input[0]=(yaw/0.005).to_f32()
+    input[1]=(std.num.clamp((j.pilot.pitch-pitch)*0.0398,-0.01025,0.01025)/0.005).to_f32()
+    if walk { return }
+    let (s,c)=(j.pilot.yaw+yaw).sin_cos()
+    input[3]=(s*u-c*v).to_f32()
+    input[4]=(c*u+s*v).to_f32()
+    input[5]=up
+}
+
+// Drive only the camera, movement axes and normal Enter key path. The
+// approach, contacts, item transaction and epilogue run in the game.
+priv fn tempest_demo(mut j:Journey,mut input:Vec<f32>) {
+    if !j.tempest.active || surface.moving(j.transit) || j.tempest.actions==5 { return }
+    let role=tempest_target(j.tempest,player_position(j))
+    let goal=j.tempest.sites[role]
+    let walk=surface.grounded(j.pilot)
+    let t=j.tempest.ticks-j.tempest.last
+    let x=goal.x.to_f64()
+    let z=goal.z.to_f64()
+    let dx=x-j.pilot.x
+    let dz=z-j.pilot.z
+    let offset=if role==0 { 1.43f32 } else { 1.06f32 }
+    let turn=std.f64.atan2(dx,-dz)-j.pilot.yaw
+    let yaw=std.num.clamp(std.f64.atan2(turn.sin(),turn.cos())*0.21,-0.063,0.063)
+    let slope=std.f64.atan2((goal.y+offset).to_f64()-j.pilot.y,(dx*dx+dz*dz).sqrt())
+    let pitch=if !walk { std.num.clamp(slope,-0.41,0.15) } else { slope }
+    input[0]=(yaw/0.005).to_f32()
+    input[1]=(std.num.clamp((j.pilot.pitch-pitch)*0.15,-0.041,0.041)/0.005).to_f32()
+    if j.tempest.ready_since!=0 && j.tempest.ticks-j.tempest.ready_since>=120 {
+        tempest_key(mut j,13)
+        if j.tempest.guided { input[0]=0.0; input[1]=0.0 }
+        return
+    }
+    let az=dz+2.32
+    let d=(dx*dx+az*az).sqrt()
+    if !walk && d<0.55 { tempest_key(mut j,13); return }
+    if walk && (d<0.16 || (j.tempest.actions>0 && t<82)) { return }
+    let (s,c)=(j.pilot.yaw+yaw).sin_cos()
+    let speed=if walk { 1.0/std.num.max(1.2,d) } else { 0.81/std.num.max(10.0,d) }
+    input[3]=((s*dx-c*az)*speed).to_f32()
+    input[4]=((c*dx+s*az)*speed).to_f32()
+    if !walk {
+        let desired=goal.y.to_f64()+std.num.clamp(d*0.25,7.0,32.0)
+        input[5]=std.num.clamp((desired-j.pilot.y)*0.24,-0.5,0.42).to_f32()
+    }
+}
+
+// Mara is the harbor service automaton. The same rigid hierarchy used by
+// the tug also handles idle breathing, a nod, gaze tracking and a wave.
+priv fn keeper_pose(s:Tempest,eye:engine.Vec3,time:f64) -> engine.Rig {
+    let rig=engine.empty_rig()
+    let p=s.sites[0]
+    let face=std.f64.atan2((eye.x-p.x).to_f64(),(eye.z-p.z).to_f64())
+    let look=std.num.clamp(face,-1.0,1.0)
+    let bob=0.025*(time*2.1).sin()
+    let greet=if s.actions==0 || s.actions==5 { 1.0f64 }
+              else if s.actions==1 { std.num.max(0.0,1.0-(s.ticks-s.last).to_f64()/130.0) }
+              else { 0.0f64 }
+    let _=engine.pose_bone(mut rig,engine.Bone { offset:p })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:0,offset:engine.vec3(0.0,0.87,0.0),yaw:look*0.38,pitch:0.05+bob })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(0.0,0.74,0.0),yaw:look*0.6,pitch:bob*2.6-0.08 })
+    for side in [-1.0f32,1.0f32] {
+        let sign=side.to_f64()
+        let reach=if sign>0.0 { greet } else { 0.0f64 }
+        let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(side*0.32,0.42,0.0),
+            roll:sign*(0.14+reach*1.29+bob),pitch: -0.14+bob })
+        let _=engine.pose_bone(mut rig,engine.Bone { parent:if sign<0.0 { 3i32 } else { 5i32 },
+            offset:engine.vec3(0.0,-0.36,0.0),roll:reach*(1.54+0.4*(time*6.5).sin()),pitch: -0.25+bob })
+    }
+    rig
+}
+
+priv fn keeper_parts(mut out:Vec<f32>,layer:u64,rig:engine.Rig,t:f64) {
+    let feet=engine.bone_frame(rig,0) ?? return
+    let body=engine.bone_frame(rig,1) ?? return
+    let head=engine.bone_frame(rig,2) ?? return
+    if layer==1 {
+        rigid_part(mut out,body,0.0,0.22,0.19,0.42,0.075,0.036)
+        rigid_part(mut out,head,0.0,0.105,0.034,0.50,0.055,0.45)
+        rigid_part(mut out,head,0.0,-0.108,0.05,0.36,0.064,0.34)
+    } else if layer==2 {
+        rigid_part(mut out,body,0.0,0.22,0.0,0.54,0.55,0.38)
+        rigid_part(mut out,head,0.0,0.17,0.018,0.445,0.12,0.38)
+        rigid_part(mut out,head,0.0,0.113,0.24,0.54,0.044,0.21)
+        rigid_part(mut out,head,0.0,0.232,0.018,0.33,0.033,0.26)
+    } else if layer==3 {
+        rigid_part(mut out,body,0.0,-0.06,0.0,0.47,0.21,0.35)
+        rigid_part(mut out,body,0.0,0.22,-0.265,0.46,0.46,0.20)
+        rigid_part(mut out,body,0.0,0.53,0.0,0.25,0.16,0.22)
+        rigid_part(mut out,body,-0.153,0.64,-0.27,0.022,0.46,0.022)
+        rigid_part(mut out,head,0.0,-0.01,0.0,0.46,0.28,0.409)
+        rigid_part(mut out,head,0.0,0.0,0.2,0.38,0.16,0.042)
+    } else if layer==4 {
+        rigid_part(mut out,body,-0.153,0.88,-0.27,0.032,0.06,0.032)
+        rigid_part(mut out,body,0.0,0.31,0.218,0.13,0.036,0.027)
+    }
+    for i in 0u64..2u64 {
+        let side=if i==0 { -1.0f32 } else { 1.0f32 }
+        let arm=engine.bone_frame(rig,3+i*2) ?? return
+        let wrist=engine.bone_frame(rig,4+i*2) ?? return
+        if layer==1 {
+            rigid_part(mut out,head,0.226*side,0.0,0.0,0.068,0.197,0.15)
+            rigid_part(mut out,arm,0.0,-0.18,0.0,0.164,0.055,0.17)
+            rigid_part(mut out,wrist,0.0,-0.15,0.0,0.154,0.206,0.155)
+            rigid_part(mut out,feet,0.146*side,0.27,0.0,0.16,0.22,0.19)
+        } else if layer==2 {
+            rigid_part(mut out,arm,0.0,-0.116,0.0,0.15,0.32,0.16)
+            rigid_part(mut out,wrist,0.0,-0.275,0.0,0.16,0.062,0.16)
+            rigid_part(mut out,feet,0.146*side,0.45,0.069,0.165,0.152,0.139)
+        } else if layer==3 {
+            rigid_part(mut out,body,0.158*side,0.25,0.198,0.054,0.521,0.032)
+            rigid_part(mut out,arm,0.0,-0.18,0.0,0.085,0.40,0.10)
+            rigid_part(mut out,wrist,0.0,-0.18,0.0,0.11,0.46,0.11)
+            rigid_part(mut out,wrist,0.0,-0.38,0.0,0.139,0.158,0.14)
+            rigid_part(mut out,feet,0.146*side,0.456,0.0,0.134,0.75,0.164)
+            rigid_part(mut out,feet,0.146*side,0.066,0.04,0.20,0.182,0.325)
+        } else if layer==4 {
+            let blink=if (t*1.62).sin()>0.997 { 0.015f32 } else { 0.075f32 }
+            rigid_part(mut out,head,0.098*side,0.018,0.228,0.047,blink,0.025)
+        }
+    }
+}
+
+// Wound copper and the new lens share a polygonal structural ring. Slot
+// materials match the other project effects so no new native draw path is needed.
+priv fn optic(mut out:Vec<f32>,p:engine.Vec3,r:f32,thick:f32,depth:f32,turn:f64) {
+    let m=engine.trs_y(p.x,p.y,p.z,turn,1.0)
+    for i in 0u64..12u64 {
+        let (sin,cos)=(std.f64.TAU*i.to_f64()/12.0).sin_cos()
+        let a=sin.to_f32()
+        let b=cos.to_f32()
+        let ring=engine.mul_mat4(m,[b,a,0.0,0.0, -a,b,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0])
+        rigid_part(mut out,ring,0.0,r,0.0,r*0.56,thick,depth)
+    }
+}
+
+priv fn repair_station(mut out:Vec<f32>,s:Tempest,role:u64,layer:u64,target:u64,t:f64) {
+    let p=s.sites[role]
+    let m=engine.trs_y(p.x,p.y,p.z,0.0,1.0)
+    let spent=engine.step_done(s.quest,role.to_u32())
+    let active=role==target && !spent
+    if layer==1 {
+        rigid_part(mut out,m,0.0,0.93,0.0,1.4,0.12,0.81)
+        for side in [-1.0f32,1.0f32] {
+            rigid_part(mut out,m,side*0.54,0.33,0.327,0.14,0.17,0.145)
+        }
+    } else if layer==2 {
+        rigid_part(mut out,m,0.0,0.81,0.0,1.32,0.091,0.72)
+    } else if layer==3 {
+        rigid_part(mut out,m,0.0,0.16,0.0,1.12,0.085,0.562)
+        for side in [-1.0f32,1.0f32] {
+            for sign in [-1.0f32,1.0f32] {
+                rigid_part(mut out,m,side*0.54,0.364,sign*0.307,0.134,1.05,0.155)
+            }
+        }
+        rigid_part(mut out,m,0.0,0.994,0.0,1.18,0.03,0.65)
+    } else if layer==4 && active {
+        rigid_part(mut out,m,0.0,0.91,0.411,0.51,0.042,0.03)
+    }
+    if role==3 {
+        if layer==3 {
+            rigid_part(mut out,m,-0.38,1.23,-0.17,0.121,0.48,0.15)
+            rigid_part(mut out,m,0.0,1.46,-0.17,0.89,0.1,0.14)
+            rigid_part(mut out,m,0.0,1.36,-0.17,0.22,0.16,0.14)
+            rigid_part(mut out,m,0.0,1.054,0.0,0.66,0.12,0.39)
+        } else if layer==4 && active { rigid_part(mut out,m,0.0,1.28,-0.17,0.07,0.045,0.08) }
+        else if layer==2 { rigid_part(mut out,m,0.0,1.46,-0.17,0.23,0.12,0.16) }
+    }
+    if role==4 {
+        // The socket goes from an empty copper rim to a lit lens.
+        // A mechanically latched handle also communicates its state in silhouette.
+        let eye=engine.vec3(p.x-0.104,p.y+1.302,p.z+0.024)
+        let angle:f64=if spent { -0.61 } else { 0.61 }
+        let (sin,cos)=angle.sin_cos()
+        let a=sin.to_f32()
+        let b=cos.to_f32()
+        let latch=engine.mul_mat4(m,[b,a,0.0,0.0, -a,b,0.0,0.0, 0.0,0.0,1.0,0.0, 0.319,1.18,0.08,1.0])
+        if layer==3 {
+            rigid_part(mut out,m,0.0,1.278,-0.12,0.93,0.55,0.214)
+            rigid_part(mut out,m,0.318,1.18,0.0,0.136,0.131,0.15)
+        } else if layer==1 {
+            rigid_part(mut out,latch,0.0,0.133,0.0,0.043,0.292,0.046)
+        } else if layer==2 {
+            optic(mut out,eye,0.178,0.056,0.086,0.0)
+            rigid_part(mut out,latch,0.0,0.286,0.0,0.168,0.082,0.092)
+        } else if layer==4 && spent {
+            optic(mut out,eye,0.119,0.074,0.089,0.0)
+            rigid_part(mut out,m,-0.104,1.302,0.027,0.17,0.17,0.077)
+        }
+    }
+    if role>2 || spent { return }
+    let object=engine.vec3(p.x,p.y+1.31+0.032*(t*2.0).sin().to_f32(),p.z)
+    let turn=t*0.63
+    if role==1 {
+        if layer==2 { optic(mut out,object,0.183,0.106,0.23,turn) }
+        if layer==3 { optic(mut out,object,0.107,0.045,0.29,turn) }
+        if layer==4 { optic(mut out,object,0.167,0.023,0.24,turn) }
+    } else {
+        if layer==4 { optic(mut out,object,0.223,0.032,0.09,turn) }
+        if layer==1 { optic(mut out,object,0.239,0.064,0.072,turn) }
+        if layer==4 {
+            let glint=engine.trs_y(object.x,object.y,object.z,turn,1.0)
+            rigid_part(mut out,glint,0.0,0.0,0.0,0.246,0.036,0.044)
+            rigid_part(mut out,glint,0.0,0.0,0.0,0.036,0.246,0.044)
+        }
+    }
+}
+
+// Search a neighbourhood, once on Play, for an axis-aligned 56 x 8 m
+// channel. Every vertex of every covered terrain triangle must be under
+// water, including both banks. A dry user scene simply omits the fleet.
+@derive(Copy)
+priv struct Channel {
+    x:f32 = 0.0
+    z:f32 = 0.0
+    dx:f32 = 0.0
+    dz:f32 = 0.0
+}
+
+priv fn channel_clear(h:Vec<f32>,x:f64,z:f64,across:bool) -> bool {
+    if x.abs()+28.0>1970.0 || z.abs()+28.0>1970.0 { return false }
+    for i in 0u64..29u64 {
+        let u=i.to_f64()*2.0-28.0
+        for j in 0u64..5u64 {
+            let v=j.to_f64()*2.0-4.0
+            let a=if across { x+u } else { x+v }
+            let b=if across { z+v } else { z+u }
+            if !(surface.height(h,a,b)<= -0.47) { return false }
+        }
+    }
+    true
+}
+
+priv fn find_channel(h:Vec<f32>,beacon:Placement) -> Option<Channel> {
+    if h.len()!=surface.SIDE*surface.SIDE { return .None }
+    let bx=beacon.x.to_f64()
+    let bz=beacon.z.to_f64()
+    let cost=1e9f64
+    let result:Option<Channel> = .None
+    for row in 0u64..89u64 {
+        let z=(bz*0.5).round()*2.0+4.0*row.to_f64()-176.0
+        for col in 0u64..89u64 {
+            let x=(bx*0.5).round()*2.0+4.0*col.to_f64()-176.0
+            // Favour the inlet visible on the south-east approach.
+            let a=x-bx-20.0
+            let b=z-bz-32.0
+            let score=a*a+b*b
+            if score>=cost || surface.height(h,x,z)> -0.47 { continue }
+            for across in [true,false] {
+                if !channel_clear(h,x,z,across) { continue }
+                let lane=Channel { x:x.to_f32(),z:z.to_f32() }
+                if across { lane.dx=if x>=bx { 1.0f32 } else { -1.0f32 } }
+                else { lane.dz=if z>=bz { 1.0f32 } else { -1.0f32 } }
+                result=.Some(lane)
+                cost=score
+                break
+            }
+        }
+    }
+    result
+}
+
+// Travel 19 m towards the harbor, leaving at least 5.5 m clear fore
+// and aft and 4 m between hulls. Bow points along local +Z.
+priv fn trawler_pose(lane:Channel,index:u64,t:f64,run:f64) -> [f32;16] {
+    let phase=t*1.65+index.to_f64()*2.33
+    let u=(index.to_f32()-1.0)*13.0+9.5-19.0*run.to_f32()
+    let side=0.48*(phase*0.37).sin().to_f32()
+    let x=lane.x+u*lane.dx+side*lane.dz
+    let z=lane.z+u*lane.dz-side*lane.dx
+    let facing=std.f64.atan2(-lane.dx.to_f64(),-lane.dz.to_f64())
+    let m=engine.trs_y(x,0.05*phase.cos().to_f32(),z,facing,1.0)
+    let (s,c)=(0.045*phase.sin()).sin_cos()
+    let a=s.to_f32()
+    let b=c.to_f32()
+    engine.mul_mat4(m,[b,a,0.0,0.0, -a,b,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0])
+}
+
+priv fn trawler_parts(mut out:Vec<f32>,layer:u64,m:[f32;16],index:u64,lit:bool,travel:f64) {
+    if layer==3 {
+        rigid_part(mut out,m,0.0,0.29,-0.48,3.37,1.02,6.88)
+        rigid_part(mut out,m,0.0,0.31,3.196,2.35,1.0,0.77)
+        rigid_part(mut out,m,0.0,0.34,3.77,1.11,0.97,0.56)
+        rigid_part(mut out,m,0.0,2.11,0.89,2.66,0.64,2.27)
+        rigid_part(mut out,m,0.0,3.4,0.72,0.14,2.44,0.14)
+        rigid_part(mut out,m,0.0,3.08,-0.72,0.41,1.64,0.4)
+        rigid_part(mut out,m,0.0,3.23,-1.85,0.11,0.13,2.19)
+    } else if layer==2 {
+        rigid_part(mut out,m,0.0,0.81,-0.475,3.46,0.29,7.04)
+        rigid_part(mut out,m,0.0,0.83,3.22,2.54,0.3,0.81)
+        rigid_part(mut out,m,0.0,0.87,3.83,1.18,0.28,0.59)
+        rigid_part(mut out,m,0.0,2.64,0.89,2.99,0.085,2.55)
+        rigid_part(mut out,m,0.0,3.59,-0.72,0.431,0.31,0.43)
+        rigid_part(mut out,m,0.31,4.32,0.72,0.62,0.31,0.06)
+    } else if layer==1 {
+        rigid_part(mut out,m,0.0,1.348,0.89,2.66,0.94,2.27)
+        rigid_part(mut out,m,0.0,2.477,0.89,2.96,0.19,2.51)
+        rigid_part(mut out,m,0.0,3.82,0.72,1.68,0.08,0.08)
+        rigid_part(mut out,m,0.0,1.547,-2.85,2.9,0.1,0.11)
+    } else if layer==4 && lit {
+        rigid_part(mut out,m,0.0,4.697,0.72,0.25,0.25,0.25)
+        rigid_part(mut out,m,0.0,2.11,2.031,2.2,0.34,0.02)
+    }
+    for sign in [-1.0f32,1.0f32] {
+        if layer==1 {
+            rigid_part(mut out,m,sign*1.438,1.46,-2.85,0.089,1.18,0.1)
+            rigid_part(mut out,m,sign*1.646,1.01,-2.1,0.077,0.28,3.4)
+            rigid_part(mut out,m,sign*1.329,2.13,0.841,0.088,0.62,0.13)
+        } else if layer==2 && index!=2 {
+            rigid_part(mut out,m,sign*1.201,1.214,-1.612,0.6,0.6,0.93)
+        } else if layer==4 && lit {
+            rigid_part(mut out,m,sign*1.334,2.091,0.89,0.021,0.33,1.83)
+        }
+        if layer==1 && travel>0.0 && travel<1.0 {
+            rigid_part(mut out,m,sign*1.84,0.027,-3.69,0.14,0.104,2.31)
+            rigid_part(mut out,m,sign*1.73,0.041,2.39,0.09,0.116,1.237)
+        }
+    }
+}
+
+priv fn append_tempest(j:Journey,mut motion:Vec<f32>,mut groups:[i32;6]) {
+    let t=j.tempest.ticks.to_f64()/120.0
+    let at=player_position(j)
+    let rig=keeper_pose(j.tempest,at,t)
+    let target=tempest_target(j.tempest,at)
+    for layer in 1u64..6u64 {
+        let start=motion.len()
+        keeper_parts(mut motion,layer,rig,t)
+        for role in 1u64..5u64 { repair_station(mut motion,j.tempest,role,layer,target,t) }
+        if j.tempest.channel is .Some(lane) {
+            let rescued=j.tempest.actions==5
+            let run=if rescued { std.num.clamp((j.tempest.ticks-j.tempest.last).to_f64()/720.0,0.0,1.0) } else { 0.0f64 }
+            let travel=run*run*(3.0-2.0*run)
+            for i in 0u64..3u64 { trawler_parts(mut motion,layer,trawler_pose(lane,i,t,travel),i,rescued,travel) }
+        }
+        groups[layer]=((motion.len()-start)/16).to_i32()
+    }
+}

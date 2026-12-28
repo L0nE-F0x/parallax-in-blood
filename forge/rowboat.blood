@@ -1,0 +1,136 @@
+namespace forge
+
+// A hard-chine fishing dory. t runs from the broad transom to the bow.
+// Each station rakes toward its end of the hull as the boards flare out.
+priv fn dory_point(t:f64,band:u64,side:f64,inner:bool) -> [f64;3] {
+    let h=[0.0f64,0.18,0.36,0.57,0.74,0.81,0.94,1.0][band]
+    let flare=[0.48f64,0.68,0.79,0.87,0.93,0.95,0.99,1.0][band]
+    let x=t*(2.0+0.26*h+(if inner { -0.028 } else { 0.0 }))
+    let y=0.09+0.62*h+t*t*(if t>0.0 { 0.25 } else { 0.12 })
+    let w=(0.84-0.19*t-0.59*t*t)*flare
+    let z=side*(if inner { std.num.max(w*0.55,w-0.029) } else { w })
+    [x,y,z]
+}
+
+// Curved planks give non-coplanar corners. Compute a geometric normal per
+// triangle and keep the grain running along the plank on both faces.
+priv fn dory_panel(mut m:engine.Mesh,a:[f64;3],b:[f64;3],c:[f64;3],d:[f64;3],tile:u64) {
+    let points=[a,b,c,d]
+    for tri in [[0u64,1,2],[0u64,2,3]] {
+        let n=unit(cross(direction(a,points[tri[1]]),direction(a,points[tri[2]])))
+        for j in tri {
+            m.indices.push((m.vertices.len()/8).to_u32())
+            for p in points[j] { m.vertices.push(p.to_f32()) }
+            for k in n { m.vertices.push(k.to_f32()) }
+            let u=if j==0 || j==3 { 0.08 } else { 0.92 }
+            let v=if j<2 { 0.92 } else { 0.08 }
+            m.vertices.push(((u+(tile%4).to_f64())*0.25).to_f32())
+            m.vertices.push(((v+(tile/4).to_f64())*0.25).to_f32())
+        }
+    }
+}
+
+priv fn dory_hull(mut m:engine.Mesh,paint:u64) {
+    let colors=[INK,paint,paint,paint,TRIM,RED,DARK]
+    for i in 0u64..24u64 {
+        let a=i.to_f64()/12.0-1.0
+        let b=(i+1).to_f64()/12.0-1.0
+        for side in [-1.0f64,1.0] {
+            let x=if side>0.0 { a } else { b }
+            let z=if side>0.0 { b } else { a }
+            for j in 0u64..7u64 {
+                dory_panel(mut m,dory_point(x,j,side,false),dory_point(z,j,side,false),
+                           dory_point(z,j+1,side,false),dory_point(x,j+1,side,false),colors[j])
+                dory_panel(mut m,dory_point(z,j,side,true),dory_point(x,j,side,true),
+                           dory_point(x,j+1,side,true),dory_point(z,j+1,side,true),if j%2==0 { CEDAR } else { PINE })
+            }
+            let left=dory_point(x,7,side,false)
+            let right=dory_point(z,7,side,false)
+            dory_panel(mut m,left,right,dory_point(z,7,side,true),dory_point(x,7,side,true),OAK)
+            beam(mut m,left,right,0.066,0.044,PINE)
+            for j in [1u64,2,3,5] {
+                beam(mut m,dory_point(x,j,side,false),dory_point(z,j,side,false),
+                     0.022,0.015,if j==5 { BRASS } else { INK })
+            }
+            if i%3==0 && i>0 {
+                for j in 0u64..7u64 {
+                    // Sink the frame inside the lining at the lower chine.
+                    let rib_a=dory_point(a,j,side,true)
+                    let rib_b=dory_point(a,j+1,side,true)
+                    rib_a[2]-=0.016*side
+                    rib_b[2]-=0.016*side
+                    beam(mut m,rib_a,rib_b,0.048,0.046,OAK)
+                }
+            }
+        }
+        dory_panel(mut m,dory_point(a,0,-1.0,false),dory_point(b,0,-1.0,false),
+                   dory_point(b,0,1.0,false),dory_point(a,0,1.0,false),INK)
+        dory_panel(mut m,dory_point(a,0,1.0,true),dory_point(b,0,1.0,true),
+                   dory_point(b,0,-1.0,true),dory_point(a,0,-1.0,true),DARK)
+        beam(mut m,dory_point(a,0,0.0,false),dory_point(b,0,0.0,false),0.105,0.18,DARK)
+    }
+    for end in [-1.0f64,1.0] {
+        for j in 0u64..7u64 {
+            dory_panel(mut m,dory_point(end,j,end,false),dory_point(end,j,-end,false),
+                       dory_point(end,j+1,-end,false),dory_point(end,j+1,end,false),colors[j])
+            dory_panel(mut m,dory_point(end,j,-end,true),dory_point(end,j,end,true),
+                       dory_point(end,j+1,end,true),dory_point(end,j+1,-end,true),CEDAR)
+        }
+        beam(mut m,dory_point(end,7,-1.0,false),dory_point(end,7,1.0,false),0.074,0.047,PINE)
+    }
+    beam(mut m,[2.0,0.32,0.0],[2.29,1.02,0.0],0.094,0.06,TRIM)
+}
+
+priv fn dory_fittings(mut m:engine.Mesh) {
+    // Slatted sole, three thwarts and a pair of brass rowlocks.
+    for i in 0u64..7u64 {
+        let z=(i.to_f64()-3.0)*0.108
+        let len=1.52-3.1*z*z
+        beam(mut m,[-len,0.245,z],[len-0.34,0.245,z],0.103,0.046,OAK+i%3)
+    }
+    for t in [-0.56f64,-0.08,0.44] {
+        let w=dory_point(t,5,1.0,true)[2]-0.044
+        for dx in [-0.072f64,0.072] {
+            let x=t*2.2+dx
+            // Taper each bench into the narrower end of this section.
+            let span=w+dx*(-0.19-1.18*t)*0.45
+            beam(mut m,[x,0.60,-span],[x,0.60,span],0.138,0.05,PINE)
+        }
+        for side in [-1.0f64,1.0] {
+            let z=(w-0.09)*side
+            beam(mut m,[t*2.2,0.533,z],[t*2.2,0.533,z+side*0.086],0.115,0.086,OAK)
+            beam(mut m,[t*2.2,0.56,z],[t*2.2,0.63,z],0.055,0.055,BRASS)
+        }
+    }
+    for side in [-1.0f64,1.0] {
+        let z=0.83*side
+        beam(mut m,[-0.08,0.69,z],[0.08,0.69,z],0.084,0.12,INK)
+        beam(mut m,[-0.06,0.77,z],[0.06,0.77,z],0.038,0.038,BRASS)
+        for x in [-0.06f64,0.06] {
+            beam(mut m,[x,0.76,z],[x,0.85,z],0.023,0.023,BRASS)
+        }
+        // The oars rest across the seats, blades toward the stern.
+        let o=side*0.31
+        beam(mut m,[-1.15,0.653,o],[1.24,0.653,o],0.049,0.049,CEDAR)
+        beam(mut m,[-1.78,0.653,o],[-1.13,0.653,o],0.158,0.046,TRIM)
+        beam(mut m,[-1.77,0.653,o],[-1.66,0.653,o],0.165,0.049,RED)
+        beam(mut m,[0.14,0.653,o],[0.27,0.653,o],0.055,0.055,INK)
+        beam(mut m,[1.10,0.653,o],[1.27,0.653,o],0.054,0.054,PINE)
+    }
+    // A coil of hawser on the stern bench.
+    for i in 0u64..72u64 {
+        let a=i.to_f64()*std.f64.TAU/18.0
+        let b=(i+1).to_f64()*std.f64.TAU/18.0
+        let r=0.058+i.to_f64()*0.0011
+        let s=r+0.0011
+        beam(mut m,[-1.23+a.cos()*r,0.635,a.sin()*r],[-1.23+b.cos()*s,0.635,b.sin()*s],
+             0.014,0.019,TRIM)
+    }
+}
+
+priv fn dory(seed:u64) -> engine.Mesh {
+    let m=engine.Mesh { vertices:Vec.with_capacity(114000),indices:Vec.with_capacity(24000) }
+    dory_hull(mut m,[BLUE,GREEN,ROOF][seed%3])
+    dory_fittings(mut m)
+    m
+}

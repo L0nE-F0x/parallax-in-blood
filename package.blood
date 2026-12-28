@@ -1,0 +1,22 @@
+Package {
+    name: "parallax"
+    version: "0.1.0"
+    entry: "parallax.main"
+    deps: [Dep { name: "engine" }, Dep { name: "routes" }, Dep { name: "swarm" }, Dep { name: "surface" }, Dep { name: "assets" }, Dep { name: "forge" }]
+    ffi: Ffi {
+        symbols: ["px_*"]
+        common: Link {
+            c_sources: ["desktop.c", "audio.c", "scenery.c", "graphics/gl_api.c", "graphics/ui.c", "graphics/studio.c", "graphics/mesh.c", "graphics/material.c", "land.c"]
+        }
+        linux: Link {
+            libs: ["SDL3", "GL", "m"]
+        }
+        macos: Link {
+            libs: ["SDL3", "m"]
+            frameworks: ["OpenGL"]
+        }
+        windows: Link {
+            libs: ["SDL3", "opengl32"]
+        }
+    }
+}

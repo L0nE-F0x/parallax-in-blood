@@ -1,0 +1,130 @@
+namespace surface
+
+// Route time uses whole gait cycles. Both feet are planted at the end of
+// each leg, so the caller can switch to an idle pose without a foot slide.
+priv const CYCLE: f64 = 0.64
+priv const TURN_CYCLES: f64 = 3.0
+/// Seconds to pivot between the walking direction and a greeting.
+pub const GREETING: f64 = 1.12
+
+@derive(Copy)
+pub struct Patrol {
+    priv ax: f64
+    priv az: f64
+    priv bx: f64
+    priv bz: f64
+    priv fx: f64
+    priv fz: f64
+    priv cycles: f64
+}
+
+/// Walk the straight segment A to B, turn in place and return. The caller
+/// chooses a traversable segment. A zero-length route stands facing +Z.
+pub fn patrol(ax: f64, az: f64, bx: f64, bz: f64) -> Patrol {
+    let dx=bx-ax
+    let dz=bz-az
+    let length=(dx*dx+dz*dz).sqrt()
+    if !length.is_finite() || length<0.001 {
+        return Patrol { ax,az,bx,bz,fx: 0.0,fz: 1.0,cycles: 0.0 }
+    }
+    Patrol { ax,az,bx,bz,fx: dx/length,fz: dz/length,cycles: (length/0.96).ceil()+1.0 }
+}
+
+/// One-way travel time in seconds. Clamp animation time here for an escort.
+pub fn patrol_duration(route: Patrol) -> f64 { route.cycles*CYCLE }
+
+// A 0.3 cycle plant at each end plus a 0.4 cycle acceleration ramp. The
+// straight part has a constant speed of at most 1.5 metres per second.
+priv fn along(t: f64, cycles: f64) -> f64 {
+    let n=cycles-0.6
+    let x=std.num.clamp(t-0.3,0.0,n)
+    let d=if x<0.4 { x*x/0.8 } else if x>n-0.4 { n-0.4-(n-x)*(n-x)/0.8 } else { x-0.2 }
+    d/(cycles-1.0)
+}
+
+priv fn sample(r: Patrol, phase: f64) -> Facing {
+    if r.cycles==0.0 { return Facing { x: r.ax,z: r.az,fx: 0.0,fz: 1.0 } }
+    let half=r.cycles+TURN_CYCLES
+    let lap=phase-(phase/(2.0*half)).floor()*(2.0*half)
+    let returning=lap>=half
+    let time=if returning { lap-half } else { lap }
+    let u=along(time,r.cycles)
+    let s=if returning { 1.0-u } else { u }
+    let t=std.num.clamp((time-r.cycles-0.3)/(TURN_CYCLES-0.6),0.0,1.0)
+    let angle=std.f64.PI*(t*t*(3.0-2.0*t)+(if returning { 1.0 } else { 0.0 }))
+    let (sn,cs)=angle.sin_cos()
+    Facing { x: r.ax+(r.bx-r.ax)*s, z: r.az+(r.bz-r.az)*s, fx: r.fx*cs+r.fz*sn, fz: r.fz*cs-r.fx*sn }
+}
+
+pub fn patrol_position(route: Patrol, seconds: f64) -> (f64,f64) {
+    let pose=sample(route,seconds/CYCLE)
+    (pose.x,pose.z)
+}
+
+priv fn valid_route(h: Vec<f32>, r: Patrol, t: f64, material: i32) -> bool {
+    h.len()==SIDE*SIDE && material>=1 && material<=4 && t.is_finite() &&
+        r.ax.abs()<=2046.0 && r.bx.abs()<=2046.0 && r.az.abs()<=2046.0 && r.bz.abs()<=2046.0
+}
+
+priv fn patrol_foot(h: Vec<f32>, route: Patrol, t: f64, side: f64) -> Joint {
+    let (plant,lift)=foot_phase(t,side)
+    sole_frame(h,sample(route,plant),side,lift)
+}
+
+// Pivot in two short strides. Hold at either end long enough to plant
+// both feet before transitioning between walking and waiting.
+priv fn greet_pose(at: Facing, angle: f64, t: f64) -> Facing {
+    let u=std.num.clamp((t-0.3)/1.4,0.0,1.0)
+    let (s,c)=(angle*u*u*(3.0-2.0*u)).sin_cos()
+    Facing { x: at.x,z: at.z,fx: at.fx*c+at.fz*s,fz: at.fz*c-at.fx*s }
+}
+
+priv fn greet_foot(h: Vec<f32>, at: Facing, angle: f64, t: f64, side: f64) -> Joint {
+    let (plant,lift)=foot_phase(t,side)
+    let amount=std.num.min(0.65,angle.abs()*0.55)
+    sole_frame(h,greet_pose(at,angle,plant),side,amount*lift)
+}
+
+priv fn greeting(h: Vec<f32>, p: Pilot, at: Facing, pivot: f64, clock: f64, material: i32) -> Vec<f32> {
+    let dx=p.x-at.x
+    let dz=p.z-at.z
+    let angle=0.0f64
+    if dx*dx+dz*dz>0.0001 {
+        angle=std.f64.atan2(dx*at.fz-dz*at.fx,dx*at.fx+dz*at.fz)
+        // A player following directly behind can be slightly left or right
+        // of the route. Use the same turn direction on both sides there.
+        if angle < -0.75*std.f64.PI { angle+=std.f64.TAU }
+    }
+    let u=std.num.clamp(pivot/GREETING,0.0,1.0)
+    let t=2.0*u
+    let gait=1.0-u*u*(3.0-2.0*u)
+    draw_robot(h,p,greet_pose(at,angle,t),greet_foot(h,at,angle,t,-1.0),
+               greet_foot(h,at,angle,t,1.0),clock,0.0,gait,material)
+}
+
+/// Wait facing the player at the start. At the destination supply seconds
+/// since arrival so the robot turns to greet the player before waving.
+pub fn patrol_idle_frame(heights: Vec<f32>, pilot: Pilot, route: Patrol, at_end: bool,
+                         seconds: f64, material: i32) -> Vec<f32> {
+    if !valid_route(heights,route,seconds,material) { return [] }
+    let pose=sample(route,if at_end { route.cycles } else { 0.0 })
+    let clock=if at_end { seconds+patrol_duration(route) } else { seconds }
+    greeting(heights,pilot,pose,if at_end { seconds } else { GREETING },clock,material)
+}
+
+/// Blend from facing the player to the route's initial walking pose. Supply
+/// 0..GREETING seconds before starting the one-way patrol clock at zero.
+pub fn patrol_departure_frame(heights: Vec<f32>, pilot: Pilot, route: Patrol, elapsed: f64,
+                              material: i32) -> Vec<f32> {
+    if !valid_route(heights,route,elapsed,material) { return [] }
+    greeting(heights,pilot,sample(route,0.0),GREETING-elapsed,elapsed-GREETING,material)
+}
+
+/// Four material batches, using the same instance layout as walker_frame.
+pub fn patrol_frame(heights: Vec<f32>, pilot: Pilot, route: Patrol, seconds: f64, material: i32) -> Vec<f32> {
+    if !valid_route(heights,route,seconds,material) { return [] }
+    if route.cycles==0.0 { return patrol_idle_frame(heights,pilot,route,false,seconds,material) }
+    let t=seconds/CYCLE
+    draw_robot(heights,pilot,sample(route,t),patrol_foot(heights,route,t,-1.0),patrol_foot(heights,route,t,1.0),
+               seconds,t,1.0,material)
+}

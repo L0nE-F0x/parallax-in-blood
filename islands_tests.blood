@@ -1,0 +1,78 @@
+namespace parallax
+
+test "the chart cancels a queued flight, blocks stale pins, and preserves placements per island" {
+    let j=start_journey(Options { scene: NERIS, chart: true,traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,3.0f32))
+    j.editor.scene.items[0].x= -224
+    j.editor.half_x[0]=0.377
+    pinpoint(mut j,0.5,0.5)
+    assert j.landing.state==2 && command(mut j,'1') && j.landing.state==1
+    assert command(mut j,'2') && streaming(j)
+    assert j.landing.state==1 && j.islands.stream.active==surface.ASTER
+    pinpoint(mut j,0.5,0.5)
+    assert j.landing.state==1 && command(mut j,13) && j.islands.depart && j.view==NERIS
+    j.islands.stream.uploaded_rows=64
+    assert command(mut j,'3') && !j.islands.depart && j.islands.stream.uploaded_rows==0
+    assert command(mut j,27) && !streaming(j) && !j.landing.open
+    assert j.editor.scene.items[0].x== -224 && j.heights[0]==3.0
+    assert command(mut j,'l') && command(mut j,'3')
+    restore_port(mut j,surface.EMBER)
+    assert j.editor.scene.items[0].x== -218 && j.editor.half_x[0]==0.377
+    assert command(mut j,13) && command(mut j,13) && j.view==COAST
+    assert command(mut j,'l') && j.view==NERIS && j.landing.open
+    assert command(mut j,'1')
+    restore_port(mut j,surface.ASTER)
+    assert j.editor.scene.items[0].x== -224
+}
+
+test "icebound walks around the real inlet and restores safely in mid-turn" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(o)=options(["--icebound","--autoplay"]) else { assert false; return }
+        assert o.icebound && !o.storm && o.game && o.island==surface.RIME
+        let j=start_journey(o,surface.island_map(island_seed(o.island),o.island))
+        j.editor.half_x=[0.377,0.22,0.0,0.0,0.0,0.0,0.0,0.0]
+        j.editor.half_z=[0.305,0.25,0.0,0.0,0.0,0.0,0.0,0.0]
+        j.rescue.icebound=true
+        start_rescue(mut j)
+        assert j.path.len()>1 && surface.grounded(j.pilot)
+        assert surface.height(j.heights,-195.0,1233.0)<0.0
+        let prefix="bin/fjord-${std.perf.now_ns()}-"
+        defer { let _=try std.sys.Fs.remove_tree("${prefix}icebound.pxsave") }
+        let restored=false
+        let corner=surface.patrol_duration(j.path[0])+0.4
+        let west= -182.0f64
+        for i in 0u64..mission_frames(j.rescue) {
+            assert rescue_demo(mut j,i)
+            let (x,z)=robot_position(j)
+            west=std.num.min(x,west)
+            assert surface.height(j.heights,x,z)>0.8
+            if j.rescue.stage<4 { assert surface.height(j.heights,j.pilot.x,j.pilot.z)>=0.25 }
+            if !restored && j.rescue.escort>corner {
+                assert checkpoint_file(mut j,'k',prefix)
+                let before=progress(j.rescue)
+                assert command(mut j,'r') && j.rescue.icebound && j.rescue.stage==0
+                assert !restore_progress(mut j,"CAPE 1 beacon 0 0 0 0 0")
+                assert !restore_progress(mut j,"CAPE 1 icebound 7 3 0 20000 6000")
+                assert checkpoint_file(mut j,'l',prefix) && j.viewer.clock.paused
+                assert surface.grounded(j.pilot) && range_to(j.pilot,x,z)<5.0
+                assert progress(j.rescue)==before && command(mut j,' ')
+                restored=true
+            }
+        }
+        assert restored && west< -215.0 && j.rescue.stage==4 && light_frame(j).len()==4
+        let final=progress(j.rescue)
+        assert command(mut j,13) && j.rescue.stage==0 && j.rescue.icebound
+        assert restore_progress(mut j,final) && light_frame(j).len()==4
+    }
+}
+
+test "island arguments select the correct play and benchmark modes" {
+    assert options(["--islands","--replay"]) is .Some
+    assert options(["--islands","--tour"]) is .Some
+    assert options(["--island","ember","--scene","flight"]) is .Some
+    assert options(["--island","rime","--islands"]) is .Some
+    assert options(["--islands","--game"]) is .None
+    assert options(["--island","emar","--scene","flight"]) is .None
+    assert options(["--icebound","--storm"]) is .None
+    assert options(["--icebound","--edit"]) is .None
+    assert options(["--island","ember","--game"]) is .None
+}

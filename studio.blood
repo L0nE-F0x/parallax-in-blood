@@ -1,0 +1,425 @@
+namespace parallax
+
+// The Hub, workbench and exported player use the same scene and renderer.
+// The host owns window events and GPU widgets. Every persistent change, play
+// transition and world-space pick is resolved here or in project.blood.
+priv fn notify_studio(text:str) needs { Desktop } {
+    let _=Desktop.message(text)
+}
+
+priv fn studio_path() -> Option<str> needs { Desktop } {
+    let buf=Vec.filled(4096,0u8)
+    let n=Desktop.chosen(mut buf.view_of_mut())
+    if n<=0 || n>4096 { return .None }
+    .Some(std.text.from_utf8(buf.slice(0,n.to_u64())) ?? return .None)
+}
+
+priv fn set_panel(p:Project,j:Journey) needs { Desktop } {
+    Desktop.panel(p.mode,if project_dirty(p,j) { 1i32 } else { 0i32 },
+                  j.editor.undo.len().to_i32(),j.editor.redo.len().to_i32(),
+                  if j.editor.scene.count==0 { 0i32 } else { j.editor.scene.items[j.editor.scene.selected].slot })
+}
+
+priv fn send_entities(j:Journey) -> bool needs { Desktop } {
+    let pairs:Vec<i32> = Vec.with_capacity(2*j.editor.scene.count)
+    for i in 0u64..j.editor.scene.count {
+        pairs.push(j.editor.scene.items[i].slot)
+        pairs.push(j.editor.scene.items[i].id)
+    }
+    let values=[0i32;16]
+    for i in 0u64..8u64 {
+        values[2*i]=j.editor.scene.roughness[i]
+        values[2*i+1]=j.editor.scene.metallic[i]
+    }
+    Desktop.entities(pairs.view_of(),values)==0
+}
+
+priv fn studio_labels(p:Project) -> bool needs { Desktop } {
+    for i in 0i32..p.slots {
+        if Desktop.label_asset(i,project_asset_path(p,i))!=0 { return false }
+    }
+    true
+}
+
+priv fn handle_studio(mut p:Project,mut j:Journey,key:i32,delta:Vec<f32>) needs { Desktop,std.sys.Fs,std.sys.Stdio } {
+    if p.mode==0 || key==202 { Desktop.cut() }
+    if key==200 {
+        if project_play(mut p,mut j) { notify_studio("Playing a copy of the scene. Esc stops playback.") }
+        return
+    }
+    if key==201 || key==' ' {
+        if project_pause(mut p,mut j) { notify_studio(if p.mode==2 { "Paused" } else { "Resumed" }) }
+        return
+    }
+    if key==202 {
+        if project_stop(mut p,mut j) { notify_studio("Stopped. Scene, selection, camera and undo history restored.") }
+        return
+    }
+    if p.mode!=0 {
+        if p.mode==1 && (key==13 || key=='j' || key=='g' || key=='u') { let _=command(mut j,key) }
+        return
+    }
+    j.editor.status=0
+    if key==203 {
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy or unavailable. Try Save again."); return }
+        defer Desktop.project_unlock(lock)
+        notify_studio(if project_save(mut p,j) { "Saved scene" } else { "Save refused. Check permissions and external edits." })
+    } else if key==205 {
+        Desktop.approve_build(if !project_dirty(p,j) && project_current(p) { 1i32 } else { 0i32 })
+    } else if key==204 {
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy. Try Reload again."); return }
+        defer Desktop.project_unlock(lock)
+        let root=p.root.clone()
+        if project_environment(root)!=environment_fields(p.manifest) {
+            notify_studio("World, lighting or game changed. Reopen from the Hub.")
+            return
+        }
+        let (_,_,course)=environment_fields(p.manifest) ?? return
+        if project_matches(p) && course==0 {
+            if project_reload(mut p,mut j) { Desktop.changed(0); notify_studio("Reloaded scene") }
+            else { notify_studio("Reload failed. Current scene preserved.") }
+        } else if project_open(mut p,mut j,root) && studio_labels(p) {
+            Desktop.changed(0)
+            notify_studio("Reloaded scene and models")
+        } else { notify_studio("Reload failed. Current scene preserved.") }
+    } else if key>=550 && key<=553 {
+        let _=review_camera(mut j,key-549,0)
+    } else if key==207 {
+        let _=project_pick(mut j,delta[8].to_f64(),delta[9].to_f64())
+    } else if key==132 {
+        point_at_land(mut j,delta[8].to_f64(),delta[9].to_f64())
+    } else if key>=300 && key<428 {
+        let _=project_select(mut j,key-300)
+    } else if key>=500 && key<508 {
+        if project_add(mut j,key-500) { focus_prop(mut j) }
+    } else if key>=510 && key<518 {
+        let _=project_asset(mut j,key-510)
+    } else if (key>=520 && key<528) || key==531 {
+        let slot=if key==531 { p.slots } else { key-520 }
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy or unavailable. Try importing again."); return }
+        defer Desktop.project_unlock(lock)
+        let imported=if key>=530 {
+            let bytes=forge.station(42,2) ?? return
+            import_bytes(mut p,mut j,slot,"station.glb",bytes)
+        } else {
+            let path=studio_path() ?? return
+            project_import(mut p,mut j,slot,path)
+        }
+        if imported {
+            let _=studio_labels(p)
+            notify_studio("Imported model and saved the project-wide slot reference.")
+        } else { notify_studio("Import failed. Check the GLB, models directory and manifest.") }
+    } else { let _=command(mut j,key) }
+    if j.editor.status==4 { notify_studio("Select a dry site inside the island.") }
+    if j.editor.status==8 { notify_studio("Entity ID range exhausted.") }
+    if j.editor.status==5 { notify_studio("Scene limit reached (128 placements).") }
+}
+
+// Replays dispatch clicks through the actual GPU panel's hit regions. Never
+// save, import or touch a user's project from this test.
+priv fn studio_check(mut p:Project,mut j:Journey,net:Network,mut prof:engine.Profiler) -> bool needs { Desktop,std.sys.Fs,std.sys.Stdio } {
+    let input=Vec.filled(10,0.0f32)
+    let _=Desktop.input(mut input.view_of_mut())
+    let original=encode_layout(j.editor.scene,j.settings)
+    for key in [120i32,500,241,243,129,200,201,200,202,122,142] {
+        set_panel(p,j)
+        if !send_entities(j) || !draw_timed(mut j,net,mut prof) || Desktop.studio_click(key)!=key {
+            std.sys.Stdio.eprintln("Missing action $key")
+            return false
+        }
+        handle_studio(mut p,mut j,key,input)
+        if key=='x' && j.editor.scene.count!=0 { return false }
+        if key==200 {
+            if p.mode!=1 { return false }
+            input[3]=1.0
+            update(mut j,16000000,input)
+        }
+        if key==201 && p.mode!=2 { return false }
+        if key==202 && (p.mode!=0 || j.viewer.clock.ticks!=0 || !project_dirty(p,j)) { return false }
+    }
+    j.editor.scene.count==1 && j.editor.scene.items[0].x== -217 && j.editor.scene.roughness[0]==0 &&
+        j.editor.scene.metallic[0]==0 && encode_layout(j.editor.scene,j.settings)!=original
+}
+
+priv fn studio_session(mut o:Options,mut next:Options,failed:bool) -> u8 needs { Desktop,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let player=o.studio==3
+    let hub=o.studio==1
+    let timing=o.mode is .Render
+    let film=o.mode is .Film
+    let recording=film || o.ambience
+    if recording && std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Pipe the raw video or audio stream to FFmpeg.")
+        return 2
+    }
+    let hidden=timing || (o.mode is .Capture) || o.studio_test || o.course_test
+    let net=Network { lines:[],reached:[0u64] }
+    let stars=[0.0f32;4]
+    let (world,style,play)=project_environment(o.project) ?? {
+        std.sys.Stdio.eprintln("Invalid or missing project environment.")
+        return 3
+    }
+    o.island=world
+    let look=if o.look<0 { style } else { o.look }
+    Desktop.look(look,o.temporal,o.mist)
+    let j=start_journey(o,surface.island_map(island_seed(world),world))
+    let p=Project {}
+    defer Desktop.close()
+    if Desktop.open(if hidden { 0i32 } else { 1i32 },o.quality,o.cap,o.width,o.height,stars,net.lines.view_of())<0 { return 1 }
+    if Desktop.world_init(world,j.heights.view_of())!=0 { return 1 }
+    let cube=engine.cube()
+    if Desktop.cube(cube.vertices.view_of(),cube.indices.view_of())!=0 { return 1 }
+    if o.project.is_empty() {
+        if !load_world(mut j,o) { return 1 }
+        project_begin(mut p,mut j)
+    } else if !project_open(mut p,mut j,o.project) {
+        std.sys.Stdio.eprintln("Could not open project. Check parallax.json, engine pins, scene and model references.")
+        return 3
+    }
+    if !o.project.is_empty() && (!project_matches(p) || project_environment(p.root)!=.Some((world,style,play))) { return 3 }
+    if !review_camera(mut j,o.shot,o.focus_id) {
+        std.sys.Stdio.eprintln("Requested entity ID is missing.")
+        return 3
+    }
+    setup_weather(mut j,p,play,o)
+    if o.course_test && play!=(if o.tempest_test { 3i32 } else if o.salvage_test { 2i32 } else { 1i32 }) { std.sys.Stdio.eprintln("Replay type does not match project."); return 2 }
+    if play!=0 && j.editor.scene.count<2 {
+        std.sys.Stdio.eprintln("The game needs at least two targets.")
+        return 3
+    }
+    j.viewer.hud=false
+    j.settings.telemetry=!player
+    if hub { j.settings.open=false }
+    if player {
+        if !project_play(mut p,mut j) { return 1 }
+    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second)!=0 || !studio_labels(p) { return 1 }
+    if failed { notify_studio("Open failed. Check project files and engine versions in the terminal.") }
+    let prof=engine.profiler(256,if o.cap==30 { 35000000u64 } else { 18500000u64 })
+    if o.studio_test {
+        if !studio_check(mut p,mut j,net,mut prof) { std.sys.Stdio.eprintln("Workbench replay failed"); return 1 }
+        std.sys.Stdio.eprintln("Workbench replay passed | blank / add / material / move / play / pause / stop / undo / redo")
+    }
+    let run=RunState { tempest:play==3,salvage:play==2,manifest:p.manifest.clone() }
+    let playable=play!=0 && (!hidden || (o.shot==0 && o.focus_id==0))
+    if timing {
+        if playable { reset_run(mut run,mut j); if !send_game(run,j,false) { return 1 } }
+        if !send_entities(j) { return 1 }
+        return render_test(mut j,net,o.steps,o.profile)?
+    }
+    let pixels=Vec.filled(if film { 1600u64*900*4 } else { 0u64 },0u8)
+    let recovering=!hidden && !hub && !player && !p.root.is_empty()
+    let draft=Draft {}
+    if recovering && (try std.sys.Fs.lstat(std.path.join(p.root,DRAFT_NAME))) is .Ok {
+        notify_studio("Local draft found. F10 restores matching edits. Ctrl+Z undoes recovery.")
+    }
+    let poll=0u64
+    let sound=Sound {}
+    let stereo=Vec.filled(if o.ambience { 1600u64 } else { 0u64 },0.0f32)
+    if recording {
+        // Three-second establishing shot with real camera translation and
+        // time-varying sea, weather and shadows. Restore the authored start
+        // before feeding the exact same controller as the QA replay.
+        if run.tempest {
+            let route=tempest_config(p.manifest,j.editor.scene) ?? return 3
+            let center=j.editor.scene.items[route.indices[2]].id
+            if !review_camera(mut j,2,center) { return 1 }
+        } else if !review_camera(mut j,4,0) { return 1 }
+        if !send_entities(j) { return 1 }
+        // Clock restarts before Play. Avoid a second flash without thunder.
+        j.weather.safe=true
+        let start=j.pilot.yaw
+        for i in 0u64..90u64 {
+            j.viewer.clock.ticks=i*4
+            j.pilot.x+=start.sin()*0.74+start.cos()*0.19
+            j.pilot.z+= -start.cos()*0.74+start.sin()*0.19
+            j.pilot.yaw=start-0.00065*i.to_f64()
+            if film {
+                if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                std.sys.Stdio.write_out(pixels.view_of())?
+            } else { write_effects(mut sound,j,true,mut stereo)? }
+        }
+        if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+    }
+    j.weather.safe=o.safe_fx
+    let drag=HandleDrag {}
+    let street_revision=j.editor.revision
+    let audio=false
+    let muted=o.mute
+    defer Desktop.audio_close()
+    let delta=Vec.filled(10,0.0f32)
+    let last=std.perf.now_ns()
+    let frames=0u64
+    loop {
+        let now=std.perf.now_ns()
+        for i in 0u64..10u64 { delta[i]=0.0 }
+        loop {
+            let key=Desktop.input(mut delta.view_of_mut())
+            if key<0 { return 1 }
+            if key==0 { break }
+            if !player && !hub && p.mode==0 && key>=209 && key<=211 {
+                let valid=project_drag(mut drag,mut j,key,delta[8].to_i32(),delta[9].to_i32())
+                if !valid && key==210 { notify_studio("Move cancelled. Choose dry land within the island.") }
+                if recovering && key==210 { sync_draft(mut draft,p,j,false) }
+                set_panel(p,j)
+                Desktop.cut()
+                continue
+            }
+            if drag.axis>=0 && key==230 { let axis=drag.axis; let _=project_drag(mut drag,mut j,211,axis,0) }
+            if recovering && (key==230 || key==206) { sync_draft(mut draft,p,j,true) }
+            if key==230 || (player && (key=='q' || key==27)) { return 0 }
+            if key==206 { next=Options { studio:1,scene:COAST,focus:true,count:1,traffic:0 }; return 10 }
+            if hub {
+                if key==223 || key==224 {
+                    let dir=if key==223 { studio_path() ?? return 1 } else { "" }
+                    next=Options { studio:2,scene:COAST,focus:true,count:1,traffic:0,project:move dir }
+                    return 10
+                }
+                if key>=225 && key<=228 {
+                    let flag=["galaxy","--game","--storm","--icebound"][(key-225).to_u64()]
+                    next=if key==225 { Options {} } else { options([flag.clone()]) ?? return 1 }
+                    return 10
+                }
+            } else if key==208 && recovering && p.mode==0 {
+                let lock=Desktop.project_lock(p.root)
+                if lock<0 { notify_studio("Project busy. Try recovery again."); continue }
+                defer Desktop.project_unlock(lock)
+                if draft_restore(mut draft,p,mut j) {
+                    setup_weather(mut j,p,play,o)
+                    Desktop.cut()
+                    set_panel(p,j)
+                    notify_studio("Recovered unsaved edits. Ctrl+S saves. Ctrl+Z undoes recovery.")
+                } else { notify_studio("Recovery refused. Need a clean scene and a matching valid draft.") }
+            } else if playable && run.tempest && run.started && p.mode==1 && (key==13 || key=='j') {
+                tempest_key(mut j,key)
+            } else if playable && p.mode!=0 && (key==13 || key=='g' || key=='j' || key=='u') {
+                continue
+            } else if playable && p.mode==1 && key=='r' {
+                if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+                Desktop.cut()
+                run=RunState { tempest:play==3,salvage:play==2,manifest:p.manifest.clone() }
+                sound=Sound {}
+            } else if play==3 && p.mode==0 && (key==200 || key==203) && !valid_game_scene(p.manifest,j.editor.scene) {
+                notify_studio("Restore the keeper, supply, workbench and beacon IDs before Play or Save.")
+            } else if play==2 && p.mode==0 && (key==200 || key==203) && salvage_config(p.manifest,j.editor.scene) is .None {
+                notify_studio("Restore tagged IDs and keep pods at least 12 m from the depot.")
+            } else if play==1 && p.mode==0 && j.editor.scene.count<2 && (key==200 || key==203) {
+                notify_studio("Add at least two targets before saving or playing a circuit.")
+            } else if key=='m' { muted=!muted }
+            else if !player || key==' ' || key==13 || key=='g' || key=='j' || key=='u' {
+                let was_edit=p.mode==0
+                handle_studio(mut p,mut j,key,delta)
+                if recovering && was_edit && p.mode==0 && key!=205 {
+                    sync_draft(mut draft,p,j,false)
+                }
+                if key==204 { run.manifest=p.manifest.clone(); setup_weather(mut j,p,play,o) }
+
+                if p.mode==0 { run.started=false }
+                set_panel(p,j)
+            }
+        }
+        if play==3 && !player && p.mode==0 && j.editor.revision!=street_revision {
+            setup_weather(mut j,p,play,o)
+            street_revision=j.editor.revision
+        }
+        if !hidden && !player && !hub && !p.root.is_empty() && p.mode==0 && now>=poll {
+            if draft.pending && drag.axis<0 { sync_draft(mut draft,p,j,false) }
+            Desktop.changed(if project_current(p) { 0i32 } else { 1i32 })
+            poll=now+750000000
+        }
+        let before=std.perf.now_ns()
+        if playable && p.mode==1 {
+            if !run.started {
+                reset_run(mut run,mut j)
+                let title=run_display(run,j).title
+                std.sys.Stdio.eprintln("Game | $title")
+                last=now
+            }
+            if o.course_test {
+                if run.tempest { tempest_demo(mut j,mut delta) }
+                else { steer_demo(run,j,mut delta) }
+            }
+            let elapsed=if o.course_test { (frames+1)*1000000000/30-frames*1000000000/30 }
+                        else if hidden { 0u64 } else { now-last }
+            advance_run(mut run,mut j,elapsed,mut delta,mut sound)
+        } else if p.mode==1 || hub { update(mut j,if hidden { 0u64 } else { now-last },delta) }
+        else if p.mode==0 {
+            // Camera navigation works without advancing the authored world.
+            let dt=std.num.min(now-last,100000000u64).to_f64()*1e-9
+            surface.fly(mut j.pilot,j.heights,dt*0.32,delta[3].to_f64(),delta[4].to_f64(),
+                        delta[5].to_f64(),delta[0].to_f64()*0.005,-delta[1].to_f64()*0.005)
+        }
+        last=now
+        engine.record_stage(mut prof,engine.STAGE_SIM,std.perf.now_ns()-before)
+        if !hidden && !muted && p.mode==1 {
+            if !audio { audio=Desktop.audio_open()==0; muted=!audio }
+            if audio && !sound_tick(mut sound,j,true) { Desktop.audio_close(); audio=false; muted=true }
+        } else if audio { Desktop.audio_close(); audio=false; sound=Sound {} }
+        set_panel(p,j)
+        if playable && !send_game(run,j,p.mode==2) { return 1 }
+        if !o.ambience && (!send_entities(j) || !draw_timed(mut j,net,mut prof)) { return 1 }
+        if frames>0 { engine.end_frame(mut prof,std.perf.now_ns()-now,Desktop.gpu_time_ns()) }
+        frames+=1
+        if o.course_test {
+            if film {
+                if Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                std.sys.Stdio.write_out(pixels.view_of())?
+            }
+            if o.ambience { write_effects(mut sound,j,true,mut stereo)? }
+            let state=run_display(run,j)
+            if frames>3600 { std.sys.Stdio.eprintln("Course timed out."); return 1 }
+            if !state.finished { continue }
+            if recording {
+                // Let the victory cue and atmospheric motion finish under
+                // the score without advancing score or accepting more input.
+                for i in 0u64..45u64 {
+                    j.viewer.clock.ticks+=4
+                    if film {
+                        if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                        std.sys.Stdio.write_out(pixels.view_of())?
+                    } else { write_effects(mut sound,j,i<42,mut stereo)? }
+                }
+            }
+            if (o.mode is .Capture) && Desktop.save(o.path)!=0 { return 1 }
+            std.sys.Stdio.eprintln("Course complete | ${state.completed}/${state.total} | ${state.score} points | ${state.ticks} ticks")
+            if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+            reset_run(mut run,mut j)
+            return if run_display(run,j).completed==0 { 0u8 } else { 1u8 }
+        }
+        if hidden && frames>=12 {
+            if (o.mode is .Capture) && Desktop.save(o.path)!=0 { return 1 }
+            return 0
+        }
+        if o.frames>0 && frames==o.frames {
+            if o.profile { std.sys.Stdio.eprintln(engine.format_profile("studio",engine.summary(prof))) }
+            return 0
+        }
+    }
+}
+
+priv fn launch(move settings:Options) -> u8 needs { Desktop,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let current=move settings
+    let from_hub=false
+    let failed=false
+    loop {
+        if current.studio==0 { return run(current)? }
+        let next=Options {}
+        let result=studio_session(mut current,mut next,failed)?
+        failed=result==3 && from_hub
+        if failed { next=Options { studio:1,scene:COAST,focus:true,count:1,traffic:0 } }
+        else if result!=10 { return result }
+        from_hub=current.studio==1
+        next.mute=current.mute
+        next.cap=current.cap
+        next.quality=current.quality
+        next.look=current.look
+        next.temporal=current.temporal
+        next.mist=current.mist
+        next.weather=current.weather
+        next.safe_fx=current.safe_fx
+        next.profile=current.profile
+        next.effects_only=current.effects_only
+        current=move next
+    }
+}

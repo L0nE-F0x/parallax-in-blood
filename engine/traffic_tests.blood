@@ -1,0 +1,139 @@
+namespace engine
+
+priv fn check_spacing(t: Traffic) {
+    let previous=1.0
+    for lane in t.lanes {
+        assert lane.radius-previous>0.00499
+        previous=lane.radius
+        let winding=0.0
+        for i in lane.first..lane.end {
+            let next=if i+1==lane.end { lane.first } else { i+1 }
+            let p=t.ships[i]
+            assert p.angle>=0.0 && p.angle<std.f64.TAU
+            assert p.gate==(p.angle/WAYPOINT).to_u32()+1
+            let gap=t.ships[next].angle-p.angle
+            if gap<=0.0 { gap+=std.f64.TAU }
+            assert gap>=MIN_GAP-1e-12
+            winding+=gap
+        }
+        // A second wrap would indicate a pass or overlapping vehicles.
+        assert (winding-std.f64.TAU).abs()<1e-9
+    }
+}
+
+test "traffic handles empty, single-vehicle and saturated lanes" {
+    let none=traffic(0,42)
+    update_traffic(mut none)
+    assert traffic_stats(none).count==0 && traffic_frame(none).is_empty()
+    let single=traffic(1,42)
+    update_traffic(mut single)
+    assert traffic_stats(single).lanes==1 && traffic_frame(single).len()==8
+    let busy=traffic(std.u64.MAX,42)
+    assert traffic_stats(busy).count==MAX_TRAFFIC
+    check_spacing(busy)
+    for _ in 0..90 { update_traffic(mut busy) }
+    check_spacing(busy)
+}
+
+test "traffic is repeatable at 10000 agents and packs tangent velocity" {
+    let a=traffic(10000,42)
+    let b=traffic(10000,42)
+    assert a.ships[0].angle!=traffic(10000,43).ships[0].angle
+    for _ in 0..40 {
+        update_traffic(mut a)
+        update_traffic(mut b)
+    }
+    let stats=traffic_stats(a)
+    assert stats.count==10000 && stats.lanes==48
+    assert stats.crossings>0 && stats.crossings==traffic_stats(b).crossings
+    assert stats.braking>0 && stats.braking<stats.count
+    let data=traffic_frame(a)
+    let repeat=traffic_frame(b)
+    assert data.len()==80000 && data.len()==repeat.len()
+    for i in 0u64..data.len() { assert data[i]==repeat[i] }
+    for lane in a.lanes {
+        for i in lane.first..lane.end {
+            let k=i*8
+            let kind=data[k+3]
+            let speed=data[k+7]
+            assert kind==kind.floor() && kind>=0.0f32 && kind<=3.0f32
+            assert speed>=0.0f32 && speed<=0.167f32
+            let radius2=0.0f32
+            let speed2=0.0f32
+            let dot=0.0f32
+            for j in 0u64..3u64 {
+                let x=data[k+j]
+                let v=data[k+4+j]
+                radius2+=x*x
+                speed2+=v*v
+                dot+=x*v
+            }
+            assert (radius2.sqrt()-lane.radius.to_f32()).abs()<0.000001f32
+            assert (speed2.sqrt()-speed).abs()<0.000001f32
+            assert dot.abs()<0.000001f32
+        }
+    }
+    check_spacing(a)
+}
+
+test "traffic brakes for a stopped leader at the wrap and resumes" {
+    let t=traffic(96,42)
+    // The second vehicle follows the first across the zero-angle seam.
+    t.ships[0].angle=0.00001
+    t.ships[0].gate=1
+    t.ships[0].rate=0.0
+    t.ships[1].angle=std.f64.TAU-MIN_GAP
+    t.ships[1].gate=8
+    t.ships[1].rate=0.12
+    update_traffic(mut t)
+    assert t.ships[1].rate<=0.000301
+    check_spacing(t)
+    for _ in 0..90 { update_traffic(mut t) }
+    assert t.ships[1].angle<1.0 && t.ships[1].rate>0.01
+    check_spacing(t)
+}
+
+test "traffic completes repeated orbits without passing" {
+    let t=traffic(301,7)
+    for _ in 0..90 {
+        for _ in 0..90 { update_traffic(mut t) }
+        check_spacing(t)
+    }
+    assert traffic_stats(t).crossings>=16*301
+}
+
+test "traffic_cached tracks revisions and matches traffic_frame bit-for-bit" {
+    let empty=traffic(0,42)
+    assert traffic_revision(empty)==1 && traffic_cached(mut empty).len()==0
+    let t=traffic(256,42)
+    assert traffic_revision(t)==1
+    let first=traffic_frame(t)
+    let cached=traffic_cached(mut t)
+    assert cached.len()==first.len()
+    for i in 0u64..first.len() { assert cached[i].to_bits()==first[i].to_bits() }
+    // Repeated call at the same revision returns identical data without recomputing.
+    let again=traffic_cached(mut t)
+    assert again.len()==first.len() && again[0].to_bits()==first[0].to_bits()
+    update_traffic(mut t)
+    assert traffic_revision(t)==2
+    let second=traffic_frame(t)
+    let updated=traffic_cached(mut t)
+    assert updated.len()==second.len()
+    for i in 0u64..second.len() { assert updated[i].to_bits()==second[i].to_bits() }
+}
+
+pub fn bench_traffic_tick_10000(mut b: std.perf.Bencher) -> u64 {
+    let t=traffic(10000,42)
+    while b.step() { update_traffic(mut t) }
+    traffic_stats(t).crossings
+}
+
+pub fn bench_traffic_pack_10000(mut b: std.perf.Bencher) -> u64 {
+    let t=traffic(10000,42)
+    let count=0u64
+    while b.step() {
+        let data=traffic_frame(t)
+        count+=data[count%data.len()].to_bits().to_u64().black_box()
+    }
+    count
+}

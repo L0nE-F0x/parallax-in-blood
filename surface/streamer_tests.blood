@@ -1,0 +1,55 @@
+namespace surface
+
+test "RegionStreamer performs zero-copy incremental streaming, retargeting, cancellation and O(1) U-turn swaps" {
+    provide { std.tasks.PoolTasks } {
+        let heights = island_map(42, ASTER)
+        let terrain = index(heights)
+        let s = streamer(ASTER)
+        assert !is_streaming(s) && ready_neighbor(s) == -1 && s.uploaded_rows == 0
+
+        // Start streaming Rime Sound (64 rows/tick = 32 steps).
+        assert request_region(mut s, RIME) && is_streaming(s)
+        let .Some((f0, e0)) = step_strip(mut s, 731, RIME, 64) else { assert false; return }
+        assert f0 == 0 && e0 == 64 && s.uploaded_rows == 64 && staging_slice(s, f0, e0).len() == 64 * SIDE
+
+        // Mid-stream retarget to Ember Cay resets uploaded_rows while retaining staging allocation.
+        assert request_region(mut s, EMBER) && s.uploaded_rows == 0 && s.staging.len() == SIDE * SIDE
+        let .Some((f1, e1)) = step_strip(mut s, 1804, EMBER, 64) else { assert false; return }
+        assert f1 == 0 && e1 == 64
+
+        // Cancel back to active region sets discard_upload cleanly.
+        assert request_region(mut s, ASTER) && s.discard_upload && !is_streaming(s) && s.uploaded_rows == 0
+        s.discard_upload = false
+
+        // Complete a full 32-strip stream to Rime Sound and publish with O(1) swap.
+        assert request_region(mut s, RIME)
+        let ticks = 0u64
+        while !streamer_complete(s) {
+            let .Some(_) = step_strip(mut s, 731, RIME, 64) else { assert false; return }
+            ticks += 1
+        }
+        assert ticks == 32 && s.uploaded_rows == SIDE
+        assert publish_region(mut s, mut heights, mut terrain)
+        assert s.active == RIME && !is_streaming(s) && s.uploaded_rows == 0
+        // Evicted Aster grid was kept inside s.staging for zero-allocation reuse!
+        assert s.staging.len() == SIDE * SIDE
+        let rime_sample = height(heights, -182.0, 1248.0)
+
+        // Prefetch Ember Cay at 32 rows/tick (64 steps) and exchange back and forth (U-turn).
+        assert prepare_prefetch(mut s, EMBER)
+        let pticks = 0u64
+        while !streamer_complete(s) {
+            let .Some(_) = step_strip(mut s, 1804, EMBER, 32) else { assert false; return }
+            pticks += 1
+        }
+        assert pticks == 64 && finish_prefetch(mut s) && ready_neighbor(s) == EMBER
+        assert exchange_neighbor(mut s, mut heights, mut terrain, EMBER)
+        assert s.active == EMBER && ready_neighbor(s) == RIME
+        let ember_sample = height(heights, -182.0, 1248.0)
+        assert ember_sample != rime_sample
+        // Instant U-turn back to Rime without re-streaming a single row!
+        assert exchange_neighbor(mut s, mut heights, mut terrain, RIME)
+        assert s.active == RIME && ready_neighbor(s) == EMBER
+        assert height(heights, -182.0, 1248.0) == rime_sample
+    }
+}

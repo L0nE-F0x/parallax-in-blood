@@ -1,0 +1,215 @@
+namespace surface
+
+test "debris launches one crate and fractures it on impact" {
+    let heights=Vec.filled(SIDE*SIDE,2.0f32)
+    let pilot=start(heights)
+    land(mut pilot,heights)
+    let pool=crates()
+    assert crate_count(pool)==0 && crate_frame(pool).len()==0
+    throw_crate(mut pool,pilot)
+    assert crate_count(pool)==1 && crate_breaks(pool)==0
+    let frame=crate_frame(pool)
+    assert frame.len()==16 && frame[0]==1.2f32 && frame[15]==1.0f32
+    for _ in 0..8 { step_crates(mut pool,heights,0.25) }
+    assert crate_count(pool)==8 && crate_breaks(pool)==1 && crate_frame(pool).len()==128
+    let pieces=crate_frame(pool)
+    for i in 0u64..8u64 {
+        let a=i*16
+        let width2=pieces[a]*pieces[a]+pieces[a+2]*pieces[a+2]
+        assert width2>0.01f32 && width2<0.04f32
+    }
+}
+
+test "debris obeys the ballistic arc and freezes when paused" {
+    let pilot=Pilot { x: 5.0, y: 40.0, z: 25.0, pitch: 0.0 }
+    let pool=crates()
+    throw_crate(mut pool,pilot)
+    let start=pool.blocks[0]
+    step_crates(mut pool,[],0.0)
+    step_crates(mut pool,[],-0.5)
+    assert pool.blocks[0].y==start.y
+    step_crates(mut pool,[],5.0)
+    assert (pool.blocks[0].y-(start.y+start.vy*0.25-GRAVITY*0.03125)).abs()<1e-10
+    assert (pool.blocks[0].z-(start.z+start.vz*0.25)).abs()<1e-10
+    assert pool.blocks[0].x==5.0 && pool.blocks[0].roll>0.0
+}
+
+test "debris bounces, loses tangential speed, then sleeps on flat ground" {
+    let heights=Vec.filled(SIDE*SIDE,2.0f32)
+    let b=Block { y: 2.61, vx: 3.0, vy: -2.0 }
+    let hit=advance_block(mut b,[],heights)
+    assert hit>2.0 && hit<BREAK_SPEED && b.vx>0.0 && b.vx<3.0 && b.vy>0.0 && b.vy<1.0
+    let pool=crates()
+    pool.used=1
+    pool.blocks[0]=b
+    for _ in 0..10 { step_crates(mut pool,heights,0.25) }
+    b=pool.blocks[0]
+    assert pool.sleeping && b.rest==REST_TICKS && b.y==2.6 && b.roll==0.0
+    assert b.vx==0.0 && b.vy==0.0 && b.vz==0.0
+    let stop=b.x
+    for _ in 0..30 { let _=advance_block(mut b,[],heights) }
+    assert b.x==stop && b.y==2.6
+}
+
+test "debris hits a thin wall, can rest on a roof, and falls when the roof moves" {
+    let pilot=Pilot { y: 5.0, z: 4.0, pitch: 0.0 }
+    obstacle(mut pilot,0.0,0.0,0.05,8.0)
+    let pool=crates()
+    throw_crate(mut pool,pilot)
+    step_crates(mut pool,[],0.25)
+    assert crate_breaks(pool)==1 && crate_count(pool)==8
+    for i in 0u64..8u64 { assert pool.blocks[i].z>0.0 }
+    let landing=crates()
+    throw_crate(mut landing,pilot)
+    landing.blocks[0]=Block { y: 8.61, vy: -1.0 }
+    for _ in 0..8 { step_crates(mut landing,[],0.25) }
+    assert landing.blocks[0].rest==REST_TICKS && landing.blocks[0].y==8.6
+    clear_obstacles(mut pilot)
+    sync_crates(mut landing,pilot)
+    step_crates(mut landing,[],0.25)
+    assert landing.blocks[0].y<8.6 && landing.blocks[0].vy<0.0
+}
+
+test "debris gives identical scatter at 30 Hz and 120 Hz and floats at sea level" {
+    let pilot=Pilot { y: 3.0, pitch: -0.25 }
+    let a=crates()
+    let b=crates()
+    throw_crate(mut a,pilot)
+    throw_crate(mut b,pilot)
+    for _ in 0..180 { step_crates(mut a,[],1.0/30.0) }
+    for _ in 0..720 { step_crates(mut b,[],1.0/120.0) }
+    let left=crate_frame(a)
+    let right=crate_frame(b)
+    assert left.len()==128 && left.len()==right.len()
+    for i in 0u64..left.len() { assert left[i]==right[i] }
+    assert a.blocks[0].x<a.blocks[1].x && a.blocks[0].z<a.blocks[4].z
+    for i in 0u64..8u64 { assert a.blocks[i].y==0.3 && a.blocks[i].rest==REST_TICKS }
+}
+
+test "debris reuses the oldest group of eight at capacity" {
+    let pool=crates()
+    let pilot=Pilot { y: 3.0, pitch: -0.8 }
+    for i in 0u64..MAX_BLOCKS/8 {
+        pilot.x=i.to_f64()*4.0
+        throw_crate(mut pool,pilot)
+    }
+    step_crates(mut pool,[],0.25)
+    assert crate_count(pool)==MAX_BLOCKS && crate_frame(pool).len()==MAX_BLOCKS*16
+    pilot.x=200.0
+    throw_crate(mut pool,pilot)
+    assert crate_count(pool)==MAX_BLOCKS-7 && crate_frame(pool)[12]==200.0f32
+    step_crates(mut pool,[],0.25)
+    assert crate_count(pool)==MAX_BLOCKS && crate_breaks(pool)==MAX_BLOCKS/8+1
+    assert pool.blocks.len()==MAX_BLOCKS
+}
+
+// Separate all eight slots initially so individual contacts can be isolated.
+priv fn splinters() -> Crates {
+    let pool=crates()
+    pool.used=1
+    for i in 0u64..8u64 {
+        pool.blocks[i]=Block { x: 4.0*i.to_f64(),y: 0.3,piece: true }
+    }
+    pool
+}
+
+test "debris transfers momentum between fragments and dissipates relative motion" {
+    let pool=splinters()
+    pool.blocks[0]=Block { x: -0.305,y: 10.0,vx: 2.0,piece: true }
+    pool.blocks[1]=Block { x: 0.305,y: 10.0,vx: -2.0,piece: true }
+    step_crates(mut pool,[],STEP)
+    let a=pool.blocks[0]
+    let b=pool.blocks[1]
+    assert crate_contacts(pool)==1 && crate_count(pool)==8
+    assert a.vx<0.0 && b.vx>0.0 && (a.vx+b.vx).abs()<1e-9
+    assert b.vx<2.0 && (b.x-a.x-0.6).abs()<1e-9
+    step_crates(mut pool,[],STEP)
+    assert crate_contacts(pool)==1 && pool.blocks[1].x>b.x
+    // One intact crate has the mass of eight fragments.
+    let heavy=Block { vx: 2.0,vz: 4.0 }
+    let light=Block { piece: true }
+    let hit=resolve(mut heavy,mut light,1.0,0.0,0.0,0.0,false,false)
+    assert hit==2.0 && light.vx>heavy.vx && light.vz>0.0 && heavy.vz<4.0
+    assert (8.0*heavy.vx+light.vx-16.0).abs()<1e-9
+    assert (8.0*heavy.vz+light.vz-32.0).abs()<1e-9
+}
+
+test "debris sleeping stacks transfer support and wake on impact" {
+    let pool=splinters()
+    pool.blocks[1]=Block { y: 0.9,piece: true }
+    pool.blocks[2]=Block { y: 1.5,piece: true }
+    step_crates(mut pool,[],0.25)
+    assert pool.sleeping && crate_contacts(pool)==0
+    for i in 0u64..3u64 {
+        let b=pool.blocks[i]
+        assert b.rest==REST_TICKS && b.vy==0.0 && (b.y-0.3-0.6*i.to_f64()).abs()<1e-7
+    }
+    pool.sleeping=false
+    pool.blocks[3]=Block { x: -0.61,y: 1.5,vx: 3.0,piece: true }
+    step_crates(mut pool,[],STEP)
+    assert crate_contacts(pool)==1 && pool.blocks[2].vx>1.0 && pool.blocks[2].rest==0
+    for _ in 0..20 { step_crates(mut pool,[],0.25) }
+    assert pool.sleeping && pool.blocks[2].y>=0.3
+}
+
+test "debris separates coincident centres and constrains contacts against walls" {
+    let pool=splinters()
+    pool.blocks[1]=pool.blocks[0]
+    step_crates(mut pool,[],STEP)
+    assert (pool.blocks[1].x-pool.blocks[0].x-0.6).abs()<1e-9
+    let p=Pilot {}
+    box_obstacle(mut p,-1.6,0.0,1.0,3.0,0.0,4.0)
+    sync_crates(mut pool,p)
+    pool.blocks[1].vx= -2.0
+    for _ in 0..30 { step_crates(mut pool,[],STEP) }
+    assert pool.blocks[0].x>=-0.300001 && pool.blocks[1].x-pool.blocks[0].x>0.5999
+    for v in crate_frame(pool) { assert v.is_finite() }
+}
+
+test "debris breaks in midair on hard impacts with deterministic replay" {
+    let pool=crates()
+    pool.used=2
+    pool.blocks[0]=Block { y: 30.0,x: -1.0,vx: 25.0 }
+    pool.blocks[8]=Block { y: 30.0,x: 1.0,vx: -25.0 }
+    let replay=pool.clone()
+    step_crates(mut pool,[],1.0/30.0)
+    assert crate_count(pool)==16 && crate_breaks(pool)==2 && crate_contacts(pool)>=1
+    assert pool.blocks[0].y>29.0
+    for _ in 0..29 { step_crates(mut pool,[],1.0/30.0) }
+    for _ in 0..120 { step_crates(mut replay,[],STEP) }
+    let a=crate_frame(pool)
+    let b=crate_frame(replay)
+    assert a.len()==b.len() && crate_contacts(pool)==crate_contacts(replay)
+    for i in 0u64..a.len() { assert a[i]==b[i] }
+}
+
+test "debris wakes when a box rotates out from underneath a block" {
+    let p=Pilot {}
+    box_obstacle(mut p,0.0,0.0,3.0,0.5,0.0,5.0)
+    let pool=crates()
+    sync_crates(mut pool,p)
+    pool.used=1
+    pool.blocks[0]=Block { x: 2.0,y: 5.61 }
+    for _ in 0..4 { step_crates(mut pool,[],0.25) }
+    assert pool.sleeping && (pool.blocks[0].y-5.6).abs()<1e-9
+    clear_obstacles(mut p)
+    box_obstacle(mut p,0.0,0.0,3.0,0.5,std.f64.PI*0.5,5.0)
+    sync_crates(mut pool,p)
+    step_crates(mut pool,[],0.25)
+    assert !pool.sleeping && pool.blocks[0].y<5.5 && pool.blocks[0].vy<0.0
+}
+
+test "sort-and-sweep broadphase scales deterministically to 512 colliding rigid bodies" {
+    let pool=crates_with_capacity(64)
+    let pilot=Pilot { y: 4.0, pitch: -0.75 }
+    for g in 0u64..64u64 {
+        pilot.x=(g%16).to_f64()*5.0-40.0
+        pilot.z=(g/16).to_f64()*5.0-10.0
+        throw_crate(mut pool,pilot)
+    }
+    for _ in 0..8 { step_crates(mut pool,[],0.25) }
+    assert crate_count(pool)==512 && crate_breaks(pool)==64
+    let frame=crate_frame(pool)
+    assert frame.len()==512*16
+    for v in frame { assert v.is_finite() }
+}

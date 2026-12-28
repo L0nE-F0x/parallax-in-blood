@@ -1,0 +1,48 @@
+namespace routes
+
+test "TIDAL matches the original seed and graph" {
+    let xyz = systems()
+    assert xyz.len() == 7200
+    assert xyz[0].to_bits() == 3226929628u32
+    assert xyz[1].to_bits() == 1060057655u32
+    assert xyz[2].to_bits() == 1068142279u32
+    let links = neighbors(xyz)
+    assert links.len() == 16800
+    let total = 0u64
+    for i in 0u64..links.len() {
+        assert links[i] < 2400
+        total += (i+1) * links[i].to_u64()
+    }
+    // Independent JS reference. tools/graph.mjs additionally compares
+    // every coordinate and link with the source at runtime.
+    assert total == 168033032124
+}
+
+test "ties follow cell order then insertion order, isolated systems point to themselves" {
+    let xyz: Vec<f32> = [
+        0.0,0.0,0.0, 1.0,0.0,0.0, -1.0,0.0,0.0,
+        0.0,0.0,1.0, 0.0,0.0,-1.0, 0.0,1.0,0.0,
+        0.0,-1.0,0.0, 0.0,0.0,0.0, 120.0,0.0,-120.0,
+    ]
+    let edges = neighbors(xyz)
+    let first: [u32; 7] = [7,2,4,1,3,5,6]
+    for j in 0u64..7u64 {
+        assert edges[j] == first[j]
+        assert edges[8*7 + j] == 8
+    }
+}
+
+test "expand to the fifth cell, then pad missing routes with self" {
+    let xyz: Vec<f32> = [0.0,0.0,0.0, 30.0,0.0,0.0, 36.0,0.0,0.0]
+    let edges = neighbors(xyz)
+    assert edges[0] == 1 && edges[1] == 0
+    assert edges[7] == 2 && edges[8] == 0 && edges[9] == 1
+    assert edges[14] == 1 && edges[15] == 2
+}
+
+test "empty and invalid positions cannot index the grid" {
+    assert neighbors([]).is_empty()
+    assert neighbors([0.0, 0.0]).is_empty()
+    assert neighbors([0.0, std.f32.INFINITY, 0.0]).is_empty()
+    assert neighbors([-121.0, 0.0, 0.0]).is_empty()
+}

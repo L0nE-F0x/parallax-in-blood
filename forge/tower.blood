@@ -1,0 +1,181 @@
+namespace forge
+
+priv const FLOOR: f64 = 2.7
+priv const PLINTH: f64 = 0.75
+
+// A flight climbs one facade and turns ninety degrees on a corner landing.
+priv fn stairs(mut m: engine.Mesh, side: u64, base: f64) {
+    let depth=4.84/15.0
+    for i in 0u64..15u64 {
+        let x=(i.to_f64()-7.0)*depth
+        let y=base+(i.to_f64()+0.5)*FLOOR/15.0
+        beam(mut m,at(side,2.47,x,y),at(side,3.39,x,y),depth-0.012,0.095,PINE)
+        if i%3==0 || i==14 { post(mut m,side,3.38,x,y-0.13,1.0,0.072,TRIM) }
+    }
+    for r in [2.51f64,3.35] {
+        beam(mut m,at(side,r,-2.46,base-0.16),at(side,r,2.46,base+FLOOR-0.16),0.105,0.19,DARK)
+    }
+    beam(mut m,at(side,3.38,-2.42,base+0.88),at(side,3.38,2.42,base+FLOOR+0.88),0.105,0.10,OAK)
+    for end in [0u64,1] {
+        let x=if end==0 { -2.92 } else { 2.92 }
+        let y=base+end.to_f64()*FLOOR
+        // The following flight shares this landing.
+        if end==0 && base>PLINTH { continue }
+        beam(mut m,at(side,2.42,x,y-0.09),at(side,3.42,x,y-0.09),1.0,0.18,CEDAR)
+        let corner=x+0.46*(if end==0 { -1.0 } else { 1.0 })
+        let edge=x*2.42/2.92
+        post(mut m,side,3.38,corner,y,0.94,0.1,TRIM)
+        beam(mut m,at(side,3.38,corner,y+0.88),at(side,3.38,edge,y+0.88),0.105,0.1,OAK)
+        beam(mut m,at(side,3.38,corner,y+0.88),at(side,2.42,corner,y+0.88),0.105,0.1,OAK)
+        if end==0 { post(mut m,side,2.92,x,0.0,y-0.18,0.52,STONE) }
+    }
+}
+
+priv fn foundation(mut m: engine.Mesh, levels: u64) {
+    for side in 0u64..4u64 {
+        post(mut m,side,2.12,2.12,0.0,PLINTH+0.11,0.68,STONE)
+        post(mut m,side,2.12,2.12,PLINTH+0.11,FLOOR*levels.to_f64(),0.32,OAK)
+        edge(mut m,side,2.12,PLINTH,2.24,0.34,0.27,DARK)
+        for i in 0u64..levels {
+            let base=PLINTH+FLOOR*i.to_f64()
+            let top=base+FLOOR
+            beam(mut m,at(side,2.19,-2.12,base),at(side,2.19,2.12,top),0.135,0.18,CEDAR)
+            beam(mut m,at(side,2.05,2.12,base),at(side,2.05,-2.12,top),0.135,0.18,CEDAR)
+            edge(mut m,side,2.12,top-0.05,2.33,0.36,0.28,DARK)
+            post(mut m,side,2.12,2.12,top-0.33,0.16,0.39,INK)
+            if i+1==levels || (i+3)%4==side {
+                let end=if i+1==levels { 3.32 } else { 2.94 }
+                beam(mut m,at(side,2.12,2.12,top-1.26),at(side,end,end,top-0.08),0.18,0.19,OAK)
+            }
+        }
+    }
+    for i in 0u64..levels { stairs(mut m,(i+3)%4,PLINTH+FLOOR*i.to_f64()) }
+    // A short set of steps reaches the first landing.
+    for i in 0u64..4u64 {
+        let z= -4.38+i.to_f64()*0.27
+        post(mut m,0,z,-2.92,0.0,0.15*(i+1).to_f64(),0.26,STONE)
+        beam(mut m,[-3.4,0.15*(i+1).to_f64(),z],[-2.44,0.15*(i+1).to_f64(),z],0.26,0.085,CEDAR)
+    }
+}
+
+priv fn balcony(mut m: engine.Mesh, y: f64, landing: u64, mut rng: std.rand.Rng) {
+    // Split deck boards around the stairwell on the last flight.
+    for i in 0u64..34u64 {
+        let r= -3.3+i.to_f64()*0.2
+        let tile=if rng.unit()<0.5 { PINE } else { CEDAR }
+        if r>2.4 {
+            beam(mut m,at(landing,r,-3.4,y),at(landing,r,-1.25,y),0.196,0.14,tile)
+            beam(mut m,at(landing,r,2.42,y),at(landing,r,3.4,y),0.196,0.14,tile)
+        } else { edge(mut m,landing,r,y,3.4,0.196,0.14,tile) }
+    }
+    for side in 0u64..4u64 {
+        edge(mut m,side,3.41,y-0.085,3.47,0.14,0.31,INK)
+        edge(mut m,side,3.43,y-0.16,3.53,0.18,0.09,TRIM)
+        for j in 0u64..12u64 {
+            let x= -3.35+6.7*j.to_f64()/12.0
+            let major=j%3==0
+            post(mut m,side,3.35,x,y,1.0,if major { 0.125 } else { 0.065 },TRIM)
+            if major { post(mut m,side,3.35,x,y+1.04,0.11,0.14,BRASS) }
+        }
+        edge(mut m,side,3.35,y+0.52,3.36,0.065,0.068,TRIM)
+        edge(mut m,side,3.35,y+1.0,3.41,0.16,0.112,INK)
+    }
+}
+
+priv fn buoy(mut m: engine.Mesh, side: u64, y: f64) {
+    for i in 0u64..16u64 {
+        let (s,c)=(i.to_f64()*std.f64.TAU/16.0).sin_cos()
+        let (t,d)=((i+1).to_f64()*std.f64.TAU/16.0).sin_cos()
+        let tile=if i%4==0 { TRIM } else { FLAG }
+        beam(mut m,at(side,3.52,s*0.34,y+c*0.34),at(side,3.52,t*0.34,y+d*0.34),0.12,0.13,tile)
+    }
+}
+
+priv fn cabin(mut m: engine.Mesh, y: f64, paint: u64, mut rng: std.rand.Rng) {
+    for side in 0u64..4u64 {
+        edge(mut m,side,1.95,y+1.33,2.0,0.14,2.66,DARK)
+        for i in 0u64..5u64 {
+            edge(mut m,side,2.045,y+0.16+i.to_f64()*0.164,2.025,0.088,0.15,paint)
+        }
+        for base in [0.14f64,0.96,2.41] {
+            edge(mut m,side,2.09,y+base,2.145,0.19,0.115,TRIM)
+        }
+        edge(mut m,side,2.09,y+2.57,2.18,0.24,0.165,paint)
+        for j in 0u64..4u64 {
+            let x=j.to_f64()-1.5
+            let tile=if rng.unit()<0.32 { LIGHT } else { GLASS }
+            let pane=if side==3 && j==1 { 0.83 } else { 0.93 }
+            beam(mut m,at(side,2.06,x-pane*0.5,y+1.67),at(side,2.06,x+pane*0.5,y+1.67),0.087,1.33,tile)
+            post(mut m,side,2.115,x-0.5,y+0.94,1.46,0.09,TRIM)
+            post(mut m,side,2.115,x,y+0.96,1.44,0.041,INK)
+            if j==3 { post(mut m,side,2.115,x+0.5,y+0.94,1.46,0.09,TRIM) }
+        }
+        edge(mut m,side,2.119,y+1.95,2.04,0.07,0.061,INK)
+        post(mut m,side,2.05,2.05,y,2.68,0.213,TRIM)
+        for x in [-1.97f64,1.97] {
+            beam(mut m,at(side,2.1,x,y+2.02),at(side,2.73,x,y+2.72),0.12,0.13,OAK)
+        }
+    }
+    // Entrance, inset lower panel and brass handle.
+    beam(mut m,at(3,2.2,-0.97,y+0.51),at(3,2.2,-0.03,y+0.51),0.08,0.93,INK)
+    beam(mut m,at(3,2.256,-0.84,y+0.53),at(3,2.256,-0.16,y+0.53),0.045,0.65,paint)
+    post(mut m,3,2.31,-0.18,y+0.88,0.19,0.065,BRASS)
+    buoy(mut m,0,y+0.58)
+    buoy(mut m,1,y+0.58)
+    buoy(mut m,2,y+0.58)
+}
+
+priv fn roof(mut m: engine.Mesh, base: f64, top: f64, r: f64, tip: f64, tile: u64) {
+    for side in 0u64..4u64 {
+        let a=at(side,r,-r,base)
+        let b=at(side,r,r,base)
+        let c=at(side,tip,tip,top)
+        let d=at(side,tip,-tip,top)
+        quad(mut m,a,b,c,d,tile)
+        edge(mut m,side,r,base-0.07,r+0.04,0.11,0.17,INK)
+        edge(mut m,side,r,base-0.13,r+0.06,0.14,0.045,TRIM)
+        let ribs=if r>1.0 { 10u64 } else { 4u64 }
+        for j in 0u64..ribs {
+            let t=2.0*j.to_f64()/ribs.to_f64()-1.0
+            let w=if j==0 { 0.085 } else { 0.031 }
+            beam(mut m,at(side,r,t*r,base),at(side,tip,t*tip,top),w,w,if j==0 { BRASS } else { RIDGE })
+        }
+    }
+    edge(mut m,0,0.0,base-0.085,r,2.0*r,0.07,DARK)
+}
+
+priv fn beacon(mut m: engine.Mesh, y: f64, mut rng: std.rand.Rng) {
+    edge(mut m,0,0.0,y,0.62,1.24,0.12,INK)
+    edge(mut m,0,0.0,y+0.44,0.49,0.98,0.81,LIGHT)
+    for side in 0u64..4u64 {
+        for x in [-0.5f64,0.0] { post(mut m,side,0.5,x,y,0.98,0.072,INK) }
+        edge(mut m,side,0.51,y+0.17,0.54,0.06,0.059,BRASS)
+    }
+    roof(mut m,y+0.99,y+1.45,0.73,0.09,FLAG)
+    post(mut m,0,0.0,0.0,y+1.43,1.57,0.078,INK)
+    post(mut m,0,0.0,0.0,y+2.96,0.115,0.14,BRASS)
+    let width=1.5+0.6*rng.unit()
+    for i in 0u64..8u64 {
+        let a=i.to_f64()/8.0
+        let b=(i+1).to_f64()/8.0
+        let tile=if i==2 || i==3 { TRIM } else { FLAG }
+        let p=[width*a,y+2.04+0.48*a,0.14*(a*8.0).sin()]
+        let q=[width*b,y+2.04+0.48*b,0.14*(b*8.0).sin()]
+        let r=[q[0],y+2.85-0.28*b,q[2]]
+        let s=[p[0],y+2.85-0.28*a,p[2]]
+        quad(mut m,p,q,r,s,tile)
+        quad(mut m,s,r,q,p,tile)
+    }
+}
+
+priv fn tower(seed: u64, levels: u64) -> engine.Mesh {
+    let m=engine.Mesh { vertices: Vec.with_capacity(120000), indices: Vec.with_capacity(22000) }
+    let rng=std.rand.seeded(seed)
+    let deck=PLINTH+levels.to_f64()*FLOOR
+    foundation(mut m,levels)
+    balcony(mut m,deck,(levels+2)%4,mut rng)
+    cabin(mut m,deck,[RED,BLUE,GREEN][seed%3],mut rng)
+    roof(mut m,deck+2.85,deck+4.24,2.85,0.54,ROOF)
+    beacon(mut m,deck+4.24,mut rng)
+    m
+}

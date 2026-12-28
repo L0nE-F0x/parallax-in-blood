@@ -1,0 +1,43 @@
+namespace routes
+
+// Binary little-endian protocol for tools/graph.mjs. No arguments dumps the
+// native TIDAL coordinates. With WARMUP and RUNS, read packed xyz, then send
+// RUNS u64 durations in nanoseconds followed by the final u32 route array.
+priv fn benchmark(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let output = std.bytes.Bytes.new()
+    if args.is_empty() {
+        let coords = systems()
+        for v in coords { output.push_u32_le(v.to_bits()) }
+        std.sys.Stdio.write_out(output.view_of())?
+        return 0
+    }
+    if args.len() != 2 { return 2 }
+    let warmup = std.num.parse_u64(args[0]) ?? return 2
+    let runs = std.num.parse_u64(args[1]) ?? return 2
+    if warmup > 1000 || runs == 0 || runs > 1000 { return 2 }
+    let bytes = std.sys.Stdio.read_all_bytes(32768 * 12)?
+    if bytes.len() == 0 || bytes.len() % 12 != 0 { return 2 }
+    let xyz: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0u64..bytes.len()/4 {
+        xyz.push(std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), 4*i)))
+    }
+    for i in 0u64..(warmup + runs) {
+        let start = std.perf.now_ns()
+        let edges = neighbors(xyz)
+        let elapsed = std.perf.now_ns() - start
+        if edges.is_empty() { return 2 }
+        let _ = edges[i % edges.len()].black_box()
+        if i >= warmup { output.push_u64_le(elapsed) }
+        if i + 1 == warmup + runs {
+            for id in edges { output.push_u32_le(id) }
+        }
+    }
+    std.sys.Stdio.write_out(output.view_of())?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let rc = benchmark(std.os.args()) ?? 1
+    if rc == 2 { std.sys.Stdio.eprintln("usage: routes [warmup runs < xyz.f32le]") }
+    rc
+}

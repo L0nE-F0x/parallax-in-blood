@@ -1,0 +1,112 @@
+namespace surface
+
+test "jump has a predictable apex, no double jump and a safe touchdown" {
+    let heights=Vec.filled(SIDE*SIDE,3.0f32)
+    for hz in [12u64,60,120] {
+        let p=Pilot {}
+        jump(mut p)
+        assert !airborne(p)
+        land(mut p,heights)
+        jump(mut p)
+        assert airborne(p)
+        let dt=1.0/hz.to_f64()
+        for _ in 0u64..hz/2 {
+            jump(mut p)
+            fly(mut p,heights,dt,0.0,0.0,0.0,0.0,0.0)
+        }
+        assert (altitude(p,heights)-1.37375).abs()<0.000001
+        let apex=p.y
+        fly(mut p,heights,0.0,0.0,0.0,0.0,0.0,0.0)
+        assert p.y==apex
+        for _ in 0u64..hz { fly(mut p,heights,dt,0.0,0.0,0.0,0.0,0.0) }
+        assert grounded(p) && !airborne(p) && (p.y-EYE-3.0).abs()<0.00001
+    }
+}
+
+test "walking stops at walls and slides along the outside of a cylinder" {
+    let heights=Vec.filled(SIDE*SIDE,3.0f32)
+    let p=Pilot { z: 4.0 }
+    obstacle(mut p,0.0,-20.0,1.0,12.0)
+    obstacle(mut p,0.0,0.0,2.0,18.0)
+    land(mut p,heights)
+    for _ in 0..5 { fly(mut p,heights,0.2,1.0,0.0,0.0,0.0,0.0) }
+    assert (p.z-2.34).abs()<0.00001 && altitude(p,heights)<0.00001
+    fly(mut p,heights,0.2,1.0,1.0,0.0,0.0,0.0)
+    assert p.x>0.5 && p.z<2.34 && p.x*p.x+p.z*p.z>=2.34*2.34
+    clear_obstacles(mut p)
+    for _ in 0..3 { fly(mut p,heights,0.2,1.0,0.0,0.0,0.0,0.0) }
+    assert p.z<0.0
+}
+
+test "a fast flight cannot tunnel through a thin post but can pass overhead" {
+    let heights=Vec.filled(SIDE*SIDE,3.0f32)
+    let p=Pilot { y: 5.0, z: 14.0 }
+    obstacle(mut p,0.0,0.0,0.05,12.0)
+    fly(mut p,heights,0.25,1.0,0.0,0.0,0.0,0.0)
+    assert (p.z-0.39).abs()<0.00001 && p.y==5.0
+    fly(mut p,heights,0.25,0.0,0.0,1.0,0.0,0.0)
+    fly(mut p,heights,0.25,1.0,0.0,0.0,0.0,0.0)
+    assert p.z < -27.0
+}
+
+test "a roof supports a landing, then gravity takes over when stepping off the edge" {
+    let heights=Vec.filled(SIDE*SIDE,3.0f32)
+    let p=Pilot { y: 28.0, z: 0.0 }
+    obstacle(mut p,0.0,0.0,1.0,12.0)
+    let landing=approach(p,heights)
+    approach_step(mut landing,mut p,heights,4.0)
+    assert p.y==12.0+EYE && grounded(p) && !airborne(p)
+    fly(mut p,heights,0.25,1.0,0.0,0.0,0.0,0.0)
+    assert airborne(p) && p.y>11.0+EYE
+    for _ in 0..7 { fly(mut p,heights,0.25,1.0,0.0,0.0,0.0,0.0) }
+    assert (p.y-3.0-EYE).abs()<0.00001 && !airborne(p)
+}
+
+test "boxes slide along the wall, turn with the building and block a fast approach" {
+    let p=Pilot { x: 0.0, y: 4.0, z: 8.0 }
+    box_obstacle(mut p,0.0,0.0,5.0,0.05,0.0,9.0)
+    let (x,z)=sweep(p,2.0,-8.0)
+    assert (x-2.0).abs()<1e-6 && (z-0.39).abs()<1e-5
+    clear_obstacles(mut p)
+    let angle=std.f64.PI/4.0
+    let (s,c)=angle.sin_cos()
+    p.x=s*8.0
+    p.z=c*8.0
+    box_obstacle(mut p,0.0,0.0,5.0,0.05,angle,9.0)
+    let (u,v)=sweep(p,2.0*c-8.0*s,-2.0*s-8.0*c)
+    assert (u*c-v*s-2.0).abs()<1e-6 && (u*s+v*c-0.39).abs()<1e-5
+    assert support(p,3.0*c,-3.0*s,0.0)==9.0 && support(p,3.0*s,3.0*c,0.0)==0.0
+    p.y=9.0+EYE
+    let (a,b)=sweep(p,-s*8.0,-c*8.0)
+    assert (a+s*8.0).abs()<1e-5 && (b+c*8.0).abs()<1e-5
+}
+
+test "boxes have rounded corners, recover from overlap and reject invalid extents" {
+    let p=Pilot { x: 4.0, y: 5.0, z: 3.0 }
+    box_obstacle(mut p,0.0,0.0,0.0,1.0,0.0,8.0)
+    box_obstacle(mut p,0.0,0.0,2.0,1.0,std.f64.INFINITY,8.0)
+    assert p.solids.is_empty()
+    box_obstacle(mut p,0.0,0.0,2.0,1.0,0.0,8.0)
+    let (x,z)=sweep(p,0.0,-1.0)
+    let r2=(x-2.0)*(x-2.0)+(z-1.0)*(z-1.0)
+    assert x>2.0 && z>1.0 && (r2-BODY_RADIUS*BODY_RADIUS).abs()<1e-5
+    assert support(p,2.3,1.3,0.0)==0.0 && support(p,2.2,1.2,0.0)==8.0
+    p.x=0.0
+    p.z=0.9
+    let (u,v)=sweep(p,1.0,0.5)
+    assert (u-1.0).abs()<1e-6 && (v-1.34).abs()<1e-5
+    clear_obstacles(mut p)
+    box_obstacle(mut p,0.0,0.0,2.0,1.0,0.0,8.0)
+    assert p.y==8.0+EYE
+}
+
+test "a full 128 object scene leaves contact capacity for five runtime actors" {
+    let p=Pilot { x:0.0,y:4.0,z:6.0 }
+    for i in 0u64..128u64 { obstacle(mut p,12.0+i.to_f64(),5.0,0.4,6.0) }
+    for i in 0u64..5u64 { box_obstacle(mut p,0.0,16.0-i.to_f64()*4.0,1.0,0.4,0.0,8.0) }
+    obstacle(mut p,0.0,6.0,1.0,12.0)
+    assert p.solids.len()==133 && p.y==4.0
+    assert support(p,0.0,0.0,1.0)==8.0 && support(p,0.0,6.0,1.0)==1.0
+    clear_obstacles(mut p)
+    assert support(p,0.0,0.0,1.0)==1.0
+}

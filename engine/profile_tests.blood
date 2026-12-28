@@ -1,0 +1,53 @@
+namespace engine
+
+test "empty profiler returns zeroed summary" {
+    let p = profiler(64, 16666667)
+    let s = summary(p)
+    assert s.frames == 0 && s.window == 0 && s.median_ns == 0 && s.max_ns == 0 && s.hitches == 0
+    assert s.gpu_median_ns == 0 && s.stage_mean_ns[STAGE_SIM] == 0
+}
+
+test "profiler computes exact percentiles, hitches, GPU filter and stage means" {
+    let p = profiler(100, 10000000)
+    for i in 1u64..=20u64 {
+        record_stage(mut p, STAGE_SIM, 100000)
+        record_stage(mut p, STAGE_SIM, 50000)
+        record_stage(mut p, STAGE_STREAM, i * 10000)
+        record_stage(mut p, STAGE_CULL, 200000)
+        record_stage(mut p, STAGE_DRAW, 1000000)
+        record_stage(mut p, 99, 999999)
+        let gpu = if i <= 2 { 0u64 } else { i * 500000 }
+        end_frame(mut p, i * 1000000, gpu)
+    }
+    let s = summary(p)
+    assert s.frames == 20 && s.window == 20
+    assert s.median_ns == 10500000
+    assert s.p95_ns == 19000000
+    assert s.p99_ns == 20000000
+    assert s.max_ns == 20000000
+    assert s.hitches == 10
+    // GPU ignores the 2 leading zeros, leaving 3..20 -> median (11+12)/2 = 11.5 * 500000
+    assert s.gpu_median_ns == 5750000
+    assert s.gpu_p95_ns == 10000000
+    assert s.stage_mean_ns[STAGE_SIM] == 150000
+    assert s.stage_mean_ns[STAGE_STREAM] == 105000
+    assert s.stage_mean_ns[STAGE_CULL] == 200000
+    assert s.stage_mean_ns[STAGE_DRAW] == 1000000
+    let text = format_profile("test", s)
+    assert text.contains("Profile test") && text.contains("20 frames") && text.contains("10 hitches")
+}
+
+test "profiler ring buffer wraps cleanly without retaining stale outliers" {
+    let p = profiler(8, 5000000) // clamped to 16
+    end_frame(mut p, 99000000, 50000000)
+    for _ in 0u64..16u64 {
+        record_stage(mut p, STAGE_DRAW, 2000000)
+        end_frame(mut p, 3000000, 1500000)
+    }
+    let s = summary(p)
+    assert s.frames == 17 && s.window == 16
+    assert s.hitches == 1
+    assert s.median_ns == 3000000 && s.max_ns == 3000000
+    assert s.gpu_median_ns == 1500000
+    assert s.stage_mean_ns[STAGE_DRAW] == 2000000
+}

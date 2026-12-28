@@ -1,0 +1,51 @@
+namespace engine
+
+/// Local offset in metres and yaw, pitch, roll in radians. Bone zero is
+/// the root (parent -1). Every other parent must precede its child.
+@derive(Copy)
+pub struct Bone {
+    pub parent:i32 = -1
+    pub offset:Vec3 = Vec3 {}
+    pub yaw:f64 = 0.0
+    pub pitch:f64 = 0.0
+    pub roll:f64 = 0.0
+}
+
+/// A fixed-size forward kinematics pose, suitable for procedural actors.
+/// World frames are column major and retain unit scale. Rigid meshes can
+/// attach to any evaluated bone without scaling their children.
+pub struct Rig {
+    priv world:[[f32;16];32] = [[0.0f32;16];32]
+    priv count:u64 = 0
+}
+
+pub fn empty_rig() -> Rig { Rig {} }
+
+pub fn pose_bone(mut rig:Rig,bone:Bone) -> bool {
+    if rig.count>=32 || (rig.count==0 && bone.parent!= -1) ||
+       (rig.count!=0 && (bone.parent<0 || bone.parent.to_u64()>=rig.count)) ||
+       !bone.yaw.is_finite() || !bone.pitch.is_finite() || !bone.roll.is_finite() { return false }
+    let p=bone.offset
+    let m=trs_y(p.x,p.y,p.z,bone.yaw,1.0)
+    if bone.pitch!=0.0 {
+        let (a,b)=bone.pitch.sin_cos()
+        let s=a.to_f32()
+        let c=b.to_f32()
+        m=mul_mat4(m,[1.0,0.0,0.0,0.0, 0.0,c,s,0.0, 0.0,-s,c,0.0, 0.0,0.0,0.0,1.0])
+    }
+    if bone.roll!=0.0 {
+        let (a,b)=bone.roll.sin_cos()
+        let s=a.to_f32()
+        let c=b.to_f32()
+        m=mul_mat4(m,[c,s,0.0,0.0, -s,c,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0])
+    }
+    if bone.parent>=0 { m=mul_mat4(rig.world[bone.parent.to_u64()],m) }
+    for f in m { if !f.is_finite() { return false } }
+    rig.world[rig.count]=m
+    rig.count+=1
+    true
+}
+
+pub fn bone_frame(rig:Rig,index:u64) -> Option<[f32;16]> {
+    if index>=rig.count { .None } else { .Some(rig.world[index]) }
+}

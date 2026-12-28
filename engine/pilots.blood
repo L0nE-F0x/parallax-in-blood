@@ -1,0 +1,110 @@
+namespace engine
+
+// Survey flights of three share a circular lane. The pilot controls speed along
+// the lane and thrust across its plane. This keeps clearance above a unit sphere
+// even while a wingman is correcting a large formation error.
+priv const SECTOR: f64 = std.f64.TAU / 12.0
+priv const SPAN: f64 = 0.07
+
+@derive(Copy)
+priv struct Pilot {
+    radius: f64
+    inclination: f64
+    phase: f64
+    speed: f64
+    offset: f64
+    climb: f64 = 0.0
+    gate: f64
+    target: f64
+}
+
+pub struct Fleet {
+    priv scouts: Vec<Pilot>
+    priv visited: u64 = 0
+}
+
+/// Orient the first wedge near +Z. Spread the remaining flights over three
+/// shells, with opposite inclinations and equal spacing within each shell.
+pub fn fleet(count: u64, seed: u64) -> Fleet {
+    let scouts: Vec<Pilot> = Vec.with_capacity(count)
+    let rng = std.rand.seeded(seed)
+    let flights = count / 3 + (if count % 3 == 0 { 0u64 } else { 1u64 })
+    for flight in 0u64..flights {
+        let lane = flight % 3
+        let slots = (flights - lane + 2) / 3
+        let radius = [1.345f64, 1.195, 1.485][lane]
+        let inclination = [0.34f64, -0.65, 0.92][lane] + 0.10 * (rng.unit() - 0.5)
+        let start = [0.08f64, 1.09, -0.91][lane] + std.f64.TAU * (flight / 3).to_f64() / slots.to_f64()
+        let target = 0.05 + rng.unit() * 0.035
+        for wing in 0u64..3u64 {
+            if scouts.len() == count { break }
+            let lag = if wing == 0 { 0.0 } else { 0.105 + 0.025 * rng.unit() }
+            scouts.push(Pilot {
+                radius, inclination, phase: start - lag / radius,
+                speed: 0.115 + 0.01 * rng.unit(),
+                offset: [0.0f64, -0.066, 0.066][wing],
+                gate: start + SECTOR * 0.5, target,
+            })
+        }
+    }
+    Fleet { scouts: move scouts }
+}
+
+/// Steer toward alternating survey latitudes at successive sector boundaries.
+/// Wingmen close on a position behind and to either side of the flight leader.
+/// dt is in seconds, normally 1/120. Bound a stall to preserve steering stability.
+pub fn update_fleet(mut fleet: Fleet, dt: f64) {
+    if !(dt > 0.0) { return }
+    let step = std.num.min(0.25, dt)
+    for i in 0u64..fleet.scouts.len() {
+        let wing = i % 3
+        let leader = fleet.scouts[i - wing]
+        let p = fleet.scouts[i]
+        let cruise = 0.12
+        let aim = p.target
+        if wing != 0 {
+            // The leader moved earlier in this step. Measure the old gap to
+            // keep the formation independent of how far a tick advances.
+            let gap = (leader.phase - p.phase) * p.radius - leader.speed * step
+            cruise = std.num.clamp(leader.speed + 0.8 * (gap - 0.097), 0.08, 0.165)
+            aim = leader.offset + (if wing == 1 { -0.066 } else { 0.066 })
+        }
+        p.speed += (cruise - p.speed) * (2.5 * step)
+        p.phase += p.speed * step / p.radius
+        let desired = std.num.clamp(1.4 * (aim - p.offset), -0.036, 0.036)
+        p.climb += (desired - p.climb) * (3.0 * step)
+        p.offset += p.climb * step
+        if p.phase >= p.gate {
+            fleet.visited += 1
+            p.gate += SECTOR
+            p.target = -p.target
+        }
+        fleet.scouts[i] = p
+    }
+}
+
+pub fn visits(fleet: Fleet) -> u64 { fleet.visited }
+
+/// Column-major OpenGL model matrices. Local -Z follows the velocity and
+/// local +Y points out of the orbit. A nose-to-tail length of two scales to .07.
+pub fn transforms(fleet: Fleet) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(fleet.scouts.len() * 16)
+    for p in fleet.scouts {
+        let (s, c) = p.phase.sin_cos()
+        let (si, ci) = p.inclination.sin_cos()
+        let up = [s * ci, s * si, c]
+        let tangent = [c * ci, c * si, -s]
+        let normal = [-si, ci, 0.0]
+        let scale = SPAN * 0.5
+        let unit = scale / (p.speed * p.speed + p.climb * p.climb).sqrt()
+        for k in 0u64..3u64 { out.push(((p.climb * tangent[k] - p.speed * normal[k]) * unit).to_f32()) }
+        out.push(0.0f32)
+        for x in up { out.push((x * scale).to_f32()) }
+        out.push(0.0f32)
+        for k in 0u64..3u64 { out.push(((-p.speed * tangent[k] - p.climb * normal[k]) * unit).to_f32()) }
+        out.push(0.0f32)
+        for k in 0u64..3u64 { out.push((p.radius * up[k] + p.offset * normal[k]).to_f32()) }
+        out.push(1.0f32)
+    }
+    out
+}

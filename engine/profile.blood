@@ -1,0 +1,136 @@
+namespace engine
+
+/// Fixed-capacity rolling frame and stage profiler. Zero heap allocations
+/// during steady-state recording; callers pass wall-clock and optional async
+/// GPU nanosecond timings and read percentile summaries on demand.
+pub const STAGE_SIM: u64 = 0
+pub const STAGE_STREAM: u64 = 1
+pub const STAGE_CULL: u64 = 2
+pub const STAGE_DRAW: u64 = 3
+pub const STAGE_COUNT: u64 = 4
+
+pub struct FrameStats {
+    pub frames: u64 = 0
+    pub window: u64 = 0
+    pub median_ns: u64 = 0
+    pub p95_ns: u64 = 0
+    pub p99_ns: u64 = 0
+    pub max_ns: u64 = 0
+    pub hitches: u64 = 0
+    pub gpu_median_ns: u64 = 0
+    pub gpu_p95_ns: u64 = 0
+    pub stage_mean_ns: [u64; 4] = [0u64; 4]
+}
+
+pub struct Profiler {
+    priv capacity: u64
+    priv budget_ns: u64
+    priv cursor: u64 = 0
+    priv count: u64 = 0
+    priv frames: u64 = 0
+    priv hitches: u64 = 0
+    priv samples: Vec<u64>
+    priv gpu_samples: Vec<u64>
+    priv stages: Vec<u64>
+    priv current: [u64; 4] = [0u64; 4]
+}
+
+/// Create a profiler retaining up to `capacity` recent frames (clamped to
+/// 16..4096) and counting frames exceeding `budget_ns` as hitches.
+pub fn profiler(capacity: u64, budget_ns: u64) -> Profiler {
+    let cap = std.num.clamp(capacity, 16u64, 4096u64)
+    Profiler {
+        capacity: cap,
+        budget_ns,
+        samples: Vec.filled(cap, 0u64),
+        gpu_samples: Vec.filled(cap, 0u64),
+        stages: Vec.filled(cap * STAGE_COUNT, 0u64),
+    }
+}
+
+/// Accumulate CPU nanoseconds for one stage of the active frame.
+pub fn record_stage(mut p: Profiler, stage: u64, elapsed_ns: u64) {
+    if stage < STAGE_COUNT {
+        p.current[stage] += elapsed_ns
+    }
+}
+
+/// Commit the active frame's wall time, async GPU time (0 if not yet ready),
+/// and accumulated stage durations into the rolling ring buffer.
+pub fn end_frame(mut p: Profiler, frame_ns: u64, gpu_ns: u64) {
+    let slot = p.cursor
+    p.samples[slot] = frame_ns
+    p.gpu_samples[slot] = gpu_ns
+    let base = slot * STAGE_COUNT
+    for s in 0u64..STAGE_COUNT {
+        p.stages[base + s] = p.current[s]
+        p.current[s] = 0
+    }
+    p.cursor = (slot + 1) % p.capacity
+    if p.count < p.capacity { p.count += 1 }
+    p.frames += 1
+    if p.budget_ns > 0 && frame_ns > p.budget_ns { p.hitches += 1 }
+}
+
+priv fn percentile(sorted: Vec<u64>, num: u64, den: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    let idx = (n * num + den - 1) / den
+    if idx == 0 { return sorted[0] }
+    sorted[std.num.min(idx - 1, n - 1)]
+}
+
+priv fn median_of(sorted: Vec<u64>) -> u64 {
+    let n = sorted.len()
+    if n == 0 { return 0 }
+    (sorted[(n - 1) / 2] + sorted[n / 2]) / 2
+}
+
+/// Summarize percentiles and mean per-stage durations across the active window.
+pub fn summary(p: Profiler) -> FrameStats {
+    let n = p.count
+    if n == 0 { return FrameStats {} }
+    let sorted: Vec<u64> = Vec.with_capacity(n)
+    let gpu: Vec<u64> = Vec.with_capacity(n)
+    let sums = [0u64; 4]
+    for i in 0u64..n {
+        sorted.push(p.samples[i])
+        if p.gpu_samples[i] > 0 { gpu.push(p.gpu_samples[i]) }
+        let base = i * STAGE_COUNT
+        for s in 0u64..STAGE_COUNT {
+            sums[s] += p.stages[base + s]
+        }
+    }
+    sorted.sort()
+    gpu.sort()
+    let means = [0u64; 4]
+    for s in 0u64..STAGE_COUNT { means[s] = sums[s] / n }
+    FrameStats {
+        frames: p.frames,
+        window: n,
+        median_ns: median_of(sorted),
+        p95_ns: percentile(sorted, 95, 100),
+        p99_ns: percentile(sorted, 99, 100),
+        max_ns: sorted[n - 1],
+        hitches: p.hitches,
+        gpu_median_ns: median_of(gpu),
+        gpu_p95_ns: percentile(gpu, 95, 100),
+        stage_mean_ns: means,
+    }
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let hundredths = (ns + 5000) / 10000
+    let whole = hundredths / 100
+    let frac = hundredths % 100
+    if frac < 10 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Format a compact single-line telemetry report for CLI benchmarks and logs.
+pub fn format_profile(label: str, s: FrameStats) -> str {
+    let sim = fmt_ms(s.stage_mean_ns[STAGE_SIM])
+    let stream = fmt_ms(s.stage_mean_ns[STAGE_STREAM])
+    let cull = fmt_ms(s.stage_mean_ns[STAGE_CULL])
+    let draw = fmt_ms(s.stage_mean_ns[STAGE_DRAW])
+    "Profile $label | ${s.frames} frames (win ${s.window}) | CPU ${fmt_ms(s.median_ns)} med / ${fmt_ms(s.p95_ns)} p95 / ${fmt_ms(s.p99_ns)} p99 / ${fmt_ms(s.max_ns)} max ms | ${s.hitches} hitches | GPU ${fmt_ms(s.gpu_median_ns)} med / ${fmt_ms(s.gpu_p95_ns)} p95 ms | avg sim $sim / stream $stream / cull $cull / draw $draw ms\n"
+}

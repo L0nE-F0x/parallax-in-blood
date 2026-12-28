@@ -1,0 +1,13 @@
+namespace swarm
+
+pub fn bench_orbit_aosoa_simd(mut b: std.perf.Bencher) -> u64 {
+    let count = 65536u64
+    let points = stars_serial(count, TIDAL)
+    let bodies = orbits(points)
+    let acc = 0u64
+    while b.step() {
+        integrate(mut bodies.view_of_mut())
+        acc += bodies[0].x[0].to_bits().to_u64().black_box()
+    }
+    acc
+}

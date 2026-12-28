@@ -1,0 +1,129 @@
+namespace surface
+
+/// Reusable, zero-copy terrain region streamer for continuous worlds and
+/// chart-driven region switches. Owns one reusable `SIDE * SIDE` staging
+/// buffer plus an incremental `Terrain` patch/macro-cell index so strip
+/// generation (`fill_strip`) never allocates temporary per-strip buffers or
+/// copies into growing vectors.
+pub struct RegionStreamer {
+    pub active: i32 = ASTER
+    pub requested: i32 = ASTER
+    pub neighbor: i32 = -1
+    pub ready: bool = false
+    pub discard_upload: bool = false
+    pub uploaded_rows: u64 = 0
+    pub staging: Vec<f32> = []
+    pub bounds: Terrain = index([])
+}
+
+/// Create a region streamer initialized on `initial_active`.
+pub fn streamer(initial_active: i32) -> RegionStreamer {
+    let clamped = std.num.clamp(initial_active, ASTER, EMBER)
+    RegionStreamer { active: clamped, requested: clamped }
+}
+
+/// True while a chart-requested region switch is in progress.
+pub fn is_streaming(s: RegionStreamer) -> bool {
+    s.active != s.requested
+}
+
+/// Adjacent region ID if fully staged and ready for instant O(1) exchange, else -1.
+pub fn ready_neighbor(s: RegionStreamer) -> i32 {
+    if s.ready { s.neighbor } else { -1i32 }
+}
+
+/// True once all `SIDE` rows of the current staging transfer have been generated.
+pub fn streamer_complete(s: RegionStreamer) -> bool {
+    s.uploaded_rows == SIDE && s.staging.len() == SIDE * SIDE
+}
+
+/// Request a chart transition to `id`. Returns `true` if state changed
+/// (caller should clear any queued departure flag). Retains `staging` buffer
+/// capacity across cancellations and retargeting to avoid 16 MiB reallocations.
+pub fn request_region(mut s: RegionStreamer, id: i32) -> bool {
+    if id < ASTER || id > EMBER || id == s.requested { return false }
+    s.requested = id
+    if id == ready_neighbor(s) { return true }
+    s.neighbor = -1
+    s.ready = false
+    s.discard_upload = id == s.active
+    s.uploaded_rows = 0
+    s.bounds = index([])
+    true
+}
+
+/// Prepare or continue background prefetching of adjacent region `id`.
+/// Resets row progress cleanly if switching target neighbor while retaining
+/// the pre-allocated staging buffer.
+pub fn prepare_prefetch(mut s: RegionStreamer, id: i32) -> bool {
+    if id < ASTER || id > EMBER { return false }
+    if id != s.neighbor {
+        s.neighbor = id
+        s.ready = false
+        s.uploaded_rows = 0
+        s.bounds = index([])
+    }
+    true
+}
+
+/// Generate up to `rows_per_step` terrain rows directly into `s.staging` using
+/// the 8-wide SIMD `fill_strip` kernel and incrementally update `s.bounds`.
+/// Returns `.Some((first_row, end_row))` for the caller to upload to the GPU.
+pub fn step_strip(mut s: RegionStreamer, seed: u64, id: i32, rows_per_step: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    if rows_per_step == 0 || id < ASTER || id > EMBER || s.uploaded_rows >= SIDE { return .None }
+    if s.staging.len() != SIDE * SIDE {
+        s.staging = Vec.filled(SIDE * SIDE, 0.0f32)
+    }
+    let first = s.uploaded_rows
+    let end = std.num.min(SIDE, first + rows_per_step)
+    if end == SIDE - 1 { end += 1 }
+    let view = s.staging.view_of_mut()
+    if !fill_strip(seed, id, first, end - first, mut view[first * SIDE..end * SIDE]) { return .None }
+    s.uploaded_rows = end
+    extend_index_rows(mut s.bounds, s.staging.view_of(), end)
+    .Some((first, end))
+}
+
+/// Borrow the slice `[first_row * SIDE .. end_row * SIDE]` from the staging
+/// grid (zero-copy view for GPU texture upload).
+pub fn staging_slice(s: RegionStreamer, first: u64, end: u64) -> [f32] {
+    if end > SIDE || first > end || s.staging.len() != SIDE * SIDE { return s.staging.view_of()[0..0] }
+    s.staging.view_of()[first * SIDE..end * SIDE]
+}
+
+/// Mark a completed prefetch as ready for instant boundary exchange.
+pub fn finish_prefetch(mut s: RegionStreamer) -> bool {
+    if !streamer_complete(s) || s.neighbor < ASTER || s.neighbor > EMBER { return false }
+    s.ready = true
+    true
+}
+
+/// O(1) atomic pointer swap completing a chart-requested region switch.
+/// Retains the evicted active grid inside `s.staging` for zero-alloc reuse.
+pub fn publish_region(mut s: RegionStreamer, mut active_heights: Vec<f32>, mut active_terrain: Terrain) -> bool {
+    if !streamer_complete(s) { return false }
+    let evicted = std.mem.replace(mut active_heights, std.mem.take(mut s.staging))
+    s.staging = move evicted
+    active_terrain = std.mem.replace(mut s.bounds, index([]))
+    s.active = s.requested
+    s.neighbor = -1
+    s.ready = false
+    s.uploaded_rows = 0
+    true
+}
+
+/// O(1) atomic bidirectional pointer swap with a pre-staged adjacent region.
+/// Preserves the outgoing region as the cached ready neighbor for instant U-turns.
+pub fn exchange_neighbor(mut s: RegionStreamer, mut active_heights: Vec<f32>, mut active_terrain: Terrain, next_active: i32) -> bool {
+    if !s.ready || s.neighbor != next_active || s.staging.len() != SIDE * SIDE { return false }
+    let previous = std.mem.replace(mut active_heights, std.mem.take(mut s.staging))
+    s.staging = move previous
+    let prior = std.mem.replace(mut active_terrain, std.mem.replace(mut s.bounds, index([])))
+    s.bounds = move prior
+    s.neighbor = s.active
+    s.active = next_active
+    s.requested = next_active
+    s.ready = true
+    s.uploaded_rows = SIDE
+    true
+}

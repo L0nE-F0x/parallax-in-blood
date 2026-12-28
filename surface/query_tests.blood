@@ -1,0 +1,85 @@
+namespace surface
+
+test "raycast_terrain resolves flat and sloped surfaces to sub-centimetre precision and rejects water" {
+    let flat=Vec.filled(SIDE*SIDE,2.0f32)
+    let .Some(hit)=raycast_terrain(flat,0.0,12.0,1235.0,0.0,-1.0,-1.0,200.0) else {
+        assert false; return
+    }
+    assert !hit.hit_solid
+    assert (hit.x-0.0).abs()<0.005 && (hit.y-2.0).abs()<0.005 && (hit.z-1225.0).abs()<0.005
+    assert (hit.distance-14.1421356).abs()<0.01
+
+    // Submerged seafloor returns None.
+    let sea=Vec.filled(SIDE*SIDE,-5.0f32)
+    assert raycast_terrain(sea,0.0,12.0,1235.0,0.25,-1.0,-1.0,200.0) is .None
+    // Invalid inputs cleanly return None.
+    assert raycast_terrain([],0.0,10.0,0.0,0.0,-1.0,0.0,100.0) is .None
+    assert raycast_terrain(flat,0.0,10.0,0.0,0.0,0.0,0.0,100.0) is .None
+    assert raycast_terrain(flat,0.0,10.0,0.0,0.0,-1.0,0.0,-5.0) is .None
+}
+
+test "raycast_scene hits rotated building walls and roofs and evaluates line of sight" {
+    let flat=Vec.filled(SIDE*SIDE,2.0f32)
+    let p=Pilot { x: 0.0, y: 10.0, z: 0.0 }
+    box_obstacle(mut p,0.0,-20.0,4.0,3.0,0.35,14.0)
+
+    // Horizontal ray hits the building wall before any terrain.
+    let .Some(wall)=raycast_scene(flat,p,0.0,6.0,0.0,0.0,0.0,-1.0,100.0) else {
+        assert false; return
+    }
+    assert wall.hit_solid && wall.distance>14.0 && wall.distance<20.0
+    assert !line_of_sight(flat,p,0.0,6.0,0.0,0.0,6.0,-40.0)
+    // Ray well above the roof has clear line of sight.
+    assert line_of_sight(flat,p,0.0,18.0,0.0,0.0,18.0,-40.0)
+
+    // Downward ray onto the building hits its roof at y = 14 m.
+    let .Some(roof)=raycast_scene(flat,p,0.0,30.0,-20.0,0.0,-1.0,0.0,50.0) else {
+        assert false; return
+    }
+    assert roof.hit_solid && (roof.y-14.0).abs()<0.001 && (roof.distance-16.0).abs()<0.001
+}
+
+test "exact DDA hits razor-thin knife-edge ridges without tunneling and matches pyramid accel across Rime Sound" {
+    // Razor-thin single-vertex ridge (2 m wide at base, 40 m high) at (0, 0):
+    // fixed 0.75 m stepping near the apex could tunnel right over the tip,
+    // whereas analytical triangle DDA catches it cleanly.
+    let ridge=Vec.filled(SIDE*SIDE,2.0f32)
+    let mid=SIDE/2
+    ridge[mid*SIDE+mid]=40.0f32
+    let ridge_t=index(ridge)
+    let .Some(tip_a)=raycast_terrain(ridge,-10.0,39.5,0.0,1.0,0.0,0.0,25.0) else {
+        assert false; return
+    }
+    let .Some(tip_b)=raycast_terrain_accel(ridge_t,ridge,-10.0,39.5,0.0,1.0,0.0,0.0,25.0) else {
+        assert false; return
+    }
+    assert (tip_a.y-39.5).abs()<0.01 && (tip_a.distance-tip_b.distance).abs()<1e-6
+
+    // 64 varied rays (steep cliffs, grazing slopes, ocean, cardinal & vertical) on real Rime Sound.
+    provide { std.tasks.PoolTasks } {
+        let rime=island_map(731,RIME)
+        let terrain=index(rime)
+        let rng=std.rand.seeded(9991)
+        let hits=0u64
+        for i in 0u64..64u64 {
+            let ox=-1200.0+2400.0*rng.unit()
+            let oz=-1200.0+2400.0*rng.unit()
+            let oy=std.num.max(20.0,height(rime,ox,oz)+40.0)+260.0*rng.unit()
+            let dx=if i==0 { 0.0 } else if i==1 { 1.0 } else { 2.0*rng.unit()-1.0 }
+            let dz=if i==0 { 0.0 } else if i==1 { 0.0 } else { 2.0*rng.unit()-1.0 }
+            let dy=if i==0 { -1.0 } else { -0.05-0.85*rng.unit() }
+            let a=raycast_terrain(rime,ox,oy,oz,dx,dy,dz,3500.0)
+            let b=raycast_terrain_accel(terrain,rime,ox,oy,oz,dx,dy,dz,3500.0)
+            match (a, b) {
+                (.Some(ha), .Some(hb)) => {
+                    assert (ha.distance-hb.distance).abs()<1e-4
+                    assert (ha.x-hb.x).abs()<1e-4 && (ha.y-hb.y).abs()<1e-4 && (ha.z-hb.z).abs()<1e-4
+                    hits+=1
+                }
+                (.None, .None) => ()
+                _ => { assert false }
+            }
+        }
+        assert hits>20
+    }
+}

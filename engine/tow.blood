@@ -1,0 +1,61 @@
+namespace engine
+
+/// A reusable cargo prefab. A point mass hangs from a moving winch, with
+/// isotropic damping relative to the anchor and a hard payout limit.
+/// Units are kilograms, metres, seconds and newtons per metre.
+@derive(Copy)
+pub struct TowPrefab {
+    pub mass:f32 = 2.0
+    pub spring:f32 = 15.0
+    pub damping:f32 = 7.0
+    pub payout:f32 = 4.0
+}
+
+@derive(Copy)
+pub struct Payload {
+    pub position:Vec3
+    pub velocity:Vec3 = Vec3 {}
+}
+
+priv fn tow_finite(v:Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn tow_offset(v:Vec3,delta:Vec3,scale:f32) -> Vec3 {
+    vec3(v.x+scale*delta.x,v.y+scale*delta.y,v.z+scale*delta.z)
+}
+
+/// One 120 Hz semi-implicit step. Supply consecutive anchor positions and
+/// the minimum allowed height of the payload centre. The anchor is kinematic.
+/// Invalid inputs leave the payload unchanged.
+pub fn tow_step(mut body:Payload,spec:TowPrefab,previous:Vec3,anchor:Vec3,floor:f32) -> bool {
+    if !(spec.mass>=0.1 && spec.mass<=100.0 && spec.spring>=0.0 && spec.spring<=500.0 &&
+        spec.damping>=0.0 && spec.damping<=100.0 && spec.payout>=0.1 && spec.payout<=100.0 &&
+        floor.is_finite() && floor<=anchor.y && tow_finite(previous) && tow_finite(anchor) &&
+        tow_finite(body.position) && tow_finite(body.velocity)) { return false }
+    let dt=1.0f32/120.0
+    let belt=tow_offset(Vec3 {},tow_offset(anchor,previous,-1.0),120.0)
+    let diff=tow_offset(previous,body.position,-1.0)
+    // Solve viscous drag implicitly so a stiff damper cannot reverse the load.
+    let rate=dt/spec.mass
+    let v=tow_offset(body.velocity,diff,spec.spring*rate)
+    v.y-=9.81*dt
+    v=tow_offset(v,tow_offset(belt,v,-1.0),spec.damping*rate/(1.0+spec.damping*rate))
+    let p=tow_offset(body.position,v,dt)
+    if !tow_finite(p) || !tow_finite(v) { return false }
+    let delta=tow_offset(p,anchor,-1.0)
+    let length=vec3_len(delta)
+    if !length.is_finite() { return false }
+    if length>spec.payout {
+        let radial=tow_offset(Vec3 {},delta,1.0/length)
+        p=tow_offset(anchor,radial,spec.payout)
+        // Remove only outward radial velocity relative to the moving winch.
+        let outward=vec3_dot(radial,tow_offset(v,belt,-1.0))
+        if outward>0.0 { v=tow_offset(v,radial,-outward) }
+    }
+    if p.y<floor { p.y=floor; v.y=std.num.max(v.y,0.0) }
+    if !tow_finite(v) || !tow_finite(p) { return false }
+    body.position=p
+    body.velocity=v
+    true
+}

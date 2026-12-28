@@ -1,0 +1,45 @@
+namespace routes
+
+// Pocket Universe's 32-bit generator. Keep the integer draws and their order
+// identical, including the otherwise unused stellar class at the end.
+@overflow(wrap)
+priv fn sample(mut state: u32) -> f64 {
+    state += 0x6d2b79f5u32
+    let t = (state ^ (state >> 15)) * (1u32 | state)
+    t = (t + ((t ^ (t >> 7)) * (61u32 | t))) ^ t
+    (t ^ (t >> 14)).to_f64() / 4294967296.0
+}
+
+priv fn gaussian(mut state: u32) -> f64 {
+    let radius = (-2.0 * (sample(mut state) + 0.000000001).ln()).sqrt()
+    let phase = std.f64.TAU * sample(mut state)
+    radius * phase.cos()
+}
+
+/// Pocket Universe seed TIDAL, home galaxy 10036. Packed xyz in system order.
+pub fn systems() -> Vec<f32> {
+    let state = 2455127194u32
+    let xyz: Vec<f32> = Vec.with_capacity(2400 * 3)
+    for _ in 0..2400 {
+        if sample(mut state) < 0.1 {
+            let radius = sample(mut state).pow(1.6) * 100.0 * 0.14
+            let x = gaussian(mut state)
+            let y = gaussian(mut state) * 0.6
+            let z = gaussian(mut state)
+            let length = (x*x + y*y + z*z).sqrt()
+            xyz.push((x / length * radius).to_f32())
+            xyz.push((y / length * radius).to_f32())
+            xyz.push((z / length * radius).to_f32())
+        } else {
+            let radius = -(1.0 - sample(mut state) * 0.985).ln() * 100.0 * 0.27 + 3.0
+            let arm = (sample(mut state) * 2.0).floor()
+            let scatter = gaussian(mut state) * (0.1 + 0.2 * (1.0 - (-radius / 100.0 * 3.0).exp()))
+            let angle = arm / 2.0 * std.f64.TAU + 2.0157594606280327 * (radius / 100.0).ln() + scatter
+            xyz.push((angle.cos() * radius).to_f32())
+            xyz.push((gaussian(mut state) * 100.0 * 0.007).to_f32())
+            xyz.push((angle.sin() * radius).to_f32())
+        }
+        let _ = sample(mut state)
+    }
+    xyz
+}
