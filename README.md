@@ -64,9 +64,12 @@ PARALLAX_PROJECTS="$PWD/projects" \
 ./bin/parallax --hub
 ```
 
-1. Choose **Enter Parallax** if the welcome screen appears. In the Hub, press **N**, enter a new project name and press **Enter**. Click **Cube** to place it at the origin. Drag **Wall** onto the grid.
+1. Choose **Enter Parallax** if the welcome screen appears. In the Hub, press **N**, enter a new project name such as `FirstLight` and press **Enter**. Click **Cube** to place it at the origin. Drag **Wall** onto the grid.
 2. Press **F5** to play. **Esc** takes you back to your camera, selection and unsaved edits. Select the wall and press **B** to frame it.
-3. Save with **Ctrl+S**. Choose **Build** to export a native player under your project’s `builds/` directory. Keep the folder together and launch `bin/<project-name>` inside it. The player needs the same platform, SDL3 and OpenGL 4.1+.
+3. Save with **Ctrl+S**. Choose **Build** to export a Linux player. Open a terminal in the newest folder under your project’s `builds/` directory.
+4. Check `PLAY.txt` for the executable name and controls. For `FirstLight`, run `./bin/firstlight`. Drag to look around, move with **WASD** and press **Esc** to quit.
+
+Keep the player folder together, including the notices. It needs Linux x86-64, SDL3 and OpenGL 4.1+. Before sharing your game, check the list of models and other items in `REVIEW.json`.
 
 ## Try agent review
 
