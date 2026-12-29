@@ -13,22 +13,24 @@
 [Website](https://parallaxinblood.com/) · [Build on Linux](#build-on-linux) · [Try agent review](#try-agent-review) · [Studio controls](STUDIO.md) · [MCP guide](tools/MCP.md)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-ink.webp">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-proof.webp">
-  <img src="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-ink.webp" width="100%" alt="Meridian in Parallax Studio. East Spire is selected at X 4, leaving the red steps to the split sun clear.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-ink.webp?v=0c4b4115725a">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-proof.webp?v=8f4580f7c7b1">
+  <img src="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-ink.webp?v=0c4b4115725a" width="100%" alt="East Spire is selected at X 4 in Meridian. The red steps to the split sun are clear.">
 </picture>
 
-*Meridian in a development build of Studio. The screenshots show a newer interface than the one on `main`. The banner is concept art.*
+*Both screenshots show Meridian in a private Studio preview with the Aperture layout and K Horizon controls. The public kit and `main` use the earlier interface. The banner is concept art.*
 
 ## Clear the steps in Meridian
 
 A spire blocks the steps to the sun. In this scripted walkthrough, a worker proposes moving East Spire three metres to the right. Open **Agent review** to compare the saved scene with the proposal before accepting it.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-ink.webp">
-  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-proof.webp">
-  <img src="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-ink.webp" width="100%" alt="Agent review in the Studio preview. The proposed edit moves object 1 to X 3. Saved, Proposed and Difference views are available.">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-ink.webp?v=6eb1de52681e">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-proof.webp?v=a6082afc4bcd">
+  <img src="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/review-ink.webp?v=6eb1de52681e" width="100%" alt="Agent review in Studio shows the proposed move of East Spire from X 0 to X 3.">
 </picture>
+
+*While you review the proposal, the saved spire stays at X 0.*
 
 After approval, all 19 other objects stay put. Give the stairs one more metre of clearance in Studio and save. The agent can read back **X 4** on the same object.
 
@@ -42,7 +44,7 @@ Choose the compiler for the version of Parallax you have. Each source tree speci
 | --- | --- | --- |
 | This checkout (`main`) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit scenes, review local agent proposals, playtest and export native players. |
 | [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Try the Meridian edit and export supported grid projects for the web. |
-| Studio development build shown above | [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) | Explore the [recorded walkthrough](https://parallaxinblood.com/#studio). |
+| Private Studio preview shown above | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Follow the [scripted walkthrough](https://parallaxinblood.com/#studio). |
 
 ### Build this checkout
 

@@ -4,6 +4,18 @@ const all = (query) => document.querySelectorAll(query);
 const menu = select('.menu');
 const nav = select('#main-nav');
 
+function markLocation() {
+  const inDocs = /^\/(docs|reference)\//.test(location.pathname);
+  for (const link of nav.querySelectorAll('a')) {
+    const current = inDocs ? link.pathname === '/docs/' :
+      link.pathname === location.pathname && link.hash === location.hash;
+    if (current) link.setAttribute('aria-current', 'location');
+    else link.removeAttribute('aria-current');
+  }
+}
+markLocation();
+window.addEventListener('hashchange', markLocation);
+
 function closeMenu() {
   menu.setAttribute('aria-expanded', 'false');
   nav.classList.remove('open');
@@ -40,6 +52,8 @@ const studio = select('#workbench');
 const dialog = select('#viewer');
 const frame = select('.viewer-frame');
 const zoom = select('.zoom');
+const order = Object.keys(steps);
+const scrub = select('.scrub');
 let step = 'saved';
 let view;
 let enlarged = false;
@@ -60,24 +74,42 @@ function updateImages() {
   }
   if (!view) return;
   const isArt = view === 'art';
+  scrub.hidden = isArt;
+  select('#counter').textContent = (order.indexOf(step) + 1) + ' / ' + order.length;
   const image = new Image();
+  if (!isArt) image.className = 'capture';
   image.alt = isArt ? 'A red-cloaked explorer faces a split sun over a valley of stone towers.' : steps[step][1];
   select('#screen-name').textContent = (isArt ? 'Split Sun' : 'Meridian') + ' / ' + skin;
-  select('#screen-caption').textContent = isArt ? 'Parallax concept art · AI-assisted illustration' : 'Studio preview · ' + steps[step][1];
+  select('#screen-caption').textContent = isArt ? 'Parallax concept art · AI-assisted illustration' : 'Private Studio preview · ' + steps[step][1];
   image.addEventListener('error', () => {
     if (image.isConnected) select('#screen-caption').textContent = 'Image unavailable. ' + image.alt;
   });
+  // Keep the same part of the scene in view when comparing two full-size shots.
+  const left = frame.scrollLeft;
+  const top = frame.scrollTop;
   image.src = isArt ? art : shot;
   frame.replaceChildren(image);
+  if (enlarged) frame.scrollTo(left, top);
 }
 
-function setZoom(active) {
+function setZoom(active, x = view === 'art' ? .71 : .5, y = .5) {
   enlarged = active;
   frame.classList.toggle('actual', enlarged);
   zoom.textContent = enlarged ? 'Fit image' : 'Actual size';
-  frame.scrollLeft = (frame.scrollWidth - frame.clientWidth) * (view === 'art' ? .71 : .5);
-  frame.scrollTop = (frame.scrollHeight - frame.clientHeight) / 2;
+  frame.scrollLeft = frame.scrollWidth * x - frame.clientWidth / 2;
+  frame.scrollTop = frame.scrollHeight * y - frame.clientHeight / 2;
 }
+frame.addEventListener('click', (event) => {
+  const image = event.target;
+  if (image.tagName !== 'IMG' || !image.naturalWidth) return;
+  if (enlarged) return setZoom(false);
+  // Account for letterboxing so a tap on the Inspector opens that exact detail.
+  const rect = image.getBoundingClientRect();
+  const scale = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
+  const x = .5 + (event.clientX - rect.left - rect.width / 2) / (image.naturalWidth * scale);
+  const y = .5 + (event.clientY - rect.top - rect.height / 2) / (image.naturalHeight * scale);
+  if (x >= 0 && x <= 1 && y >= 0 && y <= 1) setZoom(true, x, y);
+});
 all('[data-view]').forEach(link => link.addEventListener('click', (event) => {
   if (!dialog.showModal || event.metaKey || event.ctrlKey || event.shiftKey) return;
   event.preventDefault();
@@ -89,6 +121,8 @@ all('[data-view]').forEach(link => link.addEventListener('click', (event) => {
 zoom.addEventListener('click', () => setZoom(!enlarged));
 select('.dismiss').addEventListener('click', () => dialog.close());
 dialog.addEventListener('close', () => {
+  // A queued close event may arrive after the next image has opened.
+  if (dialog.open) return;
   view = null;
   frame.replaceChildren();
 });
@@ -128,7 +162,27 @@ function showStep(current) {
 }
 if (studio) {
   select('.skins').hidden = false;
-  all('[data-step]').forEach(button => button.addEventListener('click', () => showStep(button.dataset.step)));
+  const move = (by) => showStep(order[(order.indexOf(step) + by + order.length) % order.length]);
+  select('.previous').addEventListener('click', () => move(-1));
+  select('.next').addEventListener('click', () => move(1));
+  dialog.addEventListener('keydown', (event) => {
+    if (view !== 'studio' || enlarged || event.altKey || event.metaKey || event.ctrlKey) return;
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    move(event.key === 'ArrowLeft' ? -1 : 1);
+  });
+  all('[data-step]').forEach(button => {
+    button.addEventListener('click', () => showStep(button.dataset.step));
+    button.addEventListener('keydown', (event) => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const delta = {ArrowLeft:-1, ArrowUp:-1, ArrowRight:1, ArrowDown:1}[event.key];
+      if (!delta) return;
+      event.preventDefault();
+      const index = order.indexOf(button.dataset.step);
+      showStep(order[(index + delta + order.length) % order.length]);
+      select('[data-step="' + step + '"]').focus({preventScroll:true});
+    });
+  });
   showStep(step);
 }
 
