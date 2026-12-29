@@ -1,0 +1,186 @@
+namespace parallax
+
+// A draft is a complete v4, v5 or v6 scene. Bind it to BOTH saved inputs by value, so
+// an external replacement never silently receives edits from another base.
+priv const DRAFT_NAME:str=".parallax-draft"
+priv const DRAFT_LIMIT:u64=197888
+priv struct Draft {
+    owned:str=""
+    file:str="" // Where `owned` lies.
+    pending:bool=false
+}
+
+// Every level has a draft of its own, so work on one never hides that on
+// another. A game with one scene keeps the old name and format.
+priv fn draft_name(p:Project) -> str {
+    if p.levels.is_empty() { DRAFT_NAME } else { "$DRAFT_NAME-${std.hash.crc32(p.scene)}" }
+}
+
+priv fn draft_header(p:Project) -> str {
+    draft_base(p,p.original)
+}
+
+priv fn draft_base(p:Project,original:str) -> str {
+    if !p.levels.is_empty() {
+        // A new name or order in the list takes nothing away from a draft.
+        let base=level_base(p.manifest)
+        return "PARALLAX DRAFT 2\n${p.scene.len()} ${base.len()} ${original.len()}\n${p.scene}$base$original"
+    }
+    "PARALLAX DRAFT 1\n${p.manifest.len()} ${original.len()}\n${p.manifest}$original"
+}
+
+priv fn draft_read(p:Project,name:str) -> Option<str> needs { std.sys.Fs } {
+    project_text(p.root,name,DRAFT_LIMIT)
+}
+
+// The caller holds the same project lock used by Save and agent updates.
+// Only retire bytes this session actually wrote or explicitly recovered.
+priv fn draft_forget(mut draft:Draft,p:Project) -> bool needs { std.sys.Fs } {
+    if draft.owned.is_empty() { return true }
+    if (draft_read(p,draft.file) ?? return false)!=draft.owned { return false }
+    std.sys.Fs.remove(std.path.join(p.root,draft.file)) ?? return false
+    draft.owned=""
+    true
+}
+
+priv fn draft_write(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys.Fs } {
+    if p.root.is_empty() || p.mode!=0 || !project_current(p) { return false }
+    if !project_dirty(p,j) { return draft_forget(mut draft,p) }
+    let name=draft_name(p)
+    // The first added level gives the open scene another draft name.
+    if !draft.owned.is_empty() && draft.file!=name && !draft_forget(mut draft,p) { return false }
+    let data=draft_header(p)
+    data.push(encode_project_scene(j.editor.scene,j.settings,p.slots))
+    draft_store(mut draft,p,move data)
+}
+
+// Combine must be able to write a draft based on the new saved scene before
+// putting that scene on the screen. The same ownership checks apply.
+priv fn draft_store(mut draft:Draft,p:Project,move data:str) -> bool needs { std.sys.Fs } {
+    let name=draft_name(p)
+    if data.len()>DRAFT_LIMIT || (!draft.owned.is_empty() && draft.file!=name) { return false }
+    let path=std.path.join(p.root,name)
+    if draft.owned.is_empty() {
+        if (try std.sys.Fs.lstat(path)) is .Ok { return false }
+    } else if (draft_read(p,name) ?? return false)!=draft.owned { return false }
+    if data!=draft.owned {
+        std.sys.Fs.write_atomic(path,data) ?? return false
+        draft.owned=move data
+        draft.file=move name
+    }
+    true
+}
+
+priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { std.sys.Fs } {
+    if p.mode!=0 || project_dirty(p,j) || !project_current(p) { return false }
+    let name=draft_name(p)
+    let data=draft_read(p,name) ?? return false
+    let scene_text=data.strip_prefix(draft_header(p)) ?? return false
+    if scene_text.len()>PROJECT_SCENE_BYTES || !stable_scene(scene_text) { return false }
+    let (scene,settings)=validated_layout(j,scene_text,true,p.slots) ?? return false
+    if scene.next_id<p.saved.scene.next_id || encode_project_scene(scene,settings,p.slots)!=scene_text { return false }
+    remember_scene(mut j)
+    j.settings.exposure=settings.exposure
+    j.settings.sun=settings.sun
+    j.settings.cover=settings.cover
+    apply_edit(mut j,move scene)
+    draft.owned=move data
+    draft.file=move name
+    true
+}
+
+// Draft 1 and 2 already hold the exact input scene alongside unsaved work.
+// Use byte lengths only to locate the old scene, then reconstruct the whole
+// header. Neither a stale binding nor a name inside the draft selects a file.
+priv fn draft_pair(p:Project,data:str) -> Option<(str,str)> {
+    let single=p.levels.is_empty()
+    let magic=if single { "PARALLAX DRAFT 1\n" } else { "PARALLAX DRAFT 2\n" }
+    let body=data.strip_prefix(magic) ?? return .None
+    let end=body.find("\n") ?? return .None
+    if end>64 { return .None }
+    let header=body[0..end].clone()
+    let sizes=header.split(" ")
+    if sizes.len()!=(if single { 2u64 } else { 3u64 }) { return .None }
+    let offset=end+1
+    for i in 0u64..sizes.len()-1 {
+        let size=std.num.parse_u64(sizes[i]) ?? return .None
+        if size>DRAFT_LIMIT { return .None }
+        offset+=size
+    }
+    let count=std.num.parse_u64(sizes[sizes.len()-1]) ?? return .None
+    if count>PROJECT_SCENE_BYTES || offset+count>=body.len() { return .None }
+    let old=std.text.from_utf8_slice(std.bytes.of_str(body)[offset..offset+count]) ?? return .None
+    let mine=data.strip_prefix(draft_base(p,old)) ?? return .None
+    if mine.len()>PROJECT_SCENE_BYTES || !stable_scene(old) || !stable_scene(mine) { return .None }
+    .Some((old.clone(),mine.clone()))
+}
+
+// Explicit recovery after a crash, with the same per-ID conflict rules as
+// live Combine. Preserve the old draft before rebasing. The saved project
+// and the agent's history are never written by this command.
+priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { std.sys.Fs,std.sys.Stdio } {
+    if p.root.is_empty() || p.mode!=0 || project_dirty(p,j) || !draft.owned.is_empty() || draft.pending {
+        return "Reopen the saved scene without local edits."
+    }
+    if p.slots!=j.editor.slots || !stable_scene(p.original) || !project_current(p) { return "Reload the saved scene first." }
+    let name=draft_name(p)
+    let data=draft_read(p,name) ?? return "No readable draft for this level."
+    if data.starts_with(draft_header(p)) { return "Use {recover} for a matching draft." }
+    let (old,mine)=draft_pair(p,data) ?? return "Check the draft, bindings and level. Keep a copy for manual recovery."
+    let (base,b)=validated_layout(j,old,true,p.slots) ?? return "Check the earlier scene in the draft."
+    let (local,l)=validated_layout(j,mine,true,p.slots) ?? return "Check the unsaved scene in the draft."
+    if !valid_game_scene(p.manifest,base) || !valid_game_scene(p.manifest,local) ||
+       encode_project_scene(local,l,p.slots)!=mine { return "Repair the original draft in a separate copy." }
+    let left=EditState { scene:move base,exposure:b.exposure,sun:b.sun,cover:b.cover }
+    let right=EditState { scene:move local,exposure:l.exposure,sun:l.sun,cover:l.cover }
+    let result=edit_state(j)
+    let why=combine_edits(left,right,mut result)
+    if !why.is_empty() {
+        // Live Combine can suggest undo. A fresh session has no undo
+        // history. Retain the conflict itself and point at a safe copy.
+        let cut=why.find(". ") ?? why.len()-1
+        let conflict=why[0..cut+1]
+        return "$conflict Resolve the conflict in a copy of the project and draft."
+    }
+    let view=j.settings.clone()
+    view.exposure=result.exposure
+    view.sun=result.sun
+    view.cover=result.cover
+    let text=encode_project_scene(result.scene,view,p.slots)
+    if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None ||
+        !valid_game_scene(p.manifest,result.scene) { return "These changes would make an invalid scene." }
+    if text==p.original { return "The saved scene already contains these edits." }
+    let updated=draft_header(p)
+    updated.push(text)
+    if updated.len()>DRAFT_LIMIT { return "Combined draft exceeds the size limit." }
+    if !project_current(p) || draft_read(p,name)!=.Some(data.clone()) { return "Files changed again. Reload before recovery." }
+    let backup=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}"
+    if draft_read(p,backup)!=.Some(data.clone()) && !history_write(std.path.join(p.root,backup),data) {
+        return "Cannot back up the earlier draft. Check disk space and permissions."
+    }
+    let next=Draft { owned:move data,file:move name }
+    if !project_current(p) || !draft_store(mut next,p,move updated) { return "Draft or project changed. Check the saved files." }
+    draft=move next
+    remember_scene(mut j)
+    restore_edit(mut j,move result)
+    ""
+}
+
+priv fn sync_draft(mut draft:Draft,p:Project,j:Journey,discard:bool) needs { Desktop,std.sys.Fs } {
+    if !draft.pending && draft.owned.is_empty() && (discard || !project_dirty(p,j)) { return }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 {
+        if !draft.pending { notify_studio("Project busy. Recovery draft update pending.") }
+        draft.pending=true
+        return
+    }
+    defer Desktop.project_unlock(lock)
+    draft.pending=false
+    let ok=if discard { draft_forget(mut draft,p) } else { draft_write(mut draft,p,j) }
+    if !ok {
+        // A stale project already has an on-screen warning. Do not cover
+        // a more specific Save or Combine failure with a generic message.
+        if !discard && !project_current(p) { Desktop.changed(1) }
+        else { notify_studio("Recovery unavailable. Check for a prior draft or external changes.") }
+    }
+}

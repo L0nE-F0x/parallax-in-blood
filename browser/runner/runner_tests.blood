@@ -1,0 +1,109 @@
+namespace runner
+
+priv fn groups() -> [Section; 2] {
+    [Section { count: 1 }, Section { first: 1, count: 1 }]
+}
+
+priv fn straight() -> [Pattern; 2] {
+    let p = Pattern { count: 1 }
+    p.marks[0] = Mark { kind: COIN, source: 41 }
+    let q = p
+    q.marks[0].source = 42
+    [p, q]
+}
+
+test "runner C layout matches the browser adapter" {
+    let sizes = [8112u32, 16, 56, 48, 32, 32]
+    for i in 0u64..sizes.len() {
+        assert stride(i.to_u32()) == sizes[i]
+    }
+}
+
+test "each repetition retains its guide and mirror sign" {
+    let rules = straight()
+    rules[1].count = 2
+    rules[1].guide = 1
+    rules[1].marks[0] = Mark { kind: TRAIN, source: 99 }
+    rules[1].marks[1] = Mark { kind: COIN, lane: 1, source: 42 }
+    let s = State {}
+    assert start(mut s, groups(), rules, 1) == 1
+    assert s.rows[0].source == 41 && s.rows[0].direction == 1
+    assert s.rows[1].source == 42 && s.rows[1].direction == -1 && s.rows[1].lane == -1
+    assert s.rows[2].source == 42 && s.rows[2].direction == 1 && s.rows[2].lane == 1
+}
+
+test "malformed inputs leave the last valid scene intact" {
+    let s = State { rng: 5 }
+    let sections = groups()
+    let rules = straight()
+    rules[0].guide = 1
+    assert start(mut s, sections, rules, 8) == 0
+    rules[0].guide = 0
+    rules[1].gap = 39.0
+    assert start(mut s, sections, rules, 8) == 0
+    rules[1].gap = 40.0
+    rules[1].marks[0].kind = TRAIN
+    assert start(mut s, sections, rules, 8) == 0
+    sections[1].first = 0
+    assert start(mut s, sections, straight(), 8) == 0
+    assert s.rng == 5 && s.entity_count == 0
+}
+
+test "bounded time and double points expire at fixed ticks" {
+    let sections = groups()
+    let rules = straight()
+    let s = State {}
+    let b = State {}
+    assert start(mut s, sections, rules, 12) == 1
+    assert start(mut b, sections, rules, 12) == 1
+    b.double = 1.0
+    step(mut s, sections, rules, -1.0)
+    assert s.tick == 0
+    for i in 0..3 {
+        step(mut s, sections, rules, 300.0)
+        for j in 0..30 { step(mut b, sections, rules, DT) }
+    }
+    assert s.tick == 90 && b.tick == s.tick
+    assert b.coins == s.coins && b.distance == s.distance
+    assert b.score == (2.0*s.points).floor()
+    step(mut b, sections, rules, 0.25)
+    step(mut b, sections, rules, DT)
+    assert b.double == 0.0
+}
+
+test "buffered jump, fast descent and slide" {
+    let s = State {}
+    let sections = groups()
+    let rules = straight()
+    assert start(mut s, sections, rules, 3) == 1
+    input(mut s, JUMP)
+    for i in 0..90 { step(mut s, sections, rules, DT) }
+    input(mut s, JUMP)
+    for i in 0..20 { step(mut s, sections, rules, DT) }
+    assert s.jump > 0.8
+    input(mut s, SLIDE)
+    for i in 0..13 { step(mut s, sections, rules, DT) }
+    assert s.jump == 0.0 && s.slide == 1.0
+}
+
+test "shield blocks one collision and a crash freezes simulation" {
+    let sections = groups()
+    let rules = straight()
+    rules[0].marks[0].kind = SHIELD
+    rules[1].marks[0].kind = GATE
+    let s = State {}
+    assert start(mut s, sections, rules, 91) == 1
+    let blocked = 0u32
+    for i in 0..1000 {
+        step(mut s, sections, rules, DT)
+        for j in 0u64..s.signal_count.to_u64() {
+            if s.signals[j].code == BLOCK { blocked += 1 }
+        }
+        if s.reason != 0 { break }
+    }
+    assert blocked == 1 && s.reason == GATE && s.shield == 0.0
+    let distance = s.distance
+    input(mut s, JUMP)
+    step(mut s, sections, rules, DT)
+    assert s.distance == distance && s.air == 0.0
+}

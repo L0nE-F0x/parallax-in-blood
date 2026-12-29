@@ -1,0 +1,186 @@
+namespace play
+
+// Scenery in squares must stop a body exactly as the same walls in a scene do.
+priv struct LandChance { n:u64 = 1 }
+priv fn LandChance.below(mut d:LandChance,most:i32) -> i32 {
+    d.n=(d.n*48271+11)%2147483647
+    (d.n/7%most.to_u64()).to_i32()
+}
+
+/// Two squares side by side that meet at x=64, so the start lies near an edge.
+priv fn land_with(blocks:Vec<Block>) -> Land {
+    let land=Land {}
+    for rz in -1i32..2 { for rx in -1i32..2 { fill(mut land,rx,rz,blocks) } }
+    land
+}
+
+priv fn mine(rx:i32,rz:i32,b:Block) -> bool { square_at(b.x)-32==rx && square_at(b.z)-32==rz }
+
+priv fn fill(mut land:Land,rx:i32,rz:i32,blocks:Vec<Block>) {
+    let own=[b for b in blocks if mine(rx,rz,b)]
+    let (x0,z0,x1,z1)=(1000.0f64,1000.0f64,-1000.0f64,-1000.0f64)
+    for b in own {
+        x0=smaller(x0,b.x-b.reach); x1=larger(x1,b.x+b.reach)
+        z0=smaller(z0,b.z-b.reach); z1=larger(z1,b.z+b.reach)
+    }
+    if own.is_empty() { return }
+    let n=land.announce(rx,rz,x0,z0,x1,z1)
+    land.put(n,move own)
+}
+
+/// Actors first and then walls, crowded around (62, 0). `walls` of them.
+priv fn land_yard(seed:u64,walls:i32) -> Doc {
+    let dice=LandChance { n:seed }
+    let d=world_of(0)
+    d.items[0].x=62
+    d.settings[1]=[30i32,55,200,500][dice.below(4).to_u64()]
+    d.settings[6]=[0i32,20,40][dice.below(3).to_u64()]
+    d.settings[21]=0
+    d.settings[22]=0
+    d.settings[14]=99
+    let shot=add(mut d,SHOT,60,60,3,1)
+    put(mut d,shot,11,TEMPLATE)
+    d.settings[8]=BY_SHOT
+    d.settings[9]=shot
+    for motion in [CHASE,FOLLOW,FOLLOW,WANDER,FLEE] {
+        let foe=add(mut d,ENEMY,50+dice.below(25),dice.below(25)-12,1,1+dice.below(2))
+        put(mut d,foe,2,motion)
+        put(mut d,foe,6,300)
+        put(mut d,foe,10,50)
+    }
+    for _ in 0i32..3 { let _=add(mut d,CRATE,55+dice.below(15),dice.below(15)-7,0,1) }
+    for _ in 0i32..walls {
+        let wall=add(mut d,WALL,47+dice.below(31),dice.below(31)-15,[0i32,0,2,3][dice.below(4).to_u64()],1+dice.below(3))
+        put(mut d,wall,13,[0i32,0,0,3,12,25][dice.below(6).to_u64()])
+        d.items[(wall-1).to_u64()].yaw=[0i32,0,90,37,200][dice.below(5).to_u64()]
+        if dice.below(4)==0 { put(mut d,wall,4,5+dice.below(15)) }
+    }
+    d
+}
+
+/// The same yard, with its walls as scenery.
+priv fn bare(d:Doc,walls:i32) -> (State,Land) {
+    let full=begin(d)
+    let first=d.items.len()-walls.to_u64()
+    let land=land_with([block_of(full,i) for i in first..d.items.len()])
+    let rest=d.clone()
+    rest.items.truncate(first)
+    rest.components.truncate(first)
+    (begin(rest),move land)
+}
+
+priv fn any_hand(mut dice:LandChance) -> (i32,i32,u32) { (dice.below(201)-100,dice.below(201)-100,dice.below(8).to_u32()) }
+
+test "walls in a scene and the same walls as scenery give the same game" {
+    let stood=0i32
+    let shots=0i32
+    let pushed=0i32
+    for seed in 1u64..41 {
+        let d=land_yard(seed*977,30)
+        let a=begin(d)
+        let (b,land)=bare(d,30)
+        let dice=LandChance { n:seed }
+        let hand=(0i32,0i32,0u32)
+        for t in 0i32..900 {
+            if t%23==0 { hand=any_hand(mut dice) }
+            assert step(mut a,hand.0,hand.1,hand.2)
+            std.r#test.assert_eq("seed $seed tick $t",step_in(mut b,hand.0,hand.1,hand.2,mut land),1)
+            for i in 0u64..b.base.to_u64() {
+                let p=a.objects[i]
+                let q=b.objects[i]
+                std.r#test.assert_eq("seed $seed tick $t thing $i","${q.x} ${q.y} ${q.z} ${q.yaw} ${b.live[i]}","${p.x} ${p.y} ${p.z} ${p.yaw} ${a.live[i]}")
+                if a.role[i]==CRATE && (p.x!=a.home_x[i] || p.z!=a.home_z[i]) { pushed+=1 }
+            }
+            assert a.event_count==b.event_count && a.grounded==b.grounded && a.health==b.health
+            if b.support==LAND { stood+=1 }
+            for e in 0u64..b.event_count.to_u64() { if b.events[e].code==E_SPARK { shots+=1 } }
+        }
+    }
+    // The yards really use what they compare.
+    std.r#test.assert_eq("stood $stood shots $shots pushed $pushed",stood>500 && shots>50 && pushed>500,true)
+}
+
+test "a missing square holds the whole game and changes nothing" {
+    let waits=0i32
+    for seed in 1u64..13 {
+        let d=land_yard(seed*31,30)
+        let first=d.items.len()-30
+        let full=begin(d)
+        let blocks=[block_of(full,i) for i in first..d.items.len()]
+        let (whole,land)=bare(d,30)
+        let slow=whole.clone()
+        // Announced like the others, but everything has to be asked for.
+        let bits=land_with(blocks)
+        let n=bits.squares.len()
+        for i in 0u64..n { bits.drop(i) }
+        let dice=LandChance { n:seed }
+        for t in 0i32..600 {
+            let hand=(dice.below(201)-100,dice.below(201)-100,dice.below(8).to_u32())
+            assert step_in(mut whole,hand.0,hand.1,hand.2,mut land)==1
+            for tries in 0i32..5 {
+                let was=digest(slow)
+                let code=step_in(mut slow,hand.0,hand.1,hand.2,mut bits)
+                if code==1 { break }
+                waits+=1
+                assert code==WAIT && digest(slow)==was
+                let missing=bits.wanted()
+                assert !missing.is_empty() && bits.wanted().is_empty()
+                for m in missing {
+                    let own=[b for b in blocks if b.x>=bits.squares[m].corner_x && b.x<bits.squares[m].corner_x+SQUARE &&
+                                                  b.z>=bits.squares[m].corner_z && b.z<bits.squares[m].corner_z+SQUARE]
+                    bits.put(m,move own)
+                }
+            } else { assert false }
+            std.r#test.assert_eq("seed $seed tick $t",digest(slow),digest(whole))
+            // Memory is short: everything has to go again and again.
+            if t%50==49 { for i in 0u64..n { bits.drop(i) } }
+        }
+    }
+    assert waits>100
+}
+
+test "a lookup finds every block near a box once, also over the edge of a square" {
+    let dice=LandChance { n:5 }
+    let blocks:Vec<Block> = []
+    for i in 0u32..400 {
+        let h=0.2+dice.below(if i%20==0 { 300 } else { 40 }).to_f64()*0.1
+        blocks.push(Block { x:dice.below(3000).to_f64()*0.1-150.0,z:dice.below(3000).to_f64()*0.1-150.0,half_x:h,half_z:h,reach:h,tall:1.0,id:i+1,round:true })
+    }
+    let land=land_with(blocks)
+    for _ in 0i32..600 {
+        let x=dice.below(5000).to_f64()*0.1-250.0
+        let z=dice.below(5000).to_f64()*0.1-250.0
+        let w=dice.below(300).to_f64()*0.1
+        let found=blocks_in(land,x,z,x+w,z+w)
+        let ids:Set<u32> = []
+        for b in found { assert ids.insert(b.id) }
+        for b in blocks {
+            let near=b.x-b.reach<=x+w && b.x+b.reach>=x && b.z-b.reach<=z+w && b.z+b.reach>=z
+            std.r#test.assert_eq("box $x $z $w block ${b.id}",ids.contains(b.id),near)
+        }
+    }
+    assert blocks_in(Land {},0.0,0.0,9.0,9.0).is_empty()
+}
+
+test "a game that starts, returns or is saved on scenery goes on" {
+    let d=world_of(0)
+    d.settings[16]=3
+    d.settings[41]=1            // touching the ground is a fall
+    d.settings[21]=0
+    d.settings[22]=0
+    let land=land_with([Block { half_x:3.0,half_z:3.0,reach:4.3,tall:2.0 }])
+    let s=begin(d)
+    // The start put the player on the ground, inside the block.
+    for _ in 0i32..60 { assert step_in(mut s,0,0,0,mut land)==1 }
+    assert s.objects[0].y==2.0 && s.support==LAND && s.grounded==1 && s.deaths==0
+    let bytes=encode(d,SHAPES) ?? []
+    let back=State {}
+    assert load(mut back,dump(s),bytes) && digest(back)==digest(s)
+    for _ in 0i32..60 { assert step_in(mut s,30,0,0,mut land)==1 && step_in(mut back,30,0,0,mut land)==1 }
+    assert digest(back)==digest(s) && s.support==LAND
+    // Off the edge onto the ground: that costs a life and leads back onto the block.
+    for _ in 0i32..600 { if s.deaths==0 { assert step_in(mut s,100,0,0,mut land)==1 } }
+    assert s.deaths==1
+    for _ in 0i32..240 { assert step_in(mut s,0,0,0,mut land)==1 }
+    assert s.objects[0].y==2.0 && s.support==LAND && s.deaths==1
+}

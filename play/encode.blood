@@ -1,0 +1,90 @@
+namespace play
+
+// The payload in PLAY.md section 7. This is the only input the runtime takes.
+priv const HEADER:u64 = 54
+priv const MAX_EXTENT:i32 = 20000000
+
+/// Scene and model half extents (x, z per slot, 1/10000 of a 1 m tall model)
+/// to payload bytes. .None when check would report a fault that stops the
+/// game from starting, or when a used slot has no extents.
+pub fn encode(doc:Doc,extents:[i32]) -> Option<Vec<u8>> { encode_in(doc,extents,[0u8;32]) }
+
+priv fn fits_models(doc:Doc,extents:[i32]) -> bool {
+    if extents.len()%2!=0 || extents.len()>MAX_SLOTS*2 || !faults(doc).is_empty() { return false }
+    for n in extents { if n<0 || n>MAX_EXTENT { return false } }
+    for p in doc.items { if p.slot.to_u64()*2>=extents.len() { return false } }
+    true
+}
+
+/// The same for a game inside a large world. `world` is the SHA-256 of its
+/// index, or zeros without one. Saves and replays compare the payload, so they
+/// refuse a world that has changed.
+pub fn encode_in(doc:Doc,extents:[i32],world:[u8;32]) -> Option<Vec<u8>> {
+    if !fits_models(doc,extents) || scenery_target(doc,world).is_some() { return .None }
+    let b=std.bytes.Bytes.with_capacity(16384)
+    let inside=world!=[0u8;32]
+    for n in [MAGIC,if inside { 2u32 } else { 1u32 },doc.items.len().to_u32(),doc.components.len().to_u32(),
+        doc.rules.len().to_u32(),(extents.len()/2).to_u32()] { b.push_u32_le(n) }
+    for n in doc.settings { b.push_u32_le(n.to_u32()) }
+    for n in extents { b.push_u32_le(n.to_u32()) }
+    for p in doc.items { for n in [p.x,p.z,p.height,p.yaw,p.slot,p.id] { b.push_u32_le(n.to_u32()) } }
+    for c in doc.components { for n in c { b.push_u32_le(n.to_u32()) } }
+    for r in doc.rules { for n in r { b.push_u32_le(n.to_u32()) } }
+    if inside { b.push_bytes(world) }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn word(d:[u8],i:u64) -> i32 { std.bytes.load_u32_le(d,i*4).to_i32() }
+
+priv const WORLD_WORDS:u64 = 8
+
+/// The SHA-256 of the world index that this payload needs. Zeros for a game
+/// that is only a scene.
+pub fn world_hash(payload:[u8]) -> [u8;32] {
+    let out=[0u8;32]
+    if payload.len()<(HEADER+WORLD_WORDS)*4 || word(payload,1)!=2 { return out }
+    for i in 0u64..32 { out[i]=payload[payload.len()-32+i] }
+    out
+}
+
+/// The exact inverse. Nothing from outside is trusted: sizes come first, then
+/// the same faults that encode refuses.
+priv fn unpack(d:[u8]) -> Option<(Doc,Vec<i32>)> {
+    if d.len()<HEADER*4 || d.len()>65536 || d.len()%4!=0 { return .None }
+    if std.bytes.load_u32_le(d,0)!=MAGIC || !within(word(d,1),1,2) { return .None }
+    let inside=word(d,1)==2
+    let n=[word(d,2),word(d,3),word(d,4),word(d,5)]
+    if !within(n[0],1,128) || !within(n[1],0,128) || !within(n[2],0,64) || !within(n[3],1,24) { return .None }
+    let size=HEADER+n[3].to_u64()*2+n[0].to_u64()*6+n[1].to_u64()*COLUMNS+n[2].to_u64()*RULE_COLUMNS
+    if d.len()!=(size+(if inside { WORLD_WORDS } else { 0 }))*4 || (inside && world_hash(d)==[0u8;32]) { return .None }
+    let doc=Doc {}
+    for i in 0u64..SETTINGS { doc.settings[i]=word(d,6+i) }
+    let at=HEADER
+    let extents:Vec<i32> = []
+    for _ in 0i32..n[3]*2 {
+        let half=word(d,at)
+        if half<0 || half>MAX_EXTENT { return .None }
+        extents.push(half)
+        at+=1
+    }
+    for _ in 0i32..n[0] {
+        let p=Item { x:word(d,at),z:word(d,at+1),height:word(d,at+2),yaw:word(d,at+3),slot:word(d,at+4),id:word(d,at+5) }
+        if p.slot<0 || p.slot>=n[3] { return .None }
+        doc.items.push(p)
+        at+=6
+    }
+    for _ in 0i32..n[1] {
+        let row=[0i32;15]
+        for k in 0u64..COLUMNS { row[k]=word(d,at+k) }
+        doc.components.push(row)
+        at+=COLUMNS
+    }
+    for _ in 0i32..n[2] {
+        let row=[0i32;7]
+        for k in 0u64..RULE_COLUMNS { row[k]=word(d,at+k) }
+        doc.rules.push(row)
+        at+=RULE_COLUMNS
+    }
+    if !faults(doc).is_empty() || (!inside && scenery_target(doc,[0u8;32]).is_some()) { return .None }
+    .Some((move doc,move extents))
+}

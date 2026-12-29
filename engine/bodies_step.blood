@@ -1,0 +1,307 @@
+namespace engine
+
+// Per-axis inverse response to a unit impulse along e. Contact normal
+// points from the lower-ID body A toward B. A receives the negative impulse.
+@derive(Copy)
+priv struct BodyRow {
+    e:[f64;3]
+    a:[f64;3]
+    b:[f64;3]
+    mass:f64
+}
+
+priv fn body_row(a:BodyFrame,b:BodyFrame,r:[f64;3],s:[f64;3],e:[f64;3]) -> BodyRow {
+    let arm=bx(r,e)
+    let leg=bx(s,e)
+    let wa=angular_delta(a,arm)
+    let wb=angular_delta(b,leg)
+    let inverse=a.inv_mass+b.inv_mass+bd(arm,wa)+bd(leg,wb)
+    BodyRow { e,a:wa,b:wb,mass:1.0/inverse }
+}
+
+priv struct BodyPoint {
+    i:u64
+    j:u64
+    a:f64
+    b:f64
+    r:[f64;3]
+    s:[f64;3]
+    normal:BodyRow
+    u:BodyRow
+    v:BodyRow
+    friction:f64
+    target:f64
+    push:f64 = 0.0
+    x:f64 = 0.0
+    y:f64 = 0.0
+}
+
+@inline
+priv fn relative_speed(a:BoxBody,b:BoxBody,r:[f64;3],s:[f64;3]) -> [f64;3] {
+    sub3(plus3(b.velocity,bx(b.spin,s),1.0),plus3(a.velocity,bx(a.spin,r),1.0))
+}
+
+priv fn joint_row(a:BodyFrame,b:BodyFrame,r:[f64;3],s:[f64;3],e:[f64;3],drives:[PinDrive],i:u64,j:u64) -> BodyRow {
+    if !drives.is_empty() && (drives[i].inverse!=0.0 || drives[j].inverse!=0.0) {
+        return pin_row(a,b,r,s,e,drives[i],drives[j])
+    }
+    body_row(a,b,r,s,e)
+}
+
+priv fn box_constraints(mut w:BoxWorld,h:f64,mut points:Vec<BodyPoint>,drives:[PinDrive]) {
+    let frames=[BodyFrame {};16]
+    let travel=[0.0f64;16]
+    for i in 0u64..w.used {
+        let b=w.boxes[i]
+        frames[i]=body_frame(b)
+        let angular=bd(b.spin,b.spin).sqrt()*bd(b.size,b.size).sqrt()*0.5
+        travel[i]=h*(bd(b.velocity,b.velocity).sqrt()+angular)
+    }
+    for i in 0u64..w.used {
+        let a=w.boxes[i]
+        let fa=frames[i]
+        for j in i+1..w.used {
+            let b=w.boxes[j]
+            if a.kg==0.0 && b.kg==0.0 { continue }
+            let fb=frames[j]
+            let margin=travel[i]+travel[j]+0.0001
+            let d=sub3(b.center,a.center)
+            let hit=box_axis(fa,fb,d,margin) ?? continue
+            let n=hit.normal
+            let patch=box_patch(fa,fb,a.center,b.center,hit,margin)
+            let edge=if n[0].abs()<0.7 { [1.0f64,0.0,0.0] } else { [0.0f64,1.0,0.0] }
+            let t=bx(n,edge)
+            let u=scale3(t,1.0/bd(t,t).sqrt())
+            let v=bx(n,u)
+            for k in 0u64..patch.count {
+                let r=sub3(patch.points[k],a.center)
+                let s=sub3(patch.points[k],b.center)
+                let gap=patch.gaps[k]
+                w.penetration=std.num.max(w.penetration,-gap)
+                // A positive gap permits just enough closing speed to
+                // reach the surface this substep. Correct overlap gently.
+                let speed=bd(n,relative_speed(a,b,r,s))
+                let target=if gap>=0.0 { -gap/h } else {
+                    std.num.clamp((-gap-0.00005)*0.2/h,0.0,3.0)
+                }
+                if speed< -0.6 && gap+h*speed<=0.0 && (a.bounce>0.0 || b.bounce>0.0) {
+                    target=std.num.max(target,-speed*std.num.max(a.bounce,b.bounce))
+                }
+                points.push(BodyPoint { i,j,a:fa.inv_mass,b:fb.inv_mass,r,s,
+                    normal:joint_row(fa,fb,r,s,n,drives,i,j),u:joint_row(fa,fb,r,s,u,drives,i,j),v:joint_row(fa,fb,r,s,v,drives,i,j),
+                    friction:(a.friction*b.friction).sqrt(),target })
+            }
+        }
+    }
+}
+
+@inline
+priv fn apply_row(mut boxes:[BoxBody],i:u64,j:u64,ma:f64,mb:f64,row:BodyRow,delta:f64,drives:[PinDrive]) {
+    if delta==0.0 { return }
+    if ma>0.0 {
+        if !drives.is_empty() && drives[i].inverse!=0.0 {
+            boxes[i].velocity=plus3(boxes[i].velocity,bx(row.a,drives[i].arm),-delta)
+        } else { boxes[i].velocity=plus3(boxes[i].velocity,row.e,-delta*ma) }
+        boxes[i].spin=plus3(boxes[i].spin,row.a,-delta)
+    }
+    if mb>0.0 {
+        if !drives.is_empty() && drives[j].inverse!=0.0 {
+            boxes[j].velocity=plus3(boxes[j].velocity,bx(row.b,drives[j].arm),delta)
+        } else { boxes[j].velocity=plus3(boxes[j].velocity,row.e,delta*mb) }
+        boxes[j].spin=plus3(boxes[j].spin,row.b,delta)
+    }
+}
+
+// Accumulate unilateral impulses over the solver passes. Both tangent
+// components share one Coulomb disk instead of independent scalar limits.
+priv fn solve_body_point(mut boxes:[BoxBody],mut p:BodyPoint,drives:[PinDrive]) -> f64 {
+    let before=relative_speed(boxes[p.i],boxes[p.j],p.r,p.s)
+    let normal=std.num.max(0.0,p.push+(p.target-bd(before,p.normal.e))*p.normal.mass)
+    let change=normal-p.push
+    if normal==0.0 && change==0.0 { return 0.0 }
+    p.push=normal
+    apply_row(mut boxes,p.i,p.j,p.a,p.b,p.normal,change,drives)
+    if p.friction==0.0 { return change.abs() }
+    let slide=relative_speed(boxes[p.i],boxes[p.j],p.r,p.s)
+    let x=p.x-bd(slide,p.u.e)*p.u.mass
+    let y=p.y-bd(slide,p.v.e)*p.v.mass
+    let limit=normal*p.friction
+    let square=x*x+y*y
+    if square>limit*limit {
+        let scale=limit/square.sqrt()
+        x*=scale
+        y*=scale
+    }
+    apply_row(mut boxes,p.i,p.j,p.a,p.b,p.u,x-p.x,drives)
+    apply_row(mut boxes,p.i,p.j,p.a,p.b,p.v,y-p.y,drives)
+    let amount=change.abs()+(x-p.x).abs()+(y-p.y).abs()
+    p.x=x
+    p.y=y
+    amount
+}
+
+priv fn box_advance(mut b:BoxBody,h:f64) {
+    b.center=plus3(b.center,b.velocity,h)
+    // World-space spin multiplies the old quaternion on the left.
+    let v=scale3(b.spin,0.5*h)
+    let q=b.rotation
+    let xyz=[q[0],q[1],q[2]]
+    let next=plus3(plus3(xyz,v,q[3]),bx(v,xyz),1.0)
+    let scalar=q[3]-bd(v,xyz)
+    let k=1.0/(bd(next,next)+scalar*scalar).sqrt()
+    b.rotation=[next[0]*k,next[1]*k,next[2]*k,scalar*k]
+}
+
+/// The first contact in simulation order carrying normal impulse. The IDs
+/// are in ascending order. Normal points from a to b. Tick zero means none.
+/// A resting load can generate contacts each tick until the world sleeps.
+@derive(Copy)
+@repr(C)
+pub struct BoxContact {
+    pub tick:u32 = 0
+    pub a:u32 = 0
+    pub b:u32 = 0
+    pub point:[f64;3] = [0.0;3]
+    pub normal:[f64;3] = [0.0;3]
+    pub impulse:f64 = 0.0  // N·s
+}
+
+priv fn box_contacts(mut w:BoxWorld,h:f64,mut points:Vec<BodyPoint>,drives:[PinDrive]) {
+    points.clear()
+    box_constraints(mut w,h,mut points,drives)
+    if !points.is_empty() {
+        for pass in 0u64..96 {
+            let change=0.0f64
+            for k in 0u64..points.len() {
+                let index=if pass%2==0 { k } else { points.len()-1-k }
+                change=std.num.max(change,solve_body_point(mut w.boxes,mut points[index],drives))
+            }
+            if change<1e-11 { break }
+        }
+    }
+}
+
+priv fn box_run(mut w:BoxWorld,gravity:[f64;3],mut first:BoxContact,mut paths:[BoxSweep]) fails { BodyError } {
+    let none=[Bearing {};1]
+    box_run_pins(mut w,gravity,mut first,mut paths,mut none[0..0],[0u32;2])?
+}
+
+priv fn box_run_pins(mut w:BoxWorld,gravity:[f64;3],mut first:BoxContact,mut paths:[BoxSweep],mut pins:[Bearing],pair:[u32;2]) fails { BodyError } {
+    if w.tick==4294967295 { fail BodyError { why:"Box tick counter is full." } }
+    if !(bd(gravity,gravity)<=10000.0) { fail BodyError { why:"Use gravity up to 100 m/s²." } }
+    if !paths.is_empty() {
+        for i in 0u64..w.used { paths[i]=box_bound(w.boxes[i]) }
+    }
+    w.tick+=1
+    w.steps=0
+    if w.quiet==BOX_QUIET && gravity==w.gravity { return }
+    if gravity!=w.gravity { w.quiet=0 }
+    for i in 0u64..pins.len() {
+        if pins[i].broke==0 { pins[i].reaction=[0.0;3] }
+    }
+    w.gravity=gravity
+    w.penetration=0.0
+    let thin=64.0f64
+    for i in 0u64..w.used {
+        for size in w.boxes[i].size { thin=std.num.min(thin,size) }
+    }
+    // Reserve tighter travel for bearing loads, a released lever can
+    // exchange momentum with both a box and a fixed stop in one tick.
+    let travel=if pins.is_empty() { thin*0.5 } else { thin*0.125 }
+    let points:Vec<BodyPoint> = Vec.with_capacity(32)
+    let remaining=1.0f64/120.0
+    while remaining>1e-14 {
+        if w.steps>=64 { fail BodyError { why:"Motion needs over 64 substeps. Slow the box or use thicker shapes." } }
+        w.steps+=1
+        let h=remaining
+        for i in 0u64..w.used {
+            let b=w.boxes[i]
+            if b.kg==0.0 { continue }
+            let spin=bd(b.spin,b.spin).sqrt()
+            let speed=bd(b.velocity,b.velocity).sqrt()+0.5*bd(b.size,b.size).sqrt()*spin
+            h=std.num.min(h,travel/(speed+1.0))
+        }
+        for i in 0u64..w.used {
+            if w.boxes[i].kg>0.0 { w.boxes[i].velocity=plus3(w.boxes[i].velocity,gravity,h) }
+        }
+        if pins.is_empty() {
+            let none=[PinDrive {};1]
+            box_contacts(mut w,h,mut points,none[0..0])
+        } else { pin_contacts(mut w,h,mut points,mut pins) }
+        w.contacts=0
+        for point in points {
+            if point.push<=1e-10 { continue }
+            w.contacts+=1
+            if first.tick==0 && (pair[0]==0 ||
+               (w.boxes[point.i].id==pair[0] && w.boxes[point.j].id==pair[1])) {
+                let a=w.boxes[point.i]
+                first=BoxContact { tick:w.tick,a:a.id,b:w.boxes[point.j].id,point:plus3(a.center,point.r,1.0),
+                    normal:point.normal.e,impulse:point.push }
+            }
+        }
+        for i in 0u64..w.used {
+            if w.boxes[i].kg==0.0 { continue }
+            let before=w.boxes[i]
+            let hinged=false
+            let lever=0.0f64
+            let correction=0.0f64
+            for j in pins {
+                if j.slot==i && j.broke==0 {
+                    if !paths.is_empty() {
+                        lever=bd(j.arm,j.arm).sqrt()
+                        let old=plus3(j.pin.pivot,pin_world(body_frame(before),j.arm),1.0)
+                        let d=sub3(old,before.center)
+                        correction=bd(d,d).sqrt()
+                    }
+                    pin_advance(mut w.boxes[i],j,h)
+                    hinged=true
+                    break
+                }
+            }
+            if !hinged { box_advance(mut w.boxes[i],h) }
+            body_check(w.boxes[i])?
+            if !paths.is_empty() { box_extend(mut paths[i],before,w.boxes[i],h,lever,correction) }
+        }
+        remaining-=h
+    }
+    let rest=w.penetration<0.001
+    let carried=[false;16]
+    for j in pins { if j.broke==0 { carried[j.slot]=true } }
+    for point in points {
+        if point.push>1e-10 { carried[point.i]=true; carried[point.j]=true }
+    }
+    for i in 0u64..w.used {
+        let b=w.boxes[i]
+        let speed=bd(b.velocity,b.velocity)
+        let spin=bd(b.spin,b.spin)
+        if speed>0.000036 || spin>0.000036 || (!carried[i] && (speed>0.0 || spin>0.0)) { rest=false }
+    }
+    w.quiet=if rest { w.quiet+1 } else { 0 }
+    if w.quiet==BOX_QUIET {
+        for i in 0u64..w.used {
+            w.boxes[i].velocity=[0.0;3]
+            w.boxes[i].spin=[0.0;3]
+        }
+    }
+}
+
+priv fn copy_boxes(w:BoxWorld) -> BoxWorld {
+    BoxWorld { used:w.used,boxes:w.boxes,tick:w.tick,quiet:w.quiet,
+        gravity:w.gravity,contacts:w.contacts,steps:w.steps,penetration:w.penetration }
+}
+
+/// Advance exactly 1/120 s, with adaptive internal substeps. If an input
+/// or work limit is exceeded even mid-tick, leave the old state intact.
+pub fn box_step(mut w:BoxWorld,gravity:[f64;3]) fails { BodyError } {
+    let _=box_step_contact(mut w,gravity)?
+}
+
+/// As box_step, also reporting the first contact across all substeps.
+pub fn box_step_contact(mut w:BoxWorld,gravity:[f64;3]) -> BoxContact fails { BodyError } {
+    let next=copy_boxes(w)
+    let first=BoxContact {}
+    let none=[BoxSweep {};1]
+    box_run(mut next,gravity,mut first,mut none[0..0])?
+    w=move next
+    first
+}

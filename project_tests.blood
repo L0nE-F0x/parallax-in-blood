@@ -1,0 +1,1268 @@
+namespace parallax
+
+priv const TEST_PROJECT: str = """
+{
+  "schema": 1,
+  "project": "north_coast",
+  "engine_version": "0.1.0",
+  "blood_toolchain": "0.0.26",
+  "scene": "level.pxs",
+  "model": "models/Beacon A.glb",
+  "second": "models/B.glb",
+  "extensions": {"model": "untouched","sequence":[1,2,3]}
+}
+"""
+
+priv fn project_fixture() -> Journey {
+    start_journey(Options { scene:COAST, edit:true, traffic:12 },Vec.filled(surface.SIDE*surface.SIDE,2.0f32))
+}
+
+test "manifest pins the SDK and compiler, preserves extensions, rejects ambiguous or escaping paths" {
+    let .Some(p)=parse_project(TEST_PROJECT) else { assert false; return }
+    assert p.name=="north_coast" && p.scene=="level.pxs" && p.model=="models/Beacon A.glb"
+    let .Some(next)=with_model(TEST_PROJECT,0,"models/Station A.glb") else { assert false; return }
+    assert next.contains("\"untouched\"") && next.contains("[1,2,3]")
+    let .Some(q)=parse_project(next) else { assert false; return }
+    assert q.model=="models/Station A.glb" && q.second==p.second
+    let .Some(old)=parse_project(TEST_PROJECT.replace("0.0.26","0.0.24")) else { assert false; return }
+    assert old.name==p.name && old.manifest.contains("0.0.24")
+    let .Some(prior)=parse_project(TEST_PROJECT.replace("0.0.26","0.0.25")) else { assert false; return }
+    assert prior.name==p.name && prior.manifest.contains("0.0.25")
+    for invalid in ["", "[]", "$TEST_PROJECT {}", TEST_PROJECT.replace("0.0.26","0.0.27"), TEST_PROJECT.replace("0.0.26","0.0.23"),
+                    TEST_PROJECT.replace("0.1.0","0.2.0"), TEST_PROJECT.replace("second","model"),
+                    TEST_PROJECT.replace("level.pxs","bad.glb"),TEST_PROJECT.replace("B.glb","sub/../B.glb")] {
+        assert parse_project(invalid) is .None
+    }
+    for file in ["", "/abs.glb", "C:/foreign.glb", "a\\b.glb", "../a.glb", "x/./a.glb",
+                 "x//a.glb", "a\nb.glb", "x./a.glb", "x /a.glb", "hidden.glb:stream"] {
+        assert !relative_file(file,".glb")
+    }
+}
+
+priv fn all_assets(count:i32) -> str {
+    let text=TEST_PROJECT.replace("\"extensions\"","\"world\":\"rime\", \"look\":\"cinematic\", \"asset_notes\":false, \"extensions\"")
+    for slot in 2i32..count {
+        text=with_model(text,slot,"models/$slot.glb") ?? return ""
+    }
+    text
+}
+
+test "model slots append contiguously, preserve extension fields and reject invalid extra keys" {
+    let full=all_assets(MAX_SLOTS)
+    let .Some(p)=parse_project(full) else { assert false; return }
+    assert p.slots==24 && project_asset_path(p,0)==p.model && project_asset_path(p,1)==p.second
+    assert project_asset_path(p,-1)=="" && project_asset_path(p,24)==""
+    for slot in 2i32..MAX_SLOTS { assert project_asset_path(p,slot)=="models/$slot.glb" }
+    let .Some(updated)=with_model(full,23,"models/last.glb") else { assert false; return }
+    let .Some(q)=parse_project(updated) else { assert false; return }
+    assert q.slots==24 && project_asset_path(q,23)=="models/last.glb" && project_asset_path(q,22)=="models/22.glb"
+    assert updated.contains("\"world\": \"rime\"") && updated.contains("\"look\": \"cinematic\"")
+    assert updated.contains("\"asset_notes\": false") && updated.contains("[1,2,3]")
+    assert with_model(full,24,"models/24.glb") is .None
+    for bad in [full.replace("asset2\"","missing\""),full.replace("asset23","asset0"),
+                full.replace("asset23","asset1"),full.replace("asset23","asset24"),
+                full.replace("asset23","asset023"),full.replace("asset23","asset22"),
+                full.replace("asset7\"","asset07\""),full.replace("asset23","asset99999999999999999999"),
+                full.replace("models/7.glb","../other.glb"),full.replace("\"models/7.glb\"","42")] {
+        assert parse_project(bad) is .None
+    }
+}
+
+test "a project for a large world has up to 512 models and a scene uses the first 24" {
+    let text=all_assets(MAX_SLOTS)
+    let more=""
+    for slot in 24i32..512 { more.push("\"asset$slot\": \"models/$slot.glb\", ") }
+    let full=text.replace("\"asset_notes\"","$more\"asset_notes\"")
+    let .Some(p)=parse_project(full) else { assert false; return }
+    let all=project_models(p)
+    assert p.slots==24 && project_asset_path(p,24)=="" && all.len()==512 && all[0]==p.model && all[24]=="models/24.glb" && all[511]=="models/511.glb"
+    assert with_model(full,24,"models/other.glb") is .None
+    assert parse_project(full.replace("asset511","asset512")) is .None
+    assert parse_project(full.replace("asset30\"","asset600\"")) is .None
+    assert parse_project(full.replace("\"asset30\": \"models/30.glb\", ","")) is .None
+    let .Some(few)=parse_project(all_assets(8)) else { assert false; return }
+    assert few.slots==8 && project_models(few).len()==8
+}
+
+test "IDs survive switching assets, deleting peers, branching after undo, play and file migration" {
+    let .Some(p)=parse_project(all_assets(8)) else { assert false; return }
+    let j=project_fixture()
+    assert install_layout(mut j,"PARALLAX 2\n0 3 8\n-218 1202 30 0 0\n-185 1252 12 105 1\n",true)
+    project_begin(mut p,mut j)
+    assert j.editor.scene.items[0].id==1 && j.editor.scene.items[1].id==2 && j.editor.scene.next_id==3
+    assert project_asset(mut j,7) && !project_asset(mut j,8) && !project_add(mut j,8)
+    assert j.editor.scene.items[0].id==1 && j.editor.scene.items[0].slot==7
+    assert command(mut j,'t') && j.editor.scene.items[0].slot==0 && !project_dirty(p,j)
+    assert command(mut j,'x') && j.editor.scene.items[0].id==2
+    assert command(mut j,'n') && j.editor.scene.items[1].id==3
+    assert command(mut j,'x') && command(mut j,'z') && j.editor.scene.items[1].id==3
+    assert command(mut j,142) && project_add(mut j,7) && j.editor.scene.items[1].id==4
+    assert command(mut j,'z') && project_add(mut j,7) && j.editor.scene.items[1].id==5
+    assert j.editor.redo.is_empty() && j.editor.scene.next_id==6
+    assert command(mut j,241) && command(mut j,243)
+    assert j.editor.scene.roughness[7]==0 && j.editor.scene.metallic[7]==0
+    let text=encode_project_scene(j.editor.scene,j.settings,8)
+    assert project_play(mut p,mut j) && project_stop(mut p,mut j) && j.editor.slots==8
+    assert install_layout(mut j,text,true) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    project_begin(mut p,mut j)
+    assert command(mut j,9) && !project_dirty(p,j)
+    assert command(mut j,241) && project_dirty(p,j) && command(mut j,'z') && !project_dirty(p,j)
+}
+
+test "128 project objects persist above 4 KiB and the final rotated box remains pickable" {
+    provide { std.sys.Host } {
+        let root="bin/large-project-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let manifest=all_assets(8)
+        let .Some(p)=parse_project(manifest) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        std.sys.write_text("$root/parallax.json",manifest)?
+        let path="$root/level.pxs"
+        let text="PARALLAX 4\n0 3 8 2147483128 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 4 6\n"
+        for i in 0i32..128i32 { text.push("${-1850+5*i} -1850 100 315 7 ${2147483000+i}\n") }
+        assert text.len()>4096
+        std.sys.write_text(path,text)?
+        let j=project_fixture()
+        project_begin(mut p,mut j)
+        j.editor.half_x[7]=0.006
+        j.editor.half_z[7]=0.01
+        assert project_reload(mut p,mut j) && j.editor.scene.count==128 && j.editor.scene.metallic[7]==6
+        assert !project_add(mut j,7) && j.editor.undo.is_empty() && !project_dirty(p,j)
+        assert model_mask(j.editor.scene)==0 && prop_frame(j).len()==129*16
+        j.pilot.x= -1215.0
+        j.pilot.z= -1850.0
+        j.pilot.y=140.0
+        j.pilot.pitch= -std.f64.PI/2.0
+        assert project_pick(mut j,0.0,0.0) && j.editor.scene.selected==127
+        assert command(mut j,'x') && !project_pick(mut j,0.0,0.0)
+        assert command(mut j,'z') && project_pick(mut j,0.0,0.0) && !project_dirty(p,j)
+        assert project_save(mut p,j) && std.sys.Fs.read_text(path)?==text
+        assert command(mut j,'x') && project_add(mut j,6) && j.editor.scene.items[127].id==2147483128
+        assert project_save(mut p,j) && project_reload(mut p,mut j)
+        assert j.editor.scene.items[127].id==2147483128 && j.editor.scene.items[127].slot==6
+        let saved=std.sys.Fs.read_text(path)?
+        j.editor.scene.items[127].id=j.editor.scene.items[0].id
+        assert !project_save(mut p,j) && std.sys.Fs.read_text(path)?==saved
+    }
+}
+
+test "invalid project identities, counts, overrides and unresolved slots leave edits intact" {
+    let p=Project {}
+    let j=project_fixture()
+    project_begin(mut p,mut j)
+    let head="PARALLAX 4\n1 3 8 3 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 10\n"
+    let row="0 0 12 15 1 2\n"
+    let text="$head$row"
+    assert install_layout(mut j,text,true) && command(mut j,'2')
+    let before=encode_project_scene(j.editor.scene,j.settings,8)
+    let too_many=head.replace("1 3 8 3","1 3 8 130")
+    for id in 1i32..130i32 { too_many.push("0 0 12 15 0 $id\n") }
+    for invalid in ["$text$row",too_many,text.replace("15 1 2","15 1 0"),
+                    text.replace("15 1 2","15 1 3"),text.replace("15 1 2","15 1"),
+                    text.replace("15 1 2","15 2 2"),text.replace("15 1 2","15 8 2"),
+                    text.replace("-1 10","-1 11"),text.replace("-1 10","-2 10"),
+                    text.replace("1 3 8 3","1 3 8 2147483648"),text.replace("1 3 8 3","1 3 8 0")] {
+        assert !install_layout(mut j,invalid,true)
+        assert encode_project_scene(j.editor.scene,j.settings,8)==before && j.editor.undo.len()==1
+    }
+    assert !install_layout(mut j,text,false)
+    let last=head.replace("1 3 8 3","1 3 8 2147483646")
+    assert install_layout(mut j,last,true) && j.editor.scene.count==0
+    assert project_add(mut j,0) && j.editor.scene.items[0].id==2147483646
+    assert !project_add(mut j,1) && j.editor.scene.next_id==2147483647 && j.editor.status==8
+    assert command(mut j,'n') && j.editor.scene.count==1 && j.editor.undo.len()==1
+    assert command(mut j,'2') && j.editor.scene.items[0].yaw==15
+}
+
+test "automatic placement respects wide rotated models and reaches capacity on each island" {
+    provide { std.tasks.PoolTasks } {
+        for island in 0i32..3i32 {
+            let j=start_journey(Options { scene:COAST,edit:true,traffic:0 },surface.island_map(island_seed(island),island))
+            let p=Project {}
+            project_begin(mut p,mut j)
+            assert j.editor.scene.items[0].id==1
+            j.editor.half_x[1]=2.5
+            j.editor.half_z[1]=3.0
+            assert project_add(mut j,1) && command(mut j,'2') && command(mut j,'n')
+            let a=j.editor.scene.items[1]
+            let b=j.editor.scene.items[2]
+            assert b.yaw==a.yaw && b.slot==1 && b.id!=a.id
+            assert (a.x-b.x).abs()>=94 || (a.z-b.z).abs()>=94
+            for _ in 3..128 { assert project_add(mut j,0) }
+            assert !project_add(mut j,0) && j.editor.status==5 && j.editor.scene.next_id==129
+        }
+    }
+}
+
+test "a blank project can be edited, picked, emptied, undone and restored with finite shadow matrices" {
+    let p=Project {}
+    let j=project_fixture()
+    let blank="PARALLAX 1\n0 3 8\n"
+    assert !install_layout(mut j,blank,false)
+    assert install_layout(mut j,blank,true)
+    project_begin(mut p,mut j)
+    assert j.editor.scene.count==0 && !project_dirty(p,j)
+    let batch=prop_frame(j)
+    assert batch.len()==16
+    for n in batch { assert n.is_finite() }
+    assert !project_pick(mut j,0.0,0.0) && !project_select(mut j,0)
+    assert command(mut j,9) && command(mut j,'x') && command(mut j,'u') && !j.lantern
+    point_at_land(mut j,0.0,0.0)
+    assert encode_layout(j.editor.scene,j.settings)==blank
+    assert !project_add(mut j,-1) && !project_add(mut j,2)
+    assert project_add(mut j,1) && project_dirty(p,j)
+    assert j.editor.scene.count==1 && model_mask(j.editor.scene)==1
+    assert project_asset(mut j,0) && model_mask(j.editor.scene)==0
+    assert command(mut j,'x') && !project_dirty(p,j)
+    assert command(mut j,'z') && j.editor.scene.count==1
+    assert command(mut j,'z') && model_mask(j.editor.scene)==1
+    assert command(mut j,142) && command(mut j,142) && !project_dirty(p,j)
+    assert command(mut j,'n') && j.editor.scene.count==1
+    assert !project_select(mut j,-1) && !project_select(mut j,1)
+    assert command(mut j,']') && j.settings.exposure==1
+    assert command(mut j,'z') && j.settings.exposure==0
+    assert command(mut j,142) && j.settings.exposure==1
+    assert command(mut j,'z') && project_add(mut j,1) && j.editor.redo.is_empty()
+    for _ in 0..126 { assert project_add(mut j,0) }
+    assert !project_add(mut j,0) && j.editor.scene.count==128
+    for _ in 0..80 { assert command(mut j,'2') }
+    assert j.editor.undo.len()==64
+}
+
+test "viewport picking selects the nearest collision proxy and respects a miss" {
+    let p=Project {}
+    let j=project_fixture()
+    assert install_layout(mut j,"PARALLAX 2\n0 3 8\n0 1190 12 45 0\n0 1220 12 90 1\n",true)
+    project_begin(mut p,mut j)
+    j.pilot.x=0.0
+    j.pilot.y=6.0
+    j.pilot.z=1235.0
+    j.pilot.yaw=0.0
+    j.pilot.pitch=0.0
+    assert project_pick(mut j,0.0,0.0) && j.editor.scene.selected==1
+    assert !project_pick(mut j,1.25,0.0) && j.editor.scene.selected==1
+    assert !project_dirty(p,j)
+    assert command(mut j,'x') && project_pick(mut j,0.0,0.0) && j.editor.scene.selected==0
+    j.pilot.y=100.0
+    j.pilot.z=1190.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    assert project_pick(mut j,0.0,0.0)
+}
+
+test "play pause resume stop restores the unsaved scene camera clock debris and both histories" {
+    let p=Project {}
+    let j=project_fixture()
+    project_begin(mut p,mut j)
+    assert !project_pause(mut p,mut j) && !project_stop(mut p,mut j)
+    assert project_add(mut j,1) && command(mut j,'2') && command(mut j,'z')
+    assert j.editor.undo.len()==1 && j.editor.redo.len()==1
+    let before=encode_layout(j.editor.scene,j.settings)
+    let z=j.pilot.z
+    let ticks=j.viewer.clock.ticks
+    let delta=Vec.filled(10,0.0f32)
+    delta[3]=1.0f32
+    assert project_play(mut p,mut j) && p.mode==1 && !j.settings.open && !project_play(mut p,mut j)
+    assert !project_add(mut j,0) && !project_select(mut j,0) && !project_asset(mut j,0)
+    assert command(mut j,'g') && command(mut j,'u')
+    update(mut j,100000000,delta)
+    assert j.viewer.clock.ticks==ticks+12 && j.pilot.z!=z && j.lantern
+    assert project_pause(mut p,mut j) && p.mode==2
+    let paused=j.pilot.z
+    update(mut j,100000000,delta)
+    assert j.viewer.clock.ticks==ticks+12 && j.pilot.z==paused
+    assert project_play(mut p,mut j) && p.mode==1 && !j.viewer.clock.paused
+    j.settings.exposure=17
+    j.editor.scene.items[0].x=0
+    j.editor.undo.clear()
+    assert project_dirty(p,j)
+    assert project_stop(mut p,mut j) && p.mode==0 && !j.lantern && j.settings.open
+    assert j.viewer.clock.ticks==ticks && j.pilot.z==z && j.editor.scene.selected==1
+    assert encode_layout(j.editor.scene,j.settings)==before && project_dirty(p,j)
+    assert j.editor.undo.len()==1 && j.editor.redo.len()==1
+    assert command(mut j,142) && j.editor.scene.items[1].yaw==15
+    assert command(mut j,'z') && command(mut j,'z') && !project_dirty(p,j)
+}
+
+test "project save and reopen remain local, reject symlinks and preserve concurrent edits" {
+    provide { std.sys.Host } {
+        let root="bin/project-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=project_fixture()
+        let .Some(p)=parse_project(TEST_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        let manifest="$root/parallax.json"
+        let path="$root/level.pxs"
+        let blank="PARALLAX 1\n0 3 8\n"
+        std.sys.write_text(manifest,TEST_PROJECT)?
+        std.sys.write_text(path,blank)?
+        assert project_reload(mut p,mut j) && j.editor.scene.count==0
+        assert project_add(mut j,1) && command(mut j,']') && project_dirty(p,j)
+        assert project_save(mut p,j) && !project_dirty(p,j)
+        let persisted=std.sys.Fs.read_text(path)?
+        assert persisted.starts_with("PARALLAX 4\n1 3 8 2 ")
+        assert command(mut j,'x') && j.editor.scene.count==0
+        assert project_reload(mut p,mut j) && j.editor.scene.count==1 && j.editor.undo.is_empty()
+        assert project_play(mut p,mut j) && !project_save(mut p,j) && !project_reload(mut p,mut j)
+        assert project_stop(mut p,mut j) && command(mut j,'2') && project_current(p)
+        // A valid concurrent scene edit must also stale the slot importer.
+        std.sys.write_text(path,blank)?
+        assert !project_current(p) && !project_save(mut p,j)
+        std.sys.write_text(path,"broken")?
+        assert !project_save(mut p,j) && !project_reload(mut p,mut j)
+        assert std.sys.Fs.read_text(path)?=="broken" && project_dirty(p,j)
+        assert !write_new(path,blank) && std.sys.Fs.read_text(path)?=="broken"
+        std.sys.write_text(path,persisted)?
+        std.sys.write_text(manifest,"{}")?
+        assert !project_save(mut p,j) && !project_reload(mut p,mut j)
+        assert std.sys.Fs.read_text(path)?==persisted
+        if std.os.linux() {
+            std.sys.Fs.symlink("level.pxs","$root/link.pxs")?
+            assert project_file(p.root,"link.pxs") is .None
+            std.sys.Fs.symlink(".","$root/alias")?
+            assert project_file(p.root,"alias/level.pxs") is .None
+        }
+    }
+}
+
+test "material overrides track slot independently and round trip without changing inherited layouts" {
+    let p=Project {}
+    let j=project_fixture()
+    project_begin(mut p,mut j)
+    let v1=encode_layout(j.editor.scene,j.settings)
+    assert v1.starts_with("PARALLAX 1\n")
+    assert command(mut j,240) && !project_dirty(p,j) && j.editor.undo.is_empty()
+    assert command(mut j,241) && project_dirty(p,j)
+    assert j.editor.scene.roughness[0]==0 && j.editor.scene.roughness[1]== -1
+    assert command(mut j,'z') && !project_dirty(p,j) && encode_layout(j.editor.scene,j.settings)==v1
+    assert command(mut j,142) && project_add(mut j,1)
+    for _ in 0..12 { assert command(mut j,243) }
+    assert j.editor.scene.metallic[1]==10 && j.editor.scene.metallic[0]== -1
+    assert command(mut j,'z') && j.editor.scene.metallic[1]==9
+    assert command(mut j,142) && command(mut j,242)
+    let v3=encode_layout(j.editor.scene,j.settings)
+    assert v3.starts_with("PARALLAX 3\n0 3 8 0 -1 -1 9\n")
+    assert !install_layout(mut j,v3,false) && install_layout(mut j,v3,true)
+    assert encode_layout(j.editor.scene,j.settings)==v3
+    for invalid in ["PARALLAX 3\n1 2 3\n",v3.replace("0 -1 -1 9","0 -1 -1 11"),
+                    v3.replace("0 -1 -1 9","-2 -1 -1 9"),v3.replace("0 -1 -1 9","0 -1 -1")] {
+        assert !install_layout(mut j,invalid,true)
+        assert encode_layout(j.editor.scene,j.settings)==v3
+    }
+    assert command(mut j,240) && project_select(mut j,1)
+    for _ in 0..10 { assert command(mut j,242) }
+    assert encode_layout(j.editor.scene,j.settings).starts_with("PARALLAX 2\n")
+    assert command(mut j,243) && command(mut j,'x') && command(mut j,'x')
+    let empty=encode_layout(j.editor.scene,j.settings)
+    assert empty=="PARALLAX 3\n0 3 8 -1 -1 -1 0\n"
+    assert install_layout(mut j,empty,true) && j.editor.scene.count==0 && j.editor.scene.metallic[1]==0
+    assert install_layout(mut j,v1,true) && !project_dirty(p,j)
+}
+
+test "project camera options and environment overrides are explicit and bounded" {
+    assert environment_fields("{}")==.Some((0i32,0i32,0i32))
+    assert environment_fields("{\"world\":\"ember\",\"look\":\"cinematic\",\"play\":\"circuit\"}")==.Some((surface.EMBER,1i32,1i32))
+    assert environment_fields("{\"play\":\"salvage\"}")==.Some((0i32,0i32,2i32))
+    assert options(["--play-project","p","--mist","100","--temporal","off"]) is .Some
+    assert options(["--play-project","p","--mist","101"]) is .None
+    assert options(["--play-project","p","--temporal","maybe"]) is .None
+    assert options(["--mist","5"]) is .None
+    assert options(["--salvage-replay","tug","--film"]) is .Some
+    for bad in ["{}{}", "{\"world\":0}", "{\"play\":\"shell\"}", "{\"world\":\"unknown\"}", "{\"look\":\"lava\"}"] {
+        assert environment_fields(bad) is .None
+    }
+    assert options(["--circuit-replay","race","--film"]) is .Some
+    assert options(["--play-project","p","--bench","60","--shot","vista","--size","800x450"]) is .Some
+    assert options(["--project","p","--site-check","--focus-id","3","--shot","plan","--capture","a.png"]) is .Some
+    assert options(["--editor","--site-check"]) is .Some
+    assert options(["--play-project","p","--site-check"]) is .None
+    assert options(["--hub","--site-check"]) is .None
+    assert options(["--site-check"]) is .None
+    assert options(["--shot","plan"]) is .None
+    assert options(["--project","p","--bench","1"]) is .None
+    assert options(["--play-project","p","--film"]) is .None
+    assert options(["--play-project","p","--focus-id","0"]) is .None
+    assert options(["--project","p","--shot","unknown"]) is .None
+    assert options(["--circuit-replay","p","--shot","wide"]) is .None
+    assert options(["--circuit-replay","p","--bench","2"]) is .None
+    let j=project_fixture()
+    assert install_layout(mut j,"PARALLAX 2\n0 3 8\n-218 1202 30 0 0\n-185 1252 12 105 1\n",true)
+    assert review_camera(mut j,2,2) && j.editor.scene.selected==1
+    let x=j.pilot.x
+    assert !review_camera(mut j,1,888) && j.pilot.x==x
+    assert review_camera(mut j,3,0) && j.pilot.x!=x && j.pilot.pitch< -1.5
+    assert review_camera(mut j,4,0) && review_camera(mut j,2,2) && j.pilot.x==x
+}
+
+test "Circuit gate entry, frozen finish and restart agree across presentation rates" {
+    let j=project_fixture()
+    assert install_layout(mut j,"PARALLAX 2\n0 3 8\n-218 1202 30 0 0\n-158 1202 12 105 1\n",true)
+    let p=Project {}
+    project_begin(mut p,mut j)
+    let before=j.pilot.x
+    let finish=0u64
+    for rate in [30u64,60u64,144u64,7u64] {
+        assert project_play(mut p,mut j)
+        let run=RunState {}
+        let sound=Sound {}
+        reset_run(mut run,mut j)
+        assert game_display(run.game,j).completed==0
+        for frame in 0u64..rate*5 {
+            let dt=(frame+1)*1000000000/rate-frame*1000000000/rate
+            let input=Vec.filled(10,0.0f32)
+            input[3]=1.0
+            advance_run(mut run,mut j,dt,mut input,mut sound)
+        }
+        let result=game_display(run.game,j)
+        assert result.completed==2 && result.score==200 && result.finished
+        assert result.ticks>360 && result.ticks<480 && (finish==0 || finish==result.ticks)
+        assert j.viewer.clock.ticks==600 && run.clock.ticks==600
+        finish=result.ticks
+        assert project_stop(mut p,mut j) && j.pilot.x==before && !j.lantern
+    }
+}
+
+test "recovery requires matching saved inputs, a complete draft and explicit restore" {
+    provide { std.sys.Host } {
+        let root="bin/draft-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=project_fixture()
+        let .Some(p)=parse_project(TEST_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        let path="$root/$DRAFT_NAME"
+        let blank="PARALLAX 1\n0 3 8\n"
+        std.sys.write_text("$root/parallax.json",TEST_PROJECT)?
+        std.sys.write_text("$root/level.pxs",blank)?
+        assert project_reload(mut p,mut j) && project_add(mut j,1) && command(mut j,']')
+        assert project_transform(mut j,3,137)
+        let first=Draft {}
+        let next=Draft {}
+        assert draft_write(mut first,p,j)
+        assert !draft_write(mut next,p,j) && !draft_restore(mut next,p,mut j)
+        let data=std.sys.Fs.read_text(path)?
+        assert project_reload(mut p,mut j) && !project_dirty(p,j)
+        std.sys.write_text("$root/level.pxs","PARALLAX 1\n1 3 8\n")?
+        assert !draft_restore(mut next,p,mut j)
+        std.sys.write_text("$root/level.pxs",blank)?
+        std.sys.write_text("$root/parallax.json","{}")?
+        assert !draft_restore(mut next,p,mut j)
+        std.sys.write_text("$root/parallax.json",TEST_PROJECT)?
+        std.sys.write_text(path,"${draft_header(p)}PARALLAX 4\n")?
+        assert !draft_restore(mut next,p,mut j) && !draft_forget(mut first,p)
+        assert j.editor.scene.count==0 && j.editor.undo.is_empty()
+        std.sys.write_text(path,data)?
+        assert draft_restore(mut next,p,mut j) && j.editor.scene.count==1 && j.settings.exposure==1
+        assert j.editor.scene.items[0].yaw==137
+        assert command(mut j,'z') && !project_dirty(p,j) && draft_write(mut next,p,j)
+        assert !std.sys.Fs.exists(path)?
+        assert command(mut j,142) && draft_write(mut next,p,j)
+        assert project_save(mut p,j) && draft_write(mut next,p,j) && !std.sys.Fs.exists(path)?
+        if std.os.linux() {
+            std.sys.Fs.symlink("missing",path)?
+            assert command(mut j,'x') && !draft_write(mut next,p,j) && std.sys.Fs.lstat(path)?.kind is .Symlink
+        }
+    }
+}
+
+test "handle previews commit once and reject a bad release without losing history" {
+    let j=project_fixture()
+    let p=Project {}
+    project_begin(mut p,mut j)
+    let before=j.editor.scene.items[0]
+    let drag=HandleDrag {}
+    for i in 1i32..20i32 {
+        assert project_drag(mut drag,mut j,209,0,i)
+        assert j.editor.scene.items[0].x==before.x+i && j.editor.undo.is_empty()
+    }
+    assert project_drag(mut drag,mut j,210,0,21)
+    assert j.editor.undo.len()==1 && j.editor.scene.items[0].x==before.x+21
+    assert command(mut j,'z') && j.editor.scene.items[0]==before
+    assert project_drag(mut drag,mut j,209,1,100)
+    assert j.editor.scene.items[0].height==100
+    assert project_drag(mut drag,mut j,211,1,0) && j.editor.scene.items[0]==before
+    assert project_drag(mut drag,mut j,209,2,8)
+    assert !project_drag(mut drag,mut j,210,2,2000) && j.editor.scene.items[0]==before
+    assert j.editor.undo.is_empty() && j.editor.redo.len()==1 && command(mut j,142)
+    assert j.editor.scene.items[0].x==before.x+21
+    assert !project_drag(mut drag,mut j,209,4,2)
+    // Turning goes round both ways and is one step as well.
+    let steps=j.editor.undo.len()
+    assert project_drag(mut drag,mut j,209,3,-15) && j.editor.scene.items[0].yaw==(before.yaw+345)%360
+    assert project_drag(mut drag,mut j,210,3,45) && j.editor.scene.items[0].yaw==(before.yaw+45)%360
+    assert j.editor.undo.len()==steps+1 && command(mut j,'z') && j.editor.scene.items[0].yaw==before.yaw
+    // The window speaks of centimetres and tenths of a degree.
+    assert drag_units(0,1249.0)==12 && drag_units(1,-151.0)== -2 && drag_units(3,450.0)==45
+    assert drag_units(0,std.f32.NAN)==0 && drag_units(2,1.0e30)==10000
+    assert project_drag(mut drag,mut j,210,1,-99) && j.editor.scene.items[0].height==1
+}
+
+priv const GRID_PROJECT:str = """
+{"schema":1,"project":"blocks","engine_version":"0.1.0","blood_toolchain":"0.0.24",
+ "world":"grid","scene":"scene.pxs","model":"models/cube.glb","second":"models/wall.glb",
+ "asset2":"models/pillar.glb","asset3":"models/ramp.glb","asset4":"models/slab.glb"}
+"""
+
+priv fn grid_fixture() -> Journey {
+    let j=start_journey(Options { scene:COAST,edit:true,island:surface.GRID,traffic:0 },surface.grid_map())
+    j.editor.half_x=[0.5,1.0,0.16666667,1.0,2.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    j.editor.half_z=[0.5,0.0625,0.16666667,1.5,2.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+    j
+}
+
+test "grid is a static project plane with no archipelago, scripted actors or weather" {
+    assert environment_fields(GRID_PROJECT)==.Some((surface.GRID,0i32,0i32))
+    for invalid in ["circuit","salvage","tempest"] {
+        assert environment_fields("{\"world\":\"grid\",\"play\":\"$invalid\"}") is .None
+    }
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    setup_weather(mut j,p,0,Options { weather:100 })
+    assert j.editor.scene.count==0 && prop_frame(j).len()==16 && !project_dirty(p,j)
+    assert weather_strength(j)==0.0 && !j.weather.village && light_frame(j).is_empty()
+    assert j.heights.len()==surface.SIDE*surface.SIDE && surface.height(j.heights,0.0,0.0)==1.0
+    assert !streaming(j) && adjacent(j)== -1 && j.islands.stream.active==surface.GRID
+    request_island(mut j,surface.ASTER)
+    assert !streaming(j) && !j.landing.open
+    assert !project_pick(mut j,0.0,0.0) && !review_camera(mut j,1,1)
+    for shot in 1i32..5i32 {
+        assert review_camera(mut j,shot,0)
+        let (x,y,z)=pointer_direction(j.pilot,0.0,0.0)
+        let t=(surface.GRID_Y-j.pilot.y)/y
+        assert t>0.0 && (j.pilot.x+x*t).abs()<1e-6 && (j.pilot.z+z*t).abs()<1e-6
+    }
+    assert project_play(mut p,mut j)
+    let keys:[i32;5]=['g','u','l','p','y']
+    for key in keys { assert command(mut j,key) }
+    assert !j.lantern && j.view==COAST && !j.landing.open && j.passage.direction==0
+    assert surface.crate_frame(j.debris).is_empty() && project_stop(mut p,mut j)
+}
+
+test "grid Vista stays fixed across edits while Hero and opening a project frame distant placements" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert review_camera(mut j,4,0)
+    let fixed=j.pilot.clone()
+    for x in [800i32,840] {
+        assert set_placement(mut j,Placement { x,z:0,slot:0,height:1 },true)
+        frame_grid(mut j,0)
+        assert j.pilot.x>800.0
+        assert review_camera(mut j,4,0)
+        assert j.pilot.x==fixed.x && j.pilot.y==fixed.y && j.pilot.z==fixed.z
+        assert j.pilot.yaw==fixed.yaw && j.pilot.pitch==fixed.pitch
+    }
+    assert review_camera(mut j,1,1) && j.pilot.x>800.0 && j.pilot.x<810.0
+    assert review_camera(mut j,2,2) && j.pilot.x>840.0
+    assert command(mut j,129) && review_camera(mut j,4,0)
+    assert j.pilot.x==fixed.x && j.pilot.y==fixed.y && j.pilot.z==fixed.z
+}
+
+test "grid palette clicks and viewport drops anchor blocks on the visible plane with one undo step" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    for slot in 0i32..5i32 {
+        assert project_add(mut j,slot)
+        let q=j.editor.scene.items[0]
+        assert q.x==0 && q.z==0 && q.slot==slot && q.height==[1i32,2,3,1,1][slot.to_u64()]
+        assert command(mut j,'x') && j.editor.scene.count==0
+    }
+    assert block_height("models/import.glb")==1 && block_height("models/wall-1.glb")==1
+    let before=j.editor.undo.len()
+    let px=j.pilot.x
+    assert !project_drop(mut j,5,0.0,0.0) && !project_drop(mut j,0,0.0,1.1)
+    j.pilot.pitch=0.3
+    assert !project_drop(mut j,0,0.0,0.0) && j.editor.undo.len()==before
+    frame_grid(mut j,0)
+    assert project_drop(mut j,0,0.0,0.0) && j.editor.undo.len()==before+1
+    let item=j.editor.scene.items[0]
+    assert item.x==0 && item.z==0 && j.pilot.x==px && project_pick(mut j,0.0,0.0)
+    let frame=prop_frame(j)
+    for v in frame { assert v.is_finite() }
+    assert frame.len()==32 && frame[29]==1.0f32
+    let .Some(audit)=inspect_site(j) else { assert false; return }
+    assert audit.footprint.clear && audit.approach.clear && audit.footprint.grade==0.0
+    let .Some(hit)=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,0.0,20.0,0.0,0.0,-1.0,0.0,30.0)
+        else { assert false; return }
+    assert hit.solid_index==0 && hit.y==2.0
+    assert command(mut j,'z') && j.editor.scene.count==0
+    assert command(mut j,142) && j.editor.scene.items[0].id==item.id
+    assert project_drop(mut j,1,0.5,0.0)
+    assert j.editor.scene.items[1].x!=0 && j.editor.scene.items[1].height==2
+    assert project_play(mut p,mut j) && !project_drop(mut j,0,0.0,0.0)
+    let delta=Vec.filled(10,0.0f32)
+    delta[3]=1.0f32
+    update(mut j,100000000,delta)
+    assert j.pilot.x<px && j.pilot.x>px-1.0 && j.viewer.clock.ticks==12
+    j.pilot.x=0.0
+    j.pilot.z=0.0
+    surface.land(mut j.pilot,j.heights)
+    assert (j.pilot.y-3.78).abs()<1e-6
+    assert project_stop(mut p,mut j) && j.pilot.x==px && j.editor.scene.count==2
+}
+
+test "precise transforms keep the same placement, renderer, collider and undo history" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert !project_transform(mut j,0,10)
+    assert project_add(mut j,1)
+    let wall=j.editor.scene.items[0]
+    let start=j.editor.undo.len()
+    let delta=Vec.filled(10,0.0f32)
+    for axis in 0u64..4u64 {
+        delta[8]=axis.to_f32()
+        delta[9]=[24.0f32,5.0,-37.0,90.0][axis]
+        assert studio_transform(mut j,delta)
+        assert j.editor.undo.len()==start+axis+1
+    }
+    let placed=j.editor.scene.items[0]
+    assert placed==Placement { x:24,height:5,z: -37,yaw:90,slot:1,id:wall.id }
+    let frame=prop_frame(j)
+    assert frame[28]==24.0 && frame[29]==1.0 && frame[30]== -37.0 && frame[24]==5.0
+    let .Some(hit)=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,24.0,20.0,-34.0,0.0,-1.0,0.0,30.0)
+        else { assert false; return }
+    assert hit.solid_index==0 && hit.y==6.0
+    assert command(mut j,'z') && j.editor.scene.items[0].yaw==0
+    let .Some(floor)=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,24.0,20.0,-34.0,0.0,-1.0,0.0,30.0)
+        else { assert false; return }
+    assert floor.y==1.0
+    assert command(mut j,142) && j.editor.scene.items[0]==placed
+    assert project_play(mut p,mut j) && !studio_transform(mut j,delta)
+    assert project_pause(mut p,mut j) && !project_transform(mut j,0,0)
+    assert project_stop(mut p,mut j) && j.editor.scene.items[0]==placed
+    for _ in 0..4 { assert command(mut j,'z') }
+    assert j.editor.scene.items[0]==wall && j.editor.undo.len()==start
+    // Move a second object onto the restored wall, then undo just that move.
+    assert project_add(mut j,0) && j.editor.redo.is_empty()
+    assert project_transform(mut j,0,wall.x) && j.editor.scene.selected==1
+    let .Some(blocked)=inspect_site(j) else { assert false; return }
+    assert blocked.footprint.blocker==wall.id.to_u64() && j.editor.scene.items[0]==wall
+    assert command(mut j,'z')
+    let .Some(clear)=inspect_site(j) else { assert false; return }
+    assert clear.footprint.clear
+}
+
+test "precise transforms reject malformed input, invalid selections and water without losing redo" {
+    let p=Project {}
+    let j=project_fixture()
+    project_begin(mut p,mut j)
+    assert project_transform(mut j,0,-1850) && project_transform(mut j,2,1850)
+    assert project_transform(mut j,1,100) && project_transform(mut j,3,359)
+    assert project_transform(mut j,1,1) && command(mut j,'z')
+    let before=j.editor.scene.items[0]
+    let revision=j.editor.revision
+    assert project_transform(mut j,3,359)
+    assert !project_transform(mut j,1,0) && !project_transform(mut j,1,101)
+    assert !project_transform(mut j,3,-1) && !project_transform(mut j,3,360)
+    assert !project_transform(mut j,-1,0) && !project_transform(mut j,4,0)
+    assert !project_transform(mut j,0,1851) && !project_transform(mut j,2,-1851)
+    j.editor.scene.selected=j.editor.scene.count
+    assert !project_transform(mut j,1,2)
+    j.editor.scene.selected=0
+    assert !studio_transform(mut j,[])
+    let delta=Vec.filled(10,0.0f32)
+    for invalid in [std.f32.NAN,std.f32.INFINITY,std.f32.NEG_INFINITY,std.f32.MAX,0.5f32,-0.5f32,1851.0f32] {
+        delta[8]=0.0
+        delta[9]=invalid
+        assert !studio_transform(mut j,delta)
+        delta[8]=invalid
+        delta[9]=10.0
+        assert !studio_transform(mut j,delta)
+    }
+    j.heights=Vec.filled(surface.SIDE*surface.SIDE,0.0f32)
+    assert !project_transform(mut j,0,100) && j.editor.status==4
+    assert j.editor.scene.items[0]==before && j.editor.revision==revision
+    assert j.editor.undo.len()==4 && j.editor.redo.len()==1
+}
+
+test "grid projects persist authored sizes and stable IDs after emptying, editing and reloading" {
+    provide { std.sys.Host } {
+        let root="bin/grid-test-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        std.sys.write_text("$root/parallax.json",GRID_PROJECT)?
+        std.sys.write_text("$root/scene.pxs",encode_project_scene(j.editor.scene,j.settings,8))?
+        assert project_reload(mut p,mut j) && j.editor.scene.count==0 && !project_dirty(p,j)
+        assert project_add(mut j,2) && j.editor.scene.items[0].height==3
+        assert command(mut j,'4') && command(mut j,'2') && project_save(mut p,j)
+        let saved=j.editor.scene.items[0]
+        assert command(mut j,'x') && j.editor.scene.count==0
+        assert project_reload(mut p,mut j) && j.editor.scene.items[0]==saved && saved.height==4
+        assert command(mut j,'x') && project_save(mut p,j) && project_reload(mut p,mut j)
+        assert project_add(mut j,0) && j.editor.scene.items[0].id>saved.id
+    }
+}
+
+priv const NODE_HEADER:str="PARALLAX 5\n0 6 0 6 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1\n"
+priv const NODE_BODY:str="8 4 1 0 0 4 Hub Town\n12 6 2 0 1 3 West~wall Town/North~End\n0 0 1 45 0 1 - Township\n-3 9 3 345 2 5 Mast Town/North~End/Roof\n"
+
+test "scene nodes keep v4 for untagged projects and validate every v5 field" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert !project_group(mut j,"Town") && !project_rename(mut j,"Label")
+    assert !project_toggle(mut j,0) && !project_select_group(mut j,"")
+    let text="$NODE_HEADER$NODE_BODY"
+    assert install_layout(mut j,text,true)
+    assert encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert node_name(j.editor.scene.items[1])=="West wall"
+    assert node_group(j.editor.scene.items[3])=="Town/North End/Roof"
+    assert node_name(j.editor.scene.items[2]).is_empty()
+    assert !install_layout(mut j,text,false)
+    for invalid in ["-","- - -","~ -","- ~","- _Bad","- X/","- /X","- X/Y~","- X//Y","- X/Y/Z/W",
+                    "A/B -","a~ -","~X -","@ -","X -/-","A B~/-","A B/../C","É B","- A/ B",
+                    "1234567890123456789012345 -","- 1234567890123456789012345678901234567890"] {
+        assert !install_layout(mut j,"${NODE_HEADER}0 0 1 0 0 1 $invalid\n",true)
+        assert encode_project_scene(j.editor.scene,j.settings,8)==text
+    }
+    for invalid in [" leading","trailing ","-","_a","X~YZ",".","../file","A\n","λ"] {
+        assert !project_rename(mut j,invalid) && !project_group(mut j,invalid)
+    }
+    assert j.editor.undo.is_empty() && !project_rename(mut j,"X/Y")
+    assert project_select_group(mut j,"") && node_count(j.editor.scene)==4
+    assert project_group(mut j,"") && j.editor.undo.len()==1
+    for i in 0i32..4i32 {
+        assert project_select(mut j,i) && project_rename(mut j,"")
+        assert node_group(j.editor.scene.items[i.to_u64()]).is_empty()
+    }
+    assert encode_project_scene(j.editor.scene,j.settings,8).starts_with("PARALLAX 4\n")
+    assert command(mut j,'z') && encode_project_scene(j.editor.scene,j.settings,8).starts_with("PARALLAX 5\n")
+}
+
+test "scene nodes preserve the full scene and long IDs within the 16 KiB budget" {
+    let j=project_fixture()
+    let p=Project {}
+    project_begin(mut p,mut j)
+    let text=NODE_HEADER.replace("6 0 6","6 0 2147483647")
+    for i in 0i32..128i32 {
+        text.push("-1850 -1850 100 359 1 ${2147483519+i} 123456789012345678901234 123456789012345678901234567890123456789\n")
+    }
+    assert text.len()>12000 && text.len()<PROJECT_SCENE_BYTES
+    assert install_layout(mut j,text,true)
+    assert encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert project_select_group(mut j,"") && node_count(j.editor.scene)==128
+    assert project_toggle(mut j,0) && j.editor.scene.selected==1 && node_count(j.editor.scene)==127
+    assert project_toggle(mut j,127) && node_count(j.editor.scene)==126
+    assert !project_toggle(mut j,-1) && !project_toggle(mut j,128)
+    assert project_transform_group(mut j,3700,3700,-1)
+    assert j.editor.scene.items[127].x== -1850 && j.editor.scene.items[126].x==1850
+    assert j.editor.scene.items[126].yaw==269
+    assert command(mut j,'z') && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert command(mut j,9) && j.editor.scene.selected==2 && node_count(j.editor.scene)==1
+}
+
+test "scene nodes select a subtree and rotate rigidly in the renderer's positive yaw convention" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    let text="$NODE_HEADER$NODE_BODY"
+    assert install_layout(mut j,text,true)
+    project_begin(mut p,mut j)
+    assert project_select_group(mut j,"Town") && node_count(j.editor.scene)==3
+    assert node_selected(j.editor.scene,3) && !node_selected(j.editor.scene,2)
+    assert !project_select_group(mut j,"town") && node_count(j.editor.scene)==3
+    assert !project_dirty(p,j) && j.editor.undo.is_empty()
+    assert project_transform_group(mut j,10,-1,1) && j.editor.undo.len()==1
+    let wall=j.editor.scene.items[1]
+    assert wall.x==20 && wall.z== -1 && wall.yaw==90 && wall.id==3
+    assert j.editor.scene.items[3].x==23 && j.editor.scene.items[3].z==14 && j.editor.scene.items[3].yaw==75
+    assert j.editor.scene.items[2].x==0 && j.editor.scene.items[2].yaw==45
+    // The new local X axis of the wall points toward -Z. Its collider follows.
+    let frame=prop_frame(j)
+    assert frame[34]== -2.0f32 && frame[44]==20.0 && frame[46]== -1.0
+    let .Some(hit)=surface.raycast_scene_accel(j.terrain,j.heights,j.pilot,20.0,20.0,-2.5,0.0,-1.0,0.0,30.0)
+        else { assert false; return }
+    assert hit.solid_index==1 && hit.y==3.0
+    assert command(mut j,'z') && !project_dirty(p,j) && node_count(j.editor.scene)==3
+    assert encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert command(mut j,142) && j.editor.scene.items[1]==wall
+    assert project_play(mut p,mut j) && !project_group(mut j,"Play") && !project_transform_group(mut j,1,1,0)
+    assert project_stop(mut p,mut j) && node_count(j.editor.scene)==3
+    assert project_select_group(mut j,"Town/North End") && node_count(j.editor.scene)==2
+    assert j.editor.scene.selected==1 && project_group(mut j,"New Area")
+    assert node_group(j.editor.scene.items[0])=="Town" && node_group(j.editor.scene.items[3])=="New Area"
+    assert command(mut j,'z') && node_group(j.editor.scene.items[3])=="Town/North End/Roof"
+    assert project_select(mut j,1) && node_count(j.editor.scene)==1
+    assert command(mut j,'x') && j.editor.scene.items[2].id==5 && node_name(j.editor.scene.items[2])=="Mast"
+    assert command(mut j,'z') && j.editor.scene.items[1]==wall
+}
+
+test "scene nodes group movement and handle previews are atomic with direct keys, water and cancellation" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    let text="$NODE_HEADER$NODE_BODY"
+    assert install_layout(mut j,text,true)
+    j.pilot.x=12.0
+    j.pilot.z=6.0
+    j.pilot.y=40.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    assert project_toggle_pick(mut j,0.0,0.0) && node_count(j.editor.scene)==2 && j.editor.scene.selected==0
+    assert !project_toggle_pick(mut j,std.f64.NAN,0.0)
+    let guarded:[i32;9]=['x','n','t','3','4',240,241,242,243]
+    for key in guarded { assert command(mut j,key) }
+    assert !project_asset(mut j,1) && !project_transform(mut j,3,20) && !project_transform(mut j,1,5)
+    assert !project_transform_group(mut j,0,0,-4) && !project_transform_group(mut j,3701,0,0)
+    assert j.editor.undo.is_empty() && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert command(mut j,'2') && j.editor.scene.items[1].x==10 && j.editor.scene.items[1].z==0
+    assert command(mut j,'1') && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert command(mut j,137) && j.editor.scene.items[0].x==13 && j.editor.scene.items[1].x==17
+    assert project_transform(mut j,0,8) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert !project_transform(mut j,0,1850) && j.editor.status==4
+    let before=j.editor.undo.len()
+    let drag=HandleDrag {}
+    assert !project_drag(mut drag,mut j,209,1,10)
+    assert project_drag(mut drag,mut j,209,0,13) && j.editor.scene.items[1].x==25
+    assert project_drag(mut drag,mut j,209,0,17) && j.editor.scene.items[1].x==29
+    assert project_drag(mut drag,mut j,210,0,17) && j.editor.undo.len()==before+1
+    assert command(mut j,'z') && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert project_drag(mut drag,mut j,209,2,-6)
+    assert project_drag(mut drag,mut j,211,2,0) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    // A group turns by quarters around its pivot, and by nothing else.
+    assert project_drag(mut drag,mut j,209,3,90) && j.editor.scene.items[1].x==10 && j.editor.scene.items[1].z==0
+    assert !project_drag(mut drag,mut j,209,3,45) && j.editor.scene.items[1].x==10
+    assert project_drag(mut drag,mut j,211,3,0) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert project_drag(mut drag,mut j,209,0,1)
+    assert !project_drag(mut drag,mut j,210,0,1840) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert j.editor.undo.len()==before && j.editor.redo.len()==1
+    // Submerge a single terrain vertex under the second member's destination.
+    j.heights[1024+1024*surface.SIDE]=0.0
+    assert !project_transform_group(mut j,-12,-6,0) && encode_project_scene(j.editor.scene,j.settings,8)==text
+    assert project_rename(mut j,"Hub") && j.editor.redo.len()==1
+}
+
+test "scene nodes tagged recovery and save round trip preserve the loaded project and reset selection" {
+    provide { std.sys.Host } {
+        let root="bin/nodes-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        std.sys.write_text("$root/parallax.json",GRID_PROJECT)?
+        std.sys.write_text("$root/scene.pxs",encode_project_scene(j.editor.scene,j.settings,8))?
+        assert project_reload(mut p,mut j) && project_add(mut j,2) && project_add(mut j,0)
+        assert project_toggle(mut j,0) && project_rename(mut j,"Pier 7") && project_group(mut j,"Quay/West")
+        let text=encode_project_scene(j.editor.scene,j.settings,8)
+        let draft=Draft {}
+        assert draft_write(mut draft,p,j) && project_reload(mut p,mut j)
+        assert draft_restore(mut draft,p,mut j) && node_count(j.editor.scene)==1
+        assert encode_project_scene(j.editor.scene,j.settings,8)==text && project_save(mut p,j)
+        assert project_select_group(mut j,"Quay") && node_count(j.editor.scene)==2 && !project_dirty(p,j)
+        assert project_reload(mut p,mut j) && node_count(j.editor.scene)==1 && j.editor.undo.is_empty()
+        assert std.sys.Fs.read_text("$root/scene.pxs")?==text && node_name(j.editor.scene.items[1])=="Pier 7"
+    }
+}
+
+test "scene nodes names follow stable IDs through duplicate, reorder, undo and rebranch" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    assert project_select(mut j,1) && command(mut j,'n')
+    let copy=j.editor.scene.items[4]
+    assert copy.id==6 && node_name(copy)=="West wall" && node_group(copy)=="Town/North End"
+    assert project_rename(mut j,"East wall") && project_group(mut j,"Town/East")
+    assert node_name(j.editor.scene.items[1])=="West wall" && node_group(j.editor.scene.items[1])=="Town/North End"
+    let reordered=j.editor.scene.clone()
+    let head=reordered.items[0]
+    reordered.items[0]=reordered.items[4]
+    reordered.items[4]=head
+    let text=encode_project_scene(reordered,j.settings,8)
+    assert install_layout(mut j,text,true)
+    assert j.editor.scene.items[0].id==6 && node_name(j.editor.scene.items[0])=="East wall"
+    assert j.editor.scene.items[4]==head && node_name(j.editor.scene.items[4])=="Hub"
+    assert project_select_group(mut j,"Town") && node_count(j.editor.scene)==4
+    assert project_add(mut j,1) && node_count(j.editor.scene)==1 && j.editor.scene.items[5].id==7
+    assert command(mut j,'z') && node_count(j.editor.scene)==4
+    assert project_add(mut j,0) && j.editor.scene.items[5].id==8 && j.editor.redo.is_empty()
+    assert node_name(j.editor.scene.items[5]).is_empty() && node_group(j.editor.scene.items[5]).is_empty()
+}
+
+test "a long game opens at its start, a small one is shown whole" {
+    let j=game_fixture()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert review_camera(mut j,0,0)
+    let near=j.pilot.z
+    let far=j.editor.scene.clone()
+    far.items[2].z= -400
+    apply_edit(mut j,move far)
+    assert review_camera(mut j,0,0)
+    // The player at the origin stays close. A picture of all 400 m would not.
+    assert (j.pilot.z-near).abs()<60.0 && (j.pilot.x).abs()<60.0
+    j.editor.scene.game.components.clear()
+    assert review_camera(mut j,0,0) && (j.pilot.z+200.0).abs()>100.0
+}
+
+test "opening a game fills three quarters of the view with its level, long or square" {
+    for size in [[24i32,26],[60,12],[8,8],[14,140]] {
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        for at in [[0i32,0],[size[0],0],[0,size[1]],[size[0],size[1]]] {
+            assert project_add(mut j,0) && set_placement(mut j,Placement { x:at[0],z:at[1],slot:0,height:1 },true)
+        }
+        assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+        frame_grid(mut j,0)
+        let whole=size[0]*size[0]+size[1]*size[1]<1900
+        let at=box_on_screen(j.pilot,[-0.5,1.0,-0.5],[size[0].to_f64()+0.5,2.0,size[1].to_f64()+0.5])
+        if whole {
+            assert at[2]> -0.8 && at[3]<0.8 && at[0]> -1.45 && at[1]<1.45
+            assert at[3]-at[2]>1.3 || at[1]-at[0]>2.2
+        } else {
+            // A long level begins at the player, close enough to see things.
+            let near=j.pilot.x-j.editor.scene.items[0].x.to_f64()
+            assert at[1]-at[0]>1.75 && near.abs()<40.0
+        }
+    }
+}
+
+test "a game opens with nothing selected, and no edit touches an object until one is picked" {
+    let j=game_fixture()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    let before=j.editor.scene.clone()
+    let steps=j.editor.undo.len()
+    project_reselect(mut j,0)
+    assert j.editor.scene.none && node_count(j.editor.scene)==0 && selected_ids(j.editor.scene).is_empty()
+    for key in [120i32,'n','t','1','2','3','4',128,129,130,131,136,140,141,240,243] { let _=edit_key(mut j,key) }
+    let nobody:HandleDrag=HandleDrag {}
+    assert !project_transform(mut j,0,9) && !project_asset(mut j,1) && !project_rename(mut j,"Other")
+    assert !project_transform_group(mut j,1,1,0) && !game_component(mut j,2,5) && !game_component_remove(mut j)
+    assert !project_drag(mut nobody,mut j,209,0,3) && project_group(mut j,"Other")
+    assert j.editor.undo.len()==steps && j.editor.scene.count==before.count
+    for i in 0u64..before.count { assert j.editor.scene.items[i]==before.items[i] }
+    // Tab begins with the first object, and a click works as always.
+    assert edit_key(mut j,9) && !j.editor.scene.none && j.editor.scene.selected==0
+    project_reselect(mut j,0)
+    assert project_toggle(mut j,2) && node_count(j.editor.scene)==1 && j.editor.scene.selected==2
+    // A reload keeps the object by its id. A new object is selected.
+    let id=j.editor.scene.items[1].id
+    project_reselect(mut j,id)
+    assert !j.editor.scene.none && j.editor.scene.selected==1
+    project_reselect(mut j,0)
+    assert project_add(mut j,0) && !j.editor.scene.none && node_count(j.editor.scene)==1
+    // A scene without a player is no game yet and opens as before.
+    j.editor.scene.game.components.clear()
+    project_reselect(mut j,0)
+    assert !j.editor.scene.none
+}
+
+test "a cloud far away does not push the camera back from a small game" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    for at in [[0i32,0],[8,0],[0,8],[20,20]] {
+        assert project_add(mut j,0)
+        let q=j.editor.scene.items[j.editor.scene.selected]
+        q.x=at[0]
+        q.z=at[1]
+        q.height=1
+        assert set_placement(mut j,q,false)
+    }
+    for i in 0i32..j.editor.scene.count.to_i32() {
+        let at=j.editor.scene.items[i.to_u64()]
+        if at.x==20 { continue }
+        assert project_select(mut j,i) && game_component(mut j,1,if i==0 { play.PLAYER } else { play.WALL })
+    }
+    frame_grid(mut j,0)
+    let near=j.pilot.clone()
+    // The same object as a wall is part of the level.
+    assert project_select(mut j,j.editor.scene.count.to_i32()-1) && game_component(mut j,1,play.WALL)
+    frame_grid(mut j,0)
+    assert (j.pilot.x-near.x).abs()>3.0
+    // Without it the camera stands exactly where it stood with the cloud.
+    assert command(mut j,'x') && j.editor.scene.count==3
+    frame_grid(mut j,0)
+    assert j.pilot.x==near.x && j.pilot.y==near.y && j.pilot.z==near.z
+}
+
+// Longer levels begin at their player instead, see the test above.
+test "the first view holds every part of a level, whatever its shape" {
+    let shapes:Vec<Vec<[i32;2]>> = [
+        [[0,0],[8,0],[0,8],[20,20]], [[0,0],[22,-22]], [[0,0],[20,20]], [[0,0],[-20,20]],
+        [[0,0],[1,0]], [[0,0],[30,0],[30,1]], [[0,0],[0,30]], [[5,5],[-10,-10],[-9,11],[12,-10]]
+    ]
+    for shape in shapes {
+        for high in [1i32,3] {
+            let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+            let j=grid_fixture()
+            project_begin(mut p,mut j)
+            for at in shape {
+                assert project_add(mut j,0)
+                let q=j.editor.scene.items[j.editor.scene.selected]
+                q.x=at[0]
+                q.z=at[1]
+                q.height=high
+                assert set_placement(mut j,q,false)
+                assert game_component(mut j,1,if j.editor.scene.count==1 { play.PLAYER } else { play.WALL })
+            }
+            frame_grid(mut j,0)
+            let seen:[f64;4]=[1e10,-1e10,1e10,-1e10]
+            for i in 0u64..j.editor.scene.count {
+                let q=j.editor.scene.items[i]
+                let x=q.x.to_f64()
+                let z=q.z.to_f64()
+                let half=high.to_f64()*0.5
+                let one=box_on_screen(j.pilot,[x-half,1.0,z-half],[x+half,1.0+high.to_f64(),z+half])
+                seen=[std.num.min(seen[0],one[0]),std.num.max(seen[1],one[1]),std.num.min(seen[2],one[2]),std.num.max(seen[3],one[3])]
+            }
+            assert seen[0]> -1.6 && seen[1]<1.6 && seen[2]> -0.9 && seen[3]<0.9
+            // And it stands as close as it can, unless the level is tiny.
+            assert seen[1]-seen[0]>2.3 || seen[3]-seen[2]>1.3 || shape[1][0]==1
+        }
+    }
+}
+
+// The scene as text. Undo never gives an id out twice, so the counter for the
+// next one is left out.
+priv fn objects_text(j:Journey) -> str {
+    let scene=j.editor.scene.clone()
+    scene.next_id=ID_LIMIT-1
+    encode_project_scene(scene,j.settings,j.editor.slots)
+}
+
+test "copies of several objects stand as the originals do, link to each other and are one step" {
+    let j=game_fixture()
+    // An object that leads to another one: a key and its door.
+    assert project_select(mut j,1) && game_component(mut j,1,play.DOOR)
+    assert project_select(mut j,0) && game_component(mut j,1,play.KEY)
+    let door=j.editor.scene.items[1].id
+    let key=j.editor.scene.items[0].id
+    let .Some(at)=component_of(j.editor.scene.game,key) else { assert false; return }
+    j.editor.scene.game.components[at][COLUMN_LINK]=door
+    let before=objects_text(j)
+    let steps=j.editor.undo.len()
+    let count=j.editor.scene.count
+    let next=j.editor.scene.next_id
+    let clip=NodeClip {}
+    assert clip_key(mut j,mut clip,PASTE_KEY,0.0,0.0).starts_with("Copy an object first")
+    assert project_toggle(mut j,1) && clip_key(mut j,mut clip,COPY_KEY,0.0,0.0).starts_with("Copied 2 objects")
+    assert clip_key(mut j,mut clip,PASTE_KEY,0.0,0.0).starts_with("Pasted 2 objects")
+    let scene=j.editor.scene.clone()
+    assert scene.count==count+2 && scene.next_id==next+2 && j.editor.undo.len()==steps+1
+    assert scene.selected==count && node_count(scene)==2 && scene.active[count+1]
+    let (a,b)=(scene.items[count],scene.items[count+1])
+    let (dx,dz)=(a.x-scene.items[0].x,a.z-scene.items[0].z)
+    assert a.id==next && b.id==next+1 && (dx!=0 || dz!=0)
+    assert b.x==scene.items[1].x+dx && b.z==scene.items[1].z+dz && b.slot==scene.items[1].slot
+    let .Some(copy)=component_of(scene.game,a.id) else { assert false; return }
+    assert scene.game.components[copy][COLUMN_ROLE]==play.KEY && scene.game.components[copy][COLUMN_LINK]==b.id
+    assert component_of(scene.game,b.id) is .Some(_)
+    // The key alone still opens the first door.
+    assert command(mut j,'z') && objects_text(j)==before
+    assert project_select(mut j,0) && clip_key(mut j,mut clip,COPY_KEY,0.0,0.0).starts_with("Copied.")
+    assert clip_key(mut j,mut clip,PASTE_KEY,0.0,0.0).starts_with("Pasted a copy")
+    let .Some(alone)=component_of(j.editor.scene.game,j.editor.scene.items[count].id) else { assert false; return }
+    assert j.editor.scene.game.components[alone][COLUMN_LINK]==door
+    // In a level without that door it leads nowhere, and lands where it stood.
+    let bare=Layout { count:0,next_id:40 }
+    apply_edit(mut j,move bare)
+    assert clip_key(mut j,mut clip,PASTE_KEY,0.0,0.0).starts_with("Pasted a copy") && j.editor.scene.count==1
+    assert j.editor.scene.items[0].id==40 && j.editor.scene.items[0].x==clip.items[0].x && j.editor.scene.items[0].z==clip.items[0].z
+    assert j.editor.scene.game.components.len()==1 && j.editor.scene.game.components[0][COLUMN_LINK]==0
+}
+
+test "paste lands below the pointer, and refuses the same place, the edge and a full scene without a trace" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true) && project_select(mut j,1) && project_toggle(mut j,0)
+    let clip=NodeClip {}
+    assert clip_key(mut j,mut clip,COPY_KEY,0.0,0.0).starts_with("Copied 2")
+    j.pilot.x=40.0
+    j.pilot.z= -30.0
+    j.pilot.y=60.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    assert clip_key(mut j,mut clip,PASTE_HERE_KEY,0.0,0.0).starts_with("Pasted 2")
+    // The wall was picked first, so it is the one below the pointer.
+    assert j.editor.scene.items[4].x==40 && j.editor.scene.items[4].z== -30 && node_name(j.editor.scene.items[4])=="West wall"
+    assert j.editor.scene.items[5].x==36 && j.editor.scene.items[5].z== -32
+    let text=objects_text(j)
+    let steps=j.editor.undo.len()
+    assert clip_key(mut j,mut clip,PASTE_HERE_KEY,0.0,0.0).starts_with("The same object stands there")
+    assert clip_key(mut j,mut clip,PASTE_HERE_KEY,std.f64.NAN,0.0).starts_with("Point at the ground")
+    assert clip_paste(mut j,clip,1850,0).starts_with("No room there") && clip_paste(mut j,NodeClip {},1,1).starts_with("Copy an object")
+    assert project_select_group(mut j,"") && node_count(j.editor.scene)==6
+    for _ in 0i32..4i32 {
+        let all=clip_take(j)
+        let .Some(by)=clip_place(j,all) else { assert false; return }
+        assert clip_paste(mut j,all,by.0,by.1).is_empty()
+        // No copy stands in anything else.
+        for i in 0u64..j.editor.scene.count {
+            for k in 0u64..i {
+                let (a,b)=(j.editor.scene.items[i],j.editor.scene.items[k])
+                assert a.x!=b.x || a.z!=b.z
+            }
+        }
+        assert project_select_group(mut j,"")
+    }
+    assert j.editor.scene.count==96
+    let full=objects_text(j)
+    assert clip_paste(mut j,clip_take(j),0,40).starts_with("This scene has room for 32 more objects, and this would add 96")
+    assert objects_text(j)==full && j.editor.undo.len()==steps+4
+    // Removing them is one step too, and one undo brings all of them back.
+    assert project_select(mut j,2) && project_toggle(mut j,0) && project_toggle(mut j,95) && project_remove(mut j)==3
+    assert j.editor.scene.count==93 && j.editor.scene.none && project_remove(mut j)==0
+    assert command(mut j,'z') && objects_text(j)==full
+    for _ in 0i32..4i32 { assert command(mut j,'z') }
+    assert objects_text(j)==text
+}
+
+test "a box selects by the middle of an object, and the menu moves what was selected before the click" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    // The way back from a pixel to the world, from several places.
+    let places:Vec<[f64;5]> = [[0.0,30.0,40.0,0.0,-0.6],[20.0,15.0,-25.0,2.5,-0.4],[-9.0,60.0,3.0,-1.1,-1.5]]
+    let spots:Vec<[f64;2]> = [[0.0,0.0],[0.7,-0.4],[-0.9,-0.8]]
+    for at in places {
+        j.pilot.x=at[0]
+        j.pilot.y=at[1]
+        j.pilot.z=at[2]
+        j.pilot.yaw=at[3]
+        j.pilot.pitch=at[4]
+        for s in spots {
+            let (dx,dy,dz)=pointer_direction(j.pilot,s[0],s[1])
+            let .Some(back)=view_point(j.pilot,at[0]+dx*12.0,at[1]+dy*12.0,at[2]+dz*12.0) else { assert false; return }
+            assert (back.0-s[0]).abs()<1e-9 && (back.1-s[1]).abs()<1e-9
+            assert view_point(j.pilot,at[0]-dx*12.0,at[1]-dy*12.0,at[2]-dz*12.0) is .None
+        }
+    }
+    // From above, east is to the right and north is up.
+    j.pilot.x=0.0
+    j.pilot.z=0.0
+    j.pilot.y=60.0
+    j.pilot.yaw=0.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    let steps=j.editor.undo.len()
+    assert project_box(mut j,-1.6,-1.0,1.6,1.0,false)==4 && j.editor.scene.selected==0
+    assert project_box(mut j,1.6,-1.0,0.1,1.0,false)==2 && node_selected(j.editor.scene,0) && node_selected(j.editor.scene,1)
+    assert project_box(mut j,-1.6,-1.0,-0.02,1.0,true)==3 && j.editor.scene.selected==0 && node_selected(j.editor.scene,3)
+    assert project_box(mut j,1.2,0.8,1.3,0.9,true)==3 && project_box(mut j,1.2,0.8,1.3,0.9,false)==0 && j.editor.scene.none
+    assert project_box(mut j,std.f64.NAN,0.0,1.0,1.0,false)==0 && j.editor.undo.len()==steps
+    // A click on another object selects it, and Move still means the first one.
+    assert project_select(mut j,0)
+    let before=NodePick {}
+    let .Some(wall)=view_point(j.pilot,12.0,2.0,6.0) else { assert false; return }
+    let land=land_at(j,wall.0,wall.1)
+    assert nodes_here(mut j,mut before,wall.0,wall.1)==2 && j.editor.scene.selected==1
+    nodes_move_here(mut j,before,wall.0,wall.1)
+    assert j.editor.scene.selected==0 && land==.Some((j.editor.scene.items[0].x,j.editor.scene.items[0].z))
+    assert j.editor.undo.len()==steps+1 && j.editor.scene.items[1].x==12
+    // On open ground the selection stays, also one of several objects.
+    assert project_select(mut j,2) && project_toggle(mut j,3) && nodes_here(mut j,mut before,-0.9,0.7)==1
+    assert node_count(j.editor.scene)==2 && j.editor.scene.selected==2
+    j.pilot.pitch=0.6
+    assert nodes_here(mut j,mut before,0.0,0.9)==0
+}
+
+test "hidden and locked objects are passed by the mouse, and a locked one stays as it is" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    j.pilot.x=0.0
+    j.pilot.z=0.0
+    j.pilot.y=60.0
+    j.pilot.yaw=0.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    let n=j.editor.scene.count.to_i32()
+    assert n==4 && project_box(mut j,-1.6,-1.0,1.6,1.0,false)==4
+    let text=objects_text(j)
+    let steps=j.editor.undo.len()
+    // One is out of sight, it cannot be picked and it leaves the selection.
+    let one=j.editor.scene.items[0]
+    let .Some(at)=view_point(j.pilot,one.x.to_f64(),placement_floor(j,one)+0.2,one.z.to_f64()) else { assert false; return }
+    assert picked_node(j,at.0,at.1)==0
+    assert veil_key(mut j,HIDE_KEY,"").contains("hidden")
+    assert listed(j.editor.hidden,one.id) && node_count(j.editor.scene)==3 && !node_selected(j.editor.scene,0)
+    assert picked_node(j,at.0,at.1)!=0
+    assert project_box(mut j,-1.6,-1.0,1.6,1.0,false)==3
+    assert project_select_group(mut j,"") && node_count(j.editor.scene)==3
+    // Its triangles have no size, the others keep theirs.
+    let models=prop_frame(j)
+    assert models[16]==0.0f32 && models[21]==0.0f32 && models[16+16+5]>0.0f32
+    // It comes back, and nothing of this is an edit.
+    assert veil_key(mut j,SHOW_ALL_KEY,"")=="Everything shows again."
+    assert picked_node(j,at.0,at.1)==0 && prop_frame(j)[21]>0.0f32
+    // Every way to change a locked object is held. Its copy is free.
+    let _=veil_key(mut j,LOCK_KEY,"")
+    assert picked_node(j,at.0,at.1)!=0 && project_select(mut j,0)
+    for key in [120i32,'t','1','2','3','4',128,129,130,131,132,136,137,138,139,140,141,209,212,ASSIGN_KEY,ASSIGN_KEY+1] {
+        assert lock_holds(j,key)
+    }
+    for key in [110i32,122,142,203,COPY_KEY,200,'b'] { assert !lock_holds(j,key) }
+    let _=project_select(mut j,1)
+    assert !lock_holds(j,120)
+    let _=project_toggle(mut j,0)
+    assert lock_holds(j,120)
+    assert objects_text(j)==text && j.editor.undo.len()==steps
+    // A group half locked becomes locked, then all of it is free again.
+    let _=project_select_group(mut j,"")
+    let _=project_select(mut j,1)
+    let _=project_toggle(mut j,2)
+    assert project_group(mut j,"City")
+    let _=veil_key(mut j,LOCK_KEY+1,"")
+    let _=veil_key(mut j,LOCK_GROUP_KEY,"City")
+    assert j.editor.locked.len()>=3
+    for i in 1u64..3u64 { assert listed(j.editor.locked,j.editor.scene.items[i].id) }
+    let _=veil_key(mut j,LOCK_GROUP_KEY,"City")
+    for i in 1u64..3u64 { assert !listed(j.editor.locked,j.editor.scene.items[i].id) }
+}
+
+test "frame area opens a consistent grid view without a target or authored objects" {
+    let .Some(o)=options(["--project","new","--frame-area","-7,2,25,10,6","--follow"]) else { assert false; return }
+    assert o.area==[-7,2,25,10,6] && o.follow
+    assert options(["--project","p","--capture","example.png","--frame-area","0,0,500,1,1"]) is .Some
+    for bad in ["0,0,1,1","1,0,,2,4","1,0,3,4,5,6","1001,0,1,1,1","0,1,0,3,6","1,1,1,-1,1","1,1,1,1,501","2147483648,1,1,1,1"] {
+        assert options(["--project","p","--frame-area",bad.clone()]) is .None
+    }
+    let area="0,0,25,16,4"
+    assert options(["--play-project","p","--frame-area",area.clone()]) is .None
+    assert options(["--project","p","--frame-area",area.clone(),"--shot","wide"]) is .None
+    assert options(["--project","p","--frame-area",area.clone(),"--focus-id","2"]) is .None
+    assert options(["--project","p","--frame-area",area.clone(),"--frame-area",area.clone()]) is .None
+    let j=game_fixture()
+    j.islands.stream.active=surface.ASTER
+    assert !frame_area(mut j,o.area)
+    j.islands.stream.active=surface.GRID
+    assert frame_area(mut j,o.area)
+    let p=j.pilot.clone()
+    j.editor.scene.items[0].x=34
+    j.editor.scene.selected=1
+    assert frame_area(mut j,o.area)
+    assert j.pilot.x==p.x && j.pilot.y==p.y && j.pilot.z==p.z && j.pilot.pitch==p.pitch && j.pilot.yaw==p.yaw
+    assert j.editor.scene.selected==1 && j.editor.undo.is_empty()
+}
+
+test "follow is explicit and restricted to an interactive project" {
+    let .Some(a)=options(["--project","north_coast","--follow"]) else { assert false; return }
+    assert a.follow
+    let .Some(b)=options(["--project","north_coast"]) else { assert false; return }
+    assert !b.follow
+    assert options(["--hub","--follow"]) is .None
+    assert options(["--follow","--project","p","--capture","frame.png"]) is .None
+}
+
+test "watching a reordered scene preserves the pivot and drops obsolete identities" {
+    let j=project_fixture()
+    assert install_layout(mut j,"PARALLAX 2\n0 3 8\n-218 1202 30 0 0\n-185 1252 12 105 1\n",true)
+    follow_selection(mut j,[2,1,3],[1,9],[2,8])
+    assert j.editor.scene.selected==1 && !j.editor.scene.none
+    assert selected_ids(j.editor.scene)==[2,1]
+    assert j.editor.hidden==[1] && j.editor.locked==[2]
+    follow_selection(mut j,[7,1],[],[])
+    assert selected_ids(j.editor.scene)==[1] && j.editor.hidden.is_empty() && j.editor.locked.is_empty()
+    follow_selection(mut j,[7],[],[])
+    assert j.editor.scene.none && selected_ids(j.editor.scene).is_empty()
+}

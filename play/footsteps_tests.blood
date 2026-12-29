@@ -1,0 +1,133 @@
+namespace play
+
+test "footsteps alternate by actual distance across a saved boundary and stay silent while still" {
+    let d=world_of(0)
+    d.settings[1]=60
+    when(mut d,FOOTSTEP,0,0,6,0,1,0)
+    when(mut d,FOOTSTEP,0,1,ADD_A,0,1,0)
+    when(mut d,FOOTSTEP,0,2,ADD_A+1,0,1,0)
+    let s=begin(d)
+    let _=hold(mut s,40,0,0,0)
+    assert s.score==0
+    let _=hold(mut s,15,100,0,0)
+    assert s.score==0 && s.reserve[0]==750000
+    let resumed=State {}
+    assert load(mut resumed,dump(s),bytes_of(d))
+    let _=hold(mut s,1,100,0,0)
+    assert s.inventory[0]==1 && s.inventory[1]==0 && s.score==1
+    let _=hold(mut s,32,100,0,0)
+    let _=hold(mut resumed,33,100,0,0)
+    assert s.score==3 && s.inventory==[2u32,1,0,0] && digest(s)==digest(resumed)
+    let original=digest(s)
+    for i in 0u64..3 {
+        let bad=s.clone()
+        bad.reserve[i]=10000000
+        assert !load(mut s,dump(bad),bytes_of(d)) && digest(s)==original
+    }
+}
+
+test "footsteps prefer a support then the first bound zone and otherwise use ground" {
+    let d=world_of(0)
+    let a=add(mut d,ZONE,0,0,2,1)
+    let b=add(mut d,ZONE,0,0,2,1)
+    let deck=add(mut d,PLATFORM,0,0,2,1)
+    when(mut d,FOOTSTEP,0,0,6,0,1,0)
+    when(mut d,FOOTSTEP,b,0,6,0,10,0)
+    when(mut d,FOOTSTEP,a,0,6,0,20,0)
+    when(mut d,FOOTSTEP,deck,0,6,0,100,0)
+    let s=begin(d)
+    let _=hold(mut s,20,100,0,0)
+    assert s.score==100 && s.support==deck.to_u32()
+    let e=world_of(0)
+    let one=add(mut e,ZONE,0,0,2,1)
+    let two=add(mut e,ZONE,0,0,2,1)
+    when(mut e,FOOTSTEP,0,0,6,0,1,0)
+    when(mut e,FOOTSTEP,two,0,6,0,10,0)
+    when(mut e,FOOTSTEP,one,0,6,0,20,0)
+    s=begin(e)
+    let _=hold(mut s,20,100,0,0)
+    assert s.score==10
+    let _=hold(mut s,120,100,0,0)
+    assert s.seen[0]>0 && s.seen[1]>0 && s.seen[2]==0
+}
+
+test "footstep rules reject an unrelated role, missing surface and invalid side" {
+    for pair in [(1i32,0i32),(22,0),(0,3)] {
+        let d=world_of(0)
+        when(mut d,FOOTSTEP,pair.0,pair.1,6,0,1,0)
+        assert bytes_of(d).is_empty()
+    }
+}
+
+test "footsteps ignore a dash, airborne movement, a passive ride and an obstruction" {
+    let d=world_of(0)
+    d.settings[6]=24
+    when(mut d,FOOTSTEP,0,0,6,0,1,0)
+    let s=begin(d)
+    let _=hold(mut s,5,100,0,DASH)
+    assert s.reserve[0]==0 && s.seen[0]==0
+    s=begin(d)
+    let _=hold(mut s,25,100,0,JUMP)
+    assert s.grounded==0 && s.seen[0]==0 && s.reserve[0]==0
+    let wall=add(mut d,WALL,2,0,0,2)
+    s=begin(d)
+    let _=hold(mut s,60,100,0,0)
+    let progress=s.reserve[0]
+    let _=hold(mut s,60,100,0,0)
+    assert progress==s.reserve[0] && s.score==0
+    s.step_x[0]=0.02
+    s.step_x[1]=0.02
+    s.vel_x=2.4
+    assert foot_contact(mut s,true,wall.to_u32())==(0,0) && progress==s.reserve[0]
+}
+
+test "a sparse surface ID remains inspectable on a step with no matching side" {
+    let d=world_of(0)
+    d.settings[1]=60
+    let _=add(mut d,ZONE,0,0,2,1)
+    d.items[1].id=704
+    d.components[1][0]=704
+    when(mut d,FOOTSTEP,704,2,6,0,1,0)
+    let s=begin(d)
+    let log=HitLog { inspect_contacts:true }
+    let land=Land {}
+    let _=hold(mut s,15,100,0,0)
+    assert step_observed(mut s,100,0,0,mut land,mut log)==1
+    assert log.foot==1 && log.surface==704 && s.score==0
+    assert step_observed(mut s,100,0,0,mut land,mut log)==1
+    assert log.foot==0 && log.surface==0
+    let _=hold(mut s,13,100,0,0)
+    assert step_observed(mut s,100,0,0,mut land,mut log)==1
+    assert log.foot==2 && log.surface==704 && s.score==1
+}
+
+test "an impact is audible without a further stride and respects threshold and surface" {
+    let d=world_of(0)
+    d.settings[6]=22
+    let a=add(mut d,ZONE,0,0,2,1)
+    when(mut d,LANDING,0,0,6,0,1,0)
+    when(mut d,LANDING,a,50,6,0,10,0)
+    when(mut d,LANDING,a,190,6,0,100,0)
+    let s=begin(d)
+    let _=hold(mut s,10,0,0,0)
+    assert s.score==0
+    let _=hold(mut s,45,0,0,JUMP)
+    let r=State {}
+    assert load(mut r,dump(s),bytes_of(d))
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    let hits=0u32
+    for _ in 0u64..100 {
+        assert step_observed(mut s,0,0,0,mut land,mut log)==1
+        if log.landing>0 {
+            assert log.foot==0 && log.surface==a.to_u32() && log.landing>=100 && log.landing<=110
+            hits+=1
+        }
+    }
+    let _=hold(mut r,100,0,0,0)
+    assert hits==1 && s.score==10 && digest(s)==digest(r)
+    let _=hold(mut s,130,0,0,JUMP)
+    assert s.score==20 && s.reserve[0]==0 && s.reserve[1]==0
+    d.rules[0][2]=401
+    assert bytes_of(d).is_empty()
+}

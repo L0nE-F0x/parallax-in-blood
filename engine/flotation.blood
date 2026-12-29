@@ -1,0 +1,137 @@
+namespace engine
+
+/// Exact hydrostatic displacement of a solid oriented box below a flat
+/// surface. Positions are in world metres. Dry boxes report their centre.
+@derive(Copy)
+pub struct Immersion {
+    pub fraction:f64 = 0.0
+    pub displaced_m3:f64 = 0.0
+    pub centre:[f64;3] = [0.0;3]
+}
+
+@derive(Copy)
+pub struct WaterPlane {
+    pub level:f64 = 0.0
+    pub density:f64 = 1000.0  // kg/m³
+    pub drag:f64 = 12.0       // s⁻¹ at full immersion
+    pub current:[f64;2] = [0.0;2] // XZ m/s
+}
+
+@derive(Copy)
+pub struct FloatLoad {
+    pub immersion:Immersion
+    pub lift_n:f64
+    pub drag_n:[f64;3]
+    pub torque_nm:[f64;3]
+    pub applied:BoxLoad     // continuous load over one 120 Hz tick
+}
+
+priv fn solid_volume(b:BoxBody) -> f64 { b.size[0]*b.size[1]*b.size[2] }
+
+// Clip six quadrilaterals against the surface. Use a point inside the
+// surface slice as the tetrahedral origin, so all signed volumes have
+// the same sign and the horizontal cap contributes exactly zero.
+// Evaluate the sums locally before adding the world position.
+priv fn wet_part(b:BoxBody,f:BodyFrame,level:f64) -> Immersion {
+    let full=solid_volume(b)
+    let low=[0.0f64;3]
+    let axes=[[0.0f64;3];3]
+    for i in 0u64..3 {
+        axes[i]=scale3(f.axes[i],f.half[i])
+        if axes[i][1]<0.0 { low=plus3(low,axes[i],1.0) }
+        if axes[i][1]>0.0 { low=plus3(low,axes[i],-1.0) }
+    }
+    let h=level-b.center[1]
+    if h<=low[1] { return Immersion { centre:b.center } }
+    if h>= -low[1] { return Immersion { centre:b.center,displaced_m3:full,fraction:1.0 } }
+    let origin=scale3(low,h/low[1])
+    origin[1]=h
+    let six=0.0f64
+    let moment=[0.0f64;3]
+    for i in 0u64..3 {
+        for sign in [-1.0f64,1.0] {
+            let mid=sub3(scale3(axes[i],sign),origin)
+            let u=scale3(axes[(i+1)%3],sign)
+            let v=axes[(i+2)%3]
+            let face=[sub3(sub3(mid,u),v),sub3(plus3(mid,u,1.0),v),
+                      plus3(plus3(mid,u,1.0),v,1.0),plus3(sub3(mid,u),v,1.0)]
+            let wet=[[0.0f64;3];6]
+            let count=0u64
+            let p=face[3]
+            for q in face {
+                if (p[1]<0.0 && q[1]>0.0) || (p[1]>0.0 && q[1]<0.0) {
+                    let cut=plus3(p,sub3(q,p),p[1]/(p[1]-q[1]))
+                    cut[1]=0.0
+                    wet[count]=cut
+                    count+=1
+                }
+                if q[1]<=0.0 { wet[count]=q; count+=1 }
+                p=q
+            }
+            for k in 2u64..count {
+                let vol=bd(wet[0],bx(wet[k-1],wet[k]))
+                if vol>0.0 {
+                    six+=vol
+                    let sum=plus3(plus3(wet[0],wet[k-1],1.0),wet[k],1.0)
+                    moment=plus3(moment,sum,vol)
+                }
+            }
+        }
+    }
+    if six<=1e-24 { return Immersion { centre:b.center } }
+    let volume=if six>full*6.0 { full } else { six/6.0 }
+    let local=plus3(origin,moment,0.25/six)
+    Immersion { centre:plus3(b.center,local,1.0),displaced_m3:volume,fraction:volume/full }
+}
+
+pub fn box_immersion(b:BoxBody,level:f64) -> Immersion fails { BodyError } {
+    body_check(b)?
+    if !(level.abs()<=8192.0) { fail BodyError { why:"Use a water level within ±8192 m." } }
+    wet_part(b,body_frame(b),level)
+}
+
+priv fn water_check(w:WaterPlane) fails { BodyError } {
+    if !(w.level.abs()<=8192.0 && w.density>=1.0 && w.density<=2000.0 && w.drag>=0.0 &&
+         w.drag<=120.0 && w.current[0].abs()<=8.0 && w.current[1].abs()<=8.0) {
+        fail BodyError { why:"Use ±8192 m level, density 1–2000 kg/m³, drag 0–120/s and XZ current within ±8 m/s." }
+    }
+}
+
+priv fn float_check(b:BoxBody,density:f64) fails { BodyError } {
+    if b.kg<=0.0 || solid_volume(b)*density>8.0*b.kg {
+        let id=b.id
+        fail BodyError { why:"Float $id must be dynamic and weigh at least 1/8 of its fully displaced fluid." }
+    }
+}
+
+// A point drag impulse at the displaced centroid. The effective inverse
+// mass includes rotation, so drag by itself cannot reverse relative motion
+// along the sampled direction, even for a tilted, thin body.
+priv fn water_load(b:BoxBody,w:WaterPlane,f:BodyFrame,wet:Immersion) -> FloatLoad {
+    let arm=sub3(wet.centre,b.center)
+    let flow=[w.current[0],0.0f64,w.current[1]]
+    let v=sub3(plus3(b.velocity,bx(b.spin,arm),1.0),flow)
+    let d=w.drag*wet.fraction
+    let drag=[0.0f64;3]
+    let vv=bd(v,v)
+    if vv>1e-24 && d>0.0 {
+        let m=bx(arm,v)
+        let inv=f.inv_mass+bd(m,angular_delta(f,m))/vv
+        drag=scale3(v,-120.0*d/((120.0+d)*inv))
+    }
+    let lift=9.81*w.density*wet.displaced_m3
+    let force=drag
+    force[1]+=lift
+    let applied=BoxLoad { id:b.id,force_n:force,torque_nm:bx(arm,force) }
+    FloatLoad { immersion:wet,lift_n:lift,drag_n:drag,torque_nm:applied.torque_nm,applied }
+}
+
+/// Use directly with a sampled level and current, or use float_world for
+/// automatic displacement feedback, inlet, outlet and overflow accounting.
+pub fn box_float_load(b:BoxBody,w:WaterPlane) -> FloatLoad fails { BodyError } {
+    body_check(b)?
+    water_check(w)?
+    float_check(b,w.density)?
+    let f=body_frame(b)
+    water_load(b,w,f,wet_part(b,f,w.level))
+}

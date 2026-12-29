@@ -1,0 +1,141 @@
+namespace parallax
+
+// One Inspector field. Bytes, glyphs and cursor stops coincide in the PXS
+// alphabet. Storage belongs to Studio. No platform pointers survive an event.
+@repr(C) @derive(Copy)
+pub struct FieldLine {
+    text:[u8;204] = [0u8;204]
+    length:i32 = 0
+    limit:i32 = 0
+    cursor:i32 = 0
+    anchor:i32 = 0
+    first:i32 = 0
+}
+
+pub const LINE_TYPE:i32=0
+pub const LINE_ALL:i32=1
+pub const LINE_HOME:i32=2
+pub const LINE_END:i32=3
+pub const LINE_LEFT:i32=4
+pub const LINE_RIGHT:i32=5
+pub const LINE_BACK:i32=6
+pub const LINE_DELETE:i32=7
+
+priv fn line_stop(mut f:FieldLine,at:i32,shift:i32) {
+    f.cursor=at
+    if shift==0 { f.anchor=at }
+}
+
+priv fn line_replace(mut f:FieldLine,low:i32,high:i32,raw:[u8]) {
+    let space=f.limit-f.length+high-low
+    let insert=[0u8;200]
+    let n=0i32
+    for i in 0u64..std.num.min(raw.len(),200u64) {
+        if n>=space { break }
+        // '~' encodes a space on disk. Pasting invalid bytes alone must
+        // not erase the current selection.
+        if raw[i]>=32 && raw[i]<126 {
+            insert[n.to_u64()]=raw[i]
+            n+=1
+        }
+    }
+    if n==0 && raw.len()!=0 { return }
+    let delta=low+n-high
+    if delta>0 {
+        let i=f.length
+        while i>high {
+            i-=1
+            f.text[(i+delta).to_u64()]=f.text[i.to_u64()]
+        }
+    } else if delta<0 {
+        for i in high..f.length { f.text[(i+delta).to_u64()]=f.text[i.to_u64()] }
+    }
+    for i in 0..n { f.text[(low+i).to_u64()]=insert[i.to_u64()] }
+    f.length+=delta
+    f.text[f.length.to_u64()]=0
+    line_stop(mut f,low+n,0)
+    f.first=std.num.min(f.first,f.cursor)
+}
+
+@export("px_line_begin")
+pub fn line_begin(mut f:FieldLine,limit:i32,raw:[u8]) {
+    f=FieldLine { limit:std.num.clamp(limit,0,200) }
+    line_replace(mut f,0,0,raw)
+    f.anchor=0
+}
+
+@export("px_line_edit")
+pub fn line_edit(mut f:FieldLine,op:i32,ctrl:i32,shift:i32,raw:[u8]) {
+    let low=std.num.min(f.cursor,f.anchor)
+    let high=std.num.max(f.cursor,f.anchor)
+    if op==LINE_TYPE {
+        if raw.len()>0 { line_replace(mut f,low,high,raw) }
+        return
+    }
+    if op==LINE_ALL { f.cursor=f.length; f.anchor=0; return }
+    if op==LINE_HOME { line_stop(mut f,0,shift); return }
+    if op==LINE_END { line_stop(mut f,f.length,shift); return }
+    if op<LINE_LEFT || op>LINE_DELETE { return }
+    let left=op==LINE_LEFT || op==LINE_BACK
+    let remove=op==LINE_DELETE || op==LINE_BACK
+    if high>low {
+        if remove { line_replace(mut f,low,high,b""); return }
+        if shift==0 { line_stop(mut f,if left { low } else { high },0); return }
+    }
+    let at=f.cursor
+    if ctrl!=0 && left {
+        while at>0 && f.text[(at-1).to_u64()]==32 { at-=1 }
+        while at>0 && f.text[(at-1).to_u64()]!=32 { at-=1 }
+    } else if ctrl!=0 {
+        while at<f.length && f.text[at.to_u64()]!=32 { at+=1 }
+        while at<f.length && f.text[at.to_u64()]==32 { at+=1 }
+    } else if left && at>0 {
+        at-=1
+    } else if !left && at<f.length {
+        at+=1
+    }
+    if remove {
+        let a=std.num.min(at,f.cursor)
+        let b=std.num.max(at,f.cursor)
+        line_replace(mut f,a,b,b"")
+    } else {
+        line_stop(mut f,at,shift)
+    }
+}
+
+// Return an exclusive end. Keep the current left edge steady as the caret
+// moves, and reclaim unused space after deletions or a wider layout.
+@export("px_line_window")
+pub fn line_window(mut f:FieldLine,widths:[f32],room:f32) -> i32 {
+    if widths.len()<f.length.to_u64() { return -1 }
+    f.first=std.num.min(f.first,f.cursor)
+    let used=0.0f32
+    for i in f.first..f.cursor { used+=widths[i.to_u64()] }
+    while f.first<f.cursor && used>room {
+        used-=widths[f.first.to_u64()]
+        f.first+=1
+    }
+    let end=f.cursor
+    while end<f.length && used+widths[end.to_u64()]<=room {
+        used+=widths[end.to_u64()]
+        end+=1
+    }
+    if end==f.length {
+        while f.first>0 && used+widths[(f.first-1).to_u64()]<=room {
+            f.first-=1
+            used+=widths[f.first.to_u64()]
+        }
+    }
+    end
+}
+
+@export("px_line_at")
+pub fn line_at(mut f:FieldLine,widths:[f32],x:f32,shift:i32) {
+    let at=f.first
+    let pos=0.0f32
+    while at<f.length && at.to_u64()<widths.len() && x>=pos+widths[at.to_u64()]*0.5 {
+        pos+=widths[at.to_u64()]
+        at+=1
+    }
+    line_stop(mut f,at,shift)
+}

@@ -1,0 +1,185 @@
+namespace engine
+
+// Solve all attached ball joints together. Three Jacobian rows per
+// pivot. The shared body contributes both linear and angular response.
+@derive(Copy)
+priv struct ChainAxis {
+    index:u64 = 0
+    a:u64 = 0
+    b:u64 = 0
+    inva:f64 = 0.0
+    invb:f64 = 0.0
+    arm:[f64;3] = [0.0;3]
+    leg:[f64;3] = [0.0;3]
+    torque_a:[f64;3] = [0.0;3]
+    torque_b:[f64;3] = [0.0;3]
+    spin_a:[f64;3] = [0.0;3]
+    spin_b:[f64;3] = [0.0;3]
+    unit:[f64;3] = [0.0;3]
+    target:f64 = 0.0
+}
+
+priv struct ChainSystem {
+    rows:[ChainAxis;45] = [ChainAxis {};45]
+    factor:[f64;2025] = [0.0;2025]
+    size:u64 = 0
+}
+
+priv fn chain_response(l:ChainAxis,r:ChainAxis) -> f64 {
+    let same=bd(l.unit,r.unit)
+    let k=0.0f64
+    if l.a==r.a { k+=same*l.inva+bd(l.torque_a,r.spin_a) }
+    if l.b==r.b { k+=same*l.invb+bd(l.torque_b,r.spin_b) }
+    if l.a==r.b { k-=same*l.inva+bd(l.torque_a,r.spin_b) }
+    if l.b==r.a { k-=same*l.invb+bd(l.torque_b,r.spin_a) }
+    k
+}
+
+priv fn chain_factor(w:BoxWorld,h:f64,links:[ChainLink],mut system:ChainSystem) fails { BodyError } {
+    system.size=0
+    for i in 0u64..links.len() {
+        let l=links[i]
+        if l.broke!=0 { continue }
+        let a=body_frame(w.boxes[l.a])
+        let b=body_frame(w.boxes[l.b])
+        let arm=pin_world(a,l.arm)
+        let leg=pin_world(b,l.leg)
+        // The rotational part of each anchor travels an arc over h.
+        // Centre velocities integrate to the chord. Include the leading
+        // centripetal term here to avoid bleeding swing energy each time
+        // we remove a purely kinematic normal velocity at the next step.
+        let wa=w.boxes[l.a].spin
+        let wb=w.boxes[l.b].spin
+        let bias=scale3(sub3(bx(wa,bx(wa,arm)),bx(wb,bx(wb,leg))),0.5*h)
+        for j in 0u64..3 {
+            let unit=[0.0f64;3]
+            unit[j]=1.0
+            let ta=bx(arm,unit)
+            let tb=bx(leg,unit)
+            system.rows[system.size]=ChainAxis { index:i,a:l.a,b:l.b,inva:a.inv_mass,invb:b.inv_mass,
+                arm,leg,torque_a:ta,torque_b:tb,spin_a:angular_delta(a,ta),spin_b:angular_delta(b,tb),unit,target:bias[j] }
+            system.size+=1
+        }
+    }
+    // K = J M^-1 J^T is positive definite for an open tree with at
+    // most one fixed root. Reuse its lower Cholesky factor after each
+    // contact sweep, with reciprocals on the diagonal.
+    for i in 0u64..system.size {
+        for j in 0u64..i+1 {
+            let original=chain_response(system.rows[i],system.rows[j])
+            let entry=original
+            for k in 0u64..j { entry-=system.factor[i*45+k]*system.factor[j*45+k] }
+            if i==j {
+                if !(entry>1e-12*original && entry>0.0) {
+                    fail BodyError { why:"Ill-conditioned chain. Shorten the lever arms or reduce the mass ratio." }
+                }
+                system.factor[i*45+i]=1.0/entry.sqrt()
+            } else { system.factor[i*45+j]=entry*system.factor[j*45+j] }
+        }
+    }
+}
+
+priv fn chain_correct(mut w:BoxWorld,system:ChainSystem,mut impulses:[[f64;3];15]) -> f64 {
+    let x=[0.0f64;45]
+    for i in 0u64..system.size {
+        let row=system.rows[i]
+        let delta=relative_speed(w.boxes[row.a],w.boxes[row.b],row.arm,row.leg)
+        let v=row.target-delta[i%3]
+        for j in 0u64..i { v-=system.factor[45*i+j]*x[j] }
+        x[i]=v*system.factor[45*i+i]
+    }
+    let n=system.size
+    let largest=0.0f64
+    while n>0 {
+        n-=1
+        let v=x[n]
+        for j in n+1..system.size { v-=system.factor[45*j+n]*x[j] }
+        let change=v*system.factor[n*45+n]
+        x[n]=change
+        if change==0.0 { continue }
+        let r=system.rows[n]
+        if r.inva>0.0 {
+            w.boxes[r.a].velocity=plus3(w.boxes[r.a].velocity,r.unit,-change*r.inva)
+            w.boxes[r.a].spin=plus3(w.boxes[r.a].spin,r.spin_a,-change)
+        }
+        if r.invb>0.0 {
+            w.boxes[r.b].velocity=plus3(w.boxes[r.b].velocity,r.unit,change*r.invb)
+            w.boxes[r.b].spin=plus3(w.boxes[r.b].spin,r.spin_b,change)
+        }
+        impulses[r.index][n%3]+=change
+        largest=std.num.max(largest,change.abs())
+    }
+    largest
+}
+
+// Enforce the point velocities again after every unilateral contact
+// pass. The box manifolds use the same friction disk and restitution
+// rule as free boxes. An unloaded chain needs only one direct solve.
+priv fn chain_contacts(mut w:BoxWorld,h:f64,mut points:Vec<BodyPoint>,system:ChainSystem,
+                       mut impulses:[[f64;3];15]) {
+    let _=chain_correct(mut w,system,mut impulses)
+    let none=[PinDrive {};1]
+    points.clear()
+    box_constraints(mut w,h,mut points,none[0..0])
+    if points.is_empty() { return }
+    for pass in 0u64..96 {
+        let change=0.0f64
+        for k in 0u64..points.len() {
+            let i=if pass%2==0 { k } else { points.len()-1-k }
+            change=std.num.max(change,solve_body_point(mut w.boxes,mut points[i],none[0..0]))
+        }
+        change=std.num.max(change,chain_correct(mut w,system,mut impulses))
+        if change<1e-11 { break }
+    }
+}
+
+// Finite rotation can separate anchors by O(h²). For a tree there is
+// a unique correction up to a common translation. Pin its fixed body
+// or preserve the free component's centre of mass. The caller rejects
+// a large translation and retries the complete substep at half length.
+priv fn chain_align(mut w:BoxWorld,links:[ChainLink]) -> f64 {
+    let root=[16u64;16]
+    let move_by=[[0.0f64;3];16]
+    let largest=0.0f64
+    for i in 0u64..w.used {
+        if root[i]!=16 { continue }
+        root[i]=i
+        let added=true
+        while added {
+            added=false
+            for link in links {
+                if link.broke!=0 { continue }
+                let a=link.a
+                let b=link.b
+                if (root[a]==i)==(root[b]==i) { continue }
+                let pa=chain_anchor(w.boxes[a],link.arm)
+                let pb=chain_anchor(w.boxes[b],link.leg)
+                if root[a]==i {
+                    root[b]=i
+                    move_by[b]=plus3(move_by[a],sub3(pa,pb),1.0)
+                } else {
+                    root[a]=i
+                    move_by[a]=plus3(move_by[b],sub3(pb,pa),1.0)
+                }
+                added=true
+            }
+        }
+        let offset=[0.0f64;3]
+        let weight=0.0f64
+        for j in i..w.used {
+            if root[j]!=i { continue }
+            let kg=w.boxes[j].kg
+            if kg==0.0 { offset=move_by[j]; weight=1.0; break }
+            offset=plus3(offset,move_by[j],kg)
+            weight+=kg
+        }
+        offset=scale3(offset,1.0/weight)
+        for j in i..w.used {
+            if root[j]!=i || w.boxes[j].kg==0.0 { continue }
+            let d=sub3(move_by[j],offset)
+            w.boxes[j].center=plus3(w.boxes[j].center,d,1.0)
+            largest=std.num.max(largest,bd(d,d))
+        }
+    }
+    largest.sqrt()
+}

@@ -1,0 +1,102 @@
+namespace parallax
+
+// What the player has reached in this game: the best score, the wins and the
+// best time. PLAY.md, "Records". The file lies beside the saves. It goes by
+// the name of the game and not by its bytes, so an update keeps the records.
+
+@derive(std.Eq, Copy)
+pub struct Records { best:u32 = 0, wins:u32 = 0, time:u32 = 0 }
+
+// The most that a number on the screen can show.
+priv const RECORD_MOST:u32 = 2000000000
+priv const NEW_SCORE:i32 = 1
+priv const NEW_TIME:i32 = 2
+
+priv fn read_records(text:str) -> Option<Records> {
+    let doc=std.json.Value.parse(text) ?? return .None
+    if !doc.is_object() { return .None }
+    .Some(Records { best:record_of(doc,"best")?,wins:record_of(doc,"wins")?,time:record_of(doc,"bestTime")? })
+}
+
+priv fn record_of(doc:std.json.Value,key:str) -> Option<u32> {
+    let v=doc.get_view(key) ?? return .None
+    let n=v.as_u64() ?? return .None
+    if n>RECORD_MOST.to_u64() { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn records_text(r:Records) -> str { "{\"best\":${r.best},\"wins\":${r.wins},\"bestTime\":${r.time}}\n" }
+
+/// The records after a run, and which of them are new. They only ever get
+/// better. A lost run counts for the score, a time needs a win.
+priv fn with_run(r:Records,won:bool,score:u32,ticks:u32) -> (Records,i32) {
+    let out=r
+    let fresh=0i32
+    let points=std.num.min(score,RECORD_MOST)
+    if points>r.best { out.best=points; fresh+=NEW_SCORE }
+    if won {
+        out.wins=std.num.min(r.wins,RECORD_MOST-1)+1
+        let took=std.num.clamp(ticks,1u32,RECORD_MOST)
+        if r.time==0 || took<r.time { out.time=took; fresh+=NEW_TIME }
+    }
+    (out,fresh)
+}
+
+priv fn records_path(h:PlayHost) -> Option<(str,str)> needs { Desktop,std.sys.Fs } {
+    let dir=play_folder() ?? return .None
+    let name=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(h.name)))
+    .Some((dir.clone(),std.path.join(dir,"play-${name[0..32]}.records")))
+}
+
+/// Read the records again. A file that is damaged moves aside and they start
+/// at zero. False when it could not be moved, so it must not be written either.
+priv fn records_read(mut h:PlayHost,path:str) -> bool needs { std.sys.Fs } {
+    h.records=Records {}
+    if (try std.sys.Fs.lstat(path)) is .Err { return true }
+    if (try std.sys.Fs.read_regular_bounded_nofollow(path,4096)) is .Ok(bytes) {
+        let text=std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) ?? ""
+        if read_records(text) is .Some(r) { h.records=r; return true }
+    }
+    set_aside(path)>0
+}
+
+/// For the title. Nothing here may stop a game from starting.
+priv fn records_look(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    let (dir,path)=records_path(h) ?? return
+    let lock=Desktop.project_lock(dir)
+    if lock<0 { return }
+    defer Desktop.project_unlock(lock)
+    let known=h.records
+    let _=records_read(mut h,path)
+    h.records=best_of(h.records,known)
+}
+
+/// The run has just ended. Another window may play the same game, so this
+/// reads, adds and writes under one lock. What could not be stored still counts
+/// until the game is closed. False when that is so.
+priv fn records_add(mut h:PlayHost) -> bool needs { Desktop,std.sys.Fs } {
+    if h.state.status==play.PLAYING || (h.state.status==play.WON && has_levels(h) && !last_level(h)) { return true }
+    let known=h.records
+    if records_path(h) is .Some(place) {
+        let lock=Desktop.project_lock(place.0)
+        if lock>=0 {
+            defer Desktop.project_unlock(lock)
+            let free=records_read(mut h,place.1)
+            records_count(mut h,known)
+            return free && (try std.sys.Fs.write_atomic(place.1,std.bytes.of_str(records_text(h.records)))) is .Ok
+        }
+    }
+    records_count(mut h,known)
+    false
+}
+
+priv fn records_count(mut h:PlayHost,known:Records) {
+    let (after,fresh)=with_run(best_of(h.records,known),h.state.status==play.WON,play.run_score(h.at,h.state),play.run_ticks(h.at,h.state))
+    h.records=after
+    h.fresh=fresh
+}
+
+/// What this window knows and what the file says.
+priv fn best_of(a:Records,b:Records) -> Records {
+    Records { best:std.num.max(a.best,b.best),wins:std.num.max(a.wins,b.wins),
+              time:if a.time==0 || (b.time>0 && b.time<a.time) { b.time } else { a.time } }
+}

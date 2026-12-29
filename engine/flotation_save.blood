@@ -1,0 +1,64 @@
+namespace engine
+
+priv const FLOAT_MAGIC:u32 = 0x4c465850 // PXFL
+pub const MAX_FLOAT_SAVE:u64 = 3296
+
+priv fn float_origin(t:FloatWorld) -> [u8;32] fails { BodyError } {
+    let spec=t.tank
+    let fields=[spec.bed,spec.rim,spec.area_m2,spec.initial_m3,spec.density,spec.drag]
+    let bytes=[0u8;80]
+    for i in 0u64..6 { box_number(mut bytes,8*i,fields[i]) }
+    for i in 0u64..t.count { box_word(mut bytes,48+4*i,t.live.live.boxes[t.slots[i]].id) }
+    std.crypto.sha256(bytes[0..48+4*t.count])
+}
+
+pub fn float_save_size(t:FloatWorld) -> u64 { 84+chain_save_size(t.live) }
+
+pub fn float_save(t:FloatWorld,mut bytes:[u8]) -> u64 fails { BodyError } {
+    let n=float_save_size(t)
+    if bytes.len()<n { fail BodyError { why:"Provide $n bytes for this tank checkpoint." } }
+    box_word(mut bytes,0,FLOAT_MAGIC)
+    box_word(mut bytes,4,1)
+    box_word(mut bytes,8,t.count.to_u32())
+    box_word(mut bytes,12,n.to_u32())
+    for i in 0u64..32 { bytes[16+i]=t.source[i] }
+    box_number(mut bytes,48,t.state.volume_m3)
+    box_number(mut bytes,56,t.state.added_m3)
+    box_number(mut bytes,64,t.state.drained_m3)
+    box_number(mut bytes,72,t.state.spilled_m3)
+    let _=chain_save(t.live,mut bytes[80..n-4])?
+    let sum=box_checksum(bytes,n-4)
+    box_word(mut bytes,n-4,sum)
+    n
+}
+
+pub fn float_restore(boxes:[BoxBody],joints:[ChainJoint],tank:FloatTank,ids:[u32],
+                     bytes:[u8]) -> FloatWorld fails { BodyError } {
+    let n=bytes.len()
+    if n<552 || n>MAX_FLOAT_SAVE || std.bytes.load_u32_le(bytes,0)!=FLOAT_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 || std.bytes.load_u32_le(bytes,12).to_u64()!=n ||
+       box_checksum(bytes,n-4)!=std.bytes.load_u32_le(bytes,n-4) {
+        fail BodyError { why:"Expected one intact PXFL v1 tank checkpoint." }
+    }
+    let t=float_world(boxes,joints,tank,ids)?
+    if float_save_size(t)!=n || std.bytes.load_u32_le(bytes,8).to_u64()!=t.count || bytes[16..48]!=t.source {
+        fail BodyError { why:"Recreate the original tank and enrolled body IDs to load this checkpoint." }
+    }
+    t.live=chain_restore(boxes,joints,bytes[80..n-4])?
+    let v=read_number(bytes,48)
+    let added=read_number(bytes,56)
+    let drained=read_number(bytes,64)
+    let spilled=read_number(bytes,72)
+    let tick=t.live.live.tick
+    let max_flow=tick.to_f64()*tank.area_m2/30.0
+    let tolerance=(1.0+tank.initial_m3+max_flow)*(1e-12+tick.to_f64()*5e-16)
+    if !(v>=0.0 && v<=tank_space(t,tank.rim) && added>=0.0 && drained>=0.0 && spilled>=0.0 &&
+         added+drained<=max_flow+tolerance &&
+         (tank.initial_m3+added-drained-spilled-v).abs()<=tolerance) ||
+         (tick==0 && (v!=tank.initial_m3 || added!=0.0 || drained!=0.0 || spilled!=0.0)) {
+        fail BodyError { why:"Water volume, intake, drain and spill must balance within the available ticks." }
+    }
+    let state=FloatState { volume_m3:v,added_m3:added,drained_m3:drained,spilled_m3:spilled }
+    t.state=balance_tank(t,state)
+    move t
+}

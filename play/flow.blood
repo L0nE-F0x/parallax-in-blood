@@ -1,0 +1,129 @@
+namespace play
+
+// Path finding for followers: a breadth first search outward from the player
+// over half metre cells. Each cell keeps the direction of the next one, so
+// any number of followers share one search. It runs a few times a second and
+// stops as soon as every follower has been reached.
+priv const FLOW_DX:[i32;8] = [0,1,0,-1,1,1,-1,-1]
+priv const FLOW_DZ:[i32;8] = [1,0,-1,0,1,-1,1,-1]
+priv const FLOW_BACK:[u32;8] = [2,3,0,1,7,6,5,4]
+priv const FLOW_EVERY:u32 = 14
+priv const FLOW_CLEAR:f64 = 0.45
+
+@inline priv fn cell_of(v:f64) -> i32 {
+    let n=v*2.0+0.5
+    let i=n.to_i32()
+    if n<0.0 { i-1 } else { i }
+}
+
+@inline priv fn flow_at(s:State,cell:u64) -> u32 { (s.flow[cell/8]>>((cell%8)*4).to_u32())&15 }
+
+@inline priv fn flow_set(mut s:State,cell:u64,value:u32) {
+    let shift=((cell%8)*4).to_u32()
+    s.flow[cell/8]=(s.flow[cell/8]&(4294967295^(15u32<<shift)))|(value<<shift)
+}
+
+priv fn follows(s:State,i:u64) -> bool {
+    present(s,i) && ((s.motion[i]==FOLLOW && s.role[i]!=SHOT) || is(s.live[i],FOLLOWING))
+}
+
+// Mark the cells a body cannot stand in.
+priv fn draw_solids(s:State,near:Solids,mut grid:[u8],y:f64) {
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if !one_way(s,k) { draw_solid(s,block_of(s,k),mut grid,y) }
+    }
+    let x=s.flow_x.to_f64()*0.5
+    let z=s.flow_z.to_f64()*0.5
+    for b in blocks_in(near.land,x-1.0,z-1.0,x+49.0,z+49.0) { draw_solid(s,b,mut grid,y) }
+}
+
+priv fn draw_solid(s:State,b:Block,mut grid:[u8],y:f64) {
+    if !overlaps(y+STEP_UP,1.0,b.y,b.tall) { return }
+    let far=b.reach+FLOW_CLEAR
+    let x0=std.num.max(0,cell_of(b.x-far)-s.flow_x)
+    let x1=std.num.min(95,cell_of(b.x+far)-s.flow_x)
+    let z0=std.num.max(0,cell_of(b.z-far)-s.flow_z)
+    let z1=std.num.min(95,cell_of(b.z+far)-s.flow_z)
+    for cz in z0..z1+1 {
+        for cx in x0..x1+1 {
+            let x=(cx+s.flow_x).to_f64()*0.5
+            let z=(cz+s.flow_z).to_f64()*0.5
+            if stands_in(b,x,z,FLOW_CLEAR) { grid[(cz*96+cx).to_u64()]=1 }
+        }
+    }
+}
+
+priv fn refresh_flow(mut s:State,near:Solids) {
+    if s.tick<s.flow_tick { return }
+    let me=s.player.to_u64()
+    let ox=cell_of(s.objects[me].x)-48
+    let oz=cell_of(s.objects[me].z)-48
+    let wanted=[0u8;9216]
+    let waiting=0i32
+    for i in 0u64..s.count.to_u64() {
+        if !follows(s,i) || is(s.live[i],DIRECT) { continue }
+        let cx=cell_of(s.objects[i].x)-ox
+        let cz=cell_of(s.objects[i].z)-oz
+        if cx<0 || cz<0 || cx>95 || cz>95 { continue }
+        let cell=(cz*96+cx).to_u64()
+        if wanted[cell]==0 { waiting+=1 }
+        wanted[cell]=1
+    }
+    if waiting==0 { return }
+    s.flow_tick=s.tick+FLOW_EVERY
+    s.flow_x=ox
+    s.flow_z=oz
+    for i in 0u64..FLOW_WORDS { s.flow[i]=0 }
+    let grid=[0u8;9216]
+    draw_solids(s,near,mut grid,s.objects[me].y)
+
+    let queue=[0u32;9216]
+    let head=0u64
+    let tail=1u64
+    queue[0]=48*96+48
+    flow_set(mut s,48*96+48,9)
+    while head<tail && waiting>0 {
+        let cell=queue[head]
+        head+=1
+        if wanted[cell.to_u64()]==1 { waiting-=1 }
+        let cx=(cell%96).to_i32()
+        let cz=(cell/96).to_i32()
+        // Hugging a wall puts the player in a blocked cell. Leave it freely.
+        let close=(cx-48).abs()<=1 && (cz-48).abs()<=1
+        for d in 0u64..8 {
+            let nx=cx+FLOW_DX[d]
+            let nz=cz+FLOW_DZ[d]
+            if nx<0 || nz<0 || nx>95 || nz>95 { continue }
+            let next=(nz*96+nx).to_u64()
+            if flow_at(s,next)!=0 || (grid[next]==1 && !close) { continue }
+            // Never cut the corner of a wall.
+            if d>3 && !close && (grid[(cz*96+nx).to_u64()]==1 || grid[(nz*96+cx).to_u64()]==1) { continue }
+            // Store the way back, from the new cell to this one.
+            flow_set(mut s,next,FLOW_BACK[d]+1)
+            queue[tail]=next.to_u32()
+            tail+=1
+        }
+    }
+}
+
+/// Where to head next to get around solids, or .None when no path is known.
+priv fn next_step(s:State,x:f64,z:f64) -> Option<(f64,f64)> {
+    let cx=cell_of(x)-s.flow_x
+    let cz=cell_of(z)-s.flow_z
+    // A body pressed against a wall may stand in a blocked cell. Look around.
+    for ring in 0i32..2 {
+        for d in 0u64..(if ring==0 { 1u64 } else { 8u64 }) {
+            let ax=cx+FLOW_DX[d]*ring
+            let az=cz+FLOW_DZ[d]*ring
+            if ax<0 || az<0 || ax>95 || az>95 { continue }
+            let way=flow_at(s,(az*96+ax).to_u64())
+            // The search writes 1 to 9. A loaded state may hold anything.
+            if way==0 || way>9 { continue }
+            if way==9 || ring==1 { return .Some(((ax+s.flow_x).to_f64()*0.5,(az+s.flow_z).to_f64()*0.5)) }
+            let k=(way-1).to_u64()
+            return .Some(((ax+FLOW_DX[k]+s.flow_x).to_f64()*0.5,(az+FLOW_DZ[k]+s.flow_z).to_f64()*0.5))
+        }
+    }
+    .None
+}

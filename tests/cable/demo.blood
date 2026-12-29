@@ -1,0 +1,120 @@
+namespace mooring
+
+// Independent caller. Both native and wasm consumers receive exactly the
+// same bounded trace. Rendering and clock input stay outside this package.
+priv const N:u64 = 16
+priv const FRAMES:u64 = 720
+priv const STRIDE:u64 = 149
+
+@export("px_cable_meta")
+pub fn meta(which:u32) -> u32 {
+    let value=match which {
+        0 => FRAMES
+        1 => STRIDE
+        2 => N+1
+        3 => std.mem.size_of<engine.Cable>()
+        4 => engine.MAX_CABLE_SAVE
+        _ => 0u64
+    }
+    value.to_u32()
+}
+
+priv fn ramp(t:u64,begin:u64,end:u64) -> f32 {
+    if t<=begin { return 0.0 }
+    if t>=end { return 1.0 }
+    let x=(t-begin).to_f32()/(end-begin).to_f32()
+    x*x*(3.0-2.0*x)
+}
+
+priv fn scene(c:engine.Cable,t:u64) -> engine.CableDrive {
+    let down=ramp(t,120,240)-ramp(t,495,660)
+    let pull=ramp(t,270,350)
+    let a=engine.vec3(-2.25,3.1-1.56*down,-0.35*down)
+    let b=engine.vec3(2.25+1.00*pull,3.1-1.38*down+0.7*pull,0.45*down)
+    let load=engine.CableLoad {
+        node:N/2,mass_kg:0.45,
+        force_n:engine.vec3(0.0,0.0,3.0*(ramp(t,42,78)-ramp(t,120,168)))
+    }
+    let drive=engine.CableDrive { a:.Some(a),floor:.Some(0.0),load:.Some(load) }
+    if t<=360 {
+        drive.b=.Some(b)
+    } else if t>=510 {
+        let to=engine.vec3(2.25,3.1,0.0)
+        let tip=engine.cable_node(c,N) ?? return drive
+        let step=1.0f32/std.num.max(1.0f32,661.0-t.to_f32())
+        let from=tip.position
+        drive.b=.Some(engine.vec3(from.x+(to.x-from.x)*step,from.y+(to.y-from.y)*step,from.z+(to.z-from.z)*step))
+    }
+    move drive
+}
+
+priv fn record(c:engine.Cable,r:engine.CableReport,balls:[engine.Sphere],mut row:[f32]) -> bool {
+    let spec=engine.cable_spec(c)
+    let head=[r.tick.to_f32(),r.span_m,r.excess_m,r.stretch_m,r.penetration_m,r.contacts.to_f32(),
+              r.released.to_f32(),r.speed_limited.to_f32(),r.link_checks.to_f32(),r.sphere_checks.to_f32(),
+              r.worst_segment.to_f32(),spec.radius_m,spec.length_m]
+    for k in 0u64..head.len() { row[k]=head[k] }
+    if r.deepest is .Some(hit) {
+        row[13]=hit.node.to_f32()
+        row[14]=hit.collider.to_f32()
+        row[15]=hit.correction_m
+        row[16]=hit.normal.x
+        row[17]=hit.normal.y
+        row[18]=hit.normal.z
+        row[148]=if hit.on_link { 1.0f32 } else { 0.0f32 }
+    } else {
+        for k in 13u64..19 { row[k]=0.0 }
+        row[148]=0.0
+    }
+    for i in 0u64..balls.len() {
+        let at=19+4*i
+        let s=balls[i]
+        row[at]=s.center.x
+        row[at+1]=s.center.y
+        row[at+2]=s.center.z
+        row[at+3]=s.radius
+    }
+    row[27]=spec.iterations.to_f32()
+    row[28]=(N/2).to_f32()
+    for i in 0u64..=N {
+        let node=engine.cable_node(c,i) ?? return false
+        let at=29+7*i
+        let p=node.position
+        let v=node.velocity
+        row[at]=p.x
+        row[at+1]=p.y
+        row[at+2]=p.z
+        row[at+3]=v.x
+        row[at+4]=v.y
+        row[at+5]=v.z
+        row[at+6]=if node.pinned { 1.0f32 } else { 0.0f32 }
+    }
+    true
+}
+
+priv fn run(passes:u32,resume:u32,mut out:[f32]) -> bool fails { engine.CableError } {
+    let cable=engine.cable_start(
+        engine.CableSpec { segments:N,length_m:5.1,radius_m:0.045,mass_kg:0.72,damping:2.5,iterations:passes.to_u64() },
+        engine.vec3(-2.25,3.1,0.0),engine.vec3(2.25,3.1,0.0))?
+    let balls=[engine.Sphere { center:engine.vec3(-0.82,0.61,0.0),radius:0.61 },
+               engine.Sphere { center:engine.vec3(0.82,0.65,0.04),radius:0.65 }]
+    for t in 1u64..=FRAMES {
+        let d=scene(cable,t)
+        let report=engine.cable_step(mut cable,d,balls)?
+        if !record(cable,report,balls,mut out[(t-1)*STRIDE..t*STRIDE]) { return false }
+        if t==resume.to_u64() {
+            let save=[0u8;836]
+            let size=engine.cable_save(cable,mut save)?
+            cable=engine.cable_restore(save[0..size])?
+        }
+    }
+    true
+}
+
+/// Resume zero means uninterrupted. The report must fit before any writes.
+@export("px_cable_frames")
+pub fn frames(passes:u32,resume:u32,mut out:[f32]) -> u32 {
+    if out.len()!=FRAMES*STRIDE || resume.to_u64()>=FRAMES { return 0 }
+    let ok=run(passes,resume,mut out) catch { engine.CableError { .. } => return 0 }
+    if ok { FRAMES.to_u32() } else { 0u32 }
+}

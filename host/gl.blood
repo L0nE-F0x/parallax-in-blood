@@ -1,0 +1,270 @@
+namespace host
+
+// OpenGL without a C loader. SDL returns each entry point as an address, and
+// an `@indirect` operation calls that address with a checked C signature. The
+// same address can have several views, one per element type, so no buffer is
+// cast. Windows needs this too: opengl32.dll exports nothing after GL 1.1.
+priv const TRIANGLES:u32 = 0x0004
+priv const STRIP:u32 = 0x0005
+priv const DEPTH_BIT:u32 = 0x0100
+priv const ONE:u32 = 1
+priv const REST_ALPHA:u32 = 0x0303 // GL_ONE_MINUS_SRC_ALPHA
+priv const LESS:u32 = 0x0201
+priv const LEQUAL:u32 = 0x0203
+priv const ALWAYS:u32 = 0x0207
+priv const DITHER:u32 = 0x0BD0
+priv const BLEND:u32 = 0x0BE2
+priv const DEPTH_TEST:u32 = 0x0B71
+priv const TEXTURE_2D:u32 = 0x0DE1
+priv const BYTES:u32 = 0x1401
+priv const SHORTS:u32 = 0x1403
+priv const WORDS:u32 = 0x1405
+priv const FLOATS:u32 = 0x1406
+priv const HALVES:u32 = 0x140B
+priv const DEPTH:u32 = 0x1902
+priv const RED:u32 = 0x1903
+priv const RGBA:u32 = 0x1908
+priv const NEAREST:i32 = 0x2600
+priv const LINEAR:i32 = 0x2601
+priv const TRILINEAR:i32 = 0x2703
+priv const MAG_FILTER:u32 = 0x2800
+priv const MIN_FILTER:u32 = 0x2801
+priv const WRAP_S:u32 = 0x2802
+priv const WRAP_T:u32 = 0x2803
+priv const CLAMP:i32 = 0x812F
+priv const MAX_LEVEL:u32 = 0x813D
+priv const RGBA8:u32 = 0x8058
+priv const SRGB8_ALPHA8:u32 = 0x8C43
+priv const R8:u32 = 0x8229
+priv const RGBA32F:u32 = 0x8814
+priv const RGBA16F:u32 = 0x881A
+priv const DEPTH24:u32 = 0x81A6
+priv const POLYGON_OFFSET:u32 = 0x8037
+priv const TEXTURE0:u32 = 0x84C0
+priv const ANISOTROPY:u32 = 0x84FE
+priv const MOST_ANISOTROPY:u32 = 0x84FF
+priv const TIME_ELAPSED:u32 = 0x88BF
+priv const QUERY_RESULT:u32 = 0x8866
+priv const QUERY_READY:u32 = 0x8867
+priv const COMPARE_MODE:u32 = 0x884C
+priv const COMPARE_FUNC:u32 = 0x884D
+priv const COMPARE_REF:i32 = 0x884E
+priv const ARRAY:u32 = 0x8892
+priv const ELEMENTS:u32 = 0x8893
+priv const STREAM:u32 = 0x88E0
+priv const STATIC:u32 = 0x88E4
+priv const DYNAMIC:u32 = 0x88E8
+priv const FRAGMENT:u32 = 0x8B30
+priv const VERTEX:u32 = 0x8B31
+priv const COMPILED:u32 = 0x8B81
+priv const LINKED:u32 = 0x8B82
+priv const FRAME_OK:u32 = 0x8CD5
+priv const COLOR0:u32 = 0x8CE0
+priv const DEPTH_POINT:u32 = 0x8D00
+priv const FRAMEBUFFER:u32 = 0x8D40
+
+/// Calls through an address. Only this package can reach the operations.
+pub shareable extern service GL {
+    @indirect priv fn enums(f:u64,a:u32)
+    @indirect priv fn enums2(f:u64,a:u32,b:u32)
+    @indirect priv fn clear_colour(f:u64,r:f32,g:f32,b:f32,a:f32)
+    @indirect priv fn depth_mask(f:u64,on:u8)
+    @indirect priv fn make(f:u64,n:i32,@ptr mut ids:[u32])
+    @indirect priv fn drop(f:u64,n:i32,@ptr ids:[u32])
+    @indirect priv fn create(f:u64) -> u32
+    @indirect priv fn create_shader(f:u64,kind:u32) -> u32
+    @indirect priv fn source(f:u64,id:u32,n:i32,@ptr text:[u64],@ptr size:Option<[i32]>)
+    @indirect priv fn read_int(f:u64,id:u32,what:u32,@ptr mut out:[i32])
+    @indirect priv fn read_word(f:u64,id:u32,what:u32,@ptr mut out:[u32])
+    @indirect priv fn read_long(f:u64,id:u32,what:u32,@ptr mut out:[u64])
+    @indirect priv fn get_float(f:u64,what:u32,@ptr mut out:[f32])
+    @indirect priv fn read_log(f:u64,id:u32,room:i32,@ptr mut size:[i32],@ptr mut out:[u8])
+    @indirect priv fn text(f:u64,what:u32) -> Option<std.ffi.CStr>
+    @indirect priv fn uniform_at(f:u64,id:u32,name:std.ffi.CStr) -> i32
+    @indirect priv fn u1f(f:u64,at:i32,a:f32)
+    @indirect priv fn u1i(f:u64,at:i32,a:i32)
+    @indirect priv fn u2f(f:u64,at:i32,a:f32,b:f32)
+    @indirect priv fn u3f(f:u64,at:i32,a:f32,b:f32,c:f32)
+    @indirect priv fn vectors(f:u64,at:i32,n:i32,@ptr v:[f32])
+    @indirect priv fn uvectors(f:u64,at:i32,n:i32,@ptr v:[u32])
+    @indirect priv fn matrix(f:u64,at:i32,n:i32,flip:u8,@ptr v:[f32])
+    @indirect priv fn floats(f:u64,target:u32,bytes:i64,@ptr v:Option<[f32]>,usage:u32)
+    @indirect priv fn words(f:u64,target:u32,bytes:i64,@ptr v:[u32],usage:u32)
+    @indirect priv fn bytes(f:u64,target:u32,bytes:i64,@ptr v:[u8],usage:u32)
+    @indirect priv fn patch(f:u64,target:u32,at:i64,bytes:i64,@ptr v:[f32])
+    @indirect priv fn attribute(f:u64,at:u32,n:i32,kind:u32,norm:u8,stride:i32,offset:u64)
+    @indirect priv fn whole(f:u64,at:u32,n:i32,kind:u32,stride:i32,offset:u64)
+    @indirect priv fn fixed(f:u64,at:u32,x:f32,y:f32,z:f32,w:f32)
+    @indirect priv fn fixed_whole(f:u64,at:u32,x:u32,y:u32,z:u32,w:u32)
+    @indirect priv fn draw(f:u64,shape:u32,first:i32,n:i32)
+    @indirect priv fn draw_copies(f:u64,shape:u32,first:i32,n:i32,copies:i32)
+    @indirect priv fn draw_many(f:u64,shape:u32,n:i32,kind:u32,offset:u64,copies:i32)
+    @indirect priv fn attach_image(f:u64,target:u32,point:u32,kind:u32,id:u32,level:i32)
+    @indirect priv fn status(f:u64,target:u32) -> u32
+    @indirect priv fn offset(f:u64,factor:f32,units:f32)
+    @indirect priv fn viewport(f:u64,x:i32,y:i32,w:i32,h:i32)
+    @indirect priv fn image(f:u64,target:u32,level:i32,inside:i32,w:i32,h:i32,border:i32,layout:u32,kind:u32,@ptr v:Option<[u8]>)
+    @indirect priv fn rows(f:u64,target:u32,level:i32,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr v:[f32])
+    @indirect priv fn byte_rows(f:u64,target:u32,level:i32,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr v:[u8])
+    @indirect priv fn storage(f:u64,target:u32,levels:i32,inside:u32,w:i32,h:i32)
+    @indirect priv fn param(f:u64,target:u32,what:u32,v:i32)
+    @indirect priv fn paramf(f:u64,target:u32,what:u32,v:f32)
+    @indirect priv fn pixels(f:u64,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr mut v:[u8])
+}
+
+/// Entry points of the current context. A missing one refuses the context.
+@derive(Copy)
+pub struct Gl {
+    priv active:u64 = 0
+    priv attach:u64 = 0
+    priv begin_query:u64 = 0
+    priv bind_buffer:u64 = 0
+    priv bind_frame:u64 = 0
+    priv bind_texture:u64 = 0
+    priv bind_array:u64 = 0
+    priv buffer:u64 = 0
+    priv buffer_part:u64 = 0
+    priv blend:u64 = 0
+    priv check_frame:u64 = 0
+    priv clear:u64 = 0
+    priv compile:u64 = 0
+    priv create_program:u64 = 0
+    priv create_shader:u64 = 0
+    priv delete_arrays:u64 = 0
+    priv delete_buffers:u64 = 0
+    priv delete_frames:u64 = 0
+    priv delete_program:u64 = 0
+    priv delete_shader:u64 = 0
+    priv delete_textures:u64 = 0
+    priv depth_func:u64 = 0
+    priv depth_mask:u64 = 0
+    priv disable:u64 = 0
+    priv enable:u64 = 0
+    priv draw:u64 = 0
+    priv draw_many:u64 = 0
+    priv draw_copies:u64 = 0
+    priv draw_buffer:u64 = 0
+    priv read_buffer:u64 = 0
+    priv enable_attribute:u64 = 0
+    priv attribute:u64 = 0
+    priv whole:u64 = 0
+    priv fixed:u64 = 0
+    priv fixed_whole:u64 = 0
+    priv divisor:u64 = 0
+    priv end_query:u64 = 0
+    priv attach_image:u64 = 0
+    priv gen_buffers:u64 = 0
+    priv gen_frames:u64 = 0
+    priv gen_textures:u64 = 0
+    priv gen_arrays:u64 = 0
+    priv gen_queries:u64 = 0
+    priv mipmaps:u64 = 0
+    priv error:u64 = 0
+    priv get_float:u64 = 0
+    priv get_text:u64 = 0
+    priv program_int:u64 = 0
+    priv program_log:u64 = 0
+    priv shader_int:u64 = 0
+    priv shader_log:u64 = 0
+    priv query_word:u64 = 0
+    priv query_long:u64 = 0
+    priv link:u64 = 0
+    priv offset:u64 = 0
+    priv pixels:u64 = 0
+    priv source:u64 = 0
+    priv image:u64 = 0
+    priv rows:u64 = 0
+    priv storage:u64 = 0
+    priv param:u64 = 0
+    priv paramf:u64 = 0
+    priv uniform_at:u64 = 0
+    priv u1f:u64 = 0
+    priv u1i:u64 = 0
+    priv u2f:u64 = 0
+    priv u3f:u64 = 0
+    priv u3fv:u64 = 0
+    priv u4fv:u64 = 0
+    priv u4uiv:u64 = 0
+    priv m3:u64 = 0
+    priv m4:u64 = 0
+    priv use_program:u64 = 0
+    priv viewport:u64 = 0
+}
+
+/// The name of the first entry point the driver does not have.
+@derive(Copy)
+pub struct NoGl { pub name:std.ffi.CStr }
+
+priv fn entry(name:std.ffi.CStr) -> u64 needs { Sdl } fails { NoGl } {
+    let f=Sdl.gl_proc(name)
+    if f==0 { fail NoGl { name } }
+    f
+}
+
+priv fn load_gl(old:bool) -> Gl needs { Sdl } fails { NoGl } {
+    Gl {
+        active:entry(c"glActiveTexture")?,attach:entry(c"glAttachShader")?,
+        begin_query:entry(c"glBeginQuery")?,bind_buffer:entry(c"glBindBuffer")?,
+        bind_frame:entry(c"glBindFramebuffer")?,bind_texture:entry(c"glBindTexture")?,
+        bind_array:entry(c"glBindVertexArray")?,buffer:entry(c"glBufferData")?,
+        buffer_part:entry(c"glBufferSubData")?,blend:entry(c"glBlendFunc")?,check_frame:entry(c"glCheckFramebufferStatus")?,
+        clear:entry(c"glClear")?,compile:entry(c"glCompileShader")?,
+        create_program:entry(c"glCreateProgram")?,create_shader:entry(c"glCreateShader")?,
+        delete_arrays:entry(c"glDeleteVertexArrays")?,delete_buffers:entry(c"glDeleteBuffers")?,
+        delete_frames:entry(c"glDeleteFramebuffers")?,delete_program:entry(c"glDeleteProgram")?,delete_shader:entry(c"glDeleteShader")?,
+        delete_textures:entry(c"glDeleteTextures")?,depth_func:entry(c"glDepthFunc")?,
+        depth_mask:entry(c"glDepthMask")?,disable:entry(c"glDisable")?,enable:entry(c"glEnable")?,
+        draw:entry(c"glDrawArrays")?,draw_many:entry(c"glDrawElementsInstanced")?,
+        draw_copies:entry(c"glDrawArraysInstanced")?,whole:entry(c"glVertexAttribIPointer")?,
+        fixed:entry(c"glVertexAttrib4f")?,fixed_whole:entry(c"glVertexAttribI4ui")?,
+        draw_buffer:entry(c"glDrawBuffer")?,read_buffer:entry(c"glReadBuffer")?,
+        enable_attribute:entry(c"glEnableVertexAttribArray")?,attribute:entry(c"glVertexAttribPointer")?,
+        divisor:entry(c"glVertexAttribDivisor")?,end_query:entry(c"glEndQuery")?,
+        attach_image:entry(c"glFramebufferTexture2D")?,gen_buffers:entry(c"glGenBuffers")?,
+        gen_frames:entry(c"glGenFramebuffers")?,gen_textures:entry(c"glGenTextures")?,
+        gen_arrays:entry(c"glGenVertexArrays")?,gen_queries:entry(c"glGenQueries")?,
+        mipmaps:entry(c"glGenerateMipmap")?,error:entry(c"glGetError")?,
+        get_float:entry(c"glGetFloatv")?,get_text:entry(c"glGetString")?,
+        program_int:entry(c"glGetProgramiv")?,program_log:entry(c"glGetProgramInfoLog")?,
+        shader_int:entry(c"glGetShaderiv")?,shader_log:entry(c"glGetShaderInfoLog")?,
+        query_word:entry(c"glGetQueryObjectuiv")?,query_long:entry(c"glGetQueryObjectui64v")?,
+        link:entry(c"glLinkProgram")?,offset:entry(c"glPolygonOffset")?,
+        pixels:entry(c"glReadPixels")?,source:entry(c"glShaderSource")?,
+        image:entry(c"glTexImage2D")?,rows:entry(c"glTexSubImage2D")?,
+        // Absent from OpenGL 4.1. See `storage`.
+        storage:if old { 0u64 } else { Sdl.gl_proc(c"glTexStorage2D") },
+        param:entry(c"glTexParameteri")?,paramf:entry(c"glTexParameterf")?,
+        uniform_at:entry(c"glGetUniformLocation")?,u1f:entry(c"glUniform1f")?,
+        u1i:entry(c"glUniform1i")?,u2f:entry(c"glUniform2f")?,u3f:entry(c"glUniform3f")?,
+        u3fv:entry(c"glUniform3fv")?,u4fv:entry(c"glUniform4fv")?,u4uiv:entry(c"glUniform4uiv")?,
+        m3:entry(c"glUniformMatrix3fv")?,m4:entry(c"glUniformMatrix4fv")?,
+        use_program:entry(c"glUseProgram")?,viewport:entry(c"glViewport")?,
+    }
+}
+
+priv fn one(make:u64) -> u32 needs { GL } {
+    let id=[0u32;1]
+    GL.make(make,1,mut id)
+    id[0]
+}
+
+priv fn clean(g:Gl) -> bool needs { GL } { GL.create(g.error)==0 }
+
+priv fn bind_unit(g:Gl,unit:u32,id:u32) needs { GL } {
+    GL.enums(g.active,TEXTURE0+unit)
+    GL.enums2(g.bind_texture,TEXTURE_2D,id)
+}
+
+// Storage of a fixed size. OpenGL 4.1, the newest on macOS, makes each level
+// by itself instead.
+priv fn storage(g:Gl,levels:i32,inside:u32,w:i32,h:i32) needs { GL } {
+    if g.storage!=0 { GL.storage(g.storage,TEXTURE_2D,levels,inside,w,h); return }
+    let layout=if inside==DEPTH24 { DEPTH } else { RGBA }
+    let kind=if inside==DEPTH24 { WORDS } else if inside==RGBA16F { HALVES } else if inside==RGBA32F { FLOATS } else { BYTES }
+    for level in 0i32..levels {
+        GL.image(g.image,TEXTURE_2D,level,inside.to_i32(),std.num.max(1i32,w>>level),std.num.max(1i32,h>>level),0,layout,kind,.None)
+    }
+    GL.param(g.param,TEXTURE_2D,MAX_LEVEL,levels-1)
+}
+
+priv fn find(g:Gl,id:u32,name:std.ffi.CStr) -> i32 needs { GL } { GL.uniform_at(g.uniform_at,id,name) }

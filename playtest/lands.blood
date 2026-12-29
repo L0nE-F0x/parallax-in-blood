@@ -1,0 +1,88 @@
+namespace playtest
+
+// Games in large worlds. The index of the world is part of the payload, and
+// here the whole world is read before the first tick, so nothing ever waits.
+
+/// One "--world LEVEL=FOLDER". A game with one scene has level 1.
+priv struct Place { level:u32, folder:str }
+
+/// Take these options out of the arguments, wherever they stand.
+priv fn take_worlds(mut args:Vec<str>) -> Option<Vec<Place>> needs { std.sys.Stdio } {
+    let rest:Vec<str> = []
+    let out:Vec<Place> = []
+    let i=0u64
+    while i<args.len() {
+        if args[i]!="--world" { rest.push(args[i].clone()); i+=1; continue }
+        let text=if i+1<args.len() { args[i+1].clone() } else { "" }
+        let cut=text.find("=") ?? 0
+        let level=std.num.parse_u64(text[0..cut]) ?? 0
+        let known=for p in out { if p.level.to_u64()==level { break true } } else { false }
+        if level==0 || level>play.MAX_LEVELS || known || cut+1>=text.len() {
+            std.sys.Stdio.eprintln("--world needs a level and its folder, once for each level, such as --world 1=Game/scene.world.")
+            return .None
+        }
+        out.push(Place { level:level.to_u32(),folder:text[cut+1..text.len()].clone() })
+        i+=2
+    }
+    args=move rest
+    .Some(move out)
+}
+
+priv fn folder_of(worlds:Vec<Place>,level:u32) -> str {
+    for p in worlds { if p.level==level { return p.folder.clone() } }
+    ""
+}
+
+/// Bind the payload to the index used to validate its scenery targets.
+priv fn bind_world(doc:play.Doc,worlds:Vec<Place>,level:u32) -> Option<([u8;32],Option<play.Issue>)> needs { std.sys.Fs, std.sys.Stdio } {
+    let folder=folder_of(worlds,level)
+    let none=[0u8;32]
+    if folder.is_empty() { return .Some((none,play.scenery_target(doc,none))) }
+    let w=read_world(folder) ?? return .None
+    .Some((w.hash,squares.scenery_targets(doc,w,folder)))
+}
+
+priv fn read_world(folder:str) -> Option<regions.World> needs { std.sys.Fs, std.sys.Stdio } {
+    let w=regions.World {}
+    let raw=std.sys.Fs.read_regular_bounded("$folder/index.pxr",regions.INDEX_BYTES) ?? {
+        std.sys.Stdio.eprintln("Cannot read $folder/index.pxr.")
+        return .None
+    }
+    let code=regions.read_index(mut w,raw.view_of())
+    if code==regions.OK { return .Some(move w) }
+    std.sys.Stdio.eprintln("$folder/index.pxr line ${w.line}: ${regions.reason(code)}")
+    .None
+}
+
+/// The scenery around a level, all of it. Nothing for a game without a world.
+priv fn land_for(payload:[u8],worlds:Vec<Place>,level:u32) -> Option<play.Land> needs { std.sys.Fs, std.sys.Stdio } {
+    let need=play.world_hash(payload)
+    let folder=folder_of(worlds,level)
+    if need==[0u8;32] { return .Some(play.Land {}) }
+    if folder.is_empty() {
+        std.sys.Stdio.eprintln("Level $level plays in a large world. Name its folder with --world $level=FOLDER.")
+        return .None
+    }
+    let w=read_world(folder) ?? return .None
+    if w.hash!=need {
+        std.sys.Stdio.eprintln("$folder is not the world this game was packed with. Pack it again.")
+        return .None
+    }
+    let land=squares.land_of(w)
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for i in 0u64..w.regions.to_u64() {
+        let r=w.rows[i]
+        let path="$folder/${r.rx}_${r.rz}.pxs"
+        let raw=std.sys.Fs.read_regular_bounded(path,regions.SCENE_BYTES) ?? {
+            std.sys.Stdio.eprintln("Cannot read $path.")
+            return .None
+        }
+        let code=regions.read_region(w,i,raw.view_of(),mut items.view_of_mut())
+        if code!=regions.OK {
+            std.sys.Stdio.eprintln("$path: ${regions.reason(code)}")
+            return .None
+        }
+        land.put(i,squares.blocks_of(w,items.view_of()[0..r.count.to_u64()]))
+    }
+    .Some(move land)
+}

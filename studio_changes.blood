@@ -1,0 +1,379 @@
+namespace parallax
+
+// One history per open scene. A save number counts accepted observations,
+// not writes which may have been coalesced between two polls. Never retain
+// filesystem paths, full snapshots, authored game text or untrusted markup.
+priv const CHANGES_TAB:i32 = 1031
+priv const CHANGE_OLDER:i32 = 1032
+priv const CHANGE_NEWER:i32 = 1033
+priv const CHANGE_FIND:i32 = 1034
+priv const CHANGE_LIMIT:u64 = 36
+priv const PER_PAGE:u64 = 3
+priv struct Change {
+    number:i32=0
+    id:i32=0
+    removed_id:i32=0
+    rule_id:i32=0
+    related:[i32;4]=[0;4]
+    field:str=""
+    // Manifest comparisons keep only display-safe references, never a path.
+    binding:str=""
+    prior:str=""
+    saved:str=""
+    before:i32=0
+    after:i32=0
+    title:str=""
+    detail:str=""
+    old_rgb:i32= -1
+    new_rgb:i32= -1
+}
+priv struct ChangeLog {
+    file:str=""
+    number:i32=0
+    first:u64=0
+    rows:Vec<Change> = []
+    overflow:bool=false
+    history:bool=false
+}
+
+priv fn change_add(mut log:ChangeLog,id:i32,title:str,detail:str) {
+    if log.rows.len()>=(if log.history { HISTORY_LIMIT } else { CHANGE_LIMIT }) { log.overflow=true; return }
+    log.rows.push(Change { number:log.number,id,title:title.clone(),detail:detail.clone() })
+}
+
+priv fn change_title(item:Placement) -> str {
+    let name=node_name(item)
+    if name.is_empty() { "#${item.id}   Model ${item.slot}" } else { "#${item.id}   $name" }
+}
+
+priv fn change_item(mut log:ChangeLog,b:Placement,a:Placement) {
+    let name=change_title(a)
+    // More than one property can change in one atomic patch. Keep each
+    // before/after pair intact, even on a multi-object rename and move.
+    if b.x!=a.x || b.z!=a.z {
+        change_add(mut log,a.id,name,"Position X/Z   (${b.x}, ${b.z})  to  (${a.x}, ${a.z}) m")
+    }
+    if b.height!=a.height { change_add(mut log,a.id,name,"Height   ${b.height}  to  ${a.height} m") }
+    if b.yaw!=a.yaw { change_add(mut log,a.id,name,"Rotation   ${b.yaw}  to  ${a.yaw} degrees") }
+    if b.slot!=a.slot { change_add(mut log,a.id,name,"Model slot   ${b.slot}  to  ${a.slot}") }
+    if b.name!=a.name {
+        let old=if node_name(b).is_empty() { "(unnamed)" } else { node_name(b) }
+        let next=if node_name(a).is_empty() { "(unnamed)" } else { node_name(a) }
+        change_add(mut log,a.id,name,"Name   $old  to  $next")
+    }
+    if b.group!=a.group {
+        let old=if node_group(b).is_empty() { "(root)" } else { node_group(b) }
+        let next=if node_group(a).is_empty() { "(root)" } else { node_group(a) }
+        change_add(mut log,a.id,name,"Group   $old  to  $next")
+    }
+}
+
+priv fn change_value(component:[i32;15],i:u64) -> str {
+    let n=component[i]
+    if i==1 { return title_case(play.ROLES[n.to_u64()]) }
+    if i==2 { return title_case(play.MOTIONS[n.to_u64()]) }
+    if i==14 { return if n<0 { "default" } else { hex_colour(n) } }
+    if i==5 && (component[2]==play.SPIN || component[2]==play.TRACK) { return "$n degrees/s" }
+    with_unit(n,play.COLUMN_UNITS[i])
+}
+
+priv fn change_colour(mut log:ChangeLog,id:i32,title:str,label:str,before:i32,after:i32) {
+    let i=log.rows.len()
+    change_add(mut log,id,title,"$label   ${hex_colour(before)}  to  ${hex_colour(after)}")
+    if i<log.rows.len() {
+        log.rows[i].old_rgb=before
+        log.rows[i].new_rgb=after
+    }
+}
+
+priv fn change_light(mut log:ChangeLog,b:Gameplay,a:Gameplay,item:Placement) {
+    let old=object_light(b,item.id)
+    if object_light(a,item.id) is .Some(row) {
+        if old is .Some(prev) {
+            for k in 1u64..play.LAMP_COLUMNS {
+                if row[k]==prev[k] { continue }
+                if k==1 {
+                    change_colour(mut log,item.id,change_title(item),"Light colour",prev[k],row[k])
+                } else {
+                    change_add(mut log,item.id,change_title(item),"Light / ${LIGHT_LABELS[k]}   ${light_word(prev,k)}  to  ${light_word(row,k)}")
+                }
+            }
+        } else {
+            change_add(mut log,item.id,change_title(item),"Light added   ${light_word(row,1)}   /   ${light_word(row,2)}")
+        }
+    } else if old is .Some(prev) {
+        change_add(mut log,item.id,change_title(item),"Light removed   ${light_word(prev,1)}")
+    }
+}
+
+priv fn rule_row(g:Gameplay,id:i32) -> Option<u64> {
+    for i in 0u64..g.rules.len() { if rule_id(g,i)==id { return .Some(i) } }
+    .None
+}
+
+// The action target is the preferred Frame anchor. Both targets and both
+// triggers remain filterable when a rule changes its references.
+priv fn rule_refs(r:[i32;7],player:i32) -> (i32,i32) {
+    let action=r[3]
+    let subject=if r[0]==8 && r[1]==0 { player }
+        else if r[0]==8 || (r[0]>=2 && r[0]<=6) || play.surface_event(r[0]) || play.inventory_event(r[0]) { r[1] } else { 0i32 }
+    let target=if (action>=1 && action<=4) || (action>=11 && action<=13) ||
+                    (action>=play.PLAY_SOUND && action<=play.STOP_SOUND) { r[4] }
+        else if action==play.PARTICLE_BURST && r[4]>0 { r[4] }
+        else if action==play.PARTICLE_BURST || action==7 || action==8 || play.set_by(action) is .Some { player }
+        else { 0i32 }
+    (target,subject)
+}
+
+priv fn rule_value(r:[i32;7],k:u64) -> str {
+    let n=r[k]
+    if k==0 && play.inventory_event(n) { return stock_title(n,true) }
+    if k==3 && play.inventory_action(n) { return stock_title(n,false) }
+    if k==0 { return title_case(play.EVENTS[n.to_u64()]) }
+    if k==3 { return title_case(play.ACTIONS[n.to_u64()]) }
+    if k==1 && r[0]!=play.ON_PHASE {
+        if n>0 { return "#$n" }
+        return if play.surface_event(r[0]) { "Other ground" } else if r[0]==8 { "Player" } else if play.inventory_event(r[0]) { "Anywhere" } else { "Any" }
+    }
+    if r[3]==play.REMOVE_SCENERY {
+        if k==4 { return "World #$n" }
+        if k==5 { return "Square ${square_label(n)}" }
+    }
+    if k==4 {
+        if n>0 { return "#$n" }
+        return if r[3]==play.PARTICLE_BURST { "Player" } else { "None" }
+    }
+    if k==2 && r[0]==play.LANDING { return if n<=20 { "Any impact" } else { "${decimal(n,10)} m/s" } }
+    if k==2 && r[0]==play.FOOTSTEP { return match n { 1 => "Left", 2 => "Right", _ => "Both" } }
+    if k==2 && (r[0]==9 || r[0]==play.ON_PHASE) { return "${decimal(n,10)} s" }
+    if k==5 {
+        if r[3]==11 { return "${decimal(n,10)} m/s" }
+        if r[3]==15 { return "${decimal(n,10)} s" }
+        if play.set_by(r[3]) is .Some(index) { return with_unit(n,play.SETTING_UNITS[index]) }
+    }
+    "$n"
+}
+
+priv fn rule_trigger(r:[i32;7]) -> str {
+    let trigger=rule_value(r,0)
+    if play.surface_event(r[0]) { return "$trigger   ${rule_value(r,1)}   ${rule_value(r,2)}" }
+    if r[1]!=0 || r[0]==8 { trigger.push(" ${rule_value(r,1)}") }
+    trigger
+}
+
+// A whole-rule addition or removal must show both sides of a trade.
+// Use the persistent letters here, keeping custom level text off the log.
+priv fn rule_terms(r:[i32;7]) -> str {
+    let trigger=rule_trigger(r)
+    if play.inventory_event(r[0]) {
+        let name=item_label("",((r[0]-play.HAS_A)%4).to_u64())
+        let zone=if r[1]>0 { " in #${r[1]}" } else { " anywhere" }
+        trigger=if r[0]>=play.SPEND_A { "Spend ${r[2]} $name$zone" } else { "Has at least ${r[2]} $name$zone" }
+    }
+    if r[3]==play.REMOVE_SCENERY { trigger.push("   /   ${rule_value(r,5)}") }
+    if play.inventory_action(r[3]) { trigger.push("   /   Amount ${r[5]}") }
+    move trigger
+}
+
+priv fn rule_change(mut log:ChangeLog,scene:Layout,id:i32,refs:[i32;4],title:str,detail:str,field:str,old:i32,now:i32) {
+    let frame=0i32
+    for ref in refs { if ref>0 && placement_exists(scene,ref) { frame=ref; break } }
+    let at=log.rows.len()
+    change_add(mut log,frame,"Rule R$id   $title",detail)
+    if at==log.rows.len() { return }
+    log.rows[at].rule_id=id
+    log.rows[at].related=refs
+    log.rows[at].field=field.clone()
+    log.rows[at].before=old
+    log.rows[at].after=now
+}
+
+priv fn change_rules(mut log:ChangeLog,b:Layout,a:Layout) {
+    let old_player=if player_place(b) is .Some(p) { p.id } else { 0i32 }
+    let player=if player_place(a) is .Some(p) { p.id } else { 0i32 }
+    for i in 0u64..a.game.rules.len() {
+        if log.overflow { return }
+        let id=rule_id(a.game,i)
+        let r=a.game.rules[i]
+        let (target,subject)=rule_refs(r,player)
+        let title=rule_value(r,3)
+        if target>0 { title.push(" #$target") }
+        if r[3]==play.REMOVE_SCENERY { title.push(" #${r[4]}") }
+        let .Some(j)=rule_row(b.game,id) else {
+            rule_change(mut log,a,id,[target,subject,0,0],title,"Added   /   ${rule_terms(r)}","added",-1,i.to_i32())
+            continue
+        }
+        let old=b.game.rules[j]
+        let (prior,trigger)=rule_refs(old,old_player)
+        let refs=[target,subject,prior,trigger]
+        for k in 0u64..play.RULE_COLUMNS {
+            if old[k]==r[k] { continue }
+            let field=play.RULE_NAMES[k]
+            let label=if k==1 { rule_value(r,0) } else if k==2 && r[0]==play.FOOTSTEP { "Foot" } else if k==2 && r[0]==play.LANDING { "Min fall speed" } else if k==2 {
+                let op=if r[0]==8 { "<=" } else { ">=" }
+                "${rule_trigger(r)} $op"
+            } else { title_case(field) }
+            rule_change(mut log,a,id,refs,title,"$label   ${rule_value(old,k)}  to  ${rule_value(r,k)}",field,old[k],r[k])
+        }
+        if i!=j { rule_change(mut log,a,id,refs,title,"Index   $j  to  $i","index",j.to_i32(),i.to_i32()) }
+    }
+    for i in 0u64..b.game.rules.len() {
+        let id=rule_id(b.game,i)
+        if rule_row(a.game,id) is .Some { continue }
+        let r=b.game.rules[i]
+        let (target,subject)=rule_refs(r,old_player)
+        let title=rule_value(r,3)
+        if target>0 { title.push(" #$target") }
+        if r[3]==play.REMOVE_SCENERY { title.push(" #${r[4]}") }
+        rule_change(mut log,a,id,[target,subject,0,0],title,"Removed   /   ${rule_terms(r)}","removed",i.to_i32(),-1)
+    }
+}
+
+priv fn change_game(mut log:ChangeLog,b:Layout,a:Layout,stable:bool) {
+    if game_equal(b.game,a.game) { return }
+    let before=log.rows.len()
+    if stable {
+        for i in 0u64..a.count {
+            if log.overflow { return }
+            let item=a.items[i]
+            let id=item.id
+            change_light(mut log,b.game,a.game,item)
+            let old=component_of(b.game,id)
+            if component_of(a.game,id) is .Some(now) {
+                let c=a.game.components[now]
+                if old is .Some(prior) {
+                    let previous=b.game.components[prior]
+                    for k in 1u64..15u64 {
+                        if previous[k]!=c[k] {
+                            change_add(mut log,id,change_title(item),"${column_label(k.to_i32(),c[1])}   ${change_value(previous,k)}  to  ${change_value(c,k)}")
+                        }
+                    }
+                } else { change_add(mut log,id,change_title(item),"Behavior added   /   ${change_value(c,1)}") }
+            } else if old is .Some { change_add(mut log,id,change_title(item),"Behavior removed") }
+        }
+    }
+    for i in 0u64..48 {
+        let val=a.game.settings[i]
+        if val==b.game.settings[i] { continue }
+        if play.SETTING_KINDS[i]=="colour" && val>=0 && b.game.settings[i]>=0 {
+            change_colour(mut log,0,"Game",setting_label(i.to_i32()),b.game.settings[i],val)
+            continue
+        }
+        let unit=play.SETTING_UNITS[i]
+        let water=water_field(Field { group:OF_SETTING,index:i.to_i32() })
+        let was=if water { water_label(b.game.settings[i]) } else { with_unit(b.game.settings[i],unit) }
+        let now=if water { water_label(val) } else { with_unit(val,unit) }
+        change_add(mut log,0,"Game","${setting_label(i.to_i32())}   ${was}  to  ${now}")
+    }
+    change_rules(mut log,b,a)
+    if !stable && b.game.lamps!=a.game.lamps { change_add(mut log,0,"Lights","Lights changed   /   ${a.game.lamps.len()} now") }
+    for i in 0u64..play.MAX_TEXTS {
+        if text_at(b.game,i)==text_at(a.game,i) { continue }
+        if i>=play.ITEM_TEXT {
+            change_add(mut log,0,"Inventory","Item ${item_label("",i-play.ITEM_TEXT)} label changed")
+        } else { change_add(mut log,0,"Game text","Text $i changed") }
+    }
+    if log.rows.len()==before { change_add(mut log,0,"Gameplay","Game data changed") }
+}
+
+priv fn change_log(mut log:ChangeLog,file:str,old:EditState,next:EditState,stable:bool,models:Vec<i32>) {
+    let prev:Vec<Change> = if log.file==file { std.mem.take(mut log.rows) } else { [] }
+    log.rows.clear()
+    log.number=if log.file!=file || log.number>=2147483646 { 1i32 } else { log.number+1 }
+    log.file=file.clone()
+    log.first=0
+    log.overflow=false
+    if stable {
+        for i in 0u64..next.scene.count {
+            let a=next.scene.items[i]
+            if combine_row(old.scene,a.id) is .Some(prior) {
+                change_item(mut log,old.scene.items[prior],a)
+            } else {
+                change_add(mut log,a.id,change_title(a),"Added   (${a.x}, ${a.z}) m   /   model ${a.slot}")
+            }
+        }
+        for i in 0u64..old.scene.count {
+            let b=old.scene.items[i]
+            if combine_row(next.scene,b.id) is .None {
+                let at=log.rows.len()
+                change_add(mut log,0,change_title(b),"Removed   (${b.x}, ${b.z}) m")
+                if at<log.rows.len() { log.rows[at].removed_id=b.id }
+            }
+        }
+    }
+    for slot in models { change_add(mut log,0,"Model $slot","Asset reference changed") }
+    for i in 0u64..MAX_SLOTS.to_u64() {
+        let r=next.scene.roughness[i]
+        let m=next.scene.metallic[i]
+        if r!=old.scene.roughness[i] || m!=old.scene.metallic[i] {
+            change_add(mut log,0,"Model $i","Material changed   /   roughness and metal")
+        }
+    }
+    if old.sun!=next.sun { change_add(mut log,0,"Light","Sun   ${old.sun}  to  ${next.sun}") }
+    if old.cover!=next.cover { change_add(mut log,0,"Sky","Cloud cover   ${old.cover}  to  ${next.cover}") }
+    if old.exposure!=next.exposure { change_add(mut log,0,"Light","Brightness   ${old.exposure}  to  ${next.exposure}") }
+    change_game(mut log,old.scene,next.scene,stable)
+    if log.overflow {
+        let cap=if log.history { HISTORY_LIMIT } else { CHANGE_LIMIT }
+        log.rows[cap-1]=Change { number:log.number,title:"More changes",detail:"Showing the first ${cap-1} changes from this save" }
+    }
+    if log.rows.is_empty() { change_add(mut log,0,"Scene updated","${next.scene.count} objects") }
+    for row in prev {
+        if log.rows.len()>=CHANGE_LIMIT { break }
+        let kept=row.clone()
+        if !stable || (kept.id>0 && combine_row(next.scene,kept.id) is .None) { kept.id=0 }
+        log.rows.push(move kept)
+    }
+}
+
+priv fn change_present(log:ChangeLog) needs { Desktop } {
+    change_send(log,HISTORY_LIVE,0,0,false,0,0,0)
+}
+
+priv fn change_send(log:ChangeLog,state:i32,position:i32,count:i32,dirty:bool,scope:i32,selected:i32,only:i32) needs { Desktop } {
+    let meta=[0i32;20]
+    meta[18]=selected
+    meta[19]=only
+    meta[14]=state
+    meta[15]=position
+    meta[16]=count
+    meta[17]=if dirty { 1i32 } else { scope }
+    let lines=[0u8;1536]
+    meta[0]=log.first.to_i32()
+    meta[1]=log.rows.len().to_i32()
+    for i in 0u64..PER_PAGE {
+        let at=log.first+i
+        if at>=log.rows.len() { break }
+        let item=log.rows[at]
+        meta[2+i]=item.number
+        meta[5+i]=item.id
+        // Zero is absent. +1 keeps a black swatch distinct.
+        meta[8+i*2]=item.old_rgb+1
+        meta[9+i*2]=item.new_rgb+1
+        node_set(mut lines[512*i..512*i+256],item.title)
+        node_set(mut lines[512*i+256..512*i+512],item.detail)
+    }
+    let _=Desktop.change_page(meta,lines)
+}
+
+priv fn change_action(mut log:ChangeLog,mut j:Journey,key:i32,file:str) needs { Desktop } {
+    if file!=log.file { return }
+    if key==CHANGE_OLDER && log.first+PER_PAGE<log.rows.len() { log.first+=PER_PAGE }
+    if key==CHANGE_NEWER && log.first>=PER_PAGE { log.first-=PER_PAGE }
+    if key>=CHANGE_FIND && key<CHANGE_FIND+3 {
+        let at=log.first+(key-CHANGE_FIND).to_u64()
+        if at>=log.rows.len() { return }
+        let id=log.rows[at].id
+        if id<=0 { return }
+        let index=combine_row(j.editor.scene,id) ?? {
+            notify_studio("Object #$id is no longer in this scene.")
+            return
+        }
+        if listed(j.editor.hidden,id) {
+            notify_studio("Object #$id is hidden. Show it in the Outliner to frame it.")
+            return
+        }
+        if project_select(mut j,index.to_i32()) { focus_prop(mut j) }
+        return
+    }
+}

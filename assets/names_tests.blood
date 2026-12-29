@@ -1,0 +1,31 @@
+namespace assets
+
+priv fn picks(names: Vec<str>) -> str {
+    let out=""
+    for m in match_clips(names) {
+        if m is .Some(i) { out.push(" ${names[i]}") } else { out.push(" -") }
+    }
+    out
+}
+
+test "clip names from common packs map to the runtime states" {
+    // Quaternius style.
+    assert picks(["Death","Defeat","Idle","Jump","PickUp","Punch","RecieveHit","Run","Roll","SitDown","Victory","Walk"])
+        ==" Idle Walk Roll RecieveHit Victory Punch Jump Death Run"
+    // KayKit style: the full jump beats its thirds, and Jump_Idle is no idle.
+    assert picks(["1H_Melee_Attack_Chop","Cheer","Death_A","Death_A_Pose","Dodge_Forward","Hit_A","Jump_Full_Short","Jump_Idle","Jump_Land","Jump_Start","Idle","Running_A","Walking_A","Walking_Backwards"])
+        ==" Idle Walking_A Dodge_Forward Hit_A Cheer 1H_Melee_Attack_Chop Jump_Full_Short Death_A Running_A"
+    // Blender actions, Khronos fox, single takes.
+    assert picks(["Armature|WalkCycle","Armature|idle_01"])==" Armature|idle_01 Armature|WalkCycle - - - - - - -"
+    assert picks(["Survey","Walk","Run"])==" Survey Walk - - - - - - Run"
+    assert picks(["Armature|walking_man|baselayer"])==" - Armature|walking_man|baselayer - - - - - - -"
+    assert picks(["mixamo.com"])==" mixamo.com - - - - - - - -"
+    assert picks(["Spin"])==" Spin - - - - - - - -"
+    assert picks([])==" - - - - - - - - -"
+}
+
+test "a run alone still moves the character, and partial clips lose to whole ones" {
+    assert picks(["Run","Idle"])==" Idle Run - - - - - - Run"
+    assert picks(["Walk_Left","Walk_Start","Trot"])==" - Trot - - - - - - -"
+    assert picks(["Walk_Left"])==" - Walk_Left - - - - - - -"
+}

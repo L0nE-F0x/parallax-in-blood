@@ -1,0 +1,141 @@
+namespace regions
+
+// Distant models by vertex clustering. Corners that share a small cube, a
+// facing and a patch of the texture become one, and triangles that collapse
+// disappear. It is coarse, quick and gives the same mesh on every host.
+pub struct Mesh {
+    pub vertices:Vec<f32> = []  // position, normal, uv
+    pub indices:Vec<u32> = []
+}
+
+priv fn facing(x:f32,y:f32,z:f32) -> u64 {
+    let ax=x.abs()
+    let ay=y.abs()
+    let az=z.abs()
+    if ay>=ax && ay>=az { return if y<0.0f32 { 0u64 } else { 1u64 } }
+    if ax>=az { return if x<0.0f32 { 2u64 } else { 3u64 } }
+    if z<0.0f32 { 4u64 } else { 5u64 }
+}
+
+/// grid is the number of cubes along the longest side, 2 to 64. A malformed
+/// mesh gives an empty result.
+pub fn simplify(vertices:[f32],indices:[u32],grid:u64) -> Mesh {
+    let out=Mesh {}
+    let n=vertices.len()/8
+    if n==0 || vertices.len()%8!=0 || indices.len()%3!=0 || grid<2 || grid>64 { return out }
+    let low=[vertices[0],vertices[1],vertices[2]]
+    let high=low
+    for i in 0u64..n {
+        for k in 0u64..3 {
+            let v=vertices[i*8+k]
+            if !v.is_finite() { return out }
+            low[k]=std.num.min(low[k],v)
+            high[k]=std.num.max(high[k],v)
+        }
+    }
+    let span=std.num.max(high[0]-low[0],std.num.max(high[1]-low[1],high[2]-low[2]))
+    if !(span>0.0f32) { return out }
+    let scale=grid.to_f32()/span
+    let found:Map<u64,u32> = Map.new<u64,u32>()
+    let target:Vec<u32> = Vec.with_capacity(n)
+    let weight:Vec<f32> = []
+    for i in 0u64..n {
+        let b=i*8
+        let key=facing(vertices[b+3],vertices[b+4],vertices[b+5])
+        for k in 0u64..3 { key=key*128+((vertices[b+k]-low[k])*scale).to_u64() }
+        // Quarters of the texture match the Forge atlas. Colours never mix.
+        for k in 6u64..8 {
+            let t=vertices[b+k]
+            key=key*4+(std.num.clamp(t-t.floor(),0.0f32,0.999f32)*4.0f32).to_u64()
+        }
+        if found.lookup(key) is .Some(id) {
+            let a=id.to_u64()*8
+            for k in 0u64..6 { out.vertices[a+k]+=vertices[b+k] }
+            weight[id.to_u64()]+=1.0f32
+            target.push(id)
+        } else {
+            let id=weight.len().to_u32()
+            found.insert(key,id)
+            for k in 0u64..8 { out.vertices.push(vertices[b+k]) }
+            weight.push(1.0f32)
+            target.push(id)
+        }
+    }
+    for i in 0u64..weight.len() {
+        let a=i*8
+        for k in 0u64..3 { out.vertices[a+k]/=weight[i] }
+        let x=out.vertices[a+3]
+        let y=out.vertices[a+4]
+        let z=out.vertices[a+5]
+        let l=(x*x+y*y+z*z).sqrt()
+        if l>0.0f32 { for k in 3u64..6 { out.vertices[a+k]/=l } }
+    }
+    let seen:Set<u64> = []
+    for i in 0u64..indices.len()/3 {
+        let a=indices[i*3].to_u64()
+        let b=indices[i*3+1].to_u64()
+        let c=indices[i*3+2].to_u64()
+        if a>=n || b>=n || c>=n { return Mesh {} }
+        let x=target[a]
+        let y=target[b]
+        let z=target[c]
+        if x==y || y==z || x==z { continue }
+        // Overlapping boards collapse onto the same triangle. Draw it once.
+        let first=std.num.min(x,std.num.min(y,z))
+        let (p,q)=if first==x { (y,z) } else if first==y { (z,x) } else { (x,y) }
+        if weight.len()<2097152 && !seen.insert((first.to_u64()<<42)|(p.to_u64()<<21)|q.to_u64()) { continue }
+        out.indices.push(x)
+        out.indices.push(y)
+        out.indices.push(z)
+    }
+    out
+}
+
+// Triangles that the middle and the far copy may have, and their finest grids.
+// A thousand things in sight must stay within what a laptop draws.
+priv const ENOUGH:[u64;2] = [3000,500]
+priv const FINEST:[u64;2] = [40,14]
+
+/// Full, middle and far copies of a model. A small one repeats itself, since
+/// a coarse copy would save nothing.
+pub fn levels(vertices:[f32],indices:[u32]) -> Vec<Mesh> {
+    let out:Vec<Mesh> = [Mesh { vertices:vertices.to_vec(),indices:indices.to_vec() }]
+    for k in 0u64..2 {
+        let grid=FINEST[k]
+        let m=simplify(vertices,indices,grid)
+        // The triangles of a surface go with the square of the grid.
+        for _ in 0u64..3 {
+            let count=m.indices.len()/3
+            if count<=ENOUGH[k] || grid<=4 { break }
+            let next=(grid.to_f64()*(ENOUGH[k].to_f64()/count.to_f64()).sqrt()).floor().to_u64()
+            grid=std.num.clamp(next,4u64,grid-1)
+            m=simplify(vertices,indices,grid)
+        }
+        let last=out[out.len()-1].indices.len()
+        if m.indices.is_empty() || m.indices.len()*5>last*4 {
+            m=Mesh { vertices:out[out.len()-1].vertices.clone(),indices:out[out.len()-1].indices.clone() }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+/// The index promised a footprint for this slot. False means the model was
+/// replaced, and solids and pictures would disagree.
+pub fn fits(m:Model,vertices:[f32]) -> bool {
+    if vertices.is_empty() || vertices.len()%8!=0 { return false }
+    let wide=0.0f32
+    let deep=0.0f32
+    for i in 0u64..vertices.len()/8 {
+        wide=std.num.max(wide,vertices[i*8].abs())
+        deep=std.num.max(deep,vertices[i*8+2].abs())
+    }
+    (wide*10000.0f32-m.half_x.to_f32()).abs()<=4.0f32+wide && (deep*10000.0f32-m.half_z.to_f32()).abs()<=4.0f32+deep
+}
+
+/// The look settings of the project take the place of the model's own.
+pub fn look(m:Model,mut factors:[f32]) {
+    if factors.len()<6 { return }
+    if m.roughness>=0 { factors[4]=m.roughness.to_f32()*0.1f32 }
+    if m.metallic>=0 { factors[5]=m.metallic.to_f32()*0.1f32 }
+}

@@ -1,0 +1,88 @@
+namespace play
+
+// Between two levels of one game. A won level says what the next one starts
+// with: lives, health, inventory and abilities set by rules. Score, keys,
+// powers and doors stay behind. Hosts keep these bytes and never look inside.
+//
+// As little-endian words: 0 version, 1 lives, 2 health, 3 `changed`,
+// 4..29 the changed settings and 0 for the others. Empty inventory keeps
+// version 1 and zeros in words 30..31. Version 2 packs two counts per word.
+pub const CARRY:u64 = 128
+priv const CARRY_VERSION:u32 = 1
+priv const BAG_VERSION:u32 = 2
+
+priv fn bit(k:u64) -> u32 { 1u32<<k.to_u32() }
+
+/// All 0 unless the level is won.
+pub fn carry(s:State) -> [u8;128] {
+    let out=[0u8;128]
+    if s.status!=WON { return out }
+    let words=[0u32;32]
+    words[0]=CARRY_VERSION
+    words[1]=s.lives
+    words[2]=s.health
+    words[3]=s.changed
+    // By the mark and not by comparing: a level may have the same number itself.
+    for k in PLAYER_NUMBERS { if is(s.changed,bit(k)) { words[4+k]=s.settings[k].to_u32() } }
+    for i in 0u64..4 {
+        if s.inventory[i]!=0 { words[0]=BAG_VERSION }
+        words[30+i/2]|=s.inventory[i]<<((i%2)*16).to_u32()
+    }
+    for i in 0u64..CARRY { out[i]=((words[i/4]>>(i%4*8).to_u32())&255).to_u8() }
+    out
+}
+
+/// Tick 0 of a level. 128 zero bytes are a new run, the same as `start`. False,
+/// with s unchanged, for a payload that start refuses or bytes that carry
+/// cannot have made.
+pub fn enter(mut s:State,payload:[u8],seed:u32,carried:[u8]) -> bool {
+    if carried.len()!=CARRY { return false }
+    let words=[std.bytes.load_u32_le(carried,i*4) for i in 0u64..CARRY/4]
+    let next=State {}
+    if !start(mut next,payload,seed) { return false }
+    if words[0]!=0 {
+        if !carry_fits(words) { return false }
+        for k in PLAYER_NUMBERS { if is(words[3],bit(k)) { next.settings[k]=words[4+k].to_i32() } }
+        next.changed=words[3]
+        for i in 0u64..4 { next.inventory[i]=carried_item(words,i) }
+        next.lives=words[1]
+        // Whoever wins while down returns with full health, as in the level.
+        let most=next.settings[14].to_u32()
+        next.health=if words[2]==0 { most } else { std.num.min(words[2],most) }
+    } else { for w in words { if w!=0 { return false } } }
+    s=move next
+    true
+}
+
+priv fn carried_item(words:[u32],i:u64) -> u32 { (words[30+i/2]>>((i%2)*16).to_u32())&65535u32 }
+
+priv fn carry_fits(words:[u32]) -> bool {
+    let version=if words[30]==0 && words[31]==0 { CARRY_VERSION } else { BAG_VERSION }
+    for i in 0u64..4 { if carried_item(words,i)>ITEM_LIMIT { return false } }
+    if words[0]!=version || words[1]==0 || words[1]>SETTING_HIGH[16].to_u32() || words[2]>SETTING_HIGH[14].to_u32() { return false }
+    if is(words[3],bit(14)) && words[2]>words[18] { return false }
+    for k in 0u64..26 { if !is(words[3],bit(k)) && words[4+k]!=0 { return false } }
+    changes_fit(words[3],[words[4+k].to_i32() for k in 0u64..26])
+}
+
+/// A rule gives the player number k of the settings a new value.
+priv fn set_number(mut s:State,k:u64,value:i32) {
+    s.settings[k]=std.num.clamp(value,SETTING_LOW[k],SETTING_HIGH[k])
+    s.changed|=bit(k)
+    // More hearts start empty. Heal fills them.
+    if k==14 { s.health=std.num.min(s.health,s.settings[14].to_u32()) }
+}
+
+/// What a setting is now, for hosts: rules can change the numbers of the player.
+pub fn setting(s:State,k:u64) -> i32 { if k<s.settings.len() { s.settings[k] } else { 0 } }
+
+/// Are only player numbers marked as changed, and all of those in range?
+priv fn changes_fit(changed:u32,settings:[i32]) -> bool {
+    let rest=changed
+    for k in PLAYER_NUMBERS {
+        if !is(changed,bit(k)) { continue }
+        rest-=bit(k)
+        if !within(settings[k],SETTING_LOW[k],SETTING_HIGH[k]) { return false }
+    }
+    rest==0
+}

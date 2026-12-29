@@ -1,0 +1,85 @@
+namespace engine
+
+test "empty and incomplete survey flights reset deterministically" {
+    let empty = fleet(0, 7)
+    update_fleet(mut empty, 1.0)
+    assert visits(empty) == 0 && transforms(empty).len() == 0
+    let a = fleet(5, 42)
+    let b = fleet(5, 42)
+    let initial = transforms(a)
+    assert initial.len() == 80 && initial[14] > 1.3f32
+    assert transforms(fleet(5, 43))[13] != initial[13]
+    update_fleet(mut a, 0.0)
+    update_fleet(mut a, -1.0)
+    for i in 0u64..600u64 {
+        update_fleet(mut a, 1.0 / 120.0)
+        update_fleet(mut b, 1.0 / 120.0)
+    }
+    let left = transforms(a)
+    let right = transforms(b)
+    for i in 0u64..80u64 { assert left[i] == right[i] }
+    assert visits(a) == 5 && visits(b) == 5
+}
+
+test "the fleet maintains altitude and clearance over a full survey orbit" {
+    let f = fleet(18, 2455127194)
+    for _ in 0..320 {
+        for _ in 0..30 { update_fleet(mut f, 1.0 / 120.0) }
+        let m = transforms(f)
+        for i in 0u64..18u64 {
+            let base = i * 16 + 12
+            let r2 = 0.0f32
+            for k in 0u64..3u64 { r2 += m[base + k] * m[base + k] }
+            assert r2 >= 1.17f32 * 1.17f32 && r2 <= 1.52f32 * 1.52f32
+            for j in 0u64..i {
+                let d2 = 0.0f32
+                for k in 0u64..3u64 {
+                    let d = m[base + k] - m[j * 16 + 12 + k]
+                    d2 += d * d
+                }
+                assert d2 > 0.07f32 * 0.07f32
+            }
+        }
+    }
+    assert visits(f) >= 18 * 12
+}
+
+test "scout matrices are scaled rotations pointing down the flight path" {
+    let f = fleet(3, 2)
+    for _ in 0..90 { update_fleet(mut f, 1.0 / 120.0) }
+    let a = transforms(f)
+    update_fleet(mut f, 1.0 / 120.0)
+    let b = transforms(f)
+    for start in [0u64, 16u64, 32u64] {
+        assert a[start + 15] == 1.0f32
+        let forward = 0.0f32
+        let length = 0.0f32
+        for i in 0u64..3u64 {
+            assert a[start + 4 * i + 3] == 0.0f32
+            let d = b[start + 12 + i] - a[start + 12 + i]
+            forward -= a[start + 8 + i] * d
+            length += d * d
+            for j in 0u64..3u64 {
+                let dot = 0.0f32
+                for k in 0u64..3u64 { dot += a[start + 4 * i + k] * a[start + 4 * j + k] }
+                let expected = if i == j { 0.035f32 * 0.035f32 } else { 0.0f32 }
+                assert (dot - expected).abs() < 0.00000001f32
+            }
+        }
+        assert forward > 0.999f32 * 0.035f32 * length.sqrt()
+    }
+}
+
+test "displaced wingmen steer back to the leader without overshooting" {
+    let f = fleet(3, 9)
+    f.scouts[1].phase -= 0.10
+    f.scouts[1].offset -= 0.03
+    f.scouts[2].phase += 0.05
+    for _ in 0..720 { update_fleet(mut f, 1.0 / 120.0) }
+    let leader = f.scouts[0]
+    for wing in 1u64..3u64 {
+        let gap = (leader.phase - f.scouts[wing].phase) * leader.radius
+        assert (gap - 0.097).abs() < 0.002
+    }
+    assert (f.scouts[2].offset - f.scouts[1].offset - 0.132).abs() < 0.005
+}

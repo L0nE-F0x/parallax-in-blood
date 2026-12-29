@@ -1,0 +1,62 @@
+namespace surface
+
+test "terrain sole finds a peak inside the footprint missed by all four corners" {
+    let h=grid_map()
+    let middle=(SIDE/2)*(SIDE+1)
+    h[middle]=1.25
+    let r=SoleRect { point:[0.0,1.24,0.0],half:[0.18,0.18] }
+    for x in [-0.18f64,0.18] {
+        for z in [-0.18f64,0.18] { assert height(h,x,z)<1.24 }
+    }
+    let gap=sole_gap(h,r)?
+    assert gap.triangles==6 && gap.probes<=56
+    assert (gap.low+0.01).abs()<1e-10 && gap.high>0.01
+    assert gap.contact==[0.0,1.25,0.0]
+    let planted=plant_sole(h,0.0,0.0,[0.0,1.0],[0.18,0.18])?
+    let check=sole_gap(h,planted.sole)?
+    assert check.low.abs()<1e-10 && check.high>0.04
+}
+
+test "terrain sole follows an inclined plane across a tile seam in both directions" {
+    let h=grid_map()
+    for j in 1021u64..1028 {
+        for i in 1021u64..1028 {
+            h[j*SIDE+i]=2.0+0.25*(i.to_f32()-1024.0)-0.50*(j.to_f32()-1024.0)
+        }
+    }
+    for toe in [[0.6f64,0.8],[-0.6,-0.8],[0.0,-1.0]] {
+        for i in 0u64..31 {
+            let z=i.to_f64()*0.01-0.15
+            let plant=plant_sole(h,-0.015,z,toe,[0.08,0.145])?
+            let r=plant.sole
+            assert (r.point[1]-height(h,r.point[0],r.point[2])).abs()<1e-10
+            assert plant.range.high<1e-10
+            assert dot(r.up,unit([-0.125,1.0,0.25]))>0.999999999
+            let q=plant.rotation
+            let front=[2.0*(q[0]*q[2]+q[3]*q[1]),2.0*(q[1]*q[2]-q[3]*q[0]),1.0-2.0*(q[0]*q[0]+q[1]*q[1])]
+            assert dot(front,r.forward)>0.999999999
+            let hit=raycast_terrain(h,r.point[0],10.0,r.point[2],0.0,-1.0,0.0,20.0)
+            assert hit is .Some
+            if hit is .Some(v) { assert (v.y-r.point[1]).abs()<1e-8 }
+        }
+    }
+}
+
+test "terrain sole respects triangle diagonal, rejects invalid axes and unsupported grids" {
+    let h=grid_map()
+    let m=(SIDE/2)*(SIDE+1)
+    h[m+1]=1.50
+    h[m+SIDE]=1.50
+    let r=SoleRect { point:[1.0,1.48,1.0],half:[0.25,0.08] }
+    let gap=sole_gap(h,r)?
+    assert gap.triangles==2 && (gap.low+0.02).abs()<1e-10
+    assert (gap.contact[0]+gap.contact[2]-2.0).abs()<1e-10
+    assert (try sole_gap([],r)) is .Err
+    r.forward=r.up
+    assert (try sole_gap(h,r)) is .Err
+    assert (try plant_sole(h,0.0,0.0,[0.0,0.0],[0.08,0.145])) is .Err
+    assert (try plant_sole(h,2047.99,0.0,[0.0,1.0],[0.08,0.145])) is .Err
+    assert (try plant_sole(h,0.0,0.0,[0.0,1.0],[0.08,0.55])) is .Err
+    h[m]=40.0
+    assert (try plant_sole(h,0.2,0.2,[0.0,1.0],[0.08,0.145])) is .Err
+}

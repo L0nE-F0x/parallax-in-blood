@@ -1,0 +1,217 @@
+namespace parallax
+
+// The sound files of a game in Studio: the page Game > Sound. The file format
+// is PLAY.md. A step rewrites only "sounds" and "cues" in parallax.json, at
+// once and without undo, like a step on the list of levels. No step deletes a
+// file from the disk. tools/sound_tools.py brings new files in.
+priv const S_NAME:i32 = 20
+priv const S_VOLUME:i32 = 22
+priv const S_DROP:i32 = 23
+priv const S_CUE:i32 = 24
+priv const S_ADD:i32 = 25
+priv const KINDS:[str;3] = ["effect","voice","music"]
+priv const CUE_LABELS:[str;20] = ["","Dash","Collect","Getting hit","Enemy beaten","Switch","Win","Lose","Shoot","Jump","Land","Door opens","Checkpoint","Key taken","Power taken","Enemy appears","","","Push a crate","Back to life"]
+
+pub struct SoundRow {
+    id:i32
+    name:str
+    kind:i32
+    volume:i32
+    file:str
+    original:str = ""
+}
+pub struct SoundList {
+    rows:Vec<SoundRow> = []
+    cues:[i32;22] = [-1i32;22]
+    broken:bool = false
+}
+
+priv fn sound_list(manifest:str) -> SoundList {
+    let good=clips_list(manifest) ?? return SoundList { broken:true }
+    let out=SoundList {}
+    out.cues=good.cues
+    let doc=std.json.Value.parse(manifest) ?? return SoundList { broken:true }
+    if doc.get_view("sounds") is .Some(rows) {
+        for i in 0u64..good.files.len() {
+            let f=good.files[i]
+            let row=rows.at_view(i) ?? break
+            let name=match row.get_view("name") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+            let original=match row.get_view("original") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+            out.rows.push(SoundRow { id:f.id,name:move name,kind:f.kind,volume:(f.volume*100.0).round().to_i32(),file:f.path.clone(),original:move original })
+        }
+    }
+    out
+}
+
+/// The manifest with this list. An empty list and built-in cues need no lines.
+priv fn manifest_sounds(manifest:str,l:SoundList) -> Option<str> {
+    let rows:Option<str> = .None
+    if !l.rows.is_empty() {
+        let raw="["
+        for i in 0u64..l.rows.len() {
+            let r=l.rows[i]
+            raw.push(if i==0 { "\n    " } else { ",\n    " })
+            raw.push("{\"id\": ${r.id}, \"name\": ${std.json.encode(r.name)}, \"file\": ${std.json.encode(r.file)}, \"kind\": \"${KINDS[r.kind.to_u64()]}\", \"volume\": ${r.volume}")
+            if !r.original.is_empty() { raw.push(", \"original\": ${std.json.encode(r.original)}") }
+            raw.push("}")
+        }
+        raw.push("\n  ]")
+        rows=.Some(raw)
+    }
+    let cues=""
+    for i in 0u64..20u64 {
+        if CUE_NAMES[i].is_empty() || l.cues[i]<0 { continue }
+        cues.push(if cues.is_empty() { "{" } else { ", " })
+        cues.push("\"${CUE_NAMES[i]}\": ${l.cues[i]}")
+    }
+    let one=with_value(manifest,"sounds",rows) ?? return .None
+    with_value(one,"cues",if cues.is_empty() { .None } else { .Some("$cues}") })
+}
+
+// The readers that open projects and play sounds judge the list before it is written.
+priv fn sounds_write(mut p:Project,l:SoundList) -> str needs { std.sys.Fs } {
+    if p.mode!=0 { return "Stop the game first." }
+    if p.root.is_empty() { return "Only a saved game can have sound files." }
+    if !project_matches(p) { return "parallax.json was changed by another program. Try again in a moment." }
+    let next=manifest_sounds(p.manifest,l) ?? return "parallax.json has no room for this list."
+    if clips_list(next) is .None { return "Use plain letters, digits and punctuation, up to 40 characters." }
+    if parse_project(next) is .None { return "parallax.json would not be valid with this list." }
+    std.sys.Fs.write_atomic(std.path.join(p.root,"parallax.json"),next) ?? {
+        return "parallax.json could not be written. Check free space and folder permissions."
+    }
+    p.manifest=move next
+    ""
+}
+
+priv fn scene_names_sound(scene:Layout,id:i32) -> bool {
+    if scene.game.settings[42]==id { return true }
+    for r in scene.game.rules { if r[3]>=play.PLAY_SOUND && r[3]<=play.SET_MUSIC && r[5]==id { return true } }
+    false
+}
+
+/// What still names a sound, or nothing. Unsaved edits count, and every level.
+priv fn sound_used(p:Project,j:Journey,l:SoundList,id:i32) -> str needs { std.sys.Fs } {
+    // Removal edits the manifest immediately, even when the open scene is a draft.
+    if !p.levels_problem.is_empty() || !project_current(p) { return "Could not verify every saved level. Reopen the project and try again." }
+    for i in 0u64..20u64 { if !CUE_NAMES[i].is_empty() && l.cues[i]==id { return "It is still used by \"${CUE_LABELS[i]}\" under \"When something happens\"." } }
+    if scene_names_sound(j.editor.scene,id) { return "Check the open level, in its rules or as its music." }
+    if scene_names_sound(p.saved.scene,id) { return "The saved level still uses it. Save your edits first." }
+    for i in 0u64..p.levels.len() {
+        if i==p.at { continue }
+        let why=""
+        let (scene,_)=level_scene(p,j,i,mut why) ?? return "Cannot read ${level_words(p,i.to_i32())}."
+        if scene_names_sound(scene,id) { return "${level_words(p,i.to_i32())} still uses it." }
+    }
+    ""
+}
+
+/// Carry out a wish of the page. `level` is the sound, `id` the new value.
+priv fn sound_step(mut p:Project,j:Journey,mut t:Sheet,w:LevelWish) needs { Desktop,std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    if w.step==S_ADD {
+        if p.root.is_empty() { notify_studio("Save this game as a project first."); return }
+        let _=Desktop.sound_file(w.id,w.level)
+        return
+    }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { notify_studio("Project busy. Nothing was changed. Try again."); return }
+    defer Desktop.project_unlock(lock)
+    let l=sound_list(p.manifest)
+    if l.broken { return }
+    let told=""
+    if w.step==S_CUE { l.cues[w.level.to_u64()]=w.id }
+    else {
+        let k=for i in 0u64..l.rows.len() { if l.rows[i].id==w.level { break i } } else { return }
+        let name=l.rows[k].name.clone()
+        if w.step==S_NAME { l.rows[k].name=w.text.trim().clone() }
+        else if w.step==S_VOLUME { l.rows[k].volume=std.num.min(100,std.num.max(0,l.rows[k].volume+w.id)) }
+        else {
+            let by=sound_used(p,j,l,w.level)
+            if !by.is_empty() { notify_studio(short_text("Cannot remove \"$name\". $by")); return }
+            let kept:Vec<SoundRow> = []
+            for r in l.rows { if r.id!=w.level { kept.push(r.clone()) } }
+            l.rows=move kept
+            t.sound=0
+            told="Took \"$name\" out of the game. Its file is still in the project folder."
+        }
+    }
+    let ticket=history_keep(p,false) ?? { notify_studio(HISTORY_BLOCKED); return }
+    let why=sounds_write(mut p,l)
+    history_finish(ticket,p.manifest)
+    if !why.is_empty() { notify_studio(short_text(why)) } else if !told.is_empty() { notify_studio(told) }
+}
+
+priv fn sound_name(t:Sheet,id:i32) -> str {
+    for r in t.sounds.rows { if r.id==id { return r.name.clone() } }
+    "Sound $id (missing)"
+}
+
+/// A field of the scene that names a sound: choose it by name, among the kinds that fit there.
+priv fn sound_row(mut t:Sheet,j:Journey,f:Field,name:str,extra:Vec<(i32,str)>,kinds:Vec<i32>) {
+    let value=field_value(j,f)
+    let open=t.open==field_key(f)
+    let code=act(mut t,.Open,f,0)
+    let shown=sound_name(t,value)
+    for (v,word) in extra { if v==value { shown=word.clone() } }
+    put_row(mut t,[ROW_PICK,code,0,0,if open { 1i32 } else { 0i32 },-1],name,shown)
+    if !open { return }
+    for (v,word) in extra { let pick=act(mut t,.Set,f,v); chip(mut t,word,v==value,-1,pick) }
+    let found=false
+    for r in t.sounds.rows.clone() {
+        if !kinds.contains(r.kind) { continue }
+        found=true
+        let pick=act(mut t,.Set,f,r.id)
+        chip(mut t,r.name,r.id==value,-1,pick)
+    }
+    if !found { hint(mut t,if kinds.contains(MUSIC) { "This game has no music file yet. Add one under Game > Sound." } else { "This game has no sound that fits yet. Add an effect under Game > Sound." }) }
+}
+
+/// The part of Game > Sound below the music.
+priv fn sound_page(mut t:Sheet) {
+    head(mut t,"Sound files")
+    if t.sounds.broken {
+        put_row(mut t,[ROW_NOTE,0,0,0,1,-1],"The list of sounds in parallax.json cannot be used.","")
+        hint(mut t,"The game stays silent there. Ask your agent to run project_check, which says what is wrong.")
+        return
+    }
+    let list=t.sounds.clone()
+    if list.rows.is_empty() { hint(mut t,"Your own WAV, MP3 or OGG files: a door that creaks, a voice, a song. Without them the game uses its built-in sounds.") }
+    for r in list.rows {
+        let open=t.sound==r.id
+        let code=act(mut t,.Sound,Field { index:r.id },0)
+        put_row(mut t,[ROW_CARD,code,0,0,if open { 1i32 } else { 0i32 },-1],r.name,title_case(KINDS[r.kind.to_u64()]))
+        if !open { continue }
+        let name=act(mut t,.SoundName,Field { index:r.id },0)
+        put_row(mut t,[ROW_TEXT,name,40,0,0,-1],"Name",r.name)
+        let less=if r.volume>0 { act(mut t,.Sound,Field { index:r.id,row:S_VOLUME },-10) } else { 0 }
+        let more=if r.volume<100 { act(mut t,.Sound,Field { index:r.id,row:S_VOLUME },10) } else { 0 }
+        put_row(mut t,[ROW_STEP,0,less,more,0,-1],"Volume","${r.volume} %")
+        let other=act(mut t,.Sound,Field { index:r.id,row:S_ADD },r.kind)
+        press(mut t,"Another file...",false,other)
+        let drop=act(mut t,.Sound,Field { index:r.id,row:S_DROP },0)
+        press(mut t,"Take it out",false,drop)
+    }
+    for k in 0i32..3i32 {
+        let add=act(mut t,.Sound,Field { row:S_ADD },k)
+        press(mut t,["+ Effect...","+ Voice...","+ Music..."][k.to_u64()],k==0,add)
+    }
+    head(mut t,"When something happens")
+    for i in 0u64..20u64 {
+        if CUE_NAMES[i].is_empty() { continue }
+        let f=Field { group:9,index:i.to_i32() }
+        let value=list.cues[i]
+        let open=t.open==field_key(f)
+        let code=act(mut t,.Open,f,0)
+        put_row(mut t,[ROW_PICK,code,0,0,if open { 1i32 } else { 0i32 },-1],CUE_LABELS[i],if value<0 { "Built in" } else if value==0 { "Silent" } else { sound_name(t,value) })
+        if !open { continue }
+        let cue=Field { index:i.to_i32(),row:S_CUE }
+        let own=act(mut t,.Sound,cue,-1)
+        chip(mut t,"Built in",value<0,-1,own)
+        let none=act(mut t,.Sound,cue,0)
+        chip(mut t,"Silent",value==0,-1,none)
+        for r in list.rows {
+            if r.kind==MUSIC { continue }
+            let pick=act(mut t,.Sound,cue,r.id)
+            chip(mut t,r.name,value==r.id,-1,pick)
+        }
+    }
+}

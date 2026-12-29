@@ -1,0 +1,42 @@
+namespace squares
+
+// A house of 4 m with a door, a leaning board and a tree with a trunk of 0.6 m.
+priv const MODELS:str = "3000 3000 256 256 -1 -1 1\n-300 0 -300 300 9000 300 1\n9000 5000 1024 1024 3 0 3\n-9000 0 4000 -2000 8000 5000 0\n2000 0 4000 9000 8000 5000 0\n-9000 8000 -5000 9000 10000 5000 0\n"
+priv const TEXT:str = "PARALLAX SQUARE 1\n4 0 0\n1 1 0 0 0 400 0 0 0 1 - -\n2 0 3000 0 0 1000 0 0 0 1 - -\n3 1 -3000 0 0 400 900 0 300 1 - -\n4 1 0 0 2000 400 0 0 0 0 - -\n"
+
+priv fn hex(d:[u8;32]) -> str { std.enc.hex_32(d) }
+
+priv fn sample() -> (regions.World,Vec<regions.Item>) {
+    let w=regions.World {}
+    let index="PARALLAX REGIONS 2\n128 1 4 0 2 0 100\n${MODELS}2 -1 4 0 -72 -4 -72 72 12 72 ${TEXT.len()} ${hex(std.crypto.sha256(TEXT))} 0,1\n"
+    assert regions.read_index(mut w,index)==regions.OK && w.hash==std.crypto.sha256(index)
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    assert regions.read_region(w,0,TEXT,mut items.view_of_mut())==regions.OK
+    items.truncate(4)
+    (move w,move items)
+}
+
+test "a square becomes the same bodies that the viewer walks around" {
+    let (w,items)=sample()
+    let blocks=blocks_of(w,items)
+    // Two walls and a roof, twice, and one trunk. The last thing is not solid.
+    assert blocks.len()==7
+    assert blocks[2].y==3.2 && (blocks[2].tall-0.8).abs()<1e-9 && !blocks[2].round && blocks[3].round && blocks[3].half_x==0.3
+    let land=land_of(w)
+    assert land.wanted().is_empty() && !land.has(0)
+    land.put(0,move blocks)
+    let near=play.blocks_in(land,-1000.0,-1000.0,1000.0,1000.0)
+    assert near.len()==7 && near[0].id>=1
+}
+
+test "only squares that nobody uses are dropped, and a tick asks for them again" {
+    let (w,items)=sample()
+    let land=land_of(w)
+    land.put(0,blocks_of(w,items))
+    land.trim(1)
+    assert land.has(0)
+    land.trim(0)
+    assert !land.has(0) && land.wanted().is_empty()
+    assert play.blocks_in(land,-1000.0,-1000.0,1000.0,1000.0).is_empty()
+    assert land.wanted()==[0u64] && land.wanted().is_empty()
+}

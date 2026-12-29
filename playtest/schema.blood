@@ -1,0 +1,44 @@
+namespace playtest
+
+// play.schema as JSON, for tools in other languages. An array position is the
+// number stored in the scene. Fields that must be given have a null default.
+priv fn fields(names:[str],low:[i32],high:[i32],start:[i32],kinds:[str],units:[str],needed:u64) -> str {
+    let out="["
+    for i in 0u64..names.len() {
+        if i>0 { out.push(",") }
+        let usual=if i<needed || start[i]<low[i] { "null" } else { "${start[i]}" }
+        out.push("{\"name\":${quote(names[i])},\"low\":${low[i]},\"high\":${high[i]},\"default\":$usual,\"kind\":${quote(kinds[i])}")
+        let words=play.names_of(names[i])
+        if !words.is_empty() { out.push(",\"names\":${list(words)}") }
+        if !units[i].is_empty() { out.push(",\"unit\":${quote(units[i])}") }
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn list(names:[str]) -> str {
+    let out="["
+    for i in 0u64..names.len() {
+        if i>0 { out.push(",") }
+        out.push(quote(names[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn schema_json() -> str {
+    // Reserved settings keep their position, with an empty name and only 0.
+    let out="{\"settings\":${fields(play.SETTING_NAMES,play.SETTING_LOW,play.SETTING_HIGH,play.SETTING_DEFAULT,play.SETTING_KINDS,play.SETTING_UNITS,0)}"
+    out.push(",\"components\":${fields(play.COLUMN_NAMES,play.COLUMN_LOW,play.COLUMN_HIGH,play.COLUMN_DEFAULT,play.COLUMN_KINDS,play.COLUMN_UNITS,2)}")
+    out.push(",\"rules\":${fields(play.RULE_NAMES,play.RULE_LOW,play.RULE_HIGH,play.RULE_DEFAULT,play.RULE_KINDS,play.RULE_UNITS,0)}")
+    out.push(",\"lamps\":${fields(play.LAMP_NAMES,play.LAMP_LOW,play.LAMP_HIGH,play.LAMP_DEFAULT,play.LAMP_KINDS,play.LAMP_UNITS,1)}")
+    out.push(",\"roles\":${list(play.ROLES)},\"motions\":${list(play.MOTIONS)}")
+    out.push(",\"styles\":${list(STYLES)},\"events\":${list(play.EVENTS)},\"actions\":${list(play.ACTIONS)},\"burst_presets\":${list(play.BURST_PRESETS)},\"text_limits\":[")
+    for i in 0u64..play.MAX_TEXTS {
+        if i>0 { out.push(",") }
+        out.push("${play.text_limit(i)}")
+    }
+    out.push("]}\n")
+    out
+}

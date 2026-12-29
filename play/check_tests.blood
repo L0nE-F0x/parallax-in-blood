@@ -1,0 +1,387 @@
+namespace play
+
+// check speaks only of what surely cannot work. Each game here is judged as
+// "issues | warnings", by their codes.
+
+priv fn verdict(d:Doc) -> str {
+    let sure=[i.code.clone() for i in check(d)]
+    let doubts:Vec<str> = []
+    if sure.is_empty() { for i in check_placed(d,SHAPES) { sure.push(i.code.clone()) } }
+    for i in warnings(d,SHAPES) { doubts.push(i.code.clone()) }
+    "${std.text.join(sure," ")}|${std.text.join(doubts," ")}"
+}
+
+priv fn judged(name:str,d:Doc,want:str) needs { std.test.Asserts } { std.r#test.assert_eq(name,verdict(d),want) }
+
+/// A player, and something that can hurt far away. `win` as in the settings.
+priv fn sound_world(win:i32) -> Doc {
+    let d=world_of(win)
+    let _=add(mut d,HAZARD,-15,15,0,1)
+    d
+}
+
+test "points from allies, walls and repeating rules count toward the target" {
+    let d=sound_world(8)
+    d.settings[20]=50
+    judged("nothing to earn",d,"score_unreachable|")
+    let friend=add(mut d,ALLY,0,-3,1,2)
+    let _=add(mut d,GOAL,0,-6,0,1)
+    put(mut d,friend,9,50)
+    judged("ally",d,"|")
+    put(mut d,friend,9,49)
+    judged("one short",d,"score_unreachable|")
+    // A rule or the clock can still win.
+    d.settings[17]=100
+    d.settings[18]=1
+    judged("one short, but time wins",d,"|score_unreachable")
+
+    let w=sound_world(8)
+    w.settings[20]=50
+    w.settings[8]=BY_MELEE
+    let wall=add(mut w,WALL,0,-3,0,1)
+    put(mut w,wall,9,50)
+    judged("solid wall",w,"score_unreachable|")
+    put(mut w,wall,10,1)
+    judged("breakable wall",w,"|")
+
+    // Ten points for each visit. Only a zone that respawns has more than one.
+    let z=sound_world(8)
+    z.settings[20]=50
+    let hall=add(mut z,ZONE,0,-3,0,1)
+    when(mut z,6,hall,0,6,0,10,0)
+    judged("one visit",z,"score_unreachable|")
+    put(mut z,hall,11,RESPAWNS)
+    judged("many visits",z,"|")
+    when(mut z,6,hall,1,6,0,10,0)
+    let _=z.rules.remove(0)?
+    judged("only the first visit",z,"score_unreachable|")
+    // A phase that starts itself again pays every second.
+    let y=sound_world(8)
+    y.settings[20]=50
+    when(mut y,1,0,0,14,0,1,0)
+    when(mut y,ON_PHASE,1,10,14,0,1,0)
+    when(mut y,9,0,10,6,0,10,0)
+    judged("ten points once",y,"score_unreachable|")
+    y.rules[2][0]=ON_PHASE
+    judged("ten points each round",y,"|")
+    // The start and the clock are facts. They fire once, whatever the count.
+    when(mut z,1,0,0,6,0,10,0)
+    when(mut z,9,0,0,6,0,10,0)
+    judged("facts",z,"score_unreachable|")
+    // A gem that stays pays every time.
+    let gem=add(mut z,PICKUP,3,-3,3,1)
+    put(mut z,gem,9,1)
+    judged("one gem",z,"score_unreachable|")
+    put(mut z,gem,11,ONCE)
+    judged("a gem that stays",z,"|")
+}
+
+test "a rule that hides a door or a wall opens the way" {
+    let d=sound_world(1)
+    let _=add(mut d,PICKUP,0,-6,3,1)
+    let wall=add(mut d,WALL,0,-6,2,2)
+    judged("walled in",d,"inside_solid|")
+    let plate=add(mut d,SWITCH,6,4,0,1)
+    when(mut d,4,plate,1,4,wall,0,0)
+    judged("until a switch",d,"|inside_solid")
+    put(mut d,wall,10,3)
+    d.rules.clear()
+    when(mut d,4,plate,1,6,0,1,0)
+    judged("a wall that could break",d,"inside_solid|")
+    when(mut d,4,plate,1,FIRST_SET+7,0,3,0)
+    judged("a weapon to break it with",d,"|")
+
+    let g=sound_world(2)
+    let _=add(mut g,GOAL,0,-9,0,1)
+    let door=add(mut g,DOOR,0,-4,2,2)
+    judged("shut",g,"door_never_opens|")
+    when(mut g,9,0,50,4,door,0,0)
+    judged("hidden after 5 s",g,"|")
+}
+
+test "outside the play area is a matter of size and path" {
+    // The area ends at 20 m. The slab is 2 m wide each way.
+    for case in [(21i32,2i32,STILL,"|"),(24,2,STILL,"outside_bounds|"),(21,3,STILL,"outside_bounds|"),
+        (24,3,PATROL,"|outside_bounds"),(30,3,PATROL,"outside_bounds|"),(24,3,CHASE,"|outside_bounds")] {
+        let d=sound_world(2)
+        let goal=add(mut d,GOAL,case.0,0,case.1,1)
+        put(mut d,goal,2,case.2)
+        judged("x ${case.0} slot ${case.1} motion ${case.2}",d,case.3)
+        // Nothing the player has to touch may be anywhere.
+        put(mut d,goal,1,SCENERY)
+        judged("scenery",d,"no_goal|")
+    }
+    let d=sound_world(1)
+    let _=add(mut d,PICKUP,23,0,3,1)
+    judged("gem outside",d,"outside_bounds|")
+    let pull=add(mut d,POWER,0,-3,3,1)
+    put(mut d,pull,9,4)
+    judged("gem outside with a magnet",d,"|outside_bounds")
+    let p=sound_world(1)
+    let _=add(mut p,PICKUP,3,0,3,1)
+    p.items[0].x=25
+    judged("player outside",p,"|outside_bounds")
+}
+
+test "beside the line, behind the runner and too high, unless something helps" {
+    for control in [1i32,2] {
+        let d=sound_world(2)
+        d.settings[0]=control
+        d.components[1][8]=0
+        let slab=add(mut d,GOAL,6,2,2,1)
+        judged("wide enough, control $control",d,"|")
+        d.items[2].z=4
+        judged("missed, control $control",d,"off_track|")
+        when(mut d,9,0,50,13,slab,0,0)
+        judged("teleport, control $control",d,"|off_track")
+    }
+    let d=sound_world(2)
+    let goal=add(mut d,GOAL,0,-5,0,1)
+    put(mut d,goal,13,40)
+    judged("floating",d,"too_high|")
+    when(mut d,9,0,50,13,goal,0,0)
+    judged("teleport up",d,"|too_high")
+    d.rules.clear()
+    let door=add(mut d,DOOR,5,5,0,4)
+    when(mut d,9,0,50,1,door,0,0)
+    judged("something to climb",d,"|")
+}
+
+test "a condition without work is a mistake only when nothing else is asked" {
+    judged("collect nothing",sound_world(1),"nothing_to_collect|")
+    judged("defeat nothing",sound_world(4),"nothing_to_defeat|")
+    let d=sound_world(7)
+    let _=add(mut d,GOAL,0,-5,0,1)
+    judged("collect and defeat nothing, reach the goal",d,"|nothing_to_collect nothing_to_defeat")
+    let g=sound_world(2)
+    judged("no goal",g,"no_goal|")
+    when(mut g,9,0,50,9,0,0,0)
+    judged("no goal, but a rule wins",g,"|no_goal")
+    let a=sound_world(4)
+    let _=add(mut a,ENEMY,0,-5,1,2)
+    judged("no attack",a,"no_attack|")
+    a.settings[8]=BY_STOMP
+    judged("stomp without jump",a,"stomp_needs_jump|")
+    let _=add(mut a,PLATFORM,3,0,2,1)
+    judged("stomp from a platform",a,"|stomp_needs_jump")
+    a.settings[18]=1
+    judged("time_wins without time",a,"|no_time_limit stomp_needs_jump")
+    let f=sound_world(2)
+    let _=add(mut f,ALLY,0,-5,1,2)
+    judged("friend, no goal",f,"no_goal|ally_needs_goal")
+}
+
+test "a start in the air is a mistake only when nothing is near" {
+    let d=sound_world(2)
+    d.settings[33]=5
+    put(mut d,1,13,30)
+    let slab=add(mut d,PLATFORM,6,0,2,1)
+    let goal=add(mut d,GOAL,6,0,3,1)
+    put(mut d,goal,13,10)
+    judged("a platform to steer to",d,"|no_footing")
+    d.items[(slab-1).to_u64()].x=40
+    d.settings[21]=2000
+    judged("too far",d,"no_footing|")
+    put(mut d,slab,2,PATROL)
+    judged("it moves",d,"|no_footing")
+    put(mut d,slab,2,STILL)
+    when(mut d,1,0,0,FIRST_SET,0,500,0)
+    judged("fast enough from the first tick",d,"|no_footing")
+}
+
+priv fn shows_score(d:Doc) -> bool { has_points(encode(d,SHAPES) ?? []) }
+
+test "the score is shown only where points can be made" {
+    let d=sound_world(1)
+    let boat=add(mut d,PICKUP,0,-5,3,1)
+    let wall=add(mut d,WALL,4,-5,2,2)
+    let gift=add(mut d,POWER,4,-9,3,1)
+    let foe=add(mut d,ENEMY,9,-9,1,2)
+    let maker=add(mut d,SPAWNER,9,9,0,1)
+    put(mut d,foe,11,TEMPLATE)
+    put(mut d,maker,3,foe)
+    // The value of a wall that cannot break, a power and a spawner is something else.
+    for id in [wall,gift,maker] { put(mut d,id,9,2) }
+    put(mut d,boat,9,-5)
+    when(mut d,2,0,0,6,0,-10,0)
+    assert encode(d,SHAPES).is_some() && !shows_score(d)
+    for (id,column,value) in [(boat,9u64,1i32),(wall,10,1),(foe,9,5)] {
+        let e=d.clone()
+        put(mut e,id,column,value)
+        std.r#test.assert_eq("$id",shows_score(e),true)
+    }
+    let r=d.clone()
+    r.rules[0][5]=1
+    assert shows_score(r)
+    d.settings[19]=WIN_SCORE|WIN_COLLECT
+    assert shows_score(d) && !has_points([])
+}
+
+test "words of the HUD that never show are named" {
+    let d=sound_world(1)
+    let _=add(mut d,PICKUP,0,-5,3,1)
+    d.texts=Vec.filled(MAX_TEXTS,"")
+    d.texts[COUNTER_TEXT]="Pots"
+    judged("a counter",d,"|")
+    d.texts[GOAL_OPEN_TEXT]="Go home to your den"
+    judged("no goal",d,"|no_effect")
+    let _=add(mut d,GOAL,0,-9,3,1)
+    d.settings[19]=3
+    judged("a goal",d,"|")
+    d.settings[19]=2
+    judged("only a goal",d,"|no_effect")
+    when(mut d,10,0,0,7,0,1,0)
+    judged("a rule about everything collected",d,"|")
+}
+
+test "rules, spawners and players that do nothing are named" {
+    let d=sound_world(1)
+    let _=add(mut d,PICKUP,0,-5,3,1)
+    let foe=add(mut d,ENEMY,5,5,1,2)
+    put(mut d,foe,11,TEMPLATE)
+    when(mut d,2,0,1,15,0,50,0)
+    judged("time without a limit",d,"no_effect|")
+    d.settings[17]=600
+    judged("time with a limit",d,"|")
+    for action in [3i32,4] {
+        d.rules.clear()
+        when(mut d,2,0,1,action,foe,0,0)
+        judged("show or hide a template",d,"no_effect|")
+    }
+    d.rules.clear()
+    when(mut d,2,0,1,11,1,90,0)
+    judged("speed of the player",d,"no_effect|")
+    d.rules.clear()
+    when(mut d,2,0,1,11,foe,90,0)
+    judged("speed of something still",d,"no_effect|")
+    put(mut d,foe,2,CHASE)
+    judged("speed of a hunter",d,"|")
+
+    d.rules.clear()
+    when(mut d,8,3,2,14,0,2,0)
+    judged("health of a gem, phase that nobody reads",d,"|rule_target no_effect")
+    when(mut d,ON_PHASE,2,0,7,0,1,0)
+    judged("a phase that is read",d,"|rule_target")
+    d.rules[1][1]=3
+    judged("another phase is read",d,"no_effect|rule_target no_effect")
+    d.rules[1][1]=0
+    judged("any phase is read",d,"|rule_target")
+    d.rules[1][2]=2
+    judged("0.2 s after the only phase",d,"|rule_target")
+    d.rules[1][2]=2
+    when(mut d,9,0,50,14,0,3,0)
+    judged("the phase stands in count",d,"|rule_target rule_target")
+    d.rules[1][1]=10000
+    judged("no such phase",d,"range|")
+    let _=d.rules.remove(2)?
+    d.rules[1]=[ON_PHASE,0,0,14,0,0,0]
+    judged("back to phase 0, heard by any",d,"|rule_target")
+    d.rules[1][1]=2
+    judged("back to phase 0",d,"|rule_target no_effect")
+    d.rules.clear()
+    when(mut d,ON_PHASE,0,0,7,0,1,0)
+    judged("nobody sets a phase",d,"no_effect|")
+    // The number of a phase is not the ID of a switch.
+    d.rules.clear()
+    let plate=add(mut d,SWITCH,6,4,0,1)
+    when(mut d,ON_PHASE,plate,0,14,0,plate,0)
+    judged("a switch with the number of a phase",d,"no_door|")
+    let _=d.items.pop()?
+    let _=d.components.pop()?
+    d.rules.clear()
+    when(mut d,8,3,2,14,0,2,0)
+    d.rules[0][1]=1
+    d.rules[0][3]=7
+    judged("health of the player",d,"|")
+    d.rules[0][2]=3
+    judged("health of the player from the start",d,"|fires_at_start")
+    d.rules[0][1]=0
+    judged("any health from the start",d,"|fires_at_start")
+    let guard=add(mut d,TURRET,9,-9,1,2)
+    let wall=add(mut d,WALL,12,-9,2,2)
+    let ball=add(mut d,SHOT,9,9,3,1)
+    put(mut d,ball,11,TEMPLATE)
+    put(mut d,guard,3,ball)
+    d.rules[0][2]=2
+    for id in [guard,wall] {
+        d.rules[0][1]=id
+        judged("health of $id, which has none",d,"|rule_target")
+        put(mut d,id,10,3)
+        judged("health of $id",d,"|")
+        put(mut d,id,10,2)
+        judged("health of $id from the start",d,"|fires_at_start")
+    }
+    put(mut d,foe,10,9)
+    d.rules[0][1]=foe
+    judged("health of a template",d,"no_effect|")
+    put(mut d,foe,11,0)
+    put(mut d,foe,2,CHASE)
+    judged("health of an enemy",d,"|")
+    put(mut d,foe,10,0)
+    d.rules[0][2]=0
+    judged("the one hit of a plain enemy",d,"|")
+
+    // An ability that a rule gives counts as one the player has.
+    let a=sound_world(4)
+    let _=add(mut a,ENEMY,5,5,1,2)
+    let gift=add(mut a,PICKUP,3,3,3,1)
+    judged("no attack",a,"no_attack|")
+    for (action,value,want) in [(FIRST_SET+7,3i32,"|"),(FIRST_SET+7,1,"|"),(FIRST_SET+7,0,"no_attack|"),(FIRST_SET+7,2,"|no_effect"),
+        (FIRST_SET+7,4,"stomp_needs_jump|"),(FIRST_SET+7,5,"range|"),(FIRST_SET+5,201,"range|"),(FIRST_SET+12,0,"range|"),
+        (FIRST_SET+8,300,"no_attack|no_effect"),(FIRST_SET+10,9,"no_attack|no_effect"),(FIRST_SET+11,2,"no_attack|no_effect")] {
+        a.rules.clear()
+        when(mut a,2,gift,1,action,0,value,0)
+        judged("${ACTIONS[action.to_u64()]} $value",a,want)
+    }
+    when(mut a,2,gift,1,FIRST_SET+7,0,3,0)
+    judged("damage of a weapon found later",a,"|")
+    a.settings[3]=0
+    a.rules[0][3]=FIRST_SET+3
+    judged("a dash that stays off",a,"|no_effect")
+    when(mut a,2,gift,1,FIRST_SET+2,0,150,0)
+    judged("a dash found later",a,"|")
+    a.rules.clear()
+    a.settings[8]=BY_DASH
+    judged("attack by a dash that is off",a,"dash_is_off|")
+    when(mut a,2,gift,1,FIRST_SET+2,0,150,0)
+    judged("attack by a dash found later",a,"|")
+    a.rules.clear()
+    a.settings[8]=BY_STOMP
+    judged("stomp without a jump",a,"stomp_needs_jump|")
+    when(mut a,2,gift,1,FIRST_SET+5,0,20,0)
+    judged("stomp with a jump found later",a,"|")
+    let slow=sound_world(1)
+    let _=add(mut slow,PICKUP,0,-5,3,1)
+    slow.settings[1]=0
+    slow.settings[3]=0
+    judged("never moves",slow,"cannot_move|")
+    when(mut slow,9,0,30,FIRST_SET,0,55,0)
+    judged("moves after 3 s",slow,"|")
+    let high=sound_world(1)
+    let gem=add(mut high,PICKUP,0,-5,3,1)
+    put(mut high,gem,13,30)
+    judged("out of reach",high,"too_high|")
+    when(mut high,9,0,10,FIRST_SET+5,0,25,0)
+    judged("a jump after a second",high,"|")
+
+    let g=sound_world(1)
+    let _=add(mut g,PICKUP,0,-5,3,1)
+    let ball=add(mut g,SHOT,9,9,3,1)
+    put(mut g,ball,11,TEMPLATE)
+    let maker=add(mut g,SPAWNER,0,-9,0,1)
+    put(mut g,maker,3,ball)
+    judged("spawns shots",g,"no_effect|")
+    put(mut g,maker,1,TURRET)
+    judged("fires shots",g,"|")
+    when(mut g,9,0,50,11,ball,200,0)
+    judged("faster shots after 5 s",g,"|")
+
+    let p=sound_world(1)
+    let _=add(mut p,PICKUP,0,-5,3,1)
+    p.settings[1]=0
+    judged("dash only",p,"|")
+    p.settings[3]=0
+    judged("nothing at all",p,"cannot_move|")
+    p.settings[6]=20
+    judged("jump on the spot",p,"|cannot_move")
+}

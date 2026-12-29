@@ -1,0 +1,59 @@
+namespace crossing
+
+// A demo envelope holds the consumer's own counters and generation seed.
+// PXCW validates all simulation data and the regenerated layout.
+priv const SMALL:u64 = 20+48+32*64
+priv const BUSY:u64 = 20+48+32*144
+priv const LIMIT:u64 = 20+48+32*192
+
+// The envelope length selects one of three known spawn layouts. The
+// embedded roster count and fingerprint must independently agree.
+priv fn columns(size:u64) -> u64 {
+    if size==SMALL { return 4 }
+    if size==BUSY { return 9 }
+    if size==LIMIT { return 12 }
+    0
+}
+
+@export("px_limit")
+pub fn limit() -> u32 { LIMIT.to_u32() }
+
+@overflow(wrap)
+priv fn checksum(bytes:[u8]) -> u32 {
+    let h=2166136261u32
+    for i in 0u64..bytes.len() { h=(h^bytes[i].to_u32())*16777619 }
+    h
+}
+
+priv fn put(mut bytes:[u8],at:u64,value:u32) {
+    for i in 0u64..4 { bytes[at+i]=((value>>(8*i.to_u32()))&255).to_u8() }
+}
+
+@export("px_save")
+pub fn save(s:Demo,mut bytes:[u8]) -> u32 {
+    let size=20+engine.crowd_save_size(s.world)
+    if bytes.len()<size || columns(size)==0 { return 0 }
+    engine.crowd_save(s.world,mut bytes[16..size-4]) catch { engine.CrowdError { .. } => return 0 }
+    put(mut bytes,0,0x31524350)
+    put(mut bytes,4,s.seed)
+    put(mut bytes,8,s.centre)
+    put(mut bytes,12,s.bypass)
+    let sum=checksum(bytes[0..size-4])
+    put(mut bytes,size-4,sum)
+    size.to_u32()
+}
+
+@export("px_load")
+pub fn load(mut s:Demo,bytes:[u8]) -> u32 {
+    let size=bytes.len()
+    let width=columns(size)
+    if width==0 || std.bytes.load_u32_le(bytes,0)!=0x31524350 ||
+       std.bytes.load_u32_le(bytes,size-4)!=checksum(bytes[0..size-4]) { return 0 }
+    let candidate=start(std.bytes.load_u32_le(bytes,4),width) catch { engine.CrowdError { .. } => return 0 }
+    engine.crowd_load(mut candidate.world,bytes[16..size-4]) catch { engine.CrowdError { .. } => return 0 }
+    candidate.centre=std.bytes.load_u32_le(bytes,8)
+    candidate.bypass=std.bytes.load_u32_le(bytes,12)
+    if candidate.centre.to_u64()+candidate.bypass.to_u64()>engine.crowd_count(candidate.world)*engine.crowd_report(candidate.world).tick.to_u64() { return 0 }
+    s=move candidate
+    1
+}

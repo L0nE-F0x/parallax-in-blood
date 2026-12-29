@@ -1,0 +1,236 @@
+namespace regions
+
+// An overlay on the streamed world, independent of cell ownership and frame
+// timing. A removed placement contributes neither geometry nor a solid. Keep
+// the original cells intact so a reversal is exact, even for a hidden wall.
+pub const MAX_REMOVED:u64 = 128
+pub const MAX_CHANGES_BYTES:u64 = 1100   // 44 + 128 * 8 + 32
+priv const CHANGES_MAGIC:[u8;8] = b"PXRMOV01"
+
+@repr(C)
+pub struct Changes {
+    priv keys:[u64;128] = [0u64;128]  // sorted by index row, then placement ID
+    priv rows:[u64;64] = [0u64;64]    // skip unchanged squares in the draw pass
+    priv count:u64 = 0
+    priv revision:u64 = 0
+}
+
+pub fn change_revision(s:Stream) -> u64 { s.changes.revision }
+pub fn removed_count(s:Stream) -> u64 { s.changes.count }
+
+priv fn key_of(row:u64,id:i32) -> u64 { (row<<32)|id.to_u64() }
+
+priv fn position(c:Changes,key:u64) -> u64 {
+    let lo=0u64
+    let hi=c.count
+    while lo<hi {
+        let m=(lo+hi)/2
+        if c.keys[m]<key { lo=m+1 } else { hi=m }
+    }
+    lo
+}
+
+@inline
+priv fn changed_row(c:Changes,row:u64) -> bool {
+    (c.rows[row/64]>>(row%64).to_u32())&1!=0
+}
+
+priv fn removed_key(c:Changes,row:u64,id:i32) -> bool {
+    let key=key_of(row,id)
+    let at=position(c,key)
+    at<c.count && c.keys[at]==key
+}
+
+@inline
+priv fn any_change(s:Stream,row:u64) -> bool {
+    changed_row(s.changes,row) || changed_row(s.gameplay,row)
+}
+
+priv fn hidden_item(s:Stream,row:u64,id:i32) -> bool {
+    (changed_row(s.changes,row) && removed_key(s.changes,row,id)) ||
+    (changed_row(s.gameplay,row) && removed_key(s.gameplay,row,id))
+}
+
+pub fn removed(s:Stream,row:u64,id:i32) -> bool {
+    row<MAX_REGIONS && id>0 && hidden_item(s,row,id)
+}
+
+priv fn mark_row(mut c:Changes,row:u64) {
+    c.rows[row/64]=c.rows[row/64]|(1u64<<(row%64).to_u32())
+}
+
+/// Mirror play.removed_scenery from a packed game bound to this world.
+/// The packer checked placement identities against the original square
+/// bytes. A removal must work before that square has even begun loading.
+/// The viewer overlay remains independent and can never enter a game save.
+pub fn project_game(mut s:Stream,w:World,rows:[u32]) -> i32 {
+    if rows.len()>192 || rows.len()%3!=0 { return E_SIZE }
+    if rows.is_empty() && s.gameplay.count==0 { return OK }
+    let next=Changes {}
+    for i in 0u64..rows.len()/3 {
+        let square=rows[3*i].to_u64()
+        let id=rows[3*i+1]
+        if square>=MAX_REGIONS || id==0 || id>=w.next_id.to_u32() || rows[3*i+2]>=64 { return E_PLACEMENT }
+        let index=w.at[square].to_u64()
+        if index==0 || index>w.regions.to_u64() { return E_PLACEMENT }
+        let key=key_of(index-1,id.to_i32())
+        let at=position(next,key)
+        if at<next.count && next.keys[at]==key { return E_PLACEMENT }
+        let j=next.count
+        while j>at { next.keys[j]=next.keys[j-1]; j-=1 }
+        next.keys[at]=key
+        next.count+=1
+        mark_row(mut next,index-1)
+    }
+    if next.count==s.gameplay.count && next.keys==s.gameplay.keys { return OK }
+    s.gameplay=move next
+    s.changes.revision+=1
+    OK
+}
+
+priv fn includes(items:[Item],id:i32) -> bool {
+    for p in items {
+        if p.id==id { return true }
+        if p.id>id { break }
+    }
+    false
+}
+
+priv fn change_item(mut c:Changes,row:u64,items:[Item],id:i32,absent:bool) -> i32 {
+    if !includes(items,id) { return E_PLACEMENT }
+    let key=key_of(row,id)
+    let at=position(c,key)
+    if (at<c.count && c.keys[at]==key)==absent { return OK }
+    if absent {
+        if c.count==MAX_REMOVED { return E_CAPACITY }
+        let i=c.count
+        while i>at { c.keys[i]=c.keys[i-1]; i-=1 }
+        c.keys[at]=key
+        c.count+=1
+        mark_row(mut c,row)
+    } else {
+        c.count-=1
+        for i in at..c.count { c.keys[i]=c.keys[i+1] }
+        c.keys[c.count]=0
+        c.rows=[0u64;64]
+        for i in 0u64..c.count { mark_row(mut c,c.keys[i]>>32) }
+    }
+    c.revision+=1
+    OK
+}
+
+/// Change only an existing placement in a live square. Repeating the same
+/// operation is a no-op. Cell storage is never edited.
+pub fn set_removed(mut s:Stream,w:World,items:[Item],rx:i32,rz:i32,id:i32,absent:bool) -> i32 {
+    let index=row_at(w,rx,rz)
+    if index<0 { return E_PLACEMENT }
+    let row=index.to_u64()
+    if s.state[row]!=LIVE || s.cell[row]==0 { return E_UNLOADED }
+    let first=(s.cell[row].to_u64()-1)*CELL_ITEMS
+    let end=first+w.rows[row].count.to_u64()
+    if end>items.len() { return E_SIZE }
+    change_item(mut s.changes,row,items[first..end],id,absent)
+}
+
+/// The same operation for a headless host with the original square bytes.
+pub fn set_removed_from_square(mut s:Stream,w:World,data:[u8],rx:i32,rz:i32,id:i32,absent:bool) -> i32 {
+    let index=row_at(w,rx,rz)
+    if index<0 { return E_PLACEMENT }
+    let row=index.to_u64()
+    let items=[Item {};512]
+    let code=read_region(w,row,data,mut items)
+    if code!=OK { return code }
+    change_item(mut s.changes,row,items[0..w.rows[row].count.to_u64()],id,absent)
+}
+
+/// The index hash binds every row number to its coordinates and original
+/// contents. No transient cell numbers, GPU state, or operation order on disk.
+pub fn save_changes(s:Stream,w:World) -> Vec<u8> {
+    let bytes=std.bytes.Bytes.with_capacity(MAX_CHANGES_BYTES)
+    bytes.push_bytes(CHANGES_MAGIC)
+    bytes.push_bytes(w.hash)
+    bytes.push_u32_le(s.changes.count.to_u32())
+    for i in 0u64..s.changes.count { bytes.push_u64_le(s.changes.keys[i]) }
+    let check=std.crypto.sha256(bytes)
+    bytes.push_bytes(check)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+// Stage in bounded scratch space. Verify every referenced square, one file
+// at a time, before exchanging the whole overlay at the next tick boundary.
+@repr(C)
+pub struct Restore {
+    priv changes:Changes = Changes {}
+    priv hash:[u8;32] = [0u8;32]
+    priv checked:u64 = 0
+    priv valid:u32 = 0
+}
+
+pub fn restore_plan() -> Restore { Restore {} }
+
+pub fn stage_changes(mut plan:Restore,s:Stream,w:World,bytes:[u8]) -> i32 {
+    plan=Restore {}
+    if bytes.len()<76 || bytes.len()>MAX_CHANGES_BYTES { return E_SIZE }
+    if bytes[0..8]!=CHANGES_MAGIC { return E_HEADER }
+    if bytes[8..40]!=w.hash { return E_REVISION }
+    let n=std.bytes.load_u32_le(bytes,40).to_u64()
+    let end=44+n*8
+    if n>MAX_REMOVED || end+32!=bytes.len() { return E_SIZE }
+    if std.crypto.sha256(bytes[0..end])!=bytes[end..end+32] { return E_DAMAGED }
+    for i in 0u64..n {
+        let key=std.bytes.load_u64_le(bytes,44+i*8)
+        let row=key>>32
+        let id=key&4294967295
+        if row>=w.regions.to_u64() || id==0 || id>=w.next_id.to_u64() ||
+           (i>0 && key<=plan.changes.keys[i-1]) { return E_PLACEMENT }
+        plan.changes.keys[i]=key
+        mark_row(mut plan.changes,row)
+    }
+    plan.changes.count=n
+    plan.changes.revision=s.changes.revision
+    plan.hash=w.hash
+    plan.valid=1
+    OK
+}
+
+/// The next original square to read. -1 means no more data are needed.
+pub fn next_change_row(plan:Restore) -> i32 {
+    if plan.valid==0 || plan.checked>=plan.changes.count { return -1 }
+    (plan.changes.keys[plan.checked]>>32).to_i32()
+}
+
+pub fn verify_changes(mut plan:Restore,w:World,data:[u8]) -> i32 {
+    let next=next_change_row(plan)
+    if next<0 || plan.hash!=w.hash { return E_REVISION }
+    let row=next.to_u64()
+    let items=[Item {};512]
+    let code=read_region(w,row,data,mut items)
+    if code!=OK { return code }
+    let i=plan.checked
+    while i<plan.changes.count && plan.changes.keys[i]>>32==row {
+        let id=(plan.changes.keys[i]&4294967295).to_i32()
+        if !includes(items[0..w.rows[row].count.to_u64()],id) { return E_PLACEMENT }
+        i+=1
+    }
+    plan.checked=i
+    OK
+}
+
+pub fn apply_changes(mut s:Stream,w:World,plan:Restore) -> i32 {
+    if plan.valid!=1 || plan.hash!=w.hash || s.changes.revision!=plan.changes.revision { return E_REVISION }
+    if plan.checked!=plan.changes.count { return E_UNLOADED }
+    s.changes=Changes { keys:plan.changes.keys,rows:plan.changes.rows,count:plan.changes.count,
+                        revision:plan.changes.revision+1 }
+    OK
+}
+
+/// A device loss discards residency without discarding gameplay decisions.
+pub fn restart_stream(mut s:Stream) -> bool {
+    if s.cells==0 { return false }
+    let cells=s.cells
+    let shrink=s.shrink
+    let saved=move s.changes
+    let game=move s.gameplay
+    s=Stream { cells,shrink,changes:move saved,gameplay:move game }
+    true
+}

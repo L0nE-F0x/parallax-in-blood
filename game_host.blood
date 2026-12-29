@@ -1,0 +1,121 @@
+namespace parallax
+
+priv struct GameDisplay {
+    title:str
+    target:engine.Vec3
+    following:engine.Vec3
+    radius:f32
+    score:i32
+    completed:i32
+    total:i32
+    ticks:u64
+    finished:bool
+}
+
+priv fn player_position(j:Journey) -> engine.Vec3 {
+    engine.vec3(j.pilot.x.to_f32(),j.pilot.y.to_f32(),j.pilot.z.to_f32())
+}
+
+priv struct RunState {
+    clock:engine.Clock = engine.Clock {}
+    game:Game = Game {}
+    started:bool = false
+    salvage:bool = false
+    tempest:bool = false
+    manifest:str = ""
+}
+
+priv fn reset_run(mut state:RunState,mut j:Journey) {
+    state.clock=engine.Clock {}
+    state.started=true
+    if state.tempest { tempest_start(mut j,state.manifest) }
+    else if state.salvage { salvage_start(mut j,state.manifest) }
+    else { state.game=game_start(mut j) }
+}
+
+priv fn advance_run(mut run:RunState,mut j:Journey,elapsed:u64,mut input:Vec<f32>,mut sound:Sound) {
+    if run.tempest && j.viewer.clock.paused { return }
+    let prev=run.clock.ticks
+    engine.advance(mut run.clock,elapsed)
+    let steps=run.clock.ticks-prev
+    if run.salvage {
+        for _ in 0u64..steps {
+            j.viewer.clock.ticks+=1
+            let cue_id=salvage_tick(mut j,input)
+            if cue_id>0 { cue(mut sound,cue_id) }
+        }
+        return
+    }
+    if run.tempest && j.tempest.guided {
+        for axis in [0u64,1,3,4,5,6,7] {
+            if input[axis]!=0.0 { j.tempest.guided=false; break }
+        }
+    }
+    if steps==0 { update(mut j,0,input); return }
+    input[0]/=steps.to_f32()
+    input[1]/=steps.to_f32()
+    let horizontal=input[0]
+    let vertical=input[1]
+    let forward=input[3]
+    let strafe=input[4]
+    let climb=input[5]
+    if !run.tempest {
+        input[3]*=0.31
+        input[4]*=0.31
+        input[5]*=0.44
+    }
+    for i in prev..run.clock.ticks {
+        // A takeoff or landing can finish partway through this frame.
+        // Apply each mode's gain to the original axes on every tick.
+        if run.tempest {
+            input[0]=horizontal
+            input[1]=vertical
+            input[3]=forward
+            input[4]=strafe
+            input[5]=climb
+            if j.tempest.guided { tempest_departure(mut j,mut input) }
+            if !surface.grounded(j.pilot) {
+                input[3]*=0.24
+                input[4]*=0.24
+                input[5]*=0.35
+            }
+        }
+        // Ceil the integer nanosecond endpoints, so update's rational clock
+        // advances by exactly one tick including on the very first step.
+        let ns=((i%120+1)*1000000000+119)/120-((i%120)*1000000000+119)/120
+        update(mut j,ns,input)
+        let event=if run.tempest { tempest_tick(mut j) } else { game_tick(mut run.game,mut j) }
+        if event>0 { cue(mut sound,event) }
+    }
+}
+
+priv fn run_display(run:RunState,j:Journey) -> GameDisplay {
+    if run.tempest { return tempest_display(j) }
+    if run.salvage { salvage_display(j.salvage) } else { game_display(run.game,j) }
+}
+
+priv fn send_game(run:RunState,j:Journey,paused:bool) -> bool needs { Desktop } {
+    if !run.started { return Desktop.game_hud("",[],[])==0 }
+    if run.tempest { return tempest_hud(j,paused) }
+    let g=run_display(run,j)
+    let info=[g.score,g.completed,g.total,(g.ticks/12).to_i32(),
+              if g.finished { 2i32 } else if paused { 1i32 } else { 0i32 },
+              if !run.salvage { 0i32 } else if j.salvage.carrying { 2i32 } else { 1i32 },
+              if run.salvage { cargo_distance(j.salvage).round().to_i32() } else { 0i32 }]
+    Desktop.game_hud(g.title,info,[g.target.x,g.target.y,g.target.z,g.radius,
+                              g.following.x,g.following.y,g.following.z,if g.completed+1<g.total { g.radius } else { 0.0f32 }])==0
+}
+
+// QA driver uses the public game display target, regular yaw deltas and WASD
+// axes, and never edits a position, goal index or timer.
+priv fn steer_demo(run:RunState,j:Journey,mut input:Vec<f32>) {
+    if run.salvage { salvage_demo(j.salvage,mut input); return }
+    let goal=game_display(run.game,j).target
+    let dx=goal.x.to_f64()-j.pilot.x
+    let dz=goal.z.to_f64()-j.pilot.z
+    let change=std.f64.atan2(dx,-dz)-j.pilot.yaw
+    let turn=std.f64.atan2(change.sin(),change.cos())
+    input[0]=(std.num.clamp(turn,-0.085,0.085)/0.005).to_f32()
+    input[3]=if turn.abs()>0.45 { 0.0f32 } else { 1.0f32 }
+    input[5]=std.num.clamp((goal.y.to_f64()-j.pilot.y)*0.25,-1.0,1.0).to_f32()
+}

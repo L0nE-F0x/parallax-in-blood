@@ -1,0 +1,201 @@
+namespace assets
+
+// Keep the original GLB immutable. A LiveRig retains the same validated
+// hierarchy and palette order as character import, plus only one clip and
+// the current pose. Its source-space matrices are never height-normalized.
+pub struct LiveRig {
+    priv source:RigSource
+    priv clip:Clip
+    priv names:Vec<str>
+    priv counts:Vec<u64>
+    priv local:Vec<[f64;10]>
+    priv world:Vec<[f64;16]>
+    priv at:u64 = 0
+}
+
+priv fn live_read(bytes:[u8],index:u64,move source:RigSource,skin:Skin) -> LiveRig fails { std.json.Bad,Invalid,Unfit } {
+    if index>=skin.clips.len() { fail Unfit { why:"Choose a zero-based clip from the rig report." } }
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let clip=read_clip(bytes[28+size..bytes.len()],source.book,doc.field("animations")?.index(index)?)?
+    let nodes=doc.field("nodes")?
+    let names:Vec<str> = []
+    while nodes.next_elem()? is .Some(node) { names.push(node.str_or("name","")?) }
+    let n=source.book.limbs.len()
+    if names.len()!=n || source.joints.len()!=skin.joints { fail Invalid {} }
+    let counts=Vec.filled(n,0u64)
+    // Count actual nonzero influences, regardless of palette sharing.
+    for i in 0u64..skin.binding.len()/BINDING {
+        let used=0u32
+        for k in 0u64..4 {
+            let weight=std.bytes.load_u16_le(skin.binding.view_of(),i*BINDING+4+k*2)
+            if weight==0 { continue }
+            let id=skin.binding[i*BINDING+k].to_u64()
+            if id>=source.joints.len() || source.joints[id].limb>=n { fail Invalid {} }
+            let node=source.joints[id].limb
+            let unique=true
+            for a in 0u64..k {
+                if std.bytes.load_u16_le(skin.binding.view_of(),i*BINDING+4+a*2)>0 &&
+                   source.joints[skin.binding[i*BINDING+a].to_u64()].limb==node { unique=false }
+            }
+            if unique { counts[node]+=1 }
+            used+=weight.to_u32()
+        }
+        if used<65533 || used>65537 { fail Unfit { why:"Vertex $i has missing or inconsistent joint weights." } }
+    }
+    let world=Vec.filled(n,identity4())
+    let local=sample_nodes(source.book,.Some(clip),clip.begin,mut world)?
+    LiveRig { source:move source,clip:move clip,names:move names,counts:move counts,local:move local,world:move world }
+}
+
+pub fn live_rig(bytes:[u8],clip:u64) -> LiveRig fails { GltfError } {
+    let source=RigSource {}
+    let model=rig_model(bytes,mut source)?
+    live_read(bytes,clip,move source,model.skin) catch {
+        Unfit { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Invalid live skin, clip or hierarchy." }
+        std.json.Bad { .. } => fail GltfError { why:"Check the skin and clip metadata." }
+    }
+}
+
+pub fn live_ticks(r:LiveRig) -> u64 { clip_ticks(r.clip) }
+pub fn live_tick(r:LiveRig) -> u64 { r.at }
+pub fn live_joints(r:LiveRig) -> u64 { r.source.joints.len() }
+pub fn live_influences(r:LiveRig,id:u64) -> u64 { if id<r.counts.len() { r.counts[id] } else { 0 } }
+
+/// Resolve labels once. Empty, ambiguous and absent nodes have no answer.
+pub fn live_node(r:LiveRig,name:str) -> Option<u64> {
+    if name.is_empty() { return .None }
+    let found:Option<u64> = .None
+    for i in r.source.book.order {
+        if r.names[i]!=name { continue }
+        if found.is_some() { return .None }
+        found=.Some(i)
+    }
+    found
+}
+
+pub fn live_matrix(r:LiveRig,id:u64) -> Option<[f64;16]> {
+    if id>=r.world.len() || r.source.book.limbs[id].parent== -2 { return .None }
+    .Some(r.world[id])
+}
+
+pub fn live_rotation(r:LiveRig,id:u64) -> Option<[f64;4]> {
+    let m=live_matrix(r,id)?
+    let q=grip_frame(m) ?? return .None
+    .Some(q)
+}
+
+/// Discard corrections and sample fresh local channels. Refusal preserves
+/// all current joints, including any earlier corrections in this tick.
+pub fn live_sample(mut r:LiveRig,tick:u64) -> bool {
+    if tick>live_ticks(r) { return false }
+    let world=Vec.filled(r.world.len(),identity4())
+    let local=sample_nodes(r.source.book,.Some(r.clip),clip_time(r.clip,tick),mut world) ?? return false
+    r.local=move local
+    r.world=move world
+    r.at=tick
+    true
+}
+
+priv fn live_apply(mut r:LiveRig,move local:Vec<[f64;10]>) -> bool {
+    let world=Vec.filled(r.world.len(),identity4())
+    for id in r.source.book.order {
+        let limb=r.source.book.limbs[id]
+        let m=if limb.fixed { limb.matrix } else { trs_matrix(local[id]) }
+        world[id]=if limb.parent<0 { m } else { mul4(world[limb.parent.to_u64()],m) ?? return false }
+    }
+    r.local=move local
+    r.world=move world
+    true
+}
+
+priv fn live_unit(q:[f64;4]) -> bool {
+    (q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]-1.0).abs()<=1e-8
+}
+
+/// Capture the local rotation of a finger, socket or other articulated node.
+pub fn live_local(r:LiveRig,id:u64) -> Option<[f64;4]> {
+    if id>=r.local.len() { return .None }
+    let limb=r.source.book.limbs[id]
+    if limb.fixed || limb.parent== -2 { return .None }
+    .Some(trs_rotation(r.local[id]))
+}
+
+/// Pose a child relative to its current parent, preserving scale and offset.
+/// The two orientations may come from different times in the source clip.
+pub fn live_blend(mut r:LiveRig,id:u64,a:[f64;4],b:[f64;4],weight:f64) -> bool {
+    if !(weight>=0.0 && weight<=1.0) || !live_unit(a) || !live_unit(b) || live_local(r,id) is .None { return false }
+    let q=slerp(a,b,weight)
+    if !live_unit(q) { return false }
+    let local=r.local.clone()
+    for k in 0u64..4 { local[id][3+k]=q[k] }
+    live_apply(mut r,move local)
+}
+
+/// Set an independent authored prop or character root in GLB scene metres.
+pub fn live_root(mut r:LiveRig,id:u64,position:[f64;3],rotation:[f64;4]) -> bool {
+    if id>=r.local.len() || r.source.book.limbs[id].parent!= -1 || r.source.book.limbs[id].fixed || !live_unit(rotation) { return false }
+    for x in position { if !(x.abs()<=8300.0) { return false } }
+    let local=r.local.clone()
+    for k in 0u64..3 { local[id][k]=position[k] }
+    for k in 0u64..4 { local[id][3+k]=rotation[k] }
+    live_apply(mut r,move local)
+}
+
+/// Blend a solved two-bone chain in local rotation space. Keep authored
+/// translations, scales, child rotations and all other branches intact.
+/// The tip keeps its world orientation unless supplied with a new one.
+pub fn live_chain(mut r:LiveRig,ids:[u64;3],reach:Reach,orientation:Option<[f64;4]>,weight:f64) -> bool {
+    if !(weight>=0.0 && weight<=1.0) { return false }
+    let old=[[0.0f64;4];3]
+    for k in 0u64..3 {
+        let id=ids[k]
+        if id>=r.world.len() { return false }
+        let limb=r.source.book.limbs[id]
+        if limb.fixed || limb.parent== -2 || (k>0 && limb.parent!=ids[k-1].to_i64()) { return false }
+        old[k]=trs_rotation(r.local[id])
+        if live_rotation(r,id) is .None { return false }
+    }
+    let root=joint_at(r.world[ids[0]])
+    let middle=joint_at(r.world[ids[1]])
+    let tip=joint_at(r.world[ids[2]])
+    let length=[rig_norm(rig_delta(middle,root)),rig_norm(rig_delta(tip,middle))]
+    let next=[rig_norm(rig_delta(reach.bend,root)),rig_norm(rig_delta(reach.tip,reach.bend))]
+    for k in 0u64..2 {
+        if !(length[k]>1e-7 && (length[k]-next[k]).abs()<=1e-7*length[k]) { return false }
+    }
+    let solved=old
+    solve_chain(r.source.book,r.world,ids,reach,mut solved) ?? return false
+    if orientation is .Some(q) {
+        if !live_unit(q) { return false }
+        let hand=live_rotation(r,ids[2]) ?? return false
+        solved[2]=quat_compose(solved[2],quat_compose(quat_invert(hand),q))
+    }
+    if weight==0.0 { return true }
+    let local=r.local.clone()
+    for k in 0u64..3 {
+        let q=slerp(old[k],solved[k],weight)
+        if !live_unit(q) { return false }
+        for c in 0u64..4 { local[ids[k]][3+c]=q[c] }
+    }
+    live_apply(mut r,move local)
+}
+
+/// Output three affine rows of four floats per palette entry. A host can
+/// hand them straight to Parallax's skin shaders with a unit model scale.
+/// Output is untouched if unavailable, invalid or too small.
+pub fn live_palette(r:LiveRig,mut out:[f32]) -> u64 {
+    let n=live_joints(r)*12
+    if out.len()<n { return 0 }
+    let rows:Vec<f32> = Vec.with_capacity(n)
+    for j in r.source.joints {
+        let m=mul4(r.world[j.limb],j.inverse) ?? return 0
+        push_rows(mut rows,m)
+    }
+    for k in 0u64..n {
+        if !rows[k].is_finite() { return 0 }
+    }
+    for k in 0u64..n { out[k]=rows[k] }
+    n
+}

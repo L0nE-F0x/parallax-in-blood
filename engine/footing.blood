@@ -1,0 +1,242 @@
+namespace engine
+
+// Live pose contacts on horizontal decks. A caller owns the motion of the
+// actor and supports. All queries below use the same 120 Hz game clock.
+pub struct FootingError { pub why:str }
+
+/// Coordinates in the local XZ plane on the top face of a box. Forward
+/// points from heel to toe. Half extents include any overhanging sole.
+@derive(Copy)
+@repr(C)
+pub struct FootPin {
+    pub support:u32 = 0
+    pub local:[f64;2] = [0.0;2]
+    pub forward:[f64;2] = [0.0,1.0]
+    pub half:[f64;2] = [0.08,0.14]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SolePose {
+    pub owner:u32 = 0 // zero only in flight
+    pub point:[f64;3] = [0.0;3]
+    pub forward:[f64;2] = [0.0,1.0]
+}
+
+/// Persist this record with the support poses at the same game tick. During a
+/// transfer the launch pose is in world space. Only the destination must
+/// remain available after liftoff. Duration zero means a stationary contact.
+@derive(Copy)
+@repr(C)
+pub struct FootRecord {
+    pub id:u32
+    pub tick:u32
+    pub pin:FootPin
+    pub start:u32 = 0
+    pub duration:u32 = 0
+    pub lift:f64 = 0.0
+    pub lateral:f64 = 0.0
+    pub launch:SolePose = SolePose {}
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Foot {
+    priv record:FootRecord
+    priv pose:SolePose
+}
+
+@derive(Copy)
+@repr(C)
+pub struct FootEvent {
+    pub tick:u32
+    pub id:u32
+    pub released:u32 = 0
+    pub landed:u32 = 0
+}
+
+/// Articulated leg in world space. A positive miss means the desired
+/// ankle was beyond reach. Draw the actual solution and report the miss.
+@derive(Copy)
+@repr(C)
+pub struct LegPose {
+    pub hip:[f64;3]
+    pub knee:[f64;3]
+    pub ankle:[f64;3]
+    pub miss:f64
+}
+
+pub fn foot_record(f:Foot) -> FootRecord { f.record }
+pub fn foot_pose(f:Foot) -> SolePose { f.pose }
+
+priv fn foot_heading(v:[f64;2]) -> bool {
+    (v[0]*v[0]+v[1]*v[1]-1.0).abs()<=1e-8
+}
+
+priv fn foot_unit(x:f64,z:f64) -> [f64;2] {
+    let d=(x*x+z*z).sqrt()
+    [x/d,z/d]
+}
+
+/// Return the unique top-face target in world metres. Refuse a missing,
+/// duplicate, tipped or malformed support and any sole over the edge.
+pub fn foot_target(pin:FootPin,boxes:[BoxBody]) -> SolePose fails { FootingError } {
+    if boxes.len()>BOX_LIMIT || pin.support==0 || !foot_heading(pin.forward) {
+        fail FootingError { why:"Use up to 16 boxes, a positive support ID and a unit XZ heading." }
+    }
+    let at=boxes.len()
+    for i in 0u64..boxes.len() {
+        if boxes[i].id!=pin.support { continue }
+        if at<boxes.len() { fail FootingError { why:"The support ID appears twice. Restore the unique deck." } }
+        at=i
+    }
+    if at==boxes.len() { fail FootingError { why:"The target support is missing. Restore its pose before retrying this tick." } }
+    let b=boxes[at]
+    body_check(b) catch { BodyError { why } => fail FootingError { why } }
+    let q=b.rotation
+    if q[0].abs()>1e-10 || q[2].abs()>1e-10 { fail FootingError { why:"Use a horizontal deck. A support may turn about Y." } }
+    let v=foot_unit(pin.forward[0],pin.forward[1])
+    for k in 0u64..2 {
+        let edge=v[1].abs()*pin.half[k]+v[0].abs()*pin.half[1-k]
+        if !(pin.half[k]>=0.005 && pin.half[k]<=2.0 && pin.local[k].abs()+edge<=0.5*b.size[k*2]+1e-10) {
+            fail FootingError { why:"Keep the full sole inside its support. Half extents must be 0.005–2 m." }
+        }
+    }
+    let u=foot_unit(2.0*q[1]*q[3],q[3]*q[3]-q[1]*q[1])
+    let x=pin.local[0]
+    let z=pin.local[1]
+    SolePose { owner:b.id,point:[b.center[0]+u[1]*x+u[0]*z,b.center[1]+0.5*b.size[1],b.center[2]-u[0]*x+u[1]*z],
+               forward:[u[1]*v[0]+u[0]*v[1],u[1]*v[1]-u[0]*v[0]] }
+}
+
+priv fn foot_ease(u:f64) -> f64 {
+    let t=std.num.clamp(u,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+// Interpolate the smaller yaw with a unit half-angle pair. Exactly
+// opposite directions choose the positive Y turn deterministically.
+priv fn foot_turn(a:[f64;2],b:[f64;2],t:f64) -> [f64;2] {
+    if t<=0.0 { return a }
+    if t>=1.0 { return b }
+    let dot=std.num.clamp(a[0]*b[0]+a[1]*b[1],-1.0,1.0)
+    let side=if a[1]*b[0]<a[0]*b[1] { -1.0f64 } else { 1.0f64 }
+    let s=side*((1.0-dot)*0.5).sqrt()
+    let c=((1.0+dot)*0.5).sqrt()
+    let q=foot_unit(t*s,1.0+t*(c-1.0))
+    let x=2.0*q[0]*q[1]
+    let z=q[1]*q[1]-q[0]*q[0]
+    [a[0]*z+a[1]*x,a[1]*z-a[0]*x]
+}
+
+priv fn foot_sample(r:FootRecord,target:SolePose) -> SolePose {
+    if r.duration==0 { return target }
+    if r.tick==r.start { return r.launch }
+    let t=(r.tick-r.start).to_f64()/r.duration.to_f64()
+    let u=foot_ease((t-0.2)/0.6)
+    let a=r.launch.point
+    let b=target.point
+    // Clear a height change before translating. Preserve the end poses
+    // and ease into the live destination, including its current yaw.
+    let peak=std.num.max(a[1],b[1])
+    let y=if t<0.5 { a[1]+(peak-a[1])*foot_ease(5.0*t) } else {
+        b[1]+(peak-b[1])*foot_ease(5.0*(1.0-t))
+    }
+    let arc=4.0*t*(1.0-t)
+    let spread=4.0*u*(1.0-u)
+    let side=r.lateral*spread*spread
+    SolePose { point:[a[0]+(b[0]-a[0])*u+side*r.launch.forward[1],y+arc*arc*r.lift,
+                      a[2]+(b[2]-a[2])*u-side*r.launch.forward[0]],
+               forward:foot_turn(r.launch.forward,target.forward,u) }
+}
+
+/// Recreate a foot without replaying elapsed ticks or relying on array
+/// order. Check the caller's game clock and world identity separately.
+pub fn foot_resume(r:FootRecord,boxes:[BoxBody]) -> Foot fails { FootingError } {
+    if r.id==0 { fail FootingError { why:"Use a positive foot ID." } }
+    let target=foot_target(r.pin,boxes)?
+    if r.duration==0 {
+        if r.start!=0 || r.lift!=0.0 || r.lateral!=0.0 || r.launch.owner!=0 || r.launch.point!=[0.0;3] || r.launch.forward!=[0.0,1.0] {
+            fail FootingError { why:"A held contact must have no pending launch." }
+        }
+    } else {
+        if r.duration<4 || r.duration>1200 || r.start>4294967295-r.duration ||
+           r.tick<r.start || r.tick-r.start>=r.duration || !(r.lift>0.0 && r.lift<=10.0) ||
+           !(r.lateral.abs()<=2.0) || r.launch.owner==0 || !foot_heading(r.launch.forward) {
+            fail FootingError { why:"Check transfer timing, launch pose, lift (0–10 m) and lateral offset (±2 m)." }
+        }
+        for v in r.launch.point {
+            if !(v.abs()<=8300.0) { fail FootingError { why:"The launch pose is outside the supported world." } }
+        }
+    }
+    Foot { record:r,pose:foot_sample(r,target) }
+}
+
+pub fn foot_place(id:u32,tick:u32,pin:FootPin,boxes:[BoxBody]) -> Foot fails { FootingError } {
+    foot_resume(FootRecord { id,tick,pin },boxes)?
+}
+
+/// Schedule a lift from a planted pose. The current tick remains on the
+/// old support. Release occurs on the next tick and landing at tick+ticks.
+pub fn foot_transfer(mut f:Foot,pin:FootPin,ticks:u32,lift:f64,boxes:[BoxBody]) fails { FootingError } {
+    foot_transfer_arc(mut f,pin,ticks,lift,0.0,boxes)?
+}
+
+/// Bow the swing away from a planted leg. At mid-flight the signed offset
+/// in metres follows local +X at release, perpendicular to the launch toe.
+pub fn foot_transfer_arc(mut f:Foot,pin:FootPin,ticks:u32,lift:f64,lateral:f64,boxes:[BoxBody]) fails { FootingError } {
+    let r=f.record
+    if r.duration!=0 || ticks==0 || r.pin.half!=pin.half {
+        fail FootingError { why:"Complete the current transfer. Keep the same sole size and allow 4–1200 ticks." }
+    }
+    let next=FootRecord { id:r.id,tick:r.tick,pin,start:r.tick,duration:ticks,lift,lateral,launch:f.pose }
+    f=foot_resume(next,boxes)?
+}
+
+/// Supply deck transforms for the next tick. A failure emits no events
+/// and preserves the last complete pose for retry.
+pub fn foot_step(mut f:Foot,boxes:[BoxBody]) -> FootEvent fails { FootingError } {
+    let r=f.record
+    if r.tick==4294967295 { fail FootingError { why:"Start a new foot clock after the last u32 tick." } }
+    let target=foot_target(r.pin,boxes)?
+    r.tick+=1
+    let cue=FootEvent { tick:r.tick,id:r.id }
+    if r.duration>0 {
+        if r.tick==r.start+1 { cue.released=r.launch.owner }
+        if r.tick==r.start+r.duration {
+            cue.landed=target.owner
+            r=FootRecord { id:r.id,tick:r.tick,pin:r.pin }
+        }
+    }
+    f=Foot { record:r,pose:foot_sample(r,target) }
+    cue
+}
+
+/// Bend the knee toward an absolute pole using two fixed-length segments.
+/// The ankle sits directly over the sole centre. If the target cannot be
+/// reached, the solution retains both lengths and reports residual metres.
+pub fn foot_leg(hip:[f64;3],pole:[f64;3],pose:SolePose,thigh:f64,shin:f64,ankle_height:f64) -> LegPose fails { FootingError } {
+    if !(thigh>=0.01 && thigh<=10.0 && shin>=0.01 && shin<=10.0 && ankle_height>=0.0 && ankle_height<=2.0) {
+        fail FootingError { why:"Use 0.01–10 m leg segments and an ankle height of 0–2 m." }
+    }
+    for i in 0u64..3 {
+        if !(hip[i].abs()<=8400.0 && pole[i].abs()<=8400.0 && pose.point[i].abs()<=8400.0) {
+            fail FootingError { why:"Check the hip, knee pole and foot coordinates." }
+        }
+    }
+    let desired=pose.point
+    desired[1]+=ankle_height
+    let direction=sub3(desired,hip)
+    let length=bd(direction,direction).sqrt()
+    if length<1e-8 { fail FootingError { why:"Move the ankle away from the hip." } }
+    let axis=scale3(direction,1.0/length)
+    let side=sub3(pole,hip)
+    let bend=plus3(side,axis,-bd(side,axis))
+    let span=bd(bend,bend).sqrt()
+    if span<1e-8 { fail FootingError { why:"Move the knee pole away from the hip–ankle line." } }
+    let reach=std.num.clamp(length,(thigh-shin).abs(),thigh+shin)
+    let along=(reach*reach+thigh*thigh-shin*shin)/(2.0*reach)
+    let high=std.num.max(0.0f64,thigh*thigh-along*along).sqrt()
+    let knee=plus3(plus3(hip,axis,along),bend,high/span)
+    LegPose { hip,knee,ankle:plus3(hip,axis,reach),miss:(reach-length).abs() }
+}

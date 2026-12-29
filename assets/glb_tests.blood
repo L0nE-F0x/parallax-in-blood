@@ -1,0 +1,325 @@
+namespace assets
+
+// A triangle with interleaved position, normal and UVs, three u16 indices,
+// a two-byte alignment gap and an embedded 1x1 PNG. No external fixtures.
+priv const TRIANGLE: str = """
+{
+    "asset":{"version":"2.0"},
+    "scenes":[{"nodes":[0]}],
+    "nodes":[{"mesh":0}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+    "accessors":[
+        {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":12,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":24,"componentType":5126,"count":3,"type":"VEC2"},
+        {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}
+    ],
+    "buffers":[{"byteLength":172}],
+    "bufferViews":[
+        {"buffer":0,"byteLength":96,"byteStride":32},
+        {"buffer":0,"byteOffset":96,"byteLength":6},
+        {"buffer":0,"byteOffset":104,"byteLength":68}
+    ],
+    "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+    "textures":[{"source":0}],
+    "images":[{"bufferView":2,"mimeType":"image/png"}]
+}
+"""
+
+priv fn fixture(json: str) -> Vec<u8> {
+    let size=(json.len()+3)/4*4
+    let b=std.bytes.Bytes.new()
+    b.push_str("glTF")
+    b.push_u32_le(2)
+    b.push_u32_le((28+size+172).to_u32())
+    b.push_u32_le(size.to_u32())
+    b.push_str("JSON")
+    b.push_str(json)
+    while b.len()%4!=0 { b.push_byte(32) }
+    b.push_u32_le(172)
+    b.push_u32_le(0x004e4942)
+    for f in [
+        2.0f32,3.0,0.0, 0.0,0.0,1.0, 0.0,0.0,
+        4.0,3.0,0.0, 0.0,0.0,1.0, 1.0,0.0,
+        2.0,5.0,0.0, 0.0,0.0,1.0, 0.0,1.0
+    ] { b.push_u32_le(f.to_bits()) }
+    for i in [0u16,1,2,0] { b.push_u16_le(i) }
+    b.push_bytes([
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,
+        0,0,0,1,0,0,0,1,8,4,0,0,0,181,28,12,2,0,0,
+        0,11,73,68,65,84,120,218,99,100,248,15,0,1,5,1,1,
+        39,24,227,102,0,0,0,0,73,69,78,68,174,66,96,130
+    ])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "GLB reads interleaved data, centers the base and preserves embedded maps" {
+    let bytes=fixture(TRIANGLE)
+    let .Some(model)=decode(bytes.view_of()) else { assert false; return }
+    assert model.vertices.len()==24 && model.indices.len()==3
+    assert model.vertices[0]==-0.5 && model.vertices[1]==0.0 && model.vertices[2]==0.0
+    assert model.vertices[8]==0.5 && model.vertices[17]==1.0 && model.vertices[23]==1.0
+    assert model.indices[2]==2 && model.radius==0.5
+    assert model.albedo.len()==68 && model.albedo[0]==137
+    assert model.normal.is_empty() && model.orm.is_empty() && model.emissive.is_empty()
+    let expected=[1.0f32,1.0,1.0,1.0, 0.7,0.0,1.0,0.0, 0.0,0.0,0.0]
+    assert model.factors.len()==11
+    for i in 0u64..11u64 { assert model.factors[i]==expected[i] }
+}
+
+priv fn with_material(body: str) -> str {
+    TRIANGLE.replace("{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}",body)
+}
+
+test "GLB preserves linear color, surface, normal, packed occlusion and emissive factors" {
+    let json=with_material("""
+        {
+            "pbrMetallicRoughness":{
+                "baseColorFactor":[1,0.25,0.5,0.75],
+                "metallicRoughnessTexture":{"index":0},
+                "roughnessFactor":0.3125,"metallicFactor":0.625
+            },
+            "normalTexture":{"index":0,"scale":-1.5},
+            "occlusionTexture":{"index":1,"strength":0.5},
+            "emissiveFactor":[0,0.125,1],"emissiveTexture":{"index":0}
+        }
+    """)
+    // Different texture IDs can share the same packed image.
+    let bytes=fixture(json.replace("[{\"source\":0}]","[{\"source\":0},{\"source\":0}]"))
+    let .Some(model)=decode(bytes.view_of()) else { assert false; return }
+    let expected=[1.0f32,0.25,0.5,0.75, 0.3125,0.625,-1.5,0.5, 0.0,0.125,1.0]
+    for i in 0u64..11u64 { assert model.factors[i]==expected[i] }
+    assert model.albedo.is_empty() && model.orm.len()==68 && model.normal.len()==68
+    assert model.emissive.len()==68 && model.emissive[0]==137
+}
+
+test "GLB defaults respect ORM, explicit factors and optional red occlusion" {
+    let bare=fixture(TRIANGLE.replace(",\"material\":0",""))
+    let .Some(no_material)=decode(bare.view_of()) else { assert false; return }
+    assert no_material.albedo.is_empty() && no_material.factors[4]==0.7f32 && no_material.factors[5]==0.0
+    let json=with_material("{\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}}}")
+    let bytes=fixture(json)
+    let .Some(orm)=decode(bytes.view_of()) else { assert false; return }
+    assert orm.factors[4]==1.0 && orm.factors[5]==1.0 && orm.factors[7]==0.0
+    let packed=fixture(json.replace("\"pbrMetallicRoughness\"","\"occlusionTexture\":{\"index\":0},\"pbrMetallicRoughness\""))
+    let .Some(ao)=decode(packed.view_of()) else { assert false; return }
+    assert ao.factors[7]==1.0
+    let plain=fixture(with_material("""
+        {"pbrMetallicRoughness":{"metallicFactor":1,"roughnessFactor":0},"emissiveFactor":[1,1,0]}
+    """))
+    let .Some(factors)=decode(plain.view_of()) else { assert false; return }
+    assert factors.orm.is_empty() && factors.factors[4]==0.0 && factors.factors[5]==1.0
+    assert factors.emissive.is_empty() && factors.factors[8]==1.0
+}
+
+test "GLB rejects malformed material factors and incompatible texture references" {
+    for body in [
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,1]}}",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,1,1,1.000000001]}}",
+        "{\"pbrMetallicRoughness\":{\"roughnessFactor\":-0.1}}",
+        "{\"pbrMetallicRoughness\":{\"metallicFactor\":1.01}}",
+        "{\"pbrMetallicRoughness\":{\"metallicFactor\":null}}",
+        "{\"normalTexture\":{\"index\":0,\"scale\":1e80}}",
+        "{\"normalTexture\":{\"index\":0,\"scale\":\"1\"}}",
+        "{\"emissiveFactor\":[1,1,0,1]}",
+        "{\"emissiveFactor\":[0,-0.01,1]}",
+        "{\"emissiveTexture\":{\"index\":1}}",
+        "{\"emissiveTexture\":{\"index\":0,\"texCoord\":1}}",
+        "{\"occlusionTexture\":{\"index\":0}}",
+        "{\"occlusionTexture\":{\"index\":0,\"strength\":2},\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}}}"
+    ] {
+        let bytes=fixture(with_material(body))
+        assert decode(bytes.view_of()) is .None
+    }
+    // Supplying an AO map from a separate image cannot use the ORM sampler.
+    let separate=with_material("""
+        {"occlusionTexture":{"index":1},"pbrMetallicRoughness":{"metallicRoughnessTexture":{"index":0}}}
+    """)
+    let textures=separate.replace("[{\"source\":0}]","[{\"source\":0},{\"source\":1}]")
+    let images=textures.replace("\"images\":[","\"images\":[{\"bufferView\":2,\"mimeType\":\"image/png\"},")
+    let bytes=fixture(images)
+    assert decode(bytes.view_of()) is .None
+}
+
+test "GLB honors transforms, opposite winding and unsigned byte indices" {
+    let mirrored=TRIANGLE.replace("{\"mesh\":0}","{\"mesh\":0,\"scale\":[-4,2,2],\"translation\":[12,0,3]}")
+    let bytes=fixture(mirrored)
+    let .Some(model)=decode(bytes.view_of()) else { assert false; return }
+    assert model.radius==1.0 && model.vertices[0]==1.0 && model.vertices[5]==1.0
+    assert model.indices[1]==2 && model.indices[2]==1
+    let rotated=fixture(TRIANGLE.replace("{\"mesh\":0}","{\"mesh\":0,\"rotation\":[0,0,1,0]}").replace("5123","5121"))
+    let base=rotated.len()-172
+    rotated[base+97]=1
+    rotated[base+98]=2
+    let .Some(prop)=decode(rotated.view_of()) else { assert false; return }
+    assert prop.vertices[0]==0.5 && prop.vertices[1]==1.0 && prop.indices[2]==2
+}
+
+test "GLB leaves collision shapes out of the picture" {
+    let plain=decode(fixture(TRIANGLE).view_of()) ?? { assert false; return }
+    let shaped=TRIANGLE.replace("\"nodes\":[0]","\"nodes\":[1,0,3]").replace("\"nodes\":[{\"mesh\":0}]",
+        "\"nodes\":[{\"mesh\":0},{\"name\":\"Collision_wall\",\"mesh\":0,\"scale\":[9,9,9],\"children\":[2]},{\"mesh\":0,\"translation\":[50,0,0]},{\"name\":\"collision\"}]")
+    let model=decode(fixture(shaped).view_of()) ?? { assert false; return }
+    assert model.vertices==plain.vertices && model.indices==plain.indices && model.radius==plain.radius
+    // A model of nothing else has nothing to draw.
+    assert decode(fixture(TRIANGLE.replace("{\"mesh\":0}","{\"mesh\":0,\"name\":\"COLLISION\"}")).view_of()) is .None
+}
+
+test "GLB rejects invalid structure, compressed geometry, invalid spans and unsupported references" {
+    for json in [
+        TRIANGLE.replace("2.0","1.0"),
+        TRIANGLE.replace("\"scenes\":","\"extensionsRequired\":[\"EXT_meshopt_compression\"],\"scenes\":"),
+        TRIANGLE.replace("\"mesh\":0","\"mesh\":0,\"scale\":[0,1,1]"),
+        TRIANGLE.replace("\"byteOffset\":24","\"byteOffset\":18446744073709551615"),
+        TRIANGLE.replace("\"byteOffset\":96","\"byteOffset\":97"),
+        TRIANGLE.replace("\"byteLength\":96","\"byteLength\":95"),
+        TRIANGLE.replace("\"byteLength\":172","\"byteLength\":18446744073709551615"),
+        TRIANGLE.replace("\"byteStride\":32","\"byteStride\":1"),
+        TRIANGLE.replace("\"count\":3","\"count\":18446744073709551615"),
+        TRIANGLE.replace("\"source\":0","\"source\":18446744073709551615"),
+        TRIANGLE.replace("\"source\":0","\"source\":1"),
+        TRIANGLE.replace("image/png","image/webp"),
+        TRIANGLE.replace("\"mimeType\":","\"uri\":\"external.png\",\"mimeType\":"),
+        TRIANGLE.replace("\"indices\":3","\"indices\":3,\"mode\":1")
+    ] {
+        let bytes=fixture(json)
+        assert decode(bytes.view_of()) is .None
+    }
+}
+
+test "GLB rejects truncation, excessive indices, NaN vertices and corrupt image headers" {
+    let bytes=fixture(TRIANGLE)
+    for length in 0u64..bytes.len() { assert decode(bytes.view_of()[0..length]) is .None }
+    let base=bytes.len()-172
+    bytes[base+96]=3
+    assert decode(bytes.view_of()) is .None
+    bytes[base+96]=0
+    bytes[base+2]=192
+    bytes[base+3]=127
+    assert decode(bytes.view_of()) is .None
+    bytes[base+2]=0
+    bytes[base+3]=64
+    assert decode(bytes.view_of()) is .Some
+    bytes[base+104]=0
+    assert decode(bytes.view_of()) is .None
+}
+
+test "GLB imports multi-node parent-child hierarchies, multi-primitive meshes and missing UVs" {
+    // Parent transform node (translation [10,0,0]) with two child mesh nodes
+    // separated vertically by +2 m, yielding combined height 4 m and 6 vertices.
+    let hierarchy=TRIANGLE.replace(
+        "\"nodes\":[{\"mesh\":0}]",
+        "\"nodes\":[{\"translation\":[10,0,0],\"children\":[1,2]},{\"mesh\":0},{\"mesh\":0,\"translation\":[0,2,0]}]"
+    )
+    let bytes=fixture(hierarchy)
+    let .Some(merged)=decode(bytes.view_of()) else { assert false; return }
+    assert merged.vertices.len()==48 && merged.indices.len()==6
+    assert merged.indices[3]==3 && merged.indices[4]==4 && merged.indices[5]==5
+    // Height is 4 (y from 3 to 7), so original width 2 normalizes to half-width 0.25.
+    assert (merged.radius-0.25f32).abs()<0.0001f32
+
+    // Multi-primitive mesh (2 primitives in one mesh) + optional omitted TEXCOORD_0 + benign extensionsUsed.
+    let multi_prim=TRIANGLE
+        .replace("\"scenes\":","\"extensionsUsed\":[\"KHR_custom_note\"],\"scenes\":")
+        .replace(
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]",
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":3,\"material\":0},{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]"
+        )
+    let .Some(mp)=decode(fixture(multi_prim).view_of()) else { assert false; return }
+    assert mp.vertices.len()==48 && mp.indices.len()==6
+    // First primitive omitted TEXCOORD_0 -> UV defaults to (0, 0).
+    assert mp.vertices[6]==0.0f32 && mp.vertices[7]==0.0f32
+    assert mp.vertices[24+14]==1.0f32
+
+    // Cycles and empty geometry-less node trees are strictly rejected.
+    let cyclic=TRIANGLE.replace("\"nodes\":[{\"mesh\":0}]","\"nodes\":[{\"children\":[1]},{\"children\":[0]}]")
+    assert decode(fixture(cyclic).view_of()) is .None
+    let empty_nodes=TRIANGLE.replace("\"nodes\":[{\"mesh\":0}]","\"nodes\":[{\"translation\":[1,2,3]}]")
+    assert decode(fixture(empty_nodes).view_of()) is .None
+}
+
+test "GLB synthesizes sRGB albedo and ORM palette PNGs for multi-material untextured models" {
+    let two_mat=TRIANGLE
+        .replace(
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]",
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":3,\"material\":0},{\"attributes\":{\"POSITION\":0,\"NORMAL\":1},\"indices\":3,\"material\":1}]"
+        )
+        .replace(
+            "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}]",
+            "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.2,0.1,1.0],\"roughnessFactor\":0.85,\"metallicFactor\":0.0}},{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.2,0.6,0.9,1.0],\"roughnessFactor\":0.25,\"metallicFactor\":0.9}}]"
+        )
+    let .Some(m)=decode(fixture(two_mat).view_of()) else { assert false; return }
+    assert m.vertices.len()==48 && m.indices.len()==6
+    // Valid PNG signatures synthesized for both albedo and ORM palettes.
+    assert m.albedo.len()>45 && m.albedo[0]==137 && m.albedo[1]==80 && m.albedo[2]==78 && m.albedo[3]==71
+    assert m.orm.len()>45 && m.orm[0]==137 && m.orm[1]==80 && m.orm[2]==78 && m.orm[3]==71
+    assert m.factors[4]==1.0f32 && m.factors[5]==1.0f32
+    // Distinct UV slot centers (8/256 and 24/256) assigned to primitive 0 vs primitive 1.
+    assert (m.vertices[6]-8.0f32/256.0f32).abs()<0.0001f32 && m.vertices[7]==0.5f32
+    assert (m.vertices[24+6]-24.0f32/256.0f32).abs()<0.0001f32 && m.vertices[24+7]==0.5f32
+
+    assert m.emissive.is_empty() && m.factors[8]==0.0f32
+    // One part that glows keeps every other colour and gets its own light.
+    let shining=two_mat.replace("\"metallicFactor\":0.9}}","\"metallicFactor\":0.9},\"emissiveFactor\":[0.0,0.5,1.0]}")
+    let .Some(g)=decode(fixture(shining).view_of()) else { assert false; return }
+    assert g.albedo==m.albedo && g.orm==m.orm && g.vertices==m.vertices
+    assert g.emissive.len()>45 && g.emissive[0]==137 && g.emissive!=g.albedo
+    assert g.factors[8]==1.0f32 && g.factors[9]==1.0f32 && g.factors[10]==1.0f32
+
+    // Malformed factor on secondary material is strictly rejected.
+    let bad_second=two_mat.replace("\"metallicFactor\":0.9","\"metallicFactor\":1.5")
+    assert decode(fixture(bad_second).view_of()) is .None
+    // Out-of-range material index on secondary primitive is strictly rejected.
+    let bad_index=two_mat.replace("\"material\":1","\"material\":9")
+    assert decode(fixture(bad_index).view_of()) is .None
+}
+
+test "GLB gives every textured material its own shine and glow" {
+    let kit=TRIANGLE
+        .replace(
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]",
+            "\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0},{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":1},{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3,\"material\":0}]"
+        )
+        .replace(
+            "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}]",
+            "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.9}},{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"roughnessFactor\":0.3},\"emissiveFactor\":[1.0,0.5,0.0]}]"
+        )
+    let .Some(m)=decode(fixture(kit).view_of()) else { assert false; return }
+    assert m.vertices.len()==72 && m.indices.len()==9 && m.skin.joints==0
+    assert m.skin.parts.len()==2
+    let a=m.skin.parts[0]
+    let b=m.skin.parts[1]
+    // Both primitives of the first material come first, then the one that glows.
+    assert a.first==0 && a.count==6 && b.first==6 && b.count==3
+    assert m.indices[0]==0 && m.indices[3]==6 && m.indices[6]==3
+    // The picture they share is held once, and only the second part glows.
+    assert !m.albedo.is_empty() && b.same==[0i32;4] && b.albedo.is_empty()
+    assert m.factors[5]==0.9f32 && m.factors[8]==0.0f32
+    assert b.factors[4]==0.3f32 && b.factors[8]==1.0f32 && b.factors[9]==0.5f32 && b.factors[10]==0.0f32
+}
+
+test "glTF gathers a separate vertex buffer, unpadded indices and a PNG without changing the model" {
+    let raw=fixture(TRIANGLE)
+    let start=raw.len()-172
+    let vertices:Vec<u8> = []
+    let indices:Vec<u8> = []
+    let image:Vec<u8> = []
+    for i in 0u64..96 { vertices.push(raw[start+i]) }
+    for i in 96u64..102 { indices.push(raw[start+i]) }
+    for i in 104u64..172 { image.push(raw[start+i]) }
+    let text=TRIANGLE.replace("{\"byteLength\":172}","{\"byteLength\":96,\"uri\":\"a.bin\"},{\"byteLength\":6,\"uri\":\"b.bin\"}")
+        .replace("\"buffer\":0,\"byteOffset\":96","\"buffer\":1,\"byteOffset\":0")
+        .replace(",\n        {\"buffer\":0,\"byteOffset\":104,\"byteLength\":68}","")
+        .replace("\"bufferView\":2","\"uri\":\"albedo.png\"")
+    let .Ok(doc)=try std.json.Value.parse(text) else { assert false; return }
+    let buffers:Vec<Vec<u8>> = [vertices,indices]
+    let pictures:Vec<Vec<u8>> = [image]
+    let .Ok(glb)=try gather_gltf(doc,buffers,pictures) else { assert false; return }
+    let .Some(a)=decode(raw.view_of()) else { assert false; return }
+    let .Some(b)=decode(glb.view_of()) else { assert false; return }
+    assert a.vertices==b.vertices && a.indices==b.indices && a.albedo==b.albedo && a.factors==b.factors
+    for bad in ["1","18446744073709551615"] {
+        let .Ok(other)=try std.json.Value.parse(text.replace("\"byteOffset\":0","\"byteOffset\":$bad")) else { assert false; return }
+        assert (try gather_gltf(other,buffers,pictures)) is .Err
+    }
+}

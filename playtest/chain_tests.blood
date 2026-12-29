@@ -1,0 +1,134 @@
+namespace playtest
+
+// Games that are won by rules, and games that nobody can win.
+
+priv fn rule(mut d:play.Doc,event:i32,subject:i32,count:i32,action:i32,object:i32,value:i32) { d.rules.push([event,subject,count,action,object,value,0]) }
+
+/// An attack by melee, and the player away from the middle.
+priv fn arena() -> play.Doc {
+    let d=world_of(0)
+    d.settings[8]=play.BY_MELEE
+    d.settings[14]=9
+    d.items[0].z=6
+    d
+}
+
+/// Blocks from wall to wall at z 0. The one in the middle has the given role.
+priv fn fence(mut d:play.Doc,role:i32) -> i32 {
+    d.settings[21]=90
+    d.settings[22]=120
+    for x in -4i32..5 { if x!=0 { let _=add(mut d,play.WALL,x*2,0,0,2) } }
+    add(mut d,role,0,0,0,2)
+}
+
+test "every kind of win rule is worked out and pursued" {
+    for style in ["expert","careful","reckless"] {
+        // Three pickups of ten points, three enemies, three switches, a zone, a
+        // plate, and an enemy that a far spawner sends while the player is near.
+        for case in [[10i32,0,0],[7,0,30],[2,0,3],[11,0,0],[5,0,2],[4,0,3],[6,11,2],[4,12,3],[5,13,2],[9,0,100]] {
+            let d=arena()
+            d.settings[21]=300
+            d.settings[22]=300
+            for x in [-4i32,0,4] {
+                let gem=add(mut d,play.PICKUP,x,2,3,1)
+                put(mut d,gem,9,10)
+            }
+            for x in [-4i32,0,4] { let _=add(mut d,play.ENEMY,x,-3,1,2) }
+            for x in [-4i32,0,4] { let _=add(mut d,play.SWITCH,x,-6,0,1) }
+            let zone=add(mut d,play.ZONE,7,0,0,1)
+            put(mut d,zone,11,play.RESPAWNS)
+            let plate=add(mut d,play.SWITCH,-7,0,0,1)
+            put(mut d,plate,11,play.RESPAWNS)
+            let foe=add(mut d,play.ENEMY,20,20,1,2)
+            put(mut d,foe,11,play.TEMPLATE)
+            let nest=add(mut d,play.SPAWNER,0,-25,0,1)
+            put(mut d,nest,3,foe)
+            put(mut d,nest,6,60)
+            put(mut d,nest,8,20)
+            rule(mut d,case[0],case[1],case[2],9,0,0)
+            expect_same("$style, event ${case[0]} on ${case[1]}",outcome(d,style),"won")
+        }
+    }
+}
+
+/// Points open the door, the zone behind it shows a key, the key wins. Beside
+/// the start is a switch that loses, nearer than everything else.
+priv fn chained(points:i32) -> play.Doc {
+    let d=arena()
+    let door=fence(mut d,play.DOOR)
+    let trap=add(mut d,play.SWITCH,-3,6,0,1)
+    rule(mut d,4,trap,1,10,0,0)
+    let gem=add(mut d,play.PICKUP,6,8,3,1)
+    put(mut d,gem,9,points)
+    rule(mut d,7,0,20,1,door,0)
+    let zone=add(mut d,play.ZONE,-5,-6,0,1)
+    let key=add(mut d,play.KEY,5,-9,3,1)
+    put(mut d,key,11,play.INACTIVE)
+    rule(mut d,6,zone,1,3,key,0)
+    rule(mut d,2,key,1,9,0,0)
+    d
+}
+
+test "a chain of rules is followed, and a thing that loses by rule is left alone" {
+    for style in ["expert","careful","reckless"] { expect_same(style,outcome(chained(20),style),"won") }
+}
+
+test "a chain that cannot be finished ends with a reason, and nobody presses the trap" {
+    // The careful style thinks the same thoughts.
+    let p=play_once(started(chained(10)),"expert",1,3600,WORK)
+    expect_same("expert without points",ending(p),"unreachable")
+    assert p.lost.len()==1 && p.run.s.role[(p.lost[0]-1).to_u64()]==play.ZONE
+    assert std.text.contains(p.why[0],"A closed door is in the way: ")
+    expect_same("reckless without points",ending(play_once(started(chained(10)),"reckless",1,1800,WORK)),"timeout")
+}
+
+test "a door that time opens is waited for" {
+    let d=arena()
+    let door=fence(mut d,play.DOOR)
+    d.settings[19]=play.WIN_COLLECT
+    let _=add(mut d,play.PICKUP,0,-6,3,1)
+    rule(mut d,9,0,250,1,door,0)
+    expect_same("door",outcome(d,"expert"),"won")
+}
+
+test "without a way to win it says so, and why" {
+    for case in [([8i32,0,1],"get hurt"),([12,0,0],"get hurt"),([7,0,90],"gives points"),([10,0,0],"leads there"),([5,2,1],"no attack"),([2,0,2],"often enough")] {
+        let d=arena()
+        d.settings[8]=0
+        d.settings[16]=3
+        let _=add(mut d,play.ENEMY,0,-6,1,2)
+        let gem=add(mut d,play.POWER,4,0,3,1)
+        put(mut d,gem,9,1)
+        rule(mut d,case.0[0],case.0[1],case.0[2],9,0,0)
+        let p=game(d,"expert")
+        expect_same("event ${case.0[0]}",stop_reason(p),"no_goal")
+        if !std.text.contains(p.aimless,case.1) { expect_same("words for ${case.0[0]}",p.aimless,case.1) }
+        // Tools put names in place of the numbers, so only IDs may appear.
+        for digit in ["0","1","3","4","5","6","7","8","9"] { assert !std.text.contains(p.aimless,digit) }
+        assert std.text.contains(ending_json(p),"\"reason\":\"no_goal\",\"why\":[{\"id\":0,\"because\":\"")
+    }
+    // Hidden for good: the thing itself is named.
+    let d=arena()
+    d.settings[19]=play.WIN_COLLECT
+    let gem=add(mut d,play.PICKUP,0,-6,3,1)
+    put(mut d,gem,11,play.INACTIVE)
+    let p=game(d,"expert")
+    expect_same("hidden",stop_reason(p),"unreachable")
+    assert p.lost==[gem]
+}
+
+test "a zone or plate that counts several times is left and entered again" {
+    // Nothing else is there, so no other errand leads away from it by chance.
+    for case in [(play.ZONE,6i32),(play.SWITCH,4)] {
+        for style in ["expert","careful","reckless"] {
+            let d=arena()
+            let i=add(mut d,case.0,0,0,0,1)
+            put(mut d,i,11,play.RESPAWNS)
+            rule(mut d,case.1,i,3,9,0,0)
+            let p=game(d,style)
+            expect_same("$style, event ${case.1}",ending(p),"won")
+            // Standing around until something happens would take far longer.
+            assert p.run.s.tick<1800
+        }
+    }
+}

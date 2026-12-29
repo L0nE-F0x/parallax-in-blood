@@ -1,0 +1,65 @@
+namespace engine
+
+// PXWY v1 owns exact PXCW v1 records. Deck geometry is stored explicitly
+// so a changed rise, axis, height or clearance can never silently rebase.
+pub const MAX_WALKWAYS_SAVE:u64 = 25060
+priv const WALKWAYS_MAGIC:u32 = 0x59575850
+
+pub fn walkways_save_size(w:Walkways) -> u64 {
+    if w.count==0 { return 0 }
+    let n=20u64
+    for i in 0u64..w.count { n+=68+crowd_save_size(w.floors[i]) }
+    n
+}
+
+priv fn walk_header(d:WalkDeck,n:u64) -> [u8;68] {
+    let data=[0u8;68]
+    crowd_put(mut data,0,[d.id,if d.along_z { 1u32 } else { 0u32 },n.to_u32()])
+    let values=[d.origin[0],d.origin[1],d.origin[2],d.crest,d.grade,d.thickness,d.height]
+    for j in 0u64..7 { box_number(mut data,12+8*j,values[j]) }
+    data
+}
+
+pub fn walkways_save(w:Walkways,mut out:[u8]) -> u64 fails { CrowdError } {
+    let n=walkways_save_size(w)
+    if n==0 || out.len()<n { fail CrowdError { why:"Attach at least one deck and supply $n checkpoint bytes." } }
+    crowd_put(mut out,0,[WALKWAYS_MAGIC,1u32,w.count.to_u32(),w.tick])
+    let at=16u64
+    for i in 0u64..w.count {
+        let len=crowd_save_size(w.floors[i])
+        let header=walk_header(w.decks[i],len)
+        for j in 0u64..68 { out[at+j]=header[j] }
+        at+=68
+        let _=crowd_save(w.floors[i],mut out[at..at+len])?
+        at+=len
+    }
+    let sum=crowd_checksum(out[0..at])
+    crowd_put(mut out,at,[sum])
+    n
+}
+
+/// Validate every floor and clock in scratch storage before swapping the scene.
+pub fn walkways_load(mut w:Walkways,bytes:[u8]) fails { CrowdError } {
+    let n=bytes.len()
+    if n<136 || n!=walkways_save_size(w) || crowd_read(bytes,0)!=WALKWAYS_MAGIC || crowd_read(bytes,4)!=1 ||
+       crowd_read(bytes,8).to_u64()!=w.count || crowd_checksum(bytes[0..n-4])!=crowd_read(bytes,n-4) {
+        fail CrowdError { why:"Expected one intact PXWY v1 checkpoint for the current decks." }
+    }
+    let next=walkways()
+    next.tick=crowd_read(bytes,12)
+    next.count=w.count
+    next.decks=w.decks
+    let at=16u64
+    for i in 0u64..w.count {
+        let len=crowd_save_size(w.floors[i])
+        let header=walk_header(w.decks[i],len)
+        if bytes[at..at+68]!=header { fail CrowdError { why:"Walkway geometry changed. Load the matching scene." } }
+        at+=68
+        let floor=walk_copy(w.floors[i])
+        crowd_load(mut floor,bytes[at..at+len])?
+        if floor.report.tick!=next.tick { fail CrowdError { why:"Restore all decks at the same simulation tick." } }
+        next.floors[i]=move floor
+        at+=len
+    }
+    w=move next
+}

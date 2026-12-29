@@ -1,0 +1,154 @@
+namespace tideforce
+
+priv fn two_boxes() -> [engine.BoxBody;2] {
+    [engine.BoxBody { id:1,kg:0.0,center:[0.4,1.0,2.0],size:[0.25;3] },
+     engine.BoxBody { id:2,kg:40.0,center:[2.0,1.0,2.0],size:[0.5;3] }]
+}
+
+priv fn tether() -> [engine.ChainJoint;1] {
+    [engine.ChainJoint { id:7,a:1,b:2,pivot:[2.0,1.0,2.0],limit:20.0 }]
+}
+
+test "four patch contact shares current and preserves the reaction across a wake" {
+    let water=play.basin_new(8,8,0.5) ?? { assert false; return }
+    for z in 0u32..8 {
+        for x in 0u32..8 {
+            assert play.basin_cell(mut water,x,z,0.0,1.0,false)
+            assert play.basin_impulse(mut water,x,z,1.0,0.0)
+        }
+    }
+    let chain=engine.chain_world(two_boxes(),tether())?
+    let p=[Patch {};64]
+    let r=step(mut chain,mut water,[2],Drive {},[],mut p)?
+    assert r.tick==1 && r.candidates==4 && r.patches==4 && r.limited==0
+    assert (r.bodies[0].displaced_m3-0.0625).abs()<1e-12
+    assert (r.bodies[0].lift_n-613.125).abs()<1e-10
+    assert (r.water_impulse[0]+r.body_impulse[0]).abs()<1e-12 && r.water_impulse[0]<0.0
+    let read=engine.chain_read(chain,7) ?? { assert false; return }
+    assert (read.impulse[0]-r.water_impulse[0]).abs()<1e-10
+    assert p[0].x==3 && p[0].z==3 && p[3].x==4 && p[3].z==4
+    let next=play.basin_stats(water)
+    assert next.tick==1 && next.error.abs()<1e-12
+}
+
+test "drag transfers no momentum beyond the available field speed" {
+    let water=play.basin_new(8,8,0.5) ?? { assert false; return }
+    let b=two_boxes()
+    b[1].velocity=[16.0,0.0,0.0]
+    for x in 3u32..5 {
+        for z in 3u32..5 {
+            assert play.basin_cell(mut water,x,z,0.0,1.0,false)
+            assert play.basin_impulse(mut water,x,z,12.0,0.0)
+        }
+    }
+    let chain=engine.chain_world(b,tether())?
+    let p=[Patch {};64]
+    let r=step(mut chain,mut water,[2],Drive {},[],mut p)?
+    assert r.limited==4 && r.water_impulse==[0.0;2] && r.body_impulse==[0.0;2]
+    assert r.bodies[0].lift_n>600.0 && r.chain.ruptures==1
+    for i in 0u64..4 { assert p[i].transfer==0.0 && p[i].drag_n==[0.0;3] }
+}
+
+test "dry terrain and missing field area contribute no hidden lift" {
+    let water=play.basin_new(4,4,0.5) ?? { assert false; return }
+    assert play.basin_cell(mut water,3,3,0.0,0.0,true)
+    let chain=engine.chain_world(two_boxes(),tether())?
+    let p=[Patch {};64]
+    let first=step(mut chain,mut water,[2],Drive {},[],mut p)?
+    assert first.bodies[0].outside && first.candidates==1 && first.patches==0 && first.bodies[0].lift_n==0.0
+    assert p[0].id==0
+    let r=step(mut chain,mut water,[2],Drive {},[],mut p)?
+    assert r.patches==0 && r.water_impulse==[0.0;2]
+}
+
+test "malformed coupling requests preserve chain, water and diagnostic buffer" {
+    let water=play.basin_new(8,8,0.5) ?? { assert false; return }
+    for x in 3u32..5 {
+        for z in 3u32..5 {
+            assert play.basin_cell(mut water,x,z,0.0,1.0,false)
+            assert play.basin_impulse(mut water,x,z,2.0,1.0)
+        }
+    }
+    let before=play.basin_save(water)
+    let chain=engine.chain_world(two_boxes(),tether())?
+    let a=[0u8;468]
+    let b=[0u8;468]
+    assert engine.chain_save(chain,mut a)?==468
+    let p=[Patch { id:47 };64]
+    assert (try step(mut chain,mut water,[2],Drive {},[],mut p[0..63])) is .Err
+    assert (try step(mut chain,mut water,[2,2],Drive {},[],mut p)) is .Err
+    assert (try step(mut chain,mut water,[3],Drive {},[],mut p)) is .Err
+    assert (try step(mut chain,mut water,[1],Drive {},[],mut p)) is .Err
+    assert (try step(mut chain,mut water,[2],Drive { drag:-0.1 },[],mut p)) is .Err
+    assert (try step(mut chain,mut water,[2],Drive { release:8 },[],mut p)) is .Err
+    let bad=engine.BoxKick { id:1,at:[0.0;3],impulse:[1.0,0.0,0.0] }
+    assert (try step(mut chain,mut water,[2],Drive {},[bad],mut p)) is .Err
+    assert engine.chain_save(chain,mut b)?==468 && a==b
+    for f in p { assert f.id==47 }
+    let after=play.basin_save(water)
+    assert before.len()==after.len()
+    for i in 0u64..before.len() { assert before[i]==after[i] }
+    assert play.basin_step(mut water)
+    assert (try step(mut chain,mut water,[2],Drive {},[],mut p)) is .Err
+    assert engine.chain_stats(chain).tick==0 && play.basin_stats(water).tick==1
+}
+
+test "footprint budget is checked before moving either world" {
+    let water=play.basin_new(12,12,0.5) ?? { assert false; return }
+    let b=two_boxes()
+    b[0].center=[-1.0,1.0,2.0]
+    b[1].size=[5.0,0.125,5.0]
+    let chain=engine.chain_world(b,tether())?
+    let p=[Patch {};64]
+    assert (try step(mut chain,mut water,[2],Drive { density:5.0 },[],mut p)) is .Err
+    assert play.basin_stats(water).tick==0 && engine.chain_stats(chain).tick==0
+}
+test "field wake, tilted assembly and reordered ownership resume together" {
+    let water=play.basin_new(10,10,0.5) ?? { assert false; return }
+    for z in 0u32..10 {
+        for x in 0u32..10 {
+            assert play.basin_cell(mut water,x,z,0.1,if x<3 { 1.4f64 } else { 0.8f64 },false)
+        }
+        assert play.basin_gate(mut water,2,z,true,true)
+    }
+    let b=two_boxes()
+    b[0].kg=6.0
+    b[0].center=[2.65,1.0,2.0]
+    let j=tether()
+    j[0].pivot=[2.35,1.0,2.0]
+    let a=engine.chain_world(b,j)?
+    let d=engine.chain_world([b[1],b[0]],j)?
+    let other=play.basin_snapshot(water)
+    let out=[Patch {};64]
+    for k in 1u32..171 {
+        if k==20 {
+            for z in 2u32..8 {
+                assert play.basin_gate(mut water,2,z,true,false) && play.basin_gate(mut other,2,z,true,false)
+            }
+        }
+        let drive=Drive { release:if k==80 { 7u32 } else { 0u32 } }
+        let r=step(mut a,mut water,[2,1],drive,[],mut out)?
+        let _=step(mut d,mut other,[1,2],drive,[],mut out[0..0])?
+        assert r.bodies[0].id==1 && r.bodies[1].id==2
+        assert (r.water_impulse[0]+r.body_impulse[0]).abs()<1e-10
+        assert (r.water_impulse[1]+r.body_impulse[1]).abs()<1e-10
+        if k==19 || k==65 || k==80 || k==170 {
+            let bytes=save(a,water)?
+            assert save(d,other)?==bytes
+            restore(mut d,mut other,[b[1],b[0]],j,bytes)?
+        }
+    }
+    let old=save(a,water)?
+    let bad=save(d,other)?
+    let n=bad.len()
+    bad[8]^=1
+    let check=std.crypto.sha256(bad[0..n-32])
+    for i in 0u64..32 { bad[n-32+i]=check[i] }
+    assert (try restore(mut a,mut water,b,j,bad)) is .Err
+    assert (try restore(mut a,mut water,b,j,old[0..n-1])) is .Err
+    b[1].kg=32.0
+    assert (try restore(mut a,mut water,b,j,old)) is .Err
+    assert save(a,water)?==old
+    let stats=play.basin_stats(water)
+    assert stats.tick==170 && stats.error.abs()<1e-10
+}

@@ -1,0 +1,177 @@
+namespace gamerun
+
+// A game together with the project's own code. Hosts, replay and the test
+// player only use this, and without own code it is exactly `play`.
+//
+// Between two ticks the project's state exists only as bytes. So a loaded save
+// goes on like the game that wrote it, and a digest sees everything.
+pub const OWN_MOST:u64 = 65536
+priv const LEVELS:u32 = 12
+priv const OWN_HEAD:u64 = 16     // used, level, SHAPE, 0
+
+pub struct Run {
+    pub w:play.World
+    pub own:Vec<u8> = []
+    pub level:u32 = 1
+    pub problem:str = ""         // why the last call returned false, for the agent
+}
+
+pub fn Run.new() -> Run { Run { w:play.World.new() } }
+
+/// Tick 0. r is unchanged on failure, except for `problem`.
+pub fn start(mut r:Run,payload:[u8],seed:u32) -> bool {
+    let next=Run.new()
+    r.problem=""
+    if !next.w.start(payload,seed) { return false }
+    if OWN_CODE {
+        r.problem=first(mut next.w,mut next.own,next.level)
+        if !r.problem.is_empty() { return false }
+    }
+    r=move next
+    true
+}
+
+/// The same from a State at tick 0. "" or what is wrong.
+pub fn begin(mut r:Run,move s:play.State) -> str {
+    let next=Run { w:play.World.from(move s) }
+    if OWN_CODE {
+        r.problem=first(mut next.w,mut next.own,next.level)
+        if !r.problem.is_empty() { return r.problem.clone() }
+    }
+    r=move next
+    ""
+}
+
+/// One tick of 1/120 s, as play.step.
+pub fn step(mut r:Run,x:i32,z:i32,buttons:u32) -> bool {
+    r.problem=advance(mut r.w,mut r.own,x,z,buttons)
+    r.problem.is_empty()
+}
+
+/// The project's `begin` for a fresh level. "" or what is wrong.
+pub fn first(mut w:play.World,mut own:Vec<u8>,level:u32) -> str {
+    let g=if own.is_empty() { game.fresh_game() } else { read_own(own) ?? return LOST_STATE }
+    note(w.tick())
+    opening(mut w,mut g,level)
+    w.close_tick()
+    write_own(g,mut own,w.tick())
+}
+
+pub fn advance(mut w:play.World,mut own:Vec<u8>,x:i32,z:i32,buttons:u32) -> str {
+    if !w.open_tick() { return if w.state().status==play.PLAYING { "The game has reached its last tick." } else { "" } }
+    let keys=w.keys(x,z,buttons)
+    if !OWN_CODE {
+        w.step(keys)
+        return ""
+    }
+    let g=read_own(own) ?? return LOST_STATE
+    let before=w.tick()
+    note(before+1)
+    turn(mut w,mut g,keys)
+    if w.tick()==before { return "The code did not call w.step(keys) in tick ${before+1}. Call it once in every tick, or time stands still." }
+    if w.tick()!=before+1 { return "The code called w.step(keys) more than once in tick ${before+1}. Call it once in every tick, or time does not pass evenly." }
+    w.close_tick()
+    write_own(g,mut own,before+1)
+}
+
+priv const LOST_STATE:str = "The game's own state could not be read back. Please report this."
+
+// tools/game_code.py puts a @budget in place of these two lines, except for a page.
+// It must not stand here: the compiler then counts in all of `play`, and every
+// game without own code would run ten times slower.
+// LIMIT opening
+priv fn opening(mut w:play.World,mut g:game.Game,level:u32) { game.begin(mut w,mut g,level) }
+
+// LIMIT turn
+priv fn turn(mut w:play.World,mut g:game.Game,keys:play.Keys) { game.tick(mut w,mut g,keys) }
+
+priv fn read_own(bytes:Vec<u8>) -> Option<game.Game> {
+    try {
+        let r=bind.reader(bytes)?
+        let g=bind.Pack.unpack<game.Game>(bytes,mut r)?
+        bind.finished(bytes,r)?
+        Option.Some(move g)
+    } catch {
+        std.Malformed | bind.TooLarge { .. } => .None
+    }
+}
+
+priv fn write_own(g:game.Game,mut own:Vec<u8>,tick:u32) -> str {
+    let out=std.buf.new<u8>()
+    g.pack(mut out)
+    own=out.view_of().to_vec()
+    if own.len()>OWN_MOST { return "Game has ${own.len()} bytes in tick $tick. It can keep $OWN_MOST at most, so remember less." }
+    ""
+}
+
+/// What the test player asks the project.
+pub fn progress(r:Run) -> i64 { if OWN_CODE { game.progress(read_own(r.own) ?? return 0) } else { 0 } }
+pub fn likeness(r:Run) -> u64 { if OWN_CODE { game.likeness(read_own(r.own) ?? return 0) } else { 0 } }
+
+// ---- Saves ----------------------------------------------------------------
+
+/// Everything a save needs: the State bytes and, with own code, 16 bytes of
+/// numbers and 64 KiB for the project's state. The browser has the same bytes
+/// in its memory.
+pub fn dump(r:Run) -> Vec<u8> {
+    let out=play.dump(r.w.state())
+    if !OWN_CODE { return out }
+    let b=std.bytes.Bytes.with_capacity(out.len()+OWN_HEAD+OWN_MOST)
+    b.push_bytes(out)
+    for n in [r.own.len().to_u32(),r.level,SHAPE,0u32] { b.push_u32_le(n) }
+    b.push_bytes(r.own)
+    for _ in r.own.len()..OWN_MOST { b.push_byte(0) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn shape() -> u32 { SHAPE }
+priv fn dump_size() -> u64 { std.mem.size_of<play.State>()+(if OWN_CODE { OWN_HEAD+OWN_MOST } else { 0u64 }) }
+
+/// Restore a dump of the same payload and code. r is unchanged on failure.
+pub fn load(mut r:Run,data:[u8],payload:[u8]) -> bool {
+    if data.len()!=dump_size() { return false }
+    let world=std.mem.size_of<play.State>()
+    let next=Run.new()
+    if !next.w.load(data[0..world],payload) { return false }
+    if OWN_CODE {
+        let used=std.bytes.load_u32_le(data,world).to_u64()
+        next.level=std.bytes.load_u32_le(data,world+4)
+        if used>OWN_MOST || next.level==0 || next.level>LEVELS || std.bytes.load_u32_le(data,world+8)!=SHAPE || std.bytes.load_u32_le(data,world+12)!=0 { return false }
+        let from=world+OWN_HEAD
+        for i in from+used..data.len() { if data[i]!=0 { return false } }
+        next.own=data[from..from+used].to_vec()
+        if read_own(next.own).is_none() { return false }
+    }
+    r=move next
+    true
+}
+
+pub fn digest(r:Run) -> u64 { digest_of(r.w.state(),r.own,r.level) }
+
+@overflow(wrap)
+pub fn digest_of(s:play.State,own:[u8],level:u32) -> u64 {
+    let h=play.digest(s)
+    if !OWN_CODE { return h }
+    h=(h^level.to_u64())*1099511628211
+    for b in own {
+        h=(h^b.to_u64())*1099511628211
+        h=h^(h>>29)
+    }
+    h
+}
+
+pub fn write_save(r:Run,payload:[u8]) -> Vec<u8> { play.seal(dump(r),payload) }
+
+pub fn read_save(mut r:Run,file:[u8],payload:[u8]) -> bool {
+    save_error(file,payload).is_empty() && load(mut r,file[play.SAVE_HEAD..file.len()],payload)
+}
+
+/// Why a save file cannot be used, in a sentence for the player. Empty when it can.
+pub fn save_error(file:[u8],payload:[u8]) -> str {
+    let why=play.seal_error(file,payload,dump_size())
+    if !why.is_empty() { return why }
+    let probe=Run.new()
+    if load(mut probe,file[play.SAVE_HEAD..file.len()],payload) { "" }
+    else if OWN_CODE { "The save comes from an earlier version of this game and cannot be loaded. Start a new game." }
+    else { play.OTHER_VERSION }
+}

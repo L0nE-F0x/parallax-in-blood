@@ -1,0 +1,105 @@
+namespace surface
+
+pub fn bench_terrain_aster_strip(mut b: std.perf.Bencher) -> u64 {
+    let dst = Vec.filled(SIDE * 64, 0.0f32)
+    let acc = 0u64
+    while b.step() {
+        let _ = fill_strip_serial(42, ASTER, 768, 64, mut dst.view_of_mut())
+        acc += dst[acc % dst.len()].to_bits().to_u64().black_box()
+    }
+    acc
+}
+
+pub fn bench_terrain_rime_strip(mut b: std.perf.Bencher) -> u64 {
+    let dst = Vec.filled(SIDE * 64, 0.0f32)
+    let acc = 0u64
+    while b.step() {
+        let _ = fill_strip_serial(731, RIME, 768, 64, mut dst.view_of_mut())
+        acc += dst[acc % dst.len()].to_bits().to_u64().black_box()
+    }
+    acc
+}
+
+pub fn bench_terrain_ember_strip(mut b: std.perf.Bencher) -> u64 {
+    let dst = Vec.filled(SIDE * 64, 0.0f32)
+    let acc = 0u64
+    while b.step() {
+        let _ = fill_strip_serial(1804, EMBER, 768, 64, mut dst.view_of_mut())
+        acc += dst[acc % dst.len()].to_bits().to_u64().black_box()
+    }
+    acc
+}
+
+pub fn bench_patch_bounds_index(mut b: std.perf.Bencher) -> u64 {
+    let h = Vec.filled(SIDE * SIDE, 0.0f32)
+    let _ = fill_strip_serial(731, RIME, 0, SIDE, mut h.view_of_mut())
+    let acc = 0u64
+    while b.step() {
+        let t = index(h)
+        acc += t.bounds.len().black_box()
+    }
+    acc
+}
+
+pub fn bench_visibility_horizon_cull(mut b: std.perf.Bencher) -> u64 {
+    let h = Vec.filled(SIDE * SIDE, 0.0f32)
+    let _ = fill_strip_serial(731, RIME, 0, SIDE, mut h.view_of_mut())
+    let t = index(h)
+    let p = Pilot { x: -10.0, y: 181.0, z: 1570.0, yaw: -0.05, pitch: -0.052 }
+    let acc = 0u64
+    while b.step() {
+        let (vis, can) = tiles_with_canopy(t, p, 16.0 / 9.0, RIME)
+        acc += (vis.len() + can.len()).black_box()
+    }
+    acc
+}
+
+pub fn bench_raycast_4km_accel(mut b: std.perf.Bencher) -> u64 {
+    let h = Vec.filled(SIDE * SIDE, 0.0f32)
+    let _ = fill_strip_serial(731, RIME, 0, SIDE, mut h.view_of_mut())
+    let t = index(h)
+    let hits = 0u64
+    while b.step() {
+        for k in 0u64..16u64 {
+            let yaw = -0.8 + k.to_f64() * 0.1
+            let (s, c) = yaw.sin_cos()
+            if raycast_terrain_accel(t, h, -10.0, 260.0, 1570.0, s, -0.14, -c, 4000.0) is .Some(hit) {
+                hits += hit.distance.to_u64().black_box()
+            }
+        }
+    }
+    hits
+}
+
+pub fn bench_astar_dynamic_replan(mut b: std.perf.Bencher) -> u64 {
+    let h = Vec.filled(SIDE * SIDE, 0.0f32)
+    let _ = fill_strip_serial(731, RIME, 0, SIDE, mut h.view_of_mut())
+    let p = start(h)
+    let debris: Vec<f64> = [-194.0, 1236.0, 1.2, -196.0, 1234.0, 1.2]
+    let acc = 0u64
+    while b.step() {
+        let route = trail_dynamic(h, p, debris.view_of(), -182, 1248, -208, 1218, 96)
+        acc += route.len().black_box()
+    }
+    acc
+}
+
+pub fn bench_debris_512_broadphase(mut b: std.perf.Bencher) -> u64 {
+    let pool = crates_with_capacity(64)
+    let pilot = Pilot { y: 4.0, pitch: -0.75 }
+    for g in 0u64..64u64 {
+        pilot.x = (g % 16).to_f64() * 4.5 - 36.0
+        pilot.z = (g / 16).to_f64() * 4.5 - 9.0
+        throw_crate(mut pool, pilot)
+    }
+    // Fracture all 64 crates into 512 active colliding splinters before timing.
+    step_crates(mut pool, [], 0.25)
+    let acc = 0u64
+    while b.step() {
+        pool.sleeping = false
+        for i in 0u64..512u64 { pool.blocks[i].rest = 0; pool.blocks[i].vy = 0.4 }
+        step_crates(mut pool, [], STEP)
+        acc += crate_contacts(pool).black_box()
+    }
+    acc
+}

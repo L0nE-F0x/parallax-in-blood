@@ -1,0 +1,218 @@
+namespace engine
+
+test "submerged centroid of a box, rotated about the waterline" {
+    let b=BoxBody { id:1,kg:80.0,size:[1.0,1.0,0.4],center:[7000.0,1.25,-7200.0] }
+    let half=box_immersion(b,1.25)?
+    assert (half.fraction-0.5).abs()<1e-12 && (half.centre[1]-1.0).abs()<1e-12
+    b.rotation=[0.0,0.0,0.3826834323650898,0.9238795325112867]
+    let diamond=box_immersion(b,1.25)?
+    assert (diamond.fraction-0.5).abs()<1e-12 && (1.25-diamond.centre[1]-0.23570226039551584).abs()<1e-12
+    assert diamond.centre[0]==7000.0 && diamond.centre[2]== -7200.0
+    b.rotation=[0.25,-0.5,0.25,0.7905694150420949]
+    let low=box_immersion(b,1.11)?
+    let high=box_immersion(b,1.39)?
+    assert (low.fraction+high.fraction-1.0).abs()<1e-12
+    for i in 0u64..3 {
+        assert ((low.centre[i]-b.center[i])*low.fraction-(high.centre[i]-b.center[i])*high.fraction).abs()<2e-12
+    }
+    let dry=box_immersion(b,0.0)?
+    let full=box_immersion(b,2.5)?
+    assert dry.fraction==0.0 && full.fraction==1.0 && full.centre==b.center
+}
+
+test "lift rights a tilted plank and drag dissipates at the displaced point" {
+    let b=BoxBody { id:1,size:[1.4,0.24,0.5],kg:40.0,rotation:[0.0,0.0,0.25881904510252074,0.9659258262890683] }
+    let tilt=box_float_load(b,WaterPlane {})?
+    assert tilt.torque_nm[2]< -200.0 && (tilt.lift_n-824.04).abs()<1e-9
+    b.velocity=[2.0,-3.0,1.5]
+    b.spin=[0.0,1.0,2.0]
+    let w=WaterPlane { drag:120.0 }
+    let load=box_float_load(b,w)?
+    let r=sub3(load.immersion.centre,b.center)
+    let v=plus3(b.velocity,bx(b.spin,r),1.0)
+    let j=scale3(load.drag_n,1.0/120.0)
+    let spin=angular_delta(body_frame(b),bx(r,j))
+    let end=plus3(plus3(v,j,1.0/b.kg),bx(spin,r),1.0)
+    assert (bd(end,v)/bd(v,v)-2.0/3.0).abs()<1e-12
+}
+
+priv fn mooring() -> [BoxBody;2] {
+    [BoxBody { id:4,kg:0.0,center:[-1.2,0.75,0.0],size:[0.25;3] },
+     BoxBody { id:7,kg:40.0,center:[0.0,0.75,0.0],size:[0.5;3] }]
+}
+
+priv fn mooring_joint() -> [ChainJoint;1] {
+    [ChainJoint { id:9,a:4,b:7,pivot:[0.0,0.75,0.0],limit:4.0 }]
+}
+
+test "tank water rises as a float displaces it, spills at the rim and stops draining when empty" {
+    let joints=mooring_joint()
+    joints[0].limit=9.0
+    let tank=FloatTank { initial_m3:0.6875,area_m2:1.0,rim:1.25 }
+    let t=float_world(mooring(),joints,tank,[7])?
+    let s=float_state(t)
+    assert (s.level-0.75).abs()<1e-12 && (s.occupied_m3-0.0625).abs()<1e-12
+    let reading=float_read(t,7,[0.0;2])?
+    assert (reading.lift_n-613.125).abs()<1e-9
+    let report=float_step(mut t,FloatDrive {},[])?
+    assert (report.total_lift_n-reading.lift_n).abs()<1e-12
+    let r=float_joint(t,9) ?? { assert false; return }
+    assert (r.load-(62.5-40.0)*9.81/120.0).abs()<1e-10 && r.broke==0
+    for _ in 0u64..30 { let _=float_step(mut t,FloatDrive { flow_m3_s:4.0 },[])? }
+    s=float_state(t)
+    assert s.level==1.25 && s.volume_m3==1.125 && (s.spilled_m3-0.5625).abs()<1e-12
+    for _ in 0u64..48 { let _=float_step(mut t,FloatDrive { flow_m3_s:-4.0 },[])? }
+    s=float_state(t)
+    assert s.level==0.0 && s.volume_m3==0.0 && s.occupied_m3==0.0
+    assert (s.drained_m3-1.125).abs()<1e-12 && (s.added_m3-1.0).abs()<1e-12
+    let wet=float_read(t,7,[1.0,0.0])?
+    assert wet.lift_n==0.0 && wet.drag_n==[0.0;3]
+}
+
+test "partial bed intersection only counts the submerged slice" {
+    let t=float_world(mooring(),mooring_joint(),FloatTank { initial_m3:0.09375,area_m2:1.0,bed:0.75 },[7])?
+    let r=float_read(t,7,[0.0;2])?
+    assert (r.immersion.fraction-0.25).abs()<1e-12 && (r.immersion.centre[1]-0.8125).abs()<1e-12
+}
+
+test "rising water breaks the mooring under tension and a restored float follows its new current" {
+    let b=mooring()
+    let j=mooring_joint()
+    let tank=FloatTank { initial_m3:0.40,area_m2:1.0 }
+    let a=float_world(b,j,tank,[7])?
+    let d=float_world([b[1],b[0]],j,tank,[7])?
+    let saved=[0u8;552]
+    let copy=[0u8;552]
+    let broke=0u32
+    for k in 1u64..241 {
+        let rate=if k<=90 { 1.2f64 } else { 0.0f64 }
+        let x=if k<=80 { 0.0f64 } else { 1.0f64 }
+        let cmd=FloatDrive { flow_m3_s:rate,current:[x,0.0] }
+        let r=float_step(mut a,cmd,[])?
+        let _=float_step(mut d,cmd,[])?
+        if r.chain.ruptures!=0 {
+            assert broke==0 && k==37
+            broke=k.to_u32()
+        }
+        assert float_save(a,mut saved)?==552 && float_save(d,mut copy)?==552 && saved==copy
+        if k%7==0 || r.chain.ruptures>0 { d=float_restore([b[1],b[0]],j,tank,[7],saved)? }
+        let s=float_state(a)
+        let load=float_read(a,7,cmd.current)?
+        assert (load.immersion.displaced_m3-s.occupied_m3).abs()<1e-11
+    }
+    assert broke>0 && float_joint(d,9) is .Some(link) && link.broke==broke && link.load>4.0
+    assert float_body(d,7) is .Some(body) && body.center[1]>1.0 && body.center[0]>0.5
+}
+
+test "tank rejects malformed inputs before mutation and checks authored layout and balance on restore" {
+    let b=mooring()
+    let j=mooring_joint()
+    let tank=FloatTank { initial_m3:0.40,area_m2:1.0 }
+    let t=float_world(b,j,tank,[7])?
+    let saved=[0u8;552]
+    let next=[0u8;552]
+    assert (try float_world(b,j,tank,[])) is .Err
+    assert (try float_world(b,j,tank,[4])) is .Err
+    assert (try float_world(b,j,tank,[7,7])) is .Err
+    assert (try float_world(b,j,tank,[10])) is .Err
+    assert (try float_world(b,j,FloatTank { area_m2:0.25,initial_m3:0.0 },[7])) is .Err
+    assert (try float_world(b,j,FloatTank { area_m2:1.0,initial_m3:2.0 },[7])) is .Err
+    assert (try box_float_load(BoxBody { id:7 },WaterPlane {})) is .Err
+    assert (try box_immersion(b[1],8193.0)) is .Err
+    assert (try float_read(t,4,[0.0;2])) is .Err
+    assert (try float_save(t,mut next[0..551])) is .Err && next==[0u8;552]
+    assert float_save(t,mut saved)?==552
+    assert (try float_step(mut t,FloatDrive { flow_m3_s:-4.1 },[])) is .Err
+    assert (try float_step(mut t,FloatDrive { flow_m3_s:1.0,current:[8.1,0.0] },[])) is .Err
+    assert (try float_step(mut t,FloatDrive { flow_m3_s:1.0,release:8 },[])) is .Err
+    let invalid=BoxKick { id:4,at:[0.0;3],impulse:[0.0;3] }
+    assert (try float_step(mut t,FloatDrive { flow_m3_s:1.0 },[invalid])) is .Err
+    assert (try float_step(mut t,FloatDrive { flow_m3_s:1.0 },[invalid;16])) is .Err
+    assert float_save(t,mut next)?==552 && next==saved
+    assert (try float_restore(b,j,tank,[7],saved[0..551])) is .Err
+    let _=float_step(mut t,FloatDrive {},[])?
+    assert float_save(t,mut saved)?==552
+    for k in [0u64,4,8,12,16,36,80,98,278] {
+        let bytes=saved
+        bytes[k]^=1
+        let sum=box_checksum(bytes,548)
+        box_word(mut bytes,548,sum)
+        assert (try float_restore(b,j,tank,[7],bytes)) is .Err
+    }
+    for k in [48u64,56,64,72] {
+        let bytes=saved
+        box_number(mut bytes,k,1.0)
+        let sum=box_checksum(bytes,548)
+        box_word(mut bytes,548,sum)
+        assert (try float_restore(b,j,tank,[7],bytes)) is .Err
+    }
+    tank.drag=10.0
+    assert (try float_restore(b,j,tank,[7],saved)) is .Err
+}
+
+test "two linked immersed boxes ignore enrollment order and a manual release resumes" {
+    let b=mooring()
+    b[0].kg=5.0
+    let j=mooring_joint()
+    let tank=FloatTank { initial_m3:0.75,area_m2:1.0 }
+    let a=float_world(b,j,tank,[4,7])?
+    let c=float_world([b[1],b[0]],j,tank,[7,4])?
+    let bytes=[0u8;552]
+    let other=[0u8;552]
+    for k in 1u64..81 {
+        let cmd=FloatDrive { release:if k==12 { 9u32 } else { 0u32 },current:[0.2,0.8] }
+        let _=float_step(mut a,cmd,[])?
+        let _=float_step(mut c,cmd,[])?
+        assert float_save(a,mut bytes)?==552 && float_save(c,mut other)?==552 && bytes==other
+        if k==12 { c=float_restore(b,j,tank,[4,7],bytes)? }
+    }
+    assert float_joint(a,9) is .Some(r) && r.broke==12 && r.manual
+}
+
+test "continuous supports see only net substep force, including balanced loads at a tiny threshold" {
+    let b=mooring()
+    let j=mooring_joint()
+    j[0].limit=0.001
+    let c=chain_world(b,j)?
+    let balanced=BoxLoad { id:7,force_n:[0.0,392.4,0.0],torque_nm:[0.0,0.0,0.25] }
+    let report=chain_load_step(mut c,ChainDrive {},[],[balanced])?
+    assert report.ruptures==0 && chain_read(c,9) is .Some(pin) && pin.load<1e-12
+    assert chain_body(c,7) is .Some(turned) && (turned.spin[2]-0.00125).abs()<1e-12
+    let old=[0u8;468]
+    let saved=[0u8;468]
+    assert chain_save(c,mut old)?==468
+    assert (try chain_load_step(mut c,ChainDrive {},[],[balanced;17])) is .Err
+    assert (try chain_load_step(mut c,ChainDrive {},[],[BoxLoad { id:4 }])) is .Err
+    assert (try chain_load_step(mut c,ChainDrive {},[],[BoxLoad { id:55 }])) is .Err
+    assert (try chain_load_step(mut c,ChainDrive {},[],[BoxLoad { id:7,force_n:[1e8;3] }])) is .Err
+    assert (try chain_load_step(mut c,ChainDrive {},[],[BoxLoad { id:7,torque_nm:[1e8;3] }])) is .Err
+    assert chain_save(c,mut saved)?==468 && saved==old
+    let released=chain_step(mut c,ChainDrive {},[])?
+    assert released.ruptures==1
+}
+
+test "a valve preview matches a real overfill rupture and preserves live bytes" {
+    let w=float_world(mooring(),mooring_joint(),FloatTank { area_m2:1.0,initial_m3:0.4 },[7])?
+    let before=[0u8;552]
+    let after=[0u8;552]
+    assert float_save(w,mut before)?==552
+    let frames=[FloatSample {};180]
+    let drive=FloatDrive { flow_m3_s:1.2 }
+    assert (try float_predict(w,drive,[],7,9,241,mut frames)) is .Err
+    assert (try float_predict(w,drive,[],7,9,0,mut frames)) is .Err
+    assert (try float_predict(w,drive,[],7,9,181,mut frames)) is .Err
+    assert (try float_predict(w,drive,[],4,9,1,mut frames)) is .Err
+    assert (try float_predict(w,drive,[],7,8,1,mut frames)) is .Err
+    assert frames[0].tick==0 && float_predict(w,drive,[],7,9,180,mut frames)?==180
+    assert float_save(w,mut after)?==552 && before==after
+    assert frames[36].broke==37 && frames[36].ruptures==1 && frames[179].spilled_m3>0.0
+    for f in frames {
+        let r=float_step(mut w,drive,[])?
+        let b=float_body(w,7) ?? { assert false; return }
+        let pin=float_joint(w,9) ?? { assert false; return }
+        let s=float_state(w)
+        assert f.tick==float_stats(w).tick && f.center==b.center && f.rotation==b.rotation
+        assert f.level==s.level && f.spilled_m3==s.spilled_m3 && f.load==pin.load && f.broke==pin.broke
+        assert f.ruptures==r.chain.ruptures
+    }
+}

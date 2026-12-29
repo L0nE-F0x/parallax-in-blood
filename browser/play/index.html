@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1020"><title>Parallax Play</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body data-mode="boot">
+<canvas id="view" aria-label="Game view"></canvas>
+<div id="shade"></div><div id="danger"></div>
+<svg width="0" height="0" aria-hidden="true"><defs>
+  <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 21S2.5 15 2.5 8.4C2.5 5.2 5 3 7.7 3c1.9 0 3.4 1 4.3 2.5C12.9 4 14.4 3 16.3 3c2.7 0 5.2 2.2 5.2 5.4C21.5 15 12 21 12 21z"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="12" r="4.2" fill="none"/><path d="M12 12h9M18 12v4" fill="none"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5v14M17 5v14" fill="none" stroke-width="4"/></symbol>
+  <symbol id="i-jump" viewBox="0 0 24 24"><path d="M12 20V6M5.5 12 12 5l6.5 7" fill="none"/></symbol>
+  <symbol id="i-dash" viewBox="0 0 24 24"><path d="M4 6l7 6-7 6M12 6l7 6-7 6" fill="none"/></symbol>
+  <symbol id="i-act" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="currentColor"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4" fill="none"/></symbol>
+</defs></svg>
+
+<div id="hud">
+  <div id="vitals"><div id="hearts" role="img" aria-label="Health"></div><div id="lives"></div><div id="key" role="img"><svg><use href="#i-key"/></svg><b id="carried"></b></div><div id="powers"></div></div>
+  <div id="objective"><div id="goal"></div><div id="progress"></div><div id="inventory" role="list" aria-label="Inventory"></div><div id="lesson" role="status" aria-live="polite"></div></div>
+  <div id="figures"><div id="score" aria-label="Score">0</div><div id="combo"></div><div id="clock"></div></div>
+  <div id="aim" aria-hidden="true" hidden></div>
+  <div id="arrow" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3l8 16-8-4.5L4 19z"/></svg></div>
+  <div id="notes" aria-hidden="true"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+<div id="corner">
+  <button id="sound" class="round" aria-label="Sound" title="Sound (M)"><svg viewBox="0 0 24 24" fill="none"><path d="M3 9h4l5-4v14l-5-4H3z" fill="currentColor"/><path class="on" d="M15.5 8.5q3 3.5 0 7M18.5 5.5q6 6.5 0 13"/><path class="off" d="M16 9l6 6M22 9l-6 6"/></svg></button>
+  <button id="pause" class="round" aria-label="Pause" title="Pause (Esc)"><svg><use href="#i-pause"/></svg></button>
+</div>
+<div id="touch">
+  <div id="zone"></div>
+  <div id="stick"><i></i></div>
+  <div id="pads">
+    <button id="act" class="pad" aria-label="Action"><svg><use href="#i-act"/></svg></button>
+    <button id="dash" class="pad" aria-label="Dash"><svg><use href="#i-dash"/></svg><b id="charge"></b></button>
+    <button id="jump" class="pad" aria-label="Jump"><svg><use href="#i-jump"/></svg></button>
+  </div>
+</div>
+
+<main id="menu" class="screen" hidden>
+  <h1 id="title"></h1>
+  <p id="tagline"></p>
+  <nav>
+    <button id="continue" class="big" hidden><span>Continue</span><small id="saved"></small></button>
+    <button id="start" class="big"><span>Play</span></button>
+    <button id="how" class="plain"><span>How to play</span></button>
+  </nav>
+  <p id="record"></p>
+  <p id="lost" role="status" hidden>Your last save could not be opened. It is kept safe, and Play starts a new game.</p>
+</main>
+<section id="card" class="screen" role="dialog" aria-modal="true" aria-labelledby="heading" hidden>
+  <p id="eyebrow"></p>
+  <h2 id="heading"></h2>
+  <p id="copy"></p>
+  <dl id="facts"></dl>
+  <ul id="keys"></ul>
+  <p id="next"></p>
+  <p id="best"></p>
+  <nav>
+    <button id="resume" class="big"><span></span></button>
+    <button id="again" class="plain"><span>Restart</span></button>
+    <button id="home" class="plain"><span>Title screen</span></button>
+  </nav>
+</section>
+<div id="load" role="status">Loading…</div>
+<pre id="debug" hidden></pre>
+<script type="module" src="./main.js"></script>
+</body></html>

@@ -1,0 +1,96 @@
+namespace engine
+
+// PXJC v1, followed by the exact PXBX v1 state. Dynamic records have
+// their own stable ID. The authoring digest covers both initial bodies
+// and joint definitions, sorted independently.
+priv const CHAIN_MAGIC:u32 = 0x434a5850
+pub const MAX_CHAIN_SAVE:u64 = 3212
+
+priv fn chain_origin(c:ChainWorld) -> [u8;32] fails { BodyError } {
+    let bytes=[0u8;3228]
+    box_word(mut bytes,0,c.count.to_u32())
+    let n=box_save(c.live,mut bytes[4..3228])?
+    for i in 0u64..c.count {
+        let j=c.links[i].joint
+        let base=4+n+44*i
+        box_word(mut bytes,base,j.id)
+        box_word(mut bytes,base+4,j.a)
+        box_word(mut bytes,base+8,j.b)
+        for k in 0u64..3 { box_number(mut bytes,base+12+8*k,j.pivot[k]) }
+        box_number(mut bytes,base+36,j.limit)
+    }
+    std.crypto.sha256(bytes[0..4+n+44*c.count])
+}
+
+pub fn chain_save_size(c:ChainWorld) -> u64 { 48+40*c.count+box_save_size(c.live) }
+
+pub fn chain_save(c:ChainWorld,mut bytes:[u8]) -> u64 fails { BodyError } {
+    let n=chain_save_size(c)
+    if bytes.len()<n { fail BodyError { why:"Provide $n bytes for this chain checkpoint." } }
+    box_word(mut bytes,0,CHAIN_MAGIC)
+    box_word(mut bytes,4,1)
+    box_word(mut bytes,8,c.count.to_u32())
+    for i in 0u64..32 { bytes[12+i]=c.source[i] }
+    for i in 0u64..c.count {
+        let l=c.links[i]
+        let k=44+40*i
+        box_word(mut bytes,k,l.joint.id)
+        box_word(mut bytes,k+4,l.broke)
+        box_word(mut bytes,k+8,l.substep)
+        box_word(mut bytes,k+12,if l.manual { 1u32 } else { 0u32 })
+        for j in 0u64..3 { box_number(mut bytes,k+16+8*j,l.impulse[j]) }
+    }
+    let _=box_save(c.live,mut bytes[44+40*c.count..n-4])?
+    let sum=box_checksum(bytes,n-4)
+    box_word(mut bytes,n-4,sum)
+    n
+}
+
+pub fn chain_restore(boxes:[BoxBody],joints:[ChainJoint],bytes:[u8]) -> ChainWorld fails { BodyError } {
+    let n=bytes.len()
+    if n<468 || n>MAX_CHAIN_SAVE || std.bytes.load_u32_le(bytes,0)!=CHAIN_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 || box_checksum(bytes,n-4)!=std.bytes.load_u32_le(bytes,n-4) {
+        fail BodyError { why:"Expected one intact PXJC v1 chain checkpoint." }
+    }
+    let c=chain_world(boxes,joints)?
+    if chain_save_size(c)!=n || std.bytes.load_u32_le(bytes,8).to_u64()!=c.count || bytes[12..44]!=c.source {
+        fail BodyError { why:"Recreate the original bodies and joints to load this checkpoint." }
+    }
+    let w=box_restore(bytes[44+40*c.count..n-4])?
+    if w.used!=c.live.used || w.quiet!=0 || (w.tick==0)!=(w.steps==0) {
+        fail BodyError { why:"Invalid body count or substep count in chain checkpoint." }
+    }
+    for i in 0u64..w.used {
+        let a=c.live.boxes[i]
+        let b=w.boxes[i]
+        if a.id!=b.id || a.kg!=b.kg || a.size!=b.size || a.bounce!=b.bounce || a.friction!=b.friction ||
+           ((a.kg==0.0 || w.tick==0) && (a.center!=b.center || a.rotation!=b.rotation ||
+              a.velocity!=b.velocity || a.spin!=b.spin)) {
+            fail BodyError { why:"Body differs from the original chain layout." }
+        }
+    }
+    for i in 0u64..c.count {
+        let k=44+40*i
+        let l=c.links[i]
+        l.broke=std.bytes.load_u32_le(bytes,k+4)
+        l.substep=std.bytes.load_u32_le(bytes,k+8)
+        let manual=std.bytes.load_u32_le(bytes,k+12)
+        l.manual=manual==1
+        for j in 0u64..3 { l.impulse[j]=read_number(bytes,k+16+8*j) }
+        let square=bd(l.impulse,l.impulse)
+        if std.bytes.load_u32_le(bytes,k)!=l.joint.id || manual>1 || l.broke>w.tick || l.substep>64 ||
+           (l.broke==0)!=(l.substep==0) || (l.broke==w.tick && l.substep>w.steps) ||
+           !(square<=1e20) || (w.tick==0 && l.impulse!=[0.0;3]) ||
+           (l.manual && (l.substep!=1 || l.impulse!=[0.0;3])) ||
+           (!l.manual && ((l.broke!=0)!=(square>l.joint.limit*l.joint.limit))) {
+            fail BodyError { why:"Invalid joint identity, rupture time or impulse in chain checkpoint." }
+        }
+        if l.broke==0 {
+            let gap=sub3(chain_anchor(w.boxes[l.a],l.arm),chain_anchor(w.boxes[l.b],l.leg))
+            if !(bd(gap,gap)<=1e-14) { fail BodyError { why:"An attached joint has separated anchors." } }
+        }
+        c.links[i]=l
+    }
+    c.live=move w
+    move c
+}

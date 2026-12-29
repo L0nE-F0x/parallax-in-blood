@@ -1,0 +1,231 @@
+namespace play
+
+// The light of a game, once for every player: colours, sun, ambient, fog and
+// shadows. The desktop calls looks(), the browser asks play.wasm for the same
+// numbers, and both draw them with shaders/look.glsl. It never touches State.
+
+// Direction to the sun, its colour, ambient from the sky and from the ground.
+// Then shadow strength, how far the author's sky tints the ambient, night, and
+// how deep dark colours get: 1 is richest and loses everything near black.
+priv struct Rig { dir:[f64;3], sun:[f64;3], above:[f64;3], below:[f64;3], shadow:f64, tint:f64, night:f64, depth:f64 }
+
+priv fn rig(light:i32) -> Rig {
+    match light {
+        1 => Rig { dir:[-0.78,0.42,0.30], sun:[1.22,0.66,0.36], above:[0.42,0.33,0.47], below:[0.25,0.18,0.20], shadow:0.84, tint:0.40, night:0.15, depth:0.65 }
+        2 => Rig { dir:[0.46,0.78,0.34], sun:[0.30,0.40,0.66], above:[0.15,0.19,0.34], below:[0.08,0.08,0.15], shadow:0.75, tint:0.25, night:1.0, depth:0.70 }
+        3 => Rig { dir:[-0.20,0.95,0.30], sun:[0.62,0.58,0.52], above:[0.56,0.55,0.56], below:[0.36,0.33,0.32], shadow:0.55, tint:0.12, night:0.0, depth:0.65 }
+        _ => Rig { dir:[-0.52,0.80,0.42], sun:[1.12,1.02,0.85], above:[0.42,0.47,0.56], below:[0.25,0.23,0.22], shadow:0.86, tint:0.35, night:0.0, depth:0.75 }
+    }
+}
+
+/// An sRGB byte as linear light. x to the power 2.4 is x² times the fifth
+/// root of x², which Newton finds without a maths library.
+priv fn light_of(byte:i32) -> f64 {
+    let c=byte.to_f64()/255.0
+    if c<=0.04045 { return c/12.92 }
+    let x=(c+0.055)/1.055
+    let q=x*x
+    let r=1.0f64
+    for _ in 0..12 { r=(4.0*r+q/(r*r*r*r))/5.0 }
+    q*r
+}
+
+/// 0xRRGGBB as linear red, green and blue.
+pub fn colour(rgb:i32) -> [f64;3] {
+    let n=if rgb<0 { 0i32 } else { rgb }
+    [light_of(n/65536%256),light_of(n/256%256),light_of(n%256)]
+}
+
+priv fn toward(a:f64,b:f64,k:f64) -> f64 { a+(b-a)*k }
+priv fn bright(c:[f64;3]) -> f64 { 0.2126*c[0]+0.7152*c[1]+0.0722*c[2] }
+
+/// Two to the power of a tenth, `n` times.
+priv fn stops(n:i32) -> f64 {
+    let out=1.0f64
+    for _ in 0..(if n<0 { -n } else { n }) { out*=1.0717734625362931 }
+    if n<0 { 1.0/out } else { out }
+}
+
+// Fall speed, drift, size and twinkle of the motes, then their colour.
+priv fn air(style:i32,light:i32,accent:[f64;3]) -> [f64;8] {
+    if style==7 { return [1.5,0.55,0.06,0.0,1.0,1.0,1.0,0.85] }
+    if light==2 {
+        // Fireflies over grass and water, sparks of the accent elsewhere.
+        if style==2 || style==4 { return [-0.05,0.5,0.085,1.0,1.4,1.25,0.45,0.95] }
+        return [-0.22,0.3,0.055,0.8,accent[0]*1.5+0.1,accent[1]*1.5+0.1,accent[2]*1.5+0.1,0.7]
+    }
+    if style==6 { return [0.05,1.5,0.045,0.3,1.0,0.85,0.6,0.4] }
+    if style==2 { return [0.08,0.5,0.045,0.4,1.1,1.05,0.75,0.6] }
+    if light==1 { return [-0.1,0.35,0.05,0.7,1.4,0.85,0.5,0.6] }
+    [-0.05,0.2,0.035,0.5,1.0,1.0,1.0,0.3]
+}
+
+/// Twelve rows of four numbers, `look` in shaders/look.glsl. The host fills
+/// the eye, the focus and the player in rows 0, 10 and 11 for every picture.
+/// Rows 12 and 13 are what drifts through the air, and row 14 starts with DEPTH.
+/// The last three arguments are the scene's exposure, sun and clouds.
+pub fn looks(s:[i32;48],exposure:i32,height:i32,cover:i32) -> [f32;60] {
+    let r=rig(s[40])
+    let ground=colour(s[32])
+    let accent=colour(s[34])
+    let top=colour(s[35])
+    let horizon=colour(s[36])
+    let cloud=limit(cover.to_f64()/10.0,0.0,1.0)
+    // The sun turns with the camera's side of the level, so every authored
+    // angle sees lit faces.
+    let turn=sin_cos(s[29].to_f64()/360.0)
+    let up=r.dir[1]*(1.0+(height-6).to_f64()*0.07)
+    let sun=[r.dir[0]*turn.1+r.dir[2]*turn.0,up,r.dir[2]*turn.1-r.dir[0]*turn.0]
+    let long=(sun[0]*sun[0]+sun[1]*sun[1]+sun[2]*sun[2]).sqrt()
+    // A dark sky still lights the level. Only its hue carries over.
+    let wash=[(top[0]+horizon[0])/2.0,(top[1]+horizon[1])/2.0,(top[2]+horizon[2])/2.0]
+    let level=bright(r.above)/larger(0.02,bright(wash))
+    let far=larger(3.0,distance(s[27].to_f64(),s[28].to_f64())/10.0)
+    let out=[0.0f32;60]
+    // Dark takes the light of sun and sky away. Lamps keep theirs.
+    let left=1.0-0.94*s[43].to_f64()/100.0
+    let air_left=1.0-0.88*s[43].to_f64()/100.0
+    for i in 0u64..3 {
+        out[4+i]=(sun[i]/long).to_f32()
+        out[8+i]=(r.sun[i]*(1.0-0.6*cloud)*left).to_f32()
+        out[12+i]=(toward(r.above[i],wash[i]*level,r.tint)*(1.0+0.2*cloud)*left).to_f32()
+        out[16+i]=(toward(r.below[i],ground[i]*0.5*larger(r.sun[0],r.sun[2]),0.45)*left).to_f32()
+        out[20+i]=(horizon[i]*air_left).to_f32()
+        out[24+i]=(top[i]*air_left).to_f32()
+        out[28+i]=accent[i].to_f32()
+        out[32+i]=ground[i].to_f32()
+    }
+    let few=if r.night>0.0 { 0.1f64 } else { 0.35f64 }
+    out[7]=(r.shadow*(1.0-0.4*cloud)).to_f32()
+    out[11]=stops(exposure).to_f32()
+    out[15]=r.night.to_f32()
+    out[19]=(s[37].to_f64()*0.00045).to_f32()
+    out[23]=(far*0.95).to_f32()
+    out[27]=larger(cloud,few).to_f32()
+    // 16 more for ground that hurts.
+    out[31]=(s[33]+(if s[41]!=0 { 16i32 } else { 0i32 })).to_f32()
+    out[35]=larger(150.0,far*7.0).to_f32()
+    out[36]=s[23].to_f32()
+    out[37]=s[24].to_f32()
+    out[38]=(s[21].to_f64()/10.0).to_f32()
+    out[39]=(s[22].to_f64()/10.0).to_f32()
+    let drift=air(s[33],s[40],accent)
+    for i in 0u64..8 { out[48+i]=drift[i].to_f32() }
+    out[56]=r.depth.to_f32()
+    out[59]=(limit(s[RAIN].to_f64(),0.0,100.0)/100.0).to_f32()
+    out
+}
+
+/// The light between two looks, `share` from 0 to 1000. The sun travels at
+/// full strength, and the kind of ground never blends.
+pub fn blend(a:[f32;60],b:[f32;60],share:i32) -> [f32;60] {
+    mix_looks(a,b,share.to_f64()/1000.0)
+}
+
+priv fn mix_looks(a:[f32;60],b:[f32;60],k:f64) -> [f32;60] {
+    if k<=0.0 { return a }
+    if k>=1.0 { return b }
+    let out=[0.0f32;60]
+    for i in 0u64..60 { out[i]=toward(a[i].to_f64(),b[i].to_f64(),k).to_f32() }
+    out[31]=b[31]
+    let x=out[4].to_f64()
+    let y=out[5].to_f64()
+    let z=out[6].to_f64()
+    let long=(x*x+y*y+z*z).sqrt()
+    // Two suns from opposite sides have no middle. The new one takes over.
+    if long<0.05 {
+        for i in 4u64..7 { out[i]=b[i] }
+        return out
+    }
+    out[4]=(x/long).to_f32()
+    out[5]=(y/long).to_f32()
+    out[6]=(z/long).to_f32()
+    out
+}
+
+/// One optional visual cue in gameplay ticks (120 Hz). Order is start,
+/// duration, light, rain, fog, darkness and cloud cover. Never alters a save.
+pub fn weather_valid(cue:[i32;7]) -> bool {
+    cue[0]>=0 && cue[0]<=1000000 && cue[1]>=1 && cue[1]<=120000 &&
+    cue[2]>=0 && cue[2]<=3 && cue[3]>=0 && cue[3]<=100 &&
+    cue[4]>=0 && cue[4]<=100 && cue[5]>=0 && cue[5]<=100 &&
+    cue[6]>=0 && cue[6]<=10
+}
+
+/// A frame of weather. The first 60 words are a normal look. Then come
+/// automatic night light gain, rain percent, progress in thousandths and
+/// phase (0 invalid, 1 waiting, 2 blending, 3 complete). Smooth in time even
+/// for a long transition. Only the diagnostic numbers are rounded.
+pub fn weather_at(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32) -> [f32;64] {
+    let out=[0.0f32;64]
+    if !weather_valid(cue) || exposure< -20 || exposure>20 || sun<0 || sun>10 || cover<0 || cover>10 { return out }
+    let start=cue[0].to_u32()
+    let duration=cue[1].to_u32()
+    let phase=if tick<start { 1i32 } else if tick<start+duration { 2i32 } else { 3i32 }
+    let t=if phase==1 { 0.0f64 } else if phase==3 { 1.0f64 } else { (tick-start).to_f64()/duration.to_f64() }
+    let k=t*t*(3.0-2.0*t)
+    let target=s
+    target[40]=cue[2]
+    target[RAIN]=cue[3]
+    target[37]=cue[4]
+    target[43]=cue[5]
+    let rows=if phase==1 { looks(s,exposure,sun,cover) }
+             else if phase==3 { looks(target,exposure,sun,cue[6]) }
+             else { mix_looks(looks(s,exposure,sun,cover),looks(target,exposure,sun,cue[6]),k) }
+    for i in 0u64..60 { out[i]=rows[i] }
+    // Fade the player's lantern and pickup lights instead of switching
+    // them on abruptly halfway to night. Authored lamps keep their power.
+    let a=if s[40]==2 { 1.0f64 } else { 0.0f64 }
+    let b=if cue[2]==2 { 1.0f64 } else { 0.0f64 }
+    out[60]=toward(a,b,k).to_f32()
+    out[61]=(toward(s[RAIN].to_f64(),cue[3].to_f64(),k)+0.5).to_i32().to_f32()
+    out[62]=(k*1000.0+0.5).to_i32().to_f32()
+    out[63]=phase.to_f32()
+    out
+}
+
+// A presentation cue for goals with prerequisites. It lives in the player,
+// never in State. Pass 0 on restart, load or a new level. The low byte says
+// what to draw, the high bytes count ticks left on a short objective line.
+pub const GATE_CLOSED:u32 = 1
+pub const GATE_READY:u32 = 2
+priv const GATE_TOUCH:u32 = 4
+pub const GATE_COLLECT:u32 = 8
+pub const GATE_NOTICE:u32 = 256
+
+pub fn gate_cue(s:State,previous:u32) -> u32 {
+    let w=s.settings[19]
+    if !has(w,WIN_GOAL) { return 0 }
+    let collect=has(w,WIN_COLLECT) && s.total>0
+    let defeat=has(w,WIN_DEFEAT) && s.enemies>0
+    let score=has(w,WIN_SCORE) && s.settings[20]>0
+    if !collect && !defeat && !score { return 0 }
+    // Do not infer that a decorative or freely accessible goal is locked.
+    if s.goal_open>1 || (s.goal_open==1)!=(s.required_left==0) { return 0 }
+    if s.base>s.count || s.count>128 || s.rule_count.to_u64()>MAX_RULES { return 0 }
+    // A rule can award a win just for entering, bypassing the counters.
+    for i in 0u64..s.rule_count.to_u64() {
+        if rule(s,i,0)!=6 || rule(s,i,3)!=9 { continue }
+        let subject=rule(s,i,1)
+        if subject<=0 || subject.to_u32()>s.base || s.role[(subject-1).to_u64()]==GOAL { return 0 }
+    }
+    let shown=false
+    let inside=false
+    for i in 0u64..s.base.to_u64() {
+        if s.role[i]!=GOAL || !present(s,i) { continue }
+        shown=true
+        if is(s.live[i],INSIDE) { inside=true }
+    }
+    if !shown { return 0 }
+    let ready=s.goal_open==1
+    let bits=if ready { GATE_READY } else { GATE_CLOSED }
+    if collect && !defeat && !score { bits|=GATE_COLLECT }
+    if inside && !ready { bits|=GATE_TOUCH }
+    let left=std.num.min(previous/GATE_NOTICE,180u32)
+    if left>0 { left-=1 }
+    if ready && (previous&GATE_CLOSED)!=0 { left=180 }
+    if !ready && (previous&GATE_READY)!=0 { left=0 }
+    // Loading a save inside the gate is not a new contact.
+    if !ready && alive(s) && inside && previous!=0 && (previous&GATE_TOUCH)==0 { left=180 }
+    bits+left*GATE_NOTICE
+}

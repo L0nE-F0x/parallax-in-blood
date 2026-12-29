@@ -1,0 +1,127 @@
+namespace play
+
+test "particles latch the mover once and never drive gameplay or catch up on load" {
+    let d=world_of(0)
+    when(mut d,1,0,0,PARTICLE_BURST,0,0,0)
+    let s=begin(d)
+    let t=BurstTrack {}
+    burst_tick(mut t,s,true)
+    assert t.active==0
+    let events=hold(mut s,1,100,0,0)
+    assert events.is_empty()
+    burst_tick(mut t,s,false)
+    assert t.added==1 && t.active==1 && t.dropped==0
+    let at=s.objects[s.player.to_u64()].x
+    assert t.layers[0].x==at && t.layers[0].object==1
+    let rows=[0.0f32;720]
+    let again=[0.0f32;720]
+    assert particle_rows(t,false,mut rows)==24
+    burst_tick(mut t,s,false)
+    assert particle_rows(t,false,mut again)==24 && again==rows
+    for _ in 0u64..15 {
+        let _=hold(mut s,1,100,0,0)
+        burst_tick(mut t,s,false)
+    }
+    assert s.objects[s.player.to_u64()].x>at && t.layers[0].x==at
+    assert particle_rows(t,true,mut rows)==1 && rows[0]==at.to_f32() && rows[8]==3.0
+    burst_tick(mut t,s,true)
+    let _=hold(mut s,1,100,0,0)
+    burst_tick(mut t,s,false)
+    assert t.active==0 && particle_rows(t,false,mut rows)==0
+}
+
+test "simultaneous bursts use rule order and report overflow" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,7,-3,3,1)
+    for i in 0i32..4 {
+        when(mut d,1,0,0,PARTICLE_BURST,gem,i%3,0)
+    }
+    let s=begin(d)
+    let t=BurstTrack {}
+    burst_tick(mut t,s,true)
+    let _=hold(mut s,1,0,0,0)
+    burst_tick(mut t,s,false)
+    assert t.active==3 && t.added==3 && t.dropped==1
+    assert t.layers[2].rule==2 && t.layers[2].x==7.0 && t.layers[2].z== -3.0
+    let sources=[0.0f64;32]
+    assert burst_sources(t,mut sources)
+    assert sources[0]==1.0 && sources[1]==3.0 && sources[2]==3.0 && sources[3]==1.0 && sources[4]==1.0
+    assert sources[23]==2.0 && sources[24]==1.0 && sources[25]==2.0
+    assert sources[26]==t.layers[2].object.to_f64() && sources[27]==t.layers[2].seed.to_f64()
+    assert sources[28]==7.0 && sources[29]==t.layers[2].y && sources[30]== -3.0 && sources[31]==56.0
+    burst_tick(mut t,s,false)
+    assert t.rejected==1
+    let rows=[0.0f32;720]
+    assert particle_rows(t,false,mut rows)==72
+    let short=[0.0f32;719]
+    assert particle_rows(t,false,mut short)==0 && short[0]==0.0
+    let _=hold(mut s,56,0,0,0)
+    burst_tick(mut t,s,false)
+    assert t.active==0 && t.added==0 && t.dropped==0
+    assert burst_sources(t,mut sources) && sources[4]==1.0 && sources[3]==0.0 && sources[31]==0.0
+    burst_tick(mut t,s,true)
+    assert burst_sources(t,mut sources) && sources[4]==0.0
+}
+
+test "burst source snapshot carries exact seeds and rejects incomplete records before writing" {
+    let t=BurstTrack {active:1,tick:12}
+    t.layers[0]=Emission {object:1,preset:4,seed:4294967295u32,x:7.000000001}
+    let out=[0.0f64;32]
+    let short=[0.0f64;31]
+    assert !burst_sources(t,mut short) && short[0]==0.0
+    assert burst_sources(t,mut out)
+    assert out[9]==4294967295.0 && out[10]==7.000000001 && out[13]==88.0
+    t.tick=88
+    assert !burst_sources(t,mut out) && out[0]==12.0
+    t.tick=6
+    t.active=3
+    assert !burst_sources(t,mut out) && out[0]==12.0
+    t.active=4
+    assert !burst_sources(t,mut out) && out[0]==12.0
+}
+
+test "every preset has bounded finite rows, a static alternative and an end" {
+    for preset in 0i32..9 {
+        let t=BurstTrack {active:1}
+        t.layers[0]=Emission {preset,seed:12}
+        let rows=[0.0f32;720]
+        for tick in 0u32..92 {
+            t.tick=tick
+            let n=particle_rows(t,false,mut rows)
+            if tick<12 { assert n>0 }
+            if tick>=88 { assert n==0 }
+            assert n<=24
+            for i in 0u64..n.to_u64()*10 { assert rows[i].abs()<20.0 }
+            assert particle_rows(t,true,mut rows)==(if tick<30 { 1u32 } else { 0u32 })
+        }
+    }
+}
+
+test "burst target and preset must resolve before play" {
+    let d=world_of(0)
+    when(mut d,1,0,0,PARTICLE_BURST,17,8,0)
+    assert check(d)[0].code=="rule_target"
+    d.rules[0][4]=0
+    d.rules[0][5]=9
+    assert check(d)[0].code=="range"
+    d.rules[0][5]= -1
+    assert check(d)[0].code=="range"
+}
+
+test "health is a threshold even on the first tick and when damage overshoots" {
+    for health in [1i32,5] {
+        let d=world_of(0)
+        d.settings[14]=health
+        if health>2 { when(mut d,1,0,0,8,0,4,0) }
+        when(mut d,8,0,2,PARTICLE_BURST,0,1,0)
+        let s=begin(d)
+        let t=BurstTrack {}
+        burst_tick(mut t,s,true)
+        let _=hold(mut s,1,0,0,0)
+        burst_tick(mut t,s,false)
+        assert s.health==1 && t.active==1 && t.added==1
+        let _=hold(mut s,1,0,0,0)
+        burst_tick(mut t,s,false)
+        assert t.active==1 && t.added==0
+    }
+}

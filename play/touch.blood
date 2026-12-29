@@ -1,0 +1,267 @@
+namespace play
+
+// What happens when the player, a crate or a shot meets something.
+priv const SOLID_REACH:f64 = 0.15
+
+/// Does a circle that moved by (dx, dz) from (x, z) meet thing i, which moved
+/// too? Returns the part of the movement before contact, or 2.
+priv fn meet(s:State,i:u64,x:f64,z:f64,dx:f64,dz:f64,r:f64) -> f64 {
+    sweep(s,i,x+s.step_x[i],z+s.step_z[i],dx-s.step_x[i],dz-s.step_z[i],r)
+}
+
+priv fn player_meets(s:State,i:u64,r:f64) -> bool {
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    // A little slack in height, so a bobbing coin is not missed by a hair.
+    if !overlaps(p.y,s.tall[me],s.objects[i].y,s.tall[i]) { return false }
+    if touches(s,i,p.x,p.z,r) { return true }
+    let dx=s.step_x[me]
+    let dz=s.step_z[me]
+    let fast=r*0.5
+    if squared(dx-s.step_x[i],dz-s.step_z[i])<fast*fast { return false }
+    // Fast enough to pass between two ticks.
+    meet(s,i,p.x-dx,p.z-dz,dx,dz,r)<=1.0
+}
+
+priv fn touch_all(mut s:State,mut log:HitLog) {
+    if !alive(s) { return }
+    let me=s.player.to_u64()
+    if s.magnet_until>s.tick { pull_pickups(mut s) }
+    for i in 0u64..s.count.to_u64() {
+        let role=s.role[i]
+        if i==me || role==SHOT || role==SCENERY || role==PLATFORM || role==CRATE || role==DOOR || !present(s,i) { continue }
+        let r=s.reach[me]
+        // A solid keeps the player out, so contact reaches a little further.
+        // Other danger is a little smaller than it looks, reward is not.
+        if is_solid(s,i) || role==TURRET || role==SPAWNER { r+=SOLID_REACH } else if role==HAZARD || role==ENEMY { r*=0.85 }
+        let hit=player_meets(s,i,r) || stands_on(s,i)
+        let entering=hit && !is(s.live[i],INSIDE)
+        if hit && log.inspect_contacts { note_contact(mut log,s,i,entering) }
+        mark(mut s,i,INSIDE,hit)
+        if role==SWITCH {
+            press(mut s,i,hit)
+            continue
+        }
+        if role==ALLY && is(s.live[i],FOLLOWING) {
+            save_ally(mut s,i)
+            continue
+        }
+        if !hit { continue }
+        let fresh=entering || !has(s.flags[i],ONCE)
+        match role {
+            2 | 8 | 13 => { if fresh { collect(mut s,i) } }
+            3 => {
+                if entering { step_inside(mut s,i) }
+                if s.goal_open==1 { s.at_goal=1 }
+            }
+            4 => {
+                if fresh && dangerous(s,i) {
+                    let p=s.objects[i]
+                    hurt(mut s,std.num.max(1,s.value[i]),p.source,p.x,p.z,HitDetail { kind:HIT_HAZARD,contact:p.id },mut log)
+                }
+            }
+            5 => {
+                if !counter(mut s,i) && fresh && !dodging(s) {
+                    let p=s.objects[i]
+                    hurt(mut s,1,p.source,p.x,p.z,HitDetail { kind:HIT_ENEMY,contact:p.id },mut log)
+                }
+            }
+            6 | 11 | 12 => { let _=counter(mut s,i) }
+            10 => { if s.checkpoint!=s.objects[i].id { reach_checkpoint(mut s,i) } }
+            15 => {
+                if entering {
+                    step_inside(mut s,i)
+                    if s.link[i]>0 {
+                        let k=(s.link[i]-1).to_u64()
+                        if s.role[k]==DOOR { set_door(mut s,k,true) } else { show(mut s,k,true) }
+                    }
+                }
+            }
+            18 => {
+                mark(mut s,i,FOLLOWING,true)
+                emit_at(mut s,E_POWER,i)
+            }
+            _ => {}
+        }
+        if !alive(s) { return }
+    }
+}
+
+/// Standing on a solid touches it too.
+priv fn stands_on(s:State,i:u64) -> bool { s.grounded==1 && s.support==i.to_u32()+1 }
+
+/// A dash slips past enemies and shots. Hazards still hurt.
+priv fn dodging(s:State) -> bool { s.tick<s.dash_until }
+
+/// Spikes only while they are out, falling things only until they land.
+priv fn dangerous(s:State,i:u64) -> bool {
+    if cycles(s,i) { return extra(s,i)>0.5 }
+    !is(s.live[i],LANDED) || (s.motion[i]==FALL && s.tick+14<s.timer[i])
+}
+
+/// A dash or a stomp turns contact into an attack. True when it did.
+priv fn counter(mut s:State,i:u64) -> bool {
+    if !damageable(s,i) { return false }
+    let me=s.player.to_u64()
+    if s.settings[8]==BY_DASH && s.tick<s.dash_until {
+        if s.struck[i]!=s.dash_from {
+            s.struck[i]=s.dash_from
+            strike(mut s,i,s.settings[13],s.face_x,s.face_z)
+        }
+        return true
+    }
+    // A solid ends the fall before the contact, so landing on it counts.
+    let landed=stands_on(s,i) && s.step_y[me]<0.0
+    if s.settings[8]==BY_STOMP && (landed || (s.grounded==0 && s.vel_y<0.0)) {
+        let head=s.objects[i].y+s.tall[i]*0.5
+        if s.objects[me].y-s.step_y[me]>=head {
+            strike(mut s,i,s.settings[13],0.0,0.0)
+            // Bounce to a little over half the jump height.
+            s.grounded=0
+            s.support=0
+            s.vel_y=(1.2*tenths(s.settings[7])*tenths(std.num.max(8,s.settings[6]))).sqrt()
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect(mut s:State,i:u64) {
+    let role=s.role[i]
+    if role==POWER {
+        emit_at(mut s,E_POWER,i)
+        match s.value[i] {
+            2 => { s.shield=1440 }
+            3 => { s.haste=960 }
+            4 => { s.magnet_until=s.tick+1200 }
+            5 => { s.rapid_until=s.tick+960 }
+            _ => { heal(mut s,1) }
+        }
+    } else {
+        emit_at(mut s,if role==KEY { E_KEY } else { E_COLLECT },i)
+        award(mut s,s.value[i])
+        if role==PICKUP {
+            count_required(mut s,i)
+        } else if !is(s.live[i],COUNTED) {
+            mark(mut s,i,COUNTED,true)
+            s.keys=bump(s.keys)
+        }
+    }
+    happened(mut s,2,i)
+    if role==KEY { try_door(mut s,s.link[i]) }
+    if !has(s.flags[i],ONCE) { vanish(mut s,i) }
+}
+
+priv fn count_required(mut s:State,i:u64) {
+    if has(s.flags[i],OPTIONAL) || is(s.live[i],COUNTED) { return }
+    mark(mut s,i,COUNTED,true)
+    s.collected=bump(s.collected)
+}
+
+priv fn heal(mut s:State,amount:i32) {
+    // Healing cannot undo a lost life while the player waits to return.
+    if amount<=0 || !alive(s) { return }
+    s.health=std.num.min(s.health+std.num.min(amount,9999).to_u32(),s.settings[14].to_u32())
+}
+
+priv fn step_inside(mut s:State,i:u64) {
+    happened(mut s,6,i)
+}
+
+priv fn reach_checkpoint(mut s:State,i:u64) {
+    for k in 0u64..s.base.to_u64() { if s.role[k]==CHECKPOINT { mark(mut s,k,OPEN,false) } }
+    mark(mut s,i,OPEN,true)
+    s.checkpoint=s.objects[i].id
+    emit_at(mut s,E_CHECKPOINT,i)
+    step_inside(mut s,i)
+}
+
+/// Led close to a goal, an ally is safe.
+priv fn save_ally(mut s:State,i:u64) {
+    for k in 0u64..s.base.to_u64() {
+        if s.role[k]!=GOAL || !present(s,k) || !touches(s,k,s.objects[i].x,s.objects[i].z,s.reach[i]+1.2) { continue }
+        mark(mut s,i,FOLLOWING,false)
+        emit_at(mut s,E_COLLECT,i)
+        award(mut s,s.value[i])
+        count_required(mut s,i)
+        happened(mut s,2,i)
+        if s.parent[i]>0 { release(mut s,i) } else { mark(mut s,i,PRESENT,false) }
+        return
+    }
+}
+
+/// A switch stays down. With `respawns` it comes up again `period` after the
+/// player or crate has left, and its door closes.
+priv fn press(mut s:State,i:u64,by_player:bool) {
+    let held=by_player
+    if !held {
+        let more=if is_solid(s,i) { SOLID_REACH } else { 0.0 }
+        for k in 0u64..s.count.to_u64() {
+            if s.role[k]==CRATE && present(s,k) && overlaps(s.objects[k].y,s.tall[k],s.objects[i].y,s.tall[i]) &&
+                touches(s,i,s.objects[k].x,s.objects[k].z,smaller(s.half_x[k],s.half_z[k])+more) { held=true }
+        }
+    }
+    let down=is(s.live[i],OPEN)
+    if held {
+        s.timer[i]=s.tick+seconds(s.period[i])
+        if down { return }
+        mark(mut s,i,OPEN,true)
+        happened(mut s,4,i)
+        emit_at(mut s,E_PRESS,i)
+        try_door(mut s,s.link[i])
+    } else if down && has(s.flags[i],RESPAWNS) && s.tick>=s.timer[i] {
+        mark(mut s,i,OPEN,false)
+        if s.link[i]>0 { set_door(mut s,(s.link[i]-1).to_u64(),false) }
+    }
+}
+
+/// Open a door once every key and switch linked to it has fired.
+priv fn try_door(mut s:State,link:i32) {
+    if link<=0 { return }
+    for i in 0u64..s.base.to_u64() {
+        if s.link[i]!=link || has(s.flags[i],TEMPLATE) { continue }
+        if s.role[i]==KEY && !is(s.live[i],COUNTED) { return }
+        if s.role[i]==SWITCH && !is(s.live[i],OPEN) { return }
+    }
+    set_door(mut s,(link-1).to_u64(),true)
+}
+
+priv fn set_door(mut s:State,i:u64,open:bool) {
+    if s.role[i]!=DOOR || is(s.live[i],OPEN)==open { return }
+    mark(mut s,i,OPEN,open)
+    if !open { return }
+    happened(mut s,3,i)
+    emit_at(mut s,E_OPEN,i)
+}
+
+/// Bring an object into the game or take it out.
+priv fn show(mut s:State,i:u64,on:bool) {
+    if i==s.player.to_u64() || has(s.flags[i],TEMPLATE) { return }
+    if on {
+        if !present(s,i) {
+            restore(mut s,i)
+            emit_at(mut s,E_SPAWN,i)
+        }
+    } else {
+        mark(mut s,i,PRESENT,false)
+        mark(mut s,i,DYING,false)
+        mark(mut s,i,GONE,false)
+    }
+}
+
+priv fn pull_pickups(mut s:State) {
+    let me=s.player.to_u64()
+    for i in 0u64..s.count.to_u64() {
+        if s.role[i]!=PICKUP || !present(s,i) { continue }
+        let dx=s.objects[me].x-s.objects[i].x
+        let dy=s.objects[me].y+0.3-s.objects[i].y
+        let dz=s.objects[me].z-s.objects[i].z
+        let d=(dx*dx+dy*dy+dz*dz).sqrt()
+        if d>5.0 || d<0.05 { continue }
+        mark(mut s,i,PULLED,true)
+        let part=smaller(1.0,12.0*DT/d)
+        s.objects[i].x+=dx*part
+        s.objects[i].y+=dy*part
+        s.objects[i].z+=dz*part
+    }
+}

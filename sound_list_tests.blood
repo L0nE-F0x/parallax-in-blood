@@ -1,0 +1,75 @@
+namespace parallax
+
+test "sounds of a game are named, set, used and taken out, and a used one stays" {
+    provide { std.sys.Host } {
+        let root="bin/sounds-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        assert sound_list(p.manifest).rows.is_empty() && !sound_list(p.manifest).broken
+        // An agent adds two sounds while Studio is open. That is no new list of levels.
+        let hash="0123456789abcdef"
+        let raw="[{\"id\": 2, \"name\": \"Door\", \"file\": \"sounds/door_$hash.wav\", \"kind\": \"effect\", \"volume\": 80, \"original\": \"sounds/door_$hash.mp3\"}, {\"id\": 5, \"name\": \"Sea\", \"file\": \"sounds/sea_$hash.wav\", \"kind\": \"music\", \"volume\": 29}]"
+        let .Some(agent)=with_value(p.manifest,"sounds",.Some(raw)) else { assert false; return }
+        std.sys.write_text("$root/parallax.json",agent)?
+        let listed=false
+        assert levels_follow(mut p,mut listed) && !listed && p.manifest==agent
+        let l=sound_list(p.manifest)
+        assert l.rows.len()==2 && l.rows[0].name=="Door" && l.rows[0].volume==80 && l.rows[1].kind==MUSIC && l.rows[1].volume==29
+        // Reading and writing keeps every field.
+        let .Some(same)=manifest_sounds(p.manifest,l) else { assert false; return }
+        let again=sound_list(same)
+        assert again.rows[0].original==l.rows[0].original && again.rows[1].file==l.rows[1].file && again.rows[1].volume==29
+        l.rows[0].name="A \"loud\" door"
+        l.cues[11]=2
+        l.cues[9]=0
+        assert sounds_write(mut p,l).is_empty() && project_current(p)
+        let kept=sound_list(std.sys.Fs.read_text("$root/parallax.json")?)
+        assert kept.rows[0].name=="A \"loud\" door" && kept.cues[11]==2 && kept.cues[9]==0 && kept.cues[2]== -1
+        // A cue, the open level with unsaved edits, or another level holds a sound.
+        assert sound_used(p,j,kept,2).contains("Door opens") && sound_used(p,j,kept,5).is_empty()
+        assert game_setting(mut j,42,5) && sound_used(p,j,kept,5).contains("open level")
+        // A panel edit is only a draft. Removing a sound is immediate. If the
+        // user discards the draft, the saved game must still have its music.
+        assert project_save(mut p,j) && game_setting(mut j,42,0)
+        assert sound_used(p,j,kept,5).contains("saved")
+        assert project_save(mut p,j) && sound_used(p,j,kept,5).is_empty()
+        // An agent edited this scene since Studio last looked.
+        let prior=p.original.clone()
+        std.sys.write_text("$root/scene.pxs","$prior\n")?
+        assert !sound_used(p,j,kept,5).is_empty()
+        std.sys.write_text("$root/scene.pxs",prior)?
+        // Nothing invalid is written.
+        let before=std.sys.Fs.read_text("$root/parallax.json")?
+        let bad=kept.clone()
+        bad.rows[0].name=""
+        assert !sounds_write(mut p,bad).is_empty()
+        bad=kept.clone()
+        bad.rows[1].name="Größe"
+        assert !sounds_write(mut p,bad).is_empty() && std.sys.Fs.read_text("$root/parallax.json")?==before
+        // Without sounds and cues the manifest is the one from before.
+        assert sounds_write(mut p,SoundList {}).is_empty() && !p.manifest.contains("sounds") && !p.manifest.contains("cues")
+        assert sound_list(p.manifest.replace("\"schema\"","\"sounds\": [], \"schema\"")).broken
+    }
+}
+
+test "a rule and the music of a level choose sounds by name" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:S_RULES }
+    t.sounds.rows=[SoundRow { id:3,name:"Creak",kind:EFFECT,volume:80,file:"" },SoundRow { id:4,name:"Sea",kind:MUSIC,volume:80,file:"" }]
+    assert game_rule_add(mut j)
+    let n=j.editor.scene.game.rules.len().to_i32()-1
+    assert game_rule(mut j,n,3,play.PLAY_SOUND) && game_rule(mut j,n,5,3)
+    t.rule=n
+    t.open=field_key(Field { group:OF_RULE,index:5,row:n })
+    sheet_build(mut t,j)
+    // The card and the choice say the name. Music does not fit here.
+    assert t.text.contains("\"Creak\"") && !t.text.contains("sound 3") && !t.text.contains("Sea")
+    assert game_rule(mut j,n,3,play.SET_MUSIC) && game_rule(mut j,n,5,4)
+    sheet_build(mut t,j)
+    assert t.text.contains("Sea") && t.text.contains("Silence")
+    // A number without a sound is shown as one that is missing.
+    assert game_rule(mut j,n,5,9)
+    sheet_build(mut t,j)
+    assert t.text.contains("Sound 9 (missing)")
+}

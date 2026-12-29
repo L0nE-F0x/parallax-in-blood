@@ -1,0 +1,318 @@
+namespace codeweb
+
+// The browser module of a project with code of its own. The page calls the same
+// names as in playweb, and the State is again at the start of the memory. Behind
+// it lies what the project's code remembers. The whole is a gamerun.dump.
+@repr(C)
+pub struct Page {
+    w:play.World
+    used:u32
+    level:u32
+    shape:u32
+    zero:u32
+    own:[u8;65536]
+}
+
+@export("px_abi")
+pub fn layout(which:u32) -> u32 {
+    let n=match which {
+        0 => 2u64
+        1 => std.mem.size_of<Page>()
+        2 => std.mem.size_of<play.Object>()
+        3 => std.mem.size_of<play.Event>()
+        4 => std.mem.align_of<Page>()
+        _ => 0u64
+    }
+    n.to_u32()
+}
+
+priv fn keep(mut p:Page,own:[u8]) {
+    for i in 0u64..own.len() { p.own[i]=own[i] }
+    for i in own.len()..p.used.to_u64() { p.own[i]=0 }
+    p.used=own.len().to_u32()
+}
+
+priv fn fill(mut p:Page,move r:gamerun.Run) {
+    p.used=65536
+    keep(mut p,r.own)
+    p.level=r.level
+    p.shape=gamerun.shape()
+    p.zero=0
+    p.w=move r.w
+}
+
+@export("px_start")
+pub fn begin(mut p:Page,payload:[u8],seed:u32) -> u32 {
+    let r=gamerun.Run.new()
+    if !gamerun.start(mut r,payload,seed) { return 0 }
+    fill(mut p,move r)
+    1
+}
+
+/// 0 also when the project's code broke a rule, such as two steps in a tick.
+@export("px_tick")
+pub fn tick(mut p:Page,x:i32,z:i32,buttons:u32) -> u32 {
+    let own=p.own[0..p.used.to_u64()].to_vec()
+    if !gamerun.advance(mut p.w,mut own,x,z,buttons).is_empty() { return 0 }
+    keep(mut p,own)
+    1
+}
+
+@export("px_load")
+pub fn load(mut p:Page,data:[u8],payload:[u8]) -> u32 {
+    let r=gamerun.Run.new()
+    if !gamerun.load(mut r,data,payload) { return 0 }
+    fill(mut p,move r)
+    1
+}
+
+/// Half-open ASCII byte interval for a conditional goal or message.
+@export("px_guidance")
+pub fn guidance(p:Page,line:[u8]) -> u32 { play.guidance_range(line,p.w.state().inventory) }
+
+/// Optional HUD cue. See play.shortage_word for the bit layout.
+@export("px_inventory_shortage")
+pub fn inventory_shortage(p:Page) -> u32 { play.shortage_word(p.w.state()) }
+
+// Match the built-in rules' four item counts and visibility mask.
+@export("px_inventory")
+pub fn inventory(p:Page,slot:u32) -> u32 {
+    if slot==4 { play.inventory_mask(p.w.state()) }
+    else if slot<4 { p.w.state().inventory[slot.to_u64()] }
+    else { 0 }
+}
+
+@export("px_changed")
+pub fn changed(p:Page) -> u32 { p.w.state().changed }
+
+@export("px_setting")
+pub fn setting(p:Page,k:u32) -> i32 { play.setting(p.w.state(),k.to_u64()) }
+
+@export("px_gate")
+pub fn gate(p:Page,previous:u32) -> u32 { play.gate_cue(p.w.state(),previous) }
+
+@export("px_has_points")
+pub fn has_points(_payload:[u8]) -> u32 { 1 }
+
+@export("px_digest")
+pub fn digest(p:Page,half:u32) -> u32 {
+    let whole=gamerun.digest_of(p.w.state(),p.own[0..p.used.to_u64()],p.level)
+    if half==0 { (whole%4294967296).to_u32() } else { (whole/4294967296).to_u32() }
+}
+
+@export("px_damage_total")
+pub fn damage_total(p:Page,which:u32) -> u32 {
+    if which==0 { p.w.state().hurt_total } else { p.w.state().deaths }
+}
+
+@export("px_loss_reason")
+pub fn loss_reason(p:Page) -> u32 { play.loss_reason(p.w.state()) }
+
+@export("px_spray")
+pub fn droplets(path:play.Wake,mut out:[f32],strength:i32) -> u32 {
+    if out.len()!=play.BURST_STRIDE*play.BURST_LIMIT { return 0 }
+    play.spray_rows(path,strength,mut out)
+}
+
+@export("px_burst_size")
+pub fn burst_size() -> u32 { std.mem.size_of<play.BurstTrack>().to_u32() }
+
+@export("px_burst_tick")
+pub fn burst_tick(mut t:play.BurstTrack,p:Page,reset:u32) -> u32 {
+    play.burst_tick(mut t,p.w.state(),reset!=0)
+    t.active
+}
+
+@export("px_burst_boxes")
+pub fn burst_boxes(s:play.State,mut out:[f32]) -> u32 {
+    if play.burst_boxes(s,mut out) { 1 } else { 0 }
+}
+
+@export("px_burst_sources")
+pub fn burst_sources(t:play.BurstTrack,mut out:[f64]) -> u32 {
+    if play.burst_sources(t,mut out) { 1 } else { 0 }
+}
+
+@export("px_burst_rows")
+pub fn burst_rows(t:play.BurstTrack,calm:u32,mut out:[f32]) -> u32 {
+    play.particle_rows(t,calm!=0,mut out)
+}
+
+@export("px_wake_size")
+pub fn wake_size() -> u32 { std.mem.size_of<play.Wake>().to_u32() }
+
+// Display state has its own allocation. The game and its save stay untouched.
+@export("px_wake")
+pub fn wake(mut path:play.Wake,p:Page,mut out:[f32],reset:u32,strength:i32,spray:i32) -> u32 {
+    if out.len()!=64 { return 0 }
+    if reset!=0 { path=play.Wake {} }
+    play.wake_tick(mut path,p.w.state(),reset!=0)
+    let rows=play.water_rows(path,strength,spray)
+    for i in 0u64..64 { out[i]=rows[i] }
+    1
+}
+
+@export("px_look")
+pub fn look(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32) -> u32 {
+    if out.len()!=60 || settings.len()!=48 { return 0 }
+    let s=[0i32;48]
+    for i in 0u64..48 { s[i]=settings[i] }
+    let rows=play.looks(s,exposure,sun,cover)
+    for i in 0u64..60 { out[i]=rows[i] }
+    1
+}
+
+// Optional display-only transition. Identify the phase from the simulation
+// tick so that playback, seeking and loading a save give the same light.
+@export("px_weather")
+pub fn weather(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words:[i32],tick:u32) -> u32 {
+    if out.len()!=64 || settings.len()!=48 || words.len()!=7 { return 0 }
+    let s=[0i32;48]
+    let cue=[0i32;7]
+    for i in 0u64..48 { s[i]=settings[i] }
+    for i in 0u64..7 { cue[i]=words[i] }
+    let rows=play.weather_at(s,exposure,sun,cover,cue,tick)
+    if rows[63]==0.0 { return 0 }
+    for i in 0u64..64 { out[i]=rows[i] }
+    1
+}
+
+/// A camera that the player turns, in the memory of the page. The page keeps
+/// it for as long as the game runs and never changes it by itself.
+@repr(C)
+pub struct View {
+    pub turn:f64 = 0.0
+    pub tilt:f64 = 0.0
+    pub room:f64 = 1.0      // the part of its distance that walls leave it
+    pub stick:f64 = 0.0     // the yaw that turns the stick
+    pub rise:f64 = 0.0      // px_view: how far above the feet it looks
+    pub high:f64 = 0.0      // and from there its height, distance and yaw
+    pub away:f64 = 0.0
+    pub yaw:f64 = 0.0
+}
+
+@repr(C)
+pub struct Held { pub x:f64 = 0.0, pub y:f64 = 0.0, pub z:f64 = 0.0, pub yaw:f64 = 0.0, pub pitch:f64 = 0.0, pub size:f64 = 0.0 }
+
+priv fn all_settings(from:[i32]) -> [i32;48] {
+    let s=[0i32;48]
+    if from.len()==48 { for i in 0u64..48 { s[i]=from[i] } }
+    s
+}
+
+/// The six numbers of the title plan, in play.Portrait order.
+@export("px_portrait")
+pub fn portrait(p:Page,payload:[u8],mut out:[f64]) -> u32 {
+    if out.len()!=6 { return 0 }
+    let plan=play.title_portrait(p.w.state(),payload) ?? return 0
+    out[0]=plan.yaw
+    out[1]=plan.lift
+    out[2]=plan.before.to_f64()
+    out[3]=plan.after.to_f64()
+    out[4]=plan.blocker.to_f64()
+    out[5]=plan.remaining.to_f64()
+    1
+}
+
+@export("px_title_camera")
+pub fn title_camera(yaw:f64,lift:f64,aspect:f64,sway:f64,mut out:[f64]) -> u32 {
+    if out.len()!=6 { return 0 }
+    let row=play.title_camera(play.Portrait { yaw,lift },aspect,sway)
+    for i in 0u64..6 { out[i]=row[i] }
+    1
+}
+
+/// Where a run starts to look. 0 when the player does not turn this camera.
+@export("px_gaze")
+pub fn gaze(mut v:View,p:Page,settings:[i32]) -> u32 {
+    let set=all_settings(settings)
+    let g=play.first_gaze(set,play.facing(p.w.state()))
+    v.turn=g.turn
+    v.tilt=g.tilt
+    v.room=1.0
+    v.stick=play.stick_yaw(set,g)
+    if play.turns(set[26]) { 1u32 } else { 0u32 }
+}
+
+/// Turn it: counts of the mouse to the right and down, the right stick, and
+/// the seconds since the last call. The result goes into the buttons of px_tick.
+@export("px_gaze_turn")
+pub fn gaze_turn(mut v:View,settings:[i32],right:f64,down:f64,stick_x:f64,stick_y:f64,seconds:f64) -> u32 {
+    set_gaze(mut v,settings,play.look_on(all_settings(settings)[26],play.Gaze { turn:v.turn,tilt:v.tilt },right,down,stick_x,stick_y,seconds))
+}
+
+/// Look where a recorded tick did, when its buttons say it.
+@export("px_gaze_watch")
+pub fn gaze_watch(mut v:View,settings:[i32],buttons:u32) -> u32 {
+    if play.look_of(buttons) is .Some(g) { set_gaze(mut v,settings,g) } else { 0u32 }
+}
+
+priv fn set_gaze(mut v:View,settings:[i32],g:play.Gaze) -> u32 {
+    v.turn=g.turn
+    v.tilt=g.tilt
+    v.stick=play.stick_yaw(all_settings(settings),g)
+    play.look_bits(g)
+}
+
+/// The camera behind a player whose feet are at x, y, z. `ticks` is how many
+/// ticks passed since the last call, 0 for the same tick again.
+@export("px_view")
+pub fn view(mut v:View,p:Page,settings:[i32],x:f64,y:f64,z:f64,tall:f64,wide:f64,ticks:i32) {
+    let set=all_settings(settings)
+    let g=play.Gaze { turn:v.turn,tilt:v.tilt }
+    let now=play.camera_room(p.w.state(),set,g,[x,y,z],tall,wide)
+    for _ in 0i32..std.num.clamp(ticks,0,600) { v.room=play.ease_room(v.room,now) }
+    let (rise,high,away,yaw)=play.turned_camera(set,g,std.num.min(v.room,now),tall,wide)
+    v.rise=rise
+    v.high=high
+    v.away=away
+    v.yaw=yaw
+}
+
+/// Where the model held in view is, for an eye at x, y, z, `part` of the way through a tick.
+@export("px_held")
+pub fn held(v:View,p:Page,mut out:Held,x:f64,y:f64,z:f64,part:f64) {
+    let (hx,hy,hz,yaw,pitch)=play.hand_at([x,y,z],play.Gaze { turn:v.turn,tilt:v.tilt },p.w.state(),part)
+    out=Held { x:hx,y:hy,z:hz,yaw,pitch,size:play.HAND }
+}
+
+/// The lights that objects carry, 12 numbers for each that shines, see
+/// play/lamps.blood. `rows` are 11 whole numbers a light and `poses` its
+/// bearer's x, y, z, turn and height. Returns how many shine.
+@export("px_shine")
+pub fn shine(mut out:[f32],rows:[i32],poses:[f64],x:f64,y:f64,z:f64,seconds:f64,calm:i32) -> u32 {
+    if out.len()!=play.SHINING*12 { return 0 }
+    lamp_picture(mut out,rows,poses,x,y,z,seconds,calm,0)
+}
+
+/// Optional single spotlight. Keep the original 192 floats followed by
+/// its matrix. The high byte names the selected 1-based light slot.
+@export("px_shine_spot")
+pub fn shine_spot(mut out:[f32],rows:[i32],poses:[f64],x:f64,y:f64,z:f64,seconds:f64,calm:i32,id:i32) -> u32 {
+    if out.len()!=play.SHINING*12+16 || id<=0 || id>2147483646 || rows.len()>256*play.LAMP_COLUMNS { return 0 }
+    lamp_picture(mut out,rows,poses,x,y,z,seconds,calm,id)
+}
+
+priv fn lamp_picture(mut out:[f32],rows:[i32],poses:[f64],x:f64,y:f64,z:f64,seconds:f64,calm:i32,id:i32) -> u32 {
+    let n=rows.len()/play.LAMP_COLUMNS
+    if rows.len()!=n*play.LAMP_COLUMNS || poses.len()!=n*5 { return 0 }
+    let all:Vec<play.Bearer> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let b=play.Bearer { x:poses[i*5],y:poses[i*5+1],z:poses[i*5+2],turns:poses[i*5+3],tall:poses[i*5+4] }
+        for k in 0u64..play.LAMP_COLUMNS { b.lamp[k]=rows[i*play.LAMP_COLUMNS+k] }
+        if !play.lamp_fits(b.lamp) { return 0 }
+        all.push(move b)
+    }
+    let (lit,slot,matrix)=play.shine_for(all,[x,y,z],seconds,calm!=0,id)
+    for i in 0u64..lit.len() { out[i]=lit[i] }
+    if id!=0 { for j in 0u64..16 { out[play.SHINING*12+j]=matrix[j] } }
+    (lit.len()/12).to_u32()+slot*256
+}
+
+@export("px_sounds")
+pub fn sounds(p:Page,mut out:[i32]) -> u32 {
+    if out.len()!=17 { return 0 }
+    let now=play.sounds(p.w.state())
+    for i in 0u64..17 { out[i]=now[i] }
+    1
+}

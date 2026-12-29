@@ -1,0 +1,33 @@
+namespace parallax
+
+test "records only get better, a lost run counts for the score and a time needs a win" {
+    let none=Records {}
+    let (lost,a)=with_run(none,false,120,900)
+    assert lost==Records { best:120 } && a==NEW_SCORE
+    let (won,b)=with_run(lost,true,90,4633)
+    assert won==Records { best:120,wins:1,time:4633 } && b==NEW_TIME
+    let (slow,c)=with_run(won,true,120,5000)
+    assert slow==Records { best:120,wins:2,time:4633 } && c==0
+    let (both,d)=with_run(slow,true,121,4632)
+    assert both==Records { best:121,wins:3,time:4632 } && d==NEW_SCORE+NEW_TIME
+    // A game without points has no new best score at 0, and a number never outgrows the screen.
+    assert with_run(none,true,0,60).1==NEW_TIME
+    let (full,_)=with_run(Records { best:RECORD_MOST,wins:RECORD_MOST,time:1 },true,4000000000,0)
+    assert full==Records { best:RECORD_MOST,wins:RECORD_MOST,time:1 }
+}
+
+test "records are read as they were written and anything else is damaged" {
+    let r=Records { best:1240,wins:3,time:4590 }
+    let text=records_text(r)
+    assert text=="{\"best\":1240,\"wins\":3,\"bestTime\":4590}\n" && read_records(text)==.Some(r)
+    for bad in ["","null","[]","{","{\"best\":1}","{\"best\":-4,\"wins\":0,\"bestTime\":0}","{\"best\":1.5,\"wins\":0,\"bestTime\":0}",
+                "{\"best\":\"9\",\"wins\":0,\"bestTime\":0}","{\"best\":2000000001,\"wins\":0,\"bestTime\":0}",text[0..text.len()-3].clone()] {
+        std.r#test.assert_eq(bad,read_records(bad) is .None,true)
+    }
+}
+
+test "two windows keep the best of both" {
+    let a=Records { best:900,wins:2,time:700 }
+    assert best_of(a,Records { best:50,wins:5 })==Records { best:900,wins:5,time:700 }
+    assert best_of(Records { wins:1 },a)==a && best_of(a,Records { time:699 }).time==699
+}

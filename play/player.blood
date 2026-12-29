@@ -1,0 +1,294 @@
+namespace play
+
+// The player's movement: walking, dashing, jumping, standing on things and
+// pushing crates. Sticks arrive in world axes.
+priv const LEDGE_TICKS:u32 = 12
+priv const BUFFER_TICKS:u32 = 14
+
+priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut log:HitLog) -> i32 {
+    let landing=0i32
+    let me=s.player.to_u64()
+    let was_x=s.objects[me].x
+    let was_y=s.objects[me].y
+    let was_z=s.objects[me].z
+    if s.down_until>0 {
+        if s.tick>=s.down_until { respawn(mut s,near.land) }
+        return 0
+    }
+    let pressed=keys&(7^(s.buttons&7))
+    let control=s.settings[0]
+
+    // The stick, at most 1 long.
+    let mx=std.num.clamp(stick_x,-100,100).to_f64()/100.0
+    let mz=std.num.clamp(stick_z,-100,100).to_f64()/100.0
+    if control!=0 { mz=0.0 }
+    let long=distance(mx,mz)
+    if long>1.0 {
+        mx/=long
+        mz/=long
+        long=1.0
+    }
+    let walking=long>0.08
+    let dashing=s.tick<s.dash_until
+    if control==2 {
+        s.face_x=0.0
+        s.face_z= -1.0
+    } else if walking && !dashing {
+        s.face_x=mx/long
+        s.face_z=mz/long
+    }
+
+    // Dash. A press just before the cooldown ends still counts.
+    let wants=(pressed&DASH)!=0 || (s.settings[8]==BY_DASH && (pressed&ACTION)!=0)
+    if wants { s.dash_wait=s.tick+BUFFER_TICKS }
+    if s.dash_wait>s.tick && s.tick>=s.ready_dash && !dashing && s.settings[3]>0 && s.settings[4]>0 {
+        dashing=true
+        s.dash_wait=0
+        s.dash_from=s.tick
+        s.dash_until=s.tick+s.settings[4].to_u32()
+        s.ready_dash=s.tick+std.num.max(s.settings[5],s.settings[4]).to_u32()
+        if control==1 {
+            s.face_x=if s.face_x<0.0 { -1.0 } else { 1.0 }
+            s.face_z=0.0
+        }
+        emit_at(mut s,E_DASH,me)
+    }
+
+    // Speed changes evenly, so a stop is as predictable as a start. For a tenth
+    // of a second after a hit the knockback decides instead.
+    let top=tenths(s.settings[1])*(if s.haste>0 { 1.4 } else { 1.0 })
+    if dashing {
+        let fast=tenths(s.settings[3])
+        s.vel_x=if control==2 { mx*top } else { s.face_x*fast }
+        s.vel_z=s.face_z*fast
+    } else if s.flash[me]<=s.tick+18 || control==2 {
+        let want_x=mx*top
+        let want_z=if control==2 { -top } else { mz*top }
+        let ticks=larger(1.0,(100-s.settings[2]).to_f64()*0.6)
+        // A dash or knockback ends quickly even at a low walking speed.
+        let change=larger(top,distance(s.vel_x,s.vel_z)*0.7)/ticks*(if walking { 1.0 } else { 1.5 })
+        let dx=want_x-s.vel_x
+        let dz=want_z-s.vel_z
+        let d=distance(dx,dz)
+        if d<=change || d==0.0 {
+            s.vel_x=want_x
+            s.vel_z=want_z
+        } else {
+            s.vel_x+=dx/d*change
+            s.vel_z+=dz/d*change
+        }
+    }
+
+    // Jump, also just after leaving a ledge or just before landing.
+    let gravity=tenths(s.settings[7])
+    if (pressed&JUMP)!=0 && s.settings[6]>0 { s.jump_until=s.tick+BUFFER_TICKS }
+    if s.jump_until>s.tick && (s.grounded==1 || s.tick<s.ledge_until) {
+        s.vel_y=(2.0*gravity*tenths(s.settings[6])).sqrt()
+        s.grounded=0
+        s.support=0
+        s.ledge_until=0
+        s.jump_until=0
+        emit_at(mut s,E_JUMP,me)
+    }
+
+    let r=s.reach[me]
+    let tall=s.tall[me]
+    let x=was_x
+    let y=was_y
+    let z=was_z
+    if s.grounded==1 && s.support>0 && s.support!=LAND {
+        let k=(s.support-1).to_u64()
+        x+=s.step_x[k]
+        if control!=1 { z+=s.step_z[k] }
+    }
+    let (px,pz)=pushed_by_solids(s,near,x,y,z,r,tall)
+    x=px
+    if control!=1 { z=pz }
+    let dx=s.vel_x*DT
+    let dz=s.vel_z*DT
+    let parts=(distance(dx,dz)/(r*0.5)).to_i32()+1
+    for _ in 0i32..parts {
+        x+=dx/parts.to_f64()
+        z+=dz/parts.to_f64()
+        push_crates(mut s,near,x,y,z,r,tall)
+        if control==1 {
+            x=stop_on_line(s,near,x,z,r,y,tall,me)
+            continue
+        }
+        let (ax,az)=slide(s,near,x,z,r,y,tall,me)
+        x=ax
+        z=az
+    }
+
+    // Up and down. The parabola is exact, so `jump` is the real height.
+    let foot=r*0.6
+    if s.grounded==1 {
+        let (top_y,on)=floor_under(s,near,x,z,foot,y,me)
+        if top_y>=y-STEP_UP {
+            y=top_y
+            s.support=on
+        } else {
+            s.grounded=0
+            s.support=0
+            s.vel_y=0.0
+            s.ledge_until=s.tick+LEDGE_TICKS
+        }
+    } else {
+        let next=y+s.vel_y*DT-0.5*gravity*DT*DT
+        s.vel_y=larger(-40.0,s.vel_y-gravity*DT)
+        if s.vel_y>0.0 { next=under_ceiling(mut s,near,x,z,r*0.8,y,next,tall) }
+        let (top_y,on)=floor_under(s,near,x,z,foot,y,me)
+        if s.vel_y<=0.0 && next<=top_y {
+            next=top_y
+            if s.vel_y< -2.0 {
+                landing=(-s.vel_y*10.0).to_i32()
+                emit(mut s,E_LAND,s.objects[me].id,x,top_y,z)
+            }
+            s.vel_y=0.0
+            s.grounded=1
+            s.support=on
+        }
+        y=next
+    }
+    s.objects[me].x=x
+    s.objects[me].y=y
+    s.objects[me].z=z
+    s.step_x[me]=x-was_x
+    s.step_y[me]=y-was_y
+    s.step_z[me]=z-was_z
+    let turn_x=if control==2 { mx*0.5 } else { s.face_x }
+    s.objects[me].yaw=turn_toward(s.objects[me].yaw,atan2(turn_x,s.face_z),0.16)
+    if y< -8.0 { fell(mut s,near.land,HIT_FALL,mut log) }
+    else if s.no_ground==2 && s.grounded==1 && s.support==0 { fell(mut s,near.land,HIT_GROUND,mut log) }
+    landing
+}
+
+/// The slide control never leaves its line. A solid in the way stops the
+/// player where the line meets it, on the side they came from.
+priv fn stop_on_line(s:State,near:Solids,at_x:f64,z:f64,r:f64,y:f64,tall:f64,skip:u64) -> f64 {
+    let (x,_)=confine(s,at_x,z,r)
+    for _ in 0i32..4 {
+        let from=x
+        for n in 0u64..near.count {
+            let k=near.list[n].to_u64()
+            if k==skip || one_way(s,k) || !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+            x=stop_beside(block_of(s,k),x,z,r)
+        }
+        for b in blocks_in(near.land,x-r,z-r,x+r,z+r) {
+            if overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),b.y,b.tall) { x=stop_beside(b,x,z,r) }
+        }
+        let (bx,_)=confine(s,x,z,r)
+        x=bx
+        if x==from { break }
+    }
+    x
+}
+
+priv fn stop_beside(b:Block,x:f64,z:f64,r:f64) -> f64 {
+    let (_,_,depth)=way_out(b,x,z,r)
+    if depth<=0.000001 { return x }
+    let side=if x<b.x { -1.0 } else { 1.0 }
+    let far=b.x+side*(b.reach*1.5+r+0.1)
+    let t=sweep_past(b,far,z,x-far,0.0,r)
+    if t<=1.0 { far+t*(x-far) } else { x }
+}
+
+/// A solid that moved this tick takes the player along instead of passing
+/// through, however fast it is.
+priv fn pushed_by_solids(s:State,near:Solids,at_x:f64,y:f64,at_z:f64,r:f64,tall:f64) -> (f64,f64) {
+    let x=at_x
+    let z=at_z
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        let mx=s.step_x[k]
+        let mz=s.step_z[k]
+        if (mx==0.0 && mz==0.0) || s.support==k.to_u32()+1 || one_way(s,k) { continue }
+        if !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+        // Seen from the solid, the player moves the other way.
+        let t=sweep(s,k,x+mx,z+mz,-mx,-mz,r)
+        if t>0.0 && t<1.0 {
+            x+=mx*(1.0-t)
+            z+=mz*(1.0-t)
+        }
+    }
+    (x,z)
+}
+
+/// Stop a jump at the underside of a solid.
+priv fn under_ceiling(mut s:State,near:Solids,x:f64,z:f64,r:f64,y:f64,next:f64,tall:f64) -> f64 {
+    let out=next
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        let low=s.objects[k].y
+        if one_way(s,k) || y+tall>low+0.02 || out+tall<=low || !touches(s,k,x,z,r) { continue }
+        out=larger(y,low-tall)
+        s.vel_y=0.0
+    }
+    for b in blocks_in(near.land,x-r,z-r,x+r,z+r) {
+        if y+tall>b.y+0.02 || out+tall<=b.y || !stands_in(b,x,z,r) { continue }
+        out=larger(y,b.y-tall)
+        s.vel_y=0.0
+    }
+    out
+}
+
+/// Do two placed shapes overlap? Boxes are compared along their four axes.
+priv fn shapes_touch(a:Block,b:Block) -> bool {
+    if a.round { return stands_in(b,a.x,a.z,a.reach-0.03) }
+    if b.round { return stands_in(a,b.x,b.z,b.reach-0.03) }
+    let dx=b.x-a.x
+    let dz=b.z-a.z
+    for n in 0i32..4 {
+        let k=if n<2 { a } else { b }
+        let ax=if n%2==0 { k.cos } else { k.sin }
+        let az=if n%2==0 { -k.sin } else { k.cos }
+        let span=0.0f64
+        for m in 0i32..2 {
+            let q=if m==0 { a } else { b }
+            // A little play lets a crate pass a gap of its own width.
+            span+=(q.half_x-0.03)*(ax*q.cos-az*q.sin).abs()+(q.half_z-0.03)*(ax*q.sin+az*q.cos).abs()
+        }
+        if (dx*ax+dz*az).abs()>=span { return false }
+    }
+    true
+}
+
+/// Does a crate stand in scenery?
+priv fn wedged(land:Land,crate:Block) -> bool {
+    for b in blocks_in(land,crate.x-crate.reach,crate.z-crate.reach,crate.x+crate.reach,crate.z+crate.reach) {
+        if overlaps(crate.y+0.05,crate.tall-0.05,b.y,b.tall) && shapes_touch(crate,b) { return true }
+    }
+    false
+}
+
+priv fn push_crates(mut s:State,near:Solids,x:f64,y:f64,z:f64,r:f64,tall:f64) {
+    if s.grounded==0 { return }
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if s.role[k]!=CRATE || !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+        let crate=block_of(s,k)
+        let (nx,nz,depth)=way_out(crate,x,z,r)
+        if depth<=0.0 { continue }
+        // Push along the face, never across a corner.
+        let (lx,lz)=local(crate,-nx,-nz)
+        let (wx,wz)=if lx.abs()>lz.abs() { world(crate,if lx<0.0 { -1.0 } else { 1.0 },0.0) } else { world(crate,0.0,if lz<0.0 { -1.0 } else { 1.0 }) }
+        let from_x=s.objects[k].x
+        let from_z=s.objects[k].z
+        // Crates are heavy: they yield a part and hold the player back.
+        let far=smaller(depth,0.2)*0.6
+        s.objects[k].x=from_x+wx*far
+        s.objects[k].z=from_z+wz*far
+        let (bx,bz)=confine(s,s.objects[k].x,s.objects[k].z,smaller(s.half_x[k],s.half_z[k]))
+        let free=for m in 0u64..near.count {
+            let q=near.list[m].to_u64()
+            if q!=k && overlaps(s.objects[k].y+0.05,s.tall[k]-0.05,s.objects[q].y,s.tall[q]) && shapes_touch(block_of(s,k),block_of(s,q)) { break false }
+        } else { bx==s.objects[k].x && bz==s.objects[k].z }
+        if !free || wedged(near.land,block_of(s,k)) {
+            s.objects[k].x=from_x
+            s.objects[k].z=from_z
+        } else if s.tick>=s.push_tick {
+            s.push_tick=s.tick+36
+            emit_at(mut s,E_PUSH,k)
+        }
+    }
+}

@@ -1,0 +1,249 @@
+namespace parallax
+
+test "sound is stereo, reproducible and continuous across arbitrary buffer boundaries" {
+    let a=Sound {}
+    let b=Sound {}
+    let one=[0.0f32;512]
+    let half=[0.0f32;256]
+    let target=Levels { surf: 1.0, wind: 0.65 }
+    let difference=0.0f32
+    cue(mut a,2)
+    cue(mut b,2)
+    for _ in 0..80 {
+        synth(mut a,target,true,mut one)
+        for part in 0..2 {
+            synth(mut b,target,true,mut half)
+            let offset=if part==0 { 0u64 } else { 256u64 }
+            for i in 0u64..256u64 { assert one[offset+i]==half[i] }
+        }
+        for i in 0u64..256u64 { difference+=(one[2*i]-one[2*i+1]).abs() }
+    }
+    assert difference>5.0
+}
+
+test "sound sources stay below clipping and reject DC and broadband static" {
+    for target in [Levels { surf: 1.0 },Levels { motor: 0.9 },Levels { wind: 1.0 }] {
+        let mixer=Sound {}
+        let block=[0.0f32;512]
+        let energy=0.0f64
+        let delta=0.0f64
+        let previous=0.0f64
+        let bias=0.0f64
+        for _ in 0..700 {
+            synth(mut mixer,target,true,mut block)
+            for i in 0u64..256u64 {
+                let v=block[2*i].to_f64()
+                assert v.abs()<0.6
+                energy+=v*v
+                let step=v-previous
+                delta+=step*step
+                previous=v
+                bias+=v
+            }
+        }
+        let rms=(energy/(700.0*256.0)).sqrt()
+        assert rms>0.001 && rms<0.05 && delta<energy*0.04
+        assert (bias/(700.0*256.0)).abs()<0.0001
+        for _ in 0..18 { synth(mut mixer,target,false,mut block) }
+        for v in block { assert v.abs()<0.0001 }
+    }
+}
+
+test "sound steps follow real travel, excluding idle, muted and airborne movement" {
+    let j=start_journey(Options { scene: COAST, walk: true }, Vec.filled(2049*2049,5.0f32))
+    let m=Sound {}
+    let ambient=listen(mut m,j,true)
+    assert ambient.surf>0.8 && ambient.motor==0.0
+    for _ in 0..40 { let _=listen(mut m,j,true) }
+    assert m.active==0
+    for _ in 0..2 {
+        j.pilot.z-=1.0
+        let _=listen(mut m,j,true)
+    }
+    assert m.active>0 && m.right_foot
+    let block=[0.0f32;512]
+    for _ in 0..64 { synth(mut m,ambient,true,mut block) }
+    assert m.active==0
+    for _ in 0..2 {
+        j.pilot.z-=1.0
+        let _=listen(mut m,j,false)
+    }
+    surface.jump(mut j.pilot)
+    for _ in 0..2 {
+        j.pilot.z-=1.0
+        let _=listen(mut m,j,true)
+    }
+    assert m.active==0 && m.right_foot
+}
+
+test "sound game cues are distinct, bounded and retire into true silence" {
+    let previous=0.0f64
+    for event in 1i32..5i32 {
+        let m=Sound {}
+        let block=[0.0f32;512]
+        cue(mut m,0)
+        assert m.active==0
+        cue(mut m,event)
+        let energy=0.0f64
+        for _ in 0..320 {
+            synth(mut m,Levels {},true,mut block)
+            for v in block { energy+=(v*v).to_f64() }
+        }
+        assert energy>1.0 && (energy-previous).abs()>0.5
+        previous=energy
+        assert m.active==0
+        for v in block { assert v.abs()<0.000001 }
+    }
+    let mixer=Sound {}
+    for _ in 0..200 { cue(mut mixer,3) }
+    assert mixer.active==24
+    let block=[0.0f32;512]
+    for _ in 0..300 {
+        synth(mut mixer,Levels {},true,mut block)
+        for v in block { assert v.abs()<0.85 }
+    }
+    assert mixer.active==0
+}
+
+test "sound robot feet follow the escort clock and stop while waiting or out of earshot" {
+    let j=start_journey(Options { scene: COAST },Vec.filled(2049*2049,3.0f32))
+    j.rescue.active=true
+    let (x,z)=robot_position(j)
+    j.pilot.x=x+3.0
+    j.pilot.z=z
+    j.pilot.y=4.7
+    let m=Sound {}
+    let _=listen(mut m,j,true)
+    assert m.active>0
+    m.active=0
+    j.viewer.clock.ticks+=120
+    let _=listen(mut m,j,true)
+    assert m.active==0
+    j.rescue.stage=2
+    j.rescue.escort=0.33
+    let _=listen(mut m,j,true)
+    assert m.active>0
+    m.active=0
+    j.viewer.clock.ticks+=120
+    let _=listen(mut m,j,true)
+    assert m.active==0
+    j.pilot.x+=50.0
+    j.rescue.escort=0.67
+    let _=listen(mut m,j,true)
+    assert m.active==0
+}
+
+test "sound throws and fractures emit once per edge, muted input stays silent" {
+    let j=start_journey(Options { scene: COAST, walk: true },Vec.filled(2049*2049,5.0f32))
+    j.pilot.pitch= -0.68
+    let m=Sound {}
+    let _=listen(mut m,j,true)
+    assert m.active==0
+    surface.throw_crate(mut j.debris,j.pilot)
+    let _=listen(mut m,j,true)
+    assert m.active>0
+    m.active=0
+    surface.step_crates(mut j.debris,j.heights,0.25)
+    let _=listen(mut m,j,true)
+    assert surface.crate_breaks(j.debris)==1 && m.active>0
+    m.active=0
+    let _=listen(mut m,j,true)
+    assert m.active==0
+    surface.throw_crate(mut j.debris,j.pilot)
+    let _=listen(mut m,j,false)
+    surface.step_crates(mut j.debris,j.heights,0.25)
+    let _=listen(mut m,j,true)
+    assert m.active==0
+}
+
+test "sound ambience modulates surf and wind distinctly by active island biome" {
+    let flat=Vec.filled(2049*2049,5.0f32)
+    let aster=start_journey(Options { scene: COAST, island: surface.ASTER, walk: true },flat.clone())
+    let rime=start_journey(Options { scene: COAST, island: surface.RIME, walk: true },flat.clone())
+    let ember=start_journey(Options { scene: COAST, island: surface.EMBER, walk: true },flat.clone())
+    aster.pilot.y=12.0; rime.pilot.y=12.0; ember.pilot.y=12.0
+    let m0=Sound {}; let m1=Sound {}; let m2=Sound {}
+    let la=listen(mut m0,aster,true)
+    let lr=listen(mut m1,rime,true)
+    let le=listen(mut m2,ember,true)
+    assert la.surf>lr.surf && lr.surf>le.surf && le.surf>0.0f32
+    assert la.wind<lr.wind && lr.wind<le.wind
+    for lvl in [la,lr,le] {
+        let mixer=Sound {}
+        let block=[0.0f32;512]
+        let bias=0.0f64
+        for _ in 0..120 {
+            synth(mut mixer,lvl,true,mut block)
+            for v in block { assert v.abs()<0.6f32; bias+=v.to_f64() }
+        }
+        assert (bias/(120.0*512.0)).abs()<0.001
+    }
+    rime.effects_only=true
+    let quiet=listen(mut m1,rime,true)
+    assert quiet.surf==0.0f32 && quiet.wind==0.0f32 && quiet.motor==0.0f32
+}
+
+test "storm thunder follows the delayed simulation beat and never queues a paused strike" {
+    let j=start_journey(Options { scene:COAST },Vec.filled(2049*2049,5.0f32))
+    j.editor.project=true
+    j.weather=Weather { strength:1.0 }
+    let m=Sound {}
+    j.viewer.clock.ticks=479
+    let first=listen(mut m,j,true)
+    assert first.rain==1.0 && m.active==0
+    j.viewer.clock.ticks=480
+    let _=listen(mut m,j,true)
+    assert m.active==3
+    let _=listen(mut m,j,true)
+    assert m.active==3
+    j.viewer.clock.ticks=1920
+    let _=listen(mut m,j,false)
+    let _=listen(mut m,j,true)
+    assert m.active==3
+    j.viewer.clock.ticks=3360
+    j.weather.strength=0.0
+    let clear=listen(mut m,j,true)
+    assert clear.rain==0.0 && m.active==3
+}
+
+test "audio queue follows slow rendering without delaying a steady player" {
+    let q=AudioLead {}
+    let depth=0i32
+    let old=0i32
+    let dry=0i32
+    for tick in 0..1200 {
+        // Steady 60 Hz, progressively slower updates, then 60 Hz again.
+        let take:i32=if tick==0 { 0 } else if tick<40 || tick>160 { 400 }
+            else if tick<56 { 1280 } else if tick<72 { 1760 }
+            else if tick<88 { 2240 } else { 2700 }
+        if tick>0 { assert depth>=take }
+        depth-=take
+        if old<take { dry+=1 }
+        old=std.num.max(0,old-take)
+        while old<QUEUE_TARGET { old+=AUDIO_BLOCK }
+        let enough=lead_target(mut q,depth)
+        assert enough>=QUEUE_TARGET && enough<=QUEUE_CEILING
+        if tick<40 || tick>800 { assert enough==QUEUE_TARGET }
+        for _ in 0..QUEUE_BLOCKS {
+            if depth>=enough { break }
+            depth+=AUDIO_BLOCK
+        }
+        assert depth>=enough && depth<QUEUE_CEILING+AUDIO_BLOCK
+        q.last=depth
+    }
+    assert dry>60
+}
+
+test "empty startup, sudden stalls and failed audio remain bounded" {
+    let q=AudioLead {}
+    assert lead_target(mut q,0)==QUEUE_TARGET
+    q.last=QUEUE_TARGET
+    assert lead_target(mut q,0)==12*AUDIO_BLOCK
+    q.last=12*AUDIO_BLOCK
+    assert lead_target(mut q,0)==QUEUE_CEILING
+    for _ in 0..16 {
+        assert lead_target(mut q,0)==QUEUE_CEILING
+        assert lead_target(mut q,-1)==QUEUE_CEILING
+        assert lead_target(mut q,q.last)==QUEUE_CEILING
+    }
+}

@@ -1,0 +1,102 @@
+namespace parallax
+
+/// A single authored route. Orbit uses planet radii and a 48° camera while
+/// island space uses metres and a wider lens. Match their footprint when
+/// crossing from the distant surface to the local terrain grid.
+pub const DURATION: f64 = 7.0
+priv const METRES: f64 = 120000.0*0.4452286853/0.59
+
+@derive(Copy)
+pub struct Passage {
+    orbit: engine.Orbit = engine.Orbit { azimuth: -0.31, elevation: 0.14, distance: 3.17 }
+    elapsed: f64 = 7.0
+    direction: i32 = 0
+}
+
+priv fn ease(x: f64) -> f64 {
+    let u=std.num.clamp(x,0.0,1.0)
+    u*u*(3.0-2.0*u)
+}
+
+pub fn passage_position(path: Passage, at: surface.Pilot) -> surface.Pilot {
+    let p=at.clone()
+    if path.direction==0 { return p }
+    let u=path.elapsed/DURATION
+    let high=METRES*(path.orbit.distance-1.0)
+    let distance=high*(400.0/high).pow(ease(u))
+    let tilt=ease((u-0.60)/0.40)
+    let approach=ease((u-0.56)/0.39)
+    p.y=distance+(at.y-400.0)*ease((u-0.63)/0.37)
+    p.x=at.x*approach
+    p.z=at.z*approach
+    p.pitch= -std.f64.PI*0.5+(at.pitch+std.f64.PI*0.5)*tilt
+    p.yaw=at.yaw*tilt
+    p
+}
+
+pub fn island_weight(altitude: f64) -> f64 {
+    ease((8400.0-altitude)/3800.0)
+}
+
+pub fn descend(mut j: Journey) {
+    j.passage=Passage { orbit: j.viewer.camera, elapsed: 0.0, direction: 1 }
+    enter(mut j,COAST)
+}
+
+priv fn finish_passage(mut j: Journey) {
+    if j.passage.direction<0 {
+        enter(mut j,NERIS)
+        j.viewer.camera=j.passage.orbit
+    }
+    j.passage.direction=0
+}
+
+pub fn advance_passage(mut j: Journey, seconds: f64) {
+    if j.passage.direction==0 { return }
+    j.passage.elapsed=std.num.clamp(j.passage.elapsed+seconds*j.passage.direction.to_f64(),0.0,DURATION)
+    if (j.passage.elapsed>=DURATION && j.passage.direction>0) ||
+       (j.passage.elapsed<=0.0 && j.passage.direction<0) { finish_passage(mut j) }
+}
+
+pub fn watch_walker(mut j: Journey) {
+    let (x,z)=surface.walker_position(-183.0,1247.0,engine.seconds(j.viewer.clock))
+    j.pilot=surface.start(j.heights)
+    j.transit=surface.idle()
+    j.pilot.x=x+3.3
+    j.pilot.z=z+1.27
+    j.pilot.y=surface.height(j.heights,j.pilot.x,j.pilot.z)+1.95
+    j.pilot.yaw=std.f64.atan2(x-j.pilot.x,j.pilot.z-z)
+    j.pilot.pitch=std.f64.atan2(surface.height(j.heights,x,z)+0.9-j.pilot.y,3.54)
+    attach_props(mut j)
+}
+
+@derive(Copy)
+pub struct Landing {
+    open: bool = false
+    state: i32 = 0
+    x: i32 = 0
+    z: i32 = 0
+}
+
+// Map boundaries use the same 4,096 m square as the terrain sampler.
+pub fn pinpoint(mut j: Journey, u: f64, v: f64) {
+    if j.view!=NERIS || !j.landing.open || streaming(j) || !(u>=0.0 && u<=1.0 && v>=0.0 && v<=1.0) { return }
+    let x=(u*4096.0-2048.0).round()
+    let z=(v*4096.0-2048.0).round()
+    let ok=x.abs()<1969.0 && z.abs()<1969.0 && surface.height(j.heights,x,z)>0.8
+    j.landing=Landing { open: true, state: if ok { 2i32 } else { 3i32 }, x: x.to_i32(), z: z.to_i32() }
+}
+
+priv fn approach_pin(mut j: Journey) {
+    let x=j.landing.x.to_f64()
+    let z=j.landing.z.to_f64()
+    j.pilot=surface.start(j.heights)
+    j.pilot.x=x
+    j.pilot.z=z
+    j.pilot.y=surface.height(j.heights,x,z)+60.0
+    j.pilot.pitch= -0.72
+    j.pilot.yaw=std.f64.atan2(-218.0-x,z-1202.0)
+    j.transit=surface.idle()
+    attach_props(mut j)
+    j.landing=Landing {}
+}

@@ -1,0 +1,114 @@
+namespace parallax
+
+test "crossing previews align with all three full grids and the handover strips are open water" {
+    provide { std.tasks.PoolTasks } {
+        for id in surface.ASTER..=surface.EMBER {
+            let seed=island_seed(id)
+            let far=surface.preview(seed,id)
+            let h=surface.island_map(seed,id)
+            assert far.len()==surface.PREVIEW_SIDE*surface.PREVIEW_SIDE
+            for row in 0u64..surface.PREVIEW_SIDE {
+                for col in 0u64..surface.PREVIEW_SIDE {
+                    assert far[row*surface.PREVIEW_SIDE+col]==h[8*(row*surface.SIDE+col)]
+                }
+            }
+            for row in 0u64..surface.SIDE {
+                for k in 0u64..16u64 {
+                    assert h[row*surface.SIDE+k]<0.0
+                    assert h[(row+1)*surface.SIDE-1-k]<0.0
+                }
+            }
+        }
+    }
+}
+
+test "crossing waits for terrain, preserves overshoot and reuses the port on an immediate reversal" {
+    let j=start_journey(Options { scene: COAST,island: surface.RIME,traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,-42.0f32))
+    j.islands.previews.push(surface.index([]))
+    j.pilot.x=2047.0
+    j.pilot.y=29.0
+    j.pilot.z=300.0
+    j.pilot.yaw=std.f64.PI/2.0
+    j.editor.scene.items[0].yaw=85
+    let input=Vec.filled(8,0.0f32)
+    input[3]=1.0
+    update(mut j,250000000,input)
+    assert j.pilot.x==BORDER && crossed(j)==0 && approaching(j)==surface.EMBER
+    j.islands.stream.staging=Vec.filled(surface.SIDE*surface.SIDE,-77.0f32)
+    j.islands.stream.uploaded_rows=surface.SIDE
+    j.islands.stream.neighbor=surface.EMBER
+    j.islands.stream.ready=true
+    update(mut j,250000000,input)
+    let x=world_x(j)
+    let pitch=j.pilot.pitch
+    assert crossed(j)==1 && (x-BORDER-27.5).abs()<1e-6
+    rebase(mut j,1)
+    assert j.islands.stream.active==surface.EMBER && adjacent(j)==surface.RIME && !streaming(j)
+    assert j.heights[0]== -77.0f32 && j.pilot.x< -2020.0 && j.pilot.y==29.0
+    assert (world_x(j)-x).abs()<1e-7 && j.pilot.yaw==std.f64.PI/2.0 && j.pilot.pitch==pitch
+    assert airspace(j,1)==1970.0 && airspace(j,-1)>2048.0
+    assert j.editor.scene.items[0].yaw==0
+    input[3]= -1.0
+    update(mut j,200000000,input)
+    update(mut j,100000000,input)
+    assert crossed(j)== -1
+    rebase(mut j,-1)
+    assert j.islands.stream.active==surface.RIME && j.editor.scene.items[0].yaw==85
+    assert j.heights[0]== -42.0f32 && (world_x(j)-x+33.0).abs()<1e-6
+    assert command(mut j,'l') && j.landing.open && command(mut j,'1')
+    assert !j.islands.stream.ready && j.islands.stream.uploaded_rows==0 && streaming(j)
+}
+
+test "crossing demo flies the whole distance, then the player lands on the correct terrain" {
+    provide { std.tasks.PoolTasks } {
+        let .Some(o)=options(["--crossing","--autoplay","--traffic","0"]) else { assert false; return }
+        let j=start_journey(o,surface.island_map(island_seed(surface.RIME),surface.RIME))
+        j.islands.stream.staging=surface.island_map(island_seed(surface.EMBER),surface.EMBER)
+        j.islands.stream.uploaded_rows=surface.SIDE
+        j.islands.stream.bounds=surface.index(j.islands.stream.staging)
+        for id in surface.ASTER..=surface.EMBER {
+            j.islands.previews.push(surface.preview_index(surface.preview(island_seed(id),id)))
+        }
+        j.islands.stream.ready=true
+        j.islands.stream.neighbor=surface.EMBER
+        let distance=0.0
+        for i in 0u64..CROSSING_FRAMES {
+            let x=world_x(j)
+            let z=j.pilot.z
+            fly_strait(mut j,i)
+            let side=crossed(j)
+            if side!=0 {
+                let origin=world_x(j)
+                rebase(mut j,side)
+                assert (world_x(j)-origin).abs()<1e-7
+            }
+            let dx=world_x(j)-x
+            let dz=j.pilot.z-z
+            distance+=(dx*dx+dz*dz).sqrt()
+            assert surface.altitude(j.pilot,j.heights)>45.0
+            assert j.passage.direction==0 && !surface.grounded(j.pilot)
+        }
+        assert crossing_complete(j) && (distance-5060.0).abs()<0.01
+        assert command(mut j,13) && command(mut j,13)
+        assert surface.grounded(j.pilot) && surface.altitude(j.pilot,j.heights)<1e-6
+        assert surface.height(j.heights,j.pilot.x,j.pilot.z)>0.6
+    }
+}
+
+test "crossing flags and manual handover keep the flight separate from the missions" {
+    assert options(["--crossing","--game"]) is .None
+    assert options(["--crossing","--islands"]) is .None
+    assert options(["--crossing","--island","ember"]) is .None
+    assert options(["--crossing","--tour","--autoplay"]) is .None
+    assert options(["--crossing","--replay"]) is .Some
+    assert options(["--crossing","--ambience"]) is .Some
+    let j=start_journey(Options { scene: COAST,crossing: true,island: surface.RIME,traffic: 0 },[])
+    let demo=AutoPlay { active: true }
+    let input=Vec.filled(10,0.0f32)
+    assert drive(mut demo,mut j,100000000,input) && demo.frame==3
+    assert command(mut j,' ') && drive(mut demo,mut j,100000000,input) && demo.frame==3
+    assert command(mut j,' ')
+    input[4]=1.0
+    assert drive(mut demo,mut j,100000000,input)
+    assert !demo.active && demo.frame==3
+}

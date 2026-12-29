@@ -1,0 +1,60 @@
+namespace assets
+
+test "live chain corrections preserve segment lengths and can be resampled" {
+    let bytes=banner(banner_chain())
+    let r=live_rig(bytes.view_of(),2)?
+    assert live_ticks(r)==120 && live_joints(r)==2
+    assert live_influences(r,1)==2 && live_influences(r,77)==0
+    assert live_sample(mut r,60)
+    let before=r.world.clone()
+    let target=[0.75f64,1.25,0.25]
+    let ids=[0u64,1,3]
+    let reach=two_bone(joint_at(before[0]),joint_at(before[1]),joint_at(before[3]),target,[0.0,0.0,2.0]) ?? { assert false; return }
+    let copy=[0.0f32;24]
+    assert live_palette(r,mut copy)==24
+    assert live_chain(mut r,ids,reach,.None,0.0)
+    assert r.world==before
+    let mid=[0.0f32;24]
+    assert live_chain(mut r,ids,reach,.None,0.5) && live_palette(r,mut mid)==24
+    assert mid!=copy
+    assert near(rig_norm(rig_delta(joint_at(r.world[1]),joint_at(r.world[0]))),1.0)
+    assert near(rig_norm(rig_delta(joint_at(r.world[3]),joint_at(r.world[1]))),1.0)
+    assert live_sample(mut r,60)
+    assert live_chain(mut r,ids,reach,.None,1.0)
+    for k in 0u64..3 { assert near(r.world[3][12+k],target[k]) }
+    for k in 0u64..12 { assert near(r.world[3][k],before[3][k]) }
+    let after=[0.0f32;24]
+    assert live_palette(r,mut after)==24 && after!=mid && after!=copy
+    assert live_sample(mut r,60) && live_palette(r,mut after)==24 && after==copy
+}
+
+test "live rig rejects invalid edits without moving another joint or overwriting output" {
+    let twin=banner_chain().replace("{\"children\":[1]}","{\"name\":\"Bone\",\"children\":[1]}")
+        .replace("{\"translation\":[0,1,0],\"children\":[3]}","{\"name\":\"Bone\",\"translation\":[0,1,0],\"children\":[3]}")
+    let bytes=banner(twin)
+    assert (try live_rig(bytes.view_of()[0..9],0)) is .Err
+    assert (try live_rig(bytes.view_of(),99)) is .Err
+    let r=live_rig(bytes.view_of(),0)?
+    assert live_node(r,"Bone") is .None && live_node(r,"") is .None
+    assert live_matrix(r,4) is .None && live_rotation(r,4) is .None && live_local(r,4) is .None
+    let out=[9.0f32;23]
+    assert live_palette(r,mut out)==0 && out==[9.0f32;23]
+    let q=[0.0f64,0.0,0.0,1.0]
+    let at=[0.5f64,0.1,0.0]
+    assert live_root(mut r,0,at,q)
+    assert joint_at(r.world[0])==at
+    let before=r.world.clone()
+    let reach=Reach { bend:joint_at(before[1]),tip:joint_at(before[3]),residual:0.0 }
+    assert !live_sample(mut r,121) && live_tick(r)==0
+    assert !live_root(mut r,1,at,q) && !live_root(mut r,0,at,[0.0;4])
+    assert !live_root(mut r,0,[9000.0,0.0,0.0],q)
+    assert !live_chain(mut r,[0,1,3],reach,.None,-0.01) && !live_chain(mut r,[0,1,3],reach,.None,1.01)
+    assert !live_chain(mut r,[0,1,3],reach,.Some([0.0;4]),1.0)
+    assert !live_chain(mut r,[0,1,1],reach,.None,1.0) && !live_chain(mut r,[0,1,9],reach,.None,1.0)
+    assert !live_blend(mut r,3,[0.0;4],q,1.0) && !live_blend(mut r,3,q,q,1.1)
+    reach.tip[0]+=0.001
+    assert !live_chain(mut r,[0,1,3],reach,.None,1.0)
+    assert r.world==before
+    assert live_blend(mut r,3,q,[0.0,0.0,1.0,0.0],0.5)
+    assert r.world[3]!=before[3] && r.world[1]==before[1]
+}

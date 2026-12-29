@@ -1,0 +1,182 @@
+namespace parallax
+
+test "Studio dock records match the fixed C adapter sizes" {
+    assert std.mem.size_of<Docks>()==128 && std.mem.size_of<BrowserTray>()==32
+    assert std.mem.size_of<Widget>()==288 && std.mem.size_of<Painting>()==9228
+}
+
+test "Dock preferences survive narrow windows, cancelled drags and viewport expansion" {
+    let d=Docks {}
+    let raw=b"PANELS 1\n420 438 362\n"
+    dock_load(mut d,raw)
+    dock_layout(mut d,1280.0,760.0,0,0)
+    assert d.panel[0]==206.0 && d.panel[1]==424.0 && d.panel[2]==270.0 && d.w==1280.0 && d.h==674.0
+    assert dock_drag(mut d,2,858.0,200.0)==0 && dock_drag(mut d,4,1100.0,200.0)==0
+    assert d.preview==290 && d.panel[1]==424.0
+    let p=Painting {}
+    dock_dividers(d,1100.0,200.0,1,1,mut p)
+    assert p.count==10 && p.list[3].action==1001 && p.list[6].x==979.0
+    assert dock_drag(mut d,0,0.0,0.0)==0 && dock_drag(mut d,5,1000.0,200.0)==0
+    dock_layout(mut d,1920.0,1080.0,0,1)
+    assert d.w==1920.0 && d.y==56.0
+    dock_layout(mut d,1920.0,1080.0,0,0)
+    assert d.panel[0]==420.0 && d.panel[1]==438.0 && d.panel[2]==362.0
+    let out=[0u8;32]
+    assert dock_save(d,mut out)==21
+    for i in 0u64..21 { assert out[i]==raw[i] }
+    assert dock_drag(mut d,3,100.0,690.0)==0 && dock_drag(mut d,5,100.0,752.0)==1
+    assert d.preferred[2]==300 && d.split==0
+    dock_load(mut d,b"PANELS 1\n250 439 200\n")
+    assert d.preferred==[232,290,199]
+    dock_load(mut d,b"PANELS 1\n250 300 200!")
+    assert d.preferred==[232,290,199]
+}
+
+test "Browser dock emits keyboard and mouse actions only for available targets" {
+    let d=Docks {}
+    dock_layout(mut d,1600.0,900.0,0,0)
+    let p=Painting {}
+    dock_tabs(d,4,1,0,mut p)
+    assert p.count==11 && p.list[10].action==1025
+    dock_tabs(d,1,0,0,mut p)
+    assert p.count==9 && p.list[8].action==218
+    let b=BrowserTray { id:31,can_build:1,format:2 }
+    dock_browser(d,b,b"Game",b"Runner",b"",mut p)
+    assert p.count==11 && p.list[7].action==1015 && p.list[10].action==219
+    assert widget_text(p.list[2].text)=="#31   Runner" && widget_text(p.list[9].text)=="Folder   >"
+    b.external=1
+    dock_browser(d,b,b"Game",b"Runner",b"",mut p)
+    assert p.list[7].action==0 && p.list[10].action<0 && p.list[3].ink==WARNING
+    dock_profile(d,[0,1500,1501,0,123456,14000,0,0,0,0,0,0,0,0],mut p)
+    assert p.count==25 && p.list[7].w==p.list[6].w && widget_text(p.list[1].text)=="1.50 ms"
+    dock_profile(d,[0],mut p)
+    assert p.count==0
+}
+
+test "Changes tracks the right id after an insertion and only retains the newest 36 entries" {
+    let base=EditState { scene:Layout {}, exposure:0, sun:3, cover:8 }
+    base.scene.count=2
+    base.scene.items[0]=Placement { id:5,x:9,z:4 }
+    base.scene.items[1]=Placement { id:9 }
+    let next=base.clone()
+    next.scene.items[0]=Placement { id:10 }
+    next.scene.items[1]=base.scene.items[0]
+    next.scene.items[1].x=3
+    node_set(mut next.scene.items[1].name,"Bridge")
+    let log=ChangeLog {}
+    change_log(mut log,"harbor",base,next,true,[])
+    assert log.rows.len()==4
+    assert log.rows[0].id==10 && log.rows[0].detail.starts_with("Added")
+    assert log.rows[1].id==5 && log.rows[1].title=="#5   Bridge"
+    assert log.rows[1].detail=="Position X/Z   (9, 4)  to  (3, 4) m"
+    assert log.rows[2].detail=="Name   (unnamed)  to  Bridge"
+    assert log.rows[3].id==0 && log.rows[3].detail.starts_with("Removed")
+    for i in 1i32..42 {
+        log.first=3
+        change_log(mut log,"harbor",base,base,true,[i%24])
+        assert log.first==0 && log.rows.len()<=36
+    }
+    assert log.rows.len()==36 && log.rows[0].number==42 && log.rows[35].number==7
+    change_log(mut log,"ridge",base,next,false,[])
+    assert log.number==1 && log.rows.len()==1 && log.rows[0].id==0
+}
+
+test "Changes includes only available page actions and fits a small dock" {
+    let d=Docks {}
+    dock_layout(mut d,1280.0,720.0,0,0)
+    let p=Painting {}
+    dock_tabs(d,5,1,1,mut p)
+    assert p.count==13 && p.list[12].action==1031
+    assert p.list[12].x+p.list[12].w<d.shelf.x+d.shelf.w-242.0
+    let lines=[0u8;1536]
+    node_set(mut lines[0..256],"#41   Gate")
+    dock_changes(d,[0,4,2,2,1,41,0,4],lines,1,1,mut p)
+    assert p.count==17
+    assert widget_text(p.list[2].text)=="#41   Gate"
+    assert p.list[4].action==1034 && p.list[13].action==1036
+    assert p.list[15].action==0 && p.list[16].action==1032
+    dock_changes(d,[3,4,1,0,0,0,0,0],lines,1,1,mut p)
+    assert p.count==7 && p.list[5].action==1033 && p.list[6].action==0
+    dock_changes(d,[3,4,1,0,0,0,0,0],[],1,1,mut p)
+    assert p.count==0
+}
+
+test "change summaries identify behaviors, use game units, cap a large save and retire removed targets" {
+    let old=edit_state(game_fixture())
+    let a=old.clone()
+    let c=play.COLUMN_DEFAULT
+    c[0]=1
+    c[1]=play.PLAYER
+    a.scene.game.components.push(c)
+    let log=ChangeLog {}
+    change_log(mut log,"scene",old,a,true,[])
+    assert log.rows.len()==1 && log.rows[0].id==1 && log.rows[0].detail.contains("Player")
+    let b=a.clone()
+    b.scene.game.components[0][5]=45
+    b.scene.game.settings[17]=240
+    change_log(mut log,"scene",a,b,true,[])
+    assert log.rows.len()==3 && log.rows[0].detail.contains("4.5 m/s") && log.rows[1].detail.contains("24 s")
+    let empty=old.clone()
+    empty.scene.count=0
+    change_log(mut log,"scene",b,empty,true,[])
+    for row in log.rows { assert row.id==0 }
+    let many=empty.clone()
+    many.scene.count=128
+    for i in 0u64..128 { many.scene.items[i].id=i.to_i32()+1 }
+    change_log(mut log,"scene",empty,many,true,[])
+    assert log.overflow && log.rows.len()==36 && log.rows[35].title=="More changes"
+}
+
+test "Aperture palettes keep all resized hit targets inside the scene and leave the center free" {
+    let d=Docks {}
+    dock_layout(mut d,1440.0,864.0,0,0)
+    assert d.tree.x==22.0 && d.tree.y==78.0 && d.tree.h==394.0
+    assert d.inspector.x+d.inspector.w==1418.0 && d.shelf.w==814.0
+    assert d.shelf.y+d.shelf.h==815.0
+    assert dock_at(d,22.0,78.0)==1 && dock_at(d,21.0,78.0)==0
+    for width in [1280.0f32,1366.0f32,1440.0f32,1600.0f32,2560.0f32] {
+        for height in [760.0f32,844.0f32,864.0f32,900.0f32,1440.0f32] {
+            for prefs in [[206i32,290,188],[420i32,438,362],[232i32,290,199]] {
+                d.preferred=prefs
+                for mask in 0i32..8 {
+                    d.folded=mask
+                    dock_layout(mut d,width,height,0,0)
+                    assert d.x==0.0 && d.y==56.0 && d.w==width && d.h==height-86.0
+                    assert d.preferred==prefs && d.folded==mask
+                    let boxes=[d.tree,d.inspector,d.shelf,d.bar]
+                    for i in 0u64..4 {
+                        let b=boxes[i]
+                        assert b.x>=0.0 && b.x+b.w<=width && b.y>=d.y && b.y+b.h<=d.y+d.h
+                        assert dock_at(d,b.x+4.0,b.y+b.h-2.0)==i.to_i32()+1
+                        for j in 0u64..i {
+                            let c=boxes[j]
+                            assert b.x>=c.x+c.w || c.x>=b.x+b.w || b.y>=c.y+c.h || c.y>=b.y+b.h
+                        }
+                    }
+                    assert dock_at(d,width*0.5,d.y+d.h*0.5)==0
+                    assert (d.tree.h==46.0)==((mask&1)!=0) && (d.inspector.h==46.0)==((mask&2)!=0)
+                    assert (d.shelf.h==46.0)==((mask&4)!=0)
+                    dock_layout(mut d,width,height,0,1)
+                    assert dock_at(d,24.0,90.0)==0 && d.folded==mask
+                }
+            }
+        }
+    }
+}
+
+test "Aperture exposes deeper groups and more models on larger displays" {
+    let d=Docks {}
+    dock_layout(mut d,1600.0,1000.0,0,0)
+    assert (d.tree.h+58.0-293.0)/29.0>=14.0
+    let slots=Shelf {}
+    let previous_rows=0i32
+    let previous_fit=0i32
+    for size in [[1351.0f32,760.0],[1920.0f32,1080.0],[2560.0f32,1440.0],[3072.0f32,1728.0]] {
+        dock_layout(mut d,size[0],size[1],0,0)
+        shelf_layout(mut slots,d,24,-1,0,0,0,1,1,0)
+        let rows=((d.tree.h+58.0-293.0)/29.0).to_i32()
+        assert slots.fit>previous_fit && rows>previous_rows
+        previous_fit=slots.fit
+        previous_rows=rows
+    }
+}

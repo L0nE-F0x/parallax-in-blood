@@ -1,0 +1,90 @@
+namespace play
+
+// Sound files, section 15 of PLAY.md. The rules know only numbers: which music
+// was chosen, which loops run and where. Music and loops are kept in the state,
+// so a loaded game goes on with them. A sound that plays once is an event.
+// A word of `loops` is the sound, plus 256 times the place in the table + 1.
+pub const MOST_SOUNDS:i32 = 64
+pub const MOST_LOOPS:u64 = 8
+pub const PLAY_SOUND:i32 = 30
+pub const LOOP_SOUND:i32 = 31
+pub const STOP_SOUND:i32 = 32
+pub const SET_MUSIC:i32 = 33
+pub const E_SOUND_AT:u32 = 22
+pub const E_SOUND:u32 = 23
+pub const E_SOUND_END:u32 = 24
+
+// A tick holds 32 events. Many sounds at once must leave room for win and lose.
+priv const SOUND_EVENTS:u32 = 28
+
+priv fn tell(mut s:State,code:u32,number:i32,x:f64,y:f64,z:f64) {
+    if s.event_count<SOUND_EVENTS { emit(mut s,code,number.to_u32(),x,y,z) }
+}
+
+priv fn is_sound(n:i32) -> bool { within(n,1,MOST_SOUNDS) }
+
+/// Once, from where object k is or was last, or from everywhere.
+priv fn start_sound(mut s:State,number:i32,k:Option<u64>) {
+    if !is_sound(number) { return }
+    if k is .Some(i) {
+        let p=s.objects[i]
+        tell(mut s,E_SOUND_AT,number,p.x,p.y,p.z)
+    } else {
+        tell(mut s,E_SOUND,number,0.0,0.0,0.0)
+    }
+}
+
+/// Again and again, until it is stopped or its object is gone.
+priv fn start_loop(mut s:State,number:i32,k:Option<u64>) {
+    if !is_sound(number) { return }
+    let place=if k is .Some(i) { if !present(s,i) { return } ; i.to_u32()+1 } else { 0u32 }
+    let word=number.to_u32()+place*256
+    for w in s.loops { if w==word { return } }
+    for i in 0u64..MOST_LOOPS { if s.loops[i]==0 { s.loops[i]=word; return } }
+}
+
+/// Number 0 is every loop, and no object every place. The event ends effects and
+/// voices. It has no place, so it does not go out for everything at one place.
+priv fn stop_sound(mut s:State,number:i32,k:Option<u64>) {
+    if !within(number,0,MOST_SOUNDS) { return }
+    for i in 0u64..MOST_LOOPS {
+        let w=s.loops[i]
+        let here=if k is .Some(o) { w/256==o.to_u32()+1 } else { true }
+        if here && (number==0 || (w&255)==number.to_u32()) { s.loops[i]=0 }
+    }
+    if number>0 || k is .None { tell(mut s,E_SOUND_END,number,0.0,0.0,0.0) }
+}
+
+/// A sound, 0 for the setting `soundtrack` again, or -1 for silence.
+priv fn set_music(mut s:State,number:i32) { if within(number,-1,MOST_SOUNDS) { s.music=number } }
+
+/// A loop ends with its object, also when that comes back later. The objects
+/// of rules are placements, and no copy ever takes their place in the table.
+priv fn end_loops(mut s:State) {
+    for i in 0u64..MOST_LOOPS {
+        let place=s.loops[i]/256
+        if place>0 && !present(s,(place-1).to_u64()) { s.loops[i]=0 }
+    }
+}
+
+/// What should be heard now, for hosts: the music, then for each loop its sound
+/// and 1 + the place of its object in the table. 0 is none and everywhere.
+pub fn sounds(s:State) -> [i32;17] {
+    let out=[0i32;17]
+    out[0]=s.music
+    for i in 0u64..MOST_LOOPS {
+        out[1+i*2]=(s.loops[i]&255).to_i32()
+        out[2+i*2]=(s.loops[i]/256).to_i32()
+    }
+    out
+}
+
+/// Can a saved game hold these words?
+priv fn sound_heard(s:State) -> bool {
+    for i in 0u64..MOST_LOOPS {
+        let w=s.loops[i]
+        if w!=0 && (!is_sound((w&255).to_i32()) || w/256>s.base) { return false }
+        for k in 0u64..i { if w!=0 && s.loops[k]==w { return false } }
+    }
+    within(s.music,-1,MOST_SOUNDS)
+}

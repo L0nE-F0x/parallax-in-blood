@@ -1,0 +1,127 @@
+namespace runner
+
+// The ABI owns no pointers. A host provides one mutable State and two
+// immutable, tightly packed course tables. JS checks all strides at startup.
+priv const COIN: u32 = 1
+priv const MAGNET: u32 = 2
+priv const SHIELD: u32 = 3
+priv const DOUBLE: u32 = 4
+priv const TRAIN: u32 = 5
+priv const BARRIER: u32 = 6
+priv const GATE: u32 = 7
+priv const LEFT: u32 = 8
+priv const RIGHT: u32 = 9
+priv const JUMP: u32 = 10
+priv const SLIDE: u32 = 11
+priv const BLOCK: u32 = 12
+priv const CRASH: u32 = 13
+
+priv const DT: f64 = 1.0 / 120.0
+priv const FLIGHT: f64 = 0.82
+priv const DUCK: f64 = 0.76
+priv const TOP_SPEED: f64 = 36.0
+
+@repr(C) @derive(Copy)
+pub struct Mark {
+    lane: i32 = 0
+    kind: u32 = 0
+    source: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Pattern {
+    gap: f64 = 40.0
+    guide: u32 = 0
+    count: u32 = 0
+    marks: [Mark; 3] = [Mark {}; 3]
+}
+
+@repr(C) @derive(Copy)
+pub struct Section {
+    first: u32 = 0
+    count: u32 = 0
+    unlock: f64 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Entity {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    distance: f64 = 0.0
+    id: u32 = 0
+    kind: u32 = 0
+    source: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Row {
+    distance: f64 = 0.0
+    lane: i32 = 0
+    action: u32 = 0
+    section: u32 = 0
+    cleared: u32 = 0
+    // Retain the guide and mirror sign even after the pickup disappears.
+    source: u32 = 0
+    direction: i32 = 1
+}
+
+@repr(C) @derive(Copy)
+pub struct Signal {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    code: u32 = 0
+}
+
+// At most 128 m ahead + one 80 m row + 12 m behind. This covers
+// at most 56 coins at 4 m spacing, six rows and 18 authored objects.
+// Events drain after every input or step, which advances at most 30 ticks.
+@repr(C)
+pub struct State {
+    time: f64 = 0.0
+    distance: f64 = 0.0
+    speed: f64 = 15.0
+    pending: f64 = 0.0
+    x: f64 = 0.0
+    jump: f64 = 0.0
+    slide: f64 = 0.0
+    lean: f64 = 0.0
+    air: f64 = 0.0
+    duck: f64 = 0.0
+    buffer: f64 = 0.0
+    magnet: f64 = 0.0
+    shield: f64 = 0.0
+    double: f64 = 0.0
+    points: f64 = 0.0
+    score: f64 = 0.0
+    tick: u32 = 0
+    rng: u32 = 0
+    lane: i32 = 0
+    coins: u32 = 0
+    reason: u32 = 0
+    section: u32 = 0
+    direction: i32 = 1
+    index: u32 = 0
+    serial: u32 = 0
+    entity_count: u32 = 0
+    row_count: u32 = 0
+    signal_count: u32 = 0
+    entities: [Entity; 96] = [Entity {}; 96]
+    rows: [Row; 8] = [Row {}; 8]
+    signals: [Signal; 96] = [Signal {}; 96]
+}
+
+@export("px_stride")
+pub fn stride(kind: u32) -> u32 {
+    let size = match kind {
+        0 => std.mem.size_of<State>()
+        1 => std.mem.size_of<Section>()
+        2 => std.mem.size_of<Pattern>()
+        3 => std.mem.size_of<Entity>()
+        4 => std.mem.size_of<Row>()
+        5 => std.mem.size_of<Signal>()
+        _ => 0u64
+    }
+    size.to_u32()
+}

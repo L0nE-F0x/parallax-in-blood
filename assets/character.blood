@@ -1,0 +1,760 @@
+namespace assets
+
+// Skinned and node-animated GLB 2.0. browser/skin/character.js reads the same
+// files with the same rules and must give the same palettes.
+//
+// Every joint pose is sampled once here, into rows of affine matrices in the
+// model frame: Y up, base y=0, height 1, centred. Hosts only interpolate rows
+// and let the GPU move vertices.
+
+pub const LOOP: i32 = 0    // repeats in time
+pub const HOLD: i32 = 1    // plays once and keeps its last pose
+pub const ONCE: i32 = 2    // plays once, then returns to standing or walking
+pub const STRIDE: i32 = 3  // repeats over distance walked
+
+pub struct Motion {
+    pub first: u64 = 0     // Sample index in Skin.frames
+    pub steps: u64 = 1
+    pub ticks: u64 = 1     // 120 Hz
+    pub mode: i32 = LOOP
+    pub stride: f32 = 0.0  // Model heights per loop, for STRIDE
+    pub source: str = ""   // Clip name. Empty when the importer made the motion.
+}
+
+// Maps and factors of part 0 are those of the Model itself.
+pub struct Part {
+    pub first: u64 = 0
+    pub count: u64 = 0
+    pub albedo: Vec<u8> = []
+    pub normal: Vec<u8> = []
+    pub orm: Vec<u8> = []
+    pub emissive: Vec<u8> = []
+    pub factors: Vec<f32> = []
+    pub same: [i32;4] = [-1i32;4]  // Earlier part that already holds this map
+}
+
+pub struct Skin {
+    pub bind: Vec<f32> = []     // position, normal, uv in the file's units
+    pub binding: Vec<u8> = []   // 4 u8 joints, 4 u16 weights, 4 u16 linear RGBA
+    pub joints: u64 = 0
+    pub frames: Vec<f32> = []   // sample × joint × three rows of four
+    pub motions: Vec<Motion> = []
+    pub parts: Vec<Part> = []
+    pub clips: Vec<str> = []
+    pub shown: u64 = 8          // Clips the Studio preview cycles through
+}
+
+/// First sample, steps, ticks and mode of each take, and the strides.
+pub fn motion_table(skin: Skin) -> (Vec<i32>,Vec<f32>) {
+    let takes: Vec<i32> = []
+    let strides: Vec<f32> = []
+    for m in skin.motions {
+        for v in [m.first,m.steps,m.ticks] { takes.push(v.to_i32()) }
+        takes.push(m.mode)
+        strides.push(m.stride)
+    }
+    (move takes,move strides)
+}
+
+priv struct Unfit { why: str }
+
+priv const MAX_JOINTS: u64 = 256
+priv const MAX_LIMBS: u64 = 1024
+priv const MAX_CLIPS: u64 = 128
+priv const MAX_VERTICES: u64 = 262144
+priv const MAX_CORNERS: u64 = 1572864
+priv const MAX_FLOATS: u64 = 4194304
+priv const BINDING: u64 = 20
+
+@derive(Copy)
+priv struct Lane {
+    view: u64 = 0
+    at: u64 = 0
+    step: u64 = 0
+    count: u64 = 0
+    kind: u64 = 0
+    width: u64 = 0
+    lanes: u64 = 0
+    norm: bool = false
+    plain: bool = false
+}
+
+priv struct Limb {
+    parent: i64 = -2   // -1 root, -2 outside the scene
+    fixed: bool = false
+    unseen: bool = false        // a collision shape, see is_collision
+    matrix: [f64;16] = [0.0;16]
+    trs: [f64;10] = [0.0,0.0,0.0, 0.0,0.0,0.0,1.0, 1.0,1.0,1.0]
+    mesh: i64 = -1
+    skin: i64 = -1
+}
+
+priv struct Joint {
+    limb: u64
+    inverse: [f64;16]
+}
+
+priv struct Book {
+    views: Vec<Span> = []
+    lanes: Vec<Lane> = []
+    limbs: Vec<Limb> = []
+    order: Vec<u64> = []
+}
+
+priv struct Track {
+    limb: u64
+    path: u64            // 0 translation, 1 rotation, 2 scale
+    mode: u64            // 0 linear, 1 step, 2 cubic
+    times: Vec<f64>
+    values: Vec<f64>
+}
+
+priv struct Clip {
+    tracks: Vec<Track> = []
+    begin: f64 = 0.0
+    end: f64 = 0.0
+}
+
+// One material, without the base colour that moves into the vertices.
+priv struct Paint {
+    maps: [i64;4] = [-1;4]
+    factors: [f32;11] = [1.0,1.0,1.0,1.0, 0.7,0.0,1.0,0.0, 0.0,0.0,0.0]
+    tint: [f64;3] = [1.0,1.0,1.0]
+}
+
+priv fn json_list(doc: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    doc.get_field(key)?
+}
+
+priv fn read_book(doc: std.json.Cursor, limit: u64) -> Book fails { std.json.Bad, Unfit } {
+    let book=Book {}
+    if json_list(doc,"bufferViews")? is .Some(items) {
+        let list=items
+        while list.next_elem()? is .Some(v) {
+            if book.views.len()>=65536 { fail Unfit { why:"The GLB has more than 65536 buffer views." } }
+            let offset=v.u64_or("byteOffset",0)?
+            let size=v.field("byteLength")?.as_u64()?
+            let stride=v.u64_or("byteStride",0)?
+            if v.field("buffer")?.as_u64()?!=0 || size==0 || offset>limit || size>limit-offset || stride>252 ||
+                (v.get_field("extensions")? is .Some) { fail Unfit { why:"A buffer view is outside the file or compressed." } }
+            book.views.push(Span { offset,size,stride })
+        }
+    }
+    if json_list(doc,"accessors")? is .Some(items) {
+        let list=items
+        while list.next_elem()? is .Some(a) {
+            if book.lanes.len()>=65536 { fail Unfit { why:"The GLB has more than 65536 accessors." } }
+            let kind=a.field("componentType")?.as_u64()?
+            let shape=a.field("type")?.as_str()?
+            let lane=Lane {
+                count:a.field("count")?.as_u64()?,at:a.u64_or("byteOffset",0)?,kind,
+                width:if kind==5120 || kind==5121 { 1u64 } else if kind==5122 || kind==5123 { 2u64 } else { 4u64 },
+                lanes:match shape { "SCALAR" => 1u64, "VEC2" => 2u64, "VEC3" => 3u64, "VEC4" => 4u64, "MAT4" => 16u64, _ => 0u64 },
+                norm:a.bool_or("normalized",false)?
+            }
+            lane.plain=(a.get_field("sparse")? is .None) && (a.get_field("extensions")? is .None)
+            if a.get_field("bufferView")? is .Some(view) { lane.view=view.as_u64()? } else { lane.plain=false }
+            book.lanes.push(lane)
+        }
+    }
+    move book
+}
+
+// Every byte a later read touches is inside its buffer view.
+priv fn lane(book: Book, id: u64, lanes: u64, limit: u64) -> Lane fails { Unfit } {
+    if id>=book.lanes.len() { fail Unfit { why:"An accessor index is out of range." } }
+    let a=book.lanes[id]
+    if !a.plain { fail Unfit { why:"Sparse or compressed accessors are not supported. Run tools/prepare_glb.py on the file." } }
+    if a.lanes!=lanes || a.count==0 || a.count>limit || a.view>=book.views.len() { fail Unfit { why:"An accessor has the wrong type or too many elements." } }
+    if !(a.kind==5120 || a.kind==5121 || a.kind==5122 || a.kind==5123 || a.kind==5125 || a.kind==5126) { fail Unfit { why:"An accessor has an unknown component type." } }
+    let view=book.views[a.view]
+    let size=a.width*lanes
+    a.step=if view.stride==0 { size } else { view.stride }
+    if a.step<size || a.at>view.size || a.at%a.width!=0 || view.offset%a.width!=0 ||
+        (a.count-1)*a.step+size>view.size-a.at { fail Unfit { why:"An accessor reads outside its buffer view." } }
+    a.at+=view.offset
+    a
+}
+
+priv fn component(bin: [u8], a: Lane, i: u64, k: u64) -> f64 {
+    let at=a.at+i*a.step+k*a.width
+    match a.kind {
+        5126 => std.f32.from_bits(std.bytes.load_u32_le(bin,at)).to_f64()
+        5121 => { let v=bin[at].to_f64(); if a.norm { v/255.0 } else { v } }
+        5123 => { let v=std.bytes.load_u16_le(bin,at).to_f64(); if a.norm { v/65535.0 } else { v } }
+        5120 => { let v=bin[at].to_f64(); let s=if v>127.0 { v-256.0 } else { v }; if a.norm { std.num.max(s/127.0,-1.0) } else { s } }
+        5122 => { let s=std.bytes.load_i16_le(bin,at).to_f64(); if a.norm { std.num.max(s/32767.0,-1.0) } else { s } }
+        _ => std.bytes.load_u32_le(bin,at).to_f64()
+    }
+}
+
+priv fn floats(bin: [u8], book: Book, id: u64, lanes: u64, limit: u64) -> Vec<f64> fails { Unfit } {
+    let a=lane(book,id,lanes,limit)?
+    if a.kind!=5126 && !a.norm { fail Unfit { why:"Expected float or normalized integer values." } }
+    let out: Vec<f64> = Vec.with_capacity(a.count*lanes)
+    for i in 0u64..a.count {
+        for k in 0u64..lanes {
+            let v=component(bin,a,i,k)
+            if !v.is_finite() || v.abs()>1e8 { fail Unfit { why:"The GLB contains a number that is not finite or is too large." } }
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn read_limbs(doc: std.json.Cursor, mut book: Book) fails { std.json.Bad, Unfit, Invalid } {
+    let kids: Vec<Vec<u64>> = []
+    let list=doc.field("nodes")?
+    while list.next_elem()? is .Some(node) {
+        if book.limbs.len()>=MAX_LIMBS { fail Unfit { why:"The GLB has more than 1024 nodes." } }
+        let limb=Limb {}
+        if node.get_field("matrix")? is .Some { limb.fixed=true; limb.matrix=local_matrix(node)? }
+        else {
+            let _=local_matrix(node)?
+            for (key,at,n) in [("translation",0u64,3u64),("rotation",3u64,4u64),("scale",7u64,3u64)] {
+                if node.get_field(key)? is .Some(v) {
+                    let x=numbers(v,n)?
+                    for k in 0u64..n { limb.trs[at+k]=x[k] }
+                }
+            }
+        }
+        limb.unseen=is_collision(node)?
+        if node.get_field("mesh")? is .Some(m) { limb.mesh=std.num.min(m.as_u64()?,1000000u64).to_i64() }
+        if node.get_field("skin")? is .Some(s) { limb.skin=std.num.min(s.as_u64()?,1000000u64).to_i64() }
+        kids.push(if node.get_field("children")? is .Some(ch) { u64_list(ch,MAX_LIMBS)? } else { [] })
+        book.limbs.push(limb)
+    }
+    let scene=doc.field("scenes")?.index(doc.u64_or("scene",0)?)?
+    let roots=u64_list(scene.field("nodes")?,MAX_LIMBS)?
+    let stack: Vec<(u64,i64)> = []
+    for i in 0u64..roots.len() { stack.push((roots[roots.len()-1-i],-1)) }
+    while !stack.is_empty() {
+        let (id,parent)=stack.pop() ?? break
+        if id>=book.limbs.len() || book.limbs[id].parent!=-2 { fail Unfit { why:"The node tree has a cycle, a node with two parents or a missing node." } }
+        book.limbs[id].parent=parent
+        if parent>=0 && book.limbs[parent.to_u64()].unseen { book.limbs[id].unseen=true }
+        if book.limbs[id].unseen { book.limbs[id].mesh= -1 }
+        book.order.push(id)
+        for i in 0u64..kids[id].len() { stack.push((kids[id][kids[id].len()-1-i],id.to_i64())) }
+    }
+}
+
+// Shortest arc. Falls back to a normalized blend for nearly equal keys.
+priv fn slerp(a: [f64;4], b: [f64;4], t: f64) -> [f64;4] {
+    let dot=a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
+    let sign=if dot<0.0 { -1.0f64 } else { 1.0f64 }
+    dot*=sign
+    let u=1.0-t
+    let v=t
+    if dot<0.9995 {
+        let theta=dot.acos()
+        let inv=1.0/theta.sin()
+        u=(u*theta).sin()*inv
+        v=(v*theta).sin()*inv
+    }
+    unit4([u*a[0]+v*sign*b[0],u*a[1]+v*sign*b[1],u*a[2]+v*sign*b[2],u*a[3]+v*sign*b[3]])
+}
+
+priv fn unit4(q: [f64;4]) -> [f64;4] {
+    let len=(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]).sqrt()
+    if len<1e-9 { return [0.0,0.0,0.0,1.0] }
+    [q[0]/len,q[1]/len,q[2]/len,q[3]/len]
+}
+
+priv fn sample_track(track: Track, t: f64, mut out: [f64;10]) {
+    let n=track.times.len()
+    let lo=0u64
+    let hi=n
+    while lo+1<hi {
+        let mid=(lo+hi)/2
+        if track.times[mid]<=t { lo=mid } else { hi=mid }
+    }
+    let lanes=if track.path==1 { 4u64 } else { 3u64 }
+    let at=if track.path==0 { 0u64 } else if track.path==1 { 3u64 } else { 7u64 }
+    let cubic=track.mode==2
+    // A cubic key stores its in-tangent, value and out-tangent.
+    let value=if cubic { lanes } else { 0u64 }
+    let size=if cubic { lanes*3 } else { lanes }
+    if track.mode==1 || t<=track.times[0] || lo+1==n {
+        for k in 0u64..lanes { out[at+k]=track.values[lo*size+value+k] }
+        return
+    }
+    let span=track.times[lo+1]-track.times[lo]
+    let u=(t-track.times[lo])/span
+    let a=lo*size+value
+    let b=(lo+1)*size+value
+    if cubic {
+        let u2=u*u
+        let u3=u2*u
+        for k in 0u64..lanes {
+            out[at+k]=(2.0*u3-3.0*u2+1.0)*track.values[a+k]+(u3-2.0*u2+u)*span*track.values[a+lanes+k]+
+                (3.0*u2-2.0*u3)*track.values[b+k]+(u3-u2)*span*track.values[b-lanes+k]
+        }
+        if lanes==4 {
+            let q=unit4([out[3],out[4],out[5],out[6]])
+            for k in 0u64..4 { out[3+k]=q[k] }
+        }
+    } else if lanes==4 {
+        let q=slerp([track.values[a],track.values[a+1],track.values[a+2],track.values[a+3]],
+                    [track.values[b],track.values[b+1],track.values[b+2],track.values[b+3]],u)
+        for k in 0u64..4 { out[3+k]=q[k] }
+    } else { for k in 0u64..3 { out[at+k]=track.values[a+k]+(track.values[b+k]-track.values[a+k])*u } }
+}
+
+priv fn trs_matrix(p: [f64;10]) -> [f64;16] {
+    let x=p[3]
+    let y=p[4]
+    let z=p[5]
+    let w=p[6]
+    let k=2.0/(x*x+y*y+z*z+w*w)
+    [
+        p[7]*(1.0-k*(y*y+z*z)),p[7]*k*(x*y+w*z),p[7]*k*(x*z-w*y),0.0,
+        p[8]*k*(x*y-w*z),p[8]*(1.0-k*(x*x+z*z)),p[8]*k*(y*z+w*x),0.0,
+        p[9]*k*(x*z+w*y),p[9]*k*(y*z-w*x),p[9]*(1.0-k*(x*x+y*y)),0.0,
+        p[0],p[1],p[2],1.0
+    ]
+}
+
+priv fn sample_nodes(book: Book, clip: Option<view Clip>, t: f64, mut world: Vec<[f64;16]>) -> Vec<[f64;10]> fails { Invalid } {
+    let trs: Vec<[f64;10]> = Vec.with_capacity(book.limbs.len())
+    for limb in book.limbs { trs.push(limb.trs) }
+    if clip is .Some(c) { for track in c.tracks { sample_track(track,t,mut trs[track.limb]) } }
+    for id in book.order {
+        let limb=book.limbs[id]
+        let local=if limb.fixed { limb.matrix } else { trs_matrix(trs[id]) }
+        // A root bypasses mul4, including its finiteness check. In
+        // particular a damaged STEP key may be a zero quaternion.
+        if limb.parent<0 { for v in local { if !v.is_finite() { fail Invalid {} } } }
+        world[id]=if limb.parent<0 { local } else { mul4(world[limb.parent.to_u64()],local)? }
+    }
+    move trs
+}
+
+// Joint matrices in the file's space at one instant. No clip gives the rest pose.
+priv fn pose_joints(book: Book, joints: Vec<Joint>, clip: Option<view Clip>, t: f64, mut world: Vec<[f64;16]>, mut out: Vec<[f64;16]>) fails { Invalid } {
+    let _=sample_nodes(book,clip,t,mut world)?
+    for j in 0u64..joints.len() { out[j]=mul4(world[joints[j].limb],joints[j].inverse)? }
+}
+
+priv fn read_clip(bin: [u8], book: Book, anim: std.json.Cursor) -> Clip fails { std.json.Bad, Unfit } {
+    let inputs: Vec<[u64;3]> = []
+    let samplers=anim.field("samplers")?
+    while samplers.next_elem()? is .Some(s) {
+        if inputs.len()>=MAX_LIMBS*3 { fail Unfit { why:"A clip has too many samplers." } }
+        let mode=match s.str_or("interpolation","LINEAR")? {
+            "LINEAR" => 0u64
+            "STEP" => 1u64
+            "CUBICSPLINE" => 2u64
+            _ => fail Unfit { why:"A clip uses an unknown interpolation." }
+        }
+        inputs.push([s.field("input")?.as_u64()?,s.field("output")?.as_u64()?,mode])
+    }
+    let clip=Clip { begin:1e20 }
+    let channels=anim.field("channels")?
+    let keys=0u64
+    while channels.next_elem()? is .Some(ch) {
+        let target=ch.field("target")?
+        let path=match target.field("path")?.as_str()? {
+            "translation" => 0u64
+            "rotation" => 1u64
+            "scale" => 2u64
+            _ => continue // Morph weights have no mesh to act on here.
+        }
+        let limb=if target.get_field("node")? is .Some(node) { node.as_u64()? } else { continue }
+        let at=ch.field("sampler")?.as_u64()?
+        if at>=inputs.len() || limb>=book.limbs.len() { fail Unfit { why:"A clip refers to a missing sampler or node." } }
+        if book.limbs[limb].fixed { fail Unfit { why:"A clip animates a node that has a matrix. Export it with translation, rotation and scale." } }
+        for other in clip.tracks { if other.limb==limb && other.path==path { fail Unfit { why:"A clip animates the same node twice." } } }
+        let input=inputs[at]
+        let times=floats(bin,book,input[0],1,65536)?
+        let lanes=if path==1 { 4u64 } else { 3u64 }
+        let need=times.len()*(if input[2]==2 { 3u64 } else { 1u64 })
+        let values=floats(bin,book,input[1],lanes,need)?
+        keys+=need
+        if values.len()!=need*lanes || keys>2000000 { fail Unfit { why:"A clip has mismatched keys or more than two million of them." } }
+        for i in 0u64..times.len() {
+            if times[i]<0.0 || times[i]>3600.0 || (i>0 && times[i]<=times[i-1]) { fail Unfit { why:"Clip key times must increase from zero." } }
+        }
+        clip.begin=std.num.min(clip.begin,times[0])
+        clip.end=std.num.max(clip.end,times[times.len()-1])
+        clip.tracks.push(Track { limb,path,mode:input[2],times:move times,values:move values })
+    }
+    if clip.tracks.is_empty() { clip.begin=0.0 }
+    move clip
+}
+
+priv struct Flesh {
+    bind: Vec<f32> = []
+    binding: Vec<u8> = []
+    paints: Vec<Paint> = []
+    corners: Vec<Vec<u32>> = []
+    joints: Vec<Joint> = []
+    // Vertex and triangle ranges, kept to fix the winding of mirrored parts.
+    runs: Vec<[u64;4]> = []
+    count: u64 = 0
+    total: u64 = 0
+}
+
+priv fn joint_index(mut flesh: Flesh, limb: u64, inverse: [f64;16]) -> u64 fails { Unfit } {
+    for i in 0u64..flesh.joints.len() {
+        if flesh.joints[i].limb!=limb { continue }
+        let same=for k in 0u64..16 { if flesh.joints[i].inverse[k]!=inverse[k] { break false } } else { true }
+        if same { return i }
+    }
+    if flesh.joints.len()>=MAX_JOINTS { fail Unfit { why:"The character moves with more than 256 joints. Export deform bones only." } }
+    flesh.joints.push(Joint { limb,inverse })
+    flesh.joints.len()-1
+}
+
+priv fn paint_map(doc: std.json.Cursor, info: Option<std.json.Cursor>) -> i64 fails { std.json.Bad, Unfit } {
+    let tex=info ?? return -1
+    let coord=tex.u64_or("texCoord",0)?
+    if tex.get_field("extensions")? is .Some(ext) {
+        if ext.get_field("KHR_texture_transform")? is .Some(move_uv) {
+            coord=move_uv.u64_or("texCoord",coord)?
+            fail Unfit { why:"A material moves its texture with KHR_texture_transform. Bake the UVs before exporting." }
+        }
+    }
+    if coord!=0 { fail Unfit { why:"Textures must use the first UV set." } }
+    let entry=doc.field("textures")?.index(tex.field("index")?.as_u64()?)?
+    let source=entry.get_field("source")? ?? fail Unfit { why:"A texture has no PNG or JPEG image." }
+    std.num.min(source.as_u64()?,1000000u64).to_i64()
+}
+
+priv fn factor(c: std.json.Cursor, key: str, fallback: f64, high: f64) -> f32 fails { std.json.Bad, Unfit } {
+    let v=c.f64_or(key,fallback)?
+    if !v.is_finite() || v< -high || v>high || (high==1.0 && v<0.0) { fail Unfit { why:"A material factor is out of range." } }
+    v.to_f32()
+}
+
+// Optional material extensions refine a look the core material already gives.
+priv fn read_paint(doc: std.json.Cursor, id: u64) -> Paint fails { std.json.Bad, Unfit, Invalid } {
+    let mat=doc.field("materials")?.index(id)?
+    let paint=Paint {}
+    if mat.get_field("pbrMetallicRoughness")? is .Some(pbr) {
+        paint.maps[0]=paint_map(doc,pbr.get_field("baseColorTexture")?)?
+        paint.maps[2]=paint_map(doc,pbr.get_field("metallicRoughnessTexture")?)?
+        if pbr.get_field("baseColorFactor")? is .Some(value) {
+            let rgba=numbers(value,4)?
+            for k in 0u64..4 { if rgba[k]<0.0 || rgba[k]>1.0 { fail Unfit { why:"A material factor is out of range." } } }
+            paint.tint=[rgba[0],rgba[1],rgba[2]]
+            paint.factors[3]=rgba[3].to_f32()
+        }
+        let mapped=paint.maps[2]>=0
+        paint.factors[4]=factor(pbr,"roughnessFactor",if mapped { 1.0 } else { 0.7 },1.0)?
+        paint.factors[5]=factor(pbr,"metallicFactor",if mapped { 1.0 } else { 0.0 },1.0)?
+    }
+    if mat.get_field("normalTexture")? is .Some(tex) {
+        paint.maps[1]=paint_map(doc,.Some(tex))?
+        paint.factors[6]=factor(tex,"scale",1.0,1e8)?
+    }
+    if mat.get_field("occlusionTexture")? is .Some(tex) {
+        // One sampler serves occlusion, roughness and metal. A separate
+        // occlusion image only darkens creases, so go without it.
+        if paint.maps[2]>=0 && paint_map(doc,.Some(tex))?==paint.maps[2] { paint.factors[7]=factor(tex,"strength",1.0,1.0)? }
+    }
+    if mat.get_field("emissiveFactor")? is .Some(value) {
+        let rgb=numbers(value,3)?
+        for k in 0u64..3 { paint.factors[8+k]=std.num.clamp(rgb[k],0.0,1.0).to_f32() }
+    }
+    if mat.get_field("emissiveTexture")? is .Some(tex) { paint.maps[3]=paint_map(doc,.Some(tex))? }
+    paint
+}
+
+priv fn paint_slot(mut flesh: Flesh, move paint: Paint) -> u64 fails { Unfit } {
+    for i in 0u64..flesh.paints.len() {
+        let p=flesh.paints[i]
+        let same=for k in 0u64..11 { if p.factors[k]!=paint.factors[k] { break false } } else { true }
+        if same && p.maps[0]==paint.maps[0] && p.maps[1]==paint.maps[1] && p.maps[2]==paint.maps[2] && p.maps[3]==paint.maps[3] { return i }
+    }
+    if flesh.paints.len()>=16 { fail Unfit { why:"The character needs more than 16 different materials. Share textures or surface values." } }
+    flesh.paints.push(move paint)
+    flesh.corners.push([])
+    flesh.paints.len()-1
+}
+
+priv fn push_unit(mut out: Vec<u8>, x: f64) { out.push_u16_le((std.num.clamp(x,0.0,1.0)*65535.0).round().to_u16()) }
+
+priv fn read_part(doc: std.json.Cursor, bin: [u8], book: Book, part: std.json.Cursor, limb: u64, bones: Vec<Joint>, mut flesh: Flesh) fails { std.json.Bad, Unfit, Invalid } {
+    if part.u64_or("mode",4)?!=4 { fail Unfit { why:"Only triangle meshes are supported." } }
+    if part.get_field("targets")? is .Some { fail Unfit { why:"Morph targets (shape keys) are not supported. Apply or remove them before exporting." } }
+    if part.get_field("extensions")? is .Some { fail Unfit { why:"A mesh is compressed. Run tools/prepare_glb.py on the file." } }
+    let attrs=part.field("attributes")?
+    let position=floats(bin,book,attrs.field("POSITION")?.as_u64()?,3,MAX_VERTICES)?
+    let n=position.len()/3
+    if flesh.count+n>MAX_VERTICES { fail Unfit { why:"The character has more than 262144 vertices. Reduce it first." } }
+    let corners: Vec<u32> = []
+    if part.get_field("indices")? is .Some(id) {
+        let a=lane(book,id.as_u64()?,1,MAX_CORNERS)?
+        if a.kind==5126 || a.norm { fail Unfit { why:"Triangle indices must be plain integers." } }
+        corners.reserve(a.count)
+        for i in 0u64..a.count {
+            let v=component(bin,a,i,0).to_u64()
+            if v>=n { fail Unfit { why:"A triangle uses a missing vertex." } }
+            corners.push(v.to_u32())
+        }
+    } else { for i in 0u64..n { corners.push(i.to_u32()) } }
+    if corners.is_empty() || corners.len()%3!=0 || flesh.total+corners.len()>MAX_CORNERS { fail Unfit { why:"The character has incomplete triangles or more than 524288 of them." } }
+    let normal=if attrs.get_field("NORMAL")? is .Some(id) { floats(bin,book,id.as_u64()?,3,n)? } else { smooth_normals(position,corners) }
+    let uv: Vec<f64> = if attrs.get_field("TEXCOORD_0")? is .Some(id) { floats(bin,book,id.as_u64()?,2,n)? } else { Vec.filled(n*2,0.0) }
+    let paint=if part.get_field("material")? is .Some(id) { read_paint(doc,id.as_u64()?)? } else { Paint {} }
+    let ink: Vec<f64> = []
+    let ink_lanes=0u64
+    if attrs.get_field("COLOR_0")? is .Some(id) {
+        let at=id.as_u64()?
+        if at>=book.lanes.len() { fail Unfit { why:"An accessor index is out of range." } }
+        ink_lanes=if book.lanes[at].lanes==4 { 4u64 } else { 3u64 }
+        ink=floats(bin,book,at,ink_lanes,n)?
+    }
+    if normal.len()!=n*3 || uv.len()!=n*2 || ink.len()!=n*ink_lanes { fail Unfit { why:"Vertex attributes have different lengths." } }
+    // Up to eight influences. The strongest four move the vertex.
+    let sets: Vec<(Lane,Lane)> = []
+    if !bones.is_empty() {
+        for (a,b) in [("JOINTS_0","WEIGHTS_0"),("JOINTS_1","WEIGHTS_1")] {
+            let joints=attrs.get_field(a)? ?? continue
+            let weights=attrs.get_field(b)? ?? fail Unfit { why:"A mesh has joints without weights." }
+            let ids=lane(book,joints.as_u64()?,4,n)?
+            let share=lane(book,weights.as_u64()?,4,n)?
+            if (ids.kind!=5121 && ids.kind!=5123) || ids.norm || (share.kind!=5126 && !(share.norm && (share.kind==5121 || share.kind==5123))) ||
+                ids.count!=n || share.count!=n { fail Unfit { why:"Joints must be u8 or u16, and weights float or normalized u8 or u16." } }
+            sets.push((ids,share))
+        }
+        if sets.is_empty() { fail Unfit { why:"A skinned mesh has no JOINTS_0 and WEIGHTS_0." } }
+    }
+    let map: Vec<i64> = Vec.filled(bones.len(),-1)
+    let rigid=if bones.is_empty() { joint_index(mut flesh,limb,identity4())? } else { 0u64 }
+    flesh.bind.reserve(n*8)
+    flesh.binding.reserve(n*BINDING)
+    for i in 0u64..n {
+        let len=(normal[i*3]*normal[i*3]+normal[i*3+1]*normal[i*3+1]+normal[i*3+2]*normal[i*3+2]).sqrt()
+        for k in 0u64..3 { flesh.bind.push(position[i*3+k].to_f32()) }
+        for k in 0u64..3 { flesh.bind.push(if len<1e-9 { if k==1 { 1.0f32 } else { 0.0f32 } } else { (normal[i*3+k]/len).to_f32() }) }
+        for k in 0u64..2 { flesh.bind.push(uv[i*2+k].to_f32()) }
+        let ids=[0u64;4]
+        let shares=[0.0f64;4]
+        if sets.is_empty() { ids[0]=rigid; shares[0]=1.0 }
+        for (joints,weights) in sets {
+            for k in 0u64..4 {
+                let w=component(bin,weights,i,k)
+                if w==0.0 { continue }
+                let j=component(bin,joints,i,k).to_u64()
+                if !w.is_finite() || w<0.0 || w>1.01 || j>=bones.len() { fail Unfit { why:"A vertex has an invalid joint or weight." } }
+                let low=0u64
+                for s in 1u64..4 { if shares[s]<shares[low] { low=s } }
+                if w<=shares[low] { continue }
+                shares[low]=w
+                ids[low]=j
+            }
+        }
+        let sum=shares[0]+shares[1]+shares[2]+shares[3]
+        if sum<0.001 { fail Unfit { why:"A vertex has no joint weights. Weight every vertex before exporting." } }
+        let packed=[0i64;4]
+        let left=65535i64
+        let top=0u64
+        for k in 0u64..4 {
+            if shares[k]==0.0 { ids[k]=0; continue }
+            if !bones.is_empty() {
+                if map[ids[k]]<0 { map[ids[k]]=joint_index(mut flesh,bones[ids[k]].limb,bones[ids[k]].inverse)?.to_i64() }
+                ids[k]=map[ids[k]].to_u64()
+            }
+            packed[k]=(shares[k]/sum*65535.0).round().to_i64()
+            left-=packed[k]
+            if packed[k]>packed[top] { top=k }
+        }
+        packed[top]+=left
+        for id in ids { flesh.binding.push(id.to_u8()) }
+        for w in packed { flesh.binding.push_u16_le(w.to_u16()) }
+        for k in 0u64..3 { push_unit(mut flesh.binding,paint.tint[k]*(if ink_lanes>0 { std.num.clamp(ink[i*ink_lanes+k],0.0,1.0) } else { 1.0 })) }
+        push_unit(mut flesh.binding,if ink_lanes==4 { ink[i*4+3] } else { 1.0 })
+    }
+    let slot=paint_slot(mut flesh,move paint)?
+    flesh.runs.push([flesh.count,slot,flesh.corners[slot].len(),corners.len()])
+    for c in corners { flesh.corners[slot].push(c+flesh.count.to_u32()) }
+    flesh.count+=n
+    flesh.total+=corners.len()
+}
+
+priv fn smooth_normals(p: Vec<f64>, corners: Vec<u32>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(p.len(),0.0)
+    for t in 0u64..corners.len()/3 {
+        let a=corners[t*3].to_u64()*3
+        let b=corners[t*3+1].to_u64()*3
+        let c=corners[t*3+2].to_u64()*3
+        let u=[p[b]-p[a],p[b+1]-p[a+1],p[b+2]-p[a+2]]
+        let v=[p[c]-p[a],p[c+1]-p[a+1],p[c+2]-p[a+2]]
+        let n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]]
+        for at in [a,b,c] { for k in 0u64..3 { out[at+k]+=n[k] } }
+    }
+    out
+}
+
+// Overrides an agent stores in asset.extras.parallax: clips by state name (null
+// for the importer's own motion), stride and run_stride in the file's metres per
+// loop and yaw in degrees.
+priv struct Wishes {
+    clips: [i64;9] = [-1;9]   // -1 by name, -2 made by the importer, else a clip
+    stride: f64 = 0.0
+    run_stride: f64 = 0.0
+    yaw: f64 = 0.0
+}
+
+priv fn read_wishes(doc: std.json.Cursor, names: Vec<str>) -> Wishes fails { std.json.Bad, Unfit } {
+    let out=Wishes {}
+    let extras=doc.field("asset")?.get_field("extras")? ?? return out
+    if !(extras.kind()? is .Object) { return out }
+    let own=extras.get_field("parallax")? ?? return out
+    if own.get_field("clips")? is .Some(entries) {
+        let map=entries
+        while map.next_field()? is .Some(entry) {
+            let key=entry.key_str()?
+            let state=for s in 0u64..TAKES { if state_name(s)==key { break s } } else { TAKES }
+            if state==TAKES { fail Unfit { why:"asset.extras.parallax.clips has the unknown state '$key'." } }
+            if entry.value.kind()? is .Null { out.clips[state]=-2; continue }
+            let want=entry.value.as_str()?
+            let found=for i in 0u64..names.len() { if names[i]==want { break i.to_i64() } } else { -1i64 }
+            if found<0 { fail Unfit { why:"There is no clip named '$want' for the state '$key'." } }
+            out.clips[state]=found
+        }
+    }
+    out.stride=own.f64_or("stride",0.0)?
+    out.run_stride=own.f64_or("run_stride",0.0)?
+    out.yaw=own.f64_or("yaw",0.0)?
+    for stride in [out.stride,out.run_stride] {
+        if !stride.is_finite() || stride<0.0 || stride>10000.0 { fail Unfit { why:"The stored stride or yaw is out of range." } }
+    }
+    if !out.yaw.is_finite() || out.yaw.abs()>360.0 {
+        fail Unfit { why:"The stored stride or yaw is out of range." }
+    }
+    out
+}
+
+priv fn shared_image(doc: std.json.Cursor, id: i64, bin: [u8]) -> Vec<u8> fails { Unfit } {
+    if id<0 { return [] }
+    try { image(doc,id.to_u64(),bin)? }
+    catch {
+        Invalid {} => fail Unfit { why:"A texture is not an embedded PNG or JPEG." }
+        std.json.Bad { .. } => fail Unfit { why:"A texture refers to a missing image." }
+    }
+}
+
+priv fn read_character(doc: std.json.Cursor, bytes: [u8], mut source: RigSource) -> Model fails { std.json.Bad, Unfit, Invalid } {
+    if doc.field("asset")?.field("version")?.as_str()?!="2.0" { fail Unfit { why:"Expected glTF 2.0." } }
+    if doc.get_field("extensionsRequired")? is .Some(items) {
+        let list=items
+        if list.next_elem()? is .Some(name) {
+            let ext=name.as_str()?
+            fail Unfit { why:"The file requires the extension $ext. Run tools/prepare_glb.py to convert it." }
+        }
+    }
+    let buffer=single(doc.field("buffers")?)?
+    let limit=buffer.field("byteLength")?.as_u64()?
+    if (buffer.get_field("uri")? is .Some) || limit>bytes.len() || bytes.len()-limit>3 { fail Unfit { why:"All data must be embedded in one GLB buffer." } }
+    let bin=bytes[0..limit]
+    let book=read_book(doc,limit)?
+    read_limbs(doc,mut book)?
+
+    let skins: Vec<Vec<Joint>> = []
+    if json_list(doc,"skins")? is .Some(items) {
+        let list=items
+        while list.next_elem()? is .Some(skin) {
+            if skins.len()>=64 { fail Unfit { why:"The GLB has more than 64 skins." } }
+            let ids=u64_list(skin.field("joints")?,MAX_LIMBS)?
+            let inverse=if skin.get_field("inverseBindMatrices")? is .Some(id) { floats(bin,book,id.as_u64()?,16,MAX_LIMBS)? } else { [] }
+            if ids.is_empty() || (!inverse.is_empty() && inverse.len()<ids.len()*16) { fail Unfit { why:"A skin has no joints or too few inverse bind matrices." } }
+            let bones: Vec<Joint> = []
+            for i in 0u64..ids.len() {
+                if ids[i]>=book.limbs.len() || book.limbs[ids[i]].parent==-2 { fail Unfit { why:"A skin uses a joint outside the scene." } }
+                let m=identity4()
+                if !inverse.is_empty() { for k in 0u64..16 { m[k]=inverse[i*16+k] } }
+                // Exporters round the last row. It is always 0 0 0 1.
+                if m[3].abs()+m[7].abs()+m[11].abs()+(m[15]-1.0).abs()>0.001 { fail Unfit { why:"An inverse bind matrix is not affine." } }
+                m[3]=0.0
+                m[7]=0.0
+                m[11]=0.0
+                m[15]=1.0
+                bones.push(Joint { limb:ids[i],inverse:m })
+            }
+            skins.push(move bones)
+        }
+    }
+
+    let names: Vec<str> = []
+    if json_list(doc,"animations")? is .Some(items) {
+        let list=items
+        while list.next_elem()? is .Some(anim) {
+            if names.len()>=MAX_CLIPS { fail Unfit { why:"The GLB has more than 128 clips." } }
+            let name=anim.str_or("name","")?
+            names.push(if name.is_empty() { "Clip ${names.len()+1}" } else { name })
+        }
+    }
+    let wishes=read_wishes(doc,names)?
+
+    let flesh=Flesh {}
+    let meshes=doc.field("meshes")?
+    for id in book.order {
+        let limb=book.limbs[id]
+        if limb.mesh<0 { continue }
+        if limb.skin>=skins.len().to_i64() { fail Unfit { why:"A mesh uses a missing skin." } }
+        let parts=meshes.index(limb.mesh.to_u64())?.field("primitives")?
+        let none: Vec<Joint> = []
+        while parts.next_elem()? is .Some(part) {
+            if flesh.runs.len()>=512 { fail Unfit { why:"The character has more than 512 mesh parts." } }
+            read_part(doc,bin,book,part,id,if limb.skin<0 { none } else { skins[limb.skin.to_u64()] },mut flesh)?
+        }
+    }
+    if flesh.count==0 { fail Unfit { why:"The scene has no mesh." } }
+
+    // Only clips that a state uses are read in full.
+    let matched=match_clips(names)
+    let used: [i64;9] = [-1;9]
+    let clips: Vec<Clip> = []
+    let slots: Vec<i64> = Vec.filled(names.len(),-1)
+    for state in 0u64..TAKES {
+        let wish=wishes.clips[state]
+        let at=if wish>=0 { wish } else if wish==-1 && matched[state] is .Some(i) { i.to_i64() } else { continue }
+        if slots[at.to_u64()]<0 {
+            slots[at.to_u64()]=clips.len().to_i64()
+            clips.push(read_clip(bin,book,doc.field("animations")?.index(at.to_u64())?)?)
+        }
+        used[state]=at
+    }
+    let skin=Skin { joints:flesh.joints.len(),clips:names.clone() }
+    let (vertices,radius)=bake_skin(book,mut flesh,clips,slots,used,wishes,names,mut skin)?
+
+    let model=Model {
+        vertices:move vertices,indices:[],radius,
+        albedo:[],normal:[],orm:[],emissive:[],factors:default_factors()
+    }
+    model.indices.reserve(flesh.total)
+    for i in 0u64..flesh.paints.len() {
+        let paint=flesh.paints[i]
+        let part=Part { first:model.indices.len(),count:flesh.corners[i].len() }
+        for f in paint.factors { part.factors.push(f) }
+        for k in 0u64..4 {
+            for j in 0u64..i { if paint.maps[k]==flesh.paints[j].maps[k] { part.same[k]=j.to_i32(); break } }
+            if part.same[k]>=0 { continue }
+            let map=shared_image(doc,paint.maps[k],bin)?
+            match (i,k) {
+                (0,0) => { model.albedo=move map }
+                (0,1) => { model.normal=move map }
+                (0,2) => { model.orm=move map }
+                (0,_) => { model.emissive=move map }
+                (_,0) => { part.albedo=move map }
+                (_,1) => { part.normal=move map }
+                (_,2) => { part.orm=move map }
+                _ => { part.emissive=move map }
+            }
+        }
+        if i==0 { model.factors=part.factors.clone() }
+        skin.parts.push(move part)
+        for c in flesh.corners[i] { model.indices.push(c) }
+    }
+    skin.bind=move flesh.bind
+    skin.binding=move flesh.binding
+    if source.requested {
+        source.book=move book
+        source.joints=move flesh.joints
+    }
+    model.skin=move skin
+    move model
+}

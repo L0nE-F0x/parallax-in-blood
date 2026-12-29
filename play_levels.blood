@@ -1,0 +1,206 @@
+namespace parallax
+
+// Several scenes in one game: PLAY.md section 14. The desktop player keeps
+// every scene in memory and swaps it in when its level begins. The rules only
+// ever see one level.
+
+pub struct LevelRef { scene:str, name:str }
+
+/// A scene as the player needs it: placements, materials, light and game.
+pub struct PlayLevel {
+    name:str
+    scene:Layout
+    exposure:i32 = 0
+    sun:i32 = 3
+    cover:i32 = 8
+    world:str = ""              // the folder of its large world, and the hash of the index
+    hash:[u8;32] = [0u8;32]
+}
+
+/// The list in the manifest. A list that cannot be played leaves its reason.
+priv fn read_level_list(mut p:Project) {
+    let out:Vec<LevelRef> = []
+    p.levels_problem=level_list_problem(p.manifest,p.scene,mut out)
+    if p.levels_problem.is_empty() { p.levels=move out }
+}
+
+priv fn level_list_problem(manifest:str,first:str,mut out:Vec<LevelRef>) -> str {
+    let doc=std.json.Value.parse(manifest) ?? return "parallax.json is not valid."
+    let list=doc.get_view("levels") ?? return ""
+    if !list.is_array() || list.len()<2 || list.len()>play.MAX_LEVELS { return "levels needs 2 to ${play.MAX_LEVELS} entries. A game with one scene has no levels." }
+    if (environment_fields(manifest) ?? return "parallax.json is not valid.").2!=GAME { return "levels needs \"play\":\"game\"." }
+    let seen:Set<str> = []
+    for i in 0u64..list.len() {
+        let at=i+1
+        let row=list.at_view(i) ?? return "Level $at cannot be read."
+        if !row.is_object() || row.len()!=2 { return "Level $at needs a scene and a name, and nothing else." }
+        let scene=level_word(row,"scene")
+        let name=level_word(row,"name")
+        if !relative_file(scene,".pxs") { return "Level $at needs a scene: a .pxs file in the project." }
+        if i==0 && scene!=first { return "Level 1 must be the scene of the project, $first." }
+        if seen.contains(scene) { return "Level $at uses $scene, which another level already has." }
+        if name.len()>40 || name.trim().is_empty() { return "Level $at needs a name of 1 to 40 characters." }
+        for k in 0u64..name.len() { if name.byte(k)<32 || name.byte(k)>126 { return "The name of level $at has a character that cannot be shown. Use plain letters, digits and signs." } }
+        seen.insert(scene.clone())
+        out.push(LevelRef { scene,name })
+    }
+    ""
+}
+
+priv fn level_word(row:std.json.Value,key:str) -> str {
+    let v=row.get_view(key) ?? return ""
+    v.as_str() ?? ""
+}
+
+/// All scenes of the list, the open one as it is on screen. A reason when
+/// one of them cannot be used.
+priv fn load_levels(p:Project,j:Journey,mut out:Vec<PlayLevel>) -> str needs { std.sys.Fs } {
+    if !p.levels_problem.is_empty() { return p.levels_problem.clone() }
+    for i in 0u64..p.levels.len() {
+        let l=p.levels[i]
+        let (world,hash)=match scene_world(p.root,l.scene) { .Ok(found) => found, .Err(problem) => return "Level ${i+1}: $problem" }
+        if i==p.at {
+            out.push(PlayLevel { name:l.name.clone(),scene:j.editor.scene.clone(),exposure:j.settings.exposure,sun:j.settings.sun,cover:j.settings.cover,world,hash })
+            continue
+        }
+        let text=project_text(p.root,l.scene,PROJECT_SCENE_BYTES) ?? return "Level ${i+1}: ${l.scene} is missing or cannot be read."
+        let (scene,s)=validated_layout(j,text,true,p.slots) ?? {
+            let why=if text.starts_with("PARALLAX 6\n") { play.parse_error(text) } else { "This is not a game scene." }
+            return "Level ${i+1}, ${l.scene}: ${if why.is_empty() { "An object stands outside the world or uses a missing model." } else { why }}"
+        }
+        out.push(PlayLevel { name:l.name.clone(),scene:move scene,exposure:s.exposure,sun:s.sun,cover:s.cover,world,hash })
+    }
+    ""
+}
+
+/// The player for a project with levels, at the start of level `first`: 1, or
+/// the open one in Studio. A reason instead when a level cannot run.
+pub fn host_open_levels(mut h:PlayHost,j:Journey,name:str,move levels:Vec<PlayLevel>,first:u32,studio:bool) -> str {
+    let extents=host_extents(j.editor)
+    let payloads:Vec<Vec<u8>> = []
+    for i in 0u64..levels.len() {
+        let doc=game_doc(levels[i].scene)
+        // As with one scene: only what cannot start is refused. A level without danger may run.
+        if play.encode_in(doc,extents,levels[i].hash) is .Some(payload) { payloads.push(move payload); continue }
+        let issues=play.check(doc)
+        if issues.is_empty() { issues=play.check_placed(doc,extents) }
+        return if issues.is_empty() { "Level ${i+1} could not start." } else { "Level ${i+1}: ${issues[0].message}" }
+    }
+    let file=play.join_levels(payloads) ?? return "The levels do not fit together."
+    let half:Vec<f64> = []
+    for i in 0u64..j.editor.slots.to_u64() { half.push(std.num.max(j.editor.half_x[i],j.editor.half_z[i])) }
+    let points=false
+    for p in payloads { points=points || play.has_points(p) }
+    let next=PlayHost { file:move file,points,name:name.clone(),half:move half,levels:move levels,first,studio }
+    if !host_new_run(mut next,1) { return "The game could not start." }
+    h=move next
+    ""
+}
+
+priv fn has_levels(h:PlayHost) -> bool { !h.levels.is_empty() }
+priv fn last_level(h:PlayHost) -> bool { h.at.level.to_u64()>=h.levels.len() }
+
+/// The scene, payload and look of the level the run is in.
+priv fn level_take(mut h:PlayHost) {
+    let k=(h.at.level-1).to_u64()
+    let (from,to)=play.level_spans(h.file)[k]
+    h.payload=h.file.slice(from,to)
+    h.doc=game_doc(h.levels[k].scene)
+    h.world=h.levels[k].world.clone()
+    let l=h.levels[k]
+    h.looks=play_looks(h.doc.settings,Settings { exposure:l.exposure,sun:l.sun,cover:l.cover })
+}
+
+/// The first level with nothing carried in. Saves only take empty bytes in
+/// level 1, so a run that begins later carries what its level starts with anyway.
+priv fn host_new_run(mut h:PlayHost,seed:u32) -> bool {
+    let at=play.Place { level:h.first }
+    if h.first!=1 {
+        let s=play.State {}
+        if !play.enter_level(mut s,h.file,at,seed) { return false }
+        s.status=play.WON
+        at.carried=play.carry(s)
+    }
+    h.at=at
+    h.begun=false
+    if !host_again(mut h,seed) { return false }
+    host_mark(mut h)
+    true
+}
+
+/// Tick 0 of the level the run is in, with what it brought along. It is still
+/// the same run, so Continue after a loss goes where it went before.
+priv fn host_again(mut h:PlayHost,seed:u32) -> bool {
+    if !play.enter_level(mut h.state,h.file,h.at,seed) { return false }
+    h.seed=seed
+    level_take(mut h)
+    host_settle(mut h)
+    h.intro=300
+    true
+}
+
+/// Continue after a loss leads here from now on.
+priv fn host_mark(mut h:PlayHost) {
+    h.back=host_save(h)
+    h.back_tick=h.state.tick
+    h.back_left=if h.doc.settings[17]>0 { ((h.state.time_left+11)/12).to_i32() } else { -1i32 }
+}
+
+/// The level is won and another one follows. The run is saved at the start of
+/// that one right away, so closing the game at the card loses nothing.
+priv fn host_won(mut h:PlayHost) {
+    let next=play.State {}
+    let at=play.onward(h.at,h.state)
+    if !play.enter_level(mut next,h.file,at,h.state.seed) { return }
+    h.back=play.write_run(next,at,h.file)
+    h.back_tick=0
+    h.begun=true
+}
+
+/// Go on where the run was last marked: a checkpoint or the start of a level.
+priv fn host_back(mut h:PlayHost) -> bool {
+    let data=h.back.clone()
+    if !host_load(mut h,data.view_of()) { return false }
+    if h.state.tick==0 { h.intro=300 }
+    true
+}
+
+priv fn next_seed(seed:u32) -> u32 { if seed>=4000000000 { 1 } else { seed+1 } }
+
+priv fn level_name(h:PlayHost,level:u32) -> str {
+    if level==0 || level.to_u64()>h.levels.len() { "" } else { h.levels[(level-1).to_u64()].name.clone() }
+}
+
+/// The player for this project, or why it cannot start.
+priv fn open_game(mut h:PlayHost,mut c:Code,p:Project,j:Journey) -> str needs { Desktop,std.sys.Fs,std.sys.Process } {
+    if p.levels.is_empty() && p.levels_problem.is_empty() {
+        let (world,hash)=match scene_world(p.root,p.scene) { .Ok(found) => found, .Err(problem) => return move problem }
+        h=host_open_in(j,p.name,false,world,hash) ?? return host_problem(j).1
+        return code_open(mut h,mut c,p.root)
+    }
+    let levels:Vec<PlayLevel> = []
+    let why=load_levels(p,j,mut levels)
+    if why.is_empty() { why=host_open_levels(mut h,j,p.name,move levels,1,false) }
+    if why.is_empty() { code_open(mut h,mut c,p.root) } else { why }
+}
+
+/// Put the scene of the level into the journey, which draws it. True when it changed.
+pub fn level_show(mut h:PlayHost,mut j:Journey) -> bool {
+    if !has_levels(h) || h.shown==h.at.level { return false }
+    let l=h.levels[(h.at.level-1).to_u64()]
+    j.editor.scene=l.scene.clone()
+    j.settings.exposure=l.exposure
+    j.settings.sun=l.sun
+    j.settings.cover=l.cover
+    h.shown=h.at.level
+    h.sent=[]
+    true
+}
+
+/// How many levels the project in this folder has. 1 also for a list that
+/// cannot be played: opening the game then says why.
+priv fn level_count(root:str) -> u64 needs { std.sys.Fs } {
+    let dir=std.path.resolve(root) ?? return 1
+    let p=parse_project(project_text(dir,"parallax.json",65536) ?? return 1) ?? return 1
+    std.num.max(1u64,p.levels.len())
+}

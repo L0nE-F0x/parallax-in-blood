@@ -1,0 +1,173 @@
+namespace surface
+
+/// Metres, yaw in radians. Local +Z points toward (sin(yaw),cos(yaw)).
+/// Match the standing collision boxes of the displayed normalized GLBs.
+@derive(Copy)
+pub struct Site {
+    pub id: u64
+    pub x: f64
+    pub z: f64
+    pub half_x: f64
+    pub half_z: f64
+    pub yaw: f64
+}
+
+@derive(Copy)
+pub struct SiteArea {
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    pub grade: f64 = 0.0
+    pub flooded: bool = false
+    pub steep: bool = false
+    pub blocker: u64 = 0
+    pub clear: bool = false
+}
+
+pub struct SiteAudit {
+    pub footprint: SiteArea
+    pub approach: SiteArea
+}
+
+priv fn valid_site(a:Site) -> bool {
+    a.id>0 && a.x.is_finite() && a.z.is_finite() && a.yaw.is_finite() &&
+    a.half_x.is_finite() && a.half_z.is_finite() && a.half_x>=0.001 && a.half_z>=0.001 &&
+    a.half_x<=4096.0 && a.half_z<=4096.0 && a.x.abs()<=EDGE && a.z.abs()<=EDGE
+}
+
+// Project onto both axes of each rectangle. A shared edge alone is clear.
+priv fn site_overlap(a:Site,b:Site) -> bool {
+    let (s,c)=(b.yaw-a.yaw).sin_cos()
+    let (sa,ca)=a.yaw.sin_cos()
+    let dx=b.x-a.x
+    let dz=b.z-a.z
+    let x=ca*dx-sa*dz
+    let z=sa*dx+ca*dz
+    let u=s.abs()
+    let v=c.abs()
+    x.abs()+1e-9<a.half_x+v*b.half_x+u*b.half_z &&
+    z.abs()+1e-9<a.half_z+u*b.half_x+v*b.half_z &&
+    (c*x-s*z).abs()+1e-9<b.half_x+v*a.half_x+u*a.half_z &&
+    (s*x+c*z).abs()+1e-9<b.half_z+u*a.half_x+v*a.half_z
+}
+
+@derive(Copy)
+priv struct SiteVertex {
+    x: f64 = 0.0
+    z: f64 = 0.0
+    y: f64 = 0.0
+}
+
+// A triangle gains at most one vertex per half-plane. All points stay
+// on its plane, so the clipped vertices contain its exact height extrema.
+priv struct SitePolygon {
+    v: [SiteVertex;7] = [SiteVertex {};7]
+    count: u64 = 0
+}
+
+priv fn site_clip(poly:SitePolygon,nx:f64,nz:f64,limit:f64) -> SitePolygon {
+    let out=SitePolygon {}
+    if poly.count==0 { return out }
+    let a=poly.v[poly.count-1]
+    let da=nx*a.x+nz*a.z-limit
+    for i in 0u64..poly.count {
+        let b=poly.v[i]
+        let db=nx*b.x+nz*b.z-limit
+        if (da<0.0 && db>0.0) || (da>0.0 && db<0.0) {
+            let t=da/(da-db)
+            out.v[out.count]=SiteVertex { x:a.x+t*(b.x-a.x), z:a.z+t*(b.z-a.z), y:a.y+t*(b.y-a.y) }
+            out.count+=1
+        }
+        if db<=0.0 { out.v[out.count]=b; out.count+=1 }
+        da=db
+        a=b
+    }
+    out
+}
+
+// Each triangle's first vertex is its right angle. The world-space legs
+// are aligned with X and Z and exactly CELL metres long.
+priv fn site_triangle(mut area:SiteArea,w:f64,d:f64,a:SiteVertex,b:SiteVertex,c:SiteVertex) {
+    let p=SitePolygon { count:3 }
+    p.v[0]=a; p.v[1]=b; p.v[2]=c
+    p=site_clip(p,1.0,0.0,w)
+    p=site_clip(p,-1.0,0.0,w)
+    p=site_clip(p,0.0,1.0,d)
+    p=site_clip(p,0.0,-1.0,d)
+    if p.count<3 { return }
+    let twice=0.0
+    let prev=p.v[p.count-1]
+    for i in 0u64..p.count {
+        let point=p.v[i]
+        twice+=prev.x*point.z-prev.z*point.x
+        prev=point
+    }
+    // Do not charge the neighbouring slope for line or point contact.
+    if twice.abs()<=1e-10 { return }
+    let gx=(b.y-a.y)/CELL
+    let gz=(c.y-a.y)/CELL
+    area.grade=std.num.max(area.grade,(gx*gx+gz*gz).sqrt())
+    for i in 0u64..p.count {
+        area.low=std.num.min(area.low,p.v[i].y)
+        area.high=std.num.max(area.high,p.v[i].y)
+    }
+}
+
+priv fn site_area(h:Vec<f32>,box:Site,others:Vec<Site>) -> Option<SiteArea> {
+    let (s,c)=box.yaw.sin_cos()
+    let w=box.half_x
+    let d=box.half_z
+    let ex=c.abs()*w+s.abs()*d
+    let ez=s.abs()*w+c.abs()*d
+    if box.x.abs()+ex>EDGE || box.z.abs()+ez>EDGE { return .None }
+    let left=((box.x-ex+EDGE)/CELL).floor().to_u64()
+    let right=((box.x+ex+EDGE)/CELL).ceil().to_u64()
+    let near=((box.z-ez+EDGE)/CELL).floor().to_u64()
+    let far=((box.z+ez+EDGE)/CELL).ceil().to_u64()
+    let area=SiteArea { low:1e100,high: -1e100 }
+    for j in near..far {
+        let dz=j.to_f64()*CELL-EDGE-box.z
+        for i in left..right {
+            let dx=i.to_f64()*CELL-EDGE-box.x
+            let x=c*dx-s*dz
+            let z=s*dx+c*dz
+            let k=j*SIDE+i
+            let a=SiteVertex { x,z,y:h[k].to_f64() }
+            let b=SiteVertex { x:x+c*CELL,z:z+s*CELL,y:h[k+1].to_f64() }
+            let q=SiteVertex { x:x-s*CELL,z:z+c*CELL,y:h[k+SIDE].to_f64() }
+            let e=SiteVertex { x:q.x+c*CELL,z:q.z+s*CELL,y:h[k+SIDE+1].to_f64() }
+            if !a.y.is_finite() || !b.y.is_finite() || !q.y.is_finite() || !e.y.is_finite() { return .None }
+            site_triangle(mut area,w,d,a,b,q)
+            site_triangle(mut area,w,d,e,q,b)
+        }
+    }
+    if area.low>area.high { return .None }
+    for peer in others {
+        if (area.blocker==0 || peer.id<area.blocker) && site_overlap(box,peer) { area.blocker=peer.id }
+    }
+    area.flooded=area.low<0.5
+    area.steep=area.grade>0.5
+    area.clear=!area.flooded && !area.steep && area.blocker==0
+    .Some(area)
+}
+
+/// Check a building and a corridor beginning on the centre of its +Z face.
+/// Inputs include up to 127 other boxes, each with a unique nonzero ID.
+/// Returns None on invalid dimensions, unsupported bounds or invalid data.
+pub fn audit_site(heights:Vec<f32>,site:Site,others:Vec<Site>,length:f64,width:f64) -> Option<SiteAudit> {
+    if heights.len()!=SIDE*SIDE || !valid_site(site) || site.half_x>100.0 || site.half_z>100.0 ||
+       !length.is_finite() || length<1.0 || length>48.0 || !width.is_finite() ||
+       width<1.0 || width>20.0 || others.len()>127 { return .None }
+    let ids:Set<u64> = []
+    ids.insert(site.id)
+    for peer in others {
+        if !valid_site(peer) || ids.contains(peer.id) { return .None }
+        ids.insert(peer.id)
+    }
+    let (s,c)=site.yaw.sin_cos()
+    let offset=site.half_z+length*0.5
+    let corridor=Site { id:site.id,x:site.x+s*offset,z:site.z+c*offset,
+                        yaw:site.yaw,half_x:width*0.5,half_z:length*0.5 }
+    let footprint=site_area(heights,site,others) ?? return .None
+    let approach=site_area(heights,corridor,others) ?? return .None
+    .Some(SiteAudit { footprint,approach })
+}

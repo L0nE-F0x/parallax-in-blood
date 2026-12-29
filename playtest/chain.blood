@@ -1,0 +1,291 @@
+namespace playtest
+
+// What has to happen for the win, worked out backward from the rules.
+//
+// A rule that wins waits for an event, so the things that cause the event are
+// wanted. A wanted thing that is not in the game yet makes the rule or zone
+// wanted that brings it in, a score makes everything wanted that gives points,
+// and so on. Every rule and thing is looked at once, so circles end.
+
+priv struct Chain {
+    want:[bool;128] = [false;128]    // worth going to now
+    seen:[bool;128] = [false;128]
+    rules:[bool;64] = [false;64]
+    points:bool = false
+    leave:u64 = 128                  // touched now, and counts again after stepping off
+    comes:bool = false               // something useful happens by itself
+    due:u32 = 0                      // when the last useful time rule fires
+}
+
+priv fn column(s:play.State,n:u64,k:u64) -> i32 { s.rules[n*7+k] }
+
+/// How often the event of rule n has happened, for events about things.
+priv fn happened(s:play.State,n:u64) -> u32 {
+    let subject=column(s,n,1)
+    if subject>0 { return s.times[(subject-1).to_u64()] }
+    match column(s,n,0) { 2 => s.gathered, 3 => s.opened, 4 => s.pressed, 5 => s.beaten, 6 => s.entered, _ => 0 }
+}
+
+/// Without a count a rule about any subject fires every time, and so does one
+/// about a subject that respawns. All others fire once.
+priv fn spent(s:play.State,n:u64) -> bool {
+    let event=column(s,n,0)
+    let subject=column(s,n,1)
+    // Phase rows may fire again after another phase assignment.
+    if event==play.ON_PHASE { return false }
+    let about_things=(event>=2 && event<=6) || event==12
+    s.seen[n]>0 && !(about_things && column(s,n,2)==0 && (subject==0 || play.has(s.flags[(subject-1).to_u64()],play.RESPAWNS)))
+}
+
+priv fn is_copy_of(s:play.State,i:u64,t:u64) -> bool { i>=s.base.to_u64() && s.objects[i].source==s.objects[t].id }
+
+/// Would doing something with thing i lose the game by a rule?
+priv fn fatal(s:play.State,i:u64) -> bool {
+    for n in 0u64..s.rule_count.to_u64() {
+        if column(s,n,3)!=10 || s.seen[n]>0 { continue }
+        let event=column(s,n,0)
+        let subject=column(s,n,1)
+        if play.inventory_event(event) && subject==i.to_i32()+1 &&
+           s.inventory[((event-play.HAS_A)%4).to_u64()]>=column(s,n,2).to_u32() { return true }
+        if event<2 || event>6 || happened(s,n)+1<std.num.max(1,column(s,n,2)).to_u32() { continue }
+        if subject==0 { if play.counts_for_any(event,s.role[i]) { return true } }
+        else if subject==i.to_i32()+1 || is_copy_of(s,i,(subject-1).to_u64()) { return true }
+    }
+    false
+}
+
+priv fn any_fatal(s:play.State) -> bool {
+    for i in 0u64..s.count.to_u64() { if play.here(s,i) && fatal(s,i) { return true } }
+    false
+}
+
+/// Every way to win. All of them are pursued, the nearest first.
+priv fn aims(s:play.State) -> Chain {
+    let c=Chain {}
+    if needs(s,play.WIN_COLLECT) { ask_collected(mut c,s) }
+    if needs(s,play.WIN_DEFEAT) { ask_defeated(mut c,s) }
+    if needs(s,play.WIN_SCORE) && s.score<s.settings[20].to_u32() { ask_points(mut c,s) }
+    let escort=for i in 0u64..s.count.to_u64() { if play.here(s,i) && play.is_following(s,i) { break true } } else { false }
+    if escort || (needs(s,play.WIN_GOAL) && s.required_left==0) { ask_goals(mut c,s) }
+    if s.settings[18]==1 && s.limit>0 {
+        c.comes=true
+        c.due=s.limit
+    }
+    for n in 0u64..s.rule_count.to_u64() { if column(s,n,3)==9 { ask_rule(mut c,s,n) } }
+    c
+}
+
+/// What may open a way: whatever unlocks doors, and rules that move, show or
+/// hide something or carry the player.
+priv fn openers(s:play.State) -> Chain {
+    let c=Chain {}
+    for i in 0u64..s.base.to_u64() {
+        if s.role[i]==play.DOOR && play.solid(s,i) { ask(mut c,s,i) }
+        if !play.here(s,i) || fatal(s,i) { continue }
+        let role=s.role[i]
+        if (role==play.KEY && !play.has_counted(s,i)) || (role==play.SWITCH && !play.is_open(s,i)) ||
+            (role==play.ZONE && s.link[i]>0 && s.times[i]==0) || (role==play.SPAWNER && needs(s,play.WIN_DEFEAT) && play.still_owes(s,i)) { c.want[i]=true }
+    }
+    for n in 0u64..s.rule_count.to_u64() {
+        let action=column(s,n,3)
+        if action==1 || action==3 || action==4 || action==11 || action==13 { ask_rule(mut c,s,n) }
+    }
+    c
+}
+
+/// Make rule n fire.
+priv fn ask_rule(mut c:Chain,s:play.State,n:u64) {
+    if c.rules[n] || spent(s,n) { return }
+    c.rules[n]=true
+    let event=column(s,n,0)
+    let subject=column(s,n,1)
+    let count=column(s,n,2)
+    if play.inventory_event(event) {
+        let slot=(event-play.HAS_A)%4
+        if s.inventory[slot.to_u64()]>=count.to_u32() {
+            // Standing in a zone is enough, even if it was visited before.
+            if subject>0 { ask(mut c,s,(subject-1).to_u64()) } else { c.comes=true }
+        } else {
+            for k in 0u64..s.rule_count.to_u64() {
+                if column(s,k,3)==play.ADD_A+slot && column(s,k,5)>0 { ask_rule(mut c,s,k) }
+            }
+        }
+        return
+    }
+    if event==play.ON_PHASE {
+        if s.seen[n]!=s.phases && (subject==0 || s.phase==subject.to_u32()) {
+            c.comes=true
+            c.due=std.num.max(c.due,s.phase_from+count.to_u32()*12)
+        } else {
+            for k in 0u64..s.rule_count.to_u64() {
+                if column(s,k,3)==14 && (subject==0 || column(s,k,5)==subject) { ask_rule(mut c,s,k) }
+            }
+        }
+        return
+    }
+    match event {
+        2 | 3 | 4 | 5 | 6 => { if subject>0 { ask_event(mut c,s,event,(subject-1).to_u64()) } else { ask_any(mut c,s,event) } }
+        7 => { if s.score<count.to_u32() { ask_points(mut c,s) } }
+        9 => {
+            c.comes=true
+            c.due=std.num.max(c.due,count.to_u32()*12)
+        }
+        10 => { ask_collected(mut c,s) }
+        11 => { ask_defeated(mut c,s) }
+        // Getting hurt on purpose is not playing. Everything else has happened.
+        _ => {}
+    }
+}
+
+/// Things that have not had the event yet come first. Then the same ones again.
+priv fn ask_any(mut c:Chain,s:play.State,event:i32) {
+    let some=false
+    for round in 0i32..2 {
+        for i in 0u64..s.count.to_u64() {
+            if !play.counts_for_any(event,s.role[i]) || play.has(s.flags[i],play.TEMPLATE) || (round==0 && s.times[i]>0) { continue }
+            if event==5 && s.role[i]==play.SPAWNER { ask_spawner(mut c,s,i) }
+            ask_event(mut c,s,event,i)
+            some=true
+        }
+        if some { return }
+    }
+}
+
+priv fn ask_event(mut c:Chain,s:play.State,event:i32,i:u64) {
+    // Entering counts again only after leaving. So does collecting what stays.
+    let again=s.times[i]>0 && ((event==6 && s.role[i]!=play.CHECKPOINT) || (event==2 && play.has(s.flags[i],play.ONCE)))
+    if again && play.here(s,i) && touching(s,i) { c.leave=i }
+    else if event==6 && s.role[i]==play.CHECKPOINT && s.checkpoint==s.objects[i].id { return }
+    else { ask(mut c,s,i) }
+}
+
+/// Go to thing i and do what is done with its kind.
+priv fn ask(mut c:Chain,s:play.State,i:u64) {
+    if c.seen[i] { return }
+    c.seen[i]=true
+    let role=s.role[i]
+    if role==play.DOOR { ask_door(mut c,s,i) }
+    else if play.has(s.flags[i],play.TEMPLATE) { ask_copies(mut c,s,i) }
+    else if !play.here(s,i) { ask_shown(mut c,s,i) }
+    else if role==play.ALLY && play.is_following(s,i) { ask_goals(mut c,s) }
+    else if role==play.SWITCH && play.is_open(s,i) {
+        // It only comes up again when it is left.
+        if !play.has(s.flags[i],play.RESPAWNS) { return }
+        if touching(s,i) { c.leave=i } else { c.comes=true }
+    }
+    else if (role==play.ENEMY || role==play.TURRET || role==play.SPAWNER || role==play.WALL) && !play.beatable(s,i) { return }
+    else if !fatal(s,i) { c.want[i]=true }
+}
+
+priv fn ask_goals(mut c:Chain,s:play.State) {
+    for i in 0u64..s.count.to_u64() { if s.role[i]==play.GOAL { ask(mut c,s,i) } }
+}
+
+/// A door opens by a rule, a zone, or all of its keys and switches together.
+priv fn ask_door(mut c:Chain,s:play.State,d:u64) {
+    if play.is_open(s,d) { return }
+    for i in 0u64..s.base.to_u64() {
+        if s.link[i]!=d.to_i32()+1 || play.has(s.flags[i],play.TEMPLATE) { continue }
+        if (s.role[i]==play.KEY && !play.has_counted(s,i)) || (s.role[i]==play.SWITCH && !play.is_open(s,i)) { ask(mut c,s,i) }
+        if s.role[i]==play.ZONE { ask_event(mut c,s,6,i) }
+    }
+    ask_rules_with(mut c,s,1,d)
+}
+
+/// Bring a hidden thing into the game.
+priv fn ask_shown(mut c:Chain,s:play.State,i:u64) {
+    if play.has(s.flags[i],play.RESPAWNS) && s.times[i]>0 { c.comes=true }
+    for k in 0u64..s.base.to_u64() { if s.role[k]==play.ZONE && s.link[k]==i.to_i32()+1 { ask_event(mut c,s,6,k) } }
+    ask_rules_with(mut c,s,3,i)
+}
+
+priv fn ask_rules_with(mut c:Chain,s:play.State,action:i32,object:u64) {
+    for n in 0u64..s.rule_count.to_u64() { if column(s,n,3)==action && column(s,n,4)==object.to_i32()+1 { ask_rule(mut c,s,n) } }
+}
+
+/// Copies of a template: those around, and the spawners that send more.
+priv fn ask_copies(mut c:Chain,s:play.State,t:u64) {
+    for i in s.base.to_u64()..s.count.to_u64() { if play.here(s,i) && is_copy_of(s,i,t) { ask(mut c,s,i) } }
+    for i in 0u64..s.base.to_u64() { if s.role[i]==play.SPAWNER && s.link[i]==t.to_i32()+1 { ask_spawner(mut c,s,i) } }
+}
+
+/// Get something out of a spawner. Some only work while the player is near.
+priv fn ask_spawner(mut c:Chain,s:play.State,i:u64) {
+    if s.link[i]==0 || play.has(s.flags[i],play.TEMPLATE) || (s.value[i]>0 && s.made[i]>=s.value[i].to_u32()) { return }
+    if !play.here(s,i) {
+        ask_shown(mut c,s,i)
+        return
+    }
+    ask_rules_with(mut c,s,12,i)
+    let p=s.objects[s.player.to_u64()]
+    let sight=play.sight(s,i)
+    if sight==0 || distance(s.objects[i].x-p.x,s.objects[i].z-p.z)<=sight.to_f64()/10.0 { c.comes=true }
+    else if !fatal(s,i) { c.want[i]=true }
+}
+
+priv fn ask_collected(mut c:Chain,s:play.State) {
+    for i in 0u64..s.base.to_u64() {
+        if (s.role[i]==play.PICKUP || s.role[i]==play.ALLY) && !optional(s,i) && !play.has(s.flags[i],play.TEMPLATE) && !play.has_counted(s,i) { ask(mut c,s,i) }
+    }
+}
+
+priv fn ask_defeated(mut c:Chain,s:play.State) {
+    for i in 0u64..s.count.to_u64() {
+        if play.has(s.flags[i],play.TEMPLATE) { continue }
+        if s.role[i]==play.ENEMY && !optional(s,i) && !play.has_counted(s,i) { ask(mut c,s,i) }
+        if s.role[i]==play.SPAWNER && play.still_owes(s,i) {
+            ask(mut c,s,i)
+            ask_spawner(mut c,s,i)
+        }
+    }
+}
+
+priv fn ask_points(mut c:Chain,s:play.State) {
+    if c.points { return }
+    c.points=true
+    for i in 0u64..s.count.to_u64() {
+        let role=s.role[i]
+        if play.has(s.flags[i],play.TEMPLATE) { continue }
+        // The value of a spawner is a count and that of a power is its kind.
+        if role==play.SPAWNER { if s.link[i]>0 && s.value[(s.link[i]-1).to_u64()]>0 { ask_spawner(mut c,s,i) } }
+        else if s.value[i]>0 && (role==play.PICKUP || role==play.KEY || role==play.ALLY || role==play.ENEMY || role==play.TURRET || role==play.WALL) { ask(mut c,s,i) }
+    }
+    for n in 0u64..s.rule_count.to_u64() { if column(s,n,3)==6 && column(s,n,5)>0 { ask_rule(mut c,s,n) } }
+}
+
+priv fn touching(s:play.State,i:u64) -> bool {
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    let o=s.objects[i]
+    if s.support.to_u64()==i+1 { return true }
+    p.y<o.y+s.tall[i] && o.y<p.y+s.tall[me] && play.within_reach(s,i,p.x,p.z,s.reach[me]+(if play.solid(s,i) { 0.16 } else { 0.0 }))
+}
+
+// What to say when nothing is worth going to.
+
+/// Why no way to win is left, one sentence for each way the author made. Any
+/// number in it is the ID of a placement, as in all of these sentences.
+priv fn aimless_words(s:play.State) -> str {
+    let out:Vec<str> = []
+    let win=s.settings[19]
+    let armed=s.settings[8]>0
+    if play.has(win,play.WIN_COLLECT) && s.collected<s.total { out.push("win needs everything collected, but nothing brings what is left into the game.") }
+    if play.has(win,play.WIN_DEFEAT) && s.defeated<s.enemies {
+        out.push(if armed { "win needs every enemy defeated, but none is left that the player can hurt." } else { "win needs every enemy defeated, but the player has no attack." })
+    }
+    if play.has(win,play.WIN_SCORE) && s.score<s.settings[20].to_u32() { out.push("win needs a higher score, but nothing left gives points.") }
+    if play.has(win,play.WIN_GOAL) && out.is_empty() { out.push("The goal is not in the game, or touching it loses by a rule.") }
+    for n in 0u64..s.rule_count.to_u64() {
+        if column(s,n,3)!=9 { continue }
+        let event=column(s,n,0)
+        let subject=column(s,n,1)
+        let about=if event==play.ON_PHASE { " $subject" } else if subject>0 { " on ${s.objects[(subject-1).to_u64()].id}" } else { "" }
+        let because=if event==8 || event==12 { "this test player does not get hurt on purpose" }
+            else if event==5 && !armed { "the player has no attack" }
+            else if event==7 { "nothing left gives points" }
+            else if event>1 && event<7 && happened(s,n)>0 { "that did not happen often enough and nothing makes it happen again" }
+            else { "nothing the player can do now leads there" }
+        out.push("A rule wins on ${play.EVENTS[event.to_u64()]}$about, but $because.")
+    }
+    if out.is_empty() { "Nothing wins this game: win is off, no rule has the action win, and time_wins is off." } else { std.text.join(out," ") }
+}

@@ -1,0 +1,83 @@
+namespace parallax
+
+test "Inspector light attaches to plain decoration, edits and reopens with beam angles intact" {
+    let j=game_fixture()
+    let t=Sheet { tab:1 }
+    assert press_row(mut t,mut j,"Add light",1,"")
+    assert t.light && j.editor.scene.game.components.is_empty() && j.editor.undo.len()==1
+    let id=selected_id(j)
+    let initial=object_light(j.editor.scene.game,id) ?? { assert false; return }
+    assert initial[1]==0xffd08a && initial[2]==60
+    assert press_row(mut t,mut j,"Light colour",1,"")
+    assert !press_row(mut t,mut j,"Or type a hex colour",1,"#wrong")
+    assert press_row(mut t,mut j,"Or type a hex colour",1,"#49bbff")
+    assert press_row(mut t,mut j,"Reach",4,"11.4")
+    assert !press_row(mut t,mut j,"Reach",4,"50.1")
+    assert press_row(mut t,mut j,"Strength",4,"180")
+    assert press_row(mut t,mut j,"Flicker",4,"41")
+    assert press_row(mut t,mut j,"Flicker",4,"Off")
+    assert !press_row(mut t,mut j,"Tilt",4,"12")
+    assert press_row(mut t,mut j,"Cone",4,"34")
+    assert press_row(mut t,mut j,"Tilt",4,"-32")
+    assert press_row(mut t,mut j,"Turn",4,"55")
+    assert press_row(mut t,mut j,"Cone",4,"0")
+    sheet_build(mut t,j)
+    assert sound_rows(t) && !labels(t).contains("Tilt") && labels(t).contains("All directions")
+    assert press_row(mut t,mut j,"Offset from object",1,"")
+    assert press_row(mut t,mut j,"Right X",4,"-14")
+    assert press_row(mut t,mut j,"Front Z",4,"64")
+    assert press_row(mut t,mut j,"Height Y",4,"120")
+    let want=[id,0x49bbff,114,180,120,-14,64,0,0,-32,55]
+    assert object_light(j.editor.scene.game,id)==.Some(want)
+    let text=encode_project_scene(j.editor.scene,j.settings,8)
+    assert press_row(mut t,mut j,"Remove light",1,"")
+    assert j.editor.scene.game.lamps.is_empty() && command(mut j,'z')
+    assert object_light(j.editor.scene.game,id)==.Some(want)
+    assert command(mut j,142) && j.editor.scene.game.lamps.is_empty()
+    assert install_layout(mut j,text,true) && object_light(j.editor.scene.game,id)==.Some(want)
+}
+
+test "Inspector light rejects stale, multiple, hidden and locked targets without history" {
+    let j=game_fixture()
+    let id=selected_id(j)
+    let row=play.LAMP_DEFAULT
+    row[0]=id
+    assert !game_light(mut j,id+1,.Some(row))
+    let other=if id==1 { 1u64 } else { 0u64 }
+    j.editor.scene.active[other]=true
+    assert !game_light(mut j,id,.Some(row))
+    let t=Sheet { tab:1 }
+    sheet_build(mut t,j)
+    assert !labels(t).contains("Add light")
+    j.editor.scene.active[other]=false
+    j.editor.locked=[id]
+    assert !game_light(mut j,id,.Some(row))
+    j.editor.locked=[]
+    j.editor.hidden=[id]
+    assert !game_light(mut j,id,.Some(row))
+    j.editor.hidden=[]
+    assert !game_light_field(mut j,id,2,17)
+    assert j.editor.undo.is_empty()
+    assert game_light(mut j,id,.Some(row))
+    assert !game_light_field(mut j,id,0,5)
+    for k in 1u64..play.LAMP_COLUMNS {
+        assert !game_light_field(mut j,id,k.to_i32(),play.LAMP_LOW[k]-1)
+        assert !game_light_field(mut j,id,k.to_i32(),play.LAMP_HIGH[k]+1)
+    }
+    assert j.editor.undo.len()==1 && object_light(j.editor.scene.game,id)==.Some(row)
+}
+
+test "Inspector light changes show an object's colour, strength and range without losing black" {
+    let j=game_fixture()
+    let id=selected_id(j)
+    let row=play.LAMP_DEFAULT
+    row[0]=id
+    assert game_light(mut j,id,.Some(row))
+    let old=j.editor.scene.clone()
+    assert game_light_field(mut j,id,1,0) && game_light_field(mut j,id,2,28) && game_light_field(mut j,id,3,0)
+    let log=ChangeLog {}
+    change_game(mut log,old,j.editor.scene,true)
+    assert log.rows.len()==3 && log.rows[0].id==id
+    assert log.rows[0].old_rgb==0xffd08a && log.rows[0].new_rgb==0
+    assert log.rows[0].detail.contains("#000000") && log.rows[1].detail.contains("2.8 m") && log.rows[2].detail.contains("0%")
+}

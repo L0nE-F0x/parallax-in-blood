@@ -1,0 +1,240 @@
+namespace engine
+
+priv fn walkway_test_deck(high:bool) -> WalkDeck {
+    if high {
+        WalkDeck { id:17,origin:[0.0,3.0,0.0],space:CrowdSpace { half_x:12.0,half_z:3.0 },
+                   grade:0.375,crest:4.0 }
+    } else {
+        WalkDeck { id:5,space:CrowdSpace { half_x:3.0,half_z:12.0 },along_z:true }
+    }
+}
+
+test "independent deck clocks have the exact planar trajectory through a shared XZ crossing" {
+    let top=walkway_test_deck(true)
+    let under=walkway_test_deck(false)
+    let a=CrowdSpawn { id:24,position:crowd_point(-10.0,0.0),goal:0,next:1 }
+    let b=CrowdSpawn { id:24,position:crowd_point(0.0,-10.0),goal:0,next:1 }
+    let x=[crowd_point(10.0,0.0),a.position]
+    let z=[crowd_point(0.0,10.0),b.position]
+    let w=walkways()
+    walkways_add(mut w,top,[],x,[a])?
+    walkways_add(mut w,under,[],z,[b])?
+    let first=crowd_start(top.space,[],x,[a])?
+    let second=crowd_start(under.space,[],z,[b])?
+    let overlaps=0u32
+    let xbytes=[0u8;80]
+    let zbytes=[0u8;80]
+    let data=[0u8;316]
+    assert walkways_count(w)==2 && walkways_save_size(w)==316
+    assert walkways_at(w,0) is .Some(lower) && lower.id==5
+    assert walkways_at(w,1) is .Some(upper) && upper.id==17
+    for tick in 1u32..1321 {
+        walkways_step(mut w,[])?
+        let _=crowd_step(mut first,false)?
+        let _=crowd_step(mut second,false)?
+        assert crowd_save(first,mut xbytes)?==80 && crowd_save(second,mut zbytes)?==80
+        assert walkways_save(w,mut data)?==316 && data[84..164]==zbytes && data[232..312]==xbytes
+        let high=walkways_agent(w,17,0) ?? { assert false; return }
+        let low=walkways_agent(w,5,0) ?? { assert false; return }
+        let n=high.ground.normal
+        assert (bd(n,n)-1.0).abs()<1e-12 && bd(high.velocity,n).abs()<1e-12
+        if high.ground.position[0].abs()<0.28 {
+            overlaps+=1
+            assert low.ground.position[2].abs()<0.28 && low.ground.position[1]==0.0 && high.ground.position[1]==3.0
+        }
+        if tick==27 || tick==610 || tick==1050 {
+            let resumed=walkways()
+            walkways_add(mut resumed,under,[],z,[b])?
+            walkways_add(mut resumed,top,[],x,[a])?
+            walkways_load(mut resumed,data)?
+            w=move resumed
+        }
+    }
+    assert overlaps>24 && walkways_tick(w)==1320
+}
+
+test "walkway clearance catches a crest intrusion between corners, bad supports and stale geometry" {
+    let a=walkway_test_deck(true)
+    let b=walkway_test_deck(false)
+    let pass=walkway_clearance(a,b)?
+    assert pass.upper==17 && pass.lower==5 && pass.metres==2.75 && pass.spare>0.89
+    // At both Z boundaries the lower deck is far below the upper one.
+    // Its ridge at Z=0 leaves only 1.75 m of room under the slab.
+    b.grade=0.5
+    b.origin[1]=1.0
+    let fail_margin=walkway_clearance(b,a)?
+    assert fail_margin.metres==1.75 && fail_margin.spare<0.0
+    let w=walkways()
+    let p=CrowdSpawn { id:1,position:CrowdPoint {},goal:0,next:0 }
+    let stops=[crowd_point(1.0,1.0)]
+    walkways_add(mut w,a,[],stops,[p])?
+    assert (try walkways_add(mut w,b,[],stops,[p])) is .Err
+    assert (try walkways_add(mut w,a,[],stops,[p])) is .Err
+    b.origin[2]=16.0
+    assert walkway_clearance(a,b)?.upper==0
+    b.grade=0.51
+    assert (try walkway_clearance(a,b)) is .Err
+    assert walkways_count(w)==1 && walkways_people(w,999)==0
+    assert walkways_ground(w,17,[12.1,0.0]) is .None && walkways_ground(w,5,[0.0;2]) is .None
+    assert walkways_ground(w,17,[12.0,0.0]) is .Some(end) && end.position[1]==0.0
+    let data=[0u8;168]
+    assert walkways_save(w,mut data)?==168
+    let changed=walkways()
+    a.crest=3.9
+    walkways_add(mut changed,a,[],stops,[p])?
+    assert (try walkways_load(mut changed,data)) is .Err
+    assert (try walkways_step(mut w,[17])) is .Err && walkways_tick(w)==0
+    walkways_step(mut w,[])?
+    assert (try walkways_add(mut w,b,[],stops,[p])) is .Err
+    assert walkways_tick(w)==1
+}
+
+test "walkway gates close separately and a bad later floor never commits the first" {
+    let w=walkways()
+    let data=[0u8;316]
+    assert walkways_save_size(w)==0 && (try walkways_step(mut w,[])) is .Err
+    for i in 1u32..3 {
+        let d=WalkDeck { id:i,origin:[0.0,i.to_f64()*3.0,0.0],space:CrowdSpace { half_x:4.0,half_z:2.0,gate:true } }
+        let gate=CrowdWall { left: -0.1,right:0.1,back: -2.0,front:2.0 }
+        let a=CrowdSpawn { id:18,position:crowd_point(-2.5,0.0),goal:0,next:0 }
+        walkways_add(mut w,d,[gate],[crowd_point(2.5,0.0)],[a])?
+    }
+    assert (try walkways_step(mut w,[2,2])) is .Err && (try walkways_step(mut w,[44])) is .Err
+    assert walkways_tick(w)==0
+    for _ in 0u64..130 { walkways_step(mut w,[2])? }
+    assert walkways_report(w,1) is .Some(bottom) && !bottom.open && bottom.unreachable==1
+    assert walkways_report(w,2) is .Some(top) && top.open && top.unreachable==0
+    assert walkways_save(w,mut data)?==316
+    walkways_step(mut w,[1])?
+    let check=[0u8;316]
+    let other=[0u8;316]
+    assert walkways_save(w,mut check)?==316
+    assert (try walkways_save(w,mut other[0..315])) is .Err && other==[0u8;316]
+    assert (try walkways_load(mut w,data[0..315])) is .Err
+    for index in [0u64,4,8,12,16,84,164,231,305] {
+        let bad=data
+        bad[index]^=1
+        let sum=crowd_checksum(bad[0..312])
+        crowd_put(mut bad,312,[sum])
+        assert (try walkways_load(mut w,bad)) is .Err
+        assert walkways_save(w,mut other)?==316 && check==other
+    }
+}
+
+test "all four decks support 192 pedestrians and their own saved clock at the fixed storage limit" {
+    let w=walkways()
+    let actors=[CrowdSpawn { id:1,position:CrowdPoint {},goal:0,next:0 };192]
+    for i in 0u64..192 {
+        actors[i].id=i.to_u32()+1
+        actors[i].position=crowd_point((i%16).to_f32()-8.0,(i/16).to_f32()-6.0)
+    }
+    let stops=[crowd_point(13.0,0.0)]
+    for id in [99u32,8,52,3] {
+        let d=WalkDeck { id,space:CrowdSpace { half_x:16.0,half_z:12.0 },origin:[0.0,id.to_f64(),0.0] }
+        walkways_add(mut w,d,[],stops,actors)?
+    }
+    let full=WalkDeck { id:17,space:CrowdSpace { half_x:16.0,half_z:12.0 },origin:[0.0,17.0,0.0] }
+    assert (try walkways_add(mut w,full,[],stops,actors)) is .Err
+    assert walkways_count(w)==4 && walkways_save_size(w)==MAX_WALKWAYS_SAVE
+    let bytes=[0u8;25060]
+    let replay=[0u8;25060]
+    for _ in 0u64..12 { walkways_step(mut w,[])? }
+    assert walkways_save(w,mut bytes)?==25060
+    walkways_step(mut w,[])?
+    walkways_load(mut w,bytes)?
+    assert walkways_save(w,mut replay)?==25060 && bytes==replay
+    for i in 0u64..4 {
+        let d=walkways_at(w,i) ?? { assert false; return }
+        assert walkways_people(w,d.id)==192
+        let a=walkways_agent(w,d.id,191) ?? { assert false; return }
+        assert a.agent.id==192 && a.ground.position[1]==d.id.to_f64()
+    }
+}
+
+test "a Z ramp fits stationary sole contacts and refuses stale gait ticks" {
+    let w=walkways()
+    let d=WalkDeck { id:17,space:CrowdSpace { half_x:4.0,half_z:10.0 },
+        origin:[101.0,4.0,-64.0],along_z:true,grade:0.34,crest:2.0 }
+    let spawn=CrowdSpawn { id:15,position:crowd_point(0.0,-8.0),goal:0,next:0 }
+    walkways_add(mut w,d,[],[crowd_point(0.0,9.0)],[spawn])?
+    let g=walkways_gait(w,17,0,[0.0,1.0])?
+    let last=walkways_pose(w,17,0,g)?
+    assert last.pose.position==[101.0,-72.0] && last.normal[0][2]<0.0
+    let held=0u32
+    for t in 1u32..941 {
+        walkways_step(mut w,[])?
+        if t==1 {
+            assert (try walkways_pose(w,17,0,g)) is .Err
+            assert (try walkways_gait(w,17,0,[0.0,1.0])) is .Err
+        }
+        let agent=walkways_agent(w,17,0) ?? { assert false; return }
+        let p=agent.agent.position
+        let _=gait_step(mut g,t,[p.x.to_f64(),p.z.to_f64()])?
+        let current=walkways_pose(w,17,0,g)?
+        for i in 0u64..2 {
+            let f=current.pose.feet[i]
+            assert current.pose.legs[i].miss<1e-10
+            if f.owner==0 { continue }
+            let point=walkways_ground(w,17,[f.point[0]-101.0,f.point[2]+64.0]) ?? { assert false; return }
+            assert (point.position[1]-f.point[1]).abs()<1e-10
+            if last.pose.feet[i].owner==17 {
+                assert last.pose.feet[i].point==f.point && last.normal[i]==current.normal[i]
+                held+=1
+            }
+        }
+        last=current
+    }
+    assert last.normal[0][2]>0.0 && held>700
+}
+
+test "walkway picks identify a hidden walker by stable deck and local ID" {
+    let w=walkways()
+    let a=CrowdSpawn { id:91,position:CrowdPoint {},goal:0,next:0 }
+    let b=CrowdSpawn { id:12,position:crowd_point(1.0,0.0),goal:0,next:0 }
+    for high in [true,false] {
+        walkways_add(mut w,walkway_test_deck(high),[],[crowd_point(2.0,2.0)],[a,b])?
+    }
+    assert walkways_find(w,5,91) is .Some(first) && first.ground.position[1]==0.0
+    assert walkways_find(w,17,91) is .Some(second) && second.ground.position[1]==3.0
+    assert walkways_find(w,5,2) is .None && walkways_find(w,41,91) is .None
+    let ray=WalkRay { origin:[0.0,10.0,0.0] }
+    let whole=walkways_pick(w,ray)?
+    assert whole.total==4 && whole.walkers==2 && whole.first.deck==17 && whole.first.actor==91
+    assert whole.next.deck==17 && whole.next.actor==0 && whole.next.point[1]==3.0
+    ray.slabs=false
+    let through=walkways_pick(w,ray)?
+    assert through.total==2 && through.next.actor==91 && through.next.deck==5
+    ray.deck=5
+    ray.slabs=true
+    let under=walkways_pick(w,ray)?
+    assert under.first.deck==5 && under.first.actor==91 && under.total==2
+    ray.deck=0
+    ray.walkers=false
+    let surfaces=walkways_pick(w,ray)?
+    assert surfaces.first.deck==17 && surfaces.next.deck==5 && surfaces.walkers==0
+    ray.origin[0]=8.0
+    assert walkways_pick(w,ray)?.first.point[1]==1.5
+    ray.origin[0]=4.0
+    assert walkways_pick(w,ray)?.total==1
+    ray.origin=[1.5,0.5,0.0]
+    ray.direction=[0.0,1.0,0.0]
+    assert walkways_pick(w,ray)?.first.point[1]==2.75
+    ray.origin=[0.0,1.0,0.0]
+    ray.walkers=true
+    ray.direction=[1.0,0.0,0.0]
+    let inside=walkways_pick(w,ray)?
+    assert inside.first.distance==0.0 && inside.first.actor==91 && inside.next.actor==12
+    ray.reach=0.5
+    assert walkways_pick(w,ray)?.total==1
+    ray.origin[2]=0.5
+    assert walkways_pick(w,ray)?.total==0
+    ray.reach=0.0
+    assert (try walkways_pick(w,ray)) is .Err
+    ray.reach=1.0
+    ray.deck=44
+    assert (try walkways_pick(w,ray)) is .Err
+    ray.deck=0
+    ray.direction[1]=2.0
+    assert (try walkways_pick(w,ray)) is .Err
+    assert walkways_tick(w)==0
+}

@@ -1,0 +1,292 @@
+namespace engine
+
+priv fn pin_test_boxes() -> [BoxBody;2] {
+    [BoxBody { id:2,kg:0.0,center:[0.0,0.0,-1.1] },
+     BoxBody { id:8,kg:2.0,center:[1.0,0.0,0.0],size:[2.0,1.0,1.0] }]
+}
+
+priv fn pin_test_joint() -> Hinge {
+    Hinge { id:73,support:2,child:8,axis:[0.0,0.0,1.0],limit:1.0 }
+}
+
+test "off-axis kick conserves pivot momentum and unloaded kinetic energy for one minute" {
+    let h=hinge_world(pin_test_boxes(),[pin_test_joint()])?
+    let hit=BoxKick { id:8,at:[2.0,0.0,0.0],impulse:[0.0,1.0,0.0] }
+    let _=hinge_step(mut h,[0.0;3],[hit])?
+    // I = 2*(1 + (4+1)/12) = 17/6. Angular impulse 2 N·m·s.
+    let omega=12.0f64/17.0
+    for i in 1u32..7201 {
+        let r=hinge_read(h,73) ?? { assert false; return }
+        assert r.broke==0 && r.error_m<1e-12
+        assert (r.speed-omega).abs()<1e-9 && (r.kinetic_j-omega).abs()<1e-9
+        if i>1 { assert (120.0*r.load-2.0*omega*omega).abs()<1e-5 }
+        if i<7200 { let _=hinge_step(mut h,[0.0;3],[])? }
+    }
+    assert hinge_stats(h).tick==7200 && hinge_stats(h).sleeping==0
+}
+
+test "a shear limit is inclusive and a broken pin gives the exact free response" {
+    let boxes=pin_test_boxes()
+    let pin=pin_test_joint()
+    let h=hinge_world(boxes,[pin])?
+    let hit=BoxKick { id:8,at:[1.0,0.0,0.0],impulse:[1.0,0.0,0.0] }
+    let _=hinge_step(mut h,[0.0;3],[hit])?
+    let first=hinge_read(h,73) ?? { assert false; return }
+    assert first.broke==0 && first.reaction==[-1.0,0.0,0.0] && first.kinetic_j==0.0
+    let control=copy_boxes(h.live)
+    hit.impulse[0]=1.001
+    box_impulse(mut control,hit.id,hit.at,hit.impulse)?
+    box_step(mut control,[0.0;3])?
+    let _=hinge_step(mut h,[0.0;3],[hit])?
+    let second=hinge_read(h,73) ?? { assert false; return }
+    assert second.broke==2 && second.substep==1 && second.load==1.001 && second.error_m>0.004
+    let a=[0u8;2564]
+    let b=[0u8;2564]
+    assert box_save(control,mut a)?==box_save(h.live,mut b)? && a==b
+    let bytes=[0u8;2900]
+    let n=hinge_save(h,mut bytes)?
+    assert n==464
+    h=hinge_restore([boxes[1],boxes[0]],[pin],bytes[0..n])?
+    for _ in 0u64..30 {
+        box_step(mut control,[0.0;3])?
+        let _=hinge_step(mut h,[0.0;3],[])?
+        assert box_save(control,mut a)?==box_save(h.live,mut b)? && a==b
+        let after=hinge_read(h,73) ?? { assert false; return }
+        assert after.broke==2 && after.reaction==second.reaction && after.error_m>second.error_m
+    }
+}
+
+test "a free striker loads and breaks the pin through the contact solver" {
+    let base=pin_test_boxes()
+    let striker=BoxBody { id:91,center:[3.0,0.0,0.0],velocity:[-4.0,0.0,0.0] }
+    for limit in [1.0f64,10.0] {
+        let pin=pin_test_joint()
+        pin.limit=limit
+        let h=hinge_world([base[0],striker,base[1]],[pin])?
+        let failed=false
+        let peak=0.0f64
+        for _ in 0u64..60 {
+            let c=hinge_step(mut h,[0.0;3],[])?
+            let r=hinge_read(h,73) ?? { assert false; return }
+            peak=std.num.max(peak,r.load)
+            if r.broke!=0 && !failed {
+                assert c.tick==r.broke && c.a==8 && c.b==91 && c.impulse>0.0
+                failed=true
+            }
+        }
+        assert failed==(limit==1.0) && peak>3.99 && peak<4.01
+        let b=hinge_body(h,91) ?? { assert false; return }
+        assert if failed { b.velocity[0]< -1.3 } else { b.velocity[0].abs()<1e-6 }
+    }
+}
+
+test "separate bearings share a support, sleep, wake and break independently" {
+    let boxes=pin_test_boxes()
+    let extra=BoxBody { id:1,center:[-1.0,0.0,0.0] }
+    let pin=pin_test_joint()
+    let other=Hinge { id:30,support:2,child:1,limit:0.10 }
+    let h=hinge_world([boxes[0],extra,boxes[1]],[pin,other])?
+    let g=[0.0f64,-9.81,0.0]
+    let a=hinge_world([extra,boxes[1],boxes[0]],[other,pin])?
+    for _ in 0u64..120 {
+        let _=hinge_step(mut h,[0.0;3],[])?
+        let _=hinge_step(mut a,[0.0;3],[])?
+    }
+    assert hinge_stats(h).sleeping==2
+    let _=hinge_step(mut h,g,[])?
+    let _=hinge_step(mut a,g,[])?
+    let saved=[0u8;2900]
+    let reversed=[0u8;2900]
+    assert hinge_save(h,mut saved)?==hinge_save(a,mut reversed)? && saved==reversed
+    let load=hinge_read(h,30) ?? { assert false; return }
+    assert hinge_stats(h).sleeping==0 && load.broke==0 && (load.load-9.81/120.0).abs()<1e-12
+    let _=hinge_step(mut h,g,[BoxKick { id:1,at:extra.center,impulse:[0.0,-0.1,0.0] }])?
+    assert hinge_read(h,30) is .Some(x) && x.broke==122
+    assert hinge_read(h,73) is .Some(y) && y.broke==0
+}
+
+test "bad or missing attachments and invalid edits never publish a partial scene" {
+    let boxes=pin_test_boxes()
+    let pin=pin_test_joint()
+    let h=hinge_world(boxes,[pin])?
+    let p=pin
+    p.support=99
+    assert (try hinge_world(boxes,[p])) is .Err
+    p.support=8
+    assert (try hinge_world(boxes,[p])) is .Err
+    p=pin
+    p.id=1
+    assert (try hinge_world(boxes,[pin,p])) is .Err
+    p.axis[0]=0.1
+    assert (try hinge_world(boxes,[p])) is .Err
+    p=pin
+    p.pivot[0]=65.0
+    assert (try hinge_world(boxes,[p])) is .Err
+    let moved=boxes
+    moved[1].velocity[0]=0.1
+    assert (try hinge_world(moved,[pin])) is .Err
+    moved=boxes
+    moved[1].center=boxes[0].center
+    assert (try hinge_world(moved,[pin])) is .Err
+    let before=[0u8;2900]
+    let after=[0u8;2900]
+    let n=hinge_save(h,mut before)?
+    let kick=BoxKick { id:8,at:[1.0,0.0,0.0],impulse:[5.0,0.0,0.0] }
+    let bad=kick
+    bad.id=99
+    assert (try hinge_step(mut h,[0.0;3],[kick,bad])) is .Err
+    assert (try hinge_step(mut h,[0.0;3],[kick;17])) is .Err
+    assert (try hinge_step(mut h,[100.0;3],[kick])) is .Err
+    assert hinge_save(h,mut after)?==n && before==after
+    let short=[78u8;463]
+    assert (try hinge_save(h,mut short)) is .Err && short==[78u8;463]
+    p=pin
+    p.limit=2.0
+    assert (try hinge_restore(boxes,[p],before[0..n])) is .Err
+    for length in [0u64,43,n-1,n+1] { assert (try hinge_restore(boxes,[pin],before[0..length])) is .Err }
+    for offset in [0u64,4,8,12,44,48,52,56,80,n-8] {
+        let data=before
+        data[offset]^=1
+        let sum=box_checksum(data,n-4)
+        box_word(mut data,n-4,sum)
+        assert (try hinge_restore(boxes,[pin],data[0..n])) is .Err
+    }
+}
+
+test "off-centre pin sweeps veto a corner strike hidden between both endpoint poses" {
+    // One substep of yaw through atan(0.5/3.5). The corner's outermost
+    // X lies just beyond both endpoint poses and a centre-only arc bound.
+    let support=BoxBody { id:2,kg:0.0,center:[0.0,1.0,0.0] }
+    let cube=BoxBody { id:8,center:[2.9745310311657653,1.0,-0.390083509817997],
+        rotation:[0.0,0.065152345614253,0.0,0.9978753288166619],spin:[0.0,2.7601216764366874,0.0],
+        velocity:[-1.0766779510691569,0.0,-8.2100675763542] }
+    let joint=Hinge { id:73,support:2,child:8,pivot:[0.0,1.0,0.0],limit:2.0 }
+    let h=hinge_world([cube,support],[joint])?
+    let control=hinge_world([support,cube],[joint])?
+    let query=HingeQuery { gravity:[0.0;3],pair:[8,2] }
+    let paths=[BoxSweep { id:911 };3]
+    assert (try hinge_step_swept(mut h,query,[],mut paths[0..1])) is .Err
+    assert (try hinge_step_swept(mut h,HingeQuery { pair:[0,8] },[],mut paths)) is .Err
+    assert (try hinge_step_pair(mut h,[0.0;3],[],0,0)) is .Err
+    assert (try hinge_step_pair(mut h,[0.0;3],[],8,99)) is .Err
+    assert hinge_stats(h).tick==0 && paths[0].id==911
+    let _=hinge_step_swept(mut control,query,[],mut paths)?
+    let end=hinge_body(control,8) ?? { assert false; return }
+    let left=3.81546f64-0.28
+    let largest=std.num.max(box_bounds(cube)?.high[0],box_bounds(end)?.high[0])
+    let centre_pad=3.0f64.sqrt()/2.0*0.0231*0.0231/8.0
+    assert hinge_stats(control).substeps==1 && largest+centre_pad+0.00005<left
+    assert paths[1].id==8 && paths[1].low[1]>=0.499999 && paths[1].high[0]>=12.5f64.sqrt()
+    let worker=CrowdSpawn { id:77,position:crowd_point(3.81546,0.0),goal:0,next:0 }
+    let c=crowd_start(CrowdSpace { half_x:6.0,half_z:4.0 },[],[crowd_point(5.5,0.0)],[worker])?
+    let saved=[0u8;464]
+    let after=[0u8;464]
+    let people=[0u8;80]
+    let check=[0u8;80]
+    assert hinge_save(h,mut saved)?==464 && crowd_save(c,mut people)?==80
+    paths=[BoxSweep { id:911 };3]
+    let veto=crowd_hinge_step(mut c,mut h,false,CrowdLayer {},query,[],mut paths)?
+    assert veto.route.blocked_agent==77 && veto.route.blocker==8 && veto.route.report.tick==0
+    assert veto.blocked.id==8 && veto.blocked.high[0]>=12.5f64.sqrt()
+    assert veto.bearing is .Some(r) && r.pin.id==73 && r.broke==0 && r.load>0.18
+    assert paths[1].id==911 && hinge_save(h,mut after)?==464 && after==saved
+    assert crowd_save(c,mut check)?==80 && people==check
+    // Cancel the opening angular momentum. The same tick can now commit.
+    let at=plus3(cube.center,sub3(cube.center,joint.pivot),1.0/54.0)
+    let stop=BoxKick { id:8,at,impulse:scale3(cube.velocity,-1.0) }
+    let ok=crowd_hinge_step(mut c,mut h,false,CrowdLayer {},query,[stop],mut paths)?
+    assert ok.route.blocked_agent==0 && ok.route.report.tick==1 && ok.blocked.id==0 && ok.bearing is .None
+    assert hinge_stats(h).tick==1 && paths[0].id==2 && paths[1].id==8 && paths[2].id==911
+    assert paths[1].high[0]+0.00005<left
+}
+
+test "a rejected collapse leaves the bearing intact and permits a different impulse on the same tick" {
+    let boxes=pin_test_boxes()
+    let joint=pin_test_joint()
+    let h=hinge_world(boxes,[joint])?
+    let c=shift_walker(2.32)?
+    let bounds=[BoxSweep { id:777 };2]
+    let q=HingeQuery { gravity:[0.0;3] }
+    let kick=BoxKick { id:8,at:boxes[1].center,impulse:[36.0,0.0,0.0] }
+    let rejected=crowd_hinge_step(mut c,mut h,false,CrowdLayer {},q,[kick],mut bounds)?
+    assert rejected.route.blocked_agent==77 && rejected.route.blocker==8 && rejected.blocked.high[0]>=2.149999
+    assert rejected.bearing is .Some(r) && r.broke==1 && r.load==36.0 && r.kinetic_j==324.0
+    assert hinge_read(h,73) is .Some(actual) && actual.broke==0 && actual.kinetic_j==0.0
+    assert bounds[0].id==777 && hinge_stats(h).tick==0 && crowd_report(c).tick==0
+    kick.impulse[0]=0.99
+    let accepted=crowd_hinge_step(mut c,mut h,false,CrowdLayer {},q,[kick],mut bounds)?
+    assert accepted.route.blocked_agent==0 && bounds[1].high[0]==2.0 && hinge_stats(h).tick==1
+}
+
+priv fn hinge_workers() -> Crowd fails { CrowdError } {
+    let stops=[CrowdPoint {};4]
+    let people=[CrowdSpawn { id:1,position:CrowdPoint {},goal:0,next:0 };4]
+    for i in 0u64..4 {
+        let z=i.to_f32()*0.78-0.7
+        stops[i]=crowd_point(4.5,z)
+        let index=i.to_u32()
+        people[i]=CrowdSpawn { id:index+51,position:crowd_point(-4.5,z),goal:index,next:index }
+    }
+    let post=CrowdWall { left: -0.2,right:0.2,back: -2.15,front: -1.75 }
+    let stop=CrowdWall { left:2.25,right:2.65,back: -2.6,front: -2.2 }
+    crowd_start(CrowdSpace { half_x:6.0,half_z:4.0 },[post,stop],stops,people)?
+}
+
+test "four workers reroute around a moving gate or fallen panel through five combined restores" {
+    let boxes=[BoxBody { id:2,kg:0.0,center:[0.0,0.75,-1.95],size:[0.4,1.5,0.4] },
+               BoxBody { id:8,kg:1.5,center:[0.0,0.9,0.0],size:[0.25,1.0,3.0] },
+               BoxBody { id:9,kg:0.0,center:[0.0,-0.25,0.0],size:[14.0,0.5,10.0] },
+               BoxBody { id:10,kg:0.0,center:[2.45,0.60,-2.4],size:[0.4,1.2,0.4] }]
+    let joint=Hinge { id:73,support:2,child:8,pivot:[0.0,0.9,-1.6],limit:1.5 }
+    for shear in [false,true] {
+        let h=hinge_world(boxes,[joint])?
+        let c=hinge_workers()?
+        let uninterrupted=hinge_world(boxes,[joint])?
+        let control=hinge_workers()?
+        let paths=[BoxSweep {};4]
+        let query=HingeQuery { pair:[8,if shear { 9u32 } else { 10u32 }] }
+        let kick=if shear { BoxKick { id:8,at:[0.0,0.9,0.0],impulse:[0.0,0.0,3.0] } }
+                 else { BoxKick { id:8,at:[0.0,0.9,1.5],impulse:[2.4,0.0,0.0] } }
+        let selected=0u32
+        let diverted=0u32
+        let first=0u32
+        for tick in 1u32..721 {
+            let len=if tick==49 { 1u64 } else { 0u64 }
+            let inputs=[kick]
+            let before=c.agents
+            let result=crowd_hinge_step(mut c,mut h,false,CrowdLayer {},query,inputs[0..len],mut paths)?
+            assert result.route.blocked_agent==0 && result.route.report.tick==tick && result.route.count==1
+            assert paths[1].id==8 && paths[1].dynamic
+            let barrier=crowd_barrier(c,CrowdLayer {},paths[1])? ?? { assert false; return }
+            for i in 0u64..4 {
+                assert crowd_wall_clear(barrier.bounds,before[i].position,c.agents[i].position,c.space.radius)
+            }
+            if result.contact.tick!=0 && first==0 { first=result.contact.tick }
+            diverted+=result.route.diverted
+            if tick>240 { selected+=result.route.diverted }
+            // Reproduce the integrated operation manually on a separate,
+            // uninterrupted world using only the public single-system APIs.
+            let exact=hinge_step_pair(mut uninterrupted,query.gravity,inputs[0..len],query.pair[0],query.pair[1])?
+            let expected=crowd_step_around(mut control,false,[barrier])?
+            assert exact.tick==result.contact.tick && exact.impulse==result.contact.impulse
+            assert expected.diverted==result.route.diverted
+            if tick==48 || tick==49 || tick==63 || tick==185 || tick==360 || tick==720 {
+                let a=[0u8;776]
+                let b=[0u8;776]
+                let x=[0u8;176]
+                let y=[0u8;176]
+                assert hinge_save(h,mut a)?==776 && hinge_save(uninterrupted,mut b)?==776 && a==b
+                assert crowd_save(c,mut x)?==176 && crowd_save(control,mut y)?==176 && x==y
+                if tick<720 {
+                    h=hinge_restore(boxes,[joint],a)?
+                    c=hinge_workers()?
+                    crowd_load(mut c,x)?
+                }
+            }
+        }
+        assert first>49 && diverted>0
+        let r=hinge_read(h,73) ?? { assert false; return }
+        assert (r.broke==49)==shear && (selected>0)==shear
+        for i in 0u64..4 { assert c.agents[i].arrivals==1 }
+    }
+}

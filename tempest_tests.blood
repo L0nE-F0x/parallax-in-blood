@@ -1,0 +1,329 @@
+namespace parallax
+
+priv const TEMPEST_TEST: str = """
+{"play":"tempest","tempest":{"keeper":9,"coil":2,"glass":3,"bench":4,"beacon":5}}
+"""
+
+priv const TEMPEST_LAYOUT: str = """
+PARALLAX 4
+0 2 3 10 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1
+-250 1200 5 0 1 2
+-230 1200 7 0 1 3
+-190 1200 24 0 0 5
+-210 1200 6 0 1 4
+-270 1200 7 0 1 9
+"""
+
+test "Tempest binds distinct stable IDs independent of row order and refuses malformed components" {
+    let j=project_fixture()
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    let route=tempest_config(TEMPEST_TEST,j.editor.scene) ?? { assert false; return }
+    assert route.indices[0]==4 && route.indices[4]==2
+    for id in ["","2","0","1","15","-1","2.0","false","null","{}","[5]","4294967301","\"5\""] {
+        assert tempest_config(TEMPEST_TEST.replace(":5}",":$id}"),j.editor.scene) is .None
+    }
+    for field in ["","target","Keeper","keeper\":9,\"keeper","keeper\":9,\"extra"] {
+        assert tempest_config(TEMPEST_TEST.replace("keeper",field),j.editor.scene) is .None
+    }
+    for doc in ["","{}","{\"tempest\":[]}","{\"tempest\":{}}","$TEMPEST_TEST {}"] {
+        assert tempest_config(doc,j.editor.scene) is .None
+    }
+    j.editor.scene.count=4
+    assert tempest_config(TEMPEST_TEST,j.editor.scene) is .None
+}
+
+test "Mara checks ground contact, either collection order, recipe, cues, inventory and epilogue" {
+    let j=project_fixture()
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    j.editor.half_z[1]=0.25
+    j.editor.half_x[1]=0.5
+    j.editor.scene.items[0].yaw=90
+    tempest_start(mut j,TEMPEST_TEST)
+    assert j.tempest.active && !j.lantern && tempest_weather(j.tempest)==1.0
+    assert (j.tempest.sites[1].z-1204.1f32).abs()<0.001f32
+    let origin=j.tempest.sites[0]
+    j.pilot.x=origin.x.to_f64()
+    j.pilot.z=origin.z.to_f64()+2.0
+    assert !tempest_near(j,0)
+    surface.land(mut j.pilot,j.heights)
+    assert tempest_near(j,0)
+    tempest_key(mut j,'j')
+    assert surface.airborne(j.pilot) && !tempest_near(j,0)
+    surface.land(mut j.pilot,j.heights)
+    surface.land(mut j.pilot,j.heights)
+    j.pilot.y+=3.0
+    assert !tempest_near(j,0)
+    j.pilot.y-=3.0
+    j.viewer.clock.paused=true
+    tempest_key(mut j,13)
+    assert j.tempest.actions==0
+    j.viewer.clock.paused=false
+    for role in [0u64,2u64,1u64,3u64,4u64] {
+        let p=j.tempest.sites[role]
+        j.pilot.x=p.x.to_f64()
+        j.pilot.z=p.z.to_f64()+2.0
+        assert tempest_target(j.tempest,player_position(j))==role
+        assert tempest_near(j,role)
+        assert tempest_flags(j,role)==[3i32,19,3,27,35][role]
+        tempest_key(mut j,13)
+        assert engine.step_done(j.tempest.quest,role.to_u32())
+        assert tempest_tick(mut j)==[2i32,1,1,2,4][role]
+        tempest_key(mut j,13)
+        assert !surface.moving(j.transit)
+        for _ in 0u64..29u64 { assert tempest_tick(mut j)==0 }
+    }
+    assert j.lantern && tempest_flags(j,4)==65 && !tempest_finished(j.tempest)
+    let weather=tempest_weather(j.tempest)
+    for _ in 0u64..690u64 {
+        assert tempest_tick(mut j)==0
+        let current=tempest_weather(j.tempest)
+        assert current<=weather && current>=0.0
+        weather=current
+    }
+    assert weather==0.0 && tempest_finished(j.tempest)
+    let before=j.tempest.ticks
+    assert tempest_tick(mut j)==0 && j.tempest.ticks==before
+}
+
+test "Tempest renders bounded animated parts and removes the pickups as they are collected" {
+    let j=project_fixture()
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    tempest_start(mut j,TEMPEST_TEST)
+    let previous=512i32
+    for stage in 0u32..6u32 {
+        let out:Vec<f32> = []
+        let groups=[0i32;6]
+        append_tempest(j,mut out,mut groups)
+        let count=0i32
+        for size in groups { assert size>=0 && size<=256; count+=size }
+        for n in out { assert n.is_finite() }
+        assert count>60 && count<=512 && out.len()==count.to_u64()*16
+        if stage==2 || stage==3 { assert count<previous }
+        previous=count
+        if stage<5 {
+            assert engine.complete_step(mut j.tempest.quest,tempest_step(stage))
+            j.tempest.actions+=1
+            j.tempest.ticks+=67
+        }
+    }
+}
+
+test "Tempest lands, accepts manual steering, plays to rescue, restarts and restores the editor" {
+    let j=project_fixture()
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    let p=Project { manifest:TEMPEST_TEST }
+    project_begin(mut p,mut j)
+    let scene=encode_project_scene(j.editor.scene,j.settings,8)
+    let start=j.pilot.x
+    assert project_play(mut p,mut j)
+    let run=RunState { tempest:true,manifest:TEMPEST_TEST }
+    let sound=Sound {}
+    reset_run(mut run,mut j)
+    assert j.tempest.active && !surface.grounded(j.pilot)
+    let landed=false
+    let took_off=false
+    for frame in 0u64..1800u64 {
+        let input=Vec.filled(10,0.0f32)
+        if frame==120 {
+            assert project_pause(mut p,mut j) && j.viewer.clock.paused
+            tempest_key(mut j,13)
+            assert !surface.moving(j.transit)
+            assert project_play(mut p,mut j) && !j.viewer.clock.paused
+        }
+        let x=j.pilot.x
+        if frame>=120 && frame<132 { input[4]= -1.0 } else { tempest_demo(mut j,mut input) }
+        let dt=(frame+1)*1000000000/30-frame*1000000000/30
+        advance_run(mut run,mut j,dt,mut input,mut sound)
+        if frame==120 { assert j.pilot.x<x }
+        if surface.grounded(j.pilot) { landed=true } else if landed { took_off=true }
+        if tempest_finished(j.tempest) { break }
+    }
+    let result=run_display(run,j)
+    assert landed && took_off && result.finished && result.ticks<7200
+    assert result.completed==5 && result.score==500 && j.lantern
+    reset_run(mut run,mut j)
+    assert j.tempest.active && !j.lantern && j.tempest.actions==0 && j.tempest.ticks==0
+    assert !engine.step_done(j.tempest.quest,0)
+    assert project_stop(mut p,mut j) && j.pilot.x==start && !j.tempest.active
+    assert encode_project_scene(j.editor.scene,j.settings,8)==scene
+}
+
+test "Tempest applies flight and walking input gains per tick when the transition lands inside a frame" {
+    let j=project_fixture()
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    j.settings.open=false
+    let landed=engine.Vec3 {}
+    let flown=engine.Vec3 {}
+    for rate in [7u64,30u64,60u64,144u64] {
+        let run=RunState { tempest:true,manifest:TEMPEST_TEST }
+        let sound=Sound {}
+        reset_run(mut run,mut j)
+        tempest_key(mut j,13)
+        for frame in 0u64..rate*4 {
+            if frame==rate*2 {
+                assert surface.grounded(j.pilot) && !surface.moving(j.transit)
+                let p=player_position(j)
+                if rate!=7 { assert landed.x==p.x && landed.z==p.z && landed.y==p.y }
+                landed=p
+                tempest_key(mut j,13)
+            }
+            let input=Vec.filled(10,0.0f32)
+            input[3]=1.0
+            input[4]=0.36
+            input[5]=0.6
+            let dt=(frame+1)*1000000000/rate-frame*1000000000/rate
+            advance_run(mut run,mut j,dt,mut input,mut sound)
+        }
+        assert !surface.grounded(j.pilot) && !surface.moving(j.transit) && j.tempest.ticks==480
+        let p=player_position(j)
+        if rate!=7 { assert flown.x==p.x && flown.z==p.z && flown.y==p.y }
+        flown=p
+    }
+}
+
+test "the harbor survey rejects dry land, a narrow shoal, invalid grids and off-map channels" {
+    let p=Placement { x:1,z:1,height:24,yaw:0,slot:0,id:1 }
+    assert find_channel([],p) is .None
+    let h=Vec.filled(surface.SIDE*surface.SIDE,4.0f32)
+    assert find_channel(h,p) is .None
+    for z in 1022u64..1027u64 {
+        for x in 1010u64..1039u64 { h[z*surface.SIDE+x]= -0.72 }
+    }
+    assert channel_clear(h,0.0,0.0,true) && !channel_clear(h,0.0,0.0,false)
+    assert !channel_clear(h,1960.0,0.0,true)
+    h[1023*surface.SIDE+1013]=0.1
+    assert !channel_clear(h,0.0,0.0,true)
+}
+
+test "the three trawlers stay over open water on each stock island within the dynamic instance budget" {
+    provide { std.tasks.PoolTasks } {
+        for island in surface.ASTER..=surface.EMBER {
+            let h=surface.island_map(island_seed(island),island)
+            let j=start_journey(Options { scene:COAST,edit:true,traffic:0 },move h)
+            let layout=TEMPEST_LAYOUT.clone()
+            if island==surface.ASTER {
+                for role in 0i32..5i32 {
+                    let x= -270+role*20
+                    let y= -1524+role*16
+                    layout=layout.replace("$x 1200","$y 680")
+                }
+            }
+            assert install_layout(mut j,layout,true)
+            tempest_start(mut j,TEMPEST_TEST)
+            let lane=j.tempest.channel ?? { assert false; return }
+            for i in 0u64..3u64 {
+                let at=trawler_pose(lane,i,0.0,0.0)
+                let end=trawler_pose(lane,i,6.0,1.0)
+                assert ((at[12]-end[12])*lane.dx+(at[14]-end[14])*lane.dz-19.0).abs()<0.001
+                for tick in 0u64..=720u64 {
+                    let u=tick.to_f64()/720.0
+                    let m=trawler_pose(lane,i,tick.to_f64()/120.0,u*u*(3.0-2.0*u))
+                    for x in [-2.0f32,2.0f32] {
+                        for z in [-5.0f32,5.0f32] {
+                            let a=m[12]+x*m[0]+z*m[8]
+                            let b=m[14]+x*m[2]+z*m[10]
+                            assert surface.height(j.heights,a.to_f64(),b.to_f64())<= -0.47
+                        }
+                    }
+                }
+            }
+            for stage in 0u32..6u32 {
+                let out=Vec.filled(128u64*16,0.0f32)
+                let groups=[0i32;6]
+                groups[0]=128
+                append_tempest(j,mut out,mut groups)
+                let total=0i32
+                for n in groups { assert n>=0 && n<=256; total+=n }
+                assert total>=300 && total<=512 && out.len()==total.to_u64()*16
+                for value in out { assert value.is_finite() }
+                if stage<5 {
+                    assert engine.complete_step(mut j.tempest.quest,tempest_step(stage))
+                    j.tempest.actions+=1
+                    j.tempest.ticks+=28
+                }
+            }
+        }
+    }
+}
+
+priv fn tempest_switch(mut j:Journey,mut run:RunState) {
+    reset_run(mut run,mut j)
+    for role in 0u32..4u32 {
+        assert engine.complete_step(mut j.tempest.quest,tempest_step(role))
+        j.tempest.actions+=1
+    }
+    let p=j.tempest.sites[4]
+    j.pilot.x=p.x.to_f64()
+    j.pilot.z=p.z.to_f64()+2.5
+    j.pilot.yaw=2.8
+    surface.land(mut j.pilot,j.heights)
+    j.tempest.ticks=36
+    tempest_key(mut j,13)
+    assert j.tempest.actions==5 && j.lantern && j.tempest.guided
+    assert tempest_flags(j,4)==193
+}
+
+test "guided departure follows the same flight at different frame rates with free control afterwards" {
+    let j=project_fixture()
+    j.settings.open=false
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    let at=engine.Vec3 {}
+    for rate in [7u64,30u64,60u64,144u64] {
+        let run=RunState { tempest:true,manifest:TEMPEST_TEST }
+        let sound=Sound {}
+        tempest_switch(mut j,mut run)
+        for frame in 0u64..6*rate {
+            let input=Vec.filled(10,0.0f32)
+            let dt=(frame+1)*1000000000/rate-frame*1000000000/rate
+            advance_run(mut run,mut j,dt,mut input,mut sound)
+        }
+        assert !j.tempest.guided && tempest_finished(j.tempest) && j.tempest.ticks==756
+        assert !surface.grounded(j.pilot) && !surface.moving(j.transit) && tempest_flags(j,4)==64
+        let p=player_position(j)
+        if rate!=7 { assert p.x==at.x && p.z==at.z && p.y==at.y }
+        at=p
+        tempest_key(mut j,13)
+        assert surface.moving(j.transit)
+    }
+}
+
+test "a drag, arrow, movement or Enter cancels the guided shot even during takeoff" {
+    let j=project_fixture()
+    j.settings.open=false
+    assert install_layout(mut j,TEMPEST_LAYOUT,true)
+    let run=RunState { tempest:true,manifest:TEMPEST_TEST }
+    let sound=Sound {}
+    for axis in [0u64,1,3,4,5,6,7] {
+        tempest_switch(mut j,mut run)
+        let input=Vec.filled(10,0.0f32)
+        input[axis]=1.0
+        advance_run(mut run,mut j,0,mut input,mut sound)
+        assert !j.tempest.guided && j.tempest.actions==5
+        for _ in 0u64..8u64 {
+            let idle=Vec.filled(10,0.0f32)
+            advance_run(mut run,mut j,250000000,mut idle,mut sound)
+        }
+        assert surface.grounded(j.pilot) && !surface.moving(j.transit)
+    }
+    tempest_switch(mut j,mut run)
+    let idle=Vec.filled(10,0.0f32)
+    j.viewer.clock.paused=true
+    advance_run(mut run,mut j,250000000,mut idle,mut sound)
+    assert j.tempest.ticks==36 && j.tempest.guided
+    j.viewer.clock.paused=false
+    for _ in 0u64..2u64 {
+        let input=Vec.filled(10,0.0f32)
+        advance_run(mut run,mut j,250000000,mut input,mut sound)
+    }
+    assert surface.moving(j.transit) && j.tempest.guided
+    tempest_key(mut j,13)
+    assert !j.tempest.guided
+    let x=j.pilot.x
+    for _ in 0u64..4u64 {
+        let input=Vec.filled(10,0.0f32)
+        advance_run(mut run,mut j,250000000,mut input,mut sound)
+    }
+    assert !surface.moving(j.transit) && !surface.grounded(j.pilot) && j.pilot.x==x
+    tempest_key(mut j,13)
+    assert surface.moving(j.transit) && j.tempest.actions==5
+}

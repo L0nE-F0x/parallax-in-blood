@@ -1,0 +1,145 @@
+namespace play
+
+test "streamed removal rejects missing identities and scene-only payloads" {
+    let d=world_of(0)
+    d.settings[17]=600
+    d.settings[18]=1
+    let _=add(mut d,HAZARD,10,0,1,1)
+    when(mut d,1,0,0,REMOVE_SCENERY,0,2080,0)
+    assert check(d)[0].code=="scenery_target"
+    d.rules[0][4]=2147483646
+    for bad in [-1i32,4096] {
+        d.rules[0][5]=bad
+        assert check(d)[0].code=="scenery_target"
+    }
+    for key in [0i32,2080,4095] {
+        d.rules[0][5]=key
+        assert check(d).is_empty()
+        assert scenery_target(d,[0u8;32]).is_some() && encode(d,SHAPES).is_none()
+        let bytes=encode_in(d,SHAPES,[8u8;32]) ?? { assert false; [] }
+        let s=State {}
+        assert start(mut s,bytes,1)
+        assert rule(s,0,4)==2147483646 && rule(s,0,5)==key
+        let n=bytes.len()-32
+        bytes.truncate(n)
+        bytes[4]=1
+        assert !start(mut s,bytes,1)
+    }
+}
+
+priv fn scenery_yard() -> Land {
+    let l=Land {}
+    let _=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    let _=l.announce(1,0,64.0,-64.0,192.0,64.0)
+    l
+}
+
+priv fn scenery_wall() -> Vec<Block> {
+    let wall=Block { x:2.0,y:0.0,z:0.0,half_x:0.7,half_z:2.0,reach:2.2,tall:2.0,id:1000007 }
+    let top=wall
+    top.y=2.0
+    [wall,top]
+}
+
+test "streamed removal commits once, persists across eviction and restores on restart" {
+    let d=world_of(0)
+    for _ in 0u64..2 { when(mut d,1,0,0,REMOVE_SCENERY,1000007,2080,0) }
+    let payload=encode_in(d,SHAPES,[8u8;32]) ?? { assert false; [] }
+    let s=State {}
+    assert start(mut s,payload,1)
+    let initial=write_save(s,payload)
+    let l=scenery_yard()
+    let rows=[0u32;192]
+    let short=[9u32;191]
+    assert step_in(mut s,100,0,0,mut l)==WAIT
+    assert removed_scenery(s,mut rows)==0 && s.tick==0 && l.wanted()==[0u64]
+    l.put(0,scenery_wall())
+    l.put(1,[Block { x:68.0,reach:1.0,tall:1.0,id:1000007 }])
+    assert blocks_in(l,-2.0,-3.0,5.0,3.0).len()==2
+    let before=s.clone()
+    assert step_in(mut s,100,0,0,mut l)==1
+    let .Some(fired)=rule_use(before,s,0) else { assert false; return }
+    assert fired.object==1000007 && fired.value==2080 && fired.action==REMOVE_SCENERY
+    assert removed_scenery(s,mut rows)==1 && rows[0]==2080 && rows[1]==1000007 && rows[2]==0
+    assert removed_scenery(s,mut short)==0 && short[0]==9
+    assert blocks_in(l,-2.0,-3.0,5.0,3.0).is_empty()
+    // A matching ID in another square is independent.
+    assert blocks_in(l,66.0,-2.0,70.0,2.0).len()==1
+    let saved=write_save(s,payload)
+    let resumed=State {}
+    assert read_save(mut resumed,saved,payload)
+    let cold=scenery_yard()
+    assert step_in(mut resumed,100,0,0,mut cold)==WAIT
+    assert resumed.tick==s.tick && digest(resumed)==digest(s)
+    cold.put(0,scenery_wall())
+    for i in 0u64..140 {
+        if i%20==0 {
+            cold.trim(0)
+            assert !cold.has(0)
+            assert step_in(mut resumed,100,0,0,mut cold)==WAIT
+            cold.put(0,scenery_wall())
+        }
+        assert step_in(mut s,100,0,0,mut l)==1
+        assert step_in(mut resumed,100,0,0,mut cold)==1
+        assert digest(s)==digest(resumed)
+    }
+    assert resumed.objects[0].x>4.0
+    let changed=encode_in(d,SHAPES,[7u8;32]) ?? { assert false; [] }
+    assert !read_save(mut resumed,saved,changed) && digest(s)==digest(resumed)
+    assert read_save(mut resumed,initial,payload)
+    cold.sync_scenery(resumed)
+    assert blocks_in(cold,-2.0,-3.0,5.0,3.0).len()==2
+    assert removed_scenery(resumed,mut rows)==0
+}
+
+test "streamed comparison borrows one Land without sharing either run's removals" {
+    let old=world_of(0)
+    let now=world_of(0)
+    when(mut now,1,0,0,REMOVE_SCENERY,1000007,2080,0)
+    now.rule_ids=[42]
+    let hash=[8u8;32]
+    let .Some(pair)=consequences_in(old,now,SHAPES,1,hash) else { assert false; return }
+    let land=scenery_yard()
+    assert !compare_control(mut pair,100,0,0)
+    land.put(0,scenery_wall())
+    let x=pair.saved.objects[0].x
+    pair.saved.objects[0].x=68.0
+    assert !compare_control_in(mut pair,100,0,0,mut land)
+    assert pair.earlier.tick==0 && pair.saved.tick==0 && pair.through==0
+    pair.saved.objects[0].x=x
+    land.put(1,[])
+    for _ in 0u64..140 { assert compare_control_in(mut pair,100,0,0,mut land) }
+    assert pair.earlier.objects[0].x<2.0 && pair.saved.objects[0].x>4.0
+    let .Some(diff)=pair.first_action else { assert false; return }
+    let .Some(after)=diff.after else { assert false; return }
+    assert diff.tick==1 && after.id==42 && after.use.object==1000007 && diff.before.is_none()
+}
+
+test "two streamed indices keep distinct geometry and wait together before comparing positions" {
+    let doc=world_of(0)
+    let .Some(pair)=consequences_between(doc,doc,SHAPES,1,Place {},Place {},[1u8;32],[2u8;32]) else { assert false; return }
+    let wall=scenery_yard()
+    let open=scenery_yard()
+    wall.put(0,scenery_wall())
+    assert !compare_control_in(mut pair,100,0,0,mut wall)
+    assert !compare_control_between(mut pair,100,0,0,mut wall,mut open)
+    assert pair.earlier.tick==0 && pair.saved.tick==0 && pair.first_position.is_none()
+    open.put(0,[])
+    for _ in 0u64..140 { assert compare_control_between(mut pair,100,0,0,mut wall,mut open) }
+    let .Some(d)=pair.first_position else { assert false; return }
+    assert d.tick>0 && d.tick<140 && d.before[0]<d.after[0]
+    assert pair.first_action.is_none() && pair.earlier.objects[0].x<2.0 && pair.saved.objects[0].x>4.0
+}
+
+test "streamed removal holds the full rule table without exceeding the snapshot" {
+    let d=world_of(0)
+    for i in 0i32..64 { when(mut d,1,0,0,REMOVE_SCENERY,2000000+i,i,0) }
+    let payload=encode_in(d,SHAPES,[1u8;32]) ?? { assert false; [] }
+    let s=State {}
+    assert start(mut s,payload,1)
+    let l=scenery_yard()
+    l.put(0,scenery_wall())
+    assert step_in(mut s,0,0,0,mut l)==1
+    let rows=[0u32;192]
+    assert removed_scenery(s,mut rows)==64 && rows[189]==63 && rows[190]==2000063 && rows[191]==63
+}

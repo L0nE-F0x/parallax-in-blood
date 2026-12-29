@@ -1,0 +1,222 @@
+namespace parallax
+
+// Reconstruct the sound state from the beginning of this particular run.
+// Retain only the requested frames and a bounded list of event annotations.
+priv struct ReplayMix {
+    first:u64
+    stop:u64
+    only:i32 = 0
+    sound:Sound = Sound {}
+    clips:Clips = Clips {}
+    loops:[i32;17] = [0;17]
+    cursor:u64 = 0
+    work:u64 = 0
+    wave:std.bytes.Bytes = std.bytes.Bytes.new()
+    peak_frame:u64 = 0
+    high:i32 = 0
+    raw_peak:f32 = 0.0
+    clipped:u32 = 0
+    first_clip:u64 = 0
+    meters:ReplayMeters = ReplayMeters {}
+    notes:Vec<str> = []
+    requests:u32 = 0
+    muted:u32 = 0
+    missing:u32 = 0
+    deferred:u32 = 0
+    lost_layers:u32 = 0
+    replaced:u32 = 0
+    interrupted:u32 = 0
+    full_ticks:u32 = 0
+    carried:u64 = 0
+}
+
+priv fn begin_wave(mut m:ReplayMix) {
+    let bytes=((m.stop-m.first)*MIX_TICK*4).to_u32()
+    m.wave=std.bytes.Bytes.with_capacity(soundfile.HEADER+bytes.to_u64())
+    m.wave.push_bytes(b"RIFF")
+    m.wave.push_u32_le(bytes+36)
+    m.wave.push_bytes(b"WAVEfmt ")
+    m.wave.push_u32_le(16)
+    m.wave.push_u16_le(1)
+    m.wave.push_u16_le(2)
+    m.wave.push_u32_le(24000)
+    m.wave.push_u32_le(96000)
+    m.wave.push_u16_le(4)
+    m.wave.push_u16_le(16)
+    m.wave.push_bytes(b"data")
+    m.wave.push_u32_le(bytes)
+}
+
+@derive(Copy)
+priv struct OutputMeter {
+    peak:i32 = 0
+    clipped:u32 = 0
+    squares:u64 = 0
+}
+
+priv struct BusMeter {
+    squares:f64 = 0.0
+    partial:f64 = 0.0
+    quiet:u64 = 0
+    first:u64 = 0
+}
+
+priv struct ReplayMeters {
+    stereo:[OutputMeter;2] = [OutputMeter {};2]
+    builtin:BusMeter = BusMeter {}
+    files:BusMeter = BusMeter {}
+    overlap:u64 = 0
+}
+
+// Follow the same absolute tick boundaries even inside a 256-frame mixer
+// block. Only compare active signals. The ratio flags a potential masking
+// problem, with no attempt to predict perception from broad-band levels.
+priv fn meter_bus(mut bus:BusMeter,tick:u64,competing:f64) {
+    if bus.partial*16.0<=competing {
+        if bus.quiet==0 { bus.first=tick }
+        bus.quiet+=1
+    }
+}
+
+priv fn meter_frame(mut meters:ReplayMeters,frame:u64,builtin:[f32],mix:[f32]) {
+    for channel in 0u64..2 {
+        let a=builtin[channel].to_f64()
+        let b=mix[channel].to_f64()-a
+        meters.builtin.partial+=a*a
+        meters.files.partial+=b*b
+    }
+    if (frame+1)%MIX_TICK!=0 { return }
+    let gate=0.000001f64*(MIX_TICK*2).to_f64()
+    let builtin_power=meters.builtin.partial
+    let file_power=meters.files.partial
+    if builtin_power>=gate && file_power>=gate {
+        meters.overlap+=1
+        meter_bus(mut meters.builtin,frame/MIX_TICK,file_power)
+        meter_bus(mut meters.files,frame/MIX_TICK,builtin_power)
+    }
+    meters.builtin.squares+=builtin_power
+    meters.files.squares+=file_power
+    meters.builtin.partial=0.0
+    meters.files.partial=0.0
+}
+
+priv fn meter_report(m:ReplayMix,frames:u64) -> str {
+    let out=""
+    if m.clipped>0 {
+        out.push(",\"first_clip_frame\":${m.first_clip},\"first_clip_tick\":${m.first+m.first_clip/MIX_TICK}")
+    }
+    out.push(",\"stereo\":[")
+    for i in 0u64..2 {
+        if i>0 { out.push(",") }
+        let row=m.meters.stereo[i]
+        let rms=(row.squares.to_f64()/frames.to_f64()).sqrt()
+        out.push("{\"peak_pcm\":${row.peak},\"rms_pcm\":$rms,\"clipped\":${row.clipped}}")
+    }
+    out.push("],\"overlap_ticks\":${m.meters.overlap}")
+    out.push(",\"builtin\":${bus_report(m.meters.builtin,frames)},\"files\":${bus_report(m.meters.files,frames)}")
+    out
+}
+
+priv fn bus_report(bus:BusMeter,frames:u64) -> str {
+    let rms=(bus.squares/(frames*2).to_f64()).sqrt()
+    let first=if bus.quiet>0 { ",\"first_quiet_tick\":${bus.first}" } else { "" }
+    "{\"rms\":$rms,\"quiet_ticks\":${bus.quiet}$first}"
+}
+
+priv fn put_sample(mut m:ReplayMix,value:f32,frame:u64,channel:u64) {
+    if value.abs()>1.0 {
+        if m.clipped==0 { m.first_clip=frame-MIX_TICK*m.first }
+        m.clipped+=1
+        m.meters.stereo[channel].clipped+=1
+    }
+    m.raw_peak=std.num.max(m.raw_peak,value.abs())
+    let n=(std.num.clamp(value,-1.0f32,1.0f32)*32767.0).round().to_i32()
+    let high=if n<0 { -n } else { n }
+    let level=high.to_u64()
+    m.meters.stereo[channel].squares+=level*level
+    m.meters.stereo[channel].peak=std.num.max(m.meters.stereo[channel].peak,high)
+    if high>m.high {
+        m.high=high
+        m.peak_frame=frame-MIX_TICK*m.first
+    }
+    m.wave.push_u16_le(((n+65536)%65536).to_u16())
+}
+
+// The device is absent. Use the same two native effect stages and the same
+// 256-sample blocks on a fixed clock, with the soundtrack left out.
+priv fn mix_to(mut m:ReplayMix,end:u64) -> bool {
+    let block=[0.0f32;512]
+    let begin=m.first*MIX_TICK
+    let finish=m.stop*MIX_TICK
+    while m.cursor<end {
+        let imports=m.clips.shots.len()+m.clips.loops.len()
+        m.work+=CLIP_BLOCK*(1+m.sound.active+imports*3)
+        if m.work>MIX_BUDGET { return false }
+        if m.cursor<begin && m.cursor+CLIP_BLOCK>begin {
+            m.carried=m.sound.active+imports
+        }
+        synth(mut m.sound,Levels {},true,mut block)
+        let builtin=block
+        clips_mix(mut m.clips,1.0,false,true,mut block)
+        if m.cursor+CLIP_BLOCK>begin {
+            for i in 0u64..CLIP_BLOCK {
+                let frame=m.cursor+i
+                if frame<begin || frame>=finish { continue }
+                let at=i*2
+                meter_frame(mut m.meters,frame,builtin[at..at+2],block[at..at+2])
+                put_sample(mut m,block[at],frame,0)
+                put_sample(mut m,block[at+1],frame,1)
+            }
+        }
+        m.cursor+=CLIP_BLOCK
+    }
+    true
+}
+
+priv const MIX_TOO_LONG:str = "The audio prefix needs too many active voices. Isolate one cue or choose an earlier start."
+
+priv fn render_preview(mut m:ReplayMix,mut h:PlayHost,steps:Vec<PlanStep>) -> str {
+    begin_wave(mut m)
+    for held in steps {
+        while h.state.tick.to_u64()<held.until && h.state.status==play.PLAYING {
+            let tick=h.state.tick.to_u64()+1
+            if tick>=m.stop {
+                // The rest still determines the ordinary replay digest.
+                if !play.step(mut h.state,held.x,held.z,held.buttons) { return "The replay could not continue." }
+                continue
+            }
+            let block=play.mix_frame(tick.to_u32(),24000,CLIP_BLOCK.to_u32()) ?? return "Invalid mixer clock."
+            if !mix_to(mut m,block) { return MIX_TOO_LONG }
+            if tick==m.first { m.carried=std.num.max(m.carried,m.sound.active+m.clips.shots.len()+m.clips.loops.len()) }
+            host_watch(mut h,held.buttons)
+            if !play.step(mut h.state,held.x,held.z,held.buttons) { return "The replay could not continue." }
+            // Same order as host_tick. Sound positions use the focus before the
+            // camera advances. No effects, particles or geometry are built.
+            host_read(mut h)
+            audio_events(mut m,h)
+            camera_tick(mut h)
+        }
+        if h.state.status!=play.PLAYING { break }
+    }
+    if m.first>h.state.tick.to_u64() { return "Audio starts after this run. The last tick is ${h.state.tick}." }
+    if !mix_to(mut m,m.stop*MIX_TICK) { return MIX_TOO_LONG }
+    ""
+}
+
+priv fn mix_report(m:ReplayMix,h:PlayHost,measure:soundfile.Measure) -> str {
+    let frames=measure.form.frames
+    let out="{\"from\":${m.first},\"ticks\":${m.stop-m.first},\"seed\":${h.seed},\"run_ticks\":${h.state.tick},\"digest\":\"${digest_word(h)}\""
+    out.push(",\"rate\":24000,\"channels\":2,\"frames\":$frames,\"block_frames\":$CLIP_BLOCK,\"music\":false")
+    if m.only!=0 { out.push(",\"cue\":\"${audio_cue(m.only)}\"") }
+    out.push(",\"peak_pcm\":${measure.peak},\"peak_before_clamp\":${m.raw_peak},\"clipped\":${m.clipped},\"silent\":${measure.peak==0}")
+    out.push(meter_report(m,frames))
+    if measure.peak>0 { out.push(",\"peak_frame\":${m.peak_frame},\"peak_tick\":${m.first+m.peak_frame/MIX_TICK}") }
+    if measure.silence_start<frames {
+        out.push(",\"onset_frame\":${measure.silence_start},\"onset_tick\":${m.first+measure.silence_start/MIX_TICK}")
+    }
+    out.push(",\"requests\":${m.requests},\"muted\":${m.muted},\"unavailable\":${m.missing},\"deferred\":${m.deferred},\"carried_voices\":${m.carried}")
+    out.push(",\"layers_dropped\":${m.lost_layers},\"effects_replaced\":${m.replaced},\"voices_interrupted\":${m.interrupted},\"full_event_ticks\":${m.full_ticks}")
+    if m.requests.to_u64()>m.notes.len() { out.push(",\"events_more\":${m.requests.to_u64()-m.notes.len()}") }
+    out.push(",\"events\":[${std.text.join(m.notes,",")}]}\n")
+    out
+}

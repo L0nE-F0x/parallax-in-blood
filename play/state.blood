@@ -1,0 +1,266 @@
+namespace play
+
+// PLAY.md is the contract. This layout is shared by the desktop player, saves
+// and the browser. Every field is a plain scalar, so the bytes are the state.
+pub const MAX_OBJECTS:u64 = 128
+pub const MAX_EVENTS:u64 = 32
+pub const MAX_RULES:u64 = 64
+pub const MAX_TEXTS:u64 = 41
+pub const MAX_SLOTS:u64 = 24
+pub const SETTINGS:u64 = 48
+pub const COLUMNS:u64 = 15
+pub const RULE_COLUMNS:u64 = 7
+pub const MAGIC:u32 = 0x31475850
+pub const PLAYING:u32 = 0
+pub const WON:u32 = 1
+pub const LOST:u32 = 2
+
+pub const DASH:u32 = 1
+pub const ACTION:u32 = 2
+pub const JUMP:u32 = 4
+
+@repr(C) @derive(Copy)
+pub struct Object {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub yaw:f64 = 0.0
+    pub scale:f64 = 1.0
+    pub id:u32 = 0
+    pub kind:u32 = 0
+    pub flags:u32 = 0
+    pub source:u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub id:u32 = 0
+    pub code:u32 = 0
+}
+
+// Flow field: cells of half a metre, so their centres fall on both whole and
+// half metres and a one metre gap between unit blocks stays open.
+priv const FLOW:u64 = 96
+priv const FLOW_WORDS:u64 = 1152
+
+// The first 8264 bytes match Guest ABI v1. The next 16 words are the public
+// extension. Private simulation data starts at byte 8328. Everything step
+// needs is here, so a dump restores a game without replaying it. Camera, sky
+// and sound settings are absent on purpose: they never affect State.
+@repr(C)
+pub struct State {
+    pub tick:u32 = 0
+    pub status:u32 = 0
+    pub health:u32 = 0
+    pub score:u32 = 0
+    pub collected:u32 = 0
+    pub total:u32 = 0
+    pub phase:u32 = 0
+    pub count:u32 = 0
+    pub event_count:u32 = 0
+    pub seed:u32 = 0
+    pub last_dash:u32 = 0
+    pub last_action:u32 = 0
+    pub cooldown:f64 = 0.0
+    pub dash:f64 = 0.0
+    pub invulnerable:f64 = 0.0
+    pub objects:[Object;128] = [Object {};128]
+    pub events:[Event;32] = [Event {};32]
+    pub lives:u32 = 0
+    pub keys:u32 = 0
+    pub defeated:u32 = 0
+    pub enemies:u32 = 0
+    pub time_left:u32 = 0
+    pub streak:u32 = 0
+    pub message:u32 = 0
+    pub message_tick:u32 = 0
+    pub checkpoint:u32 = 0
+    pub animation:u32 = 0
+    pub buttons:u32 = 0
+    pub last_hit_tick:u32 = 0
+    pub goal_open:u32 = 0
+    pub required_left:u32 = 0
+    pub shield:u32 = 0
+    pub haste:u32 = 0
+
+    // Internal from here on. Hosts must not read these. They are not `priv`
+    // only because then no other package could write `play.State {}`.
+    // Player. Metres and seconds.
+    pub vel_x:f64 = 0.0
+    pub vel_y:f64 = 0.0
+    pub vel_z:f64 = 0.0
+    pub face_x:f64 = 0.0
+    pub face_z:f64 = 1.0
+
+    // Per object, by index in `objects`.
+    pub home_x:[f64;128] = [0.0;128]
+    pub home_y:[f64;128] = [0.0;128]
+    pub home_z:[f64;128] = [0.0;128]
+    pub step_x:[f64;128] = [0.0;128] // movement in this tick
+    pub step_y:[f64;128] = [0.0;128]
+    pub step_z:[f64;128] = [0.0;128]
+    pub half_x:[f64;128] = [0.0;128] // contact box
+    pub half_z:[f64;128] = [0.0;128]
+    pub reach:[f64;128] = [0.0;128]  // contact radius, or the box's outer radius
+    pub tall:[f64;128] = [0.0;128]
+    pub size:[f64;128] = [1.0;128]   // drawn scale at rest
+    pub sin_yaw:[f64;128] = [0.0;128]
+    pub cos_yaw:[f64;128] = [1.0;128]
+    pub phase_of:[f64;128] = [0.0;128]
+    pub aim_x:[f64;128] = [0.0;128]  // shot velocity, wander target, knockback
+    pub aim_z:[f64;128] = [0.0;128]
+
+    pub role:[i32;128] = [0;128]
+    pub motion:[i32;128] = [0;128]
+    pub link:[i32;128] = [0;128]     // object index + 1
+    pub speed:[i32;128] = [0;128]
+    pub range:[i32;128] = [0;128]
+    pub angle:[i32;128] = [0;128]
+    pub period:[i32;128] = [0;128]
+    pub value:[i32;128] = [0;128]
+    pub life:[i32;128] = [0;128]
+    pub full:[i32;128] = [0;128]
+    pub flags:[i32;128] = [0;128]
+
+    pub live:[u32;128] = [0;128]     // bits below
+    pub timer:[u32;128] = [0;128]    // tick when the next thing happens
+    pub times:[u32;128] = [0;128]    // collected, opened, pressed, defeated, entered
+    pub made:[u32;128] = [0;128]     // copies emitted
+    pub parent:[u32;128] = [0;128]   // spawner, turret or shooter index + 1
+    pub flash:[u32;128] = [0;128]    // hurt until this tick
+    pub struck:[u32;128] = [0;128]   // tick of the swing or dash that last hit it
+    pub owner:[u32;128] = [0;128]    // placement ID that fired this shot
+
+    pub settings:[i32;26] = [0;26]
+    pub rules:[i32;448] = [0;448]
+    pub seen:[u32;64] = [0;64]
+    pub rule_count:u32 = 0
+    pub base:u32 = 0                 // placed objects. Spawned ones follow.
+    pub player:u32 = 0
+    pub next_id:u32 = 0
+    pub random:u32 = 0
+    pub grounded:u32 = 0
+    pub support:u32 = 0              // object index + 1 under the player, or LAND
+    pub ledge_until:u32 = 0          // a late jump still counts
+    pub jump_until:u32 = 0           // an early jump still counts
+    pub dash_wait:u32 = 0
+    pub dash_until:u32 = 0
+    pub dash_from:u32 = 0
+    pub ready_dash:u32 = 0
+    pub safe_until:u32 = 0
+    pub ready_shot:u32 = 0
+    pub swing_until:u32 = 0
+    pub swing_from:u32 = 0
+    pub magnet_until:u32 = 0
+    pub rapid_until:u32 = 0
+    pub streak_until:u32 = 0
+    pub down_until:u32 = 0           // defeated, waiting to respawn
+    pub limit:u32 = 0                // time limit in ticks
+    pub gathered:u32 = 0             // totals for rules about any object
+    pub beaten:u32 = 0
+    pub opened:u32 = 0
+    pub pressed:u32 = 0
+    pub entered:u32 = 0
+    pub deaths:u32 = 0
+    pub hurt_total:u32 = 0
+    pub at_goal:u32 = 0
+    pub push_tick:u32 = 0
+    pub flow_x:i32 = 0
+    pub flow_z:i32 = 0
+    pub flow_tick:u32 = 0
+    pub no_ground:u32 = 0            // 1 when there is none, 2 when touching it is a fall
+    pub flow:[u32;1152] = [0;1152]
+    pub changed:u32 = 0              // bit k: a rule has set settings[k], see carry.blood
+    pub phases:u32 = 0               // how often the phase was set, and the tick of the
+    pub phase_from:u32 = 0           // last time. Both stay 0 when no rule waits for one
+    pub music:i32 = 0                // sound files, see heard.blood
+    pub loops:[u32;8] = [0;8]
+    pub by_look:u32 = 0              // 1 in first person: attacks go where the player looks
+    pub inventory:[u32;4] = [0;4]   // persistent A..D, counts in 0..9999
+    pub reserve:[u32;16] = [0;16]     // footstep micrometres and side at 0..1, otherwise zero
+}
+
+// Bits of `live`.
+priv const PRESENT:u32 = 1     // takes part in the game
+priv const DYING:u32 = 2
+priv const INSIDE:u32 = 4      // the player touched it last tick
+priv const OPEN:u32 = 8        // open door, pressed switch, reached checkpoint
+priv const FOLLOWING:u32 = 16
+priv const DIRECT:u32 = 32     // a straight line to the player is free
+priv const ROUND:u32 = 64      // circle contact, else a turned box
+priv const HOSTILE:u32 = 128   // a shot that hurts the player
+priv const COUNTED:u32 = 256   // already counted toward the win
+priv const PULLED:u32 = 512    // caught by the magnet
+priv const LANDED:u32 = 1024
+priv const GONE:u32 = 2048     // used up, comes back at `timer`
+priv const STOPPED:u32 = 4096  // bobs, and a rule has set its speed to 0. A plain 0 is the usual speed
+
+// Limits that step keeps and load checks. Both use these names, because a game
+// must always be able to load what it saved.
+pub const LAST_TICK:u32 = 4000000000
+priv const MOST:u32 = 4000000000     // points and ticks of a time limit
+priv const WORLD:f64 = 10000.0       // metres from the middle. publish and emit keep it.
+
+/// The slowest shot over the longest range waits longer than any period.
+priv fn longest_wait() -> u32 { (COLUMN_HIGH[6]*120).to_u32()+2 }
+
+priv fn in_world(v:f64) -> f64 { limit(v,-WORLD,WORLD) }
+
+priv const HIDDEN:u32 = 1
+priv const SPAWN_ID:u32 = 0x40000000
+priv const DT:f64 = 0.008333333333333333
+
+priv const E_DASH:u32 = 1
+priv const E_COLLECT:u32 = 2
+priv const E_HIT:u32 = 3
+priv const E_DEFEAT:u32 = 4
+priv const E_PRESS:u32 = 5
+priv const E_WIN:u32 = 6
+priv const E_LOSE:u32 = 7
+priv const E_SHOOT:u32 = 8
+priv const E_JUMP:u32 = 9
+priv const E_LAND:u32 = 10
+priv const E_OPEN:u32 = 11
+priv const E_CHECKPOINT:u32 = 12
+priv const E_KEY:u32 = 13
+priv const E_POWER:u32 = 14
+priv const E_SPAWN:u32 = 15
+priv const E_SPARK:u32 = 16
+priv const E_MESSAGE:u32 = 17
+priv const E_PUSH:u32 = 18
+priv const E_RESPAWN:u32 = 19
+
+@inline priv fn is(bits:u32,flag:u32) -> bool { (bits&flag)!=0 }
+
+@inline priv fn mark(mut s:State,i:u64,flag:u32,on:bool) {
+    s.live[i]=if on { s.live[i]|flag } else { s.live[i]&(4294967295^flag) }
+}
+
+@inline priv fn present(s:State,i:u64) -> bool { (s.live[i]&3)==PRESENT }
+
+priv fn emit(mut s:State,code:u32,id:u32,x:f64,y:f64,z:f64) {
+    if s.event_count.to_u64()>=MAX_EVENTS { return }
+    s.events[s.event_count.to_u64()]=Event { x:in_world(x),y:in_world(y),z:in_world(z),id,code }
+    s.event_count+=1
+}
+
+priv fn emit_at(mut s:State,code:u32,i:u64) {
+    let p=s.objects[i]
+    emit(mut s,code,p.id,p.x,p.y,p.z)
+}
+
+// Counters stop at their limit instead of trapping.
+@inline priv fn bump(n:u32) -> u32 { if n==4294967295 { n } else { n+1 } }
+
+// xorshift32. The seed never reaches zero, its only fixed point.
+priv fn roll(mut s:State) -> f64 {
+    let x=s.random
+    x=x^(x<<13)
+    x=x^(x>>17)
+    x=x^(x<<5)
+    s.random=x
+    (x%1000000).to_f64()*0.000001
+}

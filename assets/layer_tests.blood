@@ -1,0 +1,64 @@
+namespace assets
+
+priv const WAVE_LAYER:str = """
+{"schema":1,"base":1,"clip":2,"state":"attack","name":"Flag wave","nodes":[1],"protect":[0]}
+"""
+
+test "a cubic rotation layer appends a clip while retaining a stepped translation" {
+    let source=banner(BANNER)
+    let preview=layer_rig(source.view_of(),std.bytes.of_str(WAVE_LAYER),true)?
+    let made=layer_rig(source.view_of(),std.bytes.of_str(WAVE_LAYER),false)?
+    assert preview.bytes.is_empty()
+    assert preview.report.replace("\"dry_run\":true","\"dry_run\":false")==made.report
+    assert made.report.contains("\"base_channel\":null,\"target_channel\":1")
+    let record=std.json.Cursor.new(made.report)
+    assert record.field("target_clip")?.as_u64()?==3
+    assert near(record.field("protected")?.index(0)?.field("max_matrix_delta")?.as_f64()?,0.0)
+    assert near(record.field("tracks")?.index(0)?.field("peak_deg")?.as_f64()?,90.0)
+    let model=read_glb(made.bytes.view_of()).model ?? { assert false; return }
+    assert model.skin.motions[5].source=="Flag wave"
+    assert model.skin.motions[0].source=="Idle"
+    assert model.skin.motions[4].source=="Cheer"
+    for tick in [0u64,10,30,59,60,61,85,120] {
+        let pose=inspect_rig(made.bytes.view_of(),.Some(3),tick)?
+        let inherited=inspect_rig(source.view_of(),.Some(1),tick)?
+        let wave=inspect_rig(source.view_of(),.Some(2),tick)?
+        let result=numbers(std.json.Cursor.new(pose).field("nodes")?.index(1)?.field("matrix")?,16)?
+        let base=numbers(std.json.Cursor.new(inherited).field("nodes")?.index(1)?.field("matrix")?,16)?
+        let rotation=numbers(std.json.Cursor.new(wave).field("nodes")?.index(1)?.field("matrix")?,16)?
+        for k in 0u64..12 { assert near(result[k],rotation[k]) }
+        for k in 12u64..16 { assert result[k]==base[k] }
+    }
+}
+
+test "layer masks reject the root, protected joints and zero duration blends" {
+    let source=banner(BANNER)
+    for (from,to) in [
+        ("\"protect\":[0]","\"protect\":[1]"),
+        ("\"nodes\":[1]","\"nodes\":[0]"),
+        ("\"base\":1","\"base\":2"),
+        ("\"clip\":2","\"clip\":0"),
+        ("\"state\":\"attack\"","\"state\":\"attack\",\"start\":15,\"end\":15"),
+        ("\"schema\":1","\"schema\":1,\"blend\":61"),
+        ("\"schema\":1","\"schema\":1,\"weight\":0")
+    ] {
+        let invalid=WAVE_LAYER.replace(from,to)
+        assert (try layer_rig(source.view_of(),std.bytes.of_str(invalid),true)) is .Err
+    }
+}
+
+test "constant scale tolerates float32 noise and refuses cubic scale motion" {
+    let keys=Track {
+        limb:1,path:2,mode:2,times:[0.0,1.0],
+        values:[0.0,0.0,0.0, 1.0,1.0000003,1.0, 0.0,0.0,0.0,
+                0.0,0.0,0.0, 1.0,1.0,0.9999998, 0.0,0.0,0.0]
+    }
+    assert layer_constant_scale(keys)
+    keys.values[6]=0.25
+    assert !layer_constant_scale(keys)
+    keys.values[6]=0.0
+    keys.values[12]=1.00001
+    assert !layer_constant_scale(keys)
+    keys.values[12]= -1.0
+    assert !layer_constant_scale(keys)
+}

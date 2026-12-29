@@ -1,0 +1,82 @@
+namespace parallax
+
+/// The replay drives the same controls as the desktop. The hidden window
+/// advances by one simulated frame at 60 Hz. Wall time includes the HUD,
+/// controls, both orbital transitions and a blocking one-pixel GPU readback.
+priv const REPLAY_FRAMES: u64 = 1920
+
+priv fn playback_key(frame: u64) -> i32 {
+    match frame {
+        60 | 120 | 360 | 420 | 1020 | 1280 => 13i32
+        180 | 240 | 300 => 9i32
+        900 | 1000 => 'i'
+        902 => '2'
+        904 => 'n'
+        906 | 908 => 'z'
+        910 => '.'
+        920 => '-'
+        930 | 960 => 'v'
+        1200 => 'g'
+        1220 => 'j'
+        1340 => 'p'
+        1810 | 1870 => 8i32
+        _ => 0i32
+    }
+}
+
+priv fn playback_step(mut j: Journey, mut motion: Vec<f32>, i: u64) -> bool {
+    let key=playback_key(i)
+    if key!=0 && !command(mut j,key) { return false }
+    motion[0]=if i<420 { 0.22f32 } else { 0.0f32 }
+    motion[3]=if (i>=840 && i<1020) || (i>=1170 && i<1280) { 1.0f32 } else { 0.0f32 }
+    update(mut j,(i+1)*1000000000/60-i*1000000000/60,motion)
+    true
+}
+
+priv fn checkpoint(j: Journey, i: u64) -> bool {
+    match i {
+        60 => j.view==SYSTEM
+        300 => j.view==SCOUT
+        600 => j.passage.direction==1
+        860 => j.passage.direction==0 && j.view==COAST
+        904 => j.editor.scene.count==2
+        930 => j.settings.wire && j.editor.scene.count==1 && j.editor.scene.items[0].yaw==0
+        1170 => surface.grounded(j.pilot)
+        1225 => surface.airborne(j.pilot)
+        1279 => surface.crate_breaks(j.debris)>0
+        1339 => !surface.grounded(j.pilot) && !surface.moving(j.transit)
+        1450 => j.passage.direction== -1
+        1800 => j.view==NERIS
+        1870 => j.view==GALAXY
+        _ => true
+    }
+}
+
+priv fn replay(mut j: Journey, net: Network, profile: bool) -> u8 needs { Desktop, std.sys.Stdio } fails { std.sys.IoError } {
+    let motion=Vec.filled(8,0.0f32)
+    let samples: Vec<u64> = Vec.with_capacity(REPLAY_FRAMES)
+    let prof=engine.profiler(REPLAY_FRAMES, 16666667)
+    let worst=0u64
+    let slow=0u64
+    for _ in 0..24 { if !draw(mut j,net) { return 1 } }
+    for i in 0u64..REPLAY_FRAMES {
+        let start=std.perf.now_ns()
+        if !playback_step(mut j,mut motion,i) { return 1 }
+        engine.record_stage(mut prof, engine.STAGE_SIM, std.perf.now_ns() - start)
+        if !draw_timed(mut j,net,mut prof) { return 1 }
+        let elapsed=std.perf.now_ns()-start
+        engine.end_frame(mut prof, elapsed, Desktop.gpu_time_ns())
+        if i==0 || elapsed>samples[worst] { worst=i }
+        if elapsed>16666667 { slow+=1 }
+        samples.push(elapsed)
+        if !checkpoint(j,i) {
+            std.sys.Stdio.eprintln("Unexpected replay state at frame $i")
+            return 1
+        }
+    }
+    samples.sort()
+    let median=(samples[959]+samples[960])/2
+    std.sys.Stdio.write_out("Return trip | 1920 frames | $median ns median | ${samples[1823]} ns p95 | ${samples[1900]} ns p99 | ${samples[1919]} ns max at frame $worst | $slow above 16.67 ms\n")?
+    if profile { std.sys.Stdio.write_out(engine.format_profile("stars", engine.summary(prof)))? }
+    0
+}

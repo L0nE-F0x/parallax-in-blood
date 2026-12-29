@@ -1,0 +1,78 @@
+namespace forge
+
+// Each board has its own hard edges. Texture rows follow the length of the
+// grain, and the inner 80% of each atlas cell leaves room for mip filtering.
+priv fn cross(a: [f64;3], b: [f64;3]) -> [f64;3] {
+    [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+}
+
+priv fn unit(v: [f64;3]) -> [f64;3] {
+    let len=(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]).sqrt()
+    [v[0]/len,v[1]/len,v[2]/len]
+}
+
+priv fn direction(a: [f64;3], b: [f64;3]) -> [f64;3] {
+    [b[0]-a[0],b[1]-a[1],b[2]-a[2]]
+}
+
+priv fn quad(mut m: engine.Mesh, a: [f64;3], b: [f64;3], c: [f64;3], d: [f64;3], tile: u64) {
+    let n=unit(cross(direction(a,b),direction(a,d)))
+    let first=(m.vertices.len()/8).to_u32()
+    let u=(tile%4).to_f64()
+    let v=(tile/4).to_f64()
+    let points=[a,b,c,d]
+    for i in 0u64..4u64 {
+        for p in points[i] { m.vertices.push(p.to_f32()) }
+        for k in n { m.vertices.push(k.to_f32()) }
+        let x=if i==0 || i==3 { 0.1 } else { 0.9 }
+        let y=if i<2 { 0.9 } else { 0.1 }
+        m.vertices.push(((u+x)*0.25).to_f32())
+        m.vertices.push(((v+y)*0.25).to_f32())
+    }
+    for k in [0u32,1,2,0,2,3] { m.indices.push(first+k) }
+}
+
+// Construct an oriented box along a line. For horizontal boards the width
+// lies in the ground plane and thickness is vertical.
+priv fn beam(mut m: engine.Mesh, a: [f64;3], b: [f64;3], width: f64, thick: f64, tile: u64) {
+    let axis=unit(direction(a,b))
+    let u=if axis[1].abs()>0.99 { unit(cross(axis,[0.0,0.0,1.0])) }
+          else { unit(cross(axis,[0.0,1.0,0.0])) }
+    let v=cross(axis,u)
+    let p=[a,a,a,a]
+    let q=[b,b,b,b]
+    for i in 0u64..4u64 {
+        let x=width*(if i==0 || i==3 { -0.5 } else { 0.5 })
+        let y=thick*(if i<2 { -0.5 } else { 0.5 })
+        for k in 0u64..3u64 {
+            let offset=u[k]*x+v[k]*y
+            p[i][k]+=offset
+            q[i][k]+=offset
+        }
+    }
+    for i in 0u64..4u64 {
+        let j=(i+1)%4
+        quad(mut m,p[i],p[j],q[j],q[i],tile)
+    }
+    quad(mut m,p[3],p[2],p[1],p[0],tile)
+    quad(mut m,q[0],q[1],q[2],q[3],tile)
+}
+
+// Place a point in any facade's local coordinates, ordered clockwise when
+// viewed from below. Positive offset runs along the facade to the viewer's right.
+priv fn at(side: u64, radius: f64, offset: f64, y: f64) -> [f64;3] {
+    match side%4 {
+        0 => [offset,y,radius]
+        1 => [radius,y,-offset]
+        2 => [-offset,y,-radius]
+        _ => [-radius,y,offset]
+    }
+}
+
+priv fn edge(mut m: engine.Mesh, side: u64, radius: f64, y: f64, half: f64, w: f64, h: f64, tile: u64) {
+    beam(mut m,at(side,radius,-half,y),at(side,radius,half,y),w,h,tile)
+}
+
+priv fn post(mut m: engine.Mesh, side: u64, radius: f64, x: f64, base: f64, h: f64, w: f64, tile: u64) {
+    beam(mut m,at(side,radius,x,base),at(side,radius,x,base+h),w,w,tile)
+}

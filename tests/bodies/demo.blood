@@ -1,0 +1,91 @@
+namespace boxes
+
+// A small balancing puzzle. The right foot does not reach the centre
+// of mass. Removing the broad left foot makes the whole stack topple.
+priv fn tower(mut w:engine.BoxWorld) fails { engine.BodyError } {
+    engine.box_add(mut w,engine.BoxBody { id:1,kg:0.0,center:[0.0,-0.2,0.0],size:[22.0,0.4,22.0] })?
+    engine.box_add(mut w,engine.BoxBody { id:2,kg:0.0,center:[-0.31,0.36,0.0],size:[0.64,0.72,1.36] })?
+    engine.box_add(mut w,engine.BoxBody { id:3,kg:0.0,center:[0.46,0.36,0.0],size:[0.32,0.72,1.36] })?
+    engine.box_add(mut w,engine.BoxBody { id:4,kg:0.0,center:[-11.2,1.25,0.0],size:[0.4,2.5,22.0] })?
+    engine.box_add(mut w,engine.BoxBody { id:5,kg:0.0,center:[11.2,1.25,0.0],size:[0.4,2.5,22.0] })?
+    engine.box_add(mut w,engine.BoxBody { id:6,kg:0.0,center:[0.0,1.25,11.2],size:[22.8,2.5,0.4] })?
+    engine.box_add(mut w,engine.BoxBody { id:7,kg:0.0,center:[0.0,1.25,-11.2],size:[22.8,2.5,0.4] })?
+    for i in 0u32..5 {
+        engine.box_add(mut w,engine.BoxBody { id:10+i,center:[0.0,1.22+i.to_f64(),0.0] })?
+    }
+}
+
+@export("px_boxes_size")
+pub fn bytes() -> u32 { std.mem.size_of<engine.BoxWorld>().to_u32() }
+
+@export("px_boxes_reset")
+pub fn reset(mut w:engine.BoxWorld) -> u32 {
+    let next=engine.box_world()
+    tower(mut next) catch { engine.BodyError { .. } => return 0 }
+    w=move next
+    1
+}
+
+@export("px_boxes_step")
+pub fn advance(mut w:engine.BoxWorld) -> u32 {
+    engine.box_step(mut w,[0.0,-9.81,0.0]) catch { engine.BodyError { .. } => return 0 }
+    1
+}
+
+@export("px_boxes_push")
+pub fn impact(mut w:engine.BoxWorld,id:u32,x:f32,y:f32,z:f32) -> u32 {
+    let b=engine.box_by_id(w,id) ?? return 0
+    let v=b.velocity
+    if !(x*x+y*y+z*z<=42.25 && v[0]*v[0]+v[1]*v[1]+v[2]*v[2]<=1.0) { return 0 }
+    let at=[b.center[0],b.center[1]+0.35,b.center[2]+0.18]
+    engine.box_impulse(mut w,id,at,[x.to_f64(),y.to_f64(),z.to_f64()]) catch { engine.BodyError { .. } => return 0 }
+    1
+}
+
+@export("px_boxes_drop")
+pub fn collapse(mut w:engine.BoxWorld) -> u32 {
+    engine.box_remove(mut w,2) catch { engine.BodyError { .. } => return 0 }
+    1
+}
+
+@export("px_boxes_stat")
+pub fn status(w:engine.BoxWorld,which:u32) -> u32 {
+    let s=engine.box_stats(w)
+    match which {
+        0 => s.count.to_u32()
+        1 => s.tick
+        2 => s.contacts
+        3 => s.sleeping
+        4 => if engine.box_by_id(w,2) is .Some(_) { 1u32 } else { 0u32 }
+        5 => s.substeps
+        _ => 0
+    }
+}
+
+@export("px_boxes_get")
+pub fn field(w:engine.BoxWorld,index:u32,which:u32) -> f32 {
+    let b=engine.box_at(w,index.to_u64()) ?? return 0.0
+    let i=which.to_u64()
+    if i==0 { return b.id.to_f32() }
+    if i<=3 { return b.center[i-1].to_f32() }
+    if i<=6 { return b.size[i-4].to_f32() }
+    if i<=10 { return b.rotation[i-7].to_f32() }
+    if i==11 { return b.kg.to_f32() }
+    if i==12 && b.kg>0.0 && engine.box_stats(w).sleeping>0 { return 1.0 }
+    if i>=13 && i<=15 { return b.velocity[i-13].to_f32() }
+    if i>=16 && i<=18 { return b.spin[i-16].to_f32() }
+    0.0
+}
+
+@export("px_boxes_save")
+pub fn save(w:engine.BoxWorld,mut out:[u8]) -> u32 {
+    let size=engine.box_save(w,mut out) catch { engine.BodyError { .. } => return 0 }
+    size.to_u32()
+}
+
+@export("px_boxes_restore")
+pub fn restore(mut w:engine.BoxWorld,bytes:[u8]) -> u32 {
+    let next=engine.box_restore(bytes) catch { engine.BodyError { .. } => return 0 }
+    w=move next
+    1
+}

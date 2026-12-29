@@ -1,0 +1,25 @@
+namespace soundfile
+
+test "one hit is repeatable, seeded, mono and silent at both splice points" {
+    for name in EFFECTS {
+        let bytes=effect(name,100,360,31) ?? { assert false; return }
+        assert bytes.len()==HEADER+17280
+        let m=measure(bytes.view_of()) ?? { assert false; return }
+        assert m.form.rate==24000 && m.form.channels==1 && m.peak==19800 && m.clipped==0
+        assert bytes[HEADER]==0 && bytes[HEADER+1]==0 && bytes[bytes.len()-1]==0 && bytes[bytes.len()-2]==0
+        assert effect(name,100,360,31)==.Some(bytes.clone())
+        assert effect(name,100,360,32)!=.Some(bytes.clone())
+        assert effect(name,105,360,31)!=.Some(bytes.clone())
+    }
+}
+
+test "effects reject unknown surfaces and size or pitch outside the authoring budget" {
+    assert effect("missing",100,240,1) is .None
+    for q in [(59u32,60u32,1u32),(161,1600,1),(100,59,1),(100,1601,1),(100,240,0),(100,240,65536)] {
+        assert effect("step",q.0,q.1,q.2) is .None
+    }
+    let shortest=effect("switch",60,60,1) ?? { assert false; return }
+    let longest=effect("metal",160,1600,65535) ?? { assert false; return }
+    assert shortest.len()==2924 && longest.len()==76844
+}
+

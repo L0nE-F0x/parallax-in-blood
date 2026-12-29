@@ -1,0 +1,50 @@
+namespace play
+
+test "a live objective changes when inventory fills and changes back after payment" {
+    let s=State {}
+    let line="[B>=2?Return to the market|Find another lamp]"
+    for n in [0u32,1u32,2u32,3u32,1u32] {
+        s.inventory=[9999,n,0,0]
+        let prior=digest(s)
+        let word=guidance(line,s.inventory)
+        assert word==(if n>=2 { "Return to the market" } else { "Find another lamp" })
+        assert prior==digest(s)
+    }
+    assert guidance("[D>=9999?Enough|More]",[0,0,0,9999])=="Enough"
+    assert guidance("[C>=9?Yes!|No?]",[0,0,8,0])=="No?"
+    assert guidance("[A>=1?a|b]",[1,0,0,0])=="a"
+    assert guidance_slot(1) && guidance_slot(6) && guidance_slot(31)
+    assert !guidance_slot(2) && !guidance_slot(32)
+}
+
+test "brackets, incomplete conditionals and oversized prompts stay literal" {
+    for text in ["","[Up] Move","[A>=2?a|]","[B>=2?|b]","[C>=0?a|b]","[A>=01?a|b]",
+                 "[A>=2?yes|no|x]","[A>=2?x| ]","[D>=10000?x|b]","[E>=1?a|b]",
+                 "[A>=1?[B>=2?x|y]|no]","[A>=1?yes|no]extra","[B>=1?yes|no",
+                 "[A>=1?123456789012345678901234567890123456789012345678901234567890123456789012|no]"] {
+        assert guidance(text,[3,3,3,3])==text
+    }
+    assert guidance_warning("[A>=2?yes|]")
+    assert !guidance_warning("[A] Pick up")
+    assert !guidance_warning("[B>=1?yes|no]")
+}
+
+test "surface likely keyboard-only help without rewriting authored instructions" {
+    assert keyboard_help("WASD or arrows walk. Space hops.")
+    assert keyboard_help("Press Space to jump.")
+    assert !keyboard_help("Wind up and jump to the next deck.")
+    assert !keyboard_help("Move with the arrow keys or the stick. Press Space to jump.")
+    assert !keyboard_help("Space station. Touch down gently.")
+    let d=Doc {}
+    d.texts=["Sky","Win","WASD","Wow","Oh","WASD or arrows walk. Space hops."]
+    let a=survey(d)
+    assert a.doubts.len()==2 && a.doubts[0].code=="touch_help"
+    d.texts[2]="WASD to run, Space to dash. The spring is winding down!"
+    d.texts.push("Press Space to reach the ledge.")
+    let b=survey(d)
+    assert b.doubts.len()==3 && b.doubts[0].message.contains("Text 2") && b.doubts[2].message.contains("Text 6")
+    while d.texts.len()<34 { d.texts.push("") }
+    d.texts.push("Use your thumb to steer and tap Dash.")
+    assert survey(d).doubts.len()==2
+    assert d.texts[5]=="WASD or arrows walk. Space hops."
+}

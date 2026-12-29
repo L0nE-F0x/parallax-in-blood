@@ -1,0 +1,169 @@
+namespace engine
+
+/// One translating world-space box. Displacement is in metres over the
+/// query interval. A game can use velocity / 120 or a complete puzzle move.
+@derive(Copy)
+pub struct SweepBox {
+    pub id:u32
+    pub bounds:Aabb3
+    pub delta:Vec3 = Vec3 {}
+    pub layer:u32 = 1
+    pub mask:u32 = 4294967295
+}
+
+@derive(Copy)
+pub struct SweepHit {
+    pub id:u32
+    pub fraction:f64
+    pub normal:Vec3             // Out of this collider towards the mover
+    pub point:Vec3              // Centre of the shared face, after any initial repair
+    pub penetration_m:f64       // Positive only for an initial overlap
+}
+
+pub struct SweepError { pub why:str }
+
+priv fn dimensions(v:Vec3) -> [f64;3] { [v.x.to_f64(),v.y.to_f64(),v.z.to_f64()] }
+
+priv fn check_sweep(b:SweepBox) fails { SweepError } {
+    if b.id==0 || b.layer==0 {
+        fail SweepError { why:"Use a positive box ID and at least one layer bit. Received ID ${b.id}." }
+    }
+    let lo=dimensions(b.bounds.min)
+    let hi=dimensions(b.bounds.max)
+    let d=dimensions(b.delta)
+    for k in 0u64..3 {
+        if !(lo[k]>= -32768.0 && hi[k]<=32768.0 && hi[k]-lo[k]>=0.0001f32.to_f64()) {
+            fail SweepError { why:"Box ${b.id} needs ordered bounds within ±32768 m and at least 0.1 mm thickness on axis $k." }
+        }
+        if !(d[k].abs()<=8192.0) {
+            fail SweepError { why:"Box ${b.id} displacement on axis $k must be within ±8192 m. Split the move." }
+        }
+    }
+}
+
+// Intersect the open time intervals in which the three pairs of projections
+// overlap. A face-to-face landing at t=1 still counts. A single instant of
+// tangency without inward motion does not block sliding or stepping away.
+priv fn sweep_pair(a:SweepBox,b:SweepBox) -> Option<SweepHit> {
+    if a.mask&b.layer==0 || b.mask&a.layer==0 { return .None }
+    let amin=dimensions(a.bounds.min)
+    let amax=dimensions(a.bounds.max)
+    let bmin=dimensions(b.bounds.min)
+    let bmax=dimensions(b.bounds.max)
+    let da=dimensions(a.delta)
+    let db=dimensions(b.delta)
+    let enter= -1.0f64
+    let leave=2.0f64
+    let depth=1.0e6f64
+    let side=0.0f64
+    let axis=0u64
+    let repair=0u64
+    let direction=0.0f64
+    for k in 0u64..3 {
+        let lo=bmin[k]-amax[k]
+        let hi=bmax[k]-amin[k]
+        let v=da[k]-db[k]
+        // When already inside, resolve along the shortest way out, even
+        // when one box completely contains the other. Prefer X, Y, Z.
+        if -lo<depth { depth= -lo; repair=k; direction= -1.0 }
+        if hi<depth { depth=hi; repair=k; direction=1.0 }
+        if v==0.0 {
+            if lo>=0.0 || hi<=0.0 { return .None }
+            continue
+        }
+        let arrival=(if v>0.0 { lo } else { hi })/v
+        let departure=(if v>0.0 { hi } else { lo })/v
+        if arrival>enter {
+            enter=arrival
+            axis=k
+            side=if v>0.0 { -1.0 } else { 1.0 }
+        }
+        leave=std.num.min(leave,departure)
+        if enter>1.0 || leave<=0.0 || enter>=leave { return .None }
+    }
+    if depth>0.0 {
+        axis=repair
+        side=direction
+        enter=0.0
+    } else {
+        if enter<0.0 { return .None }
+        depth=0.0
+    }
+    let point=[0.0f32;3]
+    let normal=[0.0f32;3]
+    normal[axis]=side.to_f32()
+    for k in 0u64..3 {
+        let move_a=da[k]*enter+normal[k].to_f64()*depth
+        let move_b=db[k]*enter
+        let first=std.num.max(amin[k]+move_a,bmin[k]+move_b)
+        let last=std.num.min(amax[k]+move_a,bmax[k]+move_b)
+        point[k]=((first+last)*0.5).to_f32()
+    }
+    .Some(SweepHit {
+        id:b.id,fraction:enter,penetration_m:depth,
+        normal:vec3(normal[0],normal[1],normal[2]),point:vec3(point[0],point[1],point[2])
+    })
+}
+
+/// Query up to 128 moving obstacles without heap allocation. Both layer masks
+/// must permit contact. Initial intersections take precedence, then the
+/// earliest time and the smaller ID. Invalid inputs never return a partial hit.
+pub fn sweep_boxes(mover:SweepBox,others:[SweepBox]) -> Option<SweepHit> fails { SweepError } {
+    if others.len()>128 { fail SweepError { why:"Cull to at most 128 obstacles before sweeping." } }
+    check_sweep(mover)?
+    let ids=[0u32;256]
+    let best:Option<SweepHit> = .None
+    for box in others {
+        check_sweep(box)?
+        let slot=(box.id%256).to_u64()
+        // At most half the table can fill. Validate even masked colliders.
+        while ids[slot]!=0 && ids[slot]!=box.id { slot=(slot+1)%256 }
+        if box.id==mover.id || ids[slot]!=0 { fail SweepError { why:"Repeated sweep box ID ${box.id}." } }
+        ids[slot]=box.id
+        let hit=sweep_pair(mover,box) ?? continue
+        if best is .Some(previous) {
+            if previous.fraction<hit.fraction { continue }
+            if previous.fraction==hit.fraction {
+                if previous.penetration_m>hit.penetration_m { continue }
+                if previous.penetration_m==hit.penetration_m && previous.id<hit.id { continue }
+            }
+        }
+        best=.Some(hit)
+    }
+    best
+}
+
+/// One translational response against a prescribed surface. Velocity is in m/s.
+/// Position correction is separate and never contributes to the impulse.
+@derive(Copy)
+pub struct SweepResponse {
+    pub velocity:Vec3
+    pub impulse_ns:Vec3
+}
+
+pub fn sweep_response(hit:SweepHit,velocity:Vec3,surface:Vec3,mass_kg:f32,
+                      restitution:f32,friction:f32) -> SweepResponse fails { SweepError } {
+    if !(mass_kg>=0.001 && mass_kg<=1000000.0 && restitution>=0.0 && restitution<=1.0 &&
+         friction>=0.0 && friction<=10.0) {
+        fail SweepError { why:"Use 0.001–1000000 kg mass, 0–1 restitution and 0–10 friction." }
+    }
+    let n=hit.normal
+    if !((vec3_dot(n,n)-1.0).abs()<1e-6) { fail SweepError { why:"Expected a unit contact normal." } }
+    for v in [velocity,surface] {
+        if !(v.x.abs()<=10000.0 && v.y.abs()<=10000.0 && v.z.abs()<=10000.0) {
+            fail SweepError { why:"Use velocities within ±10000 m/s per axis." }
+        }
+    }
+    let relative=vec3(velocity.x-surface.x,velocity.y-surface.y,velocity.z-surface.z)
+    let speed= -vec3_dot(n,relative)
+    if speed<=0.0 { return SweepResponse { velocity,impulse_ns:Vec3 {} } }
+    let normal=speed*(1.0+restitution)
+    let slide=vec3(relative.x+n.x*speed,relative.y+n.y*speed,relative.z+n.z*speed)
+    let slip=vec3_len(slide)
+    let grip=if slip>0.0 { std.num.min(1.0f32,normal*friction/slip) } else { 0.0f32 }
+    let dv=vec3(normal*n.x-grip*slide.x,normal*n.y-grip*slide.y,normal*n.z-grip*slide.z)
+    SweepResponse {
+        velocity:vec3(velocity.x+dv.x,velocity.y+dv.y,velocity.z+dv.z),
+        impulse_ns:vec3(dv.x*mass_kg,dv.y*mass_kg,dv.z*mass_kg)
+    }
+}

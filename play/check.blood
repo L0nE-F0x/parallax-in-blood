@@ -1,0 +1,518 @@
+namespace play
+
+// Three layers. `faults` finds anything the runtime cannot run, and encode
+// refuses it. `check` adds what surely cannot work in a runnable scene.
+// `warnings` has what looks wrong but may be meant, or depends on how the game
+// is played. Codes are stable. Messages tell an agent what to change.
+pub fn check(doc:Doc) -> Vec<Issue> {
+    let out=faults(doc)
+    if !out.is_empty() { return out }
+    survey(doc).sure
+}
+
+/// What check and check_placed are not sure about. Empty while there are faults.
+pub fn warnings(doc:Doc,extents:[i32]) -> Vec<Issue> {
+    if !faults(doc).is_empty() { return [] }
+    let out=survey(doc).doubts
+    for issue in survey_placed(doc,extents).doubts { out.push(issue.clone()) }
+    out
+}
+
+priv struct Notes {
+    sure:Vec<Issue> = []
+    doubts:Vec<Issue> = []
+}
+
+priv fn note(mut n:Notes,sure:bool,code:str,id:i32,message:str) {
+    if sure { report(mut n.sure,code,id,message) } else { report(mut n.doubts,code,id,message) }
+}
+
+priv fn report(mut out:Vec<Issue>,code:str,id:i32,message:str) {
+    // One broken template can break a hundred links. Keep the list readable.
+    if out.len()<40 { out.push(Issue { code:code.clone(),id,message:message.clone() }) }
+}
+
+priv fn role_of(doc:Doc,id:i32) -> i32 {
+    if doc.find(id) is .Some(i) { doc.components[i][1] } else { -1 }
+}
+
+priv fn is_template(c:[i32;15]) -> bool { has(c[11],TEMPLATE) }
+priv fn required(c:[i32;15]) -> bool { !is_template(c) && !has(c[11],OPTIONAL) }
+
+/// Problems that stop the game from starting. Encode returns .None for these.
+priv fn faults(doc:Doc) -> Vec<Issue> {
+    let out:Vec<Issue> = []
+    if doc.items.len()==0 || doc.items.len()>MAX_OBJECTS {
+        report(mut out,"object_count",0,"A game needs 1 to 128 placements and this scene has ${doc.items.len()}.")
+        return out
+    }
+    if doc.components.len()>doc.items.len() || doc.rules.len()>MAX_RULES || doc.texts.len()>MAX_TEXTS {
+        report(mut out,"object_count",0,"Use at most one component per placement, 64 rules and $MAX_TEXTS texts.")
+        return out
+    }
+    for i in 0u64..SETTINGS {
+        if !within(doc.settings[i],SETTING_LOW[i],SETTING_HIGH[i]) {
+            report(mut out,"range",0,"Setting ${setting_range(i,doc.settings[i])}")
+        }
+    }
+    let ids:Set<i32> = []
+    for p in doc.items {
+        if !within(p.x,-1850,1850) || !within(p.z,-1850,1850) || !within(p.height,1,100) ||
+            !within(p.yaw,0,359) || !within(p.slot,0,23) || !within(p.id,1,ID_LIMIT) {
+            report(mut out,"range",p.id,"Placement ${p.id} has a value out of range. Use x and z within 1850 m, height 1..100, yaw 0..359 and slot 0..23.")
+        }
+        if ids.contains(p.id) { report(mut out,"duplicate_id",p.id,"Placement ID ${p.id} is used twice. Give one of them a new ID.") }
+        ids.insert(p.id)
+    }
+    let last=0i32
+    for c in doc.components {
+        for i in 0u64..COLUMNS {
+            if !within(c[i],COLUMN_LOW[i],COLUMN_HIGH[i]) { report(mut out,"range",c[0],"On ${c[0]}, ${column_range(i,c[i])}") }
+        }
+        if !ids.contains(c[0]) { report(mut out,"unknown_id",c[0],"Component ${c[0]} has no placement. Add the placement or remove the component.") }
+        if c[0]<=last { report(mut out,"duplicate_id",c[0],"Component ${c[0]} is repeated or out of order. Keep one per placement, in ascending ID order.") }
+        last=c[0]
+    }
+    if !out.is_empty() { return out }
+
+    let players=0i32
+    for c in doc.components {
+        if c[1]==SHOT && !is_template(c) {
+            report(mut out,"shot_flags",c[0],"${c[0]} is a shot that nothing fires. Add the template flag, so a turret or the shoot attack can fire copies of it, or give it another role.")
+        }
+        if c[1]!=PLAYER { continue }
+        players+=1
+        if players>1 { report(mut out,"two_players",c[0],"${c[0]} is a second player. Keep one placement with the player role.") }
+        if has(c[11],TEMPLATE) || has(c[11],INACTIVE) {
+            report(mut out,"player_flags",c[0],"The player ${c[0]} cannot be a template or start inactive. Remove that flag.")
+        }
+    }
+    if players==0 { report(mut out,"no_player",0,"Nothing has the player role. Give it to one placement.") }
+
+    for c in doc.components {
+        let id=c[0]
+        let link=c[3]
+        let target=doc.find(link)
+        if link>0 && target.is_none() {
+            report(mut out,"dangling_link",id,"$id links to $link, which has no component. Link to an existing one or set link to 0.")
+            continue
+        }
+        if c[1]==KEY || c[1]==SWITCH {
+            if link>0 && role_of(doc,link)!=DOOR {
+                report(mut out,"wrong_link",id,"$id is a ${ROLES[c[1].to_u64()]}, so its link must be a door. $link is a ${ROLES[role_of(doc,link).to_u64()]}.")
+            }
+        } else if c[1]==SPAWNER || c[1]==TURRET {
+            if target is .Some(i) {
+                let t=doc.components[i]
+                if !is_template(t) {
+                    report(mut out,"no_template",id,"$id emits $link, which is not a template. Add the template flag to $link.")
+                } else if t[1]==PLAYER || t[1]==SPAWNER || t[1]==DOOR || t[1]==GOAL || t[1]==CHECKPOINT || (c[1]==TURRET && t[1]!=SHOT) {
+                    let want=if c[1]==TURRET { "a shot" } else { "an enemy, pickup, power, hazard, crate, ally or turret" }
+                    report(mut out,"wrong_link",id,"$id is a ${ROLES[c[1].to_u64()]}, so its template must be $want. $link is a ${ROLES[t[1].to_u64()]}.")
+                }
+            } else {
+                report(mut out,"no_template",id,"$id is a ${ROLES[c[1].to_u64()]} with nothing to emit. Set link to a component with the template flag.")
+            }
+        }
+    }
+    let attack=doc.settings[8]
+    let shot=doc.settings[9]
+    if attack==BY_SHOT || shot>0 {
+        let fits=if doc.find(shot) is .Some(i) { is_template(doc.components[i]) && doc.components[i][1]==SHOT } else { false }
+        if !fits {
+            report(mut out,"no_template",shot,"The shoot attack needs the shot setting to name a component with role shot and the template flag.")
+        }
+    }
+    let hand=doc.settings[44]
+    if hand>0 {
+        let fits=if doc.find(hand) is .Some(i) { is_template(doc.components[i]) } else { false }
+        if !fits {
+            report(mut out,"no_template",hand,"The setting held names $hand, the model in the hand. Give that placement a component with the template flag, so it is not in the level as well. Role scenery fits.")
+        }
+    }
+    for i in 0u64..doc.rules.len() {
+        let r=doc.rules[i]
+        for k in 0u64..RULE_COLUMNS {
+            if !within(r[k],RULE_LOW[k],RULE_HIGH[k]) { report(mut out,"range",0,"In rule $i, ${rule_range(k,r[k])}") ; return out }
+        }
+        let role=role_of(doc,r[1])
+        let wanted=match r[0] {
+            2 => "a pickup, key, power or ally"
+            3 => "a door"
+            4 => "a switch"
+            5 => "an enemy, turret, spawner or wall"
+            6 => "a zone, goal or checkpoint"
+            _ => ""
+        }
+        if r[1]>0 && !wanted.is_empty() && !takes_part(r[0],role) {
+            report(mut out,"rule_target",r[1],"Rule $i waits for ${EVENTS[r[0].to_u64()]} on ${r[1]}. Name $wanted, or 0 for any.")
+        }
+        if surface_event(r[0]) {
+            if r[0]==LANDING && r[2]>400 { report(mut out,"range",0,"Rule $i needs a minimum landing speed from 0 to 400 tenths of a metre per second.") }
+            if r[0]==FOOTSTEP && r[2]>2 { report(mut out,"range",0,"Rule $i uses a footstep. Use count 0 for both feet, 1 for left or 2 for right.") }
+            if r[1]!=0 && ((role!=PLATFORM && role!=ZONE) || is_template(doc.components[doc.find(r[1]) ?? 0u64])) {
+                report(mut out,"rule_target",r[1],"Rule $i needs a placed platform or zone, or 0 for other ground.")
+            }
+        }
+        if inventory_event(r[0]) {
+            if !within(r[2],1,ITEM_LIMIT.to_i32()) {
+                report(mut out,"range",0,"Rule $i needs an inventory count from 1 to $ITEM_LIMIT.")
+            }
+            if r[1]!=0 && role!=ZONE {
+                report(mut out,"rule_target",r[1],"Rule $i needs a zone for the trade, or 0 to check inventory anywhere.")
+            }
+        }
+        if r[0]==ON_PHASE && r[1]>RULE_HIGH[5] {
+            report(mut out,"range",0,"In rule $i, the event phase has subject ${r[1]}. That is the number of the phase: use 1..${RULE_HIGH[5]}, or 0 for any.")
+        }
+        if set_by(r[3]) is .Some(k) {
+            if !within(r[5],SETTING_LOW[k],SETTING_HIGH[k]) { report(mut out,"range",0,"In rule $i, ${set_range(k,r[5])}") }
+        }
+        let least=match r[3] { PLAY_SOUND | LOOP_SOUND => 1, STOP_SOUND => 0, SET_MUSIC => -1, _ => RULE_LOW[5] }
+        if within(r[3],PLAY_SOUND,SET_MUSIC) && !within(r[5],least,MOST_SOUNDS) {
+            let also=match r[3] { STOP_SOUND => ", or 0 for every loop", SET_MUSIC => ", 0 for the soundtrack of the scene, or -1 for silence", _ => "" }
+            report(mut out,"range",0,"In rule $i, ${ACTIONS[r[3].to_u64()]} has value ${r[5]}. Use the number of a sound, 1..$MOST_SOUNDS$also.")
+        }
+        if r[3]==REMOVE_SCENERY && (r[4]<=0 || !within(r[5],0,4095)) {
+            report(mut out,"scenery_target",r[4],"Rule $i needs a positive streamed placement ID and a square number from 0 to 4095. Use (rz+32)*64+rx+32.")
+        }
+        if r[3]==PARTICLE_BURST && !within(r[5],0,8) {
+            report(mut out,"range",r[4],"In rule $i choose a particle burst preset from 0 to 8.")
+        }
+        let object=role_of(doc,r[4])
+        let needs=match r[3] {
+            PARTICLE_BURST => if r[4]==0 || ids.contains(r[4]) { "" } else { "a placement, or 0 for the player" }
+            PLAY_SOUND | LOOP_SOUND | STOP_SOUND => if r[4]==0 || ids.contains(r[4]) { "" } else { "a placement, or 0 for everywhere" }
+            1 | 2 => if object==DOOR { "" } else { "a door" }
+            3 | 4 => if ids.contains(r[4]) && object!=PLAYER { "" } else { "a placement that is not the player" }
+            11 => if object>0 { "" } else { "a component that moves" }
+            12 => if object==SPAWNER { "" } else { "a spawner" }
+            13 => if ids.contains(r[4]) && object!=PLAYER { "" } else { "the placement to move the player to" }
+            _ => ""
+        }
+        if !needs.is_empty() {
+            report(mut out,"rule_target",r[4],"Rule $i does ${ACTIONS[r[3].to_u64()]}, so its object must be $needs.")
+        }
+    }
+    let loops:Vec<(i32,i32)> = []
+    for r in doc.rules { if r[3]==LOOP_SOUND && !loops.contains((r[5],r[4])) { loops.push((r[5],r[4])) } }
+    if loops.len()>MOST_LOOPS {
+        report(mut out,"loops",0,"The rules name ${loops.len()} different loops. A scene can have $MOST_LOOPS, counting sound and object together. Use music for one of them, or one loop in fewer places.")
+    }
+    out
+}
+
+priv fn set_range(k:u64,n:i32) -> str {
+    let unit=SETTING_UNITS[k]
+    let words=if k==8 { ": 0 none, 1 dash, 2 shoot, 3 melee, 4 stomp" } else if unit.is_empty() { "" } else { " ($unit)" }
+    "set_${SETTING_NAMES[k]} has value $n. Use ${SETTING_LOW[k]}..${SETTING_HIGH[k]}$words."
+}
+
+/// Why setting player number k is of no use in this scene, or "". It may still
+/// be meant for a later level.
+priv fn idle_set(doc:Doc,f:Facts,k:u64,value:i32) -> str {
+    match k {
+        8 => if value==BY_SHOT && doc.settings[9]==0 { "there is nothing to shoot here. Set shot to a component with role shot and the template flag." } else { "" }
+        3 | 4 | 5 => if f.most[3]==0 { "the dash is off, because dash_speed is 0. Add set_dash_speed or set dash_speed." }
+            else if f.most[4]==0 { "the dash is off, because dash_ticks is 0. Add set_dash_ticks or set dash_ticks." } else { "" }
+        10 | 11 => if f.shoots { "" } else { "the player never shoots. Set attack to shoot or add set_attack 2." }
+        12 => if f.shoots || f.swings { "" } else { "the player neither shoots nor uses melee. Set attack or add set_attack." }
+        13 => if f.most[8]>0 { "" } else { "the player has no attack. Set attack or add set_attack." }
+        _ => ""
+    }
+}
+
+/// Whose health does the rule watch, and can it still drop to the count?
+priv fn health_notes(mut out:Notes,doc:Doc,player:i32,r:[i32;7],i:u64) {
+    let c=if doc.find(r[1]) is .Some(k) { doc.components[k] } else { component(0,SCENERY) }
+    let hurt=c[1]==ENEMY || c[1]==TURRET || c[1]==SPAWNER || c[1]==WALL
+    let full=if c[1]==ENEMY { std.num.max(1,c[10]) } else { c[10] }
+    if r[1]>0 && r[1]!=player && (!hurt || full==0) {
+        let how=if hurt { "Give it health, or set subject to 0 for the player." } else { "Name an enemy, turret, spawner or wall with health, or 0 for the player." }
+        note(mut out,false,"rule_target",r[1],"Rule $i waits for the health of ${r[1]}, which has none, so it watches the player. $how")
+    } else if hurt && is_template(c) {
+        note(mut out,true,"no_effect",r[1],"Rule $i does nothing: ${r[1]} is a template, and each of its copies has a health of its own. Name an enemy that is placed.")
+    } else {
+        let most=if hurt { full } else { doc.settings[14] }
+        let who=if hurt { "${r[1]} starts" } else { "the player starts" }
+        if r[2]>=most { note(mut out,false,"fires_at_start",r[1],"Rule $i fires at the start, because $who with $most health. Use a count below $most.") }
+    }
+}
+
+/// Phases that nobody sets or nobody waits for.
+priv fn phase_notes(mut out:Notes,f:Facts,r:[i32;7],i:u64) {
+    let p=r[1]
+    if r[0]==ON_PHASE && !(if p==0 { !f.phases.is_empty() } else { f.phases.contains(p) }) {
+        let which=if p==0 { "a phase, and no rule sets one" } else { "phase $p, and no rule sets it" }
+        note(mut out,true,"no_effect",0,"Rule $i waits for $which. Add a rule with action phase and value ${std.num.max(1,p)}.")
+    } else if r[0]==ON_PHASE && p==0 && f.phases.contains(r[2]) && r[2]>0 && f.phases.len()>1 {
+        note(mut out,false,"rule_target",0,"Rule $i waits for any phase, and then ${r[2]} tenths of a second. If you mean phase ${r[2]}, put ${r[2]} into subject and set count to 0.")
+    }
+    if r[3]!=14 || f.awaited.contains(0) { return }
+    let to=std.num.max(0,r[5])
+    if to==0 { note(mut out,false,"no_effect",0,"Rule $i sets the phase to 0, and no rule can wait for phase 0 alone. Use 1 or more, and a rule with event phase and that subject.") }
+    else if !f.awaited.contains(to) { note(mut out,false,"no_effect",0,"Rule $i sets the phase to $to, and no rule waits for it. Add a rule with event phase and subject $to, or remove this one.") }
+}
+
+/// Why a rule's action changes nothing, or "".
+priv fn idle_rule(doc:Doc,r:[i32;7]) -> str {
+    if r[3]==15 { return if doc.settings[17]==0 { "it changes the time limit, and there is none. Set time_limit or remove the rule." } else { "" } }
+    let c=doc.components[doc.find(r[4]) ?? return ""]
+    match r[3] {
+        LOOP_SOUND => if is_template(c) { "${r[4]} is a template, which is never in the game, so nothing is heard. Name a placement, or 0 for everywhere." } else { "" }
+        3 | 4 => if is_template(c) { "${r[4]} is a template, which is never shown. Name a placement, or use spawn with a spawner." } else { "" }
+        // A turret reads the speed of its shot. Falling is timed by the period.
+        11 => if c[1]==PLAYER { "speed is about things that move by themselves. Use set_speed for the player." }
+            else if (c[2]==STILL || c[2]==FALL) && c[1]!=SHOT { "${r[4]} has no motion that uses a speed. Give it one, such as patrol or chase." } else { "" }
+        _ => ""
+    }
+}
+
+/// Places that copies fill at once: one for each spawner, and every shot in
+/// the air while its shooter keeps firing. In a full table everything counts
+/// that may ever want a place, also what a rule or zone shows later.
+priv fn places_needed(doc:Doc,f:Facts) -> i64 {
+    let s=doc.settings
+    let need=if f.shoots { in_flight(s,f.least[10],f.most[11],f.least[12]) } else { 0i64 }
+    let full=doc.items.len()>=MAX_OBJECTS
+    for c in doc.components {
+        if is_template(c) || (has(c[11],INACTIVE) && !full) { continue }
+        if c[1]==SPAWNER { need+=1 }
+        if c[1]!=TURRET { continue }
+        let .Some(k)=doc.find(c[3]) else { continue }
+        let t=doc.components[k]
+        let speed=if t[5]>0 { t[5] } else { usual_speed(t[2]) }
+        let range=if t[6]>0 { t[6] } else { usual_range(t[1],t[2]) }
+        need+=in_flight(s,if speed>0 { speed } else { 80 },if range>0 { range } else { 150 },if c[8]>0 { c[8]*12 } else { 180 })
+    }
+    need
+}
+
+/// Shots in the air at once. They end at the edge of the play area.
+priv fn in_flight(s:[i32;48],speed:i32,range:i32,wait:i32) -> i64 {
+    let far=if s[21]>0 && s[22]>0 { smaller(range.to_f64(),2.0*distance(s[21].to_f64(),s[22].to_f64())) } else { range.to_f64() }
+    (far/speed.to_f64()*120.0/wait.to_f64()).to_i64()+1
+}
+
+/// What rules and links do to other things, gathered once.
+priv struct Facts {
+    opened:Set<i32> = []    // by a key, switch, zone or rule
+    shown:Set<i32> = []
+    hidden:Set<i32> = []
+    emitted:Set<i32> = []   // templates in use
+    teleports:bool = false
+    magnet:bool = false     // pulls pickups from 5 m away
+    wins:bool = false       // by a rule or by lasting long enough
+    // The settings, and as far as rules can take them down and up.
+    least:[i32;48]
+    most:[i32;48]
+    shoots:bool = false     // at some time
+    swings:bool = false
+    dashes:bool = false     // as an attack
+    stomps:bool = false
+    phases:Set<i32> = []    // set by a rule
+    awaited:Set<i32> = []   // waited for by a rule, 0 for any
+    counts:bool = false     // a rule about everything collected or defeated
+}
+
+priv fn Facts.arm(mut f:Facts,attack:i32) {
+    match attack { BY_SHOT => { f.shoots=true }, BY_MELEE => { f.swings=true }, BY_DASH => { f.dashes=true }, BY_STOMP => { f.stomps=true }, _ => {} }
+}
+
+priv fn facts_of(doc:Doc) -> Facts {
+    let f=Facts { wins:doc.settings[17]>0 && doc.settings[18]==1,least:doc.settings,most:doc.settings }
+    f.arm(doc.settings[8])
+    for c in doc.components {
+        if c[1]==POWER && c[9]==4 { f.magnet=true }
+        if c[3]==0 { continue }
+        if c[1]==KEY || c[1]==SWITCH || c[1]==ZONE { f.opened.insert(c[3]) }
+        if c[1]==ZONE { f.shown.insert(c[3]) }
+        if (c[1]==SPAWNER || c[1]==TURRET) && !is_template(c) { f.emitted.insert(c[3]) }
+    }
+    for r in doc.rules {
+        if set_by(r[3]) is .Some(k) {
+            f.least[k]=std.num.min(f.least[k],r[5])
+            f.most[k]=std.num.max(f.most[k],r[5])
+            if k==8 { f.arm(r[5]) }
+        }
+        if r[0]==ON_PHASE { f.awaited.insert(r[1]) }
+        if r[0]==10 || r[0]==11 { f.counts=true }
+        match r[3] {
+            14 => { f.phases.insert(std.num.max(0,r[5])) }
+            1 => { f.opened.insert(r[4]) }
+            3 => { f.shown.insert(r[4]) }
+            4 => { f.hidden.insert(r[4]) }
+            9 => { f.wins=true }
+            13 => { f.teleports=true }
+            _ => {}
+        }
+    }
+    f
+}
+
+// Authored objectives, opening instructions, help and rule lines may all
+// appear on a touch display. Preserve wording and flag likely conflicts.
+priv fn keyboard_help(text:str) -> bool {
+    if text.contains("stick") || text.contains("thumb") || text.contains("touch") ||
+       text.contains("Tap ") || text.contains("tap ") { return false }
+    text.contains("WASD") || text.contains("arrow keys") || text.contains("Press Space") ||
+       text.contains("Space jumps") || text.contains("Space hops") || text.contains("Space to ")
+}
+
+priv fn survey(doc:Doc) -> Notes {
+    let out=Notes {}
+    for index in 0u64..doc.texts.len() {
+        let opening=index==2 && doc.text(34).trim().is_empty()
+        if (index==1 || opening || index==34 || (index>=5 && index<=31)) && keyboard_help(doc.texts[index]) {
+            note(mut out,false,"touch_help",0,"Text $index can appear on a touch screen. Describe the action without requiring a keyboard or mention the touch control too.")
+        }
+        if guidance_slot(index) && guidance_warning(doc.texts[index].trim()) {
+            note(mut out,false,"guidance",0,"Text $index stays literal. For two choices use [A>=2?Ready|Find another], slots A-D and 1 to 9999.")
+        }
+    }
+    let f=facts_of(doc)
+    let s=doc.settings
+    let win=s[19]
+    let loses=(s[17]>0 && s[18]==0) || s[33]==5 || s[41]==1
+    let points=0i64
+    let endless=false
+    let pickups=0i32
+    let enemies=0i32
+    let goals=0i32
+    let allies=0i32
+    let raised=false
+    let player=[0i32;15]
+    let start=Item {}
+    for c in doc.components {
+        if c[1]==PLAYER {
+            player=c
+            start=place(doc,c[0]) ?? Item {}
+        }
+    }
+    for r in doc.rules {
+        if r[3]==10 || r[3]==8 { loses=true }
+        if r[3]==6 && r[5]>0 {
+            points+=r[5].to_i64()
+            // As run_rules has it: these fire again and again.
+            let again=if doc.find(r[1]) is .Some(k) { has(doc.components[k][11],RESPAWNS) } else { r[1]==0 }
+            if counted(r[0]) && r[2]==0 && again || r[0]==ON_PHASE { endless=true }
+        }
+    }
+    for c in doc.components {
+        let live=!is_template(c)
+        if !live && !f.emitted.contains(c[0]) { continue }
+        if c[1]==HAZARD || c[1]==ENEMY || c[1]==TURRET || c[1]==SHOT { loses=true }
+        if pays(c) {
+            points+=c[9].to_i64()
+            if !live || has(c[11],RESPAWNS) || has(c[11],ONCE) || f.shown.contains(c[0]) { endless=true }
+        }
+        if c[1]==PLATFORM || c[1]==CRATE || c[1]==WALL || c[1]==DOOR || has(c[11],SOLID) { raised=true }
+        if !live { continue }
+        if c[1]==GOAL { goals+=1 }
+        if c[1]==SPAWNER && role_of(doc,c[3])==SHOT {
+            note(mut out,true,"no_effect",c[0],"${c[0]} spawns ${c[3]}, which is a shot. A shot needs a direction, so nothing appears. Make ${c[0]} a turret, or spawn something else.")
+        }
+        if required(c) {
+            if c[1]==PICKUP || c[1]==ALLY { pickups+=1 }
+            if c[1]==ALLY { allies+=1 }
+            if c[1]==ENEMY { enemies+=1 }
+            if c[1]==SPAWNER && c[9]>0 && role_of(doc,c[3])==ENEMY { enemies+=1 }
+        }
+        if c[1]==DOOR && !f.opened.contains(c[0]) && !f.hidden.contains(c[0]) {
+            note(mut out,true,"door_never_opens",c[0],"Nothing opens door ${c[0]}. Link a key, switch or zone to it, add an open rule, or make it a wall.")
+        }
+        if has(c[11],INACTIVE) && !f.shown.contains(c[0]) {
+            note(mut out,true,"never_shown",c[0],"${c[0]} starts inactive and nothing shows it. Add a show rule or a zone linked to it, or remove the inactive flag.")
+        }
+        if (c[1]==KEY && c[9]==0 || c[1]==SWITCH) && c[3]==0 {
+            let used=for r in doc.rules { if (r[1]==c[0] && r[0]!=ON_PHASE) || (r[1]==0 && counts_for_any(r[0],c[1])) { break true } } else { false }
+            if !used { note(mut out,true,"no_door",c[0],"${c[0]} is a ${ROLES[c[1].to_u64()]} that does nothing. Link it to a door or add a rule about it.") }
+        }
+    }
+    if win==0 && !f.wins { note(mut out,true,"no_win",0,"There is no way to win. Set win to collect, goal, defeat or score, use a time limit with time_wins, or add a win rule.") }
+    if !loses { note(mut out,true,"no_lose",0,"There is no way to lose. Add a hazard, enemy, turret or time limit, remove the ground, set ground_hurts, or add a lose rule.") }
+    if s[44]>0 && s[26]!=FIRST_PERSON { note(mut out,true,"held_unseen",s[44],"The model in held is only seen in first person. Set camera to first_person, or held to 0.") }
+    if turns(s[26]) && s[0]!=0 { note(mut out,true,"camera_control",0,"The player turns a ${CAMERAS[s[26].to_u64()]} camera, and only control walk goes where it looks. Set control to walk, or camera to follow.") }
+    // A condition without anything to do is met at once. When every chosen one
+    // is like that, the game is won before it starts.
+    let work=has(win,WIN_GOAL) || (has(win,WIN_COLLECT) && pickups>0) || (has(win,WIN_DEFEAT) && enemies>0) || (has(win,WIN_SCORE) && s[20]>0)
+    let empty=if work { "The other win conditions still count." } else { "So the game is won at once." }
+    if has(win,WIN_COLLECT) && pickups==0 {
+        note(mut out,!work,"nothing_to_collect",0,"Winning needs every required pickup, but there is none. $empty Add a pickup without the optional flag or remove collect from win.")
+    }
+    if has(win,WIN_DEFEAT) && enemies==0 {
+        note(mut out,!work,"nothing_to_defeat",0,"Winning needs every required enemy defeated, but there is none. $empty Add an enemy or remove defeat from win.")
+    }
+    // The rest blocks these conditions, but not a win by a rule or by time.
+    let only=!f.wins
+    let still=if only { "" } else { " Only a rule or the time limit can win this game." }
+    if has(win,WIN_GOAL) && goals==0 {
+        note(mut out,only,"no_goal",0,"Winning needs a goal and nothing has the goal role.$still Add one or remove goal from win.")
+    }
+    if has(win,WIN_DEFEAT) && enemies>0 && f.most[8]==0 {
+        note(mut out,only,"no_attack",0,"Winning needs enemies defeated, but the player has no attack.$still Set attack to dash, shoot, melee or stomp, or let a rule give one with set_attack.")
+    }
+    if has(win,WIN_SCORE) {
+        if s[20]==0 { note(mut out,!work,"score_unreachable",0,"Winning needs target_score, which is 0. $empty Set it to the points a good run earns.") }
+        // A combo multiplies points by at most 9.
+        let most=if s[25]>0 { points*9 } else { points }
+        if !endless && s[20].to_i64()>most {
+            note(mut out,only,"score_unreachable",0,"target_score is ${s[20]}, but everything in the scene is worth $most at most.$still Lower it or raise some values.")
+        }
+    }
+    if allies>0 && goals==0 {
+        let needed=has(win,WIN_COLLECT)
+        let why=if needed { "Allies are saved by leading them to a goal, and there is none.$still" } else { "Allies are saved by leading them to a goal. Without one they only follow." }
+        note(mut out,needed && only,"ally_needs_goal",0,"$why Add a goal.")
+    }
+    let need=places_needed(doc,f)
+    let room=MAX_OBJECTS.to_i64()-doc.items.len().to_i64()
+    if need>room {
+        // Placements never give their place back. Copies do, so one free place already works.
+        let why=if room==0 { "All 128 places are taken by placements, so nothing is ever fired or spawned. Remove at least one, better $need." }
+            else { "Shots and spawned things can need about $need free places at once, and ${doc.items.len()} placements leave $room of 128. While all are taken, a shot is lost and a spawner waits for its next turn. Remove placements, or give shots more speed, less range or a longer pause." }
+        note(mut out,room==0,"no_room",0,why)
+    }
+    if s[18]==1 && s[17]==0 { note(mut out,win==0 && !f.wins,"no_time_limit",0,"time_wins is set without a time_limit, so it does nothing. Set time_limit in tenths of a second.") }
+    if f.dashes && (f.most[3]==0 || f.most[4]==0) { note(mut out,true,"dash_is_off",0,"The dash attack needs dash_speed and dash_ticks above 0.") }
+    if f.stomps && f.most[6]==0 {
+        note(mut out,!raised && player[13]==0,"stomp_needs_jump",0,"The stomp attack needs a jump, or something to drop from. Set jump to at least 10 (1 m).")
+    }
+
+    if f.most[1]==0 && (f.most[3]==0 || f.most[4]==0) {
+        let idle=f.most[6]==0 && f.most[8]==0
+        let why=if idle { "The player cannot move or act: speed, dash, jump and attack are all off." } else { "The player cannot walk, because speed is 0 and there is no dash. That is fine for a game played on the spot." }
+        note(mut out,idle,"cannot_move",0,"$why Set speed to walk.")
+    }
+
+    // Without anything to stand on, height is out of reach.
+    let top=start.height*player[12]/10+f.most[6]+player[13]
+    for c in doc.components {
+        let touched=required(c) && (c[1]==PICKUP || c[1]==ALLY) || c[1]==KEY || c[1]==SWITCH || (c[1]==GOAL && has(win,WIN_GOAL))
+        if !touched || is_template(c) || raised || c[13]<top || c[2]==FALL || c[2]==BOB { continue }
+        let pulled=f.magnet && c[1]==PICKUP
+        let hope=if f.teleports { ", unless a teleport takes them up" } else if pulled { ", unless a magnet pulls it down" } else { "" }
+        note(mut out,!f.teleports && !pulled,"too_high",c[0],"${c[0]} floats ${c[13]} tenths up and the player reaches $top$hope. Lower its lift, raise jump or add a platform.")
+    }
+    if !doc.text(COUNTER_TEXT).is_empty() && !has(win,WIN_COLLECT|WIN_DEFEAT|WIN_SCORE) && !f.counts {
+        note(mut out,false,"no_effect",0,"Text $COUNTER_TEXT names the counter, but win has none of collect, defeat and score, so no counter is shown. Remove the text or add one to win.")
+    }
+    if !doc.text(GOAL_OPEN_TEXT).is_empty() && !has(win,WIN_GOAL) {
+        note(mut out,false,"no_effect",0,"Text $GOAL_OPEN_TEXT is shown when the goal opens, but win has no goal. Remove the text or add goal to win.")
+    }
+    for i in 0u64..doc.rules.len() {
+        let r=doc.rules[i]
+        if r[3]==5 && doc.text(r[6].to_u64()).is_empty() {
+            note(mut out,true,"rule_text",0,"Rule $i says text ${r[6]}, which is empty. Set that text or remove the rule.")
+        }
+        let why=idle_rule(doc,r)
+        if !why.is_empty() { note(mut out,true,"no_effect",r[4],"Rule $i does nothing: $why") }
+        if set_by(r[3]) is .Some(k) {
+            let idle=idle_set(doc,f,k,r[5])
+            if !idle.is_empty() { note(mut out,false,"no_effect",0,"Rule $i sets ${SETTING_NAMES[k]}, but $idle") }
+        }
+        if r[0]==8 { health_notes(mut out,doc,player[0],r,i) }
+        phase_notes(mut out,f,r,i)
+    }
+    out
+}

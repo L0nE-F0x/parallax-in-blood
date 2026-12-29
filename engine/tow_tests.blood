@@ -1,0 +1,28 @@
+namespace engine
+
+test "suspended cargo stretches with mass, settles under drag and rests above the floor" {
+    let anchor=vec3(1.0,6.0,0.0)
+    let a=Payload { position:anchor }
+    let b=a
+    for _ in 0u64..600u64 {
+        assert tow_step(mut a,TowPrefab {},anchor,anchor,0.0)
+        assert tow_step(mut b,TowPrefab { mass:5.0 },anchor,anchor,4.0)
+    }
+    assert (a.position.y-(6.0f32-9.81*2.0/15.0)).abs()<0.002
+    assert b.position.y==4.0 && b.velocity.y==0.0
+}
+
+test "moving tow point bounds the sweep and rejects invalid components atomically" {
+    let body=Payload { position:vec3(1.0,3.0,4.0),velocity:vec3(150.0,0.0,0.0) }
+    let previous=vec3(0.0,4.0,0.0)
+    let anchor=vec3(0.1,4.0,0.0)
+    for invalid in [TowPrefab { mass:0.0 }, TowPrefab { spring: -1.0 }, TowPrefab { payout:0.0 },TowPrefab { damping:2000.0 }] {
+        assert !tow_step(mut body,invalid,previous,anchor,0.0)
+        assert body.position.y==3.0 && body.velocity.x==150.0
+    }
+    assert !tow_step(mut body,TowPrefab {},previous,anchor,4.1)
+    assert tow_step(mut body,TowPrefab { payout:2.0 },previous,anchor,0.0)
+    let d=vec3(body.position.x-0.1,body.position.y-4.0,body.position.z)
+    assert (vec3_len(d)-2.0).abs()<0.0001
+    assert vec3_dot(d,vec3(body.velocity.x-12.0,body.velocity.y,body.velocity.z))<0.001
+}

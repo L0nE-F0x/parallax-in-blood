@@ -1,0 +1,65 @@
+namespace play
+
+// The distance between alternating contacts scales with the player. Use
+// micrometres to keep fractional travel over fixed steps and save boundaries.
+priv fn foot_interval(s:State) -> u32 {
+    (std.num.clamp(s.tall[s.player.to_u64()]*0.38,0.40,1.2)*1000000.0+0.5).to_u32()
+}
+
+// Return the matching placement index + 1 (0 for other ground) and
+// alternating side 1 or 2. A side of 0 means no contact this tick.
+priv fn foot_contact(mut s:State,walking:bool,ride:u32) -> (i32,i32) {
+    if !walking || s.grounded==0 || !alive(s) || s.dash_until>s.tick { return (0,0) }
+    let enabled=for i in 0u64..s.rule_count.to_u64() { if rule(s,i,0)==FOOTSTEP { break true } } else { false }
+    if !enabled { return (0,0) }
+    let me=s.player.to_u64()
+    let (x,z)=(s.step_x[me],s.step_z[me])
+    if ride>0 && ride<=s.count {
+        let i=(ride-1).to_u64()
+        x-=s.step_x[i]
+        if s.settings[0]!=1 { z-=s.step_z[i] }
+    }
+    // Passive rides, teleports, scripted pushes and collisions into a wall
+    // must not pay out walking distance. Limit credit to the player's drive.
+    let drive=distance(s.vel_x,s.vel_z)*DT
+    let advance=distance(x,z)
+    if advance>drive+0.05 || drive<=0.0 || x*s.vel_x+z*s.vel_z<=0.0 { return (0,0) }
+    let interval=foot_interval(s)
+    // At most one contact on a step, even for a very fast runner.
+    let add=std.num.min(interval,(std.num.min(drive,advance)*1000000.0+0.5).to_u32())
+    s.reserve[0]+=add
+    if s.reserve[0]<interval { return (0,0) }
+    s.reserve[0]-=interval
+    let side=1+s.reserve[1].to_i32()
+    s.reserve[1]^=1
+    (surface_of(s,FOOTSTEP),side)
+}
+
+pub fn surface_event(event:i32) -> bool { event==FOOTSTEP || event==LANDING }
+
+priv fn surface_of(s:State,event:i32) -> i32 {
+    // The actual support wins over an overlapping zone. First matching
+    // zone in rule order wins. All actions for the winning surface may run.
+    let zone=0i32
+    for i in 0u64..s.rule_count.to_u64() {
+        if rule(s,i,0)!=event { continue }
+        let id=rule(s,i,1)
+        if id<=0 { continue }
+        if id.to_u32()==s.support { return id }
+        if zone==0 && inventory_contact(s,id) { zone=id }
+    }
+    zone
+}
+
+priv fn sound_footsteps(s:State,o:State) -> bool {
+    for k in 2u64..16 { if s.reserve[k]!=0 { return false } }
+    let active=false
+    for i in 0u64..o.rule_count.to_u64() {
+        if surface_event(rule(o,i,0)) {
+            if rule(o,i,0)==FOOTSTEP { active=true }
+            if s.seen[i]>s.tick { return false }
+        }
+    }
+    if !active || s.tick==0 { return s.reserve[0]==0 && s.reserve[1]==0 }
+    s.reserve[0]<foot_interval(o) && s.reserve[1]<=1
+}

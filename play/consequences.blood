@@ -1,0 +1,215 @@
+namespace play
+
+// Across revisions the configuration bytes can differ at tick zero. Compare
+// ordered rule firings, then observable player outcomes independently. Never
+// infer a gameplay change from a payload hash or the index of a rule.
+pub struct ActionAt {
+    pub id:i32
+    pub use:RuleUse
+}
+
+pub struct ActionChange {
+    pub tick:u32
+    pub before:Option<ActionAt>
+    pub after:Option<ActionAt>
+}
+
+pub struct OutcomeChange {
+    pub tick:u32
+    pub field:str
+    pub before:u32
+    pub after:u32
+}
+
+pub struct RouteChange {
+    pub tick:u32
+    pub before:[i64;3]
+    pub after:[i64;3]
+}
+
+pub struct Consequences {
+    pub first_position:Option<RouteChange> = .None
+    separate:bool = false
+    pub first_action:Option<ActionChange> = .None
+    pub first_outcome:Option<OutcomeChange> = .None
+    pub through:u32 = 0
+    pub earlier:State = State {}
+    pub saved:State = State {}
+    prior_ids:Vec<i32> = []
+    saved_ids:Vec<i32> = []
+    streamed:bool = false
+}
+
+/// The geometry of the current project is shared by both scene versions.
+pub fn payload_extents(payload:[u8]) -> Option<Vec<i32>> {
+    let pair=unpack(payload)?
+    .Some(pair.1.clone())
+}
+
+priv fn author_ids(doc:Doc) -> Option<Vec<i32>> {
+    if !doc.rule_ids.is_empty() && doc.rules.len()!=doc.rule_ids.len() { return .None }
+    let ids:Vec<i32> = []
+    for i in 0u64..doc.rules.len() {
+        let id=if doc.rule_ids.is_empty() { i.to_i32()+1 } else { doc.rule_ids[i] }
+        if id<1 || ids.contains(id) { return .None }
+        ids.push(id)
+    }
+    .Some(move ids)
+}
+
+priv fn route_mm(x:f64) -> i64 {
+    (x*1000.0+(if x<0.0 { -0.5 } else { 0.5 })).to_i64()
+}
+
+priv fn route_point(s:State) -> [i64;3] {
+    let p=s.objects[s.player.to_u64()]
+    [route_mm(p.x),route_mm(p.y),route_mm(p.z)]
+}
+
+priv fn route_change(a:State,b:State) -> Option<RouteChange> {
+    let before=route_point(a)
+    let after=route_point(b)
+    if before==after { return .None }
+    .Some(RouteChange { tick:a.tick,before,after })
+}
+
+priv fn outcome(a:State,b:State) -> Option<OutcomeChange> {
+    let old=[a.health,a.status,a.lives,a.score,a.collected,a.required_left,a.goal_open,a.keys,a.phase,a.time_left,a.defeated,a.shield]
+    let now=[b.health,b.status,b.lives,b.score,b.collected,b.required_left,b.goal_open,b.keys,b.phase,b.time_left,b.defeated,b.shield]
+    for i in 0u64..old.len() {
+        if old[i]==now[i] { continue }
+        let fields=["health","status","lives","score","collected","required_left","goal_open","keys","phase","time_left","defeated","shield"]
+        return .Some(OutcomeChange { tick:a.tick,field:fields[i].clone(),before:old[i],after:now[i] })
+    }
+    .None
+}
+
+pub fn consequences(old:Doc,now:Doc,extents:[i32],seed:u32) -> Option<Consequences> {
+    consequences_at(old,now,extents,seed,Place {},Place {})
+}
+
+/// Both sides enter the same level with the progress earned by their own run.
+pub fn consequences_at(old:Doc,now:Doc,extents:[i32],seed:u32,prior:Place,current:Place) -> Option<Consequences> {
+    consequences_at_in(old,now,extents,seed,prior,current,[0u8;32])
+}
+
+/// Bind both scene revisions to the same verified collision index. Use
+/// compare_control_in with the Land built from that index, including every
+/// square. The world hash participates in each run's ordinary save digest.
+pub fn consequences_in(old:Doc,now:Doc,extents:[i32],seed:u32,world:[u8;32]) -> Option<Consequences> {
+    consequences_at_in(old,now,extents,seed,Place {},Place {},world)
+}
+
+/// Enter a shared streamed level with each run's own progress.
+pub fn consequences_at_in(old:Doc,now:Doc,extents:[i32],seed:u32,prior:Place,current:Place,world:[u8;32]) -> Option<Consequences> {
+    consequences_between(old,now,extents,seed,prior,current,world,world)
+}
+
+/// Compare one input recording across a scenery edit. Each run's digest
+/// binds to its own verified collision index and its own gameplay state.
+pub fn consequences_between(old:Doc,now:Doc,extents:[i32],seed:u32,prior:Place,current:Place,earlier:[u8;32],world:[u8;32]) -> Option<Consequences> {
+    if prior.level!=current.level || prior.level==0 || prior.level.to_u64()>MAX_LEVELS { return .None }
+    let left=encode_in(old,extents,earlier)?
+    let right=encode_in(now,extents,world)?
+    let r=Consequences { separate:earlier!=world,prior_ids:author_ids(old)?,saved_ids:author_ids(now)?,streamed:world!=[0u8;32] || earlier!=[0u8;32] }
+    if !enter(mut r.earlier,left,seed,prior.carried) || !enter(mut r.saved,right,seed,current.carried) { return .None }
+    r.first_position=route_change(r.earlier,r.saved)
+    r.first_outcome=outcome(r.earlier,r.saved)
+    .Some(move r)
+}
+
+priv fn fired(seen:[u32],s:State,ids:Vec<i32>,from:u64) -> Option<ActionAt> {
+    for i in from..ids.len() {
+        if rule_after(seen,s,i) is .Some(use) { return .Some(ActionAt { id:ids[i],use }) }
+    }
+    .None
+}
+
+priv fn fired_later(seen:[u32],s:State,ids:Vec<i32>,from:u64,key:i32) -> bool {
+    for i in from..ids.len() {
+        if ids[i]==key { return rule_after(seen,s,i).is_some() }
+    }
+    false
+}
+
+priv fn same_firing(a:RuleUse,b:RuleUse) -> bool {
+    a.times==b.times && a.event==b.event && a.subject==b.subject && a.phase==b.phase &&
+        a.count==b.count && a.action==b.action && a.object==b.object && a.value==b.value && a.text==b.text
+}
+
+/// Feed the same controls to both games until the recording ends or both
+/// have stopped. The comparison covers only the ticks they share. Keep
+/// stepping the survivor so both ending digests match standalone replay.
+pub fn compare_control(mut r:Consequences,x:i32,z:i32,buttons:u32) -> bool {
+    if r.streamed { return false }
+    let land=Land {}
+    compare_control_in(mut r,x,z,buttons,mut land)
+}
+
+/// Both runs can borrow one immutable set of solids. step_in reconstructs
+/// each run's own removals before querying. Do not advance either side
+/// if a partial Land is missing a square required by the other run.
+pub fn compare_control_in(mut r:Consequences,x:i32,z:i32,buttons:u32,mut land:Land) -> bool {
+    if r.separate { return false }
+    if r.earlier.status!=PLAYING && r.saved.status!=PLAYING { return false }
+    let both=r.earlier.status==PLAYING && r.saved.status==PLAYING
+    let left=r.earlier.seen
+    let right=r.saved.seen
+    if land.is_empty() {
+        if r.earlier.status==PLAYING && !step(mut r.earlier,x,z,buttons) { return false }
+        if r.saved.status==PLAYING && !step(mut r.saved,x,z,buttons) { return false }
+    } else {
+        let earlier=r.earlier.clone()
+        if earlier.status==PLAYING && step_in(mut earlier,x,z,buttons,mut land)!=1 { return false }
+        if r.saved.status==PLAYING && step_in(mut r.saved,x,z,buttons,mut land)!=1 { return false }
+        r.earlier=move earlier
+    }
+    compare_results(mut r,both,left,right)
+}
+
+/// The two collision sets need not share square numbers or placement IDs.
+/// A missing square in either world must leave both simulation ticks alone.
+pub fn compare_control_between(mut r:Consequences,x:i32,z:i32,buttons:u32,mut prior:Land,mut current:Land) -> bool {
+    if r.earlier.status!=PLAYING && r.saved.status!=PLAYING { return false }
+    let both=r.earlier.status==PLAYING && r.saved.status==PLAYING
+    let left=r.earlier.seen
+    let right=r.saved.seen
+    let earlier=r.earlier.clone()
+    if earlier.status==PLAYING && step_in(mut earlier,x,z,buttons,mut prior)!=1 { return false }
+    if r.saved.status==PLAYING && step_in(mut r.saved,x,z,buttons,mut current)!=1 { return false }
+    r.earlier=move earlier
+    compare_results(mut r,both,left,right)
+}
+
+priv fn compare_results(mut r:Consequences,both:bool,left:[u32],right:[u32]) -> bool {
+    if !both { return true }
+    r.through=r.saved.tick
+    if r.first_position.is_none() { r.first_position=route_change(r.earlier,r.saved) }
+    if r.first_outcome.is_none() { r.first_outcome=outcome(r.earlier,r.saved) }
+    if r.first_action.is_some() { return true }
+    let i=0u64
+    let j=0u64
+    loop {
+        let a=fired(left,r.earlier,r.prior_ids,i)
+        let b=fired(right,r.saved,r.saved_ids,j)
+        if a.is_none() && b.is_none() { break }
+        if a is .Some(u) && b is .Some(v) {
+            if u.id==v.id && same_firing(u.use,v.use) {
+                i=u.use.index.to_u64()+1
+                j=v.use.index.to_u64()+1
+                continue
+            }
+            // A missing or newly inserted firing should not implicate the
+            // next unchanged rule. A true reorder still shows both IDs.
+            if u.id!=v.id {
+                let kept=fired_later(left,r.earlier,r.prior_ids,u.use.index.to_u64()+1,v.id)
+                let moved=fired_later(right,r.saved,r.saved_ids,v.use.index.to_u64()+1,u.id)
+                if kept && !moved { b=.None }
+                if moved && !kept { a=.None }
+            }
+        }
+        r.first_action=.Some(ActionChange { tick:r.through,before:move a,after:move b })
+        break
+    }
+    true
+}

@@ -1,0 +1,105 @@
+namespace soundfile
+
+priv fn put(mut b:Vec<u8>,v:u32,count:u64) {
+    for i in 0u64..count { b.push(((v>>(i*8).to_u32())&255).to_u8()) }
+}
+
+priv fn text(mut b:Vec<u8>,s:str) { for i in 0u64..s.len() { b.push(s.byte(i)) } }
+
+priv fn file(rate:u32,channels:u32,values:[i32]) -> Vec<u8> {
+    let b:Vec<u8> = []
+    let size=(values.len()*2).to_u32()
+    text(mut b,"RIFF"); put(mut b,36+size,4); text(mut b,"WAVEfmt "); put(mut b,16,4); put(mut b,1,2); put(mut b,channels,2)
+    put(mut b,rate,4); put(mut b,rate*channels*2,4); put(mut b,channels*2,2); put(mut b,16,2); text(mut b,"data"); put(mut b,size,4)
+    for v in values { put(mut b,(if v<0 { v+65536 } else { v }).to_u32(),2) }
+    move b
+}
+
+test "the header gives rate, channels and frames" {
+    let b=file(24000,2,[1,2,3,4,5,6])
+    let .Some(w)=wav(b.view_of(),b.len()) else { assert false; return }
+    assert w.rate==24000 && w.channels==2 && w.frames==3
+    // A player reads the first 44 bytes only and knows the size from the disk.
+    assert wav(b[0..44],b.len()) is .Some
+}
+
+test "a header that does not fit the file is refused" {
+    let b=file(48000,1,[1,2,3])
+    assert wav(b.view_of(),b.len()-2) is .None      // cut off
+    assert wav(b.view_of(),b.len()+2) is .None      // something behind the sound
+    assert wav(b.view_of(),b.len()-1) is .None      // an odd number of bytes
+    assert wav(b[0..43],b.len()) is .None
+    assert wav(b.view_of(),44) is .None
+    let stereo=file(48000,2,[1,2,3])                // one and a half frames
+    assert wav(stereo.view_of(),stereo.len()) is .None
+    assert wav(file(12345,1,[1]).view_of(),46) is .None
+    assert wav(file(48000,3,[1,2,3]).view_of(),50) is .None
+    // Every single byte of the header counts.
+    for i in 0u64..HEADER {
+        let bad=b.clone()
+        bad[i]=bad[i]^4
+        assert wav(bad.view_of(),bad.len()) is .None
+    }
+}
+
+test "samples reach from -1 to below 1, and a piece can end in the middle of one" {
+    let b=file(8000,1,[0,16384,-16384,32767,-32768])
+    let out:Vec<f32> = []
+    wav_samples(b[44..b.len()],mut out)
+    assert out.len()==5 && out[0]==0.0f32 && out[1]==0.5f32 && out[2]== -0.5f32 && out[4]== -1.0f32
+    assert out[3]>0.9999f32 && out[3]<1.0f32
+    out.clear()
+    wav_samples(b[46..51],mut out)                  // two samples and a half
+    assert out.len()==2 && out[0]==0.5f32 && out[1]== -0.5f32
+    wav_samples(b[44..44],mut out)
+    assert out.len()==2
+}
+
+test "silence, clipping, loudness and the jump of a loop are measured" {
+    let values:Vec<i32> = []
+    for i in 0..800 { values.push(0) }              // 0.1 s of silence
+    for i in 0..8000 { values.push(if i%2==0 { 16384 } else { -16384 }) }
+    values.push(32767)
+    for i in 0..399 { values.push(20) }             // below -60 dB
+    let b=file(8000,1,values.view_of())
+    let .Some(m)=measure(b.view_of()) else { assert false; return }
+    assert m.peak==32767 && m.clipped==1 && m.silence_start==800 && m.silence_end==399 && m.loop_jump==20
+    assert m.bars.len()==BARS && m.bars[0]==0 && m.bars[30]==50 && m.bars[59]==0
+    assert m.loudness>0.235 && m.loudness<0.26      // half of full scale is a mean square of 0.25
+    assert volume_for(m,false)>volume_for(m,true)
+}
+
+test "a very short file and one without any sound work" {
+    let one=file(8000,2,[100,-32768])
+    let .Some(m)=measure(one.view_of()) else { assert false; return }
+    assert m.peak==32768 && m.bars.len()==BARS && m.bars[0]==100 && m.bars[59]==100 && m.loop_jump==0
+    let none=file(8000,1,[0,0,0])
+    let .Some(q)=measure(none.view_of()) else { assert false; return }
+    assert q.peak==0 && q.loudness==0.0 && q.silence_start==3 && q.silence_end==3 && volume_for(q,true)==100
+    assert measure_json(q,true).contains("\"loudness_db\":null")
+}
+
+test "auditions keep stereo, use the player gain once and measure the result" {
+    let b=file(8000,2,[0,0,16000,-8000,-32768,32767])
+    let original=b.clone()
+    let first=audition(mut b,"source") ?? { assert false; return }
+    assert first.peak==32768 && first.clipped==2 && b==original
+    let half=audition(mut b,"50") ?? { assert false; return }
+    assert half.peak==5734 && half.clipped==0 && half.silence_start==1
+    assert b==file(8000,2,[0,0,2800,-1400,-5734,5734])
+    let muted=audition(mut b,"0") ?? { assert false; return }
+    assert muted.peak==0 && muted.silence_start==3
+}
+
+test "audition limits apply even at the lowest rate" {
+    let values:Vec<i32> = []
+    for i in 0..24000 { values.push(i.to_i32()) }
+    let ok=file(8000,1,values.view_of())
+    assert audition(mut ok,"100") is .Some
+    values.push(0)
+    let long=file(8000,1,values.view_of())
+    assert audition(mut long,"source") is .None
+    assert audition(mut ok,"101") is .None && audition(mut ok,"-1") is .None
+    ok[0]=0
+    assert audition(mut ok,"50") is .None
+}

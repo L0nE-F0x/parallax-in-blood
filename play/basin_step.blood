@@ -1,0 +1,131 @@
+namespace play
+
+// Cell averages of depth and the two depth-integrated momenta. The solver
+// reads only old columns until every face has contributed to the next state.
+@derive(Copy)
+priv struct WaterSum {
+    h:f64 = 0.0
+    x:f64 = 0.0
+    z:f64 = 0.0
+}
+
+// A reflected ghost has opposite normal speed and equal depth. Its Rusanov
+// mass and tangential fluxes are exactly zero. Subtract the column's own
+// hydrostatic pressure here and on the opposite face, where they cancel.
+priv fn reflect_water(c:Column,mut sum:WaterSum,along_x:bool,side:f64,k:f64) {
+    if c.h==0.0 { return }
+    let u=if along_x { c.vx } else { c.vz }
+    if u==0.0 { return }
+    let force=k*c.h*u*(u.abs()+(GRAVITY_WATER*c.h).sqrt()+side*u)
+    if along_x { sum.x-=force } else { sum.z-=force }
+}
+
+// One flux per shared face. The same signed mass passes out of i and into j.
+// Reconstruct the two free surfaces over the higher bed. Including the bed
+// force leaves +/- g/4 (hR² - hL²) in the two outward pressure fluxes, so
+// motionless water at one level stays motionless even across a bed step.
+priv fn water_face(a:Column,b:Column,mut sum:[WaterSum],i:u64,j:u64,along_x:bool,k:f64) {
+    if a.h==0.0 && b.h==0.0 { return }
+    let blocked=(a.flags|b.flags)&BANK!=0 || a.flags&(if along_x { GATE_X } else { GATE_Z })!=0
+    let rise=b.bed-a.bed
+    let l=std.num.max(0.0,a.h-std.num.max(0.0,rise))
+    let r=std.num.max(0.0,b.h-std.num.max(0.0,-rise))
+    if blocked || (l==0.0 && r==0.0) {
+        reflect_water(a,mut sum[i],along_x,1.0,k)
+        reflect_water(b,mut sum[j],along_x,-1.0,k)
+        return
+    }
+    let u=if along_x { a.vx } else { a.vz }
+    let v=if along_x { b.vx } else { b.vz }
+    let speed=std.num.max(u.abs()+(GRAVITY_WATER*l).sqrt(),v.abs()+(GRAVITY_WATER*r).sqrt())
+    let from_a=0.5*k*l*(u+speed)
+    let from_b=0.5*k*r*(v-speed)
+    let mass=from_a+from_b
+    let mx=from_a*a.vx+from_b*b.vx
+    let mz=from_a*a.vz+from_b*b.vz
+    let pressure=0.25*k*GRAVITY_WATER*(r*r-l*l)
+    sum[i].h-=mass
+    sum[j].h+=mass
+    sum[i].x-=mx
+    sum[j].x+=mx
+    sum[i].z-=mz
+    sum[j].z+=mz
+    if along_x {
+        sum[i].x-=pressure
+        sum[j].x-=pressure
+    } else {
+        sum[i].z-=pressure
+        sum[j].z-=pressure
+    }
+}
+
+priv fn water_advance(mut b:Basin,mut sum:[WaterSum],k:f64) -> f64 {
+    let width=b.nx.to_u64()
+    let rows=b.nz.to_u64()
+    let count=width*rows
+    for i in 0u64..count {
+        let c=b.cells[i]
+        sum[i]=WaterSum { h:c.h,x:c.h*c.vx,z:c.h*c.vz }
+    }
+    for z in 0u64..rows {
+        for x in 0u64..width {
+            let i=z*width+x
+            let a=b.cells[i]
+            if x==0 { reflect_water(a,mut sum[i],true,-1.0,k) }
+            if z==0 { reflect_water(a,mut sum[i],false,-1.0,k) }
+            if x+1<width { water_face(a,b.cells[i+1],mut sum,i,i+1,true,k) }
+            else { reflect_water(a,mut sum[i],true,1.0,k) }
+            if z+1<rows { water_face(a,b.cells[i+width],mut sum,i,i+width,false,k) }
+            else { reflect_water(a,mut sum[i],false,1.0,k) }
+        }
+    }
+    let peak=0.0
+    for i in 0u64..count {
+        let n=sum[i]
+        let h=std.num.max(0.0,n.h)
+        peak=std.num.max(peak,h)
+        b.cells[i].h=h
+        // Keep thin films in the volume. Drop only their unresolved momentum.
+        if h<=BASIN_DRY {
+            b.cells[i].vx=0.0
+            b.cells[i].vz=0.0
+            continue
+        }
+        let x=n.x/h
+        let z=n.z/h
+        let sq=x*x+z*z
+        if sq>BASIN_SPEED*BASIN_SPEED {
+            let scale=BASIN_SPEED/sq.sqrt()
+            x*=scale
+            z*=scale
+            b.clamped+=1
+        }
+        b.cells[i].vx=x
+        b.cells[i].vz=z
+    }
+    peak
+}
+
+/// Take one 1/120 second tick. In two dimensions CFL <= 0.4 bounds total
+/// outgoing depth on the four faces by 0.8 h. The velocity cap, minimum
+/// spacing and maximum total depth (4096 * 8 m) give at most 25 substeps.
+pub fn basin_step(mut b:Basin) -> bool {
+    if !basin_shape(b.nx,b.nz,b.spacing) || b.tick==4294967295 { return false }
+    let stats=basin_stats(b)
+    if stats.nx==0 || stats.volume>stats.nx.to_f64()*stats.nz.to_f64()*8.0*b.spacing*b.spacing+0.000001 { return false }
+    if b.tick==0 { b.reference=stats.volume }
+    let peak=stats.max_depth
+    let sum=[WaterSum {};4096]
+    let remaining=1.0f64/120.0
+    b.clamped=0
+    b.substeps=0
+    while remaining>0.0 && b.substeps<25 {
+        let limit=0.4*b.spacing/(BASIN_SPEED+(GRAVITY_WATER*peak).sqrt())
+        let dt=std.num.min(remaining,limit)
+        if peak>0.0 { peak=water_advance(mut b,mut sum,dt/b.spacing) }
+        remaining-=dt
+        b.substeps+=1
+    }
+    b.tick+=1
+    true
+}

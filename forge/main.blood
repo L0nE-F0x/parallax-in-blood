@@ -1,0 +1,165 @@
+namespace forge
+
+priv const HELP: str = """
+forge [OUTPUT.glb] [--kind lookout|station|beacon|lamp|cottage|chandlery|boathouse|lighthouse|rowboat]
+      [--seed N] [--stories 1..5] [--bays 1..4]
+forge --village aster|rime|ember  (print an editable v4 street layout)
+  Build a procedural static prop as a self-contained GLB 2.0.
+  --kind lookout (default) builds a timber lookout tower (default 3 stories).
+  --kind station builds a coastal research station with a child-node dock crane (default 2 bays).
+  --kind lighthouse and --kind rowboat with seed 42 build the two sample models in models/.
+  Defaults to models/lookout.glb, seed 42. Existing files are never replaced.
+"""
+
+priv struct Options {
+    path: str = "models/lookout.glb"
+    kind: str = "lookout"
+    seed: u64 = 42
+    levels: u64 = 3
+    bays: u64 = 2
+}
+
+priv fn options(args: Vec<str>) -> Option<Options> {
+    let result=Options {}
+    let i=0u64
+    let custom_path=false
+    if !args.is_empty() && args[0].ends_with(".glb") {
+        result.path=args[0].clone()
+        custom_path=true
+        i=1
+    }
+    while i<args.len() {
+        if i+1>=args.len() { return .None }
+        if args[i]=="--kind" {
+            if args[i+1]=="lookout" || args[i+1]=="station" ||
+               args[i+1]=="beacon" || args[i+1]=="cottage" || args[i+1]=="boathouse" || args[i+1]=="chandlery" || args[i+1]=="lamp" ||
+               args[i+1]=="lighthouse" || args[i+1]=="rowboat" {
+                result.kind=args[i+1].clone()
+                if !custom_path { result.path="models/${result.kind}.glb" }
+                i+=2
+                continue
+            }
+            return .None
+        }
+        let n=std.num.parse_u64(args[i+1]) ?? return .None
+        if args[i]=="--seed" { result.seed=n }
+        else if args[i]=="--stories" && n>=1 && n<=5 { result.levels=n }
+        else if args[i]=="--bays" && n>=1 && n<=4 { result.bays=n }
+        else { return .None }
+        i+=2
+    }
+    .Some(move result)
+}
+
+// The engine already interleaves xyz, normals and UVs in a 32-byte stride.
+// A single indexed primitive uses the same layout in the exported GLB.
+priv fn pack(node: str, m: engine.Mesh, color: Vec<u8>, surface: Vec<u8>) -> Vec<u8> {
+    let n=m.vertices.len()/8
+    let count=m.indices.len()
+    let vertices=n*32
+    let indices=count*4
+    let start=vertices+indices
+    let next=start+(color.len()+3)/4*4
+    let size=next+(surface.len()+3)/4*4
+    let lo=[1e6f32,1e6,1e6]
+    let hi=[-1e6f32,-1e6,-1e6]
+    for i in 0u64..n {
+        for j in 0u64..3u64 {
+            lo[j]=std.num.min(lo[j],m.vertices[i*8+j])
+            hi[j]=std.num.max(hi[j],m.vertices[i*8+j])
+        }
+    }
+    let json="""
+    {
+      "asset":{"version":"2.0","generator":"Parallax Forge"},
+      "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"$node","mesh":0}],
+      "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],
+      "accessors":[
+        {"bufferView":0,"componentType":5126,"count":$n,"type":"VEC3","min":[${lo[0]},${lo[1]},${lo[2]}],"max":[${hi[0]},${hi[1]},${hi[2]}]},
+        {"bufferView":0,"byteOffset":12,"componentType":5126,"count":$n,"type":"VEC3"},
+        {"bufferView":0,"byteOffset":24,"componentType":5126,"count":$n,"type":"VEC2"},
+        {"bufferView":1,"componentType":5125,"count":$count,"type":"SCALAR"}
+      ],
+      "buffers":[{"byteLength":$size}],
+      "bufferViews":[
+        {"buffer":0,"byteLength":$vertices,"byteStride":32,"target":34962},
+        {"buffer":0,"byteOffset":$vertices,"byteLength":$indices,"target":34963},
+        {"buffer":0,"byteOffset":$start,"byteLength":${color.len()}},
+        {"buffer":0,"byteOffset":$next,"byteLength":${surface.len()}}
+      ],
+      "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":1}}}],
+      "textures":[{"source":0},{"source":1}],
+      "images":[{"bufferView":2,"mimeType":"image/png"},{"bufferView":3,"mimeType":"image/png"}]
+    }
+    """
+    let length=(json.len()+3)/4*4
+    let total=28+length+size
+    let out=std.bytes.Bytes.with_capacity(total)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(length.to_u32())
+    out.push_str("JSON")
+    out.push_str(json)
+    while out.len()%4!=0 { out.push_byte(32) }
+    out.push_u32_le(size.to_u32())
+    out.push_u32_le(0x004e4942)
+    for v in m.vertices { out.push_u32_le(v.to_bits()) }
+    for idx in m.indices { out.push_u32_le(idx) }
+    out.push_bytes(color.view_of())
+    while out.len()%4!=0 { out.push_byte(0) }
+    out.push_bytes(surface.view_of())
+    while out.len()%4!=0 { out.push_byte(0) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Deterministic static prop, in metres with Y up. The seed changes the
+/// paint, window lighting, wood grain, deck boards and wind pennant.
+pub fn lookout(seed: u64, levels: u64) -> Option<Vec<u8>> {
+    if levels<1 || levels>5 { return .None }
+    let data=pack("Lookout",tower(seed,levels),atlas(seed,false),atlas(seed,true))
+    .Some(move data)
+}
+
+priv fn save(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let fd=std.sys.Fs.open(path,.CreateNew) ?? return false
+    let written=try { std.sys.Fs.write_all(fd,data.view_of())?; true }
+                catch { std.sys.IoError { .. } => false }
+    let closed=try { std.sys.Fs.close(move fd)?; true }
+               catch { std.sys.IoError { .. } => false }
+    if written && closed { return true }
+    std.sys.Fs.remove(path) ?? return false
+    false
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args=std.os.args()
+    if args.len()==1 && (args[0]=="--help" || args[0]=="-h") {
+        std.sys.Stdio.write_out("$HELP\n") ?? return 1
+        return 0
+    }
+    if args.len()==2 && args[0]=="--village" {
+        let layout=village(args[1]) ?? return 2
+        std.sys.Stdio.write_out(layout) ?? return 1
+        return 0
+    }
+    let .Some(o)=options(args) else { std.sys.Stdio.eprintln(HELP); return 2 }
+    let data = if o.kind=="station" {
+        station(o.seed,o.bays) ?? return 2
+    } else if o.kind=="lookout" {
+        lookout(o.seed,o.levels) ?? return 2
+    } else {
+        coastal_prop(o.seed,o.kind) ?? return 2
+    }
+    let .Some(model)=assets.decode(data.view_of()) else {
+        std.sys.Stdio.eprintln("The generated model failed Parallax import validation.")
+        return 1
+    }
+    if !save(o.path,data) {
+        std.sys.Stdio.eprintln("Could not create ${o.path}. Choose a new .glb file in a writable directory.")
+        return 1
+    }
+    let detail = if o.kind=="station" { "${o.bays} bays" } else if o.kind=="lookout" { "${o.levels} stories" } else { "village kit" }
+    std.sys.Stdio.write_out("${o.path} | ${o.kind} | seed ${o.seed} | $detail | ${model.indices.len()/3} triangles | ${data.len()} bytes\n") ?? return 1
+    0
+}

@@ -1,0 +1,252 @@
+namespace engine
+
+priv fn rig_test_boxes() -> [BoxBody;5] {
+    [BoxBody { id:10,kg:0.0,center:[0.0,5.0,0.0],size:[0.4;3] },
+     BoxBody { id:20,kg:1.0,center:[0.0,4.0,0.0],size:[0.3,0.8,0.3] },
+     BoxBody { id:30,kg:2.0,center:[0.0,3.0,0.0],size:[0.3,0.8,0.3] },
+     BoxBody { id:40,kg:3.0,center:[0.0,2.0,0.0],size:[0.6;3] },
+     BoxBody { id:1,kg:0.0,center:[0.0,-0.25,0.0],size:[16.0,0.5,16.0] }]
+}
+
+priv fn rig_test_links() -> [ChainJoint;3] {
+    [ChainJoint { id:4,a:10,b:20,pivot:[0.0,4.5,0.0] },
+     ChainJoint { id:7,a:20,b:30,pivot:[0.0,3.5,0.0] },
+     ChainJoint { id:3,a:30,b:40,pivot:[0.0,2.5,0.0] }]
+}
+
+test "joint reactions carry all downstream mass and release onto a solid floor" {
+    let boxes=rig_test_boxes()
+    let joints=rig_test_links()
+    let w=chain_world(boxes,joints)?
+    for _ in 0u64..120 {
+        let report=chain_step(mut w,ChainDrive {},[])?
+        assert report.solves==4 && report.ruptures==0 && report.correction_m<1e-12
+        for i in 0u64..3 {
+            let r=chain_read(w,joints[i].id) ?? { assert false; return }
+            let expected=[6.0f64,5.0,3.0]
+            assert (r.impulse[1]-expected[i]*9.81/120.0).abs()<1e-10
+            assert r.gap_m<1e-12 && r.broke==0 && r.impulse[0]==0.0 && r.impulse[2]==0.0
+        }
+    }
+    let released=chain_step(mut w,ChainDrive { release:3 },[])?
+    assert released.released==3 && released.ruptures==0
+    assert chain_read(w,3) is .Some(j) && j.manual && j.broke==121 && j.load==0.0 && j.gap_m>0.0
+    assert (try chain_step(mut w,ChainDrive { release:3 },[])) is .Err && chain_stats(w).tick==121
+    let first=0u32
+    for _ in 0u64..160 {
+        let r=chain_step(mut w,ChainDrive { pair:[40,1] },[])?
+        if r.contact.tick!=0 && first==0 {
+            assert r.contact.a==1 && r.contact.b==40 && r.contact.impulse>0.0
+            first=r.contact.tick
+        }
+    }
+    assert first>180 && first<200
+    assert chain_body(w,40) is .Some(b) && (b.center[1]-0.3).abs()<0.001
+    assert chain_read(w,4) is .Some(l) && (l.load-3.0*9.81/120.0).abs()<1e-10
+}
+
+test "breaking the weakest chain joint reruns that substep and preserves the attempted load" {
+    let boxes=rig_test_boxes()
+    let joints=rig_test_links()
+    joints[1].limit=0.08
+    joints[2].limit=0.055
+    let c=chain_world(boxes,joints)?
+    let r=chain_step(mut c,ChainDrive {},[])?
+    assert r.ruptures==1 && r.solves==5 && r.released==0
+    assert chain_read(c,7) is .Some(j) && !j.manual && j.broke==1 && j.substep==1 && j.load>0.10
+    assert chain_read(c,3) is .Some(l) && l.broke==0 && l.load<1e-10
+    // With the weak upper joint absent the two lower bodies must be
+    // in free fall for the whole tick, including the rejected trial.
+    assert chain_body(c,40) is .Some(b) && (b.velocity[1]+9.81/120.0).abs()<1e-12
+    let bytes=[0u8;1016]
+    assert chain_save(c,mut bytes)?==1016
+    let d=chain_restore(boxes,joints,bytes)?
+    assert chain_read(d,7) is .Some(recovered) && recovered.broke==1 && recovered.load>0.10
+}
+
+test "free linked bodies conserve linear momentum, rotate off centre and retain coincident anchors" {
+    let boxes=rig_test_boxes()
+    let joints=rig_test_links()
+    let c=chain_world(boxes[1..4],joints[1..3])?
+    let drive=ChainDrive { gravity:[0.0;3] }
+    let kick=BoxKick { id:40,at:[0.1,1.93,0.0],impulse:[2.5,0.4,-0.8] }
+    let _=chain_step(mut c,drive,[kick])?
+    let e=chain_energy(c,drive.gravity)?
+    assert e>0.0 && e<2.0
+    let drift=0.0f64
+    for _ in 0u64..720 {
+        let r=chain_step(mut c,drive,[])?
+        assert r.correction_m<=0.00025
+        let momentum=[0.0f64;3]
+        for i in 0u64..3 {
+            let b=chain_at(c,i) ?? { assert false; return }
+            momentum=plus3(momentum,b.velocity,b.kg)
+        }
+        let diff=sub3(momentum,kick.impulse)
+        assert bd(diff,diff)<1e-20
+        for id in [3u32,7] {
+            let j=chain_read(c,id) ?? { assert false; return }
+            assert j.gap_m<1e-10 && j.broke==0
+        }
+        drift=std.num.max(drift,(chain_energy(c,drive.gravity)?-e).abs()/e)
+    }
+    assert drift<0.04
+}
+
+test "chain inputs and malformed restores reject before commit" {
+    let boxes=rig_test_boxes()
+    let joints=rig_test_links()
+    let c=chain_world(boxes,joints)?
+    let old=[0u8;1016]
+    let probe=[0u8;1016]
+    assert chain_count(c)==3 && chain_save(c,mut old)?==1016
+    assert (try chain_save(c,mut probe[0..1015])) is .Err && probe==[0u8;1016]
+    assert (try chain_world(boxes,[])) is .Err
+    for i in 0u64..7 {
+        let a=joints
+        if i==0 { a[0].id=0 }
+        if i==1 { a[0].id=a[1].id }
+        if i==2 { a[2].b=20 }
+        if i==3 { a[2].b=1 }
+        if i==4 { a[1].b=99 }
+        if i==5 { a[2].pivot[0]=33.0 }
+        if i==6 { a[2].limit=0.0 }
+        assert (try chain_world(boxes,a)) is .Err
+    }
+    let valid=BoxKick { id:40,at:[0.0,2.0,0.0],impulse:[1.0,0.0,0.0] }
+    let bad=valid
+    bad.id=99
+    assert (try chain_step(mut c,ChainDrive {},[valid,bad])) is .Err
+    assert (try chain_step(mut c,ChainDrive { gravity:[0.0,101.0,0.0] },[])) is .Err
+    assert (try chain_step(mut c,ChainDrive { pair:[0,10] },[])) is .Err
+    assert (try chain_step(mut c,ChainDrive { release:19 },[valid])) is .Err
+    assert chain_save(c,mut probe)?==1016 && probe==old
+    assert (try chain_restore(boxes,joints,old[0..1015])) is .Err
+    for k in [0u64,4,8,12,44,48,52,56,65,68,163,168,210,660] {
+        let bytes=old
+        bytes[k]^=1
+        let check=box_checksum(bytes,1012)
+        box_word(mut bytes,1012,check)
+        assert (try chain_restore(boxes,joints,bytes)) is .Err
+    }
+    joints[1].limit=2.1
+    assert (try chain_restore(boxes,joints,old)) is .Err
+}
+
+test "chain checkpoint every mid-swing command matches reversed authoring order through a rupture" {
+    let boxes=rig_test_boxes()
+    let joints=rig_test_links()
+    joints[2].limit=1.5
+    let c=chain_world(boxes,joints)?
+    let d=chain_world([boxes[4],boxes[3],boxes[2],boxes[1],boxes[0]],[joints[2],joints[0],joints[1]])?
+    let a=[0u8;1016]
+    let b=[0u8;1016]
+    for t in 1u64..321 {
+        let p=chain_body(c,40) ?? { assert false; return }
+        let count=if t==1 || t==110 { 1u64 } else { 0u64 }
+        let kick=BoxKick { id:40,at:p.center,impulse:if t==1 { [1.4,0.0,0.2] } else { [0.0,-6.0,0.0] } }
+        let input=[kick]
+        let _=chain_step(mut c,ChainDrive {},input[0..count])?
+        let _=chain_step(mut d,ChainDrive {},input[0..count])?
+        assert chain_save(c,mut a)?==1016 && chain_save(d,mut b)?==1016 && a==b
+        if t==20 || t==109 || t==110 || t==150 || t==249 { d=chain_restore(boxes,joints,b)? }
+    }
+    assert chain_read(c,3) is .Some(l) && l.broke==110 && !l.manual && l.gap_m>0.5
+}
+
+test "largest open chain carries fifteen hanging bodies and permits branches at a moving joint" {
+    let boxes=[BoxBody {};16]
+    let joints=[ChainJoint {};15]
+    for i in 0u64..16 {
+        boxes[i]=BoxBody { id:1+i.to_u32(),kg:if i==0 { 0.0f64 } else { 1.0f64 },
+                           center:[0.0,16.0-i.to_f64(),0.0],size:[0.35,0.78,0.35] }
+        if i<15 {
+            joints[i]=ChainJoint { id:i.to_u32()+21,a:i.to_u32()+1,b:i.to_u32()+2,
+                                   pivot:[0.0,15.5-i.to_f64(),0.0] }
+        }
+    }
+    let c=chain_world(boxes,joints)?
+    for _ in 0u64..12 { let _=chain_step(mut c,ChainDrive {},[])? }
+    for i in 0u64..15 {
+        let r=chain_read(c,joints[i].id) ?? { assert false; return }
+        assert (r.load-(15.0-i.to_f64())*9.81/120.0).abs()<1e-10 && r.gap_m<1e-10
+    }
+    let bytes=[0u8;3212]
+    assert chain_save(c,mut bytes)?==MAX_CHAIN_SAVE
+    let other=chain_restore(boxes,joints,bytes)?
+    assert chain_count(other)==15
+    // A rigid spreader carries two equal payloads on separate pivots.
+    boxes[1].size=[2.2,0.4,0.3]
+    boxes[2].center=[-1.0,14.0,0.0]
+    boxes[3].center=[1.0,14.0,0.0]
+    joints[1].pivot=[-1.0,14.5,0.0]
+    joints[2].a=2
+    joints[2].pivot=[1.0,14.5,0.0]
+    let tree=chain_world(boxes[0..4],joints[0..3])?
+    let _=chain_step(mut tree,ChainDrive {},[])?
+    assert chain_read(tree,21) is .Some(r) && (r.load-3.0*9.81/120.0).abs()<1e-11
+    assert chain_read(tree,22) is .Some(a) && chain_read(tree,23) is .Some(b) && (a.load-b.load).abs()<1e-11
+}
+
+test "adaptive chain solve refuses an extreme input without losing the last playable pose" {
+    let a=BoxBody { id:1,kg:0.0,size:[0.125;3] }
+    let b=BoxBody { id:2,center:[0.0,-1.0,0.0],size:[0.125;3] }
+    let l=ChainJoint { id:1,a:1,b:2 }
+    let c=chain_world([a,b],[l])?
+    let before=[0u8;468]
+    let after=[0u8;468]
+    let _=chain_step(mut c,ChainDrive {},[])?
+    assert chain_save(c,mut before)?==468
+    let kick=BoxKick { id:2,at:b.center,impulse:[350.0,0.0,0.0] }
+    assert (try chain_step(mut c,ChainDrive { release:1 },[kick])) is .Err
+    assert chain_save(c,mut after)?==468 && before==after
+    assert chain_step(mut c,ChainDrive { release:1 },[])?.released==1
+}
+
+test "a read-only release preview matches exact future poses until the requested contact" {
+    let c=chain_world(rig_test_boxes(),rig_test_links())?
+    let before=[0u8;1016]
+    let after=[0u8;1016]
+    let out=[ChainSample {};240]
+    let drive=ChainDrive { release:3,pair:[40,1] }
+    let kick=BoxKick { id:40,at:[0.0,2.0,0.0],impulse:[1.5,0.0,0.0] }
+    assert chain_save(c,mut before)?==1016
+    assert (try chain_predict(c,drive,[kick],40,0,false,mut out)) is .Err
+    assert (try chain_predict(c,drive,[kick],40,241,false,mut out)) is .Err
+    assert (try chain_predict(c,drive,[kick],0,120,false,mut out)) is .Err
+    assert (try chain_predict(c,drive,[kick],40,120,false,mut out[0..119])) is .Err
+    assert out[0].tick==0
+    let n=chain_predict(c,drive,[kick],40,120,true,mut out)?
+    assert n>60 && n<78 && out[n-1].report.contact.tick==n.to_u32() && out[n].tick==0
+    assert chain_save(c,mut after)?==1016 && before==after
+    for i in 0u64..n {
+        let report=if i==0 { chain_step(mut c,drive,[kick])? } else { chain_step(mut c,ChainDrive { pair:[40,1] },[])? }
+        let b=chain_body(c,40) ?? { assert false; return }
+        assert out[i].center==b.center && out[i].rotation==b.rotation
+        assert out[i].report.contact.impulse==report.contact.impulse
+    }
+}
+
+test "a five-joint planar swing avoids artificial damping over twenty seconds" {
+    let boxes=[BoxBody {};6]
+    let links=[ChainJoint {};5]
+    boxes[0]=BoxBody { id:1,kg:0.0,center:[-2.0,7.0,0.0],size:[0.72,0.42,0.72] }
+    for i in 0u64..5 {
+        let a=i.to_u32()+1
+        boxes[i+1]=BoxBody { id:a+1,kg:0.31,center:[-2.0,6.2-0.85*i.to_f64(),0.0],size:[0.17,0.61,0.21] }
+        links[i]=ChainJoint { id:a,a,b:a+1,pivot:[-2.0,6.625-0.85*i.to_f64(),0.0] }
+    }
+    boxes[5]=BoxBody { id:6,kg:2.3,center:[-2.0,2.725,0.0],size:[0.82;3] }
+    let c=chain_world(boxes,links)?
+    let drive=ChainDrive {}
+    let kick=BoxKick { id:6,at:boxes[5].center,impulse:[8.0,0.0,0.0] }
+    let _=chain_step(mut c,drive,[kick])?
+    let e=chain_energy(c,drive.gravity)?
+    for _ in 1u32..2400 {
+        let r=chain_step(mut c,drive,[])?
+        assert r.contact.tick==0 && r.ruptures==0
+        assert (chain_energy(c,drive.gravity)?-e).abs()<0.05
+        for l in links { assert chain_read(c,l.id) is .Some(q) && q.gap_m<1e-11 }
+    }
+    assert (chain_energy(c,drive.gravity)?-e).abs()<0.007
+}

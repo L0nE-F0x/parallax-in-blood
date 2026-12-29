@@ -1,0 +1,191 @@
+namespace engine
+
+// Intersect occupancy of X and Z strips. Each of the three words covers 64
+// sorted IDs. Scanning set bits from low to high preserves pair accumulation
+// order, including for an agent straddling a strip boundary. The extra width
+// leaves room for rounding at the inclusive four metre steering cutoff.
+priv struct CrowdBins {
+    x:[u64;384] = [0u64;384]
+    z:[u64;384] = [0u64;384]
+}
+
+// The floor spans [-256,256] at most. Leave a spare strip on either
+// end for neighbour queries, even after an outward contact correction.
+@inline
+priv fn crowd_bin(v:f32) -> u64 { ((v+270.0)/4.25).to_u64() }
+
+@inline
+priv fn crowd_toggle(mut bins:CrowdBins,i:u64,p:CrowdPoint) {
+    let part=i/64
+    let bit=1u64<<(i%64).to_u32()
+    let x=3*crowd_bin(p.x)+part
+    let z=3*crowd_bin(p.z)+part
+    bins.x[x]=bins.x[x]^bit
+    bins.z[z]=bins.z[z]^bit
+}
+
+@inline
+priv fn crowd_mask(bins:CrowdBins,part:u64,p:CrowdPoint) -> u64 {
+    let x=3*crowd_bin(p.x)+part
+    let z=3*crowd_bin(p.z)+part
+    (bins.x[x-3]|bins.x[x]|bins.x[x+3]) & (bins.z[z-3]|bins.z[z]|bins.z[z+3])
+}
+
+// Negotiate from the same start-of-tick positions and preferred velocities.
+// Oncoming traffic keeps to the right early enough to form lanes before
+// entering a narrow gap. Agents overtaking keep their lateral ordering.
+priv fn crowd_avoid(a:CrowdAgent,b:CrowdAgent,va:CrowdPoint,vb:CrowdPoint,span:f32) -> CrowdPoint {
+    let gap=crowd_delta(b.position,a.position)
+    let d=crowd_len(gap)
+    let relative=crowd_delta(va,vb)
+    let closing=crowd_dot(gap,relative)
+    let push=CrowdPoint {}
+    if d<span+0.32 { push=crowd_add(push,gap,-8.0*(span+0.32-d)/d) }
+    if closing<=0.0 { return push }
+    let t=std.num.min(0.95f32,closing/std.num.max(0.001f32,crowd_dot(relative,relative)))
+    let lateral=crowd_point(-relative.z,relative.x)
+    let u=crowd_len(lateral)
+    if u<=0.01 { return push }
+    let miss=crowd_len(crowd_add(gap,relative,-t))
+    let safe=span+0.54
+    if miss<safe {
+        let side=if crowd_dot(va,vb)>=0.0 && crowd_dot(lateral,gap)>0.05*u { -1.0f32 } else { 1.0f32 }
+        let force=(safe-miss)/safe*(2.2-1.3*t)
+        push=crowd_add(push,lateral,side*force/u)
+    }
+    push
+}
+
+priv fn crowd_advance(c:Crowd,bins:CrowdBins,index:u64,velocity:CrowdPoint,mut report:CrowdReport) -> CrowdPoint {
+    let a=c.agents[index]
+    let p=a.position
+    let r=c.space.radius
+    let first=if c.report.closing && crowd_inside(p,c.walls[0],r) { 1u64 } else { crowd_first(c) }
+    let q=crowd_add(p,velocity,1.0/120.0)
+    q.x=std.num.clamp(q.x,r-c.space.half_x,c.space.half_x-r)
+    q.z=std.num.clamp(q.z,r-c.space.half_z,c.space.half_z-r)
+    for k in first..c.wall_count {
+        let b=c.walls[k]
+        if !crowd_inside(q,b,r) { continue }
+        if p.x<=b.left-r { q.x=b.left-r }
+        else if p.x>=b.right+r { q.x=b.right+r }
+        else if p.z<=b.back-r { q.z=b.back-r }
+        else { q.z=b.front+r }
+    }
+    // A small step cannot cross the diameter. Slide along the near disc
+    // instead of losing both velocity components at first contact.
+    let before=report.contacts
+    for part in 0u64..(c.count+63)/64 {
+        let mask=crowd_mask(bins,part,q)
+        while mask!=0 {
+            let bit=mask.trailing_zeros()
+            let j=64*part+bit
+            mask=mask&(mask-1)
+            if j==index { continue }
+            let other=c.agents[j].position
+            let delta=crowd_delta(q,other)
+            let d=crowd_dot(delta,delta)
+            if d<4.0*r*r {
+                q=crowd_add(other,delta,(2.0*r+0.00001)/d.sqrt())
+                report.contacts+=1
+                // Projection may have moved across a strip. Only visit IDs
+                // after this one, the same as the original pair traversal.
+                if bit==63 { break }
+                mask=crowd_mask(bins,part,q)&(0xffffffffffffffffu64<<(bit+1).to_u32())
+            }
+        }
+    }
+    if !crowd_clear(c,q,first) { return p }
+    // Recheck only if sliding changed a point already tested against an
+    // earlier neighbour. Most agents never touch another on this tick.
+    if report.contacts==before { return q }
+    for part in 0u64..(c.count+63)/64 {
+        let mask=crowd_mask(bins,part,q)
+        while mask!=0 {
+            let j=64*part+mask.trailing_zeros()
+            mask=mask&(mask-1)
+            if j==index { continue }
+            let d=crowd_delta(q,c.agents[j].position)
+            if crowd_dot(d,d)<4.0*r*r { return p }
+        }
+    }
+    q
+}
+
+/// One 120 Hz tick. Requesting closure immediately diverts approaching
+/// agents. The physical gate stays open until the final occupant leaves.
+pub fn crowd_step(mut c:Crowd,open:bool) -> CrowdReport fails { CrowdError } {
+    if c.report.tick>=40000000 { fail CrowdError { why:"Start a fresh crowd after 40 million ticks." } }
+    let prior=crowd_first(c)
+    let report=CrowdReport { tick:c.report.tick+1,open:c.space.gate && open }
+    if c.space.gate && !open && c.report.open {
+        for i in 0u64..c.count {
+            if crowd_inside(c.agents[i].position,c.walls[0],c.space.radius) {
+                report.closing=true
+                report.open=true
+                break
+            }
+        }
+    }
+    c.report=report
+    if crowd_first(c)!=prior { crowd_paths(mut c) }
+    let wanted=[CrowdPoint {};192]
+    let adjust=[CrowdPoint {};192]
+    let radius=c.space.radius
+    let bins=CrowdBins {}
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        crowd_toggle(mut bins,i,a.position)
+        if crowd_len(crowd_delta(a.position,c.stops[a.goal.to_u64()]))<=radius+0.26 &&
+           crowd_clear(c,c.stops[a.goal.to_u64()],crowd_first(c)) {
+            if a.goal==a.next {
+                if a.arrivals==0 { c.agents[i].arrivals=1 }
+                continue
+            }
+            c.agents[i].next=a.goal
+            c.agents[i].goal=a.next
+            c.agents[i].arrivals+=1
+        }
+        if crowd_way(c,c.agents[i]) is .Some(target) {
+            let direction=crowd_delta(target,a.position)
+            wanted[i]=crowd_add(CrowdPoint {},direction,a.speed/std.num.max(0.01f32,crowd_len(direction)))
+        } else { report.unreachable+=1 }
+    }
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        for part in 0u64..(i+63)/64 {
+            let mask=crowd_mask(bins,part,a.position)
+            while mask!=0 {
+                let j=64*part+mask.trailing_zeros()
+                if j>=i { break }
+                mask=mask&(mask-1)
+                let b=c.agents[j]
+                let d=crowd_delta(a.position,b.position)
+                let q=crowd_dot(d,d)
+                if q<1.0 { report.near+=1 }
+                if q>16.0 { continue }
+                let push=crowd_avoid(a,b,wanted[i],wanted[j],2.0*radius)
+                if crowd_dot(push,push)>0.0 {
+                    adjust[i]=crowd_add(adjust[i],push,1.0)
+                    adjust[j]=crowd_add(adjust[j],push,-1.0)
+                    report.steering+=1
+                }
+            }
+        }
+    }
+    for index in 0u64..c.count {
+        let i=if report.tick%2==0 { index } else { c.count-1-index }
+        let a=c.agents[i]
+        let v=crowd_limit(crowd_add(wanted[i],adjust[i],1.0),a.speed)
+        let smooth=crowd_add(a.velocity,crowd_delta(v,a.velocity),0.12)
+        let p=crowd_advance(c,bins,i,smooth,mut report)
+        crowd_toggle(mut bins,i,a.position)
+        crowd_toggle(mut bins,i,p)
+        let moved=crowd_add(CrowdPoint {},crowd_delta(p,a.position),120.0)
+        c.agents[i].velocity=crowd_limit(moved,a.speed)
+        c.agents[i].position=p
+        if crowd_len(moved)<0.4 { report.slowed+=1 }
+    }
+    c.report=report
+    report
+}

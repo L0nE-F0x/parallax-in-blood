@@ -1,0 +1,378 @@
+namespace parallax
+
+// An inspector for input recordings. The file can suggest a seed and a final
+// digest. Every hit and every label come from the open game. A recording
+// cannot supply a scene, an asset path, code to run or a world to load.
+priv const REVIEW_CHANGED:str = "Project changed on disk. Stop review and reload."
+priv const REVIEW_OPEN:i32 = 1040
+priv const REVIEW_PREV:i32 = 1041
+priv const REVIEW_NEXT:i32 = 1042
+priv const REVIEW_BEFORE:i32 = 1043
+priv const REVIEW_SHOW:i32 = 1044
+priv const REVIEW_AFTER:i32 = 1045
+priv const REVIEW_CLIP:i32 = 1046
+priv const CLIP_PLAY:i32 = 1
+priv const CLIP_PAUSE:i32 = 2
+priv const CLIP_SIDE:u32 = 90
+priv const REVIEW_SCAN:i32 = 1
+priv const REVIEW_SEEK:i32 = 2
+priv const REVIEW_READY:i32 = 3
+priv const REVIEW_BLOCKED:i32 = 4
+priv const REVIEW_LIMIT:u64 = 64
+priv const REVIEW_WORDS:u64 = 12
+priv const REVIEW_TEXT:u64 = 1536
+
+@derive(Copy)
+priv struct ReviewHit {
+    tick:u32
+    id:u32
+    x:i32 = 0
+    z:i32 = 0
+    detail:play.HitDetail
+    digest:u64
+}
+
+priv struct StudioReview {
+    share:Invitation = Invitation {}
+    steps:Vec<PlanStep> = []
+    seed:u32 = 1
+    expected:str = ""
+    requested:u32 = 0
+    stage:i32 = REVIEW_SCAN
+    probe:play.State = play.State {}
+    land:play.Land = play.Land {}
+    log:play.HitLog = play.HitLog {}
+    hits:Vec<ReviewHit> = []
+    missed:u32 = 0
+    index:u64 = 0
+    goal:u32 = 0
+    clip:i32 = 0
+    finish:u32 = 0
+    fraction:u64 = 0
+    step:u64 = 0
+    issue:str = ""
+    dirty:bool = true
+}
+
+/// An ordinary play plan or a project_replay result with include_plan.
+priv fn review_plan(mut r:StudioReview,text:str,seed:Option<u32>) -> str {
+    let doc=std.json.Value.parse(text) ?? return "The recording is not valid JSON."
+    if !doc.is_object() { return "Choose a plan with steps, or a project_replay result with include_plan." }
+    let saved=whole(doc,"seed",0,4294967295,.Some(1)) ?? return "The recording needs a seed from 0 to 4294967295."
+    r.seed=seed ?? saved.to_u32()
+    if doc.get_view("digest") is .Some(v) {
+        let word=v.as_str() ?? return "The recording needs a hexadecimal digest."
+        if word.len()!=16 { return "The recording needs a 16-digit hexadecimal digest." }
+        for i in 0u64..word.len() {
+            let c=word.byte(i)
+            if !(c>=48 && c<=57 || c>=97 && c<=102) { return "Use the lowercase digest from project_replay." }
+        }
+        r.expected=word.clone()
+    }
+    if doc.get_view("plan") is .Some(plan) {
+        if r.expected.is_empty() { return "Choose the original steps or the complete project_replay result." }
+        if plan.get_view("levels").is_some() { return "Use a plan for one level." }
+        return read_steps(plan,1,mut r.steps)
+    }
+    if doc.get_view("levels").is_some() { return "Use a plan for one level." }
+    if doc.get_view("steps").is_none() { return "Use a steps plan or run project_replay again with include_plan enabled." }
+    read_steps(doc,1,mut r.steps)
+}
+
+priv fn review_open(mut r:StudioReview,mut host:PlayHost,mut p:Project,mut j:Journey,path:str,seed:Option<u32>) -> str needs { std.sys.Fs } {
+    if p.mode!=0 || p.root.is_empty() || j.editor.scene.game.components.is_empty() { return "Open a saved game to inspect a replay." }
+    if !p.levels_problem.is_empty() || p.levels.len()>1 { return "Replay inspection supports a single-level game." }
+    if !code_files(p.root).is_empty() { return "For custom Blood games, use project_replay with moments." }
+    if project_dirty(p,j) { return "Save your edits before inspecting a replay." }
+    if !project_current(p) { return "The project changed on disk. Reload before inspecting a replay." }
+    let (world,hash)=match scene_world(p.root,p.scene) { .Ok(found) => found, .Err(problem) => return move problem }
+    if !world.is_empty() { return "For a streamed world, use project_replay with moments." }
+    let file=std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return "Choose a regular JSON recording up to 8 MiB."
+    let text=file.to_str() ?? return "Choose a UTF-8 JSON recording."
+    if !r.share.token.is_empty() && std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))!=r.share.token {
+        return "The invitation changed. Check the new moment."
+    }
+    let why=review_plan(mut r,text,seed)
+    if !why.is_empty() { return why }
+    host=host_open_in(j,p.name,true,world,hash) ?? return host_problem(j).1
+    if !host_restart(mut host,r.seed) { return "The game cannot start with this seed." }
+    r.probe=host.state.clone()
+    if !project_play(mut p,mut j) { return "Finish the current edit before inspecting a replay." }
+    let _=project_pause(mut p,mut j)
+    ""
+}
+
+priv fn review_block(mut r:StudioReview,why:str) {
+    r.clip=0
+    r.issue=why.clone()
+    r.stage=REVIEW_BLOCKED
+    r.dirty=true
+}
+
+priv fn review_seek(mut r:StudioReview,tick:u32) {
+    r.stage=REVIEW_SEEK
+    r.clip=0
+    r.goal=tick
+    r.dirty=true
+}
+
+/// Half speed. The host still runs ordinary 120 Hz ticks. Pause discards
+/// wall time and a display stall can advance at most eight ticks. Seeking
+/// to the start of the clip has its own budget and never consumes the clip.
+priv fn review_clock(mut r:StudioReview,elapsed:u64) {
+    if r.stage!=REVIEW_READY || r.clip!=CLIP_PLAY { return }
+    let amount=r.fraction+std.num.min(elapsed,250000000u64)*60
+    r.fraction=amount%1000000000
+    let ticks=std.num.min(8u32,(amount/1000000000).to_u32())
+    if ticks==0 { return }
+    r.goal=std.num.min(r.finish,r.goal+ticks)
+    r.stage=REVIEW_SEEK
+    r.dirty=true
+}
+
+/// The selected hit stays put while Before and After move the displayed tick.
+priv fn review_action(mut r:StudioReview,key:i32) {
+    let shared=invite_context(r.share)
+    if r.stage!=REVIEW_READY || (!shared && r.hits.is_empty()) { return }
+    if shared && (key==REVIEW_PREV || key==REVIEW_NEXT) { return }
+    if key==REVIEW_CLIP {
+        if r.clip==0 {
+            let at=if shared { r.share.tick } else { r.hits[r.index].tick }
+            review_seek(mut r,at-std.num.min(at,CLIP_SIDE))
+            r.finish=std.num.min(r.probe.tick,at+CLIP_SIDE)
+            r.fraction=0
+        }
+        r.clip=if r.clip==CLIP_PLAY { CLIP_PAUSE } else { CLIP_PLAY }
+        r.dirty=true
+        return
+    }
+    if key==REVIEW_PREV && r.index>0 { r.index-=1 }
+    else if key==REVIEW_NEXT && r.index+1<r.hits.len() { r.index+=1 }
+    else if key!=REVIEW_SHOW && key!=REVIEW_BEFORE && key!=REVIEW_AFTER { return }
+    let at=if shared { r.share.tick } else { r.hits[r.index].tick }
+    if key==REVIEW_BEFORE && at>0 { review_seek(mut r,at-1) }
+    else if key==REVIEW_AFTER && at<r.probe.tick { review_seek(mut r,at+1) }
+    else if key!=REVIEW_BEFORE && key!=REVIEW_AFTER { review_seek(mut r,at) }
+}
+
+priv fn review_scan(mut r:StudioReview) {
+    let step=r.steps[r.step]
+    let shared= !r.share.token.is_empty()
+    if shared && r.probe.tick==0 && r.share.tick==0 && !invite_match(mut r) {
+        review_block(mut r,"The initial scene disagrees with the recording.")
+        return
+    }
+    r.log.inspect_contacts=shared && r.probe.tick+1==r.share.tick
+    if play.step_observed(mut r.probe,step.x,step.z,step.buttons,mut r.land,mut r.log)!=1 {
+        review_block(mut r,"The game could not complete this plan.")
+        return
+    }
+    let hit=0u64
+    r.missed+=r.log.missed
+    for i in 0u64..r.probe.event_count.to_u64() {
+        let event=r.probe.events[i]
+        if event.code!=play.EVENT_HIT { continue }
+        if hit>=r.log.hits.len() {
+            review_block(mut r,"The game did not provide the expected damage details.")
+            return
+        }
+        let detail=r.log.hits[hit]
+        hit+=1
+        if detail.before<=detail.after { continue }   // expiry plays a cue
+        if shared && r.share.kind!="hit" { continue }
+        if r.hits.len()>=REVIEW_LIMIT {
+            // Keep the first 63 and latest, reserving a place for a later
+            // shared hit even if the list fills up during the scan.
+            if shared && r.index==REVIEW_LIMIT-1 {
+                r.hits[REVIEW_LIMIT-2]=r.hits[r.index]
+                r.index=REVIEW_LIMIT-2
+            }
+            let _=r.hits.pop() ?? break
+            r.missed+=1
+        }
+        r.hits.push(ReviewHit { tick:r.probe.tick,id:event.id,detail,digest:play.digest(r.probe),
+                              x:(event.x*10.0).round().to_i32(),z:(event.z*10.0).round().to_i32() })
+    }
+    if shared && r.probe.tick==r.share.tick && !invite_match(mut r) {
+        review_block(mut r,"The shared tick disagrees with the recording.")
+        return
+    }
+    if r.probe.tick.to_u64()>=step.until { r.step+=1 }
+    if r.step<r.steps.len() && r.probe.status==play.PLAYING { return }
+    r.step=0
+    if !r.expected.is_empty() && r.expected!=std.text.fmt_hex_u64(play.digest(r.probe),16) {
+        review_block(mut r,"Result changed. Record this game again.")
+    } else if shared {
+        if r.share.tick>r.probe.tick { review_block(mut r,"The game ended before the shared tick.") }
+        else { review_seek(mut r,r.share.tick) }
+    } else if r.requested.to_u64()>r.hits.len() {
+        review_block(mut r,"Hit ${r.requested} is unavailable. This replay lists ${r.hits.len()} damaging hits.")
+    } else if r.hits.is_empty() {
+        review_seek(mut r,r.probe.tick)
+    } else {
+        if r.requested>0 { r.index=r.requested.to_u64()-1 }
+        review_seek(mut r,r.hits[r.index].tick)
+    }
+}
+
+/// Seeking plays ordinary host ticks so animation, camera and effects agree
+/// with a replay. Backward jumps restart from the same seed. No saved game or
+/// device input is read. Audio cues cannot accumulate or play on a later tick.
+priv fn review_advance(mut r:StudioReview,mut h:PlayHost) {
+    if r.stage==REVIEW_SCAN { review_scan(mut r); return }
+    if r.stage!=REVIEW_SEEK { return }
+    if h.state.tick>r.goal {
+        r.step=0
+        if !host_restart(mut h,r.seed) { review_block(mut r,"Could not rewind the game."); return }
+    }
+    if h.state.tick<r.goal {
+        let step=r.steps[r.step]
+        host_watch(mut h,step.buttons)
+        if h.state.status!=play.PLAYING || !host_tick(mut h,step.x,step.z,step.buttons) {
+            review_block(mut r,"The game ended before this tick. Record the current game again.")
+            return
+        }
+        h.cues.clear()
+        h.told.clear()
+        if h.state.tick.to_u64()>=step.until { r.step+=1 }
+    }
+    // A slow display can cross the anchor in the middle of a batch.
+    // Validate that exact tick before rendering any later picture.
+    if h.state.tick==r.goal || r.clip==CLIP_PLAY {
+        if !r.share.token.is_empty() && h.state.tick==r.share.tick && digest_word(h)!=r.share.frame {
+            review_block(mut r,"The displayed tick disagrees with the shared moment.")
+            return
+        }
+        if !r.hits.is_empty() && h.state.tick==r.hits[r.index].tick && play.digest(h.state)!=r.hits[r.index].digest {
+            review_block(mut r,"The displayed tick disagrees with the recording. Check the game and seed.")
+            return
+        }
+        if h.state.tick!=r.goal { return }
+        if r.clip==CLIP_PLAY && r.goal==r.finish { r.clip=0 }
+        r.stage=REVIEW_READY
+    }
+}
+
+priv fn review_seconds(tick:u32) -> str {
+    let n=(tick*100+60)/120
+    let zero=if n%100<10 { "0" } else { "" }
+    "${n/100}.$zero${n%100} s"
+}
+
+priv fn review_name(scene:Layout,id:u32) -> str {
+    if combine_row(scene,id.to_i32()) is .Some(i) {
+        let name=node_name(scene.items[i])
+        if !name.is_empty() { return "$name #$id" }
+    }
+    "#$id"
+}
+
+priv fn review_source(hit:ReviewHit,scene:Layout) -> str {
+    if hit.detail.kind==play.HIT_RULE { return "Damage rule ${hit.detail.rule}" }
+    if hit.detail.kind==play.HIT_FALL { return "Fall" }
+    if hit.detail.kind==play.HIT_GROUND { return "Harmful ground" }
+    if hit.id==0 { return play.HIT_KINDS[hit.detail.kind.to_u64()] }
+    review_name(scene,hit.id)
+}
+
+priv fn review_hint(r:StudioReview) -> str {
+    let stop="Esc   Stop review"
+    if r.stage!=REVIEW_READY { return stop }
+    let clip=if r.clip==CLIP_PLAY { "Space   Pause" } else if r.clip==CLIP_PAUSE { "Space   Resume" } else { "Space   Play clip" }
+    if invite_context(r.share) {
+        let around=if r.share.tick==0 { "Right   After" } else if r.share.tick==r.probe.tick { "Left   Before" } else { "Left / Right   Before or after" }
+        return "$around      Enter   Show moment      $clip      $stop"
+    }
+    if r.hits.is_empty() { return stop }
+    let hint=""
+    let at=r.hits[r.index].tick
+    if r.index>0 && r.index+1<r.hits.len() { hint.push("Up / Down   Change hit      ") }
+    else if r.index>0 { hint.push("Up   Previous hit      ") }
+    else if r.hits.len()>1 { hint.push("Down   Next hit      ") }
+    if at<r.probe.tick { hint.push("Left / Right   Before or after      ") }
+    else { hint.push("Left   Before      ") }
+    hint.push("Enter   Show hit      $clip      $stop")
+    hint
+}
+
+// Copy one small page to the adapter. The words carry the stage, selected hit,
+// hit count, displayed tick, final tick, impact tick, source row + 1, position
+// in tenths of metres, both health values and clip state. Zero means no source row.
+priv fn review_page(r:StudioReview,h:PlayHost,scene:Layout,mut meta:[i32],mut lines:[u8]) {
+    meta[0]=r.stage
+    meta[11]=r.clip
+    meta[3]=h.state.tick.to_i32()
+    meta[4]=r.probe.tick.to_i32()
+    let title=""
+    let detail=""
+    let note="Seed ${r.seed}"
+    if r.stage==REVIEW_BLOCKED {
+        title="Replay unavailable"
+        detail=r.issue.clone()
+    } else if r.stage==REVIEW_SCAN {
+        title="Checking the recording"
+        detail="Tick ${r.probe.tick} of ${r.steps[r.steps.len()-1].until}"
+    } else if invite_context(r.share) {
+        let a=r.share
+        meta[1]= -1
+        meta[5]=a.tick.to_i32()
+        if combine_row(scene,a.subject.to_i32()) is .Some(i) { meta[6]=i.to_i32()+1 }
+        title=invite_info(a,scene)
+        detail="Tick ${a.tick} · ${review_seconds(a.tick)}"
+        if a.kind!="player" && a.after>0 {
+            let count="${a.before} of ${a.after} collected"
+            note="$count    /    $note"
+            node_set(mut lines[1024..1280],count)
+        }
+        node_set(mut lines[768..1024],review_name(scene,a.subject))
+    } else if r.hits.is_empty() {
+        title=if r.missed>0 { "No damage details" } else { "No damage" }
+        detail=if play.loss_reason(r.probe)==play.LOSS_TIME { "Time expired" }
+               else if play.loss_reason(r.probe)==play.LOSS_SCRIPTED { "Scripted loss" }
+               else { "Final health ${r.probe.health}" }
+    } else {
+        let hit=r.hits[r.index]
+        let d=hit.detail
+        meta[1]=r.index.to_i32()+1
+        meta[2]=r.hits.len().to_i32()
+        meta[5]=hit.tick.to_i32()
+        let source=review_source(hit,scene)
+        let player=review_name(scene,r.probe.objects[r.probe.player.to_u64()].id)
+        // Use a display-only row for the Outliner. Never change selection.
+        if hit.id>0 && combine_row(scene,hit.id.to_i32()) is .Some(i) { meta[6]=i.to_i32()+1 }
+        meta[7]=hit.x
+        meta[8]=hit.z
+        meta[9]=d.before.to_i32()
+        meta[10]=d.after.to_i32()
+        node_set(mut lines[768..1024],source)
+        node_set(mut lines[1024..1280],"$player lost ${d.before-d.after} health")
+        title="$source · −${d.before-d.after} health"
+        detail="Tick ${hit.tick} · ${review_seconds(hit.tick)}"
+        note="Health ${d.before} → ${d.after}    /    $note"
+        if d.kind==play.HIT_SHOT { note.push("    /    Shot") }
+    }
+    if r.missed>0 { note.push("    /    ${r.missed} omitted") }
+    node_set(mut lines[0..256],title)
+    node_set(mut lines[256..512],detail)
+    node_set(mut lines[512..768],note)
+    node_set(mut lines[1280..1536],review_hint(r))
+}
+
+/// Yield after 480 ticks or the first tick past the four millisecond budget.
+/// Repaint status only as work advances or the active selection changes.
+priv fn review_update(mut r:StudioReview,mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
+    if !r.dirty { return true }
+    let start=std.perf.now_ns()
+    let tick=h.state.tick
+    for _ in 0u32..480 {
+        if r.stage!=REVIEW_SCAN && r.stage!=REVIEW_SEEK { break }
+        review_advance(mut r,mut h)
+        if std.perf.now_ns()-start>=4000000 { break }
+    }
+    if (h.sent.is_empty() || h.state.tick!=tick) && !host_send(mut h,scene) { return false }
+    let meta=[0i32;12]
+    let lines=[0u8;1536]
+    review_page(r,h,scene,mut meta,mut lines)
+    r.dirty=r.stage==REVIEW_SCAN || r.stage==REVIEW_SEEK
+    Desktop.review_page(meta,lines)==0
+}

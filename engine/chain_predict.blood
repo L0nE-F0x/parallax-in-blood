@@ -1,0 +1,39 @@
+namespace engine
+
+/// Samples from a hypothetical trajectory of one selected body. Contact
+/// uses the same filter as the real step. The first sample follows one
+/// full tick, including any requested release and external impulses.
+@derive(Copy)
+pub struct ChainSample {
+    pub tick:u32 = 0
+    pub center:[f64;3] = [0.0;3]
+    pub rotation:[f64;4] = [0.0,0.0,0.0,1.0]
+    pub report:ChainReport = ChainReport {}
+}
+
+/// Preview up to two seconds in a scratch world. The kick batch and
+/// deliberate release apply once. Gravity and the contact filter persist.
+/// On failure even the output slice remains untouched.
+pub fn chain_predict(c:ChainWorld,drive:ChainDrive,kicks:[BoxKick],body:u32,ticks:u32,
+                     stop_on_contact:bool,mut out:[ChainSample]) -> u64 fails { BodyError } {
+    if ticks==0 || ticks>240 || ticks.to_u64()>out.len() || kicks.len()>16 {
+        fail BodyError { why:"Choose 1–240 forecast ticks, one output slot per tick and at most 16 kicks." }
+    }
+    let index=chain_slot(c.live,body)?
+    let next=ChainWorld { live:copy_boxes(c.live),links:c.links,count:c.count,source:c.source }
+    let frames:Vec<ChainSample> = Vec.with_capacity(ticks.to_u64())
+    let solves=0u32
+    let request=drive
+    for i in 0u32..ticks {
+        let n=if i==0 { kicks.len() } else { 0u64 }
+        let r=chain_step(mut next,request,kicks[0..n])?
+        solves+=r.solves
+        if solves>2048 { fail BodyError { why:"Forecast exceeded 2048 solves. Shorten the requested horizon." } }
+        let b=next.live.boxes[index]
+        frames.push(ChainSample { tick:next.live.tick,center:b.center,rotation:b.rotation,report:r })
+        if stop_on_contact && r.contact.tick!=0 { break }
+        request.release=0
+    }
+    for i in 0u64..frames.len() { out[i]=frames[i] }
+    frames.len()
+}

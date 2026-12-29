@@ -1,0 +1,190 @@
+namespace play
+
+priv fn opened(d:Doc) -> World {
+    let w=World.new()
+    assert w.start(encode(d,SHAPES) ?? [],1)
+    w
+}
+
+@derive(Copy) priv struct Chance { roll:u64 }
+
+priv fn Chance.any(mut d:Chance) -> u64 {
+    d.roll=(d.roll*48271)%2147483647
+    d.roll/7
+}
+
+/// One tick as gamerun does it, with nothing but our own rules.
+priv fn plain(mut w:World,x:i32,z:i32,buttons:u32) {
+    if !w.open_tick() { return }
+    w.step(w.keys(x,z,buttons))
+    w.close_tick()
+}
+
+/// A little of everything: a hunter, a gem, a door, a switch, a lift, templates.
+priv fn fair() -> Doc {
+    let d=world_of(WIN_COLLECT|WIN_DEFEAT)
+    d.settings[6]=20
+    d.settings[14]=9
+    d.settings[8]=BY_MELEE
+    let foe=add(mut d,ENEMY,6,0,1,2)
+    put(mut d,foe,2,CHASE)
+    put(mut d,foe,10,5)
+    let _=add(mut d,PICKUP,-3,2,3,1)
+    let door=add(mut d,DOOR,0,-6,2,2)
+    let plate=add(mut d,SWITCH,3,-3,0,1)
+    put(mut d,plate,3,door)
+    let lift=add(mut d,PLATFORM,-6,-6,2,1)
+    put(mut d,lift,2,BOB)
+    put(mut d,lift,6,20)
+    let ball=add(mut d,SHOT,12,12,3,1)
+    put(mut d,ball,11,TEMPLATE)
+    let guest=add(mut d,ENEMY,12,9,1,2)
+    put(mut d,guest,11,TEMPLATE)
+    put(mut d,guest,10,2)
+    let _=add(mut d,WALL,4,4,2,2)
+    let _=add(mut d,ZONE,-8,3,0,1)
+    d
+}
+
+test "a project without ideas of its own plays exactly our rules" {
+    let d=fair()
+    let s=begin(d)
+    let w=opened(d)
+    let dice=Chance { roll:5 }
+    for t in 0u32..1500 {
+        let x=(dice.any()%201).to_i32()-100
+        let z=(dice.any()%201).to_i32()-100
+        let keys=(dice.any()%8).to_u32()
+        assert step(mut s,x,z,keys)
+        plain(mut w,x,z,keys)
+        if t%100==0 { std.r#test.assert_eq("tick $t",digest(w.state()),digest(s)) }
+    }
+    assert digest(w.state())==digest(s) && s.tick>200
+}
+
+test "things are found by ID, and a used copy is gone for good" {
+    let w=opened(fair())
+    plain(mut w,0,0,0)
+    assert w.thing(2) is .Some(foe) && foe.role==ENEMY && foe.health==5 && foe.here && foe.template==0
+    assert w.thing(0).is_none() && w.thing(-1).is_none() && w.thing(99).is_none()
+    assert w.things(ENEMY).len()==1 && !w.here(8)
+    let copy=w.spawn(8,-10.0,0.0,-10.0)
+    assert copy>1000 && w.here(copy) && w.things(ENEMY).len()==2 && (w.thing(copy) ?? Thing {}).template==8
+    assert w.near(-10.0,-10.0,1.0).len()==1 && w.happened(EVENT_SPAWN,copy) && !w.happened(EVENT_SPAWN,2)
+    // Only templates are copied, and a shot needs somebody who shoots.
+    assert w.spawn(2,0.0,0.0,0.0)==0 && w.spawn(7,0.0,0.0,0.0)==0 && w.spawn(99,0.0,0.0,0.0)==0
+    assert w.remove(copy) && !w.remove(copy) && w.thing(copy).is_none() && !w.remove(2)
+    // The table is full at some point, and the answer says so.
+    let made=0i32
+    while w.spawn(8,30.0,0.0,30.0)!=0 { made+=1 }
+    assert made+w.state().base.to_i32()==128 && w.spawn(8,0.0,0.0,0.0)==0
+}
+
+test "code moves, turns and hurts things" {
+    let d=fair()
+    put(mut d,2,2,STILL)
+    let w=opened(d)
+    let there=false
+    for t in 0i32..240 {
+        assert w.open_tick()
+        w.step(w.keys(0,0,0))
+        there=w.walk(10,-8.0,-3.0,5.0)
+        w.close_tick()
+        if t==5 || t==239 { assert (w.state().objects[9].flags&8!=0)==(t==5) }
+    }
+    let zone=w.thing(10) ?? Thing {}
+    assert there && (zone.x+8.0).abs()<0.05 && (zone.z+3.0).abs()<0.05
+    // Along a wall and not through it.
+    assert w.put(3,2.0,0.0,4.0)
+    for _ in 0i32..300 { let _=w.walk(3,8.0,4.0,5.0) }
+    assert (w.thing(3) ?? Thing {}).x<4.0
+    assert w.put(2,20.0,0.0,20.0) && w.face(2,20.0,30.0,360.0) && (w.thing(2) ?? Thing {}).yaw.abs()<0.001
+    assert w.hurt(2,2,0) && (w.thing(2) ?? Thing {}).health==3 && w.hurt(2,9,0) && !w.here(2) && w.state().defeated==1
+    assert !w.hurt(3,1,0) && !w.hurt(9,1,0) && !w.hurt(1,0,0)
+    // The player: one hit, then protected for a while.
+    let was=w.player().health
+    assert w.hurt(1,1,3) && w.player().health==was-1 && !w.hurt(1,1,3)
+    w.heal(5)
+    assert w.player().health==w.get(PLAYER_HEALTH)
+    assert w.push(0.0,9.0,0.0) && !w.on_ground() && !w.push(0.0,1000.0,0.0)
+    assert w.set(PLAYER_JUMP,9999) && w.get(PLAYER_JUMP)==200 && !w.set(19,1)
+    assert w.say(6) && !w.say(32) && !w.say(-1) && w.state().message==6
+    assert w.open(4,true) && !w.open(3,true) && w.show(3,false) && !w.here(3) && !w.show(1,false)
+    assert w.shoot(7,1,5.0,0.0) && !w.shoot(8,1,5.0,0.0) && w.things(SHOT).len()==1
+    w.add_score(50)
+    w.add_score(-80)
+    assert w.state().score==0
+    w.win()
+    w.lose()
+    assert w.state().status==WON && !w.open_tick()
+}
+
+// Whatever code calls with whatever numbers: the state loads and goes on the same.
+test "no call can leave a state that does not load" (seed: u64) {
+    let d=fair()
+    let bytes=encode(d,SHAPES) ?? []
+    let w=opened(d)
+    let dice=Chance { roll:seed*77+3 }
+    let odd=[0.0f64,1.0,-1.0,0.0/0.0,1.0/0.0,-1.0/0.0,1e300,-1e300,10000.0,-10000.0,99.9,1e-300]
+    let ids=[0i32,1,2,3,4,5,6,7,8,9,10,11,-5,2147483647]
+    let last=0i32
+    for t in 0u32..500 {
+        if !w.open_tick() { break }
+        w.step(w.keys((dice.any()%201).to_i32()-100,(dice.any()%201).to_i32()-100,(dice.any()%8).to_u32()))
+        for _ in 0u64..dice.any()%6 {
+            let id=if dice.any()%5==0 { last } else { ids[dice.any()%14] }
+            let x=if dice.any()%3==0 { odd[dice.any()%12] } else { (dice.any()%400).to_f64()*0.1-20.0 }
+            let z=if dice.any()%3==0 { odd[dice.any()%12] } else { (dice.any()%400).to_f64()*0.1-20.0 }
+            let n=if dice.any()%4==0 { 2147483647i32 } else if dice.any()%4==0 { -2147483647i32 } else { (dice.any()%12).to_i32() }
+            match dice.any()%18 {
+                0 => { let _=w.put(id,x,z,x) }
+                1 => { let _=w.walk(id,x,z,x) }
+                2 => { let _=w.face(id,x,z,z) }
+                3 => { let _=w.push(x,z,x) }
+                4 => { if id!=1 || dice.any()%8==0 { let _=w.hurt(id,n,last) } }
+                5 => { w.heal(n) }
+                6 => { let _=w.show(id,n>3) }
+                7 => { let _=w.open(id,n>3) }
+                8 => { last=w.spawn(id,x,z,x) }
+                9 => { let _=w.shoot(id,last,x,z) }
+                10 => { let _=w.remove(id) }
+                11 => { let _=w.set(dice.any()%30,n) }
+                12 => { let _=w.say(n) }
+                13 => { w.add_score(n) }
+                15 => { let _=w.sound(n,id) }
+                16 => { w.music(n) }
+                14 => { let _=w.shoot(7,id,x,z) }
+                _ => { last=w.spawn(8,x,0.0,z) }
+            }
+        }
+        w.close_tick()
+        let back=World.new()
+        if !back.load(dump(w.state()),bytes) { std.r#test.assert_eq("loads at tick $t of seed $seed",false,true) }
+        if t%50==0 { w=move back }
+    }
+    assert w.tick()>0
+}
+
+test "directions, looks and sounds arrive as they were given" {
+    for (x,z,want) in [(0.0f64,1.0f64,0.0f64),(1.0,0.0,90.0),(0.0,-1.0,180.0),(-1.0,0.0,270.0)] {
+        assert (angle(x,z)-want).abs()<0.0001
+        let (back_x,back_z)=along(want,2.0)
+        assert (back_x-x*2.0).abs()<0.0001 && (back_z-z*2.0).abs()<0.0001
+    }
+    let w=opened(fair())
+    let chance=Chance { roll:9 }
+    for n in 0u32..2000 {
+        // Free bits are not kept, and without bit 8 there is no direction.
+        let bits=(chance.any()*4096+chance.any()).to_u32()
+        let keys=w.keys(0,0,bits)
+        let want=if (bits&256)!=0 { bits&4294967047 } else { bits&7 }
+        std.r#test.assert_eq("bits $n",bits_of(keys),want)
+        assert keys.turn>=0.0 && keys.turn<360.0 && keys.tilt.abs()<=90.0
+    }
+    assert w.keys(0,0,256+(1024<<9)).turn==90.0 && w.keys(0,0,256+(2047<<21)).tilt== -FINE && w.keys(0,0,256+(1023<<21)).tilt>89.0
+    for odd in [0.0f64/0.0,1.0/0.0,1e300] { assert bits_of(Keys { looking:true,turn:odd })==0 && bits_of(Keys { looking:true,tilt:odd })==0 }
+    assert w.open_tick() && w.sound(6,2) && w.sound(64,0) && !w.sound(65,0) && !w.sound(0,0) && !w.sound(1,99)
+    assert w.happened(E_SOUND_AT,6) && w.happened(E_SOUND,64)
+    w.music(3)
+    assert sounds(w.state())[0]==3
+}

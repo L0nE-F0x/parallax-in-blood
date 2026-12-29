@@ -1,0 +1,66 @@
+namespace play
+
+pub const SCENERY_WORDS:u64 = 192
+
+// Only the authored rule counters are saved. They never go backwards
+// except when restoring an earlier save, entering a level or starting over.
+// A cell number or resident index would become stale on eviction.
+priv fn scenery_key(s:State,i:u64) -> u64 {
+    if s.seen[i]==0 || rule(s,i,3)!=REMOVE_SCENERY { return 0 }
+    let id=rule(s,i,4)
+    let square=rule(s,i,5)
+    if !within(id,1,ID_LIMIT) || !within(square,0,4095) { return 0 }
+    (square.to_u64()<<32)|id.to_u64()
+}
+
+/// Inspect up to 64 removals in authored order. The earliest rule in the
+/// table that fired for this square and ID owns its single output entry.
+/// Rows contain packed square, persistent placement ID and rule index.
+/// Read only the returned number of triples. A short buffer is unchanged.
+pub fn removed_scenery(s:State,mut rows:[u32]) -> u32 {
+    if rows.len()<SCENERY_WORDS { return 0 }
+    let count=0u64
+    for i in 0u64..std.num.min(s.rule_count.to_u64(),MAX_RULES) {
+        let key=scenery_key(s,i)
+        if key==0 { continue }
+        let at=(key>>32).to_u32()
+        let id=(key&4294967295).to_u32()
+        let duplicate=for j in 0u64..count {
+            if rows[3*j]==at && rows[3*j+1]==id { break true }
+        } else { false }
+        if duplicate { continue }
+        rows[3*count]=at
+        rows[3*count+1]=id
+        rows[3*count+2]=i.to_u32()
+        count+=1
+    }
+    count.to_u32()
+}
+
+/// Update the collision filter from the committed state. Call before a
+/// direct Land query following a restore. step_in handles it automatically.
+pub fn Land.sync_scenery(mut l:Land,s:State) {
+    l.removed.clear()
+    l.removed_columns=0
+    if l.is_empty() { return }
+    for i in 0u64..std.num.min(s.rule_count.to_u64(),MAX_RULES) {
+        let key=scenery_key(s,i)
+        if key==0 { continue }
+        l.removed_columns|=1u64<<((key>>32)&63).to_u32()
+        l.removed.push(key)
+    }
+}
+
+/// Scene-only hosts cannot satisfy a streamed removal. Host-side validation
+/// of the named squares belongs in squares.scenery_targets, before packing.
+pub fn scenery_target(doc:Doc,world:[u8;32]) -> Option<Issue> {
+    if world!=[0u8;32] { return .None }
+    for i in 0u64..doc.rules.len() {
+        let r=doc.rules[i]
+        if r[3]==REMOVE_SCENERY {
+            return .Some(Issue { code:"scenery_target",id:r[4],
+                message:"Rule $i removes streamed placement ${r[4]}. Supply this level's world or remove the rule." })
+        }
+    }
+    .None
+}

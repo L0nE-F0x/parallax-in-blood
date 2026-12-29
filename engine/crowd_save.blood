@@ -1,0 +1,115 @@
+namespace engine
+
+// PXCW version 1 stores the dynamics only. Recreate the same level from
+// authoring data first. Derived graph distances are rebuilt after loading.
+pub const MAX_CROWD_SAVE:u64 = 48+32*CROWD_LIMIT
+priv const CROWD_MAGIC:u32 = 0x57435850
+
+@overflow(wrap)
+priv fn crowd_mix(hash:u32,words:[u32]) -> u32 {
+    let h=hash
+    for i in 0u64..words.len() { h=(h^words[i])*16777619 }
+    h
+}
+
+priv fn crowd_layout(c:Crowd) -> u32 {
+    let h=crowd_mix(2166136261,[c.space.half_x.to_bits(),c.space.half_z.to_bits(),c.space.radius.to_bits(),
+                                c.wall_count.to_u32(),c.stop_count.to_u32(),if c.space.gate { 1u32 } else { 0u32 }])
+    for i in 0u64..c.wall_count {
+        let b=c.walls[i]
+        h=crowd_mix(h,[b.left.to_bits(),b.back.to_bits(),b.right.to_bits(),b.front.to_bits()])
+    }
+    for i in 0u64..c.stop_count { h=crowd_mix(h,[c.stops[i].x.to_bits(),c.stops[i].z.to_bits()]) }
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        h=crowd_mix(h,[a.id,a.position.x.to_bits(),a.position.z.to_bits(),a.speed.to_bits(),a.goal,a.next])
+    }
+    h
+}
+
+priv fn crowd_put(mut bytes:[u8],at:u64,words:[u32]) {
+    for i in 0u64..words.len() {
+        for j in 0u64..4 { bytes[at+4*i+j]=((words[i]>>(8*j.to_u32()))&255).to_u8() }
+    }
+}
+
+priv fn crowd_read(bytes:[u8],at:u64) -> u32 { std.bytes.load_u32_le(bytes,at) }
+
+priv fn crowd_float(bytes:[u8],at:u64) -> f32 { std.f32.from_bits(crowd_read(bytes,at)) }
+
+@overflow(wrap)
+priv fn crowd_checksum(bytes:[u8]) -> u32 {
+    let h=2166136261u32
+    for i in 0u64..bytes.len() { h=(h^bytes[i].to_u32())*16777619 }
+    h
+}
+
+pub fn crowd_save_size(c:Crowd) -> u64 { 48+32*c.count }
+
+pub fn crowd_save(c:Crowd,mut bytes:[u8]) -> u64 fails { CrowdError } {
+    let size=crowd_save_size(c)
+    if bytes.len()<size { fail CrowdError { why:"The crowd needs $size bytes to save." } }
+    let r=c.report
+    let gate=if r.closing { 2u32 } else if r.open { 1u32 } else { 0u32 }
+    crowd_put(mut bytes,0,[CROWD_MAGIC,1u32,c.layout,c.count.to_u32(),r.tick,gate,r.slowed,r.near,
+                           r.contacts,r.unreachable,r.steering])
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        crowd_put(mut bytes,44+i*32,[a.id,a.goal,a.next,a.arrivals,a.position.x.to_bits(),a.position.z.to_bits(),
+                                    a.velocity.x.to_bits(),a.velocity.z.to_bits()])
+    }
+    let sum=crowd_checksum(bytes[0..size-4])
+    crowd_put(mut bytes,size-4,[sum])
+    size
+}
+
+/// Validate a candidate in fixed scratch storage before changing a live crowd.
+pub fn crowd_load(mut c:Crowd,bytes:[u8]) fails { CrowdError } {
+    let size=bytes.len()
+    if size!=crowd_save_size(c) || crowd_read(bytes,0)!=CROWD_MAGIC || crowd_read(bytes,4)!=1 ||
+       crowd_read(bytes,8)!=c.layout || crowd_read(bytes,12).to_u64()!=c.count {
+        fail CrowdError { why:"Expected PXCW version 1 for this floor, stops, agents and initial positions." }
+    }
+    if crowd_read(bytes,size-4)!=crowd_checksum(bytes[0..size-4]) {
+        fail CrowdError { why:"Damaged crowd snapshot. Choose an earlier checkpoint." }
+    }
+    let gate=crowd_read(bytes,20)
+    let report=CrowdReport {
+        tick:crowd_read(bytes,16),open:gate!=0,closing:gate==2,slowed:crowd_read(bytes,24),
+        near:crowd_read(bytes,28),contacts:crowd_read(bytes,32),unreachable:crowd_read(bytes,36),
+        steering:crowd_read(bytes,40)
+    }
+    let n=c.count.to_u32()
+    let pairs=if n==0 { 0u32 } else { n*(n-1)/2 }
+    if gate>2 || (gate!=0 && !c.space.gate) || report.tick>40000000 || report.slowed>n ||
+       report.near>pairs || report.contacts>2*pairs || report.unreachable>n || report.steering>pairs {
+        fail CrowdError { why:"Invalid crowd clock, gate or diagnostic counts." }
+    }
+    let agents=[CrowdAgent {};192]
+    let start=if report.open { 1u64 } else { 0u64 }
+    for i in 0u64..c.count {
+        let k=44+32*i
+        let a=c.agents[i]
+        let p=crowd_point(crowd_float(bytes,k+16),crowd_float(bytes,k+20))
+        let v=crowd_point(crowd_float(bytes,k+24),crowd_float(bytes,k+28))
+        let goal=crowd_read(bytes,k+4)
+        let next=crowd_read(bytes,k+8)
+        let arrivals=crowd_read(bytes,k+12)
+        let swapped=arrivals%2!=a.arrivals%2
+        let target=if swapped { a.next } else { a.goal }
+        let other=if swapped { a.goal } else { a.next }
+        if crowd_read(bytes,k)!=a.id || goal!=target || next!=other || arrivals>report.tick ||
+           (goal==next && arrivals>1) || !crowd_clear(c,p,start) || !(crowd_len(v)<=a.speed+0.0001) {
+            fail CrowdError { why:"Invalid trip, position or velocity at agent $i." }
+        }
+        for j in 0u64..i {
+            if crowd_len(crowd_delta(p,agents[j].position))<2.0*c.space.radius {
+                fail CrowdError { why:"Agent $i overlaps another in the saved crowd." }
+            }
+        }
+        agents[i]=CrowdAgent { id:a.id,speed:a.speed,goal,next,arrivals,position:p,velocity:v }
+    }
+    c.report=report
+    c.agents=agents
+    crowd_paths(mut c)
+}

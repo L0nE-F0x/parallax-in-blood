@@ -1,0 +1,177 @@
+namespace host
+
+// Every number of a C table, in order.
+priv fn numbers(text:str) -> Vec<i64> {
+    let out:Vec<i64> = []
+    let word=""
+    for c in text.chars() {
+        let k:u32=c
+        if k=='-' || (k>='0' && k<='9') { word.push_char(c); continue }
+        if !word.is_empty() { out.push(std.num.parse_i64(word) ?? 0); word="" }
+    }
+    out
+}
+
+test "the glyph table is the one of the C host" {
+    provide { std.sys.SystemFs } {
+        let text=std.sys.Fs.read_text("graphics/ui_font.h") ?? { assert false; return }
+        let from=text.find("extra_codes[] = {") ?? { assert false; return }
+        let table=text.find("glyphs[4][FONT_CHARS] = {") ?? { assert false; return }
+        let codes=numbers(text[from..table])
+        for i in 0u64..EXTRA_CODES.len() { assert codes[i]==EXTRA_CODES[i].to_i64() }
+        let end=text.find("#define UI_TITLE_TEXT") ?? { assert false; return }
+        let all=numbers(text[table..end])
+        assert all.len()==GLYPHS.len()+1 // the 4 of [4] comes first
+        for i in 0u64..GLYPHS.len() { assert all[i+1]==GLYPHS[i].to_i64() }
+    }
+}
+
+test "text is measured and unknown characters show" {
+    assert glyph(.Sans,' ')==0 && glyph(.Bold,' ')==FONT_CHARS*7
+    assert glyph(.Sans,0xe9)==(95+0xe9-160)*7
+    assert glyph(.Sans,8211)==191*7
+    assert glyph(.Sans,0x4e00)==glyph(.Sans,'?')
+    assert measure(.Sans,48.0,"  ")==(2.0*244.0)/16.0
+}
+
+test "numbers and colours of the display" {
+    for v in [(0i32,"0"),(999,"999"),(1000,"1,000"),(1234567,"1,234,567"),(1000002,"1,000,002"),(-12,"-12")] { assert grouped(v.0)==v.1 }
+    assert fade(0x112233ff,0.5)==0x11223380
+    assert on_accent(0xffffffff)==0x0b1119ff && on_accent(0x102030ff)==0xffffffff
+    assert accent_text(0xffffffff)==0xffffffff && luma(accent_text(0x102030ff))>140.0
+}
+
+test "the score tally includes optional points while its bar stays full" {
+    assert goal_tally(3,4,true)=="3 / 4"
+    assert goal_tally(4,4,true)=="4 / 4"
+    assert goal_tally(5,4,true)=="5 / 4"
+    assert goal_tally(5,4,false)=="4 / 4"
+    assert unit(5.0f32/4.0f32)==1.0f32
+    let large=goal_tally(2147483646,1000000,true)
+    assert large=="2147483646 / 1000000"
+    assert measure(.Bold,17.0,large)+measure(.Sans,17.0,"This level")+42.0<420.0
+}
+
+test "the display refuses numbers and lines that do not fit" {
+    let h=Hud {}
+    let info=[0i32;40]
+    let ask=std.bytes.of_str("Name\nGoal")
+    assert h.take(info,ask.view_of()) && h.on && h.text.len()==12 && h.text[1]=="Goal"
+    info[P_MENU]=6
+    assert !h.take(info,ask.view_of())
+    info[P_MENU]=MENU_CARD
+    assert h.take(info,ask.view_of()) && !h.take(info[0..39],ask.view_of())
+    let lines="1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+    assert h.take(info,std.bytes.of_str(lines).view_of()) && h.text[11]=="12"
+    assert !h.take(info,std.bytes.of_str("${lines}13").view_of())
+    assert h.take([],[]) && !h.on
+}
+
+test "records in one line" {
+    let h=Hud {}
+    assert h.records()==""
+    h.info[P_BEST]=1240
+    assert h.records()=="" // a game without points shows no score
+    h.info[P_POINTS]=1
+    assert h.records()=="Best 1,240"
+    h.info[P_WINS]=1
+    h.info[P_BEST_TIME]=6382
+    h.info[P_NEW]=2
+    assert h.records()=="Best 1,240   /   1 win   /   New best time 10:38.2"
+}
+
+test "a broken picture is refused before it is decoded" {
+    provide { Sdl,std.sys.SystemFs } {
+        let png=std.sys.Fs.read_regular_bounded("docs/hub.png",16777216) ?? { return }
+        let v=png.view_of().to_vec()
+        assert png_size(v.view_of()) is .Some(_)
+        v[v.len()/2]^=1
+        assert png_size(v.view_of()) is .None
+    }
+    // Start, a frame header of 3 x 2 pixels, one scan with data, end.
+    let jpeg=[0xffu8,0xd8, 0xff,0xc0,0,11,8,0,2,0,3,1,1,0x11,0, 0xff,0xda,0,8,1,1,0,0,63,0, 0x12,0xff,0, 0xff,0xd9]
+    assert jpeg_size(jpeg) is .Some((3,2))
+    assert jpeg_size(jpeg[0..jpeg.len()-2]) is .None
+    assert jpeg_size(jpeg[0..15]) is .None
+    assert level_bytes(4,2)==(8+2+1)*4
+}
+
+priv fn walker() -> Rig {
+    let r=Rig { joints:1 }
+    // Two samples per take: 0 and 1 in every number.
+    for i in 0u64..24u64 { r.frames.push(if i<12 { 0.0f32 } else { 1.0f32 }) }
+    for i in 0u64..TAKES { r.takes[i]=Take { first:0,steps:1,ticks:60,mode:LOOP } }
+    r.takes[5]=Take { first:0,steps:1,ticks:30,mode:ONCE }
+    r
+}
+
+test "a one-time motion plays, ends and fades" {
+    let rig=walker()
+    let p=Performer { id:1,slot:0,clip:IDLE,ticks:0,speed:0,shown:IDLE,age:0,height:1.0,travel:0.0 }
+    actor_advance(mut p,rig,5,0,0)
+    assert p.shown==5 && p.fade==FADE[5] && p.from.len()==12
+    actor_advance(mut p,rig,5,29,0)
+    assert p.shown==5 && p.since==p.fade
+    actor_advance(mut p,rig,5,30,0)
+    assert p.shown==IDLE && p.age==0
+    let out=[0.0f32;12]
+    p.since=p.fade
+    p.shown=5
+    p.age=15
+    actor_pose(p,rig,mut out)
+    assert out[0]==0.5 && out[11]==0.5
+}
+
+test "a rig that would read outside its frames is refused" {
+    let takes:Vec<i32> = []
+    for _ in 0u64..TAKES { for v in [0i32,1,60,0] { takes.push(v) } }
+    let frames=[0.5f32;24]
+    let binding=[0u8;20]
+    assert read_rig(1,binding,frames,takes.view_of(),[0.0f32;9]) is .Some(_)
+    takes[1]=2
+    assert read_rig(1,binding,frames,takes.view_of(),[0.0f32;9]) is .None
+    takes[1]=1
+    binding[3]=1
+    assert read_rig(1,binding,frames,takes.view_of(),[0.0f32;9]) is .None
+    assert finite([0.0f32;19]) && !finite([1.0f32,0.0,0.0,0.0,0.0,std.f32.from_bits(std.f32.INF),0.0,0.0,0.0]) && !finite([std.f32.NAN])
+}
+
+test "keys in a menu choose, keys in a game act" {
+    let c=Controls {}
+    assert c.key(true,' ',0,false) is .Some(900) && c.tapped==0
+    assert c.key(false,' ',0,false) is .Some(0) && c.tapped==1
+    assert c.key(false,ESCAPE,0,false) is .Some(901) && c.key(false,ESCAPE,0,true) is .Some(0)
+    assert c.key(false,'s',0x40,false) is .None   // Control+S
+    assert c.key(true,'p',0,false) is .Some(906) && c.key(false,'p',0,true) is .Some(0)
+    assert c.key(true,KEY_DOWN,0,true) is .Some(905)
+    assert c.key(false,F11,0,false) is .None && c.key(true,'f',0,false) is .None
+}
+
+test "fields of an event" {
+    let e=[0u64;16]
+    e[0]=0x300
+    let letter:u64='p'
+    e[3]=(letter<<32)|19
+    e[4]=0x0100_0000_0040
+    assert field(e,0)==0x300 && field(e,28)=='p' && field(e,32)==0x40 && (field(e,36)>>8)&255==1
+}
+
+test "inventory display accepts four bounded counters and clears them for a legacy host" {
+    let h=Hud {}
+    let info=[0i32;45]
+    info[P_INVENTORY]=5
+    info[P_STOCK]=2
+    info[P_STOCK+2]=9999
+    let lines="1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+    let full=std.bytes.of_str("${lines}Bolts\nB\nBlue glass\nD")
+    assert h.take(info,full.view_of()) && h.text.len()==16 && h.text[12]=="Bolts" && h.info[P_STOCK+2]==9999
+    assert !h.take(info,std.bytes.of_str(lines).view_of())
+    assert !h.take(info,std.bytes.of_str("${lines}way too long\nB\nBlue glass\nD").view_of())
+    assert !h.take(info,std.bytes.of_str("${lines}X\tY\nB\nBlue glass\nD").view_of())
+    info[P_INVENTORY]=16
+    assert !h.take(info,full.view_of())
+    info[P_INVENTORY]=5
+    info[P_STOCK+3]=10000
+    assert !h.take(info,full.view_of()) && h.info[P_STOCK+3]==0
+    assert h.take(info[0..40],std.bytes.of_str(lines).view_of()) && h.text.len()==12 && h.info[P_INVENTORY]==0
+}

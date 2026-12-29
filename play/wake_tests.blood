@@ -1,0 +1,209 @@
+namespace play
+
+priv fn wake_example() -> State {
+    let s=State { count:2, grounded:1 }
+    s.objects[0]=Object { id:5 }
+    s.objects[1]=Object { id:20, x:0.7 }
+    s.reach[0]=0.45
+    s
+}
+
+test "wake follows the actual path across turns, slows and settles, and never changes a digest" {
+    let path=Wake {}
+    let s=wake_example()
+    wake_tick(mut path,s,true)
+    assert wake_rows(path)==[0.0f32;64]
+    for t in 1u32..201 {
+        s.tick=t
+        if t<=90 { s.objects[0].x+=0.05 }
+        else if t<=120 { s.objects[0].z+=0.05 }
+        let before=digest(s)
+        wake_tick(mut path,s,false)
+        let rows=wake_rows(path)
+        wake_tick(mut path,s,false)
+        assert before==digest(s) && rows==wake_rows(path)
+        if t==120 {
+            assert rows[0]<rows[2] && rows[1]<rows[3]
+            assert rows[4]>4.4f32 && rows[5]>1.4f32 && rows[7]>0.8f32
+            assert rows[24]==rows[4] && rows[25]==0.0f32
+            assert rows[32]<rows[4] && rows[33]==0.0f32
+            assert rows[26]>rows[6] && rows[27]<rows[7]
+        }
+    }
+    assert wake_rows(path)==[0.0f32;64]
+}
+
+test "wake drops discontinuities, air, platforms and resets, widening only for a moving dash" {
+    let path=Wake {}
+    let s=wake_example()
+    wake_tick(mut path,s,true)
+    s.tick=1
+    s.objects[0].x=0.05
+    wake_tick(mut path,s,false)
+    let plain=wake_rows(path)
+    s.tick=2
+    s.objects[0].x=0.1
+    s.dash_until=20
+    wake_tick(mut path,s,false)
+    assert wake_rows(path)[6]>plain[6]
+    for t in 3u32..10 {
+        s.tick=t
+        s.objects[0].x+=0.04
+        s.grounded=if t==3 { 0u32 } else { 1u32 }
+        s.support=if t==6 { 2u32 } else { 0u32 }
+        if t==9 { s.objects[0].x=100.0 }
+        wake_tick(mut path,s,false)
+        if t==5 || t==8 { assert wake_rows(path)[7]>0.0f32 }
+        else { assert wake_rows(path)==[0.0f32;64] }
+    }
+    s.tick=11
+    wake_tick(mut path,s,false)
+    assert wake_rows(path)==[0.0f32;64]
+    s.tick=12
+    s.objects[0].x+=0.04
+    wake_tick(mut path,s,false)
+    assert wake_rows(path)[7]>0.0f32
+    wake_tick(mut path,s,true)
+    assert wake_rows(path)==[0.0f32;64]
+}
+
+test "wake contact is directional, bound to a hit and expires after 36 ticks" {
+    let path=Wake {}
+    let s=wake_example()
+    wake_tick(mut path,s,true)
+    s.events[0]=Event { code:EVENT_HIT, id:20 }
+    s.event_count=1
+    for t in 1u32..40 {
+        s.tick=t
+        if t==3 { s.last_hit_tick=3 }
+        wake_tick(mut path,s,false)
+        let rows=wake_rows(path)
+        if t>=3 && t<39 {
+            assert rows[59]==1.0f32 && rows[60]==1.0f32 && rows[61]==0.0f32
+            assert rows[56]==0.45f32 && rows[57]==0.0f32
+            assert rows[58]==(t-3).to_f32()/36.0f32
+        } else { assert rows==[0.0f32;64] }
+    }
+    s.tick=40
+    s.last_hit_tick=40
+    wake_tick(mut path,s,true)
+    assert wake_rows(path)==[0.0f32;64]
+}
+
+test "wake sprays beside a real contact and cannot replay it from a pause, load or overlap" {
+    let s=wake_example()
+    let path=Wake {}
+    let rows=[0.0f32;256]
+    wake_tick(mut path,s,true)
+    s.tick=1
+    s.events[0]=Event { code:EVENT_HIT, id:20 }
+    s.event_count=1
+    wake_tick(mut path,s,false)
+    assert spray_rows(path,0,mut rows)==0
+    s.last_hit_tick=2
+    for t in 2u32..39 {
+        s.tick=t
+        wake_tick(mut path,s,false)
+        let n=spray_rows(path,0,mut rows)
+        if t==8 {
+            assert n>16
+            let before=rows
+            wake_tick(mut path,s,false)
+            assert spray_rows(path,0,mut rows)==n && before==rows
+            assert spray_rows(path,-1,mut rows)==0
+            assert spray_rows(path,200,mut rows)==32
+            assert water_rows(path,-1,-1)==[0.0f32;64]
+            assert water_rows(path,-1,50)[59]==0.5f32
+        }
+        if t>=38 { assert n==0 }
+    }
+    s.tick=2
+    wake_tick(mut path,s,true)
+    assert spray_rows(path,0,mut rows)==0
+}
+
+test "ripples follow motion across cell boundaries then settle independently of draws and saves" {
+    let path=Wake {}
+    let s=wake_example()
+    assert std.mem.size_of<Wake>()<=8192
+    water_tick(mut path,s,true,RIPPLE_WAKE,0)
+    assert ripple_sample(path,0.0,0.0).is_none()
+    for t in 1u32..500 {
+        s.tick=t
+        if t<=60 { s.objects[0].x-=0.05 }
+        else if t<=100 { s.objects[0].z+=0.05 }
+        let before=digest(s)
+        water_tick(mut path,s,false,RIPPLE_WAKE,0)
+        let rows=water_rows(path,RIPPLE_WAKE,0)
+        water_tick(mut path,s,false,RIPPLE_WAKE,0)
+        assert before==digest(s) && rows==water_rows(path,RIPPLE_WAKE,0)
+        if t==1 {
+            let at=ripple_sample(path,0.0,0.0) ?? { assert false; return }
+            assert at.height<0.0 && at.vertical_speed<0.0
+            assert ripple_sample(path,500.0,0.0).is_none()
+            assert ripple_sample(path,std.f64.from_bits(0x7ff8000000000000),0.0).is_none()
+        }
+        if t<=120 {
+            assert rows[63]==1.0f32 && rows[54]==rows[0] && rows[55]==rows[1]
+            for i in 0u64..100 {
+                let word=rows[4+i/2].to_u32()
+                let mm=if i%2==0 { word%256 } else { word/256 }
+                let x=rows[54].to_f64()+0.75*(i%10).to_f64()
+                let z=rows[55].to_f64()+0.75*(i/10).to_f64()
+                let v=ripple_sample(path,x,z) ?? { assert false; return }
+                assert v.height.abs()<=0.125 && v.vertical_speed.abs()<=2.0
+                assert (v.height*1000.0+127.0-mm.to_f64()).abs()<=0.500001
+            }
+        }
+    }
+    assert water_rows(path,RIPPLE_WAKE,0)==[0.0f32;64]
+    assert ripple_sample(path,-3.0,2.0).is_none()
+}
+
+test "ripples preserve a cell through origin shifts and lose it on break of contact" {
+    let f=RippleField { remaining:10 }
+    f.h[55]=0.04
+    f.v[55]=1.0
+    follow_hull(mut f,4.0,2.0)
+    assert f.x==0.75 && f.z== -1.5 && f.h[74]==0.04 && f.v[74]==1.0
+    assert f.h[55]==0.0 && f.v[55]==0.0
+    let path=Wake {}
+    let s=wake_example()
+    for t in 0u32..21 {
+        s.tick=t
+        s.objects[0].x+=if t==14 { 2.0 } else { 0.05 }
+        s.grounded=if t==4 { 0u32 } else { 1u32 }
+        s.support=if t==9 { 1u32 } else { 0u32 }
+        water_tick(mut path,s,t==0 || t==18,RIPPLE_WAKE,0)
+        let blank=t==0 || t==4 || t==5 || t==9 || t==10 || t==14 || t==18
+        assert (water_rows(path,RIPPLE_WAKE,0)==[0.0f32;64])==blank
+    }
+}
+
+test "ripples react once to real damage, respect Off and keep the spray arc" {
+    let path=Wake {}
+    let off=Wake {}
+    let s=wake_example()
+    s.events[0]=Event { code:EVENT_HIT, id:20 }
+    s.event_count=1
+    for t in 0u32..42 {
+        s.tick=t
+        if t==3 { s.last_hit_tick=t }
+        water_tick(mut path,s,t==0,RIPPLE_WAKE,0)
+        water_tick(mut off,s,t==0,RIPPLE_WAKE,-1)
+        assert water_rows(off,RIPPLE_WAKE,-1)==[0.0f32;64]
+        let rows=water_rows(path,RIPPLE_WAKE,0)
+        if t<3 { assert rows==[0.0f32;64] }
+        else {
+            assert rows[63]==1.0f32
+            assert (rows[59]>0.0f32)==(t<39)
+            if t==3 {
+                assert rows[56]==0.45f32 && rows[60]==1.0f32
+                let hit=ripple_sample(path,0.75,0.0) ?? { assert false; return }
+                assert hit.vertical_speed< -1.0
+            }
+        }
+    }
+    water_tick(mut path,s,true,RIPPLE_WAKE,0)
+    assert water_rows(path,RIPPLE_WAKE,0)==[0.0f32;64]
+}

@@ -1,0 +1,99 @@
+namespace host
+
+// The engine's own GLSL files, compiled and linked as desktop.c does it.
+priv const SAMPLERS:[(std.ffi.CStr,i32);21] = [
+    (c"clouds",0),(c"galaxy",0),(c"atlas",0),(c"image",0),(c"hud",1),(c"previous",2),(c"accumulation",4),
+    (c"treeShadow",11),(c"albedoMap",3),(c"sceneDepth",3),(c"detailMap",4),(c"surfaceMap",5),(c"shadowMap",6),
+    (c"island",7),(c"emissionMap",8),(c"horizons",9),(c"nearby",10),(c"priorTransforms",13),(c"joints",14),
+    (c"landShadow",LAND_SHADOW),(c"groundMap",LAND_MAP),
+]
+
+// What every program is built for.
+pub struct Look {
+    folder:str = ""
+    quality:i32 = 2
+    cinematic:bool = false
+}
+
+priv fn info_log(read:u64,id:u32) -> str needs { GL } {
+    let room=[0u8;4096]
+    let size=[0i32;1]
+    GL.read_log(read,id,4096,mut size,mut room)
+    std.text.from_utf8_lossy(room[0..std.num.clamp(size[0],0,4096).to_u64()])
+}
+
+// A line `#include look.glsl a b` brings in the text that the browser draws
+// games with too: its first part, then the parts named `//# a` and `//# b`.
+priv fn with_look(folder:str,move text:str) -> Option<str> needs { std.sys.Fs } {
+    let mark="#include look.glsl"
+    let at=text.find(mark) ?? return .Some(move text)
+    let raw=std.sys.Fs.read_regular_bounded(std.path.join(folder,"look.glsl"),1048576) ?? return .None
+    let parts=(raw.to_str() ?? return .None).split("\n//# ")
+    let rest=text[at+mark.len()..text.len()]
+    let end=rest.find("\n") ?? return .None
+    let out="${text[0..at]}${parts[0]}\n"
+    let names=rest[0..end].clone()
+    for name in names.split(" ") {
+        if name.is_empty() { continue }
+        let found=false
+        for i in 1u64..parts.len() {
+            if found || !parts[i].starts_with("$name\n") { continue }
+            out.push("//# ${parts[i]}\n")
+            found=true
+        }
+        if !found { return .None }
+    }
+    out.push(rest[end..rest.len()])
+    .Some(move out)
+}
+
+priv fn shader(g:Gl,folder:str,name:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } { staged(g,folder,name,"",kind)? }
+
+// `head` comes before the text of the file, for one that holds several stages.
+priv fn staged(g:Gl,folder:str,name:str,head:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } {
+    let text=std.sys.Fs.read_regular_bounded(std.path.join(folder,name),1048576) ?? fail Failure { why:"Cannot read shader $name" }
+    let whole=with_look(folder,"$head${text.to_str() ?? fail Failure { why:"Shader $name is not text" }}") ?? fail Failure { why:"Cannot read shader look.glsl" }
+    let id=GL.create_shader(g.create_shader,kind)
+    provide { std.mem.Arena } {
+        let source=std.ffi.CStr.from_bytes(std.bytes.of_str(whole).view_of()) ?? fail Failure { why:"Shader $name has a zero byte" }
+        GL.source(g.source,id,1,[source.as_ptr()],.None)
+    }
+    GL.enums(g.compile,id)
+    let ok=[0i32;1]
+    GL.read_int(g.shader_int,id,COMPILED,mut ok)
+    if ok[0]==0 {
+        let why=info_log(g.shader_log,id)
+        GL.enums(g.delete_shader,id)
+        fail Failure { why:"$name\n$why" }
+    }
+    id
+}
+
+priv fn program(g:Gl,look:Look,vertex:str,fragment:str) -> u32 needs { GL,std.sys.Fs } fails { Failure } {
+    let id=GL.create(g.create_program)
+    let parts=[(vertex.clone(),VERTEX),(fragment.clone(),FRAGMENT),("lighting.frag",FRAGMENT)]
+    for i in 0u64..(if fragment=="stage.frag" || fragment=="ground.frag" || fragment=="grass.frag" || fragment=="prop.frag" { 3u64 } else { 2u64 }) {
+        let part=shader(g,look.folder,parts[i].0,parts[i].1)?
+        GL.enums2(g.attach,id,part)
+        // Freed with the program.
+        GL.enums(g.delete_shader,part)
+    }
+    GL.enums(g.link,id)
+    let ok=[0i32;1]
+    GL.read_int(g.program_int,id,LINKED,mut ok)
+    if ok[0]==0 {
+        let why=info_log(g.program_log,id)
+        GL.enums(g.delete_program,id)
+        fail Failure { why:"$vertex + $fragment\n$why" }
+    }
+    GL.enums(g.use_program,id)
+    // Joints keep a unit of their own, or two sampler types share unit 0.
+    for s in SAMPLERS { put_int(g,find(g,id,s.0),s.1) }
+    put_int(g,find(g,id,c"cinematic"),if look.cinematic && look.quality!=0 { 1i32 } else { 0i32 })
+    put_int(g,find(g,id,c"stormQuality"),look.quality)
+    id
+}
+
+// A uniform the driver removed has location -1.
+priv fn put_int(g:Gl,at:i32,v:i32) needs { GL } { if at>=0 { GL.u1i(g.u1i,at,v) } }
+priv fn put_float(g:Gl,at:i32,v:f32) needs { GL } { if at>=0 { GL.u1f(g.u1f,at,v) } }

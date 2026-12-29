@@ -1,0 +1,259 @@
+namespace assets
+
+@derive(Copy)
+priv struct JointPair {
+    source:u64
+    target:u64
+    translation_scale:f64 = 0.0
+}
+
+priv struct TransferPlan {
+    clip:u64
+    state:str
+    name:str
+    pairs:Vec<JointPair> = []
+}
+
+priv fn transfer_plan(data:[u8]) -> TransferPlan fails { std.json.Bad, Invalid, Unfit } {
+    let cursor=std.json.Cursor.new(data)
+    let doc=cursor.next_doc()? ?? fail Invalid {}
+    if !cursor.at_end() { fail Invalid {} }
+    pin_fields(doc,["schema","clip","state","name","pairs"])?
+    if doc.field("schema")?.as_u64()?!=1 { fail Unfit { why:"Use retarget plan schema 1." } }
+    let state=doc.field("state")?.as_str()?
+    let known=for s in 0u64..TAKES { if state_name(s)==state { break true } } else { false }
+    if !known { fail Unfit { why:"Select idle, move, dash, hurt, cheer, attack, jump, die or run." } }
+    let name=doc.field("name")?.as_str()?
+    let control=for ch in name.chars() { if ch<' ' { break true } } else { false }
+    if control || name.len()>128 || name.trim().is_empty() {
+        fail Unfit { why:"Give the new clip a name of 1 to 128 bytes without control characters." }
+    }
+    let plan=TransferPlan { clip:doc.field("clip")?.as_u64()?,state,name }
+    let list=doc.field("pairs")?
+    while list.next_elem()? is .Some(row) {
+        if plan.pairs.len()>=RETARGET_LIMIT { fail Unfit { why:"Map at most $RETARGET_LIMIT node pairs." } }
+        pin_fields(row,["source","target","translation_scale"])?
+        let pair=JointPair { source:row.field("source")?.as_u64()?,target:row.field("target")?.as_u64()? }
+        if row.get_field("translation_scale")? is .Some(value) {
+            let ratio=value.as_f64()?
+            if !ratio.is_finite() || ratio<0.01 || ratio>100.0 {
+                fail Unfit { why:"translation_scale must be 0.01 to 100 target metres per source metre. Omit it for rotation only." }
+            }
+            pair.translation_scale=ratio
+        }
+        plan.pairs.push(pair)
+    }
+    if plan.pairs.is_empty() { fail Unfit { why:"Review the suggested map and supply at least one pair." } }
+    move plan
+}
+
+priv fn mapped_parent(book:Book,node:u64,mapped:Vec<i64>) -> i64 {
+    let parent=book.limbs[node].parent
+    while parent>=0 {
+        if mapped[parent.to_u64()]>=0 { return mapped[parent.to_u64()] }
+        parent=book.limbs[parent.to_u64()].parent
+    }
+    -1
+}
+
+priv fn check_mapped(book:Book,node:u64,which:str) fails { Unfit } {
+    if node>=book.limbs.len() || book.limbs[node].parent==-2 || book.limbs[node].unseen {
+        fail Unfit { why:"The $which node $node is outside the active rig." }
+    }
+    if book.limbs[node].fixed {
+        fail Unfit { why:"The $which node $node has a fixed matrix. Export translation, rotation and scale." }
+    }
+    for i in 7u64..10 {
+        if book.limbs[node].trs[i]<=0.0 { fail Unfit { why:"The $which node $node has zero or negative scale." } }
+    }
+}
+
+// Collapsing unmapped helper joints must leave the two maps with the same
+// parent relationships. A knee cannot accidentally become its hip's parent.
+priv fn validate_pairs(source:RigSource,target:RigSource,clip:Clip,plan:TransferPlan) fails { Unfit } {
+    let a=source.book
+    let b=target.book
+    let moves_source=rig_influence(source)
+    let moves_target=rig_influence(target)
+    let from:Vec<i64> = Vec.filled(a.limbs.len(),-1i64)
+    let to:Vec<i64> = Vec.filled(b.limbs.len(),-1i64)
+    let ancestors:Vec<bool> = Vec.filled(a.limbs.len(),false)
+    for i in 0u64..plan.pairs.len() {
+        let p=plan.pairs[i]
+        check_mapped(a,p.source,"source")?
+        check_mapped(b,p.target,"target")?
+        if !moves_source[p.source] { fail Unfit { why:"Source node ${p.source} does not drive the visible rig." } }
+        if !moves_target[p.target] { fail Unfit { why:"Target node ${p.target} does not drive the visible rig." } }
+        if from[p.source]>=0 { fail Unfit { why:"Source node ${p.source} appears twice. Use one-to-one pairs." } }
+        if to[p.target]>=0 { fail Unfit { why:"Target node ${p.target} appears twice. Use one-to-one pairs." } }
+        from[p.source]=i.to_i64()
+        to[p.target]=i.to_i64()
+        let id=p.source.to_i64()
+        while id>=0 {
+            ancestors[id.to_u64()]=true
+            id=a.limbs[id.to_u64()].parent
+        }
+    }
+    for pair in plan.pairs {
+        if mapped_parent(a,pair.source,from)!=mapped_parent(b,pair.target,to) {
+            fail Unfit { why:"Incompatible parent chains for nodes ${pair.source} and ${pair.target}. Match the nearest mapped ancestors." }
+        }
+    }
+    for track in clip.tracks {
+        if track.path==2 && ancestors[track.limb] {
+            fail Unfit { why:"Source node ${track.limb} animates scale on the mapped chain. Bake a rigid clip first." }
+        }
+    }
+}
+
+priv struct Transfer {
+    pair:JointPair
+    change:[[f64;3];3] = [[0.0;3];3]
+    factor:f64 = 0.0
+    rotation:i64 = -1
+    translation:i64 = -1
+}
+
+priv fn parent_axis(book:Book,world:Vec<[f64;16]>,node:u64) -> [f64;16] {
+    let parent=book.limbs[node].parent
+    if parent<0 { identity4() } else { world[parent.to_u64()] }
+}
+
+priv fn transfer_basis(a:[f64;16],b:[f64;16],mut op:Transfer) fails { Unfit } {
+    let _=quat_local([0.0,0.0,0.0,1.0],a)?
+    let _=quat_local([0.0,0.0,0.0,1.0],b)?
+    let source_scale=rig_norm([a[0],a[1],a[2]])
+    let target_scale=rig_norm([b[0],b[1],b[2]])
+    // R_targetParent^-1 * R_sourceParent in the rest pose. Keep unit
+    // conversion out of quaternion axes. Translation needs it exactly once.
+    for i in 0u64..3 {
+        for j in 0u64..3 {
+            let x=i*4
+            let y=j*4
+            op.change[i][j]=(b[x]*a[y]+b[x+1]*a[y+1]+b[x+2]*a[y+2])/(source_scale*target_scale)
+        }
+    }
+    op.factor=op.pair.translation_scale*source_scale/target_scale
+}
+
+priv fn transfer_axis(op:Transfer,v:[f64;3]) -> [f64;3] {
+    [rig_dot(op.change[0],v),rig_dot(op.change[1],v),rig_dot(op.change[2],v)]
+}
+
+priv fn trs_rotation(trs:[f64;10]) -> [f64;4] {
+    unit4([trs[3],trs[4],trs[5],trs[6]])
+}
+
+priv fn transfer_keys(a:Book,b:Book,clip:Clip,plan:TransferPlan) -> Vec<BoneKeys> fails { Invalid, Unfit } {
+    let ticks=clip_ticks(clip)
+    if clip.end<=clip.begin || ticks>1200 { fail Unfit { why:"Select a source clip with positive duration up to 1200 ticks." } }
+    let from:Vec<[f64;16]> = Vec.filled(a.limbs.len(),identity4())
+    let to:Vec<[f64;16]> = Vec.filled(b.limbs.len(),identity4())
+    let _=sample_nodes(a,.None,0.0,mut from)?
+    let _=sample_nodes(b,.None,0.0,mut to)?
+    let ops:Vec<Transfer> = []
+    let keys:Vec<BoneKeys> = []
+    for pair in plan.pairs {
+        let op=Transfer { pair }
+        let _=quat_local([0.0,0.0,0.0,1.0],from[pair.source])?
+        let _=quat_local([0.0,0.0,0.0,1.0],to[pair.target])?
+        transfer_basis(parent_axis(a,from,pair.source),parent_axis(b,to,pair.target),mut op)?
+        for track in clip.tracks {
+            if track.limb!=pair.source { continue }
+            if track.path==1 { op.rotation=keys.len().to_i64() }
+            else if track.path==0 && pair.translation_scale>0.0 { op.translation=keys.len().to_i64() }
+            else { continue }
+            keys.push(BoneKeys { node:pair.target,translation:track.path==0,values:Vec.with_capacity(ticks+1) })
+        }
+        if pair.translation_scale>0.0 && op.translation<0 {
+            fail Unfit { why:"Source node ${pair.source} has no translation track in this clip. Omit translation_scale." }
+        }
+        if op.rotation>=0 || op.translation>=0 { ops.push(move op) }
+    }
+    if keys.is_empty() { fail Unfit { why:"No selected rotation or translation tracks. Verify the map and source clip." } }
+    for tick in 0u64..=ticks {
+        let trs=sample_nodes(a,.Some(clip),clip_time(clip,tick),mut from)?
+        for op in ops {
+            let rest=a.limbs[op.pair.source].trs
+            let frame=trs[op.pair.source]
+            let base=b.limbs[op.pair.target].trs
+            if op.rotation>=0 {
+                let delta=quat_compose(trs_rotation(frame),quat_invert(trs_rotation(rest)))
+                let v=transfer_axis(op,[delta[0],delta[1],delta[2]])
+                let q=quat_compose([v[0],v[1],v[2],delta[3]],trs_rotation(base))
+                append_rotation(mut keys[op.rotation.to_u64()],q)
+            }
+            if op.translation>=0 {
+                let diff=[frame[0]-rest[0],frame[1]-rest[1],frame[2]-rest[2]]
+                let offset=rig_times(transfer_axis(op,diff),op.factor)
+                let v=rig_add([base[0],base[1],base[2]],offset)
+                for n in v { if !n.is_finite() || n.abs()>1e8 { fail Unfit { why:"Translation exceeds the file limit. Reduce translation_scale." } } }
+                keys[op.translation.to_u64()].values.push([v[0],v[1],v[2],0.0])
+            }
+        }
+    }
+    move keys
+}
+
+priv fn checked_clips(bytes:[u8],mut rig:RigSource) -> Vec<str> fails { GltfError } {
+    let model=rig_model(bytes,mut rig)?
+    model.skin.clips.clone()
+}
+
+priv fn transfer_bake(source:[u8],target:[u8],plan:TransferPlan) -> Pinned fails { GltfError, Invalid, std.json.Bad, Unfit } {
+    let a=RigSource {}
+    let b=RigSource {}
+    let input=checked_clips(source,mut a)?
+    if plan.clip>=input.len() { fail Unfit { why:"No source animation ${plan.clip}. Use a zero-based source clip ID." } }
+    let previous=checked_clips(target,mut b)?
+    let id=previous.len()
+    if id>=MAX_CLIPS { fail Unfit { why:"The target already contains 128 animations. Free a clip slot before retargeting." } }
+    for label in previous {
+        if label==plan.name { fail Unfit { why:"The target already has that clip name. Choose a unique name." } }
+    }
+    let size=std.bytes.load_u32_le(source,12).to_u64()
+    let doc=std.json.Cursor.new(source[20..20+size])
+    let clip=read_clip(source[28+size..source.len()],a.book,doc.field("animations")?.index(plan.clip)?)?
+    validate_pairs(a,b,clip,plan)?
+    let tracks=transfer_keys(a.book,b.book,clip,plan)?
+    let n=std.bytes.load_u32_le(target,12).to_u64()
+    let dest=std.json.Cursor.new(target[20..20+n])
+    let baked=write_tracks(dest,target[28+n..target.len()],clip,tracks,
+        .AppendMotion { label:plan.name.clone(),state:plan.state.clone(),previous:move previous })?
+    let check=RigSource {}
+    let model=rig_model(baked.view_of(),mut check)?
+    let state=for s in 0u64..TAKES { if state_name(s)==plan.state { break s } } else { fail Invalid {} }
+    if model.skin.clips.len()!=id+1 || model.skin.clips[id]!=plan.name || model.skin.motions[state].source!=plan.name {
+        fail Unfit { why:"The exported clip did not bind to the selected state. Check the target clip names and bindings." }
+    }
+    let report="{\"ok\":true,\"schema\":1,\"hz\":120,\"source_clip\":${plan.clip},\"target_clip\":$id,\"ticks\":${clip_ticks(clip)},"
+    report.push("\"state\":${std.json.encode(plan.state)},\"name\":${std.json.encode(plan.name)},\"pairs\":${plan.pairs.len()},")
+    report.push("\"ignored_tracks\":${clip.tracks.len()-tracks.len()},\"scale_unit\":\"target_m_per_source_m\",\"tracks\":[")
+    for i in 0u64..tracks.len() {
+        if i!=0 { report.push(",") }
+        let track=tracks[i]
+        let p=for pair in plan.pairs { if pair.target==track.node { break pair } } else { fail Invalid {} }
+        report.push("{\"source\":${p.source},\"target\":${p.target},")
+        if track.translation { report.push("\"path\":\"translation\",\"translation_scale\":${p.translation_scale}}") }
+        else { report.push("\"path\":\"rotation\"}") }
+    }
+    report.push("]}")
+    Pinned { bytes:move baked,report }
+}
+
+/// Apply local motion relative to the source rest pose, expressed in the
+/// target parent's rest basis. Append the new clip, preserving the inputs.
+pub fn retarget_rig(source:[u8],target:[u8],data:[u8]) -> Pinned fails { GltfError } {
+    if data.len()>MAX_PIN_PLAN { fail GltfError { why:"Retarget plans accept up to 16 KiB of JSON." } }
+    let plan=transfer_plan(data) catch {
+        Unfit { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Expected one JSON retarget plan." }
+        std.json.Bad { .. } => fail GltfError { why:"Expected schema 1, clip, state, name and pairs of source and target IDs." }
+    }
+    transfer_bake(source,target,plan) catch {
+        Unfit { why } => fail GltfError { why }
+        GltfError { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Invalid node, transform or animation data in GLB." }
+        std.json.Bad { .. } => fail GltfError { why:"Missing or invalid GLB metadata." }
+    }
+}

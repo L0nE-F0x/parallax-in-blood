@@ -1,0 +1,250 @@
+namespace engine
+
+priv fn cable_same(a:Cable,b:Cable) -> bool fails { CableError } {
+    let first=[0u8;836]
+    let other=[0u8;836]
+    let n=cable_save(a,mut first)?
+    if n!=cable_save(b,mut other)? { return false }
+    for i in 0u64..n { if first[i]!=other[i] { return false } }
+    true
+}
+
+test "slack has no compressive push and an attached mass changes impulse response" {
+    let a=vec3(-1.0,3.0,0.0)
+    let b=vec3(1.0,3.0,0.0)
+    let s=CableSpec { segments:4,length_m:4.0,mass_kg:5.0,damping:0.0 }
+    let light=cable_start(s,a,b)?
+    let heavy=cable_start(s,a,b)?
+    let d=CableDrive { a:.Some(a),b:.Some(b),gravity:Vec3 {} }
+    let r=cable_step(mut light,d,[])?
+    assert r.tick==1 && r.span_m==2.0 && r.stretch_m==0.0 && r.excess_m==0.0
+    assert r.contacts==0 && r.link_checks==48 && r.sphere_checks==0
+    assert cable_node(light,5) is .None && cable_spec(light).segments==4
+    assert light.nodes[1].position.x== -0.5 && light.nodes[1].velocity.x==0.0
+    d.load=.Some(CableLoad { node:2,force_n:vec3(0.0,0.0,120.0) })
+    let _=cable_step(mut light,d,[])?
+    d.load=.Some(CableLoad { node:2,mass_kg:3.0,force_n:vec3(0.0,0.0,120.0) })
+    let _=cable_step(mut heavy,d,[])?
+    assert (light.nodes[2].velocity.z-1.0).abs()<1e-5
+    assert (heavy.nodes[2].velocity.z-0.25).abs()<1e-5
+}
+
+test "moving anchors release with momentum and reattach across an impossible span" {
+    let a=vec3(-1.0,3.0,0.0)
+    let b=vec3(1.0,3.0,0.0)
+    let c=cable_start(CableSpec { segments:4,length_m:4.0,damping:0.0 },a,b)?
+    let d=CableDrive { a:.Some(vec3(-1.01,3.0,0.0)),b:.Some(vec3(1.0,3.0,0.02)),gravity:Vec3 {} }
+    let _=cable_step(mut c,d,[])?
+    d.b=.None
+    let release=cable_step(mut c,d,[])?
+    assert release.released==1 && !c.nodes[4].pinned
+    assert (c.nodes[4].position.z-0.04).abs()<1e-6 && c.nodes[0].position.x== -1.01
+    d.a=.Some(a)
+    d.b=.Some(vec3(25.0,3.0,0.0))
+    let warp=cable_step(mut c,d,[])?
+    assert c.nodes[4].pinned && c.nodes[4].position.x==25.0 && c.nodes[0].position.x== -1.0
+    assert warp.excess_m==22.0 && warp.stretch_m>=5.49 && warp.speed_limited>=1
+    for _ in 0u64..120 {
+        let _=cable_step(mut c,d,[])?
+        for i in 0u64..=4 { assert vec3_len(c.nodes[i].velocity)<=100.001 }
+    }
+    assert (c.nodes[2].position.x-12.0).abs()<0.005
+    d.a=.None
+    d.b=.None
+    let loose=cable_step(mut c,d,[])?
+    assert loose.excess_m==0.0 && loose.released==2
+}
+
+test "collision at exact sphere centre uses a stable normal, and occupied pins stay pinned" {
+    let a=vec3(-1.0,0.0,0.0)
+    let b=vec3(1.0,0.0,0.0)
+    let c=cable_start(CableSpec { segments:2,length_m:4.0 },a,b)?
+    let sphere=Sphere { center:Vec3 {},radius:0.25 }
+    let d=CableDrive { a:.Some(a),b:.Some(b),gravity:Vec3 {} }
+    let r=cable_step(mut c,d,[sphere])?
+    let hit=r.deepest ?? { assert false; return }
+    assert r.contacts==3 && hit.node==1 && !hit.on_link && hit.collider==1 && hit.normal.y==1.0
+    assert r.sphere_checks==65 && r.penetration_m<1e-6
+    // Both neighbouring links touch the ball tangentially.
+    let reach=0.275f32/(1.0f32-0.275*0.275).sqrt()
+    // Stable projection order can leave one segment slightly clear.
+    assert c.nodes[1].position.y>=reach-1e-5 && c.nodes[1].position.y<reach+0.002
+    assert vec3_len(c.nodes[1].velocity)<1e-5
+    d.floor=.Some(0.1)
+    let blocked=cable_step(mut c,d,[sphere,Sphere { center:a,radius:0.15 }])?
+    assert blocked.contacts>=3 && blocked.penetration_m>0.17 && c.nodes[0].position.y==0.0
+    d.a=.None
+    let open=cable_step(mut c,d,[sphere,Sphere { center:a,radius:0.15 }])?
+    assert open.released==1 && c.nodes[0].position.y>=0.1749 && open.penetration_m>=0.124
+}
+
+test "a fast free particle cannot cross the far side of a small sphere in one tick" {
+    let a=vec3(-1.0,1.0,0.0)
+    let b=vec3(1.0,1.0,0.0)
+    let c=cable_start(CableSpec { segments:2,length_m:4.0,mass_kg:0.03,damping:0.0 },a,b)?
+    let d=CableDrive {
+        a:.Some(a),b:.Some(b),gravity:Vec3 {},
+        load:.Some(CableLoad { node:1,force_n:vec3(0.0,0.0,5000.0) })
+    }
+    let ball=Sphere { center:vec3(0.0,1.0,0.38),radius:0.04 }
+    for _ in 0u64..6 {
+        let report=cable_step(mut c,d,[ball])?
+        assert report.contacts==1 && report.speed_limited==1
+        assert (c.nodes[1].position.z-0.315).abs()<1e-5
+        assert c.nodes[1].velocity.z.abs()<1e-5
+    }
+}
+
+test "two spheres and a floor converge with repeated projections" {
+    let left=Sphere { center:vec3(-0.13,0.2,0.0),radius:0.14 }
+    let right=Sphere { center:vec3(0.13,0.2,0.0),radius:0.14 }
+    let a=vec3(-0.8,0.22,0.0)
+    let b=vec3(0.8,0.22,0.0)
+    let c=cable_start(CableSpec { segments:2,length_m:3.0,iterations:24 },a,b)?
+    let r=cable_step(mut c,CableDrive { a:.Some(a),b:.Some(b),floor:.Some(0.0) },[left,right])?
+    assert r.contacts==2 && r.penetration_m<1e-5 && c.nodes[1].position.y>0.30
+}
+
+test "invalid requests leave all cable bytes untouched, including late volume exits" {
+    let nan=std.f32.from_bits(0x7fc00000)
+    let a=vec3(-1.0,2.0,0.0)
+    let b=vec3(1.0,2.0,0.0)
+    for bad in [CableSpec { segments:1 },CableSpec { segments:33 },CableSpec { iterations:0 },
+                CableSpec { iterations:25 },CableSpec { length_m:nan },CableSpec { length_m:0.1 },
+                CableSpec { radius_m:0.5 },CableSpec { mass_kg:0.0 },CableSpec { damping: -1.0 }] {
+        assert (try cable_start(bad,a,b)) is .Err
+    }
+    assert (try cable_start(CableSpec {},vec3(nan,0.0,0.0),b)) is .Err
+    let c=cable_start(CableSpec {},a,b)?
+    let saved=cable_start(CableSpec {},a,b)?
+    for d in [CableDrive { a:.Some(vec3(nan,0.0,0.0)) }, CableDrive { floor:.Some(nan) },
+              CableDrive { gravity:vec3(0.0,0.0,101.0) }, CableDrive { load:.Some(CableLoad { node:13 }) },
+              CableDrive { load:.Some(CableLoad { node:2,mass_kg: -1.0 }) },
+              CableDrive { load:.Some(CableLoad { node:2,force_n:vec3(0.0,nan,0.0) }) },
+              CableDrive { b:.Some(b),load:.Some(CableLoad { node:12 }) }] {
+        assert (try cable_step(mut c,d,[])) is .Err
+        assert cable_same(c,saved)?
+    }
+    let s=Sphere { center:a,radius:0.25 }
+    assert (try cable_step(mut c,CableDrive {},[s;9])) is .Err
+    assert (try cable_step(mut c,CableDrive {},[Sphere { center:a,radius:0.0 }])) is .Err
+    assert (try cable_step(mut c,CableDrive { floor:.Some(4096.0) },[])) is .Err
+    assert cable_same(c,saved)?
+}
+
+test "a narrow obstacle between two particles still supports the middle of a link" {
+    let a=vec3(-1.0,0.5,0.0)
+    let b=vec3(1.0,0.5,0.0)
+    let rope=cable_start(CableSpec { segments:2,length_m:3.0 },a,b)?
+    let d=CableDrive { a:.Some(a),b:.Some(b),gravity:Vec3 {} }
+    let s=Sphere { center:vec3(-0.5,0.5,0.0),radius:0.04 }
+    let report=cable_step(mut rope,d,[s])?
+    let hit=report.deepest ?? { assert false; return }
+    assert hit.on_link && hit.node==0 && hit.collider==1 && hit.normal.y>0.99
+    assert report.penetration_m<0.00001 && rope.nodes[1].position.y>0.63
+    assert vec3_len(rope.nodes[1].velocity)<1e-5
+}
+
+test "snapshot sizes, truncation, invalid records and checksum failures" {
+    let a=vec3(-1.0,2.0,0.0)
+    let b=vec3(1.0,2.0,0.0)
+    let spec=CableSpec { segments:32,iterations:24 }
+    let c=cable_start(spec,a,b)?
+    let save=[0u8;837]
+    assert cable_save_size(c)==MAX_CABLE_SAVE
+    let n=cable_save(c,mut save)?
+    assert n==836 && cable_same(c,cable_restore(save[0..n])?)?
+    let small=[254u8;835]
+    assert (try cable_save(c,mut small)) is .Err
+    for value in small { assert value==254 }
+    for end in [0u64,1,40,115,116,835,837] { assert (try cable_restore(save[0..end])) is .Err }
+    let damaged=save
+    damaged[133]=damaged[133]^1
+    assert (try cable_restore(damaged[0..n])) is .Err
+    for (offset,word) in [(0u64,0u32),(4,2),(8,31),(16,4),(20,26),(24,0x7fc00000),
+                          (28,0),(32,0),(36,0x7f800000),(40,0x7fc00000),(52,120.0f32.to_bits())] {
+        let bad=save
+        cable_put(mut bad,offset,word)
+        let sum=cable_sum(bad,n-4)
+        cable_put(mut bad,n-4,sum)
+        assert (try cable_restore(bad[0..n])) is .Err
+    }
+    let minimal=cable_start(CableSpec { segments:2 },a,b)?
+    let used=cable_save(minimal,mut save)?
+    assert used==116 && cable_same(minimal,cable_restore(save[0..used])?)?
+}
+
+test "a loaded cable settles for one minute and resumes exactly during release" {
+    let a=vec3(-1.8,2.4,0.0)
+    let b=vec3(1.8,2.4,0.0)
+    let spec=CableSpec { length_m:4.0,iterations:20,damping:4.0 }
+    let c=cable_start(spec,a,b)?
+    let d=CableDrive { a:.Some(a),b:.Some(b),floor:.Some(0.0),load:.Some(CableLoad { node:6,mass_kg:0.8 }) }
+    let low=9.0f32
+    let high=0.0f32
+    for i in 0u64..7200 {
+        let r=cable_step(mut c,d,[])?
+        if i>=2400 {
+            low=std.num.min(low,c.nodes[6].position.y)
+            high=std.num.max(high,c.nodes[6].position.y)
+            assert r.stretch_m<0.003 && r.penetration_m==0.0 && r.excess_m==0.0
+        }
+    }
+    assert high-low<0.001 && low>1.4 && high<1.9
+    d.b=.None
+    for _ in 0u64..41 { let _=cable_step(mut c,d,[])? }
+    let save=[0u8;836]
+    let n=cable_save(c,mut save)?
+    let resumed=cable_restore(save[0..n])?
+    assert cable_tick(resumed)==7241 && !resumed.nodes[12].pinned
+    for tick in 0u64..480 {
+        if tick==198 { d.b=.Some(b) }
+        let _=cable_step(mut c,d,[])?
+        let _=cable_step(mut resumed,d,[])?
+        assert cable_same(c,resumed)?
+    }
+}
+
+test "more passes reduce average extension at a known linear cost" {
+    let a=vec3(-1.8,2.4,0.0)
+    let b=vec3(1.8,2.4,0.0)
+    let slow=cable_start(CableSpec { length_m:4.0,iterations:16 },a,b)?
+    let fast=cable_start(CableSpec { length_m:4.0,iterations:1 },a,b)?
+    let d=CableDrive { a:.Some(a),b:.Some(b),load:.Some(CableLoad { node:6,mass_kg:0.3 }) }
+    let coarse=0.0f32
+    let fine=0.0f32
+    for _ in 0u64..360 {
+        let p=cable_step(mut fast,d,[])?
+        let q=cable_step(mut slow,d,[])?
+        assert p.link_checks==12 && q.link_checks==192
+        coarse+=p.stretch_m
+        fine+=q.stretch_m
+    }
+    assert fine*5.0<coarse
+}
+
+test "maximum geometry and a saturated load respect the fixed work bound" {
+    let a=vec3(-3.0,1.0,0.0)
+    let b=vec3(3.0,1.0,0.0)
+    let spec=CableSpec { segments:32,iterations:24,length_m:7.0,mass_kg:0.01 }
+    let c=cable_start(spec,a,b)?
+    let d=CableDrive { a:.Some(a),b:.Some(b),floor:.Some(0.0) }
+    let spheres=[Sphere { center:Vec3 {},radius:0.33 };8]
+    for j in 0u64..8 { spheres[j].center.x=j.to_f32()*0.75-2.625 }
+    let max_speed=0.0f32
+    for t in 0u64..240 {
+        let thrust=if t%2==0 { 10000.0f32 } else { -10000.0f32 }
+        d.load=.Some(CableLoad { node:16,force_n:vec3(0.0,0.0,thrust) })
+        let r=cable_step(mut c,d,spheres)?
+        assert r.link_checks==768 && r.sphere_checks==13000 && r.speed_limited>=1
+        for node in c.nodes {
+            let speed=vec3_len(node.velocity)
+            assert speed<=100.001 && cable_inside(node.position,100.0)
+            max_speed=std.num.max(max_speed,speed)
+        }
+    }
+    assert max_speed>1.0
+    c.tick=4294967295
+    assert (try cable_step(mut c,d,spheres)) is .Err
+    assert cable_tick(c)==4294967295
+}

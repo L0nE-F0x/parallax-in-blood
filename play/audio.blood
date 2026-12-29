@@ -1,0 +1,28 @@
+namespace play
+
+// The gameplay event stream includes picture-only feedback, sound-file
+// instructions and built-in cues. Pushing repeats, at most five times a second.
+// A clock warning is requested by the host, outside the event queue.
+pub fn cue_requested(code:u32,tick:u32) -> bool {
+    code>=1 && code<=19 && (code!=EVENT_PUSH || tick%24==0)
+}
+
+pub fn clock_warning(settings:[i32;48],s:State) -> bool {
+    s.tick>0 && settings[17]>0 && settings[18]==0 && s.time_left>0 && s.time_left<=1200 && s.time_left%120==0
+}
+
+/// First output frame of the next mix block. Round up so the block can
+/// never sound an event before the simulated tick that requested it.
+pub fn mix_frame(tick:u32,rate:u32,block:u32) -> Option<u64> {
+    if block==0 || rate==0 || rate>384000 { return .None }
+    let width=block.to_u64()
+    let unit=width*120
+    .Some(((tick.to_u64()*rate.to_u64()+unit-1)/unit)*width)
+}
+
+/// The validated scene behind one packed level. Only hosts need the full
+/// camera and audio settings. Text is not carried by the simulation file.
+pub fn payload_scene(payload:[u8]) -> Option<Doc> {
+    let pair=unpack(payload) ?? return .None
+    .Some(move pair.0)
+}

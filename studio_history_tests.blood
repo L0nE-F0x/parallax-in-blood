@@ -1,0 +1,495 @@
+namespace parallax
+
+test "Saved history uses snapshot tokens across changing positions, never an index or a path" {
+    let a="1798506164896929871-da39805f3f1c.pxs"
+    let b="1798506164896929872-00abcdef0011.pxs"
+    let c="1798506164896929873-dead334499ab.pxs"
+    assert history_token(a) && history_token(b) && history_token(c)
+    let mark=history_mark("levels/crystal-cave.pxs")
+    assert mark=="81f0ada3"
+    let tagged="1798506164896929871-da39805f3f1c-81f0ada3.pxs"
+    assert history_for(tagged,mark,true) && history_for(tagged,mark,false)
+    assert history_for("1798506164896929871-da39805f3f1c-81f0ada3.pxw",mark,true)
+    assert !history_for("1798506164896929871-da39805f3f1c.pxw",mark,true)
+    assert history_for("1798506164896929871-da39805f3f1c.pxw",mark,false)
+    assert !history_for(tagged,history_mark("scene.pxs"),true)
+    assert !history_for(a,mark,true) && history_for(a,mark,false)
+    assert !history_for("1798506164896929871-DA39805f3f1c-81f0ada3.pxs",mark,true)
+    assert !history_token("../$a") && !history_token("1798506164896929872-00abcdef0011.pxw")
+    assert !history_token("1798506164896929872-00abcdef0011-d06ef23a.pxs")
+    assert !history_token("1798506164896929872-00abcde/0011.pxs")
+    assert history_pick([],"",HISTORY_OPEN) is .None
+    assert history_pick([a.clone(),b.clone()],"",HISTORY_OPEN)==.Some(1u64)
+    assert history_pick([a.clone(),b.clone(),c.clone()],b,HISTORY_REFRESH)==.Some(1u64)
+    assert history_pick([b.clone(),c.clone()],b,HISTORY_REFRESH)==.Some(0u64)
+    assert history_pick([a.clone(),c.clone()],b,HISTORY_REFRESH) is .None
+    assert history_pick([a.clone(),b.clone(),c.clone()],b,HISTORY_EARLIER)==.Some(0u64)
+    assert history_pick([a.clone(),b.clone(),c.clone()],b,HISTORY_LATER)==.Some(2u64)
+}
+
+test "Saved history compares named placements by stable ID and refuses a broken scene" {
+    let a="$NODE_HEADER$NODE_BODY"
+    let b="${NODE_HEADER}12 6 2 0 1 3 East~wall Town/North~End\n8 4 1 0 0 4 Hub Town\n-3 9 3 345 2 5 Mast Town/North~End/Roof\n"
+    let log=history_compare(a,b,"scene.pxs") ?? { assert false; return }
+    assert log.rows.len()==2 && log.rows[0].id==3 && log.rows[1].removed_id==1
+    assert log.rows[0].detail=="Name   West wall  to  East wall" && log.rows[1].id==0
+    let same=history_compare(b,b,"scene.pxs") ?? { assert false; return }
+    assert same.rows.is_empty() && !same.overflow
+    // A square-only edit must survive a second Compare play. Only the
+    // previous comparison rows use number zero.
+    assert history_square(mut same,-2,1,"${SQUARE_ONE}$SQUARE_OAK","")
+    let h=HistoryView { changes:move same }
+    let job=HistoryPlay { seed:1,run:play.Consequences {},steps:[] }
+    for _ in 0u64..2 {
+        comparison_finish(mut h,job)
+        assert h.changes.rows.len()==2 && h.changes.rows[1].removed_id==1000001
+    }
+    assert history_compare(a,"PARALLAX 6\n","scene.pxs") is .None
+    assert history_compare("PARALLAX 3\n",a,"scene.pxs") is .None
+}
+
+test "Saved history follows the rule ID and both trigger placements across moves" {
+    let j=game_fixture()
+    assert game_rule_begin(mut j,3) && game_rule_begin(mut j,6)
+    assert game_rule(mut j,0,0,2) && game_rule(mut j,0,1,1) && game_rule(mut j,0,4,2)
+    let old=encode_game_scene(j.editor.scene,j.settings)
+    assert game_rule_move(mut j,0,1) && game_rule(mut j,1,1,3)
+    let saved=encode_game_scene(j.editor.scene,j.settings)
+    let log=history_compare(old,saved,"scene.pxs") ?? { assert false; return }
+    assert log.rows.len()==3 && log.rows[0].rule_id==2 && log.rows[0].field=="index"
+    let changed=log.rows[1]
+    assert changed.id==2 && changed.rule_id==1 && changed.field=="subject"
+    assert changed.title=="Rule R1   Show #2" && changed.detail=="Collected   #1  to  #3"
+    assert changed.before==1 && changed.after==3
+    for id in [1i32,2,3] { assert history_rows(log,id).rows.len()==2 }
+    assert game_rule_remove(mut j,1)
+    let latest=history_compare(saved,encode_game_scene(j.editor.scene,j.settings),"scene.pxs") ?? { assert false; return }
+    assert latest.rows.len()==1 && latest.rows[0].rule_id==1 && latest.rows[0].field=="removed"
+}
+
+test "Saved history shows thresholds and avoids mistaking phase numbers for placements" {
+    let j=game_fixture()
+    assert game_component(mut j,1,play.PLAYER)
+    assert game_rule_begin(mut j,6) && game_rule(mut j,0,0,8) && game_rule(mut j,0,2,3)
+    assert game_rule_begin(mut j,6) && game_rule(mut j,1,0,play.ON_PHASE) && game_rule(mut j,1,1,2)
+    let old=encode_game_scene(j.editor.scene,j.settings)
+    assert game_rule(mut j,0,2,2) && game_rule(mut j,1,2,15)
+    let log=history_compare(old,encode_game_scene(j.editor.scene,j.settings),"scene.pxs") ?? { assert false; return }
+    assert log.rows.len()==2 && log.rows[0].detail=="Health Player <=   3  to  2"
+    assert history_rows(log,1).rows.len()==1 && history_rows(log,2).rows.is_empty()
+    assert log.rows[1].detail=="Phase 2 >=   0 s  to  1.5 s" && log.rows[1].id==0
+}
+
+test "Saved history has independent paging, no stale Frame and fits the smallest dock" {
+    let d=Docks {}
+    dock_load(mut d,b"PANELS 1\n206 438 188\n")
+    dock_layout(mut d,1280.0,760.0,0,0)
+    let p=Painting {}
+    let lines=[0u8;1536]
+    let meta:[i32;20]=[0,80,1,1,1,45,0,38,1,2,0,0,1,2,HISTORY_READY,2,5,1,45,0]
+    dock_changes(d,meta,lines,1,1,mut p)
+    assert p.count>0 && p.list[0].action==HISTORY_LEAVE
+    assert p.list[0].y>=d.shelf.y
+    let frames=0i32
+    for i in 0u64..p.count.to_u64() {
+        let w=p.list[i]
+        if w.action>=CHANGE_FIND && w.action<CHANGE_FIND+3 { frames+=1 }
+        assert w.y+w.h<=d.shelf.y+d.shelf.h && w.x>=d.shelf.x && w.x+w.w<=d.shelf.x+d.shelf.w
+    }
+    assert frames==2 && p.list[p.count.to_u64()-1].action==CHANGE_OLDER
+    meta[14]=HISTORY_STALE
+    dock_changes(d,meta,lines,1,1,mut p)
+    assert p.count==3 && p.list[2].action==HISTORY_REFRESH
+}
+
+test "Saved history keeps an explicit filter through rename, multiple and empty selection" {
+    let h=HistoryView {}
+    let s=Layout { count:2 }
+    s.items[0].id=56
+    s.items[1].id=10
+    s.none=false
+    change_add(mut h.changes,56,"#56   Dunes","Name   Bridge  to  Dunes")
+    change_add(mut h.changes,0,"#60","Removed")
+    h.changes.rows[1].removed_id=60
+    assert history_select(mut h,s,true,false)
+    assert h.only==56 && h.filtered.rows.len()==1 && h.filtered.rows[0].id==56
+    s.active[1]=true
+    assert history_select(mut h,s,false,false) && h.only==56 && h.selected==0
+    s.none=true
+    assert !history_select(mut h,s,false,false) && h.only==56
+    s.none=false
+    s.selected=1
+    assert history_select(mut h,s,false,false) && h.only==10 && h.filtered.rows.is_empty()
+    assert history_select(mut h,s,true,false) && h.only==0
+    let removed=history_rows(h.changes,60)
+    assert removed.rows.len()==1 && removed.rows[0].id==0 && removed.rows[0].removed_id==60
+}
+
+test "History of model bindings finds current saved users and keeps paths private" {
+    let token="1798506164896929872-00abcdef0011.json"
+    assert history_for(token,"",true) && history_for(token,"",false)
+    assert !history_for("../$token","",false)
+    assert !history_for("1798506164896929872-00abcdef0011-01234567.json","01234567",true)
+    let raw="$NODE_HEADER$NODE_BODY"
+    let next=GAME_PROJECT.replace("models/a.glb","private/sub/a.glb")
+    let log=history_bindings(GAME_PROJECT,next,raw,0) ?? { assert false; return }
+    assert log.rows.len()==3 && log.rows[0].id==0 && log.rows[0].field=="reference"
+    assert log.rows[0].binding=="model:0" && !log.rows[0].detail.contains("private")
+    assert log.rows[0].prior!=log.rows[0].saved
+    assert log.rows[1].id==4 && log.rows[2].id==1
+    assert history_rows(log,1).rows.len()==1 && history_rows(log,5).rows.is_empty()
+    assert history_bindings(GAME_PROJECT,next,raw,1) is .None
+    assert history_bindings(next.replace("private",".."),GAME_PROJECT,raw,0) is .None
+    assert history_bindings("{",next,raw,0) is .None
+    let appended=with_field(next,"asset4","samples/lamp.glb") ?? { assert false; return }
+    let plus=history_bindings(next,appended,raw,0) ?? { assert false; return }
+    assert plus.rows.len()==1 && plus.rows[0].binding=="model:4" && plus.rows[0].prior==""
+}
+
+test "History of level bindings tracks identity through rename and reorder" {
+    let raw="$NODE_HEADER$NODE_BODY"
+    let a=LevelRef { scene:"scene.pxs",name:"Home" }
+    let b=LevelRef { scene:"levels/cave.pxs",name:"Away" }
+    let one=manifest_levels(GAME_PROJECT,[a.clone(),b.clone()]) ?? { assert false; return }
+    let two=manifest_levels(GAME_PROJECT,[b.clone(),LevelRef { scene:"scene.pxs",name:"Pier" }]) ?? { assert false; return }
+    let log=history_bindings(one,two,raw,1) ?? { assert false; return }
+    assert log.file=="scene.pxs" && log.rows.len()==3 && log.rows[0].binding=="level:${history_mark(a.scene)}"
+    assert log.rows[1].prior=="Home" && log.rows[1].saved=="Pier"
+    assert log.rows[2].binding=="level:${history_mark(b.scene)}"
+}
+
+test "History of sound bindings links cues and rules to the relevant object" {
+    let a=SoundList {}
+    a.rows.push(SoundRow { id:6,name:"Hit",kind:EFFECT,volume:70,file:"sounds/hit_1234567890abcdef.wav" })
+    a.cues[3]=6
+    let old=manifest_sounds(GAME_PROJECT,a) ?? { assert false; return }
+    a.rows[0].volume=50
+    a.cues[1]=6
+    let now=manifest_sounds(GAME_PROJECT,a) ?? { assert false; return }
+    let j=game_fixture()
+    assert game_rule_begin(mut j,play.PLAY_SOUND) && game_rule(mut j,0,4,2) && game_rule(mut j,0,5,6)
+    let log=history_bindings(old,now,encode_game_scene(j.editor.scene,j.settings),0) ?? { assert false; return }
+    assert log.rows.len()==5
+    assert log.rows[0].binding=="sound:6" && log.rows[0].prior=="70%" && log.rows[0].saved=="50%"
+    assert log.rows[1].field=="uses_cue" && log.rows[2].field=="uses_cue"
+    assert log.rows[3].rule_id==1 && log.rows[3].binding=="sound:6" && log.rows[3].id==2
+    assert log.rows[4].binding=="cue:dash" && log.rows[4].saved=="Sound 6"
+    assert history_rows(log,2).rows.len()==1 && history_rows(log,6).rows.is_empty()
+}
+
+test "Studio snapshots stay readable after reorder and failed or repeated saves" {
+    provide { std.sys.Host,std.os.Libc } {
+        let root="bin/snapshots-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let original=p.original.clone()
+        let made= -1i32
+        assert level_add(mut p,j,0,mut made).is_empty() && p.levels.len()==2
+        assert studio_save(mut p,j)
+        let folder=std.path.join(p.root,HISTORY_DIR)
+        assert !std.sys.Fs.exists(folder)?
+        assert project_select(mut j,2) && project_transform(mut j,0,7)
+        assert studio_save(mut p,j)
+        let names=std.sys.Fs.list(folder)?
+        assert names.len()==1 && history_for(names[0].name,history_mark("scene.pxs"),true)
+        let recorded=std.path.join(folder,names[0].name)
+        assert std.sys.Fs.read_text(recorded)?==original
+        let saved=p.original.clone()
+        assert studio_save(mut p,j) && std.sys.Fs.list(folder)?.len()==1
+        assert level_move(mut p,0,1).is_empty() && p.at==1
+        assert project_select(mut j,2) && project_transform(mut j,0,8)
+        std.sys.Fs.write_atomic(std.path.join(p.root,p.scene),original)?
+        assert !studio_save(mut p,j)
+        assert project_dirty(p,j) && p.original==saved && std.sys.Fs.list(folder)?.len()==1
+        assert std.sys.Fs.read_text(recorded)?==original
+    }
+}
+
+test "Studio snapshots pin replaced model bytes and preserve their neighbors" {
+    provide { std.sys.Host,std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        let root="bin/guards-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let model=std.path.join(p.root,p.second)
+        std.sys.Fs.create_dir("$root/models")?
+        assert history_begin(p,false,1) is .None
+        std.sys.Fs.symlink("../parallax.json",model)?
+        assert history_begin(p,false,1) is .None
+        std.sys.Fs.remove(model)?
+        let payload="test".repeat(16385)
+        std.sys.Fs.write_atomic(model,payload)?
+        let .Some(ticket)=history_begin(p,false,1) else { assert false; return }
+        let stamp=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(p.manifest)))
+        let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(payload)))
+        let expected="PARALLAX MODELS 1 $stamp\n1 $hash\n"
+        assert std.sys.Fs.read_text(ticket.path)?==p.manifest
+        assert std.sys.Fs.read_text(ticket.refs)?==expected
+        assert !history_write(ticket.refs,"other") && std.sys.Fs.read_text(ticket.refs)?==expected
+        let folder=std.path.join(p.root,HISTORY_DIR)
+        let found=history_names(folder,"",false,0) ?? { assert false; return }
+        assert found.len()==1 && std.sys.Fs.list(folder)?.len()==2
+        history_finish(ticket,p.manifest)
+        assert std.sys.Fs.list(folder)?.is_empty()
+    }
+}
+
+test "Using a snapshot is one draft edit and reserves both ID ranges through undo redo and recovery" {
+    provide { std.sys.Host } {
+        let root="bin/use-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let before=p.original.clone()
+        assert project_select(mut j,2) && command(mut j,'n') && game_rule_begin(mut j,6)
+        assert project_save(mut p,j) && project_reload(mut p,mut j)
+        let after=p.original.clone()
+        assert j.editor.scene.count==4 && j.editor.scene.next_id==5 && next_rule(j.editor.scene.game)==2
+        assert project_select(mut j,1)
+        let draft=Draft {}
+        assert history_stage(p,mut j,mut draft,before).is_empty()
+        assert project_dirty(p,j) && j.editor.undo.len()==1 && selected_id(j)==2
+        assert j.editor.scene.count==3 && j.editor.scene.game.rules.is_empty()
+        assert j.editor.scene.next_id==5 && j.editor.scene.game.next_rule_id==2
+        let path=std.path.join(p.root,p.scene)
+        assert std.sys.Fs.read_text(path)?==after
+        assert std.sys.Fs.read_text(std.path.join(p.root,draft_name(p)))?==draft.owned
+        assert command(mut j,'z') && !project_dirty(p,j) && j.editor.scene.count==4
+        assert command(mut j,142) && project_dirty(p,j) && j.editor.scene.count==3
+        assert j.editor.scene.next_id==5 && j.editor.scene.game.next_rule_id==2
+        assert project_reload(mut p,mut j)
+        let recovering=Draft {}
+        assert draft_restore(mut recovering,p,mut j)
+        assert j.editor.scene.count==3 && j.editor.scene.game.rules.is_empty()
+        assert project_select(mut j,1) && command(mut j,'n') && selected_id(j)==5
+        assert game_rule_begin(mut j,6) && rule_id(j.editor.scene.game,0)==2
+        assert std.sys.Fs.read_text(path)?==after
+    }
+}
+
+test "Using a snapshot protects foreign drafts locks missing slots worlds dirty work and external saves" {
+    provide { std.sys.Host } {
+        let root="bin/refuse-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let before=p.original.clone()
+        let older=before.replace("3 0 1 0 0 3","6 0 1 0 0 3")
+        let draft=Draft {}
+        assert !history_stage(p,mut j,mut draft,before).is_empty()
+        assert !history_stage(p,mut j,mut draft,"PARALLAX 3\n").is_empty()
+        assert !history_stage(p,mut j,mut draft,older.replace("6 0 1 0 0 3","6 0 1 0 5 3")).is_empty()
+        let name=std.path.join(p.root,draft_name(p))
+        std.sys.Fs.write_atomic(name,"other editor")?
+        assert !history_stage(p,mut j,mut draft,older).is_empty()
+        assert std.sys.Fs.read_text(name)?=="other editor" && draft.owned.is_empty()
+        std.sys.Fs.remove(name)?
+        j.editor.locked=[3]
+        assert !history_stage(p,mut j,mut draft,older).is_empty()
+        j.editor.locked=[]
+        j.editor.hidden=[3]
+        assert !history_stage(p,mut j,mut draft,older).is_empty()
+        j.editor.hidden=[]
+        let world=std.path.join(p.root,world_folder(p.scene))
+        std.sys.Fs.create_dir(world)?
+        assert !history_stage(p,mut j,mut draft,older).is_empty()
+        std.sys.Fs.remove_tree(world)?
+        assert j.editor.undo.is_empty() && !project_dirty(p,j) && !std.sys.Fs.exists(name)?
+        assert project_select(mut j,2) && project_transform(mut j,0,5)
+        assert !history_stage(p,mut j,mut draft,older).is_empty() && j.editor.undo.len()==1
+        assert command(mut j,'z') && !project_dirty(p,j)
+        let file=std.path.join(p.root,p.scene)
+        std.sys.Fs.write_atomic(file,older)?
+        assert !history_stage(p,mut j,mut draft,older).is_empty() && !std.sys.Fs.exists(name)?
+        std.sys.Fs.write_atomic(file,before)?
+        assert history_stage(p,mut j,mut draft,older).is_empty()
+        let other=before.replace(" Hero "," Captain ")
+        std.sys.Fs.write_atomic(file,other)?
+        assert !project_save(mut p,j) && std.sys.Fs.read_text(file)?==other && std.sys.Fs.read_text(name)?==draft.owned
+        assert project_combine(mut p,mut j,mut draft).is_empty() && project_dirty(p,j)
+        assert j.editor.scene.items[2].x==6 && node_name(j.editor.scene.items[0])=="Captain"
+        assert command(mut j,'z') && !project_dirty(p,j) && node_name(j.editor.scene.items[0])=="Captain"
+    }
+}
+
+test "Saved history limits draft activation to clean whole scenes" {
+    let d=Docks {}
+    let p=Painting {}
+    let lines=[0u8;1536]
+    for width in [1280.0f32,1920.0f32] {
+        dock_layout(mut d,width,760.0,0,0)
+        let meta:[i32;20]=[0,1,1,0,0,45,0,0,0,0,0,0,0,0,HISTORY_READY,2048,2048,0,45,0]
+        for i in 0i32..7 {
+            meta[17]=if i>=1 && i<=3 { i } else { 0i32 }
+            meta[19]=if i==4 { 45i32 } else { 0i32 }
+            meta[1]=if i==5 { 0i32 } else { 1i32 }
+            dock_changes(d,meta,lines,if i==6 { 0i32 } else { 1i32 },1,mut p)
+            let count=0i32
+            for k in 0u64..p.count.to_u64() {
+                let w=p.list[k]
+                if w.action==HISTORY_USE {
+                    count+=1
+                    let next=if d.shelf.w<940.0 { 292.0f32 } else { 412.0f32 }
+                    assert w.x>=d.shelf.x && w.x+w.w<=d.shelf.x+next && w.y+w.h<=d.shelf.y+78.0
+                }
+            }
+            assert count==(if i==0 { 1i32 } else { 0i32 })
+        }
+    }
+}
+
+test "campaign scenery budgets include both resident worlds and all input bytes" {
+    let land:Vec<HistoryLand> = []
+    for _ in 0u64..3 {
+        let stage=HistoryLand { bytes:100,index_bytes:200 }
+        stage.index.push(regions.World { regions:256,placements:16384 })
+        land.push(move stage)
+    }
+    // Two complete routes fit separately and both sides of level 2 fit
+    // at once. Keeping all three collision sets would exceed the cap.
+    assert !history_budget(land)
+    assert history_overlay_budget(land,1)
+    land[1].index[0].regions=257
+    assert !history_overlay_budget(land,1)
+    land[1].index[0].regions=256
+    land[0].index[0].placements=16385
+    assert !history_overlay_budget(land,1)
+    land[0].index[0].placements=16384
+    land[2].bytes=COMPARE_INPUT-199
+    assert !history_overlay_budget(land,1)
+    land[2].bytes=COMPARE_INPUT-200
+    assert history_overlay_budget(land,1)
+    land[2].index_bytes=COMPARE_INDICES-399
+    assert !history_overlay_budget(land,1)
+}
+
+test "streamed history binds the original index and compares one verified set of solids" {
+    provide { std.sys.Host,std.os.Libc } {
+        let root="bin/compare-land-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let folder=std.path.join(p.root,world_folder(p.scene))
+        let text="PARALLAX SQUARE 1\n1 0 0\n11 0 0 0 0 300 0 0 0 1 - -\n"
+        let line="0 0 1 0 -72 0 -72 72 8 72 ${text.len()} ${std.enc.hex_32(std.crypto.sha256(text))} 0\n"
+        let index="PARALLAX REGIONS 2\n128 1 1 0 1 0 100\n3000 2000 256 256 -1 -1 0\n$line"
+        let binding="${std.enc.hex_32(std.crypto.sha256(index))}\n"
+        std.sys.Fs.create_dir(folder)?
+        std.sys.Fs.write_atomic("$folder/index.pxr",index)?
+        std.sys.Fs.write_atomic("$folder/0_0.pxs",text)?
+        let .Some(ticket)=history_keep(p,true) else { assert false; return }
+        assert ticket.refs=="${ticket.path}.world" && std.sys.Fs.read_text(ticket.refs)?==binding
+        assert std.sys.Fs.read_text(ticket.path)?==p.original
+        assert history_land(folder,"") is .Err && history_land("",binding) is .Err
+        assert history_land(folder,"${"0".repeat(64)}\n") is .Err
+        let .Ok(world)=history_land(folder,binding) else { assert false; return }
+        let after=p.original.replace("3 3 0 0\n","3 3 1 0\n")
+        after.push("1 0 0 39 11 2080 0\n")
+        let plan="{\"steps\":[{\"ticks\":180,\"z\":-100}]}"
+        let extents=[3000i32,2000,3000,2000,3000,2000,3000,2000]
+        let .Some(pair)=comparison(p.original,after,extents,plan,[move world]) else { assert false; return }
+        assert history_prepare_all(mut pair.terrain,0)==0
+        assert history_prepare_all(mut pair.terrain,1)==1
+        assert pair.terrain[0].blocks==1 && squares_current(folder,pair.terrain[0].stamps)
+        assert comparison_advance(mut pair,200)==1
+        assert pair.run.first_action is .Some && pair.run.earlier.score==0 && pair.run.saved.score==10
+        // Charge work across levels. The first level removes the wall on
+        // both sides, but only the saved route changes the carried ability.
+        // The same wall ID in level two must be solid again on both sides.
+        let .Ok(first)=history_land(folder,binding) else { assert false; return }
+        let .Ok(second)=history_land(folder,binding) else { assert false; return }
+        let upgrade=after.replace("3 3 1 0\n","3 3 2 0\n")
+        upgrade.push("1 0 0 18 0 75 0\n")
+        let path="{\"levels\":[$plan,$plan]}"
+        let bounds:Vec<i32> = [n for n in extents]
+        let .Some(route)=compare_levels(after,[upgrade,p.original.clone()],0,bounds,path,[move first,move second]) else { assert false; return }
+        assert comparison_progress(route)==[1,2,COMPARE_PREPARE,0,2]
+        assert history_prepare_all(mut route.terrain,1)==0 && route.terrain[0].next==1 && route.terrain[1].next==0
+        assert comparison_progress(route)==[1,2,COMPARE_PREPARE,1,2]
+        assert history_prepare_all(mut route.terrain,1)==1
+        assert comparison_advance(mut route,32)==0
+        assert comparison_progress(route)==[1,2,COMPARE_PLAY,32,180]
+        assert comparison_advance(mut route,400)==1 && route.results.len()==2
+        assert comparison_progress(route)==[2,2,COMPARE_PLAY,180,180]
+        assert comparison_json(route).contains("\"dash_speed\":75")
+        assert route.run.earlier.score==0 && route.run.saved.score==0
+        let .Ok(large)=history_land(folder,binding) else { assert false; return }
+        assert history_prepare(mut large,1,0)== -4 && !large.solids.has(0)
+        route.terrain[1].index[0].placements=COMPARE_PLACEMENTS
+        assert !history_budget(route.terrain)
+        let history=HistoryView { recording:"new",play_revision:"next" }
+        change_add(mut history.changes,0,"Earlier","Prior result")
+        route.previous_recording="old"
+        route.previous_revision="saved"
+        history.playback.push(move route)
+        assert comparison_cancel(mut history) && !comparison_cancel(mut history)
+        assert history.playback.is_empty() && history.recording=="old" && history.play_revision=="saved"
+        assert history.changes.rows.len()==1 && history.changes.rows[0].detail=="Prior result"
+        let .Ok(unknown)=history_land(folder,binding) else { assert false; return }
+        unknown.targets.push((0,55))
+        assert history_prepare(mut unknown,1,COMPARE_BLOCKS)== -3
+        let .Ok(broken)=history_land(folder,binding) else { assert false; return }
+        std.sys.Fs.write_atomic("$folder/0_0.pxs",text.replace("11 ","12 "))?
+        assert !squares_current(folder,pair.terrain[0].stamps)
+        assert history_prepare(mut broken,1,COMPARE_BLOCKS)== -2 && broken.next==0
+        history_finish(ticket,p.original)
+        assert !std.sys.Fs.exists(ticket.path)? && !std.sys.Fs.exists(ticket.refs)?
+    }
+}
+
+test "streamed history parses only explicit world arguments for existing levels" {
+    let words:Vec<str> = ["--compare-play","old","now","payload","input","2","first","last"]
+    assert history_folders(words,2)==.Some(["",""])
+    words.push("--world")
+    assert history_folders(words,2).is_none()
+    words.push("2=second=a")
+    assert history_folders(words,2)==.Some(["","second=a"])
+    words.push("--world")
+    words.push("1=first")
+    assert history_folders(words,2)==.Some(["first","second=a"])
+    for invalid in ["2=duplicate","0=grid","3=unknown","18446744073709551616=overflow","1=","bad"] {
+        words[11]=invalid.clone()
+        assert history_folders(words,2).is_none()
+    }
+    assert history_folders(["--compare-play","old","now","payload","input","--world","name=two"],1)==.Some(["name=two"])
+}
+
+test "history progress has an explicit cancel action and fits a compact dock" {
+    let d=Docks {}
+    dock_load(mut d,b"PANELS 1\n206 438 188\n")
+    dock_layout(mut d,1280.0,760.0,0,0)
+    let p=Painting {}
+    let lines=[0u8;1536]
+    let meta=[0i32;20]
+    meta[14]=HISTORY_COMPARING
+    meta[15]=1
+    meta[16]=2
+    meta[17]=COMPARE_PREPARE
+    meta[18]=125
+    meta[19]=500
+    dock_changes(d,meta,lines,1,0,mut p)
+    assert p.count==6 && p.list[0].action==HISTORY_LEAVE && p.list[3].action==HISTORY_CANCEL
+    assert widget_text(p.list[2].text)=="125 of 500 squares verified"
+    assert p.list[4].w==4.0f32*p.list[5].w
+    for i in 0u64..p.count.to_u64() {
+        let w=p.list[i]
+        assert w.action!=HISTORY_PLAY && w.action!=HISTORY_USE
+        assert w.y>=d.shelf.y && w.y+w.h<=d.shelf.y+d.shelf.h
+        assert w.x>=d.shelf.x && w.x+w.w<=d.shelf.x+d.shelf.w
+    }
+    meta[15]=2
+    meta[17]=COMPARE_PLAY
+    meta[18]=36000
+    meta[19]=72000
+    dock_changes(d,meta,lines,1,0,mut p)
+    assert p.count==6 && p.list[4].w==2.0f32*p.list[5].w
+    assert widget_text(p.list[1].text)=="Comparing level 2 of 2"
+    assert widget_text(p.list[2].text)=="Tick 36000 of 72000 planned"
+    dock_changes(d,meta,lines,0,0,mut p)
+    assert p.list[3].action==0 && p.list[0].action==0
+    meta[18]=72001
+    dock_changes(d,meta,lines,1,0,mut p)
+    assert p.count==1
+}

@@ -1,0 +1,40 @@
+namespace character
+
+// Private protocol with tools/gltf_source.py. Only read fixed filenames in
+// the private job directory, never filenames supplied by the document.
+priv fn gather_input() -> Vec<u8> needs { std.sys.Fs } fails { assets.GltfError } {
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("scene.gltf",8388608) ?? fail assets.GltfError { why:"Missing or large .gltf file." }
+    let doc=std.json.Value.parse_bytes(raw.view_of()) ?? fail assets.GltfError { why:"Check the JSON in the .gltf file." }
+    let buffers:Vec<Vec<u8>> = []
+    let pictures:Vec<Vec<u8>> = []
+    let room=33554432u64
+    for key in ["buffers","images"] {
+        let list=doc.get_view(key) ?? continue
+        if !list.is_array() || list.len()>64 { fail assets.GltfError { why:"Expected up to 64 $key." } }
+        for i in 0u64..list.len() {
+            let row=list.at_view(i) ?? fail assets.GltfError { why:"Missing $key entry." }
+            if key=="images" && row.get_view("uri") is .None {
+                pictures.push([])
+                continue
+            }
+            let b=std.sys.Fs.read_regular_bounded_nofollow("$key-$i",room) ?? fail assets.GltfError { why:"Missing or oversized file for $key entry $i." }
+            room-=b.len()
+            if key=="images" { pictures.push(std.bytes.Bytes.into_vec(move b)) }
+            else { buffers.push(std.bytes.Bytes.into_vec(move b)) }
+        }
+    }
+    assets.gather_gltf(doc,buffers,pictures)?
+}
+
+priv fn gather_files() -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let data=gather_input() catch {
+        assets.GltfError { why } => {
+            std.sys.Stdio.write_out("${json_text(why)}\n") ?? return 1
+            return 1
+        }
+    }
+    let fd=std.sys.Fs.open("scene.glb",.CreateNew) ?? return 1
+    let ok=(try std.sys.Fs.write_all(fd,data.view_of())) is .Ok
+    std.sys.Fs.close(move fd) ?? return 1
+    if ok { 0u8 } else { 1u8 }
+}

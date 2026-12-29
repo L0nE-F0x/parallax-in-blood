@@ -1,0 +1,117 @@
+namespace guest
+
+// Parallax guest ABI v1. This file is added by the SDK in a private build.
+// All exported structures use the C layout, with little-endian Wasm scalars.
+// Game lives at the end of State. Only the module can inspect its fields.
+priv const DT: f64 = 1.0 / 120.0
+priv const WON: u32 = 1
+priv const LOST: u32 = 2
+
+@repr(C) @derive(Copy)
+pub struct Object {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    yaw: f64 = 0.0
+    scale: f64 = 1.0
+    id: u32 = 0
+    kind: u32 = 0
+    flags: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Event {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    id: u32 = 0
+    code: u32 = 0
+}
+
+@repr(C)
+pub struct State {
+    tick: u32 = 0
+    status: u32 = 0
+    health: u32 = 0
+    score: u32 = 0
+    collected: u32 = 0
+    total: u32 = 0
+    phase: u32 = 0
+    count: u32 = 0
+    event_count: u32 = 0
+    seed: u32 = 0
+    last_dash: u32 = 0
+    last_action: u32 = 0
+    cooldown: f64 = 0.0
+    dash: f64 = 0.0
+    invulnerable: f64 = 0.0
+    objects: [Object; 128] = [Object {}; 128]
+    events: [Event; 32] = [Event {}; 32]
+    game: Game = Game {}
+}
+
+@derive(Copy)
+pub struct Controls {
+    x: f64
+    z: f64
+    dash: bool
+    action: bool
+    dash_pressed: bool
+    action_pressed: bool
+}
+
+priv fn emit(mut s: State, code: u32, obj: Object) {
+    if s.event_count >= 32 { return }
+    s.events[s.event_count.to_u64()] = Event { x: obj.x, y: obj.y, z: obj.z, id: obj.id, code }
+    s.event_count += 1
+}
+
+@export("px_abi")
+pub fn layout(which: u32) -> u32 {
+    let n = match which {
+        0 => 1u64
+        1 => std.mem.size_of<State>()
+        2 => std.mem.size_of<Object>()
+        3 => std.mem.size_of<Event>()
+        4 => std.mem.align_of<State>()
+        _ => 0u64
+    }
+    n.to_u32()
+}
+
+priv fn valid(scene: [Object]) -> bool {
+    if scene.len() > 128 { return false }
+    for i in 0u64..scene.len() {
+        let p = scene[i]
+        if p.id == 0 || p.kind == 0 || p.kind > 255 || p.flags != 0 ||
+            !(p.x.abs() <= 100000.0 && p.y.abs() <= 100000.0 && p.z.abs() <= 100000.0 &&
+              p.yaw.abs() <= 100000.0 && p.scale > 0.0 && p.scale <= 10000.0) { return false }
+        for j in 0u64..i {
+            if p.id == scene[j].id { return false }
+        }
+    }
+    true
+}
+
+@export("px_start")
+pub fn start(mut s: State, scene: [Object], seed: u32) -> u32 {
+    if !valid(scene) { return 0 }
+    s = State { seed, count: scene.len().to_u32() }
+    for i in 0u64..scene.len() { s.objects[i] = scene[i] }
+    if begin(mut s) { 1u32 } else { 0u32 }
+}
+
+@export("px_tick")
+pub fn step(mut s: State, x: f64, z: f64, dash: u32, action: u32) -> u32 {
+    if !(x.abs() <= 1.0 && z.abs() <= 1.0) || dash > 1 || action > 1 ||
+        s.count > 128 || s.tick == 4294967295 { return 0 }
+    s.event_count = 0
+    if s.status != 0 { return 1 }
+    let controls = Controls { x, z, dash: dash == 1, action: action == 1,
+        dash_pressed: dash > s.last_dash, action_pressed: action > s.last_action }
+    s.last_dash = dash
+    s.last_action = action
+    s.tick += 1
+    update(mut s, controls)
+    1
+}

@@ -1,0 +1,209 @@
+namespace parallax
+
+// Studio has an in-memory base, unlike MCP which has saved snapshots. Take
+// each local change only if the disk kept the base value or made the same
+// change. All writes here target a private copy of the new disk scene.
+priv fn combine_value<T:Eq + std.Clone>(base:T,local:T,mut disk:T) -> bool {
+    if local==base || local==disk { return true }
+    if disk!=base { return false }
+    disk=local.clone()
+    true
+}
+
+priv fn combine_placement(base:Placement,local:Placement,mut disk:Placement) -> str {
+    // A move is one position. Never invent a third destination by taking X
+    // from one drag and Z from the other.
+    if local.x!=base.x || local.z!=base.z {
+        if (disk.x!=base.x || disk.z!=base.z) && (disk.x!=local.x || disk.z!=local.z) { return "position" }
+        disk.x=local.x
+        disk.z=local.z
+    }
+    if !combine_value(base.yaw,local.yaw,mut disk.yaw) { return "rotation" }
+    if !combine_value(base.height,local.height,mut disk.height) { return "height" }
+    if !combine_value(base.slot,local.slot,mut disk.slot) { return "model" }
+    if !combine_value(base.name,local.name,mut disk.name) { return "name" }
+    if !combine_value(base.group,local.group,mut disk.group) { return "group" }
+    ""
+}
+
+priv fn combine_row(s:Layout,id:i32) -> Option<u64> {
+    for i in 0u64..s.count { if s.items[i].id==id { return .Some(i) } }
+    .None
+}
+
+// Ask the normal deletion code which components, rules, lights, links or
+// settings would change. Never repair a reference on the author's behalf.
+priv fn combine_uses(g:Gameplay,id:i32) -> bool {
+    let copy=g.clone()
+    game_forget(mut copy,id)
+    !game_equal(g,copy)
+}
+
+priv fn combine_selection(local:Layout,mut disk:Layout) {
+    disk.none=true
+    disk.selected=0
+    disk.active=[false;128]
+    // The pivot comes first. If it disappeared, promote a surviving member
+    // of the selection, never the new occupant of an old row.
+    for id in selected_ids(local) {
+        let row=combine_row(disk,id) ?? continue
+        if disk.none { disk.selected=row; disk.none=false }
+        else { disk.active[row]=true }
+    }
+}
+
+priv fn surviving_ids(ids:Vec<i32>,scene:Layout) -> Vec<i32> {
+    let kept:Vec<i32> = []
+    for id in ids { if placement_exists(scene,id) { kept.push(id) } }
+    kept
+}
+
+// Per-object lighting is independent of the rule graph. Only touch changed
+// lights so new objects, edits and removals on disk stay as their author left them.
+priv fn combine_lights(base:Layout,local:Layout,mut disk:Layout) -> str {
+    if local.game.lamps==base.game.lamps { return "" }
+    for old in base.game.lamps {
+        let id=old[0]
+        if object_light(local.game,id) is .Some { continue }
+        if object_light(disk.game,id) is .Some(now) {
+            if old!=now { return "Light #$id was removed here and changed on disk. Undo its removal or restore the saved light." }
+            lamp_set(mut disk.game,id,.None)
+        }
+    }
+    for row in local.game.lamps {
+        let id=row[0]
+        let old=object_light(base.game,id)
+        if old==.Some(row) { continue }
+        if !placement_exists(base,id) { return "A light would attach to new object #$id. Review that reference first." }
+        if !placement_exists(disk,id) { return "A light refers to removed object #$id. Undo its edits or restore the object." }
+        let saved=object_light(disk.game,id)
+        if saved==.Some(row) { continue }
+        if old is .Some(before) {
+            let merged=saved ?? return "Light #$id was edited here and removed on disk. Undo its edits or restore the light."
+            for k in 1u64..play.LAMP_COLUMNS {
+                if !combine_value(before[k],row[k],mut merged[k]) {
+                    return "${LIGHT_LABELS[k]} on #$id changed here and on disk. Undo one edit and retry."
+                }
+            }
+            lamp_set(mut disk.game,id,.Some(merged))
+        } else {
+            if saved is .Some { return "Two different lights were added to object #$id. Keep one light and retry." }
+            lamp_set(mut disk.game,id,.Some(row))
+        }
+    }
+    ""
+}
+
+priv fn combine_edits(base:EditState,local:EditState,mut disk:EditState) -> str {
+    if local.scene.count!=base.scene.count {
+        return "An object was added or removed here. Undo local additions and removals first."
+    }
+    if disk.scene.next_id<base.scene.next_id { return "The saved object ID counter went backwards." }
+    if local.scene.next_id<base.scene.next_id { return "The local object ID counter went backwards." }
+    // Do not lose reservations when carrying edits onto the other scene.
+    let reserved=std.num.max(next_rule(local.scene.game),next_rule(disk.scene.game))
+    let carry_game= !same_game_rules(base.scene.game,local.scene.game) && !same_game_rules(local.scene.game,disk.scene.game)
+    if carry_game {
+        if !same_game_rules(base.scene.game,disk.scene.game) { return "Both edits changed gameplay. Keep one set of gameplay edits and retry." }
+        let game=local.scene.game.clone()
+        game.lamps=disk.scene.game.lamps.clone()
+        disk.scene.game=move game
+    }
+    disk.scene.game.next_rule_id=reserved
+    // The saved order wins. Fresh IDs must not reuse a retired ID, including
+    // those allocated by a local edit that was later undone.
+    for i in 0u64..disk.scene.count {
+        let id=disk.scene.items[i].id
+        if placement_exists(base.scene,id) { continue }
+        if id<local.scene.next_id { return "New object #$id reuses a reserved ID. Give it a fresh ID before combining." }
+        if carry_game && combine_uses(local.scene.game,id) {
+            return "Local gameplay would attach to new object #$id. Review that reference first."
+        }
+    }
+    let lighting=combine_lights(base.scene,local.scene,mut disk.scene)
+    if !lighting.is_empty() { return lighting }
+    disk.scene.next_id=std.num.max(local.scene.next_id,disk.scene.next_id)
+    for i in 0u64..base.scene.count {
+        let b=base.scene.items[i]
+        if local.scene.items[i].id!=b.id { return "Object #${b.id} is missing here or changed rows. Undo local list edits first." }
+        let there=combine_row(disk.scene,b.id) ?? {
+            if local.scene.items[i]!=b { return "Object #${b.id} was removed on disk and edited here. Undo its edits or restore the object." }
+            if combine_uses(disk.scene.game,b.id) { return "Gameplay still refers to removed object #${b.id}. Review that reference first." }
+            continue
+        }
+        let field=combine_placement(b,local.scene.items[i],mut disk.scene.items[there])
+        if !field.is_empty() { return "Object #${b.id} has two changes to its $field. Undo one change and retry." }
+    }
+    combine_selection(local.scene,mut disk.scene)
+    if !combine_value(base.exposure,local.exposure,mut disk.exposure) { return "Both edits changed brightness." }
+    if !combine_value(base.sun,local.sun,mut disk.sun) { return "Both edits changed the sun." }
+    if !combine_value(base.cover,local.cover,mut disk.cover) { return "Both edits changed cloud cover." }
+    for i in 0u64..MAX_SLOTS.to_u64() {
+        if !combine_value(base.scene.metallic[i],local.scene.metallic[i],mut disk.scene.metallic[i]) { return "Both edits changed metal on model $i." }
+        if !combine_value(base.scene.roughness[i],local.scene.roughness[i],mut disk.scene.roughness[i]) { return "Both edits changed roughness on model $i." }
+    }
+    ""
+}
+
+priv fn stable_scene(text:str) -> bool {
+    text.starts_with("PARALLAX 4\n") || text.starts_with("PARALLAX 5\n") || text.starts_with("PARALLAX 6\n")
+}
+
+// The caller holds the same lock as Save and MCP. Only the draft changes
+// on disk. A successful Combine establishes a new undo boundary at the exact
+// version read here, so Undo cannot roll back the other editor's work.
+priv fn project_combine(mut p:Project,mut j:Journey,mut draft:Draft) -> str needs { std.sys.Fs } {
+    if p.root.is_empty() || p.mode!=0 || !project_dirty(p,j) { return "Combine needs unsaved scene edits." }
+    if p.slots!=j.editor.slots || !project_matches(p) { return "The project file changed. Combine only handles scene edits." }
+    let original=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? return "Cannot read the saved scene."
+    if original==p.original { return "The saved scene is unchanged. Continue editing." }
+    if !stable_scene(p.original) || !stable_scene(original) { return "Combine needs object IDs in both scenes (v4 or newer)." }
+    let (scene,settings)=validated_layout(j,original,true,p.slots) ?? return "Repair the saved scene first."
+    if !valid_game_scene(p.manifest,scene) { return "Repair the saved game first." }
+    let saved=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover }
+    let result=saved.clone()
+    let why=combine_edits(p.saved,edit_state(j),mut result)
+    if !why.is_empty() { return why }
+    let view=settings
+    view.exposure=result.exposure
+    view.sun=result.sun
+    view.cover=result.cover
+    let text=encode_project_scene(result.scene,view,p.slots)
+    if text.len()>PROJECT_SCENE_BYTES { return "Together the edits exceed the scene size limit." }
+    if validated_layout(j,text,true,p.slots) is .None || !valid_game_scene(p.manifest,result.scene) {
+        return "These edits would make an invalid scene. Review the changes and retry."
+    }
+    // Selection and the ID high water mark are not edits.
+    saved.scene.selected=result.scene.selected
+    saved.scene.none=result.scene.none
+    saved.scene.active=result.scene.active
+    let saved_next=saved.scene.next_id
+    saved.scene.next_id=result.scene.next_id
+    let changed=text!=encode_project_scene(saved.scene,settings,p.slots)
+    saved.scene.next_id=saved_next
+    if !project_matches(p) || project_text(p.root,p.scene,PROJECT_SCENE_BYTES)!=.Some(original.clone()) {
+        return "The project changed again. Retry Combine."
+    }
+    if changed {
+        let data=draft_base(p,original)
+        data.push(text)
+        if !draft_store(mut draft,p,move data) { return "Cannot update the draft. Check for another editor or a full disk." }
+    } else {
+        // Even when all local changes have landed, never silently accept a
+        // different editor's draft or retire the draft of another level.
+        let name=draft_name(p)
+        if draft.owned.is_empty() {
+            if (try std.sys.Fs.lstat(std.path.join(p.root,name))) is .Ok { return "A prior draft exists. Check it before combining." }
+        } else if draft.file!=name || !draft_forget(mut draft,p) { return "The draft has changed. Check for another editor." }
+    }
+    if p.at<p.scenes.len() { p.scenes[p.at]=original.clone() }
+    p.original=move original
+    p.saved=move saved
+    j.editor.undo.clear()
+    j.editor.redo.clear()
+    if changed { push_edit(mut j.editor.undo,p.saved.clone()) }
+    j.editor.hidden=surviving_ids(j.editor.hidden,result.scene)
+    j.editor.locked=surviving_ids(j.editor.locked,result.scene)
+    restore_edit(mut j,move result)
+    ""
+}

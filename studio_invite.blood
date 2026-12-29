@@ -1,0 +1,212 @@
+namespace parallax
+
+// Match Project.revision for data-only projects. Hash scene and index
+// bytes first, then generations of manifest, scenes, models and indices.
+priv fn invite_stamp(root:str,name:str) -> Option<str> needs { std.sys.Fs } {
+    let path=project_file(root,name) ?? return .None
+    let st=std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) { return .None }
+    .Some("(${st.dev}, ${st.inode}, ${st.len}, ${st.changed.ns})")
+}
+
+priv fn invite_revision(p:Project) -> Option<str> needs { std.sys.Fs } {
+    let data=p.manifest.clone()
+    let names:Vec<str> = ["parallax.json"]
+    if p.levels.len()>1 {
+        if p.scenes.len()!=p.levels.len() || p.at>=p.levels.len() { return .None }
+        for i in 0u64..p.levels.len() {
+            data.push("\0")
+            if i==p.at { data.push(p.original) } else { data.push(p.scenes[i]) }
+            names.push(p.levels[i].scene.clone())
+        }
+    } else {
+        data.push("\0")
+        data.push(p.original)
+        names.push(p.scene.clone())
+    }
+    let worlds:Vec<str> = []
+    let bytes=0u64
+    for i in 1u64..names.len() {
+        let index=history_index(p.root,names[i])?
+        if index.is_empty() { continue }
+        bytes+=index.len()
+        if bytes>COMPARE_INDICES { return .None }
+        data.push(index)
+        worlds.push("${world_folder(names[i])}/index.pxr")
+    }
+    for name in names { data.push(invite_stamp(p.root,name) ?? return .None) }
+    for name in project_models(p) { data.push(invite_stamp(p.root,name) ?? return .None) }
+    for name in worlds { data.push(invite_stamp(p.root,name) ?? return .None) }
+    .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data))))
+}
+
+priv const INVITE_FILE:str = ".parallax-review.json"
+priv const INVITE_SEEN:str = ".parallax-dismissed"
+priv const INVITE_LIMIT:u64 = 2097152
+priv const INVITE_TAB:i32 = 1037
+priv const INVITE_SHOW:i32 = 1038
+priv const INVITE_DISMISS:i32 = 1039
+
+priv struct Invitation {
+    stamp:str = ""
+    token:str = ""
+    revision:str = ""
+    frame:str = ""
+    tick:u32 = 0
+    kind:str = ""
+    subject:u32 = 0
+    before:u32 = 0
+    after:u32 = 0
+    state:i32 = 0
+}
+
+priv fn invite_hex(doc:std.json.Value,key:str,n:u64) -> Option<str> {
+    let text=doc.get_view(key)?.as_str()?
+    if text.len()!=n { return .None }
+    for i in 0u64..n {
+        let b=text.byte(i)
+        if !(b>=48 && b<=57 || b>=97 && b<=102) { return .None }
+    }
+    .Some(text.clone())
+}
+
+priv fn invite_parse(text:str) -> Option<Invitation> {
+    let doc=std.json.Value.parse(text) ?? return .None
+    if whole(doc,"studio_review",1,2,.None)?==2 {
+        if doc.get_view("plan")?.get_view("levels").is_none() { return .None }
+        let revision=invite_hex(doc,"revision",64)?
+        let _=invite_hex(doc,"digest",16)?
+        return .Some(Invitation { revision,kind:"history" })
+    }
+    let tick=whole(doc,"tick",0,72000,.None)?.to_u32()
+    let subject=whole(doc,"subject",0,2147483646,.None)?.to_u32()
+    let before=whole(doc,"before",0,2147483647,.None)?.to_u32()
+    let after=whole(doc,"after",0,2147483647,.None)?.to_u32()
+    let kind=doc.get_view("kind")?.as_str()?
+    if kind!="hit" && kind!="player" && kind!="closed" && kind!="open" { return .None }
+    if kind=="hit" && (tick==0 || before<=after) { return .None }
+    let revision=invite_hex(doc,"revision",64)?
+    let frame=invite_hex(doc,"frame",16)?
+    let _=invite_hex(doc,"digest",16)?
+    if doc.get_view("plan")?.get_view("steps").is_none() { return .None }
+    .Some(Invitation { revision,frame,tick,kind:kind.clone(),subject,before,after })
+}
+
+priv fn invite_info(a:Invitation,scene:Layout) -> str {
+    let name=if a.subject>0 { review_name(scene,a.subject) } else { "Damage" }
+    if a.kind=="hit" { return "$name · Health ${a.before} → ${a.after}" }
+    if a.kind=="closed" { return "$name · Closed" }
+    if a.kind=="open" { return "$name · Open" }
+    "$name · Health ${a.after}"
+}
+
+priv fn invite_current(a:Invitation,p:Project) -> bool needs { std.sys.Fs } {
+    if a.revision.is_empty() || (p.levels.len()>1)!=(a.kind=="history") || !p.levels_problem.is_empty() || !code_files(p.root).is_empty() { return false }
+    let current=invite_revision(p) ?? return false
+    current==a.revision
+}
+
+// Only a new generation costs a bounded read, hash and parse. Another Studio
+// may dismiss the same recording while this window remains open.
+priv fn invite_poll(mut a:Invitation,p:Project,j:Journey,d:Draft,enabled:bool,current:bool) needs { Desktop,std.sys.Fs } {
+    let stamp=if enabled { invite_stamp(p.root,INVITE_FILE) ?? "" } else { "" }
+    if stamp!=a.stamp {
+        a=Invitation { stamp:stamp.clone() }
+        if !stamp.is_empty() && project_text(p.root,INVITE_FILE,INVITE_LIMIT) is .Some(text) {
+            a=invite_parse(text) ?? Invitation {}
+            a.stamp=stamp.clone()
+            a.token=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+        }
+    }
+    let title=""
+    let detail=""
+    a.state=0
+    if !a.token.is_empty() && project_text(p.root,INVITE_SEEN,64)!=.Some(a.token.clone()) {
+        if a.revision.is_empty() {
+            a.state=4
+            title="Replay unavailable"
+            detail="Ask the agent for a new recording."
+        } else if !current || !invite_current(a,p) {
+            a.state=2
+            title="Run is out of date"
+            detail="Ask the agent to replay the saved revision."
+        } else if a.kind=="history" || square_stamp(p.root,"${world_folder(p.scene)}/index.pxr")!=.Some("") {
+            a.state=4
+            title=if a.kind=="history" { "Level recording ready" } else { "World recording ready" }
+            detail="Choose Changes, History, then Compare play."
+        } else if follow_protected(p,j,d) {
+            a.state=3
+            title="Finish your edits to review"
+            detail="Follow pauses while you have edits, history or recovery."
+        } else {
+            a.state=1
+            title="Agent review · Tick ${a.tick}"
+            detail=invite_info(a,j.editor.scene)
+        }
+    }
+    let lines=[0u8;512]
+    node_set(mut lines[0..256],title)
+    node_set(mut lines[256..512],detail)
+    let _=Desktop.invite_page(a.state,lines)
+}
+
+priv fn invite_confirm(a:Invitation,p:Project) -> bool needs { std.sys.Fs } {
+    if a.token.is_empty() || a.state==0 { return false }
+    let text=project_text(p.root,INVITE_FILE,INVITE_LIMIT) ?? return false
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))==a.token &&
+        project_text(p.root,INVITE_SEEN,64)!=.Some(a.token.clone())
+}
+
+priv fn invite_dismiss(a:Invitation,p:Project) -> str needs { Desktop,std.sys.Fs } {
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { return "Project busy. Try Dismiss again." }
+    defer Desktop.project_unlock(lock)
+    if !invite_confirm(a,p) { return "The invitation changed. Check the new moment." }
+    let path=std.path.join(p.root,INVITE_SEEN)
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && !(st.kind is .File) { return "Dismiss needs a regular receipt file." }
+    std.sys.Fs.write_atomic(path,std.bytes.of_str(a.token)) ?? return "Could not save the dismissal. Check write access."
+    ""
+}
+
+// Re-check on the click, including a second writer between polling and
+// activation. The panel never supplies a file name, script or game state.
+priv fn invite_open(a:Invitation,mut r:StudioReview,mut host:PlayHost,mut p:Project,mut j:Journey,d:Draft)
+    -> str needs { Desktop,std.sys.Fs } {
+    if a.state!=1 || follow_protected(p,j,d) { return "Finish your edits to review." }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { return "Project busy. Try Review again." }
+    defer Desktop.project_unlock(lock)
+    if !invite_confirm(a,p) { return "The invitation changed. Check the new moment." }
+    if !invite_current(a,p) { return "Run is out of date." }
+    let path=project_file(p.root,INVITE_FILE) ?? return "The recording moved."
+    r.share=a.clone()
+    review_open(mut r,mut host,mut p,mut j,path,.None)
+}
+
+priv fn invite_context(a:Invitation) -> bool { !a.token.is_empty() && a.kind!="hit" }
+
+// Posted data is a hint. Require the engine to reproduce the actual frame
+// and its details from ordinary inputs before opening that moment.
+priv fn invite_match(mut r:StudioReview) -> bool {
+    let a=r.share
+    if a.frame!=std.text.fmt_hex_u64(play.digest(r.probe),16) { return false }
+    if a.kind=="player" {
+        return r.probe.objects[r.probe.player.to_u64()].id==a.subject && r.probe.health==a.after
+    }
+    if a.kind=="hit" {
+        for i in 0u64..r.hits.len() {
+            let h=r.hits[i]
+            if a.tick==h.tick && a.subject==h.id && a.before==h.detail.before && a.after==h.detail.after {
+                r.index=i
+                return true
+            }
+        }
+        return false
+    }
+    for c in r.log.contacts {
+        if c.role==play.GOAL && c.id==a.subject && c.goal_open==(a.kind=="open") {
+            return a.after==0 || (r.probe.collected==a.before && r.probe.total==a.after)
+        }
+    }
+    false
+}

@@ -1,0 +1,192 @@
+namespace play
+
+// Lights that objects carry: a street lamp, a fire, a glowing shot. The scene
+// file keeps whole numbers for each, and shine() makes of them what lamps() in
+// shaders/look.glsl reads. Every player calls it, so a light looks and flickers
+// the same everywhere. It never touches State.
+pub const LAMP_COLUMNS:u64 = 11
+/// So many shine in one picture.
+pub const SHINING:u64 = 16
+
+pub const LAMP_NAMES:[str;11] = ["id","colour","reach","strength","height","side","front","flicker","cone","tilt","turn"]
+pub const LAMP_LOW:[i32;11] = [1,0,1,0,0,-1000,-1000,0,0,-90,0]
+pub const LAMP_HIGH:[i32;11] = [2147483646,16777215,500,1000,1000,1000,1000,100,170,90,359]
+pub const LAMP_DEFAULT:[i32;11] = [0,0xffd08a,60,100,80,0,0,0,0,90,0]
+pub const LAMP_KINDS:[str;11] = ["id","colour","int","int","int","int","int","int","int","int","int"]
+pub const LAMP_UNITS:[str;11] = ["","","0.1 m","percent","percent","percent","percent","percent","degrees","degrees","degrees"]
+
+/// One light and the object that carries it, as it stands in this picture:
+/// its feet in metres, its turn as a share of a circle, how tall it is.
+pub struct Bearer {
+    pub lamp:[i32;11] = LAMP_DEFAULT
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub turns:f64 = 0.0
+    pub tall:f64 = 1.0
+}
+
+pub fn lamp_fits(row:[i32;11]) -> bool {
+    for i in 1u64..LAMP_COLUMNS { if !within(row[i],LAMP_LOW[i],LAMP_HIGH[i]) { return false } }
+    true
+}
+
+/// A number from 0 to 1 that belongs to a light and a moment.
+priv fn chance(seed:i64,at:i64) -> f64 {
+    let n=(seed%65521*48271+at%1048573*40692+12345)%2147483647
+    (n*48271%2147483647%100003).to_f64()/100003.0
+}
+
+priv fn drifting(seed:i64,at:f64) -> f64 {
+    let n=at.to_i64()
+    let k=at-n.to_f64()
+    let a=chance(seed,n)
+    a+(chance(seed,n+1)-a)*k*k*(3.0-2.0*k)
+}
+
+/// The first light below the budget. Keep only the best seventeen marks.
+priv fn lamp_limit(marks:[f64]) -> f64 {
+    let best=[0.0f64;17]
+    for m in marks {
+        if m<=best[SHINING] { continue }
+        let i=SHINING
+        while i>0 && best[i-1]<m {
+            best[i]=best[i-1]
+            i-=1
+        }
+        best[i]=m
+    }
+    best[SHINING]
+}
+
+priv fn eased(x:f64) -> f64 {
+    let t=limit(x,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+/// Twelve numbers for each light that shines, at most SHINING of them: place
+/// and reach, colour and the cosine of the cone's edge (-2 shines all round),
+/// direction and the cosine where the cone begins to fade.
+///
+/// With more lights the ones that matter least at `focus` stay dark. A light
+/// fades out before another takes its place, by where they stand alone, so
+/// nothing jumps. With `calm` a flame hardly moves.
+pub fn shine(all:[Bearer],focus:[f64;3],seconds:f64,calm:bool) -> Vec<f32> {
+    let (lights,_,_)=shine_for(all,focus,seconds,calm,0)
+    lights
+}
+
+/// Keep the same order and budget as shine. The extra results are the
+/// 1-based slot of a requested spotlight and its world-to-clip matrix.
+/// Zero selects no shadow. Skip a hidden, ambiguous or out-of-budget lamp.
+pub fn shine_for(all:[Bearer],focus:[f64;3],seconds:f64,calm:bool,id:i32) -> (Vec<f32>,u32,[f32;16]) {
+    let rows:Vec<[f64;12]> = []
+    let wanted=all.len()
+    let duplicate=false
+    let marks:Vec<f64> = []
+    let order:Vec<u64> = []
+    for b in all {
+        let l=b.lamp
+        if l[3]<=0 || l[2]<=0 { continue }
+        if id>0 && l[0]==id && l[8]>0 && lamp_fits(l) {
+            if wanted<all.len() { duplicate=true }
+            wanted=rows.len()
+        }
+        let (sin,cos)=sin_cos(b.turns)
+        let side=l[5].to_f64()/100.0*b.tall
+        let front=l[6].to_f64()/100.0*b.tall
+        let at=[b.x+side*cos+front*sin,b.y+l[4].to_f64()/100.0*b.tall,b.z-side*sin+front*cos]
+        let reach=l[2].to_f64()/10.0
+        let ink=colour(l[1])
+        let power=l[3].to_f64()*0.016
+        let gap=distance(distance(at[0]-focus[0],at[2]-focus[2]),at[1]-focus[1])
+        let near=reach/(reach+gap)
+        if all.len()>SHINING {
+            // Spread consecutive object IDs around the priority order.
+            // Keep the source index in the low part to find its light again.
+            let key=(l[0].to_i64()*2654435761&4294967295).to_u64()
+            order.push(key*all.len()+marks.len())
+        }
+        marks.push(power*(bright(ink)+0.05)*near*near)
+        if l[7]>0 {
+            let t=if seconds>0.0 { seconds } else { 0.0 }
+            let seed=l[0].to_i64()*7+l[5].to_i64()+1000
+            let dip=0.6*drifting(seed,t*3.1)+0.4*drifting(seed+3,t*11.7)
+            power*=1.0-l[7].to_f64()/100.0*dip*(if calm { 0.2 } else { 1.0 })
+        }
+        let edge= -2.0f64
+        let full= -2.0f64
+        let way=[0.0f64,-1.0,0.0]
+        if l[8]>0 {
+            edge=sin_cos(l[8].to_f64()/720.0).1
+            full=sin_cos(l[8].to_f64()/720.0*0.6).1
+            let (down,flat)=sin_cos((l[9]+360).to_f64()/360.0)
+            let (across,ahead)=sin_cos(b.turns+l[10].to_f64()/360.0)
+            way=[across*flat,-down,ahead*flat]
+        }
+        rows.push([at[0],at[1],at[2],reach,ink[0]*power,ink[1]*power,ink[2]*power,edge,way[0],way[1],way[2],full])
+    }
+    let cutoff=0.0f64
+    if marks.len()>SHINING {
+        // A ring of identical lamps would all fade to zero at its centre.
+        // Give close rivals a stable head start of at most one fade band,
+        // counting them in gently as the focus moves. Only ranking changes.
+        let edge=lamp_limit(marks)
+        let rivals=0.0f64
+        order.sort()
+        for key in order {
+            let i=key%all.len()
+            let mark=marks[i]
+            marks[i]*=1.0+0.2*eased((SHINING.to_f64()-rivals)/8.0)
+            // A broad ramp keeps a crowd crossing the edge together smooth.
+            rivals+=eased((mark/edge-0.6)*2.5)
+        }
+        cutoff=lamp_limit(marks)
+    }
+    let out:Vec<f32> = []
+    let slot=0u32
+    let matrix=[0.0f32;16]
+    for at in 0u64..rows.len() {
+        let i=if cutoff>0.0 { order[at]%all.len() } else { at }
+        let k=1.0f64
+        if cutoff>0.0 {
+            if marks[i]<=cutoff { continue }
+            k=eased((marks[i]/cutoff-1.0)*5.0)
+        }
+        if out.len()>=SHINING*12 { break }
+        if i==wanted && !duplicate {
+            matrix=cone_projection(rows[i])
+            slot=(out.len()/12).to_u32()+1
+        }
+        for c in 0u64..12 { out.push((if c>=4 && c<7 { rows[i][c]*k } else { rows[i][c] }).to_f32()) }
+    }
+    (move out,slot,matrix)
+}
+
+/// Perspective projection in column-major order. The light aims along
+/// row[8..11]. Clip near and far are -1 and 1, matching the game camera.
+/// A straight down or up cone needs an axis other than world Y.
+priv fn cone_projection(row:[f64;12]) -> [f32;16] {
+    let dx=row[8]
+    let dy=row[9]
+    let dz=row[10]
+    let right=if dy.abs()>0.999 { [dy,-dx,0.0] } else { [-dz,0.0,dx] }
+    let normal=(right[0]*right[0]+right[1]*right[1]+right[2]*right[2]).sqrt()
+    for i in 0u64..3 { right[i]/=normal }
+    let up=[right[1]*dz-right[2]*dy,right[2]*dx-right[0]*dz,right[0]*dy-right[1]*dx]
+    let far=row[3]
+    let near=smaller(far*0.1,larger(0.015,far/500.0))
+    let cot=row[7]/(1.0-row[7]*row[7]).sqrt()
+    let depth=(far+near)/(far-near)
+    let matrix=[0.0f32;16]
+    let offset=[0.0f64,0.0,-2.0*near*far/(far-near),0.0]
+    for col in 0u64..3 {
+        let basis=[right[col]*cot,up[col]*cot,row[8+col]*depth,row[8+col]]
+        for j in 0u64..4 {
+            matrix[4*col+j]=basis[j].to_f32()
+            offset[j]-=basis[j]*row[col]
+        }
+    }
+    for j in 0u64..4 { matrix[12+j]=offset[j].to_f32() }
+    matrix
+}

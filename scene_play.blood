@@ -1,0 +1,521 @@
+namespace parallax
+
+// Gameplay belongs to the edited document. Undo, recovery, dirty checks and
+// saves copy it with the placements, so no history step can split the two.
+// Names, ranges and defaults come from play/schema.blood. Never copy one here.
+priv const COLUMN_ID:u64 = 0
+priv const COLUMN_ROLE:u64 = 1
+priv const COLUMN_LINK:u64 = 3
+
+pub struct Gameplay {
+    settings:[i32;48] = play.SETTING_DEFAULT
+    components:Vec<[i32;15]> = []
+    rules:Vec<[i32;7]> = []
+    rule_ids:Vec<i32> = []
+    next_rule_id:i32 = 1
+    // Proof of a choice in this editing session. Travels through undo and
+    // Combine with the rules. Serialized game data keeps only stable IDs.
+    priv scenery:Vec<SceneryChoice> = []
+    texts:Vec<str> = []
+    lamps:Vec<[i32;11]> = []    // lights that objects carry, play/lamps.blood
+}
+
+priv fn rule_id(g:Gameplay,i:u64) -> i32 {
+    if i<g.rule_ids.len() { g.rule_ids[i] } else { i.to_i32()+1 }
+}
+
+priv fn next_rule(g:Gameplay) -> i32 {
+    std.num.max(g.next_rule_id,g.rules.len().to_i32()+1)
+}
+
+priv fn ensure_rule_ids(mut g:Gameplay) {
+    g.next_rule_id=next_rule(g)
+    for i in g.rule_ids.len()..g.rules.len() { g.rule_ids.push(i.to_i32()+1) }
+}
+
+priv fn text_at(g:Gameplay,index:u64) -> str {
+    if index<g.texts.len() { g.texts[index].clone() } else { "" }
+}
+
+pub fn game_equal(a:Gameplay,b:Gameplay) -> bool {
+    a.lamps==b.lamps && same_game_rules(a,b)
+}
+
+// Lights have independent stable placement IDs. Rules and text still form
+// a single graph because rules can reference text by index.
+priv fn same_game_rules(a:Gameplay,b:Gameplay) -> bool {
+    if a.components.len()!=b.components.len() || a.rules.len()!=b.rules.len() { return false }
+    for i in 0u64..48u64 { if a.settings[i]!=b.settings[i] { return false } }
+    for i in 0u64..a.components.len() {
+        for k in 0u64..15u64 { if a.components[i][k]!=b.components[i][k] { return false } }
+    }
+    for i in 0u64..a.rules.len() {
+        if rule_id(a,i)!=rule_id(b,i) { return false }
+        for k in 0u64..7u64 { if a.rules[i][k]!=b.rules[i][k] { return false } }
+    }
+    for i in 0u64..play.MAX_TEXTS { if text_at(a,i)!=text_at(b,i) { return false } }
+    true
+}
+
+pub fn game_used(g:Gameplay) -> bool { !game_equal(g,Gameplay {}) }
+
+// A project may own more than eight models while its scene uses only a few.
+priv fn wide_scene(scene:Layout) -> bool {
+    for i in PLAIN_SLOTS.to_u64()..MAX_SLOTS.to_u64() {
+        if scene.roughness[i]>=0 || scene.metallic[i]>=0 { return true }
+    }
+    for i in 0u64..scene.count { if scene.items[i].slot>=PLAIN_SLOTS { return true } }
+    false
+}
+
+priv fn encode_game_scene(scene:Layout,s:Settings) -> str {
+    let g=scene.game.clone()
+    let texts=0u64
+    for i in 0u64..play.MAX_TEXTS { if !text_at(g,i).is_empty() { texts+=1 } }
+    let out="PARALLAX 6\n${s.exposure} ${s.sun} ${s.cover} ${scene.next_id}"
+    for slot in 0u64..MAX_SLOTS.to_u64() { out.push(" ${scene.roughness[slot]} ${scene.metallic[slot]}") }
+    out.push("\n${scene.count} ${g.components.len()} ${g.rules.len()} $texts")
+    let explicit=next_rule(g)!=g.rules.len().to_i32()+1
+    for i in 0u64..g.rules.len() { if rule_id(g,i)!=i.to_i32()+1 { explicit=true } }
+    if !g.lamps.is_empty() || explicit { out.push(" ${g.lamps.len()}") }
+    if explicit {
+        out.push(" ${next_rule(g)}")
+        for i in 0u64..g.rules.len() { out.push(" ${rule_id(g,i)}") }
+    }
+    out.push("\n${g.settings[0]}")
+    for i in 1u64..48u64 { out.push(" ${g.settings[i]}") }
+    out.push("\n")
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        out.push("${p.x} ${p.z} ${p.height} ${p.yaw} ${p.slot} ${p.id} ${node_token(node_name(p))} ${node_token(node_group(p))}\n")
+    }
+    for row in g.components {
+        out.push("${row[0]}")
+        for k in 1u64..15u64 { out.push(" ${row[k]}") }
+        out.push("\n")
+    }
+    for row in g.rules {
+        out.push("${row[0]}")
+        for k in 1u64..7u64 { out.push(" ${row[k]}") }
+        out.push("\n")
+    }
+    for i in 0u64..play.MAX_TEXTS {
+        let text=text_at(g,i)
+        if !text.is_empty() { out.push("$i ${text.replace(" ","~")}\n") }
+    }
+    for row in g.lamps {
+        out.push("${row[0]}")
+        for k in 1u64..play.LAMP_COLUMNS { out.push(" ${row[k]}") }
+        out.push("\n")
+    }
+    out
+}
+
+// The shared package owns the gameplay rows. This reads the rows it skips:
+// lighting, materials, names and groups. Nothing changes unless both accept.
+priv fn parse_game_scene(text:str,mut scene:Layout,mut s:Settings) -> bool {
+    if text.len()>PROJECT_SCENE_BYTES { return false }
+    let rows=text.trim().lines()
+    if rows.len()<4 || rows[0]!="PARALLAX 6" { return false }
+    let head=rows[1].split(" ")
+    let sizes=rows[2].split(" ")
+    if head.len()!=4+2*MAX_SLOTS.to_u64() || sizes.len()<4 { return false }
+    let exposure=number(head[0],-20,20) ?? return false
+    let sun=number(head[1],0,10) ?? return false
+    let cover=number(head[2],0,10) ?? return false
+    let count=(number(sizes[0],0,MAX_PLACEMENTS.to_i32()) ?? return false).to_u64()
+    let next=Layout { count,next_id:number(head[3],1,ID_LIMIT) ?? return false }
+    for slot in 0u64..MAX_SLOTS.to_u64() {
+        next.roughness[slot]=number(head[4+2*slot],-1,10) ?? return false
+        next.metallic[slot]=number(head[5+2*slot],-1,10) ?? return false
+    }
+    if rows.len()<4+count { return false }
+    let ids:Set<i32> = []
+    for i in 0u64..count {
+        let fields=rows[4+i].split(" ")
+        if fields.len()!=8 { return false }
+        let id=number(fields[5],1,next.next_id-1) ?? return false
+        if ids.contains(id) { return false }
+        ids.insert(id)
+        next.items[i]=Placement {
+            id,
+            x:number(fields[0],-1850,1850) ?? return false,
+            z:number(fields[1],-1850,1850) ?? return false,
+            height:number(fields[2],1,100) ?? return false,
+            yaw:number(fields[3],0,359) ?? return false,
+            slot:number(fields[4],0,MAX_SLOTS-1) ?? return false,
+        }
+        node_set(mut next.items[i].name,engine.decode_node_token(fields[6],false) ?? return false)
+        node_set(mut next.items[i].group,engine.decode_node_token(fields[7],true) ?? return false)
+    }
+    let doc=play.parse(text) ?? return false
+    if doc.items.len()!=count { return false }
+    next.game=Gameplay { settings:doc.settings,components:doc.components.clone(),rules:doc.rules.clone(),
+        rule_ids:doc.rule_ids.clone(),next_rule_id:doc.next_rule_id,texts:doc.texts.clone(),lamps:doc.lamps.clone() }
+    scene=move next
+    s.exposure=exposure
+    s.sun=sun
+    s.cover=cover
+    true
+}
+
+/// The document every shared check and the runtime payload start from.
+pub fn game_doc(scene:Layout) -> play.Doc {
+    let doc=play.Doc { settings:scene.game.settings,components:scene.game.components.clone(),
+                       rules:scene.game.rules.clone(),texts:Vec.filled(play.MAX_TEXTS,""),
+                       rule_ids:scene.game.rule_ids.clone(),next_rule_id:next_rule(scene.game),
+                       lamps:scene.game.lamps.clone() }
+    for i in 0u64..play.MAX_TEXTS { doc.texts[i]=text_at(scene.game,i) }
+    for i in 0u64..scene.count {
+        let p=scene.items[i]
+        doc.items.push(play.Item { x:p.x,z:p.z,height:p.height,yaw:p.yaw,slot:p.slot,id:p.id })
+    }
+    doc
+}
+
+pub fn component_of(g:Gameplay,id:i32) -> Option<u64> {
+    for i in 0u64..g.components.len() { if g.components[i][COLUMN_ID]==id { return .Some(i) } }
+    .None
+}
+
+// Rows stay in ascending ID order, as the file and the payload require.
+priv fn component_add(mut g:Gameplay,row:[i32;15]) {
+    let rows:Vec<[i32;15]> = Vec.with_capacity(g.components.len()+1)
+    let placed=false
+    for old in g.components {
+        if !placed && old[COLUMN_ID]>row[COLUMN_ID] { rows.push(row); placed=true }
+        rows.push(old)
+    }
+    if !placed { rows.push(row) }
+    g.components=move rows
+}
+
+/// The lights without the one of this object, and with another row if there is one.
+priv fn lamp_set(mut g:Gameplay,id:i32,row:Option<[i32;11]>) {
+    let rows:Vec<[i32;11]> = []
+    let next=row
+    for old in g.lamps {
+        if old[0]==id { continue }
+        if next is .Some(new) && old[0]>id { rows.push(new); next=.None }
+        rows.push(old)
+    }
+    if next is .Some(new) { rows.push(new) }
+    g.lamps=move rows
+}
+
+priv fn object_light(g:Gameplay,id:i32) -> Option<[i32;11]> {
+    for row in g.lamps { if row[0]==id { return .Some(row) } }
+    .None
+}
+
+/// A light belongs to a single placement, including plain decoration. Bind
+/// the command to the selection that produced it. Never attach an old
+/// Inspector action to a different object after a selection change.
+priv fn light_editable(j:Journey,id:i32) -> bool {
+    node_editable(j) && id>0 && !listed(j.editor.locked,id) && !listed(j.editor.hidden,id) &&
+        selected_ids(j.editor.scene)==[id]
+}
+
+priv fn game_light(mut j:Journey,id:i32,row:Option<[i32;11]>) -> bool {
+    if !light_editable(j,id) { return false }
+    if row is .Some(next) {
+        if next[0]!=id || !play.lamp_fits(next) { return false }
+    } else if object_light(j.editor.scene.game,id) is .None { return false }
+    let g=j.editor.scene.game.clone()
+    lamp_set(mut g,id,row)
+    commit_game(mut j,move g)
+}
+
+priv fn game_light_field(mut j:Journey,id:i32,column:i32,value:i32) -> bool {
+    if column<1 || column.to_u64()>=play.LAMP_COLUMNS { return false }
+    let row=object_light(j.editor.scene.game,id) ?? return false
+    row[column.to_u64()]=value
+    game_light(mut j,id,.Some(row))
+}
+
+priv fn game_copy(mut g:Gameplay,from:i32,to:i32) {
+    if from<=0 { return }
+    for i in 0u64..g.lamps.len() {
+        let row=g.lamps[i]
+        if row[0]==from { row[0]=to; lamp_set(mut g,to,.Some(row)); break }
+    }
+    let i=component_of(g,from) ?? return
+    let row=g.components[i]
+    row[COLUMN_ID]=to
+    component_add(mut g,row)
+}
+
+// Links to a removed placement become 0. The checker then names what broke.
+priv fn game_forget(mut g:Gameplay,id:i32) {
+    lamp_set(mut g,id,.None)
+    if component_of(g,id) is .Some(i) { let _=g.components.remove(i) ?? return }
+    for i in 0u64..g.components.len() {
+        if g.components[i][COLUMN_LINK]==id { g.components[i][COLUMN_LINK]=0 }
+    }
+    for k in [9u64,44] { if g.settings[k]==id { g.settings[k]=0 } }
+    for i in 0u64..g.rules.len() {
+        // A missing shop must not turn into a purchase anywhere.
+        if g.rules[i][1]==id && g.rules[i][0]!=play.ON_PHASE && !play.surface_event(g.rules[i][0]) && !play.inventory_event(g.rules[i][0]) { g.rules[i][1]=0 }
+        // Zero means Player for bursts. Keep the stale ID visible until
+        // the author repairs the rule or undoes the deletion.
+        // Streamed scenery belongs to a separate ID space.
+        if g.rules[i][4]==id && g.rules[i][3]!=play.PARTICLE_BURST && g.rules[i][3]!=play.REMOVE_SCENERY { g.rules[i][4]=0 }
+    }
+}
+
+priv fn placement_exists(scene:Layout,id:i32) -> bool {
+    for i in 0u64..scene.count { if scene.items[i].id==id { return true } }
+    false
+}
+
+// Shared by every gameplay edit: one history step, one revision.
+priv fn commit_game(mut j:Journey,move g:Gameplay) -> bool {
+    if game_equal(g,j.editor.scene.game) { return true }
+    remember_scene(mut j)
+    j.editor.scene.game=move g
+    j.editor.revision+=1
+    j.editor.status=1
+    // Size and lift change what a click hits.
+    attach_props(mut j)
+    true
+}
+
+/// The ids of every selected placement. The pivot comes first.
+pub fn selected_ids(scene:Layout) -> Vec<i32> {
+    let ids:Vec<i32> = []
+    if scene.none || scene.selected>=scene.count { return ids }
+    ids.push(scene.items[scene.selected].id)
+    for i in 0u64..scene.count { if scene.active[i] && i!=scene.selected { ids.push(scene.items[i].id) } }
+    ids
+}
+
+/// Set one column on every selected placement, as one undo step. Choosing a
+/// role creates the component. A refused value leaves the scene and redo
+/// history alone.
+pub fn game_component(mut j:Journey,column:i32,value:i32) -> bool {
+    if !node_editable(j) || column<1 || column>14 { return false }
+    let k=column.to_u64()
+    if value<play.COLUMN_LOW[k] || value>play.COLUMN_HIGH[k] { return false }
+    if k==COLUMN_LINK && value!=0 && !placement_exists(j.editor.scene,value) { return false }
+    let ids=selected_ids(j.editor.scene)
+    if ids.is_empty() { return false }
+    // A game has one player.
+    if ids.len()>1 && k==COLUMN_ROLE && value==play.PLAYER { return false }
+    let g=j.editor.scene.game.clone()
+    for id in ids { if !component_set(mut g,id,k,value) { return false } }
+    commit_game(mut j,move g)
+}
+
+priv fn component_set(mut g:Gameplay,id:i32,k:u64,value:i32) -> bool {
+    if k==COLUMN_LINK && value==id { return false }
+    if component_of(g,id) is .None {
+        if k!=COLUMN_ROLE { return false }
+        component_add(mut g,play.component(id,value))
+    }
+    let at=component_of(g,id) ?? return false
+    if k==COLUMN_ROLE && g.components[at][COLUMN_ROLE]!=value {
+        // A new job starts with a number that does something visible.
+        if value==play.PICKUP && g.components[at][9]==0 { g.components[at][9]=10 }
+        if value==play.SHOT { g.components[at][11]=g.components[at][11]|play.TEMPLATE }
+        if value==play.POWER && (g.components[at][9]<1 || g.components[at][9]>5) { g.components[at][9]=1 }
+    }
+    g.components[at][k]=value
+    let role=g.components[at][COLUMN_ROLE]
+    if k==COLUMN_LINK && (role==play.SPAWNER || role==play.TURRET) { mark_template(mut g,value) }
+    true
+}
+
+/// Roles a spawner may copy.
+priv fn makes_copies(role:i32) -> bool {
+    role!=play.SCENERY && role!=play.PLAYER && role!=play.SPAWNER && role!=play.DOOR && role!=play.GOAL && role!=play.CHECKPOINT
+}
+
+// Whatever is emitted has to be a template. Doing it in the same step saves
+// a person from learning that by trial.
+priv fn mark_template(mut g:Gameplay,id:i32) {
+    let at=component_of(g,id) ?? return
+    if makes_copies(g.components[at][COLUMN_ROLE]) { g.components[at][11]=g.components[at][11]|play.TEMPLATE }
+}
+
+pub fn game_component_remove(mut j:Journey) -> bool {
+    if !node_editable(j) { return false }
+    let g=j.editor.scene.game.clone()
+    let found=false
+    for id in selected_ids(j.editor.scene) {
+        let at=component_of(g,id) ?? continue
+        let _=g.components.remove(at) ?? return false
+        found=true
+    }
+    if !found { return false }
+    commit_game(mut j,move g)
+}
+
+// Settings, rules and text need no selection, so an empty grid can set them.
+priv fn game_editable(j:Journey) -> bool { j.editor.project && j.settings.open && j.view==COAST }
+
+pub fn game_setting(mut j:Journey,index:i32,value:i32) -> bool {
+    if !game_editable(j) || index<0 || index.to_u64()>=play.RESERVED ||
+       value<play.SETTING_LOW[index.to_u64()] || value>play.SETTING_HIGH[index.to_u64()] { return false }
+    if index==9 && value!=0 && !placement_exists(j.editor.scene,value) { return false }
+    let g=j.editor.scene.game.clone()
+    g.settings[index.to_u64()]=value
+    if index==9 { mark_template(mut g,value) }
+    commit_game(mut j,move g)
+}
+
+pub fn game_rule(mut j:Journey,index:i32,column:i32,value:i32) -> bool {
+    if !game_editable(j) || index<0 || column<0 || column>6 ||
+       value<play.RULE_LOW[column.to_u64()] || value>play.RULE_HIGH[column.to_u64()] { return false }
+    let g=j.editor.scene.game.clone()
+    if index.to_u64()>=g.rules.len() { return false }
+    let r=g.rules[index.to_u64()]
+    // Only the square picker binds the streamed ID and location together.
+    if r[3]==play.REMOVE_SCENERY && (column==4 || column==5) { return false }
+    if column==1 && r[0]==play.ON_PHASE { if value>play.RULE_HIGH[5] { return false } }
+    else if (column==1 || column==4) && value!=0 && !placement_exists(j.editor.scene,value) { return false }
+    if column==2 && r[0]==play.LANDING && (value<0 || value>400) { return false }
+    if column==2 && r[0]==play.FOOTSTEP && (value<0 || value>2) { return false }
+    if column==2 && play.inventory_event(r[0]) && (value<1 || value>play.ITEM_LIMIT.to_i32()) { return false }
+    if column==5 && r[3]==play.PARTICLE_BURST && (value<0 || value>8) { return false }
+    if column==5 && play.set_by(r[3]) is .Some(k) && (value<play.SETTING_LOW[k] || value>play.SETTING_HIGH[k]) { return false }
+    if r[column.to_u64()]!=value && (column==0 || column==3) {
+        // A new event or action starts with numbers that do something.
+        if column==0 { r[1]=if value==play.ON_PHASE { 1 } else { 0 }; r[2]=if play.inventory_event(value) { 1 } else { match value { 7 => 50, 8 => 1, 9 => 300, _ => 0 } } }
+        else if !start_action(mut g,mut r,value) { return false }
+    }
+    r[column.to_u64()]=value
+    g.rules[index.to_u64()]=r
+    commit_game(mut j,move g)
+}
+
+// Empty is different from unreferenced. A message may be kept for a later
+// rule or read directly by a game's Blood code.
+priv fn free_message(g:Gameplay) -> Option<u64> {
+    for i in 6u64..play.MESSAGES_END {
+        if text_at(g,i).is_empty() && !text_said(g,i.to_i32(),play.MAX_RULES) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn start_action(mut g:Gameplay,mut r:[i32;7],value:i32) -> bool {
+    if value<1 || value>play.RULE_HIGH[3] || value==play.REMOVE_SCENERY { return false }
+    r[3]=value
+    r[4]=0
+    r[5]=match value { 6 => 10, 7 | 8 => 1, 11 => 50, 14 => 1, 15 => 100, play.PLAY_SOUND | play.LOOP_SOUND => 1, _ => 0 }
+    if play.inventory_action(value) { r[5]=1 }
+    if play.set_by(value) is .Some(k) { r[5]=match k { 6 => 25, 8 => play.BY_MELEE, _ => play.SETTING_DEFAULT[k] } }
+    r[6]=0
+    if value==5 {
+        let i=free_message(g) ?? return false
+        put_text(mut g,i,"Here we go!")
+        r[6]=i.to_i32()
+    }
+    true
+}
+
+// Does any rule but the one in row `but` say this message?
+priv fn text_said(g:Gameplay,text:i32,but:u64) -> bool {
+    for i in 0u64..g.rules.len() { if i!=but && g.rules[i][3]==5 && g.rules[i][6]==text { return true } }
+    false
+}
+
+@derive(Copy)
+priv struct SceneryChoice {
+    rule:i32
+    square:i32
+    id:i32
+    hash:[u8;32]
+}
+
+// Selection is one edit. Changing an existing action keeps its trigger,
+// order and persistent rule ID. A cancelled picker consumes no IDs.
+priv fn bind_scenery(mut j:Journey,index:i32,choice:SceneryChoice) -> bool {
+    if !game_editable(j) || index< -1 || choice.id<1 || choice.id>play.ID_LIMIT ||
+        choice.square<0 || choice.square.to_u64()>=regions.MAX_REGIONS || choice.hash==[0u8;32] { return false }
+    let g=j.editor.scene.game.clone()
+    ensure_rule_ids(mut g)
+    let row=[1i32,0,0,play.REMOVE_SCENERY,choice.id,choice.square,0]
+    if index== -1 {
+        if g.rules.len()>=play.MAX_RULES || g.next_rule_id>=ID_LIMIT || choice.rule!=g.next_rule_id { return false }
+        g.rule_ids.push(choice.rule)
+        g.next_rule_id+=1
+        g.rules.push(row)
+    } else {
+        let i=index.to_u64()
+        if i>=g.rules.len() || g.rule_ids[i]!=choice.rule { return false }
+        for k in 0u64..3 { row[k]=g.rules[i][k] }
+        g.rules[i]=row
+    }
+    let keep:Vec<SceneryChoice> = []
+    for prior in g.scenery {
+        if prior.rule==choice.rule { continue }
+        if rule_row(g,prior.rule) is .Some(i) && g.rules[i][3]==play.REMOVE_SCENERY { keep.push(prior) }
+    }
+    keep.push(choice)
+    if game_equal(g,j.editor.scene.game) {
+        // An explicit re-selection can confirm a refreshed world without
+        // manufacturing a new gameplay edit or clearing the redo stack.
+        j.editor.scene.game.scenery=move keep
+        return true
+    }
+    g.scenery=move keep
+    commit_game(mut j,move g)
+}
+
+/// Add the chosen action and its defaults in one undo step.
+pub fn game_rule_begin(mut j:Journey,action:i32) -> bool {
+    if !game_editable(j) || j.editor.scene.game.rules.len()>=play.MAX_RULES { return false }
+    let g=j.editor.scene.game.clone()
+    let row:[i32;7]=[1,0,0,0,0,0,0]
+    if !start_action(mut g,mut row,action) { return false }
+    ensure_rule_ids(mut g)
+    if g.next_rule_id>=ID_LIMIT { return false }
+    g.rule_ids.push(g.next_rule_id)
+    g.next_rule_id+=1
+    g.rules.push(row)
+    commit_game(mut j,move g)
+}
+
+/// Callers without an explicit action keep the old fallback when Say is full.
+pub fn game_rule_add(mut j:Journey) -> bool {
+    let action=if free_message(j.editor.scene.game).is_some() { 5i32 } else { 6i32 }
+    game_rule_begin(mut j,action)
+}
+
+pub fn game_rule_remove(mut j:Journey,index:i32) -> bool {
+    if !game_editable(j) || index<0 || index.to_u64()>=j.editor.scene.game.rules.len() { return false }
+    let g=j.editor.scene.game.clone()
+    ensure_rule_ids(mut g)
+    let _=g.rules.remove(index.to_u64()) ?? return false
+    let _=g.rule_ids.remove(index.to_u64()) ?? return false
+    commit_game(mut j,move g)
+}
+
+// Rules run in order, so moving one changes the game.
+pub fn game_rule_move(mut j:Journey,index:i32,step:i32) -> bool {
+    if !game_editable(j) || (step!=1 && step!= -1) || index<0 || index>=play.MAX_RULES.to_i32() { return false }
+    let to=index+step
+    let n=j.editor.scene.game.rules.len().to_i32()
+    if to<0 || index>=n || to>=n { return false }
+    let g=j.editor.scene.game.clone()
+    ensure_rule_ids(mut g)
+    let id=g.rule_ids[index.to_u64()]
+    g.rule_ids[index.to_u64()]=g.rule_ids[to.to_u64()]
+    g.rule_ids[to.to_u64()]=id
+    let row=g.rules[index.to_u64()]
+    g.rules[index.to_u64()]=g.rules[to.to_u64()]
+    g.rules[to.to_u64()]=row
+    commit_game(mut j,move g)
+}
+
+priv fn put_text(mut g:Gameplay,index:u64,text:str) {
+    for _ in g.texts.len()..index+1 { g.texts.push("") }
+    g.texts[index]=text.clone()
+}
+
+pub fn game_text(mut j:Journey,index:i32,text:str) -> bool {
+    if !game_editable(j) || index<0 || index.to_u64()>=play.MAX_TEXTS || !play.valid_text(text,index.to_u64()) { return false }
+    let g=j.editor.scene.game.clone()
+    put_text(mut g,index.to_u64(),text)
+    commit_game(mut j,move g)
+}

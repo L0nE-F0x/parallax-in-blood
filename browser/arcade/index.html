@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#091631">
+<title>Railrift • Parallax Blood</title>
+<link rel="icon" href="./mark.svg">
+<link rel="stylesheet" href="./style.css">
+
+</head>
+<body data-mode="boot">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+ <symbol id="cup" viewBox="0 0 24 24"><path d="M6 3h12v6a6 6 0 0 1-12 0zM6 5H2q0 7 6 7m10-7h4q0 7-6 7m-4 3v5m-5 1h10"/></symbol>
+ <symbol id="sound" viewBox="0 0 24 24"><path d="M3 9v6h4l6 5V4L7 9zM16 9q3 3 0 6m3-9q6 6 0 12"/></symbol>
+ <symbol id="silent" viewBox="0 0 24 24"><path d="M3 9v6h4l6 5V4L7 9zm14 1 5 5m-5 0 5-5"/></symbol>
+ <symbol id="full" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5"/></symbol>
+ <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="5" d="M8 5v14M16 5v14"/></symbol>
+ <symbol id="go" viewBox="0 0 24 24"><path stroke-width="3.8" d="m3 4 7 8-7 8m10-16 7 8-7 8"/></symbol>
+ <symbol id="arrow" viewBox="0 0 24 24"><path stroke-width="3.6" d="m8 4 8 8-8 8"/></symbol>
+ <symbol id="pad" viewBox="0 0 24 24"><path d="M7 5h10c4 0 7 14 4 14-2 0-4-4-6-4H9c-2 0-4 4-6 4C0 19 3 5 7 5ZM6 10h4M8 8v4m7-1h.2m2.5-2h.2"/></symbol>
+ <symbol id="back" viewBox="0 0 24 24"><path d="M10 4 2 12l8 8m-8-8h20"/></symbol>
+</defs></svg>
+<canvas id="view" aria-label="Railrift 3D railway"></canvas>
+<div id="shade"></div>
+<div id="flash"></div>
+<header>
+ <div class="brand"><img src="./mark.svg" alt="">PARALLAX <b>BLOOD</b></div>
+ <div id="route"><b id="district"></b><span id="metres"></span><i></i></div>
+ <div class="stats">
+   <button id="record" title="Run records (R)" aria-label="Run records"><svg><use href="#cup"/></svg><span id="best">0</span></button>
+   <div><i class="coin"></i><span id="bank">0</span></div>
+ </div>
+ <nav>
+   <button id="audio" title="Toggle sound (M)" aria-label="Toggle sound"><svg><use href="#sound"/></svg></button>
+   <button id="expand" title="Fullscreen (F)" aria-label="Fullscreen"><svg><use href="#full"/></svg></button>
+   <button id="pausegame" title="Pause (Esc)" aria-label="Pause"><svg><use href="#pause"/></svg></button>
+ </nav>
+</header>
+<section id="menu">
+ <div class="intro">
+   <h1 aria-label="Railrift"><span>RAIL</span><span>RIFT</span></h1>
+   <button class="cta" id="start">START RUN <svg><use href="#go"/></svg></button>
+   <button class="plain" id="help"><svg><use href="#pad"/></svg> How to play</button>
+ </div>
+ <div id="picker">
+  <button id="prev" aria-label="Previous runner"><svg><use href="#arrow"/></svg></button>
+  <div><small>RUNNER <span id="num">01</span></small><strong id="runner" aria-live="polite">KITE</strong><div id="dots"><i></i><i></i><i></i></div></div>
+  <button id="next" aria-label="Next runner"><svg><use href="#arrow"/></svg></button>
+ </div>
+</section>
+<section id="hud">
+ <div id="readout"><strong id="score"></strong><small id="speed"></small></div>
+ <div id="boosts"><div id="magnet">MAGNET</div><div id="shield">SHIELD</div><div id="double">2× SCORE</div></div>
+ <div id="announcement"></div><div id="tip"></div>
+</section>
+<section class="panel" id="guide">
+ <small>FIELD GUIDE</small><h2>How to play</h2>
+ <p>Follow the coins. Swipe or use the keys below.</p>
+ <div class="keys"><kbd>←</kbd><kbd>→</kbd> Dodge trains <em>A / D</em></div>
+ <div class="keys"><kbd>↑</kbd> Jump low barriers <em>W / Space</em></div>
+ <div class="keys"><kbd>↓</kbd> Slide under gates <em>S</em></div>
+ <div class="line"><b>Magnet</b> pulls in coins. <b>Shield</b> absorbs one hit. <b>2×</b> doubles all points.</div>
+ <button class="cta" id="close"><svg><use href="#back"/></svg> Back to crew</button>
+</section>
+<section class="panel" id="history">
+ <small>Personal bests</small><h2>Run records</h2>
+ <div class="rows">
+  <div>High score<b id="rscore"></b></div>
+  <div>Longest run<b id="rlong"></b></div>
+  <div>Coins collected<b id="rcoins"></b></div>
+  <div>Runs completed<b id="rruns"></b></div>
+ </div>
+ <div class="target"><small id="objective"></small><progress id="routegoal" value="0" max="350"></progress></div>
+ <button class="cta" id="closeRecords"><svg><use href="#back"/></svg>Back to crew</button>
+</section>
+<section class="panel" id="result">
+ <small id="summary"></small><h2 id="title"></h2>
+ <div class="total" id="total"></div>
+ <div id="breakdown"></div>
+ <p id="why"></p>
+ <button id="retry" class="cta"><span>Try again</span><svg><use href="#go"/></svg></button>
+ <button class="plain" id="home"><svg><use href="#back"/></svg> Runner select</button>
+</section>
+<output id="monitor" hidden></output>
+<div id="load" role="status"><img src="./mark.svg" alt=""><span>LOADING RAILRIFT</span></div>
+<script type="module" src="./main.js"></script>
+</body></html>

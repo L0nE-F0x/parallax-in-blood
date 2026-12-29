@@ -1,0 +1,168 @@
+namespace parallax
+
+// Studio layout uses logical pixels. No window or graphics device is needed.
+// The SDL adapter owns one Docks per window and passes it by reference.
+// Keep these flat records in step with graphics/studio_docks.h.
+@repr(C) @derive(Copy)
+pub struct DockBox {
+    x:f32 = 0.0
+    y:f32 = 0.0
+    w:f32 = 0.0
+    h:f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct Docks {
+    preferred:[i32;3] = [232,290,199]
+    panel:[f32;3] = [0.0f32;3]
+    width:f32 = 0.0
+    height:f32 = 0.0
+    x:f32 = 0.0
+    y:f32 = 0.0
+    w:f32 = 0.0
+    h:f32 = 0.0
+    split:i32 = 0
+    preview:i32 = 0
+    grab:f32 = 0.0
+    // Session only. Closing a palette never changes its saved dimensions.
+    folded:i32 = 0
+    tree:DockBox = DockBox {}
+    inspector:DockBox = DockBox {}
+    shelf:DockBox = DockBox {}
+    bar:DockBox = DockBox {}
+}
+
+priv const DOCK_MIN:[i32;3] = [206,290,188]
+priv const DOCK_MAX:[i32;3] = [420,438,362]
+
+@export("px_dock_size")
+pub fn dock_size(w:i32,h:i32,tall:i32,display:f32,percent:i32,hub:i32) -> f32 {
+    let own=if display>=1.0 && display<=4.0 { display } else { 1.0f32 }
+    own*=1.0+0.25*std.num.clamp(((tall.to_f32()/own-1440.0)/720.0).round(),0.0f32,4.0f32)
+    let fit=std.num.min(w.to_f32()/1280.0,h.to_f32()/760.0)
+    let size=std.num.max(0.01f32,std.num.min(own*percent.to_f32()/100.0,fit))
+    if hub!=0 { std.num.min(size*1.5,fit) } else { size }
+}
+
+// A partial or noncanonical file restores no preferences.
+priv fn dock_text(d:Docks) -> str {
+    "PANELS 1\n${d.preferred[0]} ${d.preferred[1]} ${d.preferred[2]}\n"
+}
+
+@export("px_dock_load")
+pub fn dock_load(mut d:Docks,raw:[u8]) {
+    d.folded=0
+    d.preferred=[232,290,199]
+    if raw.len()!=21 { return }
+    let prefs=[0i32;3]
+    for i in 0u64..3 {
+        let at=9+i*4
+        for k in at..at+3 {
+            if raw[k]<48 || raw[k]>57 { return }
+            prefs[i]=prefs[i]*10+raw[k].to_i32()-48
+        }
+        if prefs[i]<DOCK_MIN[i] || prefs[i]>DOCK_MAX[i] { return }
+    }
+    let canonical=dock_text(Docks { preferred:prefs })
+    for i in 0u64..raw.len() { if raw[i]!=canonical.byte(i) { return } }
+    d.preferred=prefs
+}
+
+@export("px_dock_save")
+pub fn dock_save(d:Docks,mut raw:[u8]) -> i32 {
+    let text=dock_text(d)
+    if raw.len()<text.len() { return 0 }
+    for i in 0u64..text.len() { raw[i]=text.byte(i) }
+    text.len().to_i32()
+}
+
+@export("px_dock_layout")
+pub fn dock_layout(mut d:Docks,width:f32,height:f32,hub:i32,expanded:i32) {
+    d.width=width
+    d.height=height
+    d.tree=DockBox {}
+    d.inspector=DockBox {}
+    d.shelf=DockBox {}
+    d.bar=DockBox {}
+    if hub!=0 {
+        d.x=(width-1176.0)/2.0+526.0
+        d.y=(height-630.0)/2.0+80.0
+        d.w=650.0
+        d.h=316.0
+        return
+    }
+    // The same camera, aspect and pick rays survive fold, resize and F11.
+    d.x=0.0
+    d.y=56.0
+    d.w=width
+    d.h=height-86.0
+    if expanded!=0 { return }
+    let both=width.floor()-650.0
+    d.panel[1]=std.num.min(d.preferred[1].to_f32(),both-DOCK_MIN[0].to_f32())
+    d.panel[0]=std.num.min(d.preferred[0].to_f32(),both-d.panel[1])
+    d.panel[2]=std.num.min(d.preferred[2].to_f32(),height.floor()-490.0)
+
+    // Keep the complete inspector and tab set accessible even at 1280 x 760.
+    let margin=std.num.clamp(((height-700.0)/6.0).floor(),10.0f32,22.0f32)
+    let edge=std.num.min(margin,((width-d.panel[1]-826.0)*0.5).floor())
+    let top=d.y+margin
+    let floor=height-30.0
+    let tall=std.num.min(floor-top-margin,780.0f32)
+    d.inspector=DockBox { x:width-edge-d.panel[1],y:top,w:d.panel[1],
+                            h:if (d.folded&2)!=0 { 46.0f32 } else { tall } }
+    let wide=std.num.clamp((width*0.565).floor(),814.0f32,1740.0f32)
+    let sh=if (d.folded&4)!=0 { 46.0f32 } else { d.panel[2] }
+    let sy=floor-std.num.min(19.0f32,margin)-sh
+    let center=((width-wide)*0.5).floor()
+    let sx=if sy>=top+d.inspector.h+12.0 { center } else { std.num.min(center,d.inspector.x-12.0-wide) }
+    d.shelf=DockBox { x:sx,y:sy,w:wide,h:sh }
+    let room=if sx>=edge+d.panel[0]+12.0 { floor-top-margin } else { sy-top-12.0 }
+    // Show deeper groups on taller displays. Limit the tree itself to
+    // 65 percent of window height, and stop it before the shelf.
+    let reach=394.0f32+2.0*std.num.max(0.0f32,height-864.0)
+    let tree_height=std.num.min(room,std.num.min(reach,(height*0.65).floor()))
+    d.tree=DockBox { x:edge,y:top,w:d.panel[0],h:if (d.folded&1)!=0 { 46.0f32 } else { tree_height } }
+    d.bar=DockBox { x:edge+d.panel[0]+16.0,y:top,w:296.0,h:46.0 }
+}
+
+priv fn DockBox.contains(b:DockBox,x:f32,y:f32) -> bool {
+    x>=b.x && x<b.x+b.w && y>=b.y && y<b.y+b.h
+}
+
+// One authority for picks, drops and wheel routing, including blank space.
+@export("px_dock_at")
+pub fn dock_at(d:Docks,x:f32,y:f32) -> i32 {
+    if d.tree.contains(x,y) { 1 }
+    else if d.inspector.contains(x,y) { 2 }
+    else if d.shelf.contains(x,y) { 3 }
+    else if d.bar.contains(x,y) { 4 }
+    else { 0 }
+}
+
+priv fn dock_distance(d:Docks,i:u64,x:f32,y:f32) -> f32 {
+    if i==0 { x } else if i==1 { d.width-x } else { d.height-y-30.0 }
+}
+
+// A drag moves only the guide. Apply a panel size only on release.
+// Events 1..3 grab a divider, 4 moves, 5 releases and 0 cancels.
+@export("px_dock_drag")
+pub fn dock_drag(mut d:Docks,event:i32,x:f32,y:f32) -> i32 {
+    if event==0 || !x.is_finite() || !y.is_finite() { d.split=0; return 0 }
+    if event>=1 && event<=3 {
+        let i=(event-1).to_u64()
+        d.split=event
+        d.preview=d.panel[i].to_i32()
+        d.grab=dock_distance(d,i,x,y)-d.panel[i]
+        return 0
+    }
+    if d.split<1 || d.split>3 || (event!=4 && event!=5) { return 0 }
+    let i=(d.split-1).to_u64()
+    let room=if i==2 { d.height.floor()-490.0 } else { d.width.floor()-650.0-d.panel[1-i] }
+    let cap=std.num.min(DOCK_MAX[i].to_f32(),room)
+    d.preview=std.num.clamp(dock_distance(d,i,x,y)-d.grab,DOCK_MIN[i].to_f32(),cap).round().to_i32()
+    if event==5 {
+        d.split=0
+        if d.preview!=d.panel[i].to_i32() { d.preferred[i]=d.preview; return 1 }
+    }
+    0
+}

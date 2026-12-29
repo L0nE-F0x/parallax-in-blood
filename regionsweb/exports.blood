@@ -1,0 +1,312 @@
+namespace regionsweb
+
+// The browser holds a World and a Stream as opaque memory and passes plain
+// numbers. It never depends on the layout of a structure, only on its size.
+@export("px_region_abi")
+pub fn layout(which:u32) -> u32 {
+    let n=match which {
+        0 => 2u64
+        1 => std.mem.size_of<regions.World>()
+        2 => std.mem.size_of<regions.Stream>()
+        3 => std.mem.size_of<regions.Item>()
+        4 => std.mem.size_of<regions.Solid>()
+        5 => regions.CELL_ITEMS
+        6 => regions.STRIDE
+        7 => regions.BATCHES
+        8 => std.mem.size_of<regions.Restore>()
+        9 => regions.MAX_CHANGES_BYTES
+        _ => 0u64
+    }
+    n.to_u32()
+}
+
+@export("px_region_index")
+pub fn index(mut w:regions.World,data:[u8]) -> i32 { regions.read_index(mut w,data) }
+
+/// regions, placements, slots, line, min_rx, min_rz, max_rx, max_rz
+@export("px_region_world")
+pub fn world(w:regions.World,mut out:[i32]) -> u32 {
+    let all=[w.regions.to_i32(),w.placements.to_i32(),w.slots.to_i32(),w.line.to_i32(),w.min_rx,w.min_rz,w.max_rx,w.max_rz]
+    if out.len()<8 { return 0 }
+    for i in 0u64..8 { out[i]=all[i] }
+    1
+}
+
+/// rx, rz, placements, bytes
+@export("px_region_row")
+pub fn row(w:regions.World,at:u32,mut out:[i32]) -> u32 {
+    if at>=w.regions || out.len()<4 { return 0 }
+    let r=w.rows[at.to_u64()]
+    let all=[r.rx,r.rz,r.count.to_i32(),r.bytes.to_i32()]
+    for i in 0u64..4 { out[i]=all[i] }
+    1
+}
+
+@export("px_region_reason")
+pub fn reason(code:i32,mut out:[u8]) -> u32 {
+    let text=regions.reason(code)
+    let raw=std.bytes.of_str(text)
+    let n=std.num.min(raw.len(),out.len())
+    for i in 0u64..n { out[i]=raw[i] }
+    n.to_u32()
+}
+
+@export("px_region_read")
+pub fn read(w:regions.World,at:u32,data:[u8],mut items:[regions.Item]) -> i32 { regions.read_region(w,at.to_u64(),data,mut items) }
+
+@export("px_region_begin")
+pub fn begin(mut s:regions.Stream,cells:u32,shrink:u32) -> u32 { if regions.begin(mut s,cells,shrink) { 1u32 } else { 0u32 } }
+
+@export("px_region_restart")
+pub fn restart(mut s:regions.Stream) -> u32 { if regions.restart_stream(mut s) { 1u32 } else { 0u32 } }
+
+@export("px_region_removed")
+pub fn removed(mut s:regions.Stream,w:regions.World,items:[regions.Item],rx:i32,rz:i32,id:i32,absent:i32) -> i32 {
+    if absent<0 || absent>1 { return regions.E_NUMBER }
+    regions.set_removed(mut s,w,items,rx,rz,id,absent==1)
+}
+
+@export("px_region_projection")
+pub fn projection(mut s:regions.Stream,w:regions.World,rows:[u32]) -> i32 {
+    regions.project_game(mut s,w,rows)
+}
+
+@export("px_region_change_revision")
+pub fn change_revision(s:regions.Stream) -> u64 { regions.change_revision(s) }
+
+@export("px_region_change_save")
+pub fn change_save(s:regions.Stream,w:regions.World,mut out:[u8]) -> u32 {
+    let bytes=regions.save_changes(s,w)
+    if bytes.len()>out.len() { return 0 }
+    for i in 0u64..bytes.len() { out[i]=bytes[i] }
+    bytes.len().to_u32()
+}
+
+@export("px_region_change_stage")
+pub fn change_stage(mut plan:regions.Restore,s:regions.Stream,w:regions.World,bytes:[u8]) -> i32 {
+    regions.stage_changes(mut plan,s,w,bytes)
+}
+
+@export("px_region_change_row")
+pub fn change_row(plan:regions.Restore) -> i32 { regions.next_change_row(plan) }
+
+@export("px_region_change_verify")
+pub fn change_verify(mut plan:regions.Restore,w:regions.World,bytes:[u8]) -> i32 {
+    regions.verify_changes(mut plan,w,bytes)
+}
+
+@export("px_region_change_apply")
+pub fn change_apply(mut s:regions.Stream,w:regions.World,plan:regions.Restore) -> i32 {
+    regions.apply_changes(mut s,w,plan)
+}
+
+/// How often the images of the models are halved, at least least times.
+@export("px_region_shrink")
+pub fn shrink(w:regions.World,sight:f64,memory:u32,least:u32) -> u32 {
+    if sight>=64.0 && sight<=704.0 { regions.shrink_for(w,sight,memory,least) } else { 4u32 }
+}
+
+/// x, z, vx, vz, sight, reach, lead, memory in KiB, time in microseconds,
+/// loads, all. Returns the number of commands, or a negated reason code.
+@export("px_region_step")
+pub fn step(mut s:regions.Stream,w:regions.World,v:[f64],mut commands:[u32]) -> i32 {
+    if v.len()!=11 || commands.len()<regions.MAX_COMMANDS*3 { return -regions.E_SIZE }
+    for i in 7u64..11 {
+        if !(v[i]>=0.0 && v[i]<=4294967295.0 && v[i]==v[i].floor()) { return -regions.E_NUMBER }
+    }
+    let view=regions.View { x:v[0],z:v[1],vx:v[2],vz:v[3],sight:v[4],reach:v[5],lead:v[6],
+                            memory:v[7].to_u32(),time:v[8].to_u32(),loads:v[9].to_u32(),all:v[10].to_u32() }
+    let code=regions.check_view(view)
+    if code!=regions.OK { return -code }
+    if !regions.step(mut s,w,view) { return -regions.E_STATE }
+    for i in 0u64..s.count.to_u64() {
+        commands[i*3]=s.commands[i].kind
+        commands[i*3+1]=s.commands[i].index
+        commands[i*3+2]=s.commands[i].cell
+    }
+    s.count.to_i32()
+}
+
+@export("px_region_counters")
+pub fn counters(s:regions.Stream,mut out:[u32]) -> u32 {
+    let all=[s.tick,s.loading,s.arrived,s.live,s.placements,s.used,s.peak,s.holes,s.blocked,s.starved,s.spare,
+             s.loads,s.drops,s.cancels,s.failures,s.dead,s.models_live,s.models_busy,s.clear]
+    if out.len()<19 { return 0 }
+    for i in 0u64..19 { out[i]=all[i] }
+    19
+}
+
+@export("px_region_arrive")
+pub fn arrive(mut s:regions.Stream,at:u32) -> u32 { if regions.arrive(mut s,at) { 1u32 } else { 0u32 } }
+@export("px_region_lost")
+pub fn lost(mut s:regions.Stream,at:u32) -> u32 { if regions.lost(mut s,at) { 1u32 } else { 0u32 } }
+@export("px_region_placed")
+pub fn placed(mut s:regions.Stream,w:regions.World,at:u32,code:i32) -> u32 { if regions.placed(mut s,w,at,code) { 1u32 } else { 0u32 } }
+@export("px_region_model_ready")
+pub fn model_ready(mut s:regions.Stream,slot:u32) -> u32 { if regions.model_ready(mut s,slot) { 1u32 } else { 0u32 } }
+@export("px_region_model_lost")
+pub fn model_lost(mut s:regions.Stream,w:regions.World,slot:u32) -> u32 { if regions.model_lost(mut s,w,slot) { 1u32 } else { 0u32 } }
+
+@export("px_region_near")
+pub fn near(s:regions.Stream,w:regions.World,x:f64,z:f64,radius:f64) -> u32 { if regions.ready(s,w,x,z,radius) { 1u32 } else { 0u32 } }
+@export("px_region_solids")
+pub fn solids(s:regions.Stream,w:regions.World,items:[regions.Item],x:f64,z:f64,radius:f64,low:f64,top:f64,mut out:[regions.Solid]) -> i32 {
+    regions.solids(s,w,items,x,z,radius,low,top,mut out)
+}
+/// Push the circle at.xz out of the first count solids, in order.
+@export("px_region_push")
+pub fn push(list:[regions.Solid],count:u32,radius:f64,mut at:[f64]) -> u32 {
+    if at.len()<2 || count.to_u64()>list.len() { return 0 }
+    for i in 0u64..count.to_u64() { let p=regions.push_out(list[i],at[0],at[1],radius); at[0]=p.0; at[1]=p.1 }
+    1
+}
+
+// eye, right, up, forward, tan_x, tan_y, sight, detail, ground, disc, coarse
+priv fn camera(c:[f64]) -> Option<regions.Camera> {
+    if c.len()!=19 { return .None }
+    for n in c { if !n.is_finite() { return .None } }
+    let v=regions.Camera { tan_x:c[12],tan_y:c[13],sight:c[14],detail:c[15],ground:c[16],
+                           disc:if c[17]>0.0 { 1u32 } else { 0u32 },coarse:std.num.clamp(c[18],0.0,2.0).to_u32() }
+    for i in 0u64..3 { v.eye[i]=c[i]; v.right[i]=c[3+i]; v.up[i]=c[6+i]; v.forward[i]=c[9+i] }
+    .Some(v)
+}
+
+/// runs receives first and count for each batch.
+@export("px_region_cull")
+pub fn cull(s:regions.Stream,w:regions.World,items:[regions.Item],c:[f64],mut scratch:[u32],mut out:[f32],mut runs:[u32]) -> u32 {
+    let v=camera(c) ?? return 0
+    if runs.len()<regions.BATCHES*2 { return 0 }
+    let list=[regions.Run {};1536]
+    let n=regions.cull(s,w,items,v,mut scratch,mut out,mut list)
+    for i in 0u64..regions.BATCHES { runs[i*2]=list[i].first; runs[i*2+1]=list[i].count }
+    n
+}
+
+/// Turn the scratch of the last cull into stable IDs, in draw order. Two
+/// LOD rows for the same placement return the same ID. Requested only for
+/// an explicit inspection. Never expose an item address or a cell number.
+@export("px_region_cull_ids")
+pub fn cull_ids(items:[regions.Item],scratch:[u32],mut out:[i32]) -> u32 {
+    let n=out.len()
+    if n>65536 || n*2!=scratch.len() { return 0 }
+    let next=[0u32;1536]
+    for i in 0u64..n {
+        let word=scratch[i*2]
+        let item=(word/2048).to_u64()
+        let batch=(word%2048).to_u64()
+        if item>=items.len() || batch>=regions.BATCHES { return 0 }
+        if items[item].slot.to_u64()!=batch/regions.LODS || items[item].id<=0 { return 0 }
+        next[batch]+=1
+    }
+    let at=0u32
+    for i in 0u64..regions.BATCHES {
+        let count=next[i]
+        next[i]=at
+        at+=count
+    }
+    for i in 0u64..n {
+        let word=scratch[i*2]
+        let batch=(word%2048).to_u64()
+        out[next[batch].to_u64()]=items[(word/2048).to_u64()].id
+        next[batch]+=1
+    }
+    1
+}
+
+@export("px_region_cascades")
+pub fn cascades(c:[f64],sun:[f64],map:f64,mut out:[f32]) -> u32 {
+    let v=camera(c) ?? return 0
+    if sun.len()!=3 || out.len()<32 { return 0 }
+    let all=regions.cascades(v,[sun[0],sun[1],sun[2]],map)
+    for i in 0u64..32 { out[i]=all[i] }
+    1
+}
+
+@export("px_region_tour_seconds")
+pub fn tour_seconds(w:regions.World) -> u32 { regions.tour_seconds(w) }
+
+/// position, velocity, direction: eight numbers
+@export("px_region_tour")
+pub fn tour(w:regions.World,tick:u32,ticks:u32,mut out:[f64]) -> u32 {
+    if out.len()<8 { return 0 }
+    let (p,v,d)=regions.tour(w,tick.to_u64(),ticks.to_u64())
+    let all=[p[0],p[1],p[2],v[0],v[1],d[0],d[1],d[2]]
+    for i in 0u64..8 { out[i]=all[i] }
+    1
+}
+
+@export("px_region_rehearse")
+pub fn rehearse(w:regions.World,ticks:u32,delay:u32) -> u64 { regions.rehearse(w,ticks.to_u64(),delay) }
+@export("px_region_survey")
+pub fn survey(s:regions.Stream,w:regions.World,items:[regions.Item],tick:u32,ticks:u32,mut scratch:[u32],mut out:[f32]) -> u64 {
+    regions.survey(s,w,items,tick.to_u64(),ticks.to_u64(),mut scratch,mut out)
+}
+
+/// Decode a GLB with the native importer and build its levels of detail.
+/// info: for each level first float, floats, first index, indices, then the
+/// first byte and length of the colour and surface images: 16 numbers. A call
+/// with short buffers writes only info, so ask for sizes first. factors gets
+/// the 11 material numbers. Returns 1, 0 for a bad model, 2 for a footprint
+/// that differs from the index.
+@export("px_region_model")
+pub fn model(w:regions.World,slot:u32,data:[u8],mut vertices:[f32],mut indices:[u32],mut images:[u8],mut factors:[f32],mut info:[u32]) -> u32 {
+    if info.len()<16 || factors.len()<11 { return 0 }
+    let m=assets.decode(data) ?? return 0
+    if slot>=w.slots || !regions.fits(w.models[slot.to_u64()],m.vertices.view_of()) { return 2 }
+    let list=regions.levels(m.vertices.view_of(),m.indices.view_of())
+    let v=0u64
+    let n=0u64
+    for i in 0u64..3 {
+        info[i*4]=v.to_u32()
+        info[i*4+1]=list[i].vertices.len().to_u32()
+        info[i*4+2]=n.to_u32()
+        info[i*4+3]=list[i].indices.len().to_u32()
+        v+=list[i].vertices.len()
+        n+=list[i].indices.len()
+    }
+    info[12]=0
+    info[13]=m.albedo.len().to_u32()
+    info[14]=info[13]
+    info[15]=m.orm.len().to_u32()
+    for i in 0u64..11 { factors[i]=m.factors[i] }
+    regions.look(w.models[slot.to_u64()],mut factors)
+    if vertices.len()<v || indices.len()<n || images.len()<m.albedo.len()+m.orm.len() { return 1 }
+    for i in 0u64..3 {
+        let a=info[i*4].to_u64()
+        let b=info[i*4+2].to_u64()
+        for k in 0u64..list[i].vertices.len() { vertices[a+k]=list[i].vertices[k] }
+        for k in 0u64..list[i].indices.len() { indices[b+k]=list[i].indices[k] }
+    }
+    for k in 0u64..m.albedo.len() { images[k]=m.albedo[k] }
+    for k in 0u64..m.orm.len() { images[m.albedo.len()+k]=m.orm[k] }
+    1
+}
+
+/// SHA-256, so a page on a plain local network can check files as well.
+@export("px_region_hash")
+pub fn hash(data:[u8],mut out:[u8]) -> u32 {
+    if out.len()<32 { return 0 }
+    let d=std.crypto.sha256(data)
+    for i in 0u64..32 { out[i]=d[i] }
+    1
+}
+
+/// a: x, z, dx, dz, radius, foot and top above the ground. out: the new x and z. Returns 1, or a negative
+/// code when the whole step must wait.
+@export("px_region_walk")
+pub fn walk(s:regions.Stream,w:regions.World,items:[regions.Item],a:[f64],mut near:[regions.Solid],mut out:[f64]) -> i32 {
+    if a.len()!=7 || out.len()<2 { return regions.MISSING }
+    for n in a { if !n.is_finite() { return regions.MISSING } }
+    let (x,z,code)=regions.walk(s,w,items,a[0],a[1],a[2],a[3],a[4],a[5],a[6],mut near)
+    out[0]=x
+    out[1]=z
+    code
+}
+
+/// a: metres shown last frame, sight, seconds since then.
+@export("px_region_haze")
+pub fn haze(s:regions.Stream,a:[f64]) -> f64 {
+    if a.len()!=3 { return 64.0 }
+    for n in a { if !n.is_finite() { return 64.0 } }
+    regions.haze(a[0],s,a[1],a[2])
+}

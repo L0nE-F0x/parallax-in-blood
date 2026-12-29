@@ -1,0 +1,121 @@
+namespace playtest
+
+// Which jump is the problem? Every solid is a stop. The way from the player to
+// a target that asks for the least beyond what the player can do names it.
+
+@derive(Copy) priv struct Leap { from:u32 = 0, to:u32 = 0, across:f64 = 0.0, up:f64 = 0.0, covers:f64 = 0.0, over:f64 = 0.0 }
+
+/// How far a jump carries that lands `up` higher. Feet a step below an edge
+/// still catch it, and a jump up to a tenth of a second past the edge counts. Below 0 when it never gets there.
+priv fn jump_length(s:play.State,up:f64) -> f64 {
+    let high=s.settings[6].to_f64()/10.0
+    let gravity=s.settings[7].to_f64()/10.0
+    let speed=s.settings[1].to_f64()/10.0
+    if up>high+STEP { return -1.0 }
+    if high==0.0 { return if up<=0.0 { speed*(2.0*-up/gravity).sqrt() } else { 0.2 } }
+    speed*(0.1+(2.0*high/gravity).sqrt()+(2.0*std.num.max(0.0,high-up+STEP)/gravity).sqrt())
+}
+
+/// Air between two things seen from above. Turned boxes count a little wide.
+priv fn gap_between(a:play.State,i:u64,b:play.State,k:u64) -> f64 {
+    let wide=[0.0f64;4]
+    for n in 0u64..2 {
+        let j=if n==0 { i } else { k }
+        let q=if n==0 { a } else { b }
+        wide[n*2]=q.cos_yaw[j].abs()*q.half_x[j]+q.sin_yaw[j].abs()*q.half_z[j]
+        wide[n*2+1]=q.sin_yaw[j].abs()*q.half_x[j]+q.cos_yaw[j].abs()*q.half_z[j]
+    }
+    distance(std.num.max(0.0,(a.objects[i].x-b.objects[k].x).abs()-wide[0]-wide[2]),
+        std.num.max(0.0,(a.objects[i].z-b.objects[k].z).abs()-wide[1]-wide[3]))
+}
+
+/// The easiest moment for the jump from thing i to thing k. A target counts at
+/// the height where the player's head still touches it.
+priv fn leap(ahead:Vec<play.State>,i:u64,k:u64,target:bool) -> Leap {
+    let s=ahead[0]
+    let me=s.player.to_u64()
+    let foot=s.reach[me]*(if target { 1.6 } else { 1.2 })
+    let best=Leap { over:1000000.0 }
+    for n in 0u64..(if moving(s,i) || moving(s,k) { ahead.len() } else { 1u64 }) {
+        let a=ahead[n]
+        let across=std.num.max(0.0,gap_between(a,i,a,k)-foot)
+        let from=if i==me { a.objects[i].y } else { a.objects[i].y+a.tall[i] }
+        let up=(if target { std.num.max(from-1.0,a.objects[k].y-a.tall[me]) } else { a.objects[k].y+a.tall[k] })-from
+        let covers=jump_length(s,up)
+        let over=if covers<0.0 { (up-s.settings[6].to_f64()/10.0-STEP)*3.0+std.num.max(0.0,across-jump_length(s,0.0)) } else { std.num.max(0.0,across-covers) }
+        // Among possible ones the tightest margin decides which is hardest.
+        if over<best.over { best=Leap { from:s.objects[i].id,to:s.objects[k].id,across,up,covers,over } }
+    }
+    best
+}
+
+/// The jumps on the easiest way from the player to thing `goal`, or nothing
+/// when walking is enough or no solids lie between.
+priv fn way_of_leaps(ahead:Vec<play.State>,goal:u64) -> Vec<Leap> {
+    let s=ahead[0]
+    let me=s.player.to_u64()
+    let stops:Vec<u64> = [if s.support>0 && s.support!=play.LAND { (s.support-1).to_u64() } else { me }]
+    for i in 0u64..s.count.to_u64() { if i!=stops[0] && i!=goal && play.solid(s,i) { stops.push(i) } }
+    stops.push(goal)
+    let n=stops.len()
+    let cost:Vec<f64> = [1000000000.0 for _ in 0u64..n]
+    let back:Vec<u64> = [0 for _ in 0u64..n]
+    let done:Vec<bool> = [false for _ in 0u64..n]
+    let by:Vec<Leap> = [Leap {} for _ in 0u64..n]
+    cost[0]=0.0
+    loop {
+        let at=n
+        for i in 0u64..n { if !done[i] && cost[i]<1000000000.0 && (at==n || cost[i]<cost[at]) { at=i } }
+        if at==n || at==n-1 { break }
+        done[at]=true
+        for k in 1u64..n {
+            if done[k] { continue }
+            let l=leap(ahead,stops[at],stops[k],k==n-1)
+            // The nearest stop first, so that a chain of easy jumps beats a long one.
+            let price=cost[at]+l.over*100.0+l.across*0.1+0.05
+            if price<cost[k] {
+                cost[k]=price
+                back[k]=at
+                by[k]=l
+            }
+        }
+    }
+    let out:Vec<Leap> = []
+    let k=n-1
+    while k!=0 && out.len()<n {
+        out.push(by[k])
+        k=back[k]
+    }
+    out
+}
+
+/// The one to look at first: the most impossible, else the tightest.
+priv fn hardest(ways:Vec<Leap>) -> Option<Leap> {
+    let best:Option<Leap> = .None
+    let most= -1000000.0f64
+    for l in ways {
+        let need=if l.over>0.0 { 1000.0+l.over } else { l.across-l.covers }
+        if need>most {
+            most=need
+            best=Option.Some(l)
+        }
+    }
+    best
+}
+
+priv fn metres(v:f64) -> str {
+    let n=tenth(v)
+    "${if n<0 { "-" } else { "" }}${n.abs()/10}.${n.abs()%10} m"
+}
+
+priv fn leap_words(s:play.State,l:Leap) -> str {
+    let up=if l.up>0.05 { "${metres(l.up)} up" } else if l.up< -0.05 { "${metres(-l.up)} down" } else { "level" }
+    let can=if l.covers<0.0 { "A jump only rises ${metres(s.settings[6].to_f64()/10.0)}." } else { "A jump covers at most about ${metres(l.covers)} there." }
+    let start=if l.from==s.objects[s.player.to_u64()].id { "the ground" } else { "${l.from}" }
+    if l.over>0.0 { "The jump from $start to ${l.to} is out of reach: ${metres(l.across)} across and $up. $can Move them closer, or raise jump or speed." }
+    else { "The hardest jump on the way is from $start to ${l.to}: ${metres(l.across)} across and $up. $can" }
+}
+
+priv fn leap_json(l:Leap) -> str {
+    "{\"from\":${l.from},\"to\":${l.to},\"across\":${tenth(l.across)},\"up\":${tenth(l.up)},\"covers\":${tenth(std.num.max(0.0,l.covers))},\"possible\":${l.over==0.0}}"
+}

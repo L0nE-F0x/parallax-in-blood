@@ -1,0 +1,146 @@
+namespace engine
+
+/// Two solid bodies share a pivot. Each keeps all three angular degrees
+/// of freedom. The linear reaction limit is in N·s per 120 Hz tick.
+@repr(C) @derive(Copy)
+pub struct ChainJoint {
+    pub id:u32 = 0
+    pub a:u32 = 0
+    pub b:u32 = 0
+    pub pivot:[f64;3] = [0.0;3]
+    pub limit:f64 = 10.0
+}
+
+@repr(C) @derive(Copy)
+priv struct ChainLink {
+    joint:ChainJoint = ChainJoint {}
+    a:u64 = 0
+    b:u64 = 0
+    arm:[f64;3] = [0.0;3]
+    leg:[f64;3] = [0.0;3]
+    broke:u32 = 0
+    substep:u32 = 0
+    manual:bool = false
+    impulse:[f64;3] = [0.0;3]
+}
+
+@repr(C)
+pub struct ChainWorld {
+    priv live:BoxWorld
+    priv links:[ChainLink;15] = [ChainLink {};15]
+    priv count:u64 = 0
+    priv source:[u8;32] = [0u8;32]
+}
+
+@derive(Copy)
+pub struct ChainDrive {
+    pub gravity:[f64;3] = [0.0,-9.81,0.0]
+    pub release:u32 = 0          // deliberately open one joint before this tick
+    pub pair:[u32;2] = [0u32;2] // restrict the contact observation only
+}
+
+@derive(Copy)
+pub struct ChainReading {
+    pub joint:ChainJoint
+    pub a:[f64;3]
+    pub b:[f64;3]
+    pub gap_m:f64
+    pub impulse:[f64;3]          // reaction applied to b, or attempted at failure
+    pub load:f64
+    pub broke:u32
+    pub substep:u32
+    pub manual:bool
+}
+
+@derive(Copy)
+pub struct ChainReport {
+    pub contact:BoxContact = BoxContact {}
+    pub ruptures:u32 = 0
+    pub released:u32 = 0
+    pub solves:u32 = 0
+    pub retries:u32 = 0
+    pub correction_m:f64 = 0.0
+}
+
+priv fn chain_slot(w:BoxWorld,id:u32) -> u64 fails { BodyError } {
+    for i in 0u64..w.used { if w.boxes[i].id==id { return i } }
+    fail BodyError { why:"Missing chain body $id." }
+}
+
+priv fn chain_anchor(b:BoxBody,p:[f64;3]) -> [f64;3] {
+    plus3(b.center,pin_world(body_frame(b),p),1.0)
+}
+
+/// Sort stable IDs before solving. A component can be free or fixed at
+/// one body. Acyclic branching is allowed, including a shared fixed root.
+pub fn chain_world(boxes:[BoxBody],joints:[ChainJoint]) -> ChainWorld fails { BodyError } {
+    if boxes.len()<2 || boxes.len()>16 || joints.is_empty() || joints.len()>15 {
+        fail BodyError { why:"Use 2–16 bodies and 1–15 chain joints." }
+    }
+    let c=ChainWorld { live:box_world() }
+    for box in boxes { box_add(mut c.live,box)? }
+    let group=[0u64;16]
+    let fixed=[false;16]
+    for i in 0u64..c.live.used { group[i]=i; fixed[i]=c.live.boxes[i].kg==0.0 }
+    for j in joints {
+        let id=j.id
+        if id==0 || !(j.limit>=0.0001 && j.limit<=100000.0) {
+            fail BodyError { why:"Use a positive chain joint ID and a 0.0001–100000 N·s rupture limit." }
+        }
+        let a=chain_slot(c.live,j.a)?
+        let b=chain_slot(c.live,j.b)?
+        let u=group[a]
+        let v=group[b]
+        if u==v || (fixed[u] && fixed[v]) {
+            fail BodyError { why:"Joint $id closes a loop or joins two fixed roots. Keep at most one fixed body per tree." }
+        }
+        for i in 0u64..c.live.used { if group[i]==v { group[i]=u } }
+        fixed[u]=fixed[u] || fixed[v]
+        let r=sub3(j.pivot,c.live.boxes[a].center)
+        let s=sub3(j.pivot,c.live.boxes[b].center)
+        if !(bd(r,r)<=1024.0 && bd(s,s)<=1024.0) {
+            fail BodyError { why:"Place pivot $id within 32 m of both body centres." }
+        }
+        let k=c.count
+        while k>0 && c.links[k-1].joint.id>id { c.links[k]=c.links[k-1]; k-=1 }
+        if k>0 && c.links[k-1].joint.id==id { fail BodyError { why:"Duplicate chain joint ID $id." } }
+        c.links[k]=ChainLink { joint:j,a,b,arm:pin_local(body_frame(c.live.boxes[a]),r),
+                               leg:pin_local(body_frame(c.live.boxes[b]),s) }
+        c.count+=1
+    }
+    let digest=chain_origin(c)?
+    c.source=digest
+    move c
+}
+
+pub fn chain_stats(c:ChainWorld) -> BoxStats { box_stats(c.live) }
+pub fn chain_at(c:ChainWorld,index:u64) -> Option<BoxBody> { box_at(c.live,index) }
+pub fn chain_body(c:ChainWorld,id:u32) -> Option<BoxBody> { box_by_id(c.live,id) }
+pub fn chain_count(c:ChainWorld) -> u64 { c.count }
+
+pub fn chain_read(c:ChainWorld,id:u32) -> Option<ChainReading> {
+    for i in 0u64..c.count {
+        let l=c.links[i]
+        if l.joint.id!=id { continue }
+        let a=chain_anchor(c.live.boxes[l.a],l.arm)
+        let b=chain_anchor(c.live.boxes[l.b],l.leg)
+        let d=sub3(b,a)
+        return .Some(ChainReading { joint:l.joint,a,b,gap_m:bd(d,d).sqrt(),impulse:l.impulse,
+            load:bd(l.impulse,l.impulse).sqrt(),broke:l.broke,substep:l.substep,manual:l.manual })
+    }
+    .None
+}
+
+/// Translational, rotational and potential energy. The zero of potential
+/// is the world origin. Static geometry contributes no mass.
+pub fn chain_energy(c:ChainWorld,gravity:[f64;3]) -> f64 fails { BodyError } {
+    if !(bd(gravity,gravity)<=10000.0) { fail BodyError { why:"Use gravity up to 100 m/s²." } }
+    let energy=0.0f64
+    for i in 0u64..c.live.used {
+        let b=c.live.boxes[i]
+        if b.kg==0.0 { continue }
+        let spin=bd(b.spin,pin_momentum(body_frame(b),b.spin))
+        energy+=0.5*(b.kg*bd(b.velocity,b.velocity)+spin)-b.kg*bd(b.center,gravity)
+    }
+    energy
+}

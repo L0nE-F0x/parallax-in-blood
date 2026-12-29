@@ -1,0 +1,52 @@
+namespace soundfile
+
+// The one form of a sound in a project, section 15 of PLAY.md: 44 bytes of
+// header, then 16 bit PCM. The import writes nothing else, so there is no
+// search for chunks here, and a player can read any piece of a file by offset.
+pub const HEADER:u64 = 44
+pub const LONGEST:u64 = 115200044     // 600 s in stereo at 48000 Hz
+pub const CLIP_LEVEL:f32 = 0.35       // imported files beside the built-in sounds
+
+@derive(Copy)
+pub struct Wav {
+    pub rate:u32 = 0
+    pub channels:u32 = 0
+    pub frames:u64 = 0
+}
+
+priv fn word(b:[u8],at:u64) -> u32 {
+    b[at].to_u32()|b[at+1].to_u32()<<8|b[at+2].to_u32()<<16|b[at+3].to_u32()<<24
+}
+
+priv fn tag(b:[u8],at:u64,name:str) -> bool {
+    for i in 0u64..4u64 { if b[at+i]!=name.byte(i) { return false } }
+    true
+}
+
+/// What the header says, or .None when it is not exactly the header that the
+/// import writes for a file of `size` bytes.
+pub fn wav(head:[u8],size:u64) -> Option<Wav> {
+    if head.len()<HEADER || size<=HEADER || size>LONGEST { return .None }
+    let channels=word(head,20)>>16
+    let rate=word(head,24)
+    let data=size-HEADER
+    let known=match rate { 8000 | 11025 | 16000 | 22050 | 24000 | 32000 | 44100 | 48000 => true, _ => false }
+    if !known || (channels!=1 && channels!=2) || data%(channels*2).to_u64()!=0 { return .None }
+    let right=tag(head,0,"RIFF") && word(head,4).to_u64()==data+36 && tag(head,8,"WAVE") && tag(head,12,"fmt ") &&
+        word(head,16)==16 && word(head,20)&65535==1 && word(head,28)==rate*channels*2 &&
+        word(head,32)==(channels*2|16<<16) && tag(head,36,"data") && word(head,40).to_u64()==data
+    if !right { return .None }
+    .Some(Wav { rate: rate, channels: channels, frames: data/(channels*2).to_u64() })
+}
+
+@inline priv fn sample(b:[u8],at:u64) -> i32 {
+    let v=b[at].to_i32()|b[at+1].to_i32()<<8
+    if v>=32768 { v-65536 } else { v }
+}
+
+/// Appends the samples of any piece behind the header, from -1 to below 1.
+/// Stereo stays interleaved. Half a sample at the end is left out.
+pub fn wav_samples(bytes:[u8],mut out:Vec<f32>) {
+    let n=bytes.len()/2
+    for i in 0u64..n { out.push(sample(bytes,i*2).to_f32()/32768.0f32) }
+}

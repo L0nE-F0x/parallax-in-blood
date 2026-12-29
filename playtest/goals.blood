@@ -1,0 +1,105 @@
+namespace playtest
+
+// What the test player wants next, read from the same facts a person sees.
+
+priv fn optional(s:play.State,i:u64) -> bool { play.has(s.flags[i],play.OPTIONAL) }
+priv fn needs(s:play.State,bit:i32) -> bool { play.has(s.settings[19],bit) }
+
+/// Things worth going to, in three groups. A later one is only tried when
+/// nothing in an earlier one works.
+priv struct Goals {
+    near:Vec<u64> = []     // bring the win closer
+    ways:Vec<u64> = []     // may open the way
+    rest:Vec<u64> = []     // some rule waits for them
+    leave:u64 = 128        // step off this first
+    comes:bool = false     // waiting may help
+    wins:u32 = 0           // the last tick at which time itself helps to win
+    opens:u32 = 0          // the same for time that may open a way
+}
+
+priv fn goals_of(s:play.State) -> Goals {
+    let win=aims(s)
+    let open=openers(s)
+    let out=Goals { leave:win.leave,comes:win.comes,wins:win.due,opens:open.due }
+    for i in 0u64..s.count.to_u64() {
+        if win.want[i] { out.near.push(i) }
+        if open.want[i] { out.ways.push(i) } else if play.here(s,i) && rule_waits(s,i) && !fatal(s,i) { out.rest.push(i) }
+    }
+    out
+}
+
+priv fn nowhere_to_go(g:Goals) -> bool { g.near.is_empty() && g.ways.is_empty() && g.rest.is_empty() }
+
+/// Does a rule still wait for something the player can do to thing i, whatever
+/// the rule does then?
+priv fn rule_waits(s:play.State,i:u64) -> bool {
+    for n in 0u64..s.rule_count.to_u64() {
+        let event=column(s,n,0)
+        let subject=column(s,n,1)
+        if s.seen[n]>0 || !play.counts_for_any(event,s.role[i]) && subject!=i.to_i32()+1 { continue }
+        let can=match event {
+            2 => !play.is_following(s,i)
+            4 => !play.is_open(s,i)
+            5 => play.beatable(s,i)
+            6 => subject>0 || s.times[i]==0
+            _ => false
+        }
+        if can && (subject==0 || (subject==i.to_i32()+1 && s.times[i]<std.num.max(1,column(s,n,2)).to_u32())) { return true }
+    }
+    false
+}
+
+/// How near the player has to come to do something with thing i, and whether
+/// it has to be in plain sight.
+priv fn working_range(s:play.State,i:u64) -> (f64,bool) {
+    let r=s.reach[s.player.to_u64()]
+    if !play.beatable(s,i) { return (contact_range(s,i,r),false) }
+    match s.settings[8] {
+        2 => (std.num.min(s.settings[11].to_f64()*0.07,5.0),true)
+        3 => (r+0.9,true)
+        1 => (r+1.6,true)
+        _ => (contact_range(s,i,r),false)
+    }
+}
+
+/// A solid keeps the player outside, so the last cell of the way is the one
+/// beside it. From there follow_way walks straight into it.
+priv fn contact_range(s:play.State,i:u64,r:f64) -> f64 { if play.solid(s,i) { r+0.5 } else { r*0.95 } }
+
+/// The most points anything asks for. It never changes, so points already made
+/// keep their worth.
+priv fn points_asked(s:play.State) -> i64 {
+    let out=if needs(s,play.WIN_SCORE) { s.settings[20].to_i64() } else { 0i64 }
+    for n in 0u64..s.rule_count.to_u64() {
+        let action=column(s,n,3)
+        if column(s,n,0)==7 && action!=5 && action!=8 && action!=10 { out=std.num.max(out,column(s,n,2).to_i64()) }
+    }
+    out
+}
+
+/// Grows whenever something is achieved. Damage dealt counts a little.
+priv fn achieved(s:play.State) -> i64 {
+    let sum=s.collected.to_i64()*20+s.defeated.to_i64()*20+s.keys.to_i64()*12
+    if s.status==play.WON { sum+=10000 }
+    let asked=points_asked(s)
+    if asked>0 { sum+=std.num.min(s.score.to_i64(),asked)*std.num.max(1,400/asked) }
+    for i in 0u64..s.count.to_u64() {
+        let role=s.role[i]
+        if i<s.base.to_u64() && s.times[i]>0 {
+            if role==play.SWITCH || role==play.ZONE || role==play.CHECKPOINT || role==play.DOOR || role==play.POWER { sum+=12 }
+            // An ally brought home was worth 12 while following.
+            if role==play.ALLY { sum+=16 }
+        }
+        // A plate that comes up again is worth pressing again.
+        if play.is_following(s,i) || (role==play.SWITCH && play.is_open(s,i)) { sum+=12 }
+        if s.full[i]>0 && (role==play.ENEMY || role==play.SPAWNER || role==play.WALL || role==play.TURRET) { sum+=std.num.min(9,s.full[i]-s.life[i]).to_i64() }
+    }
+    for n in 0u64..s.rule_count.to_u64() {
+        let event=column(s,n,0)
+        // Time passes and harm comes by themselves.
+        if s.seen[n]>0 && event!=8 && event!=9 && event!=12 { sum+=3 }
+        let count=column(s,n,2)
+        if event>1 && event<7 && count>1 { sum+=std.num.min(happened(s,n),count.to_u32()).to_i64()*12 }
+    }
+    sum
+}

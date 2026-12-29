@@ -1,0 +1,57 @@
+namespace play
+
+test "every default lies inside its own range" {
+    for i in 0u64..SETTINGS {
+        assert SETTING_LOW[i]<=SETTING_DEFAULT[i] && SETTING_DEFAULT[i]<=SETTING_HIGH[i]
+    }
+    // ID and role have no default. Every other column does.
+    for i in 2u64..COLUMNS {
+        assert COLUMN_LOW[i]<=COLUMN_DEFAULT[i] && COLUMN_DEFAULT[i]<=COLUMN_HIGH[i]
+    }
+    for i in 0u64..RULE_COLUMNS { assert RULE_LOW[i]<=RULE_HIGH[i] }
+}
+
+test "tables agree with the enumerations and the reserved columns" {
+    assert COLUMN_HIGH[1].to_u64()+1==ROLES.len() && COLUMN_HIGH[2].to_u64()+1==MOTIONS.len()
+    assert RULE_HIGH[0].to_u64()+1==EVENTS.len() && RULE_HIGH[3].to_u64()+1==ACTIONS.len()
+    assert RULE_HIGH[6].to_u64()+1==MESSAGES_END && MAX_TEXTS==ITEM_TEXT+4 && ITEM_TEXT==TIME_TIP_TEXT+1 && SETTING_LOW[1]==0
+    for i in 0u64..SETTINGS {
+        assert SETTING_NAMES[i].is_empty()==(i>=RESERVED)
+        if i>=RESERVED { assert SETTING_LOW[i]==0 && SETTING_HIGH[i]==0 }
+    }
+    for n in 0u64..PLAYER_NUMBERS.len() {
+        std.r#test.assert_eq("set $n",ACTIONS[FIRST_SET.to_u64()+n],"set_${SETTING_NAMES[PLAYER_NUMBERS[n]]}")
+    }
+    assert set_by(15).is_none() && set_by(16)==.Some(1u64) && set_by(29)==.Some(15u64) && set_by(30).is_none()
+    assert SETTING_DEFAULT[32]==0x2b3a4a && SETTING_DEFAULT[34]==0x35e0d0
+    assert SETTING_DEFAULT[35]==0x1a2a55 && SETTING_DEFAULT[36]==0x8fb4d8
+    assert text_limit(0)==40 && text_limit(5)==200 && text_limit(31)==80 && text_limit(32)==40 && text_limit(33)==60 && text_limit(TOUCH_HINT_TEXT)==text_limit(2)
+    assert text_limit(DAMAGE_TIP_TEXT)==56 && text_limit(TIME_TIP_TEXT)==56
+    let row=component(7,PICKUP)
+    assert row[0]==7 && row[1]==2 && row[12]==100 && row[14]== -1
+}
+
+// A wrong word or a short table would put the pickers and the file out of step.
+priv fn check_field(name:str,kind:str,unit:str,low:i32,high:i32) {
+    let words=names_of(name)
+    if kind=="enum" {
+        assert words.len()==(high-low+1).to_u64()
+    } else if kind=="bits" {
+        let top=1i32
+        for _ in words { top*=2 }
+        assert low==0 && high==top-1
+    } else {
+        assert words.is_empty()
+        assert kind=="int" || kind=="id" || (kind=="bool" && low==0 && high==1) ||
+            (kind=="colour" && low<=0 && high==0xffffff) || (kind=="sound" && low==0 && high==MOST_SOUNDS)
+    }
+    assert unit.is_empty() || kind=="int"
+    for word in words { assert !word.is_empty() }
+}
+
+test "kinds, names and units fit the ranges" {
+    for i in 0u64..SETTINGS { check_field(SETTING_NAMES[i],SETTING_KINDS[i],SETTING_UNITS[i],SETTING_LOW[i],SETTING_HIGH[i]) }
+    for i in 0u64..COLUMNS { check_field(COLUMN_NAMES[i],COLUMN_KINDS[i],COLUMN_UNITS[i],COLUMN_LOW[i],COLUMN_HIGH[i]) }
+    for i in 0u64..RULE_COLUMNS { check_field(RULE_NAMES[i],RULE_KINDS[i],RULE_UNITS[i],RULE_LOW[i],RULE_HIGH[i]) }
+    assert names_of("event")[0]=="start" && names_of("role")[1]=="player"
+}

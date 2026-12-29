@@ -1,0 +1,98 @@
+namespace engine
+
+priv fn pelvis_pair() -> [PelvisLeg;2] {
+    [PelvisLeg { hip:[0.11,0.92,0.0],pole:[0.19,0.5,1.2],ankle:[0.11,0.09,0.0],upper:0.43,lower:0.43 },
+     PelvisLeg { hip:[-0.11,0.92,0.0],pole:[-0.19,0.5,1.2],ankle:[-0.11,0.09,0.0],upper:0.43,lower:0.43 }]
+}
+
+test "pelvis finds the least shared correction across two planted feet" {
+    let legs=pelvis_pair()
+    let still=pelvis_solve(legs,0.3,0.2)?
+    assert still.offset==0.0 && still.missed==0 && still.planted==3
+    legs[0].ankle=[0.13,-0.04,0.24]
+    let short=pelvis_solve(legs,0.0,0.0)?
+    assert short.missed==1 && short.legs[0].miss>0.12
+    let fixed=pelvis_solve(legs,0.3,0.2)?
+    assert fixed.offset< -0.13 && fixed.offset==fixed.high && fixed.low<=fixed.high
+    assert fixed.missed==0 && fixed.horizontal==0
+    for p in fixed.legs {
+        let upper=sub3(p.knee,p.hip)
+        let lower=sub3(p.ankle,p.knee)
+        assert (bd(upper,upper).sqrt()-0.43).abs()<1e-9
+        assert (bd(lower,lower).sqrt()-0.43).abs()<1e-9
+        assert p.miss<1e-9 && p.knee[2]>0.0
+    }
+    let reverse=pelvis_solve([legs[1],legs[0]],0.3,0.2)?
+    assert reverse.offset==fixed.offset && reverse.legs[1].ankle==fixed.legs[0].ankle
+}
+
+test "pelvis respects support priority, height budget and unreachable horizontal targets" {
+    let legs=pelvis_pair()
+    legs[0].ankle[1]= -0.64
+    let low=pelvis_solve(legs,0.24,0.12)?
+    assert low.low>low.high && low.missed==1 && low.offset== -0.24
+    legs[0].ankle=[1.5,0.09,0.0]
+    let far=pelvis_solve(legs,0.20,0.10)?
+    assert far.missed==1 && far.horizontal==1 && far.legs[0].miss>0.40
+    legs[0].ankle=[0.11,1.46,0.0]
+    let above=pelvis_solve(legs,0.2,0.04)?
+    assert above.missed&1==1 && above.legs[0].ankle[1]<above.legs[0].hip[1] && above.legs[0].miss>0.5
+    legs[0].ankle=[0.11,0.79,0.0]
+    legs[0].planted=false
+    let swing=pelvis_solve(legs,0.3,0.3)?
+    assert swing.missed==1 && swing.planted==2 && swing.legs[1].miss<1e-9
+    legs[1].planted=false
+    let free=pelvis_solve(legs,0.3,0.3)?
+    assert free.offset==0.0 && free.planted==0
+    legs[0].planted=true
+    let rise=pelvis_solve(legs,0.3,0.3)?
+    assert rise.offset>0.15 && rise.missed==2 && rise.legs[0].miss<1e-9
+}
+
+test "pelvis rejects invalid arcs, travel and singular limbs" {
+    let legs=pelvis_pair()
+    assert (try pelvis_solve(legs,-0.1,0.1)) is .Err
+    assert (try pelvis_solve(legs,0.1,5.1)) is .Err
+    legs[1].flex=[90.0,15.0]
+    assert (try pelvis_solve(legs,0.1,0.1)) is .Err
+    legs=pelvis_pair()
+    legs[0].pole=legs[0].hip
+    assert (try pelvis_solve(legs,0.0,0.0)) is .Err
+    legs[0].upper=0.0
+    assert (try pelvis_solve(legs,0.0,0.0)) is .Err
+}
+
+test "pelvis blends extension without leaving the common reach interval" {
+    let pair=pelvis_pair()
+    let soft=pelvis_soft(pair,0.2,0.1,0.12)?
+    assert soft.offset< -0.01 && soft.low<=soft.offset && soft.offset<=soft.high && soft.missed==0
+    let still=pelvis_soft(pair,0.2,0.1,0.0)?
+    assert still.offset==0.0 && still.low==soft.low && still.high==soft.high
+    for i in 0u64..101 {
+        pair[0].ankle[1]=0.05+0.001*i.to_f64()
+        let hard=pelvis_solve(pair,0.2,0.1)?
+        let smooth=pelvis_soft(pair,0.2,0.1,0.12)?
+        let mirror=pelvis_soft([pair[1],pair[0]],0.2,0.1,0.12)?
+        assert smooth.missed==0 && smooth.offset==mirror.offset && smooth.offset<=hard.offset
+        assert smooth.low==hard.low && smooth.high==hard.high && smooth.offset>=smooth.low
+        assert smooth.legs[0].miss<1e-9 && smooth.legs[1].miss<1e-9
+    }
+    assert (try pelvis_soft(pair,0.2,0.1,-0.001)) is .Err
+    assert (try pelvis_soft(pair,0.2,0.1,5.01)) is .Err
+}
+
+test "pelvis softness keeps unstable swing priority and travel refusal explicit" {
+    let pair=pelvis_pair()
+    let clipped=pelvis_soft(pair,0.01,0.1,1.0)?
+    assert clipped.offset== -0.01 && clipped.missed==0
+    pair[0].ankle[1]= -0.65
+    let deep=pelvis_soft(pair,0.26,0.1,0.12)?
+    let ordinary=pelvis_solve(pair,0.26,0.1)?
+    assert deep.offset==ordinary.offset && deep.missed==ordinary.missed && deep.missed==1
+    pair[0].planted=false
+    let airborne=pelvis_soft(pair,0.26,0.1,0.12)?
+    assert airborne.missed==1 && airborne.planted==2 && airborne.legs[1].miss<1e-9
+    pair[1].planted=false
+    let free=pelvis_soft(pair,0.26,0.1,0.12)?
+    assert free.offset==0.0 && free.planted==0
+}

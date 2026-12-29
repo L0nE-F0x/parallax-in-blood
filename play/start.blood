@@ -1,0 +1,200 @@
+namespace play
+
+// From a payload to tick 0.
+pub fn start(mut s:State,payload:[u8],seed:u32) -> bool {
+    let .Some(pair)=unpack(payload) else { return false }
+    s=State { seed }
+    build(mut s,pair.0,pair.1)
+    true
+}
+
+priv fn tenths(n:i32) -> f64 { n.to_f64()/10.0 }
+
+/// Unset values take the motion's or the role's default, in tenths.
+priv fn usual_speed(motion:i32) -> i32 {
+    match motion {
+        1 => 20          // patrol
+        2 | 3 | 11 => 30 // orbit, chase, follow
+        4 => 35          // flee
+        5 => 15          // wander
+        6 => 90          // spin, degrees each second
+        9 => 30          // scroll
+        10 => 180        // track, degrees each second
+        _ => 0
+    }
+}
+
+/// These motions need `range` for the size of their path.
+priv fn has_path(motion:i32) -> bool { motion==PATROL || motion==ORBIT || motion==WANDER || motion==BOB || motion==SCROLL }
+
+/// How near the player must be for a turret to fire or a spawner to work, in
+/// tenths. 0 is anywhere.
+pub fn sight(s:State,i:u64) -> i32 {
+    if !has_path(s.motion[i]) { s.range[i] } else if s.role[i]==TURRET { TURRET_SIGHT } else { 0 }
+}
+
+priv const TURRET_SIGHT:i32 = 150
+
+priv fn usual_range(role:i32,motion:i32) -> i32 {
+    if role==TURRET && !has_path(motion) { return TURRET_SIGHT }
+    match motion {
+        1 => 40
+        2 => 20
+        3 => 100
+        4 => 50
+        5 => 40
+        7 => 2
+        9 => 200
+        11 => 200
+        _ => 0
+    }
+}
+
+priv fn seconds(ticks_of_tenths:i32) -> u32 { (ticks_of_tenths*12).to_u32() }
+
+priv fn build(mut s:State,doc:Doc,extents:[i32]) {
+    for i in 0u64..26 { s.settings[i]=doc.settings[i] }
+    s.count=doc.items.len().to_u32()
+    s.base=s.count
+    s.next_id=SPAWN_ID
+    // Two rounds of a multiplicative hash keep neighbouring seeds apart.
+    let mixed=(s.seed.to_u64()*2654435761+1013904223)%4294967296
+    s.random=((mixed*2246822519+3266489917)%4294967296).to_u32()
+    if s.random==0 { s.random=1 }
+    let index:Map<i32,i32> = Map.new<i32,i32>()
+    for i in 0u64..doc.items.len() { index.insert(doc.items[i].id,i.to_i32()+1) }
+
+    for i in 0u64..doc.items.len() {
+        let p=doc.items[i]
+        let c=if doc.find(p.id) is .Some(k) { doc.components[k] } else { component(p.id,SCENERY) }
+        let role=c[1]
+        let motion=c[2]
+        s.role[i]=role
+        s.motion[i]=motion
+        s.link[i]=index.get_cloned(c[3]) ?? 0
+        s.speed[i]=if c[5]>0 { c[5] } else { usual_speed(motion) }
+        s.range[i]=if c[6]>0 { c[6] } else { usual_range(role,motion) }
+        s.angle[i]=c[7]
+        s.period[i]=c[8]
+        s.value[i]=c[9]
+        s.full[i]=if role==ENEMY && c[10]==0 { 1 } else { c[10] }
+        s.life[i]=s.full[i]
+        s.flags[i]=c[11]
+
+        let size=c[12].to_f64()/100.0
+        let tall=p.height.to_f64()*size
+        let hx=extents[p.slot.to_u64()*2].to_f64()/10000.0*tall
+        let hz=extents[p.slot.to_u64()*2+1].to_f64()/10000.0*tall
+        s.size[i]=size
+        s.tall[i]=tall
+        shape(mut s,i,role,c[4],hx,hz,tall)
+
+        s.home_x[i]=p.x.to_f64()
+        s.home_z[i]=p.z.to_f64()
+        s.home_y[i]=tenths(c[13])
+        let (sin,cos)=sin_cos(p.yaw.to_f64()/360.0)
+        s.sin_yaw[i]=sin
+        s.cos_yaw[i]=cos
+        let yaw=if p.yaw>180 { p.yaw-360 } else { p.yaw }
+        s.objects[i]=Object {
+            x:s.home_x[i],y:s.home_y[i],z:s.home_z[i],yaw:yaw.to_f64()*TURN/360.0,
+            scale:size,id:p.id.to_u32(),kind:(p.slot+1).to_u32(),source:p.id.to_u32()
+        }
+        if !has(c[11],TEMPLATE) && !has(c[11],INACTIVE) { mark(mut s,i,PRESENT,true) }
+        arm(mut s,i)
+
+        if role==PLAYER {
+            s.player=i.to_u32()
+            s.face_x=sin
+            s.face_z=cos
+        }
+        if has(c[11],TEMPLATE) || has(c[11],OPTIONAL) { continue }
+        if role==PICKUP || role==ALLY { s.total+=1 }
+        if role==ENEMY { s.enemies+=1 }
+    }
+    // Copies from a limited spawner are promised, so they count from tick 0.
+    for i in 0u64..s.base.to_u64() {
+        if promises(s,i) { s.enemies+=s.value[i].to_u32() }
+    }
+
+    s.rule_count=doc.rules.len().to_u32()
+    for i in 0u64..doc.rules.len() {
+        for k in 0u64..RULE_COLUMNS {
+            let n=doc.rules[i][k]
+            // Scene references become table positions, 0 for none. A
+            // streamed item keeps its actual ID, even outside a live cell.
+            let scene=(k==1 && doc.rules[i][0]!=ON_PHASE) || (k==4 && doc.rules[i][3]!=REMOVE_SCENERY)
+            s.rules[i*RULE_COLUMNS+k]=if scene { index.get_cloned(n) ?? 0 } else { n }
+        }
+    }
+    s.health=s.settings[14].to_u32()
+    s.lives=s.settings[16].to_u32()
+    s.limit=seconds(s.settings[17])
+    s.time_left=s.limit
+    s.grounded=1
+    s.by_look=if doc.settings[26]==FIRST_PERSON { 1 } else { 0 }
+    s.no_ground=if doc.settings[33]==5 { 1 } else if doc.settings[41]==1 { 2 } else { 0 }
+    stand_clear(mut s,Land {})
+    let log=HitLog { enabled:false }
+    settle(mut s,mut log)
+    publish(mut s)
+}
+
+/// A required spawner with a count of enemies. Winning waits for all of them.
+priv fn promises(s:State,i:u64) -> bool {
+    s.role[i]==SPAWNER && s.value[i]>0 && s.link[i]>0 && !has(s.flags[i],TEMPLATE) && !has(s.flags[i],OPTIONAL) &&
+        s.role[(s.link[i]-1).to_u64()]==ENEMY
+}
+
+/// Shared by collision and Studio's preview of a hull's natural response.
+pub fn player_reach(hx:f64,hz:f64,tall:f64,radius:i32) -> f64 {
+    if radius>0 { tenths(radius) }
+    else { limit((hx+hz)*0.5,larger(0.12,tall*0.14),larger(0.14,tall*0.3)) }
+}
+
+// Bodies that walk or fly are circles, so they never catch on their own
+// corners. Everything placed as scenery keeps the model's turned box.
+priv fn shape(mut s:State,i:u64,role:i32,radius:i32,hx:f64,hz:f64,tall:f64) {
+    let middle=(hx+hz)*0.5
+    let reach=match role {
+        // A model with its arms out must not be as wide as its arms.
+        1 | 18 => player_reach(hx,hz,tall,radius)
+        5 => larger(0.12,middle)
+        2 | 8 | 13 => larger(hx,hz)+0.15
+        16 => larger(0.06,larger(hx,hz))
+        _ => 0.0
+    }
+    if radius>0 { reach=tenths(radius) }
+    if reach>0.0 {
+        mark(mut s,i,ROUND,true)
+        s.half_x[i]=reach
+        s.half_z[i]=reach
+        s.reach[i]=reach
+    } else {
+        s.half_x[i]=larger(0.03,hx)
+        s.half_z[i]=larger(0.03,hz)
+        s.reach[i]=distance(s.half_x[i],s.half_z[i])
+    }
+}
+
+/// First timer and motion phase, at the start and whenever an object returns.
+priv fn arm(mut s:State,i:u64) {
+    s.phase_of[i]=0.0
+    s.aim_x[i]=0.0
+    s.aim_z[i]=0.0
+    mark(mut s,i,LANDED,false)
+    mark(mut s,i,PULLED,false)
+    if s.role[i]==SPAWNER || s.role[i]==TURRET {
+        s.timer[i]=s.tick+std.num.min(emit_period(s,i),120u32)
+    } else if s.motion[i]==WANDER {
+        s.timer[i]=s.tick
+    }
+    if s.motion[i]==WANDER {
+        s.aim_x[i]=s.home_x[i]
+        s.aim_z[i]=s.home_z[i]
+    }
+}
+
+priv fn emit_period(s:State,i:u64) -> u32 {
+    if s.period[i]>0 { seconds(s.period[i]) } else if s.role[i]==TURRET { 180u32 } else { 360u32 }
+}

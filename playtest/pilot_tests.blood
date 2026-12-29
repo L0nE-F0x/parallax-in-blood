@@ -1,0 +1,294 @@
+namespace playtest
+
+// Small worlds for the test player. Slot 0 is a unit cube, slot 1 a slim body,
+// slot 2 a 4 m wide slab and slot 3 a gem, as in play/samples.
+priv const SHAPES:[i32;8] = [5000,5000,2500,2000,20000,20000,3500,3500]
+
+priv fn world_of(win:i32) -> play.Doc {
+    let d=play.Doc {}
+    d.settings[19]=win
+    let _=add(mut d,play.PLAYER,0,0,1,2)
+    d
+}
+
+/// Adds a placement with a component and returns its ID.
+priv fn add(mut d:play.Doc,role:i32,x:i32,z:i32,slot:i32,height:i32) -> i32 {
+    let id=d.items.len().to_i32()+1
+    d.items.push(play.Item { x,z,height,slot,id })
+    d.components.push(play.component(id,role))
+    id
+}
+
+priv fn put(mut d:play.Doc,id:i32,column:u64,n:i32) { d.components[(id-1).to_u64()][column]=n }
+
+priv fn started(d:play.Doc) -> play.State {
+    let s=play.State {}
+    let bytes=play.encode(d,SHAPES) ?? { assert false; [] }
+    assert play.start(mut s,bytes,1)
+    s
+}
+
+/// One game of the given style, up to a minute.
+priv fn game(d:play.Doc,style:str) -> Pilot { play_once(started(d),style,1,7200,WORK) }
+
+/// The value in the message, because a failed test only prints that.
+priv fn expect_same(what:str,got:str,want:str) needs { std.test.Asserts } { std.r#test.assert_eq("$what: $got",got.clone(),want.clone()) }
+
+/// How it went: won, lost, or the reason it stopped.
+priv fn outcome(d:play.Doc,style:str) -> str {
+    ending(game(d,style))
+}
+
+priv fn ending(p:Pilot) -> str { if ended(p.run) { status_word(p.run.s.status) } else { stop_reason(p) } }
+
+test "solid targets are walked into, or stood on, by every style that tries to win" {
+    for style in ["expert","careful","reckless"] {
+        for spot in [[0i32,4],[1,5],[3,3],[-4,-2]] {
+            for case in [(play.GOAL,0i32,2i32),(play.GOAL,3,2),(play.PICKUP,3,1),(play.PICKUP,0,1),(play.KEY,3,0),(play.SWITCH,0,0),(play.SWITCH,2,0)] {
+                let d=world_of(case.2)
+                d.items[0].x=spot[0]
+                d.items[0].z=spot[1]
+                let id=add(mut d,case.0,0,-4,case.1,1)
+                put(mut d,id,11,play.SOLID)
+                if case.0==play.KEY { d.rules.push([2,id,1,9,0,0,0]) }
+                if case.0==play.SWITCH { d.rules.push([4,id,1,9,0,0,0]) }
+                let p=game(d,style)
+                std.r#test.assert_eq("$style, role ${case.0} slot ${case.1} from ${spot[0]} ${spot[1]}",ending(p),"won")
+                // Straight into it, not by wandering around until it happens.
+                assert p.run.s.tick<420
+            }
+        }
+    }
+    // Over nothing, level with the start: only landing on it touches it.
+    for style in ["expert","careful"] {
+        let d=world_of(2)
+        d.settings[6]=20
+        d.settings[3]=0
+        d.settings[33]=5
+        let _=add(mut d,play.PLATFORM,0,0,2,1)
+        let goal=add(mut d,play.GOAL,0,-6,2,1)
+        put(mut d,goal,11,play.SOLID)
+        std.r#test.assert_eq("$style lands on the goal",outcome(d,style),"won")
+    }
+    // With a wall of blocks around it there is still no way.
+    let d=world_of(2)
+    d.items[0].z=6
+    let goal=add(mut d,play.GOAL,0,-4,0,1)
+    put(mut d,goal,11,play.SOLID)
+    for x in -2i32..3 { for z in -2i32..3 { if x.abs()==2 || z.abs()==2 { let _=add(mut d,play.WALL,x,z-4,0,1) } } }
+    std.r#test.assert_eq("walled in",outcome(d,"expert"),"unreachable")
+}
+
+test "a rule about anything collected takes pickups, keys, powers and saved allies" {
+    let d=world_of(0)
+    d.items[0].z=6
+    let _=add(mut d,play.PICKUP,-5,0,3,1)
+    let _=add(mut d,play.KEY,5,0,3,1)
+    let _=add(mut d,play.POWER,-5,-5,3,1)
+    let _=add(mut d,play.ALLY,5,-5,1,2)
+    let _=add(mut d,play.GOAL,0,-8,0,1)
+    d.rules.push([2,0,4,9,0,0,0])
+    std.r#test.assert_eq("four kinds",outcome(d,"expert"),"won")
+    // The four are all there is.
+    d.rules[0][2]=5
+    assert outcome(d,"expert")!="won"
+}
+
+/// A row of blocks at z 0 with a locked door in the middle. The key lies on
+/// the player's side at x 6 and the goal on the other. `gap` leaves out a block.
+priv fn gate(gap:i32) -> (play.Doc,i32,i32) {
+    let d=world_of(2)
+    d.settings[21]=100
+    d.settings[22]=120
+    d.items[0].z=6
+    let _=add(mut d,play.GOAL,0,-6,3,1)
+    for x in -5i32..6 { if x!=0 && x!=gap { let _=add(mut d,play.WALL,x*2,0,0,2) } }
+    let door=add(mut d,play.DOOR,0,0,0,2)
+    let key=add(mut d,play.KEY,6,6,3,1)
+    put(mut d,key,3,door)
+    (d,door,key)
+}
+
+priv fn unused_ids(d:play.Doc,style:str,seeds:u32) -> str {
+    let idle=Idle {}
+    for seed in 1u32..seeds+1 {
+        let s=play.State {}
+        let bytes=play.encode(d,SHAPES) ?? { assert false; [] }
+        assert play.start(mut s,bytes,seed)
+        note_run(mut idle,play_once(s,style,seed,7200,WORK).run)
+    }
+    let shown=idle_json(idle,started(d))
+    if idle_warning(idle,started(d)) is .Some(words) { return "${idle.wins} $shown $words" }
+    "${idle.wins} $shown"
+}
+
+test "a gate that winning runs walk around is named, one they need is not" {
+    let (shut,_,_)=gate(99)
+    expect_same("needed",unused_ids(shut,"expert",3),"3 ,\"unused\":[]")
+    // One block is missing far from the key, so nobody fetches it.
+    let (open,door,key)=gate(-3)
+    expect_same("walked around",unused_ids(open,"expert",3),
+        "3 ,\"unused\":[$door,$key] {\"code\":\"unused\",\"message\":\"None of the 3 winning runs used door $door or key $key: close the way around them, or take them out.\"}")
+    // Picking the key up on the way opens the door, but that is not needing it.
+    let (near,_,_)=gate(4)
+    near.items[key.to_u64()-1].x=8
+    near.items[key.to_u64()-1].z=2
+    near.items[0].x=8
+    let s=game(near,"expert").run.s
+    assert s.status==play.WON && s.keys==1
+    expect_same("in passing",unused_ids(near,"expert",1),
+        "1 ,\"unused\":[$door,$key] {\"code\":\"unused\",\"message\":\"The one winning run did not use door $door or key $key: close the way around them, or take them out.\"}")
+    // One winning run that goes through is enough, whichever it is.
+    let runs=[game(open,"expert").run,game(open,"expert").run]
+    runs[1].used[(door-1).to_u64()]=true
+    runs[1].s.times[(key-1).to_u64()]=1
+    for order in [[0u64,1],[1,0]] {
+        let idle=Idle {}
+        for k in order { note_run(mut idle,runs[k]) }
+        expect_same("either order","${idle.wins}${idle_json(idle,runs[0].s)}","2,\"unused\":[]")
+    }
+    // Without a win there is nothing to say.
+    expect_same("no win",unused_ids(shut,"idle",2),"0 ,\"unused\":[]")
+}
+
+test "platforms and switches count as used through rules, and only with a job" {
+    // A lift over nothing is the only way. A second one goes nowhere, and a
+    // still one is just ground.
+    let d=world_of(2)
+    d.settings[3]=0
+    d.settings[33]=5
+    let _=add(mut d,play.PLATFORM,0,0,2,1)
+    let ferry=add(mut d,play.PLATFORM,0,-4,2,1)
+    put(mut d,ferry,2,play.PATROL)
+    put(mut d,ferry,7,180)
+    put(mut d,ferry,6,80)
+    put(mut d,ferry,5,20)
+    let other=add(mut d,play.PLATFORM,12,-8,2,1)
+    put(mut d,other,2,play.PATROL)
+    let _=add(mut d,play.PLATFORM,-6,0,2,1)
+    let _=add(mut d,play.PLATFORM,0,-16,2,1)
+    let goal=add(mut d,play.GOAL,0,-16,3,1)
+    put(mut d,goal,13,10)
+    expect_same("ferry",unused_ids(d,"expert",1),"1 ,\"unused\":[$other] {\"code\":\"unused\",\"message\":\"The one winning run did not use platform $other: close the way around it, or take it out.\"}")
+    // A switch whose rule wins is needed. One that only says something is not.
+    let w=world_of(0)
+    w.items[0].z=5
+    let a=add(mut w,play.SWITCH,0,0,0,1)
+    let b=add(mut w,play.SWITCH,0,-5,0,1)
+    w.texts=["hello"]
+    w.rules.push([4,a,1,5,0,0,0])
+    w.rules.push([4,b,1,9,0,0,0])
+    expect_same("switches",unused_ids(w,"expert",1),"1 ,\"unused\":[$a] {\"code\":\"unused\",\"message\":\"The one winning run did not use switch $a: close the way around it, or take it out.\"}")
+}
+
+test "a replay lists the sounds of the rules with tick, number and place" {
+    let s=play.State {}
+    s.objects[0].id=7
+    let r=Run { s }
+    r.s.tick=30
+    r.s.event_count=3
+    r.s.events[0]=play.Event { code:play.E_SOUND_AT,id:6,x:7.0,z:-3.0 }
+    r.s.events[1]=play.Event { code:play.E_SOUND,id:64 }
+    r.s.events[2]=play.Event { code:5,id:7 }
+    r.s.music=2
+    r.s.loops[3]=4+256
+    listen(mut r)
+    assert r.heard==["{\"tick\":30,\"what\":\"play\",\"sound\":6,\"x\":70,\"z\":-30}","{\"tick\":30,\"what\":\"play\",\"sound\":64}",
+        "{\"tick\":30,\"what\":\"music\",\"sound\":2}","{\"tick\":30,\"what\":\"loop\",\"sound\":4,\"object\":7}"]
+    // Nothing new while it goes on, and another slot is the same loop.
+    r.s.event_count=0
+    r.s.loops[3]=0
+    r.s.loops[0]=4+256
+    listen(mut r)
+    assert r.heard.len()==4
+    r.s.loops[0]=0
+    r.s.event_count=1
+    r.s.events[0]=play.Event { code:play.E_SOUND_END,id:4 }
+    listen(mut r)
+    assert r.heard[4]=="{\"tick\":30,\"what\":\"stop\",\"sound\":4}" && r.heard[5]=="{\"tick\":30,\"what\":\"loop_end\",\"sound\":4,\"object\":7}"
+    r.s.event_count=32
+    for i in 0u64..32 { r.s.events[i]=play.Event { code:play.E_SOUND,id:1 } }
+    for _ in 0i32..3 { listen(mut r) }
+    assert r.heard.len()==64 && heard_json(r).ends_with(",\"heard_more\":38")
+    assert heard_json(Run { s:play.State {} })==""
+}
+
+test "the rest of a plan is played on only while it still works" {
+    // Sideways, how many holds, and whether that leads on.
+    for case in [(0i32,3u64,true),(0,1,false),(100,3,false),(0,0,false)] {
+        for spikes in [false,true] {
+            let d=world_of(2)
+            d.items[0].z=8
+            let _=add(mut d,play.PICKUP,0,-8,3,1)
+            // In the way, or beside it.
+            let _=add(mut d,play.HAZARD,if spikes { 0 } else { 9 },3,0,1)
+            let s=started(d)
+            let rest:Vec<Hold> = [Hold { ticks:60,x:case.0,z:if case.0==0 { -100 } else { 0 } } for _ in 0u64..case.1]
+            let p=Pilot { run:Run { s:s.clone() },style:style_of("careful") ?? Style {},dice:1,work:WORK,rest }
+            let t=terrain_for(mut p,[s.clone()],[1],false)
+            assert carry_on(mut p,t).holds.is_empty()!=(case.2 && !spikes)
+            // It is used up either way.
+            assert p.rest.is_empty()
+        }
+    }
+}
+
+test "a player follows an affordable exchange through a phase and skips a fatal buyer" {
+    let d=world_of(play.WIN_SCORE|play.WIN_GOAL)
+    d.settings[20]=7
+    let clerk=add(mut d,play.ZONE,6,0,0,1)
+    let buyer=add(mut d,play.ZONE,6,-6,0,1)
+    let wrong=add(mut d,play.ZONE,-6,0,0,1)
+    let _=add(mut d,play.GOAL,0,-6,0,1)
+    d.rules.push([1,0,0,play.ADD_A,0,2,0])
+    d.rules.push([play.SPEND_A,clerk,2,play.ADD_A+1,0,1,0])
+    d.rules.push([play.SPEND_A,wrong,2,10,0,0,0])
+    d.rules.push([play.SPEND_A+1,buyer,1,14,0,9,0])
+    d.rules.push([play.ON_PHASE,9,1,6,0,7,0])
+    assert outcome(d,"expert")=="won" && outcome(d,"careful")=="won"
+    assert outcome(d,"idle")!="won"
+}
+
+test "inventory dependencies can cycle and a shortfall never selects its own till" {
+    let d=world_of(0)
+    let zone=add(mut d,play.ZONE,2,0,0,1)
+    d.rules.push([play.SPEND_A,zone,1,play.ADD_A+1,0,1,0])
+    d.rules.push([play.SPEND_A+1,zone,1,play.ADD_A,0,1,0])
+    d.rules.push([play.HAS_A,0,1,9,0,0,0])
+    assert nowhere_to_go(goals_of(started(d)))
+}
+
+test "a step raised alarm makes the expert take the quiet lane" {
+    let d=world_of(play.WIN_GOAL)
+    d.settings[6]=0
+    let goal=add(mut d,play.GOAL,0,-14,0,2)
+    let zone=add(mut d,play.ZONE,0,-7,2,2)
+    // Noisy middle. Any footfall on it spends all the remaining tolerance.
+    d.rules.push([play.FOOTSTEP,zone,0,play.ADD_A+2,0,2,0])
+    d.rules.push([play.HAS_A+2,0,2,10,0,0,0])
+    let s=started(d)
+    assert harmful_surfaces(s)[(zone-1).to_u64()]
+    let _=try_hold(mut s,Hold { ticks:1200,z:-100 })
+    assert s.status==play.LOST && s.inventory[2]>=2
+    let p=game(d,"expert")
+    assert p.run.s.status==play.WON && p.run.s.inventory[2]==0
+    assert !p.cut && goal!=zone
+}
+
+test "distinguish harmful contacts from ordinary rewards and gated trades" {
+    let d=world_of(play.WIN_GOAL)
+    let _=add(mut d,play.GOAL,0,-14,0,2)
+    let a=add(mut d,play.ZONE,0,-7,2,2)
+    let b=add(mut d,play.ZONE,6,-7,2,2)
+    let c=add(mut d,play.PLATFORM,-5,-7,2,1)
+    let e=add(mut d,play.ZONE,6,7,2,1)
+    d.rules.push([play.LANDING,c,0,8,0,1,0])
+    d.rules.push([play.FOOTSTEP,a,1,play.ADD_A,0,1,0])
+    d.rules.push([play.HAS_A,b,2,10,0,0,0])
+    d.rules.push([play.FOOTSTEP,b,0,play.ADD_A+3,0,2,0])
+    d.rules.push([play.SPEND_A+3,0,2,8,0,1,0])
+    d.rules.push([play.LANDING,e,0,play.ADD_A+3,0,-1,0])
+    let costs=harmful_surfaces(started(d))
+    assert !costs[(a-1).to_u64()] && costs[(b-1).to_u64()]
+    assert costs[(c-1).to_u64()] && !costs[(e-1).to_u64()]
+}

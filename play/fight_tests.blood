@@ -1,0 +1,434 @@
+namespace play
+
+priv fn armed(attack:i32) -> Doc {
+    let d=world_of(0)
+    d.settings[8]=attack
+    if attack==BY_SHOT {
+        let bolt=add(mut d,SHOT,15,15,3,1)
+        put(mut d,bolt,11,TEMPLATE)
+        put(mut d,bolt,12,30)
+        d.settings[9]=bolt
+    }
+    d
+}
+
+test "shots hit, take several hits, stop at walls and at their range" {
+    let d=armed(BY_SHOT)
+    let foe=add(mut d,ENEMY,6,0,1,2)
+    put(mut d,foe,10,2)
+    put(mut d,foe,9,40)
+    let s=begin(d)
+    // Face +X without walking into the enemy, then fire on the spot.
+    let _=hold(mut s,1,100,0,0)
+    let events=hold(mut s,110,0,0,ACTION)
+    assert count_of(events,E_SHOOT)==4 && count_of(events,E_SPARK)>=1 && first_id(events,E_DEFEAT)==foe.to_i64()
+    assert s.score==40 && s.defeated==1 && s.enemies==1 && s.health==3
+    let _=hold(mut s,40,0,0,0)
+    assert (s.objects[2].flags&1)==1
+
+    // Behind a wall it is safe. Beyond the range too.
+    let walled=armed(BY_SHOT)
+    let _=add(mut walled,ENEMY,6,0,1,2)
+    let _=add(mut walled,WALL,3,0,0,2)
+    let w=begin(walled)
+    let _=hold(mut w,1,100,0,0)
+    let blocked=hold(mut w,300,0,0,ACTION)
+    assert w.defeated==0 && count_of(blocked,E_SPARK)>5
+    let far=armed(BY_SHOT)
+    far.settings[11]=40
+    let _=add(mut far,ENEMY,8,0,1,2)
+    let f=begin(far)
+    let _=hold(mut f,1,100,0,0)
+    let _=hold(mut f,300,0,0,ACTION)
+    assert f.defeated==0
+    // Slots of spent shots are reused.
+    assert f.count<8
+}
+
+test "the fastest shot cannot pass a thin wall or a small enemy" {
+    let d=armed(BY_SHOT)
+    d.settings[10]=500
+    d.settings[11]=300
+    let foe=add(mut d,ENEMY,10,0,1,1)
+    put(mut d,foe,4,1)
+    let s=begin(d)
+    let _=hold(mut s,1,100,0,0)
+    let events=hold(mut s,60,0,0,ACTION)
+    assert first_id(events,E_DEFEAT)==foe.to_i64()
+    let thin=armed(BY_SHOT)
+    thin.settings[10]=500
+    thin.settings[11]=300
+    let _=add(mut thin,ENEMY,10,0,1,1)
+    let _=add(mut thin,WALL,5,0,0,2)
+    let t=State {}
+    assert start(mut t,encode(thin,[20,5000,2500,2000,20000,20000,3500,3500]) ?? { assert false; [] },1)
+    let _=hold(mut t,1,100,0,0)
+    let _=hold(mut t,300,0,0,ACTION)
+    assert t.defeated==0
+}
+
+test "melee hits in front once per swing, not behind" {
+    let d=armed(BY_MELEE)
+    let front=add(mut d,ENEMY,2,0,1,2)
+    put(mut d,front,10,3)
+    let back=add(mut d,ENEMY,-2,0,1,2)
+    d.settings[1]=1
+    let s=begin(d)
+    let _=hold(mut s,10,100,0,ACTION)
+    assert s.life[1]==2 && s.life[2]==1 && (s.objects[0].flags&16)==16
+    let events=hold(mut s,90,100,0,ACTION)
+    assert first_id(events,E_DEFEAT)==front.to_i64() && s.life[2]==1
+    // At rest the player turns around for the last one.
+    assert first_id(hold(mut s,40,0,0,ACTION),E_DEFEAT)==back.to_i64()
+}
+
+test "a dash attack defeats and passes, a dash without it only dodges" {
+    let d=armed(BY_DASH)
+    let foe=add(mut d,ENEMY,3,0,1,2)
+    let s=begin(d)
+    let _=hold(mut s,2,100,0,0)
+    let events=hold(mut s,40,0,0,ACTION)
+    assert first_id(events,E_DEFEAT)==foe.to_i64() && s.health==3
+    let plain=armed(0)
+    let _=add(mut plain,ENEMY,2,0,1,2)
+    let p=begin(plain)
+    let _=hold(mut p,2,100,0,0)
+    let _=hold(mut p,30,0,0,DASH)
+    assert p.health==3 && p.defeated==0 && p.objects[0].x>3.0
+}
+
+test "a stomp defeats and bounces, walking into the enemy hurts" {
+    let d=armed(BY_STOMP)
+    d.settings[6]=25
+    let foe=add(mut d,ENEMY,3,0,1,1)
+    let s=begin(d)
+    let _=hold(mut s,1,55,0,JUMP)
+    let events=hold(mut s,110,55,0,0)
+    assert first_id(events,E_DEFEAT)==foe.to_i64() && s.health==3
+    let walk=begin(d)
+    assert first_id(hold(mut walk,80,100,0,0),E_HIT)==foe.to_i64()
+}
+
+test "powers: heal, shield, haste, magnet and rapid fire" {
+    let d=world_of(0)
+    for value in 1i32..6 {
+        let p=add(mut d,POWER,value*2,0,3,1)
+        put(mut d,p,9,value)
+    }
+    let far=add(mut d,PICKUP,9,4,3,1)
+    let s=begin(d)
+    s.health=1
+    let events=hold(mut s,40,100,0,0)
+    assert first_id(events,E_POWER)==2 && s.health==2
+    let _=hold(mut s,40,100,0,0)
+    assert s.shield>1000 && s.haste==0
+    let _=hold(mut s,50,100,0,0)
+    assert s.haste>900
+    let at=s.objects[0].x
+    let _=hold(mut s,12,100,0,0)
+    assert near_to(s.objects[0].x-at,5.5*1.4*0.1,0.0001)
+    let more=hold(mut s,60,100,0,0)
+    assert first_id(more,E_COLLECT)==far.to_i64() || first_id(hold(mut s,60,0,0,0),E_COLLECT)==far.to_i64()
+    assert s.rapid_until>s.tick
+    // The shield takes exactly one hit.
+    s.safe_until=0
+    let log=HitLog {}
+    hurt(mut s,1,9,0.0,0.0,HitDetail {},mut log)
+    assert s.health==2 && s.shield==0 && log.hits.is_empty()
+    s.safe_until=0
+    hurt(mut s,1,9,0.0,0.0,HitDetail {},mut log)
+    assert s.health==1 && log.hits.len()==1
+}
+
+test "combo multiplies quick gains and runs out" {
+    let d=world_of(0)
+    d.settings[25]=60
+    for x in [1i32,2,3,12] {
+        let p=add(mut d,PICKUP,x,0,3,1)
+        put(mut d,p,9,10)
+    }
+    let s=begin(d)
+    let _=hold(mut s,60,100,0,0)
+    assert s.score==10+20+30 && s.streak==3
+    let _=hold(mut s,80,100,0,0)
+    assert s.streak==0
+    let _=hold(mut s,120,100,0,0)
+    assert s.score==70 && s.streak<=1
+}
+
+test "a limited spawner owes its enemies, and all of them count" {
+    let d=armed(BY_SHOT)
+    d.settings[19]=WIN_DEFEAT
+    let imp=add(mut d,ENEMY,9,9,1,1)
+    put(mut d,imp,11,TEMPLATE)
+    put(mut d,imp,2,CHASE)
+    put(mut d,imp,6,300)
+    put(mut d,imp,9,5)
+    let nest=add(mut d,SPAWNER,8,0,3,1)
+    put(mut d,nest,3,imp)
+    put(mut d,nest,9,3)
+    put(mut d,nest,8,10)
+    let s=begin(d)
+    assert s.enemies==3 && s.required_left==3 && left(s)==[nest]
+    let _=hold(mut s,1,100,0,0)
+    let events=hold(mut s,900,0,0,ACTION)
+    assert count_of(events,E_SPAWN)==3 && count_of(events,E_DEFEAT)==3
+    assert s.defeated==3 && s.score==15 && s.status==WON
+    for e in events { if e.code==E_SPAWN { assert e.id>=SPAWN_ID } }
+    // Destroying the nest cancels what it still owes.
+    put(mut d,nest,10,1)
+    let u=begin(d)
+    let _=hold(mut u,1,100,0,0)
+    let _=hold(mut u,100,0,0,ACTION)
+    assert u.enemies==u.defeated && u.status==WON
+}
+
+test "an endless spawner stops at eight and refills" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,9,9,3,1)
+    put(mut d,gem,11,TEMPLATE)
+    let nest=add(mut d,SPAWNER,8,0,3,1)
+    put(mut d,nest,3,gem)
+    put(mut d,nest,8,1)
+    let s=begin(d)
+    let events=hold(mut s,600,0,0,0)
+    assert count_of(events,E_SPAWN)==8 && s.total==0 && s.count==11
+    let _=hold(mut s,200,100,0,0)
+    assert s.gathered>8 && s.collected==0 && s.count<=12
+}
+
+test "motions stay where they should" {
+    // Column values: motion, speed, range, angle.
+    for row in [[PATROL,40,60,90],[ORBIT,50,30,0],[WANDER,40,50,0],[SCROLL,60,70,180],[SPIN,180,0,0],[BOB,0,12,0]] {
+        let d=world_of(0)
+        d.settings[18]=0
+        let id=add(mut d,PLATFORM,8,-8,3,1)
+        for k in 0u64..4 { put(mut d,id,[2u64,5,6,7][k],row[k]) }
+        let s=begin(d)
+        let widest=0.0f64
+        let high=0.0f64
+        for _ in 0i32..3000 {
+            let _=hold(mut s,1,0,0,0)
+            widest=larger(widest,distance(s.objects[1].x-8.0,s.objects[1].z+8.0))
+            high=larger(high,s.objects[1].y)
+        }
+        let reach=row[2].to_f64()/10.0
+        if row[0]==PATROL || row[0]==ORBIT || row[0]==SCROLL { assert near_to(widest,reach,0.06) }
+        if row[0]==WANDER { assert widest>1.0 && widest<=reach }
+        if row[0]==SPIN || row[0]==BOB { assert widest==0.0 }
+        if row[0]==BOB { assert near_to(high,1.2,0.01) } else { assert high==0.0 }
+        if row[0]==SCROLL { assert near_to(s.objects[1].x,8.0,0.0001) }
+    }
+}
+
+test "hunters: chase in sight, go home after, follow around a wall, flee, turn" {
+    let d=world_of(0)
+    d.settings[14]=99
+    let hound=add(mut d,ENEMY,6,0,1,2)
+    put(mut d,hound,2,CHASE)
+    put(mut d,hound,6,70)
+    let s=begin(d)
+    let events=hold(mut s,300,0,0,0)
+    assert first_id(events,E_HIT)==hound.to_i64()
+    let _=hold(mut s,400,-100,-20,0)
+    let _=hold(mut s,600,0,0,0)
+    assert near_to(s.objects[1].x,6.0,0.2)
+
+    let maze=world_of(0)
+    maze.settings[14]=99
+    let ghost=add(mut maze,ENEMY,0,-6,1,2)
+    put(mut maze,ghost,2,FOLLOW)
+    for x in -6i32..7 { let _=add(mut maze,WALL,x,-3,0,1) }
+    let g=begin(maze)
+    assert first_id(hold(mut g,1200,0,0,0),E_HIT)==ghost.to_i64()
+
+    let shy=world_of(0)
+    let deer=add(mut shy,PICKUP,3,0,3,1)
+    put(mut shy,deer,2,FLEE)
+    put(mut shy,deer,5,30)
+    let f=begin(shy)
+    let _=hold(mut f,200,0,0,0)
+    assert f.objects[1].x>4.5 && f.collected==0
+    let _=hold(mut f,700,100,0,0)
+    assert f.collected==1
+}
+
+test "falling things land, hurt only while they fall, and copies vanish" {
+    let d=world_of(0)
+    let rock=add(mut d,HAZARD,0,0,0,1)
+    put(mut d,rock,2,FALL)
+    put(mut d,rock,13,50)
+    put(mut d,rock,8,10)
+    let s=begin(d)
+    let events=hold(mut s,130,0,0,0)
+    assert first_id(events,E_HIT)==rock.to_i64() && count_of(events,E_LAND)==1 && s.objects[1].y==0.0
+    s.safe_until=0
+    assert count_of(hold(mut s,300,0,0,0),E_HIT)==0
+    let cycle=world_of(0)
+    let spikes=add(mut cycle,HAZARD,0,0,2,1)
+    put(mut cycle,spikes,8,10)
+    cycle.settings[14]=99
+    cycle.settings[15]=0
+    let c=begin(cycle)
+    let up=0i32
+    for _ in 0i32..120 {
+        if count_of(hold(mut c,1,0,0,0),E_HIT)>0 {
+            up+=1
+            assert c.objects[1].y> -0.5
+        }
+    }
+    // Half of each cycle hurts.
+    assert up>45 && up<=61
+}
+
+test "a dash strikes once, and a hit throws a hunter back but not a patrol" {
+    for motion in [CHASE,PATROL] {
+        let d=armed(BY_DASH)
+        d.settings[3]=300
+        d.settings[4]=60
+        let foe=add(mut d,ENEMY,5,0,1,2)
+        put(mut d,foe,2,motion)
+        put(mut d,foe,6,200)
+        put(mut d,foe,10,9)
+        let s=begin(d)
+        let _=hold(mut s,1,100,0,DASH)
+        while s.life[1]==9 && s.tick<60 { let _=hold(mut s,1,100,0,0) }
+        let was=s.objects[1]
+        let _=hold(mut s,8,100,0,0)
+        std.r#test.assert_eq("motion $motion life",s.life[1],8)
+        // Hit from the left, a hunter flies right. A patrol only stops for a
+        // moment and stays on its path along Z.
+        std.r#test.assert_eq("motion $motion thrown",s.objects[1].x>was.x+0.1,motion==CHASE)
+        if motion==CHASE { continue }
+        assert s.objects[1].x==was.x && s.objects[1].z==was.z
+        let _=hold(mut s,30,100,0,0)
+        assert s.objects[1].x==was.x && s.objects[1].z>was.z+0.2
+    }
+}
+
+test "only hunters keep apart, a patrol keeps its path" {
+    for motion in [CHASE,PATROL] {
+        let d=world_of(0)
+        for _ in 0i32..2 {
+            let foe=add(mut d,ENEMY,-8,8,1,2)
+            put(mut d,foe,2,motion)
+            put(mut d,foe,6,200)
+        }
+        let s=begin(d)
+        let _=hold(mut s,40,0,0,0)
+        let gap=distance(s.objects[1].x-s.objects[2].x,s.objects[1].z-s.objects[2].z)
+        std.r#test.assert_eq("motion $motion",if motion==CHASE { gap>0.5 } else { gap==0.0 },true)
+    }
+}
+
+test "what walks looks where it goes" {
+    // Yaw 0 looks along +Z, 90 degrees along +X.
+    for (x,z) in [(8i32,0i32),(-8,0),(0,8),(0,-8),(6,-6)] {
+        let d=world_of(0)
+        let foe=add(mut d,ENEMY,x,z,1,2)
+        put(mut d,foe,2,CHASE)
+        put(mut d,foe,6,200)
+        let s=begin(d)
+        let _=hold(mut s,90,0,0,0)
+        let p=s.objects[1]
+        let far=distance(p.x,p.z)
+        assert far<distance(x.to_f64(),z.to_f64())-1.0
+        let (sin,cos)=sin_cos(p.yaw/TURN)
+        std.r#test.assert_eq("from $x $z",sin*(-p.x/far)+cos*(-p.z/far)>0.99,true)
+    }
+}
+
+test "a dash slips through a shot, a standing player is hit" {
+    for dash in [false,true] {
+        let d=world_of(0)
+        d.settings[3]=200
+        d.settings[4]=60
+        d.settings[2]=100
+        let ball=add(mut d,SHOT,9,9,3,1)
+        put(mut d,ball,11,TEMPLATE)
+        let gun=add(mut d,TURRET,0,8,1,2)
+        put(mut d,gun,3,ball)
+        put(mut d,gun,7,180)
+        put(mut d,gun,8,600)
+        let s=begin(d)
+        let _=hold(mut s,121,0,0,0)
+        assert s.count==4 && s.live[3]&PRESENT!=0
+        while s.objects[3].z-s.objects[0].z>2.5 { let _=hold(mut s,1,0,0,0) }
+        let _=hold(mut s,1,0,if dash { 100 } else { 0 },if dash { DASH } else { 0 })
+        let _=hold(mut s,40,0,0,0)
+        std.r#test.assert_eq("dash $dash",s.health,if dash { 3u32 } else { 2u32 })
+        std.r#test.assert_eq("dash $dash shot",s.live[3]&PRESENT!=0,dash)
+        if dash { assert s.objects[0].z>s.objects[3].z }
+    }
+}
+
+test "a magnet holds what moves by itself" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,3,0,3,1)
+    put(mut d,gem,2,PATROL)
+    put(mut d,gem,5,300)
+    put(mut d,gem,6,30)
+    let s=begin(d)
+    s.magnet_until=1000
+    let events=hold(mut s,60,0,0,0)
+    assert first_id(events,E_COLLECT)==gem.to_i64()
+}
+
+test "in first person attacks go where the player looks, up and down too" {
+    let d=armed(BY_SHOT)
+    d.settings[26]=FIRST_PERSON
+    let foe=add(mut d,ENEMY,6,0,1,2)
+    put(mut d,foe,10,9)
+    // At it, past it, over it and into the ground in front of it. Turn 1024 looks along +X.
+    let hits=[(1024i32,0i32,true),(1300,0,false),(0,0,false),(1024,350,false),(1024,-600,false),(1024,-40,true)]
+    for (turn,tilt,hit) in hits {
+        let s=begin(d)
+        let look=look_units(turn,tilt)
+        let events=hold(mut s,120,0,0,ACTION|look)
+        assert count_of(events,E_SHOOT)>=4 && s.buttons==ACTION
+        assert (count_of(events,E_HIT)+count_of(events,E_SPARK)>0)==(hit || tilt== -600)
+        assert (s.life[(foe-1).to_u64()]<9)==hit
+        // The face follows the look, so a melee swing and the drawn figure do too.
+        assert (s.face_x-(turn.to_f64()*LOOK_UNIT).sin()).abs()<0.0001
+    }
+    // Without the mark that a look was given nothing changes, and with other cameras never.
+    let old=armed(BY_SHOT)
+    let _=add(mut old,ENEMY,6,0,1,2)
+    for (camera,extra) in [(4i32,0xfffffe00u32),(3,0xffffff00),(1,0xffffff00)] {
+        old.settings[26]=camera
+        let a=begin(old)
+        let b=begin(old)
+        let _=hold(mut a,200,30,10,ACTION)
+        let _=hold(mut b,200,30,10,ACTION|extra)
+        assert digest(a)==digest(b)
+    }
+}
+
+test "the test player's look finds the nearest enemy that no wall hides" {
+    let d=armed(BY_SHOT)
+    d.settings[26]=FIRST_PERSON
+    let _=add(mut d,ENEMY,6,0,1,2)
+    let _=add(mut d,ENEMY,0,-4,1,2)
+    let _=add(mut d,WALL,0,-2,0,3)
+    let s=begin(d)
+    let (turn,tilt)=units_of(look_for(s,0,100)) ?? (0i32,0i32)
+    assert turn==1024 && tilt<=0
+    let _=hold(mut s,200,0,0,ACTION|look_for(s,0,0))
+    assert s.defeated==1
+    // With nothing left to fight it follows the stick.
+    let (way,_)=units_of(look_for(s,-100,0)) ?? (0i32,0i32)
+    assert way==3072
+}
+
+test "in first person a swing goes where the player looks, not where they walk" {
+    let d=armed(BY_MELEE)
+    d.settings[26]=FIRST_PERSON
+    let foe=add(mut d,ENEMY,2,0,1,2)
+    put(mut d,foe,10,9)
+    // Walking along +Z past an enemy at +X, once looking at it and once ahead.
+    for (turn,hit) in [(1024i32,true),(0,false)] {
+        let s=begin(d)
+        let _=hold(mut s,6,0,100,ACTION|look_units(turn,0))
+        assert (s.life[(foe-1).to_u64()]<9)==hit
+    }
+}

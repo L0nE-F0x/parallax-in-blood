@@ -1,0 +1,133 @@
+namespace runner
+
+// Data travels across a host boundary. Reject malformed tables before
+// assigning a new state or using a guide or section as an array index.
+priv fn valid(sections: [Section], patterns: [Pattern]) -> bool {
+    if sections.len() < 2 || sections.len() > 256 || patterns.len() > 4096 { return false }
+    let first = 0u64
+    for section in sections {
+        if section.first.to_u64() != first || section.count == 0 ||
+            !section.unlock.is_finite() || section.unlock < 0.0 { return false }
+        first += section.count.to_u64()
+    }
+    if first != patterns.len() { return false }
+    for p in patterns {
+        if !(p.gap >= 40.0 && p.gap <= 80.0) || p.count > 3 || p.guide >= p.count { return false }
+        for i in 0u64..p.count.to_u64() {
+            let m = p.marks[i]
+            if m.source == 0 || m.lane < -1 || m.lane > 1 ||
+                m.kind < COIN || m.kind > GATE { return false }
+            if i == p.guide.to_u64() {
+                if m.kind == TRAIN { return false }
+            } else if m.kind < TRAIN { return false }
+            for j in 0u64..i {
+                if p.marks[j].lane == m.lane { return false }
+            }
+        }
+    }
+    true
+}
+
+// Widen before reducing to 32 bits to keep checked debug arithmetic and
+// release arithmetic identical to the reference's unsigned LCG.
+priv fn choose(mut s: State, n: u64) -> u64 {
+    let value = (1664525u64 * s.rng.to_u64() + 1013904223u64) % 4294967296u64
+    s.rng = value.to_u32()
+    (value * n) / 4294967296u64
+}
+
+priv fn next_section(mut s: State, sections: [Section], distance: f64) {
+    // Section zero is the opener. Give advanced sections a distance gate.
+    // A course with just one repeatable group can still loop indefinitely.
+    let count = 0u64
+    for i in 1u64..sections.len() {
+        if i != s.section.to_u64() && distance > sections[i].unlock { count += 1 }
+    }
+    if count == 0 {
+        s.section = (1u64 + choose(mut s, sections.len()-1)).to_u32()
+    } else {
+        let rank = choose(mut s, count)
+        for i in 1u64..sections.len() {
+            if i != s.section.to_u64() && distance > sections[i].unlock {
+                if rank == 0 {
+                    s.section = i.to_u32()
+                    break
+                }
+                rank -= 1
+            }
+        }
+    }
+    s.direction = if choose(mut s, 2) == 0 { -1 } else { 1 }
+    s.index = 0
+}
+
+priv fn arc(t: f64) -> f64 { std.num.max(0.0, 8.8 * t * (1.0 - t)) }
+
+priv fn coin_y(row: Row, distance: f64) -> f64 {
+    if row.action == 0 { return 0.94 }
+    let speed = std.num.min(TOP_SPEED, (225.0 + 0.52 * row.distance).sqrt())
+    let t = (distance - row.distance) / speed
+    if row.action == SLIDE {
+        return 0.94 - 0.43 * std.num.clamp(1.0 - t.abs() * 2.0, 0.0, 1.0)
+    }
+    0.94 + arc(0.5 + t / FLIGHT)
+}
+
+// Train fronts arrive with the other hazards, gaining 35% relative speed
+// for their last 40 m of approach. The render origin is at the train center.
+priv fn relative_z(kind: u32, offset: f64) -> f64 {
+    if kind == TRAIN { return offset - 5.0 + std.num.clamp(offset * 0.35, -14.0, 14.0) }
+    offset
+}
+
+priv fn add(mut s: State, kind: u32, x: f64, y: f64, distance: f64, source: u32) {
+    let z = relative_z(kind, s.distance - distance)
+    s.serial += 1
+    s.entities[s.entity_count.to_u64()] = Entity { x, y, z, distance, id: s.serial, kind, source }
+    s.entity_count += 1
+}
+
+priv fn extend(mut s: State, sections: [Section], patterns: [Pattern]) {
+    let prev = if s.row_count > 0 { s.rows[s.row_count.to_u64()-1] } else { Row {} }
+    while prev.distance < s.distance + 128.0 {
+        if s.index == sections[s.section.to_u64()].count {
+            next_section(mut s, sections, prev.distance)
+        }
+        let pattern = patterns[(sections[s.section.to_u64()].first + s.index).to_u64()]
+        s.index += 1
+        let lead = pattern.marks[pattern.guide.to_u64()]
+        let distance = if s.row_count == 0 { 32.0 } else { prev.distance + pattern.gap }
+        let lane = lead.lane * s.direction
+        let action = if lead.kind == GATE { SLIDE } else if lead.kind == BARRIER { JUMP } else { 0u32 }
+        let row = Row { distance, lane, action, section: s.section, source: lead.source, direction: s.direction }
+        s.rows[s.row_count.to_u64()] = row
+        s.row_count += 1
+
+        // Give the last train 9 m of clearance before bending the coin trail.
+        let d = prev.distance + 4.0
+        while d < distance {
+            let t = std.num.clamp((d - prev.distance - 9.0) / 15.0, 0.0, 1.0)
+            let x = 3.0 * (prev.lane.to_f64() + (lane-prev.lane).to_f64() * t * t * (3.0 - 2.0*t))
+            let y = if d - prev.distance < distance - d { coin_y(prev, d) } else { coin_y(row, d) }
+            add(mut s, COIN, x, y, d, 0)
+            d += 4.0
+        }
+        if action != 0 {
+            add(mut s, COIN, lane.to_f64() * 3.0, coin_y(row, distance), distance, 0)
+        }
+        for i in 0u64..pattern.count.to_u64() {
+            let m = pattern.marks[i]
+            let y = if m.kind == COIN { 0.94 } else if m.kind < TRAIN { 1.18 } else { 0.0 }
+            add(mut s, m.kind, m.lane.to_f64() * 3.0 * s.direction.to_f64(), y, distance, m.source)
+        }
+        prev = row
+    }
+}
+
+@export("px_start")
+pub fn start(mut s: State, sections: [Section], patterns: [Pattern], seed: u32) -> u32 {
+    if !valid(sections, patterns) { return 0 }
+    s = State { rng: seed }
+    extend(mut s, sections, patterns)
+    1
+}

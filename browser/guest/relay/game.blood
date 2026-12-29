@@ -1,0 +1,76 @@
+namespace guest
+
+// A two-object paddle game. Slot 0 is the paddle. Slot 2 is the orb.
+@repr(C) @derive(Copy)
+pub struct Game {
+    paddle: u64 = 0
+    orb: u64 = 0
+    vx: f64 = 4.0
+    vz: f64 = 6.0
+}
+
+priv fn begin(mut s: State) -> bool {
+    if s.count != 2 { return false }
+    let a = if s.objects[0].kind == 1 { 0u64 } else { 1u64 }
+    let b = 1u64 - a
+    let p = s.objects[a]
+    let q = s.objects[b]
+    if p.kind != 1 || q.kind != 3 || p.x.abs() > 10.0 || q.x.abs() > 10.0 ||
+        p.z < 1.0 || p.z > 8.0 || q.z < -7.0 || q.z >= p.z-1.0 { return false }
+    s.game.paddle = a
+    s.game.orb = b
+    s.health = 1
+    s.total = 3
+    s.objects[b].y = 0.45
+    s.objects[b].scale = 0.55
+    if s.seed % 2 == 0 { s.game.vx = -s.game.vx }
+    true
+}
+
+priv fn update(mut s: State, key: Controls) {
+    let p = s.objects[s.game.paddle]
+    let q = s.objects[s.game.orb]
+    let speed = if key.dash { 13.0 } else { 8.0 }
+    p.x = std.num.clamp(p.x + key.x * speed * DT, -10.0, 10.0)
+    q.x += s.game.vx * DT
+    q.z += s.game.vz * DT
+    q.y = 0.45 + 0.2 * (s.tick.to_f64() * DT * 8.0).sin()
+    q.yaw = (s.tick % 180).to_f64() * std.f64.PI / 90.0
+    if q.x.abs() >= 10.0 {
+        q.x = std.num.clamp(q.x, -10.0, 10.0)
+        s.game.vx = -s.game.vx
+        emit(mut s, 9, q)
+    }
+    if q.z <= -7.0 {
+        q.z = -7.0
+        s.game.vz = -s.game.vz
+        emit(mut s, 9, q)
+    } else if q.z >= p.z {
+        q.z = p.z
+        if (p.x-q.x).abs() > 1.1 {
+            s.health = 0
+            s.status = LOST
+            emit(mut s, 7, q)
+        } else {
+            s.score += 100 + 50*s.collected
+            s.collected += 1
+            s.game.vz = -(s.game.vz + 1.5)
+            s.game.vx = -s.game.vx * 1.18
+            emit(mut s, 8, q)
+            if s.collected == s.total {
+                s.status = WON
+                emit(mut s, 6, p)
+            }
+        }
+    }
+    s.objects[s.game.paddle] = p
+    s.objects[s.game.orb] = q
+}
+
+test "a missed return ends the round" {
+    let s = State {}
+    let scene = [Object { id: 1, kind: 1, z: 6.0 }, Object { id: 2, kind: 3, x: -4.0, z: -5.0 }]
+    assert start(mut s, scene, 1) == 1
+    for i in 0..240 { assert step(mut s, 0.0, 0.0, 0, 0) == 1 }
+    assert s.status == LOST && s.health == 0
+}

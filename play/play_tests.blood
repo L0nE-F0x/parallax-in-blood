@@ -1,0 +1,505 @@
+namespace play
+
+// Small worlds built in code. Slot 0 is a unit cube, slot 1 a slim body,
+// slot 2 a 4 m wide slab and slot 3 a gem, as in play/samples.
+priv const SHAPES:[i32;8] = [5000,5000,2500,2000,20000,20000,3500,3500]
+
+priv fn world_of(win:i32) -> Doc {
+    let d=Doc {}
+    d.settings[19]=win
+    d.settings[2]=100
+    let _=add(mut d,PLAYER,0,0,1,2)
+    d
+}
+
+/// Adds a placement with a component and returns its ID.
+priv fn add(mut d:Doc,role:i32,x:i32,z:i32,slot:i32,height:i32) -> i32 {
+    let id=d.items.len().to_i32()+1
+    d.items.push(Item { x,z,height,slot,id })
+    d.components.push(component(id,role))
+    id
+}
+
+priv fn put(mut d:Doc,id:i32,column:u64,n:i32) { d.components[(id-1).to_u64()][column]=n }
+
+priv fn begin(d:Doc) -> State {
+    let s=State {}
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    assert start(mut s,bytes,1)
+    s
+}
+
+/// Hold the same controls and collect the codes of all events, in order.
+priv fn hold(mut s:State,ticks:i32,x:i32,z:i32,buttons:u32) -> Vec<Event> {
+    let out:Vec<Event> = []
+    for _ in 0i32..ticks {
+        assert step(mut s,x,z,buttons)
+        for i in 0u64..s.event_count.to_u64() { out.push(s.events[i]) }
+    }
+    out
+}
+
+priv fn count_of(events:Vec<Event>,code:u32) -> u64 {
+    let n=0u64
+    for e in events { if e.code==code { n+=1 } }
+    n
+}
+
+priv fn first_id(events:Vec<Event>,code:u32) -> i64 {
+    for e in events { if e.code==code { return e.id.to_i64() } }
+    -1
+}
+
+priv fn near_to(a:f64,b:f64,by:f64) -> bool { (a-b).abs()<=by }
+
+test "walking keeps its speed on diagonals and ignores stick length above 1" {
+    let d=world_of(0)
+    let straight=begin(d)
+    let _=hold(mut straight,120,100,0,0)
+    assert near_to(straight.objects[0].x,5.5,0.0001) && straight.objects[0].z==0.0
+    let slant=begin(d)
+    let _=hold(mut slant,120,100,-100,0)
+    let p=slant.objects[0]
+    assert near_to(distance(p.x,p.z),5.5,0.0001) && p.x>0.0 && p.z<0.0
+    let half=begin(d)
+    let _=hold(mut half,120,50,0,0)
+    assert near_to(half.objects[0].x,2.75,0.0001)
+    // Hostile sticks count as full ones.
+    let wild=begin(d)
+    let _=hold(mut wild,120,2147483647,-2147483648,4294967295)
+    assert near_to(distance(wild.objects[0].x,wild.objects[0].z),5.5,3.5)
+}
+
+test "camera, sky and sound settings never change the state" {
+    let plain=world_of(0)
+    let styled=world_of(0)
+    for i in 26u64..41 { if i!=33 { styled.settings[i]=SETTING_HIGH[i] } }
+    // Only first person is more than a picture: attacks go where the player looks.
+    styled.settings[26]=THIRD_PERSON
+    let a=begin(plain)
+    let b=begin(styled)
+    let _=hold(mut a,50,60,-30,1)
+    let _=hold(mut b,50,60,-30,1)
+    assert digest(a)==digest(b)
+}
+
+test "a wall stops the player, and a slant along it keeps sliding" {
+    let d=world_of(0)
+    for z in -9i32..10 { let _=add(mut d,WALL,3,z,0,2) }
+    let s=begin(d)
+    let _=hold(mut s,240,100,0,0)
+    let r=s.reach[0]
+    // Scaling is uniform, so a 2 m tall cube is 2 m wide.
+    assert near_to(s.objects[0].x,2.0-r,0.001)
+    // 45 degrees into the wall leaves the part along it, with no snags at joins.
+    let from=s.objects[0].z
+    for _ in 0i32..100 {
+        let before=s.objects[0].z
+        let _=hold(mut s,1,100,100,0)
+        assert near_to(s.objects[0].z-before,5.5*0.70710678*DT,0.000001)
+    }
+    assert s.objects[0].z>from+3.0 && near_to(s.objects[0].x,2.0-r,0.001)
+}
+
+test "nothing tunnels at top speed, not even through thin or moving walls" {
+    for angle in [0i32,17,45,90] {
+        let d=world_of(0)
+        d.settings[1]=500
+        d.settings[3]=500
+        d.settings[4]=240
+        d.settings[21]=0
+        d.settings[22]=0
+        let wall=add(mut d,WALL,6,0,2,2)
+        d.items[1].yaw=angle
+        put(mut d,wall,12,300)
+        // Squash the slab to 6 cm so one tick at full speed is seven times that.
+        let bytes=encode(d,[5000,5000,2500,2000,50,20000,3500,3500]) ?? { assert false; return }
+        if angle!=0 { bytes=encode(d,[5000,5000,2500,2000,20000,50,3500,3500]) ?? { assert false; return } }
+        for buttons in [0u32,1] {
+            let s=State {}
+            assert start(mut s,bytes,1)
+            s.haste=1000
+            for _ in 0i32..200 {
+                let was=s.objects[0]
+                let _=hold(mut s,1,100,0,buttons)
+                let p=s.objects[0]
+                // The middle never crosses the wall's middle plane within its length.
+                let (ax,az)=local(block_of(s,1),was.x-6.0,was.z)
+                let (bx,bz)=local(block_of(s,1),p.x-6.0,p.z)
+                let (a,b,along)=if angle==0 { (ax,bx,bz) } else { (az,bz,bx) }
+                assert a*b>0.0 || along.abs()>11.0
+            }
+        }
+    }
+    // A wall sweeping past at 50 m/s takes the player with it.
+    let d=world_of(0)
+    let wall=add(mut d,WALL,-8,0,0,2)
+    put(mut d,wall,2,PATROL)
+    put(mut d,wall,5,500)
+    put(mut d,wall,6,140)
+    put(mut d,wall,7,90)
+    let s=begin(d)
+    let _=hold(mut s,32,0,0,0)
+    assert s.objects[0].x>s.objects[1].x && s.objects[0].x>4.0
+}
+
+
+test "pickups, a closed goal, then the win" {
+    let d=world_of(WIN_COLLECT|WIN_GOAL)
+    let gem=add(mut d,PICKUP,3,0,3,1)
+    put(mut d,gem,9,25)
+    let extra=add(mut d,PICKUP,0,8,3,1)
+    put(mut d,extra,11,OPTIONAL)
+    let goal=add(mut d,GOAL,-3,0,0,1)
+    let s=begin(d)
+    assert s.total==1 && s.required_left==1 && s.goal_open==0
+    let early=hold(mut s,60,-100,0,0)
+    assert s.status==PLAYING && count_of(early,E_WIN)==0
+    let events=hold(mut s,120,100,0,0)
+    assert first_id(events,E_COLLECT)==gem.to_i64() && count_of(events,E_COLLECT)==1
+    assert s.score==25 && s.collected==1 && s.goal_open==1 && first_id(events,E_OPEN)==goal.to_i64()
+    assert (s.objects[1].flags&1)==1 && (s.objects[3].flags&2)==2
+    assert left(s)==[goal]
+    let last=hold(mut s,200,-100,0,0)
+    assert s.status==WON && count_of(last,E_WIN)==1 && left(s).is_empty()
+    // The end is final, with no more events.
+    assert step(mut s,100,0,7) && s.event_count==0 && s.status==WON
+    let still=digest(s)
+    assert step(mut s,-100,0,7) && digest(s)==still
+}
+
+test "closed goal hint needs real contact, expires and yields to readiness" {
+    let d=world_of(WIN_COLLECT|WIN_GOAL)
+    let _=add(mut d,PICKUP,3,0,3,1)
+    let _=add(mut d,GOAL,-3,0,0,1)
+    let s=begin(d)
+    let cue=gate_cue(s,0)
+    assert cue==(GATE_CLOSED|GATE_COLLECT)
+    let _=hold(mut s,60,-100,0,0)
+    let before=digest(s)
+    cue=gate_cue(s,cue)
+    assert cue>=GATE_NOTICE && (cue&GATE_CLOSED)!=0
+    assert gate_cue(s,0)<GATE_NOTICE
+    assert digest(s)==before
+    for _ in 0u64..180 {
+        assert step(mut s,0,0,0)
+        cue=gate_cue(s,cue)
+    }
+    assert cue<GATE_NOTICE && (cue&GATE_CLOSED)!=0
+    let _=hold(mut s,120,100,0,0)
+    cue=gate_cue(s,cue)
+    assert cue>=GATE_NOTICE && (cue&GATE_READY)!=0
+    assert gate_cue(s,0)<GATE_NOTICE
+    s.goal_open=0
+    assert gate_cue(s,cue)==0
+    d.settings[19]=WIN_GOAL
+    assert gate_cue(begin(d),cue)==0
+    d.settings[19]=WIN_COLLECT
+    assert gate_cue(begin(d),cue)==0
+    d.settings[19]=WIN_COLLECT|WIN_GOAL
+    d.rules.push([6,3,0,9,0,0,0])
+    assert gate_cue(begin(d),cue)==0
+}
+
+test "goal cue never labels score or combat progress as missing pickups" {
+    let d=world_of(WIN_SCORE|WIN_GOAL)
+    d.settings[20]=20
+    let _=add(mut d,GOAL,-3,0,0,1)
+    let p=add(mut d,PICKUP,3,0,3,1)
+    put(mut d,p,9,20)
+    let s=begin(d)
+    let cue=gate_cue(s,0)
+    assert cue==GATE_CLOSED
+    let _=hold(mut s,60,100,0,0)
+    cue=gate_cue(s,cue)
+    assert (cue&GATE_READY)!=0 && cue>=GATE_NOTICE
+    show(mut s,1,false)
+    assert gate_cue(s,cue)==0
+    let _=add(mut d,ENEMY,6,0,1,2)
+    d.settings[19]=WIN_DEFEAT|WIN_GOAL
+    assert gate_cue(begin(d),0)==GATE_CLOSED
+    d.settings[19]|=WIN_COLLECT
+    assert gate_cue(begin(d),0)==GATE_CLOSED
+}
+
+test "hazards hurt once per protection window, then the game is lost" {
+    let d=world_of(WIN_COLLECT)
+    let _=add(mut d,PICKUP,9,9,3,1)
+    let lava=add(mut d,HAZARD,8,0,2,3)
+    d.settings[15]=60
+    let s=begin(d)
+    let first=hold(mut s,40,100,0,0)
+    assert count_of(first,E_HIT)==1 && s.health==2 && s.status==PLAYING && s.last_hit_tick>0
+    let events=hold(mut s,160,100,0,0)
+    assert s.status==LOST && s.health==0 && s.lives==0
+    assert count_of(events,E_HIT)==2 && first_id(events,E_HIT)==lava.to_i64() && count_of(events,E_LOSE)==1
+}
+
+test "a hit names the thing to blame: touch, shot, fall and time" {
+    // Touching an enemy.
+    let d=world_of(0)
+    let foe=add(mut d,ENEMY,2,0,1,2)
+    let s=begin(d)
+    assert first_id(hold(mut s,60,100,0,0),E_HIT)==foe.to_i64()
+
+    // A turret's shot blames the turret, not the dart template.
+    let shooting=world_of(0)
+    let dart=add(mut shooting,SHOT,9,9,3,1)
+    put(mut shooting,dart,11,TEMPLATE)
+    put(mut shooting,dart,12,30)
+    let turret=add(mut shooting,TURRET,6,0,1,2)
+    put(mut shooting,turret,3,dart)
+    put(mut shooting,turret,7,270)
+    let t=begin(shooting)
+    let events=hold(mut t,400,0,0,0)
+    assert first_id(events,E_SHOOT)==turret.to_i64() && first_id(events,E_HIT)==turret.to_i64()
+    assert t.health<3
+
+    // A copy blames the placement it was copied from, which an author can find.
+    let nest=world_of(0)
+    let imp=add(mut nest,ENEMY,9,9,1,2)
+    put(mut nest,imp,11,TEMPLATE)
+    put(mut nest,imp,2,CHASE)
+    let source=add(mut nest,SPAWNER,4,0,3,1)
+    put(mut nest,source,3,imp)
+    let u=begin(nest)
+    assert first_id(hold(mut u,600,0,0,0),E_HIT)==imp.to_i64()
+
+    // Off a platform without ground: 0, one health, and back on it.
+    let high=world_of(0)
+    high.settings[33]=5
+    let _=add(mut high,PLATFORM,0,0,2,1)
+    let v=begin(high)
+    let falling=hold(mut v,200,100,0,0)
+    assert first_id(falling,E_HIT)==0 && v.health==2 && first_id(falling,E_RESPAWN)==1
+
+    // Time.
+    let short=world_of(0)
+    short.settings[17]=10
+    let w=begin(short)
+    let ended=hold(mut w,130,0,0,0)
+    assert first_id(ended,E_HIT)==0 && count_of(ended,E_LOSE)==1 && w.status==LOST && w.tick==120 && w.time_left==0
+}
+
+test "jump reaches its exact height, late and early presses count, holding does not repeat" {
+    let d=world_of(0)
+    d.settings[6]=20
+    let s=begin(d)
+    let top=0.0f64
+    let events=hold(mut s,1,0,0,JUMP)
+    for _ in 0i32..200 {
+        let more=hold(mut s,1,0,0,JUMP)
+        for e in more { events.push(e) }
+        top=larger(top,s.objects[0].y)
+    }
+    assert near_to(top,2.0,0.005) && s.objects[0].y==0.0
+    assert count_of(events,E_JUMP)==1 && count_of(events,E_LAND)==1
+    // Pressed a few ticks before landing, it jumps on landing.
+    let early=begin(d)
+    let _=hold(mut early,1,0,0,JUMP)
+    let _=hold(mut early,2,0,0,0)
+    while early.objects[0].y>0.25 || early.vel_y>0.0 { let _=hold(mut early,1,0,0,0) }
+    let _=hold(mut early,1,0,0,JUMP)
+    assert early.objects[0].y>0.0
+    assert count_of(hold(mut early,20,0,0,0),E_JUMP)==1
+    // No jump setting, no jump.
+    let flat=begin(world_of(0))
+    assert count_of(hold(mut flat,60,0,0,JUMP),E_JUMP)==0 && flat.objects[0].y==0.0
+}
+
+test "platforms: jump up through, stand, ride, walk off, late jump" {
+    let d=world_of(0)
+    d.settings[6]=25
+    let deck=add(mut d,PLATFORM,0,-3,2,1)
+    put(mut d,deck,13,12)
+    put(mut d,deck,2,PATROL)
+    put(mut d,deck,5,20)
+    put(mut d,deck,6,100)
+    put(mut d,deck,7,90)
+    let s=begin(d)
+    // Walk under it (it floats at 1.2 m and the player is 2 m tall), then up.
+    let _=hold(mut s,60,0,-100,0)
+    let _=hold(mut s,1,0,0,JUMP)
+    let _=hold(mut s,150,0,0,0)
+    assert near_to(s.objects[0].y,2.2,0.0001) && s.grounded==1
+    let gap=s.objects[0].x-s.objects[1].x
+    let _=hold(mut s,240,0,0,0)
+    assert near_to(s.objects[0].x-s.objects[1].x,gap,0.000001) && s.objects[1].x>5.0
+    // Off the edge, and a jump just after it still works.
+    while s.grounded==1 { let _=hold(mut s,1,0,100,0) }
+    let _=hold(mut s,5,0,100,0)
+    assert count_of(hold(mut s,2,0,100,JUMP),E_JUMP)==1
+    // An elevator carries up and down.
+    let lift=world_of(0)
+    let plate=add(mut lift,PLATFORM,0,0,2,1)
+    lift.items[1].height=1
+    put(mut lift,plate,12,20)
+    put(mut lift,plate,2,BOB)
+    put(mut lift,plate,6,30)
+    put(mut lift,plate,5,10)
+    let u=begin(lift)
+    let high=0.0f64
+    for _ in 0i32..1400 {
+        let _=hold(mut u,1,0,0,0)
+        high=larger(high,u.objects[0].y)
+        assert near_to(u.objects[0].y,u.objects[1].y+0.2,0.0001)
+    }
+    assert high>3.0
+}
+
+test "a solid block above stops a jump, a low one is walked up" {
+    let d=world_of(0)
+    d.settings[6]=30
+    let roof=add(mut d,WALL,0,0,2,1)
+    put(mut d,roof,13,25)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,JUMP)
+    let top=0.0f64
+    for _ in 0i32..100 {
+        let _=hold(mut s,1,0,0,0)
+        top=larger(top,s.objects[0].y)
+        assert near_to(s.objects[0].x,0.0,0.0001)
+    }
+    assert near_to(top,0.5,0.05)
+    let curb=world_of(0)
+    let low=add(mut curb,WALL,4,0,2,1)
+    put(mut curb,low,12,30)
+    let c=begin(curb)
+    let _=hold(mut c,80,100,0,0)
+    assert near_to(c.objects[0].y,0.3,0.0001)
+}
+
+test "dash: direction, length, cooldown and one press each" {
+    let d=world_of(0)
+    let s=begin(d)
+    let _=hold(mut s,1,100,0,0)
+    let x=s.objects[0].x
+    let events=hold(mut s,22,0,0,DASH)
+    assert count_of(events,E_DASH)==1 && near_to(s.objects[0].x-x,18.0*22.0*DT,0.001)
+    assert (s.objects[0].flags/256)%16==2 || s.dash==0.0
+    assert count_of(hold(mut s,60,0,0,0),E_DASH)==0
+    assert count_of(hold(mut s,4,0,0,DASH),E_DASH)==0 && s.cooldown>0.0
+    let _=hold(mut s,140,0,0,0)
+    assert s.cooldown==0.0 && count_of(hold(mut s,1,0,0,DASH),E_DASH)==1
+}
+
+test "crates move when pushed, stop at walls and hold switches down" {
+    let d=world_of(0)
+    let crate=add(mut d,CRATE,2,0,0,1)
+    let _=add(mut d,WALL,7,0,0,2)
+    let door=add(mut d,DOOR,0,6,2,2)
+    let plate=add(mut d,SWITCH,5,0,2,1)
+    put(mut d,plate,12,20)
+    put(mut d,plate,3,door)
+    put(mut d,plate,11,RESPAWNS)
+    put(mut d,plate,8,5)
+    let s=begin(d)
+    let events=hold(mut s,400,100,0,0)
+    assert first_id(events,E_PUSH)==crate.to_i64() && first_id(events,E_PRESS)==plate.to_i64() && first_id(events,E_OPEN)==door.to_i64()
+    // The wall's face is at x 6, the crate is 1 m wide.
+    assert near_to(s.objects[1].x,5.5,0.06) && s.objects[1].z==0.0
+    assert s.objects[0].x<5.0-s.reach[0]+0.06
+    // The crate keeps the plate down after the player leaves.
+    let _=hold(mut s,300,-100,0,0)
+    assert (s.objects[4].flags&2)==2 && (s.objects[3].flags&3)==3
+}
+
+test "a door waits for every key and switch, opens, and closes again" {
+    let d=world_of(0)
+    let door=add(mut d,DOOR,0,-4,2,2)
+    let key=add(mut d,KEY,2,0,3,1)
+    let plate=add(mut d,SWITCH,-3,0,2,1)
+    put(mut d,key,3,door)
+    put(mut d,plate,3,door)
+    put(mut d,plate,12,20)
+    put(mut d,plate,11,RESPAWNS)
+    put(mut d,plate,8,10)
+    let s=begin(d)
+    // Closed, it is a wall: its near face is at z 0 with a 4 m half depth.
+    let events=hold(mut s,60,100,0,0)
+    assert first_id(events,E_KEY)==key.to_i64() && s.keys==1 && count_of(events,E_OPEN)==0
+    let more=hold(mut s,110,-100,0,0)
+    assert first_id(more,E_PRESS)==plate.to_i64() && first_id(more,E_OPEN)==door.to_i64()
+    let _=hold(mut s,60,0,0,0)
+    assert (s.objects[1].flags&3)==3 && near_to(s.objects[1].y,-2.0,0.0001)
+}
+
+test "a checkpoint brings the player back with full health, then lives run out" {
+    let d=world_of(0)
+    d.settings[14]=1
+    d.settings[16]=2
+    let camp=add(mut d,CHECKPOINT,3,0,2,1)
+    put(mut d,camp,12,20)
+    let _=add(mut d,HAZARD,7,0,0,1)
+    let s=begin(d)
+    let events=hold(mut s,240,100,0,0)
+    assert first_id(events,E_CHECKPOINT)==camp.to_i64() && s.checkpoint==camp.to_u32()
+    assert s.lives==1 && count_of(events,E_RESPAWN)==1 && s.health==1 && s.status==PLAYING
+    // Wait out the protection after a respawn first.
+    let _=hold(mut s,200,0,0,0)
+    let last=hold(mut s,200,100,0,0)
+    assert s.status==LOST && s.lives==0 && count_of(last,E_LOSE)==1
+}
+
+test "an ally follows around a corner and counts at the goal" {
+    let d=world_of(WIN_COLLECT|WIN_GOAL)
+    let friend=add(mut d,ALLY,2,0,1,2)
+    let goal=add(mut d,GOAL,2,-9,0,1)
+    for x in 0i32..8 { let _=add(mut d,WALL,x,-4,0,1) }
+    let s=begin(d)
+    let _=hold(mut s,40,100,0,0)
+    assert s.live[1]&FOLLOWING!=0 && s.collected==0 && left(s)==[friend,goal]
+    let _=hold(mut s,80,-100,0,0)
+    let _=hold(mut s,130,0,-100,0)
+    let _=hold(mut s,60,100,-40,0)
+    // It came around the end of the wall and waits behind a standing player.
+    let _=hold(mut s,200,0,0,0)
+    assert s.objects[1].z< -5.0 && distance(s.objects[1].x-s.objects[0].x,s.objects[1].z-s.objects[0].z)<2.0
+    let _=hold(mut s,60,100,0,0)
+    let events=hold(mut s,60,0,-100,0)
+    assert first_id(events,E_COLLECT)==friend.to_i64() && s.collected==1 && (s.objects[1].flags&1)==1
+}
+
+test "allies stand beside a player and each other, never inside" {
+    let d=world_of(0)
+    let _=add(mut d,ALLY,2,0,1,2)
+    let _=add(mut d,ALLY,4,0,1,2)
+    let s=begin(d)
+    let _=hold(mut s,90,100,0,0)
+    assert s.live[1]&FOLLOWING!=0 && s.live[2]&FOLLOWING!=0
+    // Back and forth right through them, with stops on the way.
+    for (x,z,ticks) in [(-100i32,0i32,25i32),(0,0,40),(100,10,40),(-100,-30,30),(0,0,40),(0,100,35),(0,-100,45),(0,0,60)] {
+        for _ in 0i32..ticks {
+            let _=hold(mut s,1,x,z,0)
+            for i in [1u64,2] { assert apart(s,0,i)>=0.8 }
+            assert apart(s,1,2)>=0.6
+        }
+    }
+    assert apart(s,0,1)>=1.0 && apart(s,0,2)>=1.0 && apart(s,1,2)>=0.9
+    assert apart(s,0,1)<2.5 && apart(s,0,2)<2.5
+}
+
+/// Distance of two objects in body widths: 1 when they touch.
+priv fn apart(s:State,i:u64,k:u64) -> f64 {
+    distance(s.objects[i].x-s.objects[k].x,s.objects[i].z-s.objects[k].z)/(s.reach[i]+s.reach[k])
+}
+
+test "a friend is no shield against a hunter" {
+    let d=world_of(0)
+    let _=add(mut d,ALLY,1,0,1,2)
+    let foe=add(mut d,ENEMY,8,0,1,2)
+    put(mut d,foe,2,CHASE)
+    put(mut d,foe,3,0)
+    put(mut d,foe,4,30)
+    put(mut d,foe,5,200)
+    let s=begin(d)
+    let _=hold(mut s,30,100,0,0)
+    let alone=s.clone()
+    alone.live[1]=0
+    // The hunter walks the same way, with and without the friend.
+    for _ in 0i32..150 {
+        let _=hold(mut s,1,0,0,0)
+        let _=hold(mut alone,1,0,0,0)
+        assert s.objects[2].x==alone.objects[2].x && s.objects[2].z==alone.objects[2].z
+    }
+}

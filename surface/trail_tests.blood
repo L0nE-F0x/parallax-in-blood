@@ -1,0 +1,100 @@
+namespace surface
+
+test "A* clears a rotated wall and avoids a steep shelf even when the endpoints are level" {
+    let h=Vec.filled(SIDE*SIDE,3.0f32)
+    let p=start(h)
+    assert trail(h,p,-12,0,12,0).len()==1
+    box_obstacle(mut p,0.0,0.0,2.0,4.0,0.51,30.0)
+    let path=trail(h,p,-12,0,12,0)
+    assert path.len()>=2
+    let duration=trail_duration(path)
+    assert duration>16.0
+    let (x,z)=trail_position(path,0.0)
+    for i in 1u64..=900u64 {
+        let t=duration*i.to_f64()/900.0
+        let (u,v)=trail_position(path,t)
+        assert !contains(p.solids[0],u,v,0.90)
+        assert ((x-u)*(x-u)+(z-v)*(z-v)).sqrt()<=1.51*duration/900.0
+        let vertices=trail_frame(h,p,path,t,1)
+        assert vertices.len()==12*16
+        for value in vertices { assert value.is_finite() }
+        x=u
+        z=v
+    }
+    assert (x-12.0).abs()<1e-6 && z.abs()<1e-6
+    clear_obstacles(mut p)
+    for row in 1022u64..1027u64 { h[row*SIDE+1024]=8.0 }
+    assert trail(h,p,-12,0,12,0).len()>1
+    // The same nominal endpoints with water across the entire search window.
+    for row in 1000u64..1050u64 { h[row*SIDE+1024]= -5.0 }
+    assert trail(h,p,-12,0,12,0).is_empty()
+    assert trail(h,p,0,0,10,0).is_empty()
+    assert trail(h,p,-12,0,0,0).is_empty()
+}
+
+test "the local planner rejects invalid terrain and unreachable or occupied endpoints" {
+    let p=Pilot {}
+    let h=Vec.filled(SIDE*SIDE,4.0f32)
+    obstacle(mut p,6.0,0.0,2.0,12.0)
+    assert trail([],p,0,0,1,1).is_empty()
+    assert trail(h,p,0,0,6,0).is_empty()
+    assert trail(h,p,0,0,0,0).is_empty()
+    assert trail(h,p,0,0,73,0).is_empty()
+    assert trail(h,p,0,0,0,-2147483647).is_empty()
+    assert trail_duration([])==0.0 && trail_frame(h,p,[],0.0,2).is_empty()
+}
+
+test "dynamic navigation detects obstruction, detours around debris and supports wider spans" {
+    let h=Vec.filled(SIDE*SIDE,4.0f32)
+    let p=start(h)
+    let empty: Vec<f64> = []
+    let straight=trail_dynamic(h,p,empty.view_of(),-20,0,20,0,96)
+    assert straight.len()==1 && !trail_obstructed(h,p,empty.view_of(),straight,0.0)
+    // Dynamic crate barrier blocking x = 0 across z = -3..3 forces a clean detour.
+    let debris: Vec<f64> = [0.0,-3.0,0.8, 0.0,-1.0,0.8, 0.0,1.0,0.8, 0.0,3.0,0.8]
+    assert trail_obstructed(h,p,debris.view_of(),straight,0.0)
+    let .Some(detour)=replan_trail(h,p,debris.view_of(),straight,2.0,96) else { assert false; return }
+    assert detour.len()>=2 && !trail_obstructed(h,p,debris.view_of(),detour,0.0)
+    let dur=trail_duration(detour)
+    for i in 0u64..=200u64 {
+        let (x,z)=trail_position(detour,dur*i.to_f64()/200.0)
+        assert !hits_dynamic(debris.view_of(),x,z,0.85)
+    }
+    let (end_x,end_z)=trail_position(detour,dur)
+    assert (end_x-20.0).abs()<1e-6 && end_z.abs()<1e-6
+    // Extended span > 72 m succeeds with max_span = 120.
+    let wide=trail_dynamic(h,p,empty.view_of(),-50,0,50,0,120)
+    assert wide.len()==1
+    // Settled crate footprints are extracted from Crates pool.
+    let pool=crates()
+    p.x=0.0; p.z=0.0; p.y=5.78; p.yaw=0.0; p.pitch= -0.5
+    throw_crate(mut pool,p)
+    for _ in 0..240 { step_crates(mut pool,h,1.0/60.0) }
+    let fp=crate_footprints(pool,h)
+    assert fp.len()>=3 && fp.len()%3==0
+}
+
+test "incremental patch bounds and samples match cold generation through the very last edge" {
+    provide { std.tasks.PoolTasks } {
+        assert strip(731,RIME,0,0).is_empty()
+        assert strip(731,RIME,64,SIDE+1).is_empty()
+        assert strip(731,3,1,3).is_empty()
+        let expected=island_map(731,RIME)
+        let h: Vec<f32> = Vec.with_capacity(SIDE*SIDE)
+        let terrain=index([])
+        let row=0u64
+        while row<SIDE {
+            let end=std.num.min(SIDE,row+67)
+            h.append_copy(strip(731,RIME,row,end))
+            extend_index(mut terrain,h)
+            if end<SIDE { assert tiles(terrain,Pilot {},1.6).len()==5 }
+            row=end
+        }
+        assert h==expected
+        let cold=index(expected)
+        for yaw in [0.0f64,1.42,3.14159] {
+            let camera=Pilot { yaw }
+            assert tiles(cold,camera,1.6)==tiles(terrain,camera,1.6)
+        }
+    }
+}

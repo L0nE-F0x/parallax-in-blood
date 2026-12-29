@@ -1,0 +1,158 @@
+namespace assets
+
+// Local yaw/pitch in degrees, relative to the currently sampled orientation.
+// A forward vector of +Z with +Y up turns towards +X for positive yaw.
+// Positive pitch lifts the aim. Include zero in both travel intervals.
+@derive(Copy)
+pub struct Aim {
+    pub node:u64
+    pub target:[f64;3]
+    pub forward:[f64;3] = [0.0,0.0,1.0]
+    pub up:[f64;3] = [0.0,1.0,0.0]
+    pub yaw:[f64;2] = [-60.0,60.0]
+    pub pitch:[f64;2] = [-35.0,35.0]
+    // Start point in the node's right, up, forward basis, e.g. a visor
+    // or an off-centre barrel. Components use the joint's local units.
+    pub anchor:[f64;3] = [0.0;3]
+    pub weight:f64 = 1.0
+    pub offset:[f64;2] = [0.0;2]
+}
+
+@derive(Copy)
+pub struct AimResult {
+    pub origin:[f64;3]
+    pub direction:[f64;3]
+    pub desired:[f64;2]
+    pub applied:[f64;2]
+    pub residual:f64
+    pub limited:bool
+}
+
+priv fn aim_axis(m:[f64;16],v:[f64;3]) -> [f64;3] {
+    let out=[0.0f64;3]
+    for k in 0u64..3 { out[k]=m[k]*v[0]+m[k+4]*v[1]+m[k+8]*v[2] }
+    rig_times(out,1.0/rig_norm(out))
+}
+
+priv fn aim_quat(v:[f64;3],degrees:f64) -> [f64;4] {
+    let a=degrees*std.f64.PI/360.0
+    let axis=rig_times(v,a.sin())
+    [axis[0],axis[1],axis[2],a.cos()]
+}
+
+priv fn aim_interval(arc:[f64;2],edge:f64) -> bool {
+    arc[0]>= -edge && arc[0]<=0.0 && arc[1]>=0.0 && arc[1]<=edge
+}
+
+/// Steer a TRS joint toward a world-space point from its anchor. Sample
+/// again before the next tick. For several joints aim parents first, then
+/// children and finally solve contacts affected by shoulder movement.
+/// Clamp before weighting, add offsets (e.g. recoil), then clamp again.
+/// Report the achieved axis and remaining angle after the hierarchy update.
+/// A target must lie outside the anchor radius from the pivot, with
+/// enough horizontal distance to resolve any lateral offset. Refuse
+/// malformed axes, stretch and reflection without making a partial edit.
+pub fn live_aim(mut r:LiveRig,a:Aim) -> Option<AimResult> {
+    if !(a.weight>=0.0 && a.weight<=1.0 && aim_interval(a.yaw,180.0) && aim_interval(a.pitch,90.0) &&
+         (rig_dot(a.forward,a.forward)-1.0).abs()<1e-8 && (rig_dot(a.up,a.up)-1.0).abs()<1e-8 &&
+         rig_dot(a.forward,a.up).abs()<1e-8) { return .None }
+    for x in a.target { if !(x.abs()<=8300.0) { return .None } }
+    for v in a.offset { if !(v.abs()<=180.0) { return .None } }
+    let m=live_matrix(r,a.node)?
+    let q=live_local(r,a.node)?
+    let _=live_rotation(r,a.node)?
+    // A child's local scale can mask a nonuniform or reflected parent in
+    // this pose. Such a cancellation breaks when the child turns.
+    let parent=r.source.book.limbs[a.node].parent
+    if parent>=0 && live_rotation(r,parent.to_u64()) is .None { return .None }
+    for k in 7u64..10 { if !(r.local[a.node][k]>0.0) { return .None } }
+    let pivot=joint_at(m)
+    let ray=rig_delta(a.target,pivot)
+    let distance=rig_norm(ray)
+    let scale=rig_norm([m[0],m[1],m[2]])
+    let start=rig_times(a.anchor,scale)
+    if !(distance>rig_norm(start)+1e-7 && distance.is_finite()) { return .None }
+    let right=rig_cross(a.up,a.forward)
+    let x=rig_dot(ray,aim_axis(m,right))
+    let y=rig_dot(ray,aim_axis(m,a.up))
+    let z=rig_dot(ray,aim_axis(m,a.forward))
+    let flat=x*x+z*z
+    if flat<start[0]*start[0] { return .None }
+    // The offset rotates with the joint. Account for its lateral component
+    // in the yaw plane and its vertical component in the pitch plane.
+    // An offset along forward changes only the remaining distance.
+    let horizontal=(flat-start[0]*start[0]).sqrt()
+    let along=(distance*distance-start[0]*start[0]-start[1]*start[1]).sqrt()
+    // Stable conventions straight above/below and precisely behind.
+    let yaw=if flat<1e-20 { 0.0f64 } else if x.abs()<1e-12 && z<0.0 { 180.0f64 }
+        else { 180.0/std.f64.PI*std.f64.atan2(x,z) }
+    if start[0]!=0.0 {
+        yaw-=180.0/std.f64.PI*std.f64.atan2(start[0],horizontal)
+        if yaw>180.0 { yaw-=360.0 }
+        if yaw< -180.0 { yaw+=360.0 }
+    }
+    let pitch=180.0/std.f64.PI*(std.f64.atan2(y,horizontal)-std.f64.atan2(start[1],along))
+    let desired=[yaw,pitch]
+    let applied=[0.0f64;2]
+    let limited=false
+    let limits=[a.yaw,a.pitch]
+    for k in 0u64..2 {
+        let arc=limits[k]
+        let goal=std.num.clamp(desired[k],arc[0],arc[1])
+        let shifted=goal*a.weight+a.offset[k]
+        applied[k]=std.num.clamp(shifted,arc[0],arc[1])
+        if goal!=desired[k] || shifted!=applied[k] { limited=true }
+    }
+    if applied[0]!=0.0 || applied[1]!=0.0 {
+        let turn=quat_compose(aim_quat(a.up,applied[0]),aim_quat(right,-applied[1]))
+        if !live_blend(mut r,a.node,q,quat_compose(q,turn),1.0) { return .None }
+    }
+    let world=r.world[a.node]
+    let direction=aim_axis(world,a.forward)
+    let origin=rig_add(rig_add(pivot,rig_times(aim_axis(world,right),start[0])),
+        rig_add(rig_times(aim_axis(world,a.up),start[1]),rig_times(direction,start[2])))
+    let toward=rig_delta(a.target,origin)
+    let residual=180.0/std.f64.PI*std.f64.atan2(rig_norm(rig_cross(direction,toward)),rig_dot(direction,toward))
+    .Some(AimResult { origin,direction,desired,applied,residual,limited })
+}
+
+// Small fixed-step angular response. Save both position and velocity or
+// replay input impulses. Zero is an exact, idle state.
+@derive(Copy)
+pub struct Recoil {
+    pub angle:[f64;2] = [0.0;2]
+    pub velocity:[f64;2] = [0.0;2]
+    pub recovering:bool = false
+}
+
+/// Advance one 120 Hz tick. An impulse supplies yaw/pitch velocity in
+/// degrees per second. An interruption brakes the outgoing motion and
+/// accelerates the return without resetting the current angle. A new kick
+/// can interrupt recovery. Invalid inputs leave the previous state intact.
+pub fn recoil_step(mut state:Recoil,impulse:[f64;2],interrupt:bool) -> bool {
+    let next=state
+    for k in 0u64..2 {
+        if !(state.angle[k].abs()<=45.0 && state.velocity[k].abs()<=1800.0 &&
+             impulse[k].abs()<=900.0 && (!interrupt || impulse[k]==0.0)) { return false }
+    }
+    if interrupt { next.recovering=true }
+    if impulse!=[0.0,0.0] { next.recovering=false }
+    let speed=if next.recovering { 34.0f64 } else { 18.0f64 }
+    let step=1.0f64/120.0
+    let decay=1.0/(1.0+speed*step)
+    for k in 0u64..2 {
+        let v=if interrupt { 0.0f64 } else { state.velocity[k]+impulse[k] }
+        // Backward Euler for a critically damped angular spring.
+        let rate=(v-speed*speed*step*state.angle[k])*decay*decay
+        let angle=state.angle[k]+rate*step
+        next.angle[k]=std.num.clamp(angle,-45.0,45.0)
+        next.velocity[k]=if angle==next.angle[k] { std.num.clamp(rate,-1800.0,1800.0) } else { 0.0 }
+        if next.angle[k].abs()<0.001 && next.velocity[k].abs()<0.02 {
+            next.angle[k]=0.0
+            next.velocity[k]=0.0
+        }
+    }
+    if next.angle==[0.0,0.0] && next.velocity==[0.0,0.0] { next.recovering=false }
+    state=next
+    true
+}

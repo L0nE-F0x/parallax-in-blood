@@ -1,0 +1,272 @@
+namespace forge
+
+// The sample rowboat: a clinker boat, seven overlapping planks a side, with
+// two oars stowed on the thwarts. The bow points along +X. 3.7 m long, 1 m high
+// and 1.7 m wide. y=0 is the waterline, 0.296 m above the keel. Saved scenes
+// count on this size.
+priv const STATIONS: u64 = 18
+priv const PLANKS: u64 = 7
+priv const KEEL: f64 = -0.296
+
+priv fn blend(a:f64,b:f64,t:f64) -> f64 {
+    let k=std.num.clamp(t,0.0,1.0)
+    a+(b-a)*k*k*(3.0-2.0*k)
+}
+
+// A point on the hull. t runs from the stern to the bow, g from the keel to
+// the rail, side is -1 or 1 and out moves the point away from the boat.
+priv fn plank_point(t:f64,g:f64,side:f64) -> [f64;3] {
+    let beam_at=if t<0.44 { blend(0.50,0.795,t/0.44) } else { 0.795*(1.0-((t-0.44)/0.56).pow(2.6))+0.014 }
+    let rail=0.60+0.10*((0.40-t)/0.40).max(0.0).pow(2.0)+0.31*((t-0.40)/0.60).max(0.0).pow(2.2)
+    let floor=0.075+0.05*(1.0-t/0.3).max(0.0).pow(2.0)+0.13*((t-0.72)/0.28).max(0.0).pow(2.0)
+    // Round amidships and nearly straight, V-shaped planks towards the bow.
+    let a=g*std.f64.PI*0.5
+    let sharp=blend(0.0,1.0,(t-0.45)/0.55)
+    let wide=a.sin().max(0.0).pow(0.82)*(1.0-sharp)+g.pow(0.90)*sharp
+    let high=(1.0-a.cos()).max(0.0).pow(0.92)*(1.0-sharp)+g.pow(1.15)*sharp
+    let rake=0.10*(1.0-g)*(1.0-t/0.25).max(0.0)-0.42*(1.0-g).pow(1.7)*((t-0.55)/0.45).max(0.0).pow(1.6)
+    [-1.70+3.50*t+rake+0.118,KEEL+floor+(rail-floor)*high,side*beam_at*wide]
+}
+
+priv fn plank_normal(t:f64,g:f64,side:f64) -> [f64;3] {
+    let e=0.004
+    let u=std.num.clamp(t,e,1.0-e)
+    let v=std.num.clamp(g,0.03,1.0-e)
+    let along=direction(plank_point(u-e,v,side),plank_point(u+e,v,side))
+    let up=direction(plank_point(u,v-e,side),plank_point(u,v+e,side))
+    let n=unit(cross(along,up))
+    if n[2]*side<0.0 || (n[2]*side<0.05 && n[1]>0.0) { [-n[0],-n[1],-n[2]] } else { n }
+}
+
+priv fn hull_point(t:f64,g:f64,side:f64,out:f64) -> [f64;3] {
+    let p=plank_point(t,g,side)
+    let n=plank_normal(t,g,side)
+    [p[0]+n[0]*out,p[1]+n[1]*out,p[2]+n[2]*out]
+}
+
+// Half the inner width of the boat at a height, for everything that lies in it.
+priv fn room(t:f64,y:f64) -> f64 {
+    let low=0.0f64
+    let high=1.0f64
+    for _ in 0u64..12u64 {
+        let g=(low+high)*0.5
+        if plank_point(t,g,1.0)[1]<y { low=g } else { high=g }
+    }
+    std.num.max(0.0,hull_point(t,low,1.0,-0.016)[2])
+}
+
+// A timber or rope along a bent line, with one ring of corners per point, so
+// that no gap opens at the bends. The width points along `wide`, or lies level
+// when that is zero. A line that turns upright needs one, or it would twist.
+priv const LEVEL: [f64;3] = [0.0,0.0,0.0]
+
+priv fn sweep(mut m:engine.Mesh,line:Vec<[f64;3]>,wide:[f64;3],w:f64,h:f64,tile:u64) {
+    let last=[[0.0f64;3];4]
+    for i in 0u64..line.len() {
+        let from=line[if i==0 { 0u64 } else { i-1 }]
+        let to=line[if i+1==line.len() { i } else { i+1 }]
+        let axis=unit(direction(from,to))
+        let along=axis[0]*wide[0]+axis[1]*wide[1]+axis[2]*wide[2]
+        let across=if wide[0]+wide[1]+wide[2]==0.0 { unit(cross(axis,[0.0,1.0,0.0])) }
+                   else { unit([wide[0]-axis[0]*along,wide[1]-axis[1]*along,wide[2]-axis[2]*along]) }
+        let up=cross(across,axis)
+        let ring=[[0.0f64;3];4]
+        for k in 0u64..4u64 {
+            let a=w*(if k==0 || k==3 { -0.5 } else { 0.5 })
+            let b=h*(if k<2 { -0.5 } else { 0.5 })
+            for c in 0u64..3u64 { ring[k][c]=line[i][c]+across[c]*a+up[c]*b }
+        }
+        if i==0 { quad(mut m,ring[0],ring[1],ring[2],ring[3],tile) }
+        else { for k in 0u64..4u64 { quad(mut m,last[(k+1)%4],last[k],ring[k],ring[(k+1)%4],tile) } }
+        if i+1==line.len() { quad(mut m,ring[0],ring[3],ring[2],ring[1],tile) }
+        last=ring
+    }
+}
+
+priv fn planking(mut m:engine.Mesh) {
+    for s in [-1.0f64,1.0] {
+        for j in 0u64..PLANKS {
+            let low=j.to_f64()/PLANKS.to_f64()
+            let top=(j.to_f64()+1.0)/PLANKS.to_f64()
+            let paint=hull_paint(j)
+            for i in 0u64..STATIONS {
+                let a=i.to_f64()/STATIONS.to_f64()
+                let b=(i.to_f64()+1.0)/STATIONS.to_f64()
+                // Each plank stands out at its lower edge, over the one below.
+                let lap=if j==0 { 0.004 } else { 0.021 }
+                let p=[hull_point(a,top,s,0.004),hull_point(a,low,s,lap),hull_point(b,low,s,lap),hull_point(b,top,s,0.004)]
+                let n=[plank_normal(a,top,s),plank_normal(a,low,s),plank_normal(b,low,s),plank_normal(b,top,s)]
+                curved(mut m,p,n,paint,i%2==1)
+                if j>0 {
+                    let q=[p[1],hull_point(a,low,s,0.002),hull_point(b,low,s,0.002),p[2]]
+                    let under=unit(cross(direction(q[0],q[1]),direction(q[0],q[3])))
+                    let flat=if under[1]>0.0 { [-under[0],-under[1],-under[2]] } else { under }
+                    curved(mut m,q,[flat,flat,flat,flat],paint,i%2==1)
+                }
+                let inner=[hull_point(a,top,s,-0.016),hull_point(a,low,s,-0.016),hull_point(b,low,s,-0.016),hull_point(b,top,s,-0.016)]
+                for k in 0u64..4u64 { for c in 0u64..3u64 { n[k][c]= -n[k][c] } }
+                curved(mut m,inner,n,if j%2==0 { CEDAR } else { OAK },i%2==1)
+            }
+        }
+        // The rail and the rubbing strake below it.
+        let rail:Vec<[f64;3]> = []
+        let strake:Vec<[f64;3]> = []
+        for i in 0u64..=STATIONS {
+            let t=i.to_f64()/STATIONS.to_f64()
+            rail.push(hull_point(t,1.0,s,-0.002))
+            strake.push(hull_point(t,0.945,s,0.018))
+        }
+        sweep(mut m,rail,LEVEL,0.072,0.046,OAK)
+        sweep(mut m,strake,LEVEL,0.034,0.038,DARK)
+    }
+}
+
+// A red bottom up to the waterline, then cream, and blue along the top.
+priv fn hull_paint(plank:u64) -> u64 { if plank<3 { RED } else if plank+1==PLANKS { BLUE } else { TRIM } }
+
+// The edge of the stern board, just outside the ends of the planks.
+priv fn stern_point(g:f64,side:f64,back:f64) -> [f64;3] {
+    let p=plank_point(0.0,g,side)
+    let n=plank_normal(0.0,g,side)
+    [p[0]-back,p[1]+n[1]*0.026,p[2]+n[2]*0.026]
+}
+
+// The stern board, the keel and the stem.
+priv fn backbone(mut m:engine.Mesh) {
+    for j in 0u64..PLANKS {
+        let low=j.to_f64()/PLANKS.to_f64()
+        let top=(j.to_f64()+1.0)/PLANKS.to_f64()
+        for back in [0.024f64,-0.022] {
+            let p=[stern_point(top,-1.0,back),stern_point(low,-1.0,back),stern_point(low,1.0,back),stern_point(top,1.0,back)]
+            let n=[if back>0.0 { -1.0f64 } else { 1.0 },0.0,0.0]
+            curved(mut m,p,[n,n,n,n],if back>0.0 { hull_paint(j) } else if j%2==0 { CEDAR } else { OAK },false)
+        }
+        for s in [-1.0f64,1.0] {
+            let p=[stern_point(top,s,0.024),stern_point(top,s,-0.022),stern_point(low,s,-0.022),stern_point(low,s,0.024)]
+            let n=plank_normal(0.0,(low+top)*0.5,s)
+            curved(mut m,p,[n,n,n,n],OAK,false)
+        }
+    }
+    let l=plank_point(0.0,1.0,-1.0)
+    let r=plank_point(0.0,1.0,1.0)
+    beam(mut m,[l[0],l[1]+0.006,l[2]-0.036],[r[0],r[1]+0.006,r[2]+0.036],0.086,0.054,OAK)
+    let foot=plank_point(0.0,0.0,1.0)
+    beam(mut m,[foot[0]-0.03,KEEL+0.02,0.0],[l[0]-0.045,l[1]-0.10,0.0],0.05,0.06,DARK)
+    // The keel, then one bent timber from the forefoot up to the bow.
+    sweep(mut m,[[foot[0]-0.04,KEEL+0.035,0.0],[-0.6,KEEL+0.03,0.0],[0.9,KEEL+0.03,0.0],[1.03,KEEL+0.034,0.0]],LEVEL,0.055,0.078,DARK)
+    let stem:Vec<[f64;3]> = [[1.02,KEEL+0.034,0.0],[1.30,KEEL+0.066,0.0]]
+    for i in 0u64..13u64 {
+        let g=(i.to_f64()+0.5)/12.5
+        let p=plank_point(1.0,g,1.0)
+        stem.push([p[0]+0.018,p[1]-0.02*(1.0-g),0.0])
+    }
+    let end=stem[stem.len()-1]
+    stem.push([end[0]+0.022,end[1]+0.09,0.0])
+    sweep(mut m,stem,[0.0,0.0,1.0],0.055,0.078,OAK)
+}
+
+priv fn ribs_and_floor(mut m:engine.Mesh) {
+    for i in 0u64..9u64 {
+        let t=0.10+0.098*i.to_f64()
+        for s in [-1.0f64,1.0] {
+            let rib:Vec<[f64;3]> = []
+            for k in 0u64..8u64 { rib.push(hull_point(t,0.08+0.13*k.to_f64(),s,-0.026)) }
+            sweep(mut m,rib,[1.0,0.0,0.0],0.036,0.024,PINE)
+        }
+    }
+    let y=KEEL+0.165
+    for i in 0u64..5u64 {
+        let z=(i.to_f64()-2.0)*0.128
+        // Each board ends where the hull leaves no more room for it.
+        let need=z.abs()+0.068
+        let a=0.44f64
+        let b=0.44f64
+        while a>0.10 && room(a-0.02,y-0.012)>need { a-=0.02 }
+        while b<0.80 && room(b+0.02,y-0.012)>need { b+=0.02 }
+        beam(mut m,[plank_point(a,1.0,1.0)[0],y,z],[plank_point(b,1.0,1.0)[0],y,z],0.116,0.022,if i%2==0 { PINE } else { CEDAR })
+    }
+}
+
+priv fn seats(mut m:engine.Mesh) {
+    let high=0.165
+    for s in [-1.0f64,1.0] {
+        let shelf:Vec<[f64;3]> = []
+        for i in 1u64..15u64 {
+            let t=i.to_f64()/STATIONS.to_f64()
+            shelf.push([plank_point(t,0.6,s)[0],high-0.045,s*(room(t,high-0.07)-0.014)])
+        }
+        sweep(mut m,shelf,LEVEL,0.04,0.05,OAK)
+    }
+    for t in [0.085f64,0.34,0.55,0.755] {
+        let x=plank_point(t,0.6,1.0)[0]
+        for k in 0u64..2u64 {
+            let side=k.to_f64()*2.0-1.0
+            let half=std.num.min(room(t,high-0.016),room(t+0.034*side,high-0.016))-0.002
+            beam(mut m,[x+0.056*side,high,-half],[x+0.056*side,high,half],0.108,0.032,if k==0 { PINE } else { CEDAR })
+        }
+        if t>0.1 && t<0.7 { beam(mut m,[x,KEEL+0.17,0.0],[x,high,0.0],0.05,0.05,OAK) }
+    }
+    // A small deck in the bow with an iron ring for the rope.
+    for k in 0u64..5u64 {
+        let t=0.835+0.032*k.to_f64()
+        let p=hull_point(t,0.92,1.0,-0.02)
+        let half=room(t+0.018,p[1]-0.015)
+        beam(mut m,[p[0],p[1],-half],[p[0],p[1],half],0.105,0.03,if k%2==0 { PINE } else { CEDAR })
+    }
+    let hold=hull_point(0.90,0.92,1.0,-0.02)
+    let ring:Vec<[f64;3]> = []
+    for i in 0u64..=12u64 {
+        let (a,b)=(i.to_f64()*std.f64.TAU/12.0).sin_cos()
+        ring.push([hold[0]+0.036*b,hold[1]+0.045+0.036*a,0.0])
+    }
+    sweep(mut m,ring,[0.0,0.0,1.0],0.015,0.015,INK)
+}
+
+// The rope lies in three turns on the floor in front of the last seat.
+priv fn coil(mut m:engine.Mesh) {
+    let line:Vec<[f64;3]> = []
+    for i in 0u64..43u64 {
+        let k=i.to_f64()/14.0
+        let (s,c)=(k*std.f64.TAU).sin_cos()
+        let r=0.165-0.022*k
+        line.push([-0.95+r*c,KEEL+0.193+0.016*k,r*s])
+    }
+    sweep(mut m,line,LEVEL,0.032,0.03,TRIM)
+}
+
+priv fn oars(mut m:engine.Mesh) {
+    for s in [-1.0f64,1.0] {
+        let a=[-1.02f64,0.203,0.17*s]
+        let b=[1.10f64,0.203,0.31*s]
+        let mid=[a[0]+(b[0]-a[0])*0.13,0.203,a[2]+(b[2]-a[2])*0.13]
+        let neck=[a[0]+(b[0]-a[0])*0.76,0.203,a[2]+(b[2]-a[2])*0.76]
+        let tip=[a[0]+(b[0]-a[0])*0.94,0.203,a[2]+(b[2]-a[2])*0.94]
+        beam(mut m,a,mid,0.032,0.032,DARK)
+        beam(mut m,mid,neck,0.044,0.044,PINE)
+        beam(mut m,neck,tip,0.125,0.022,PINE)
+        beam(mut m,tip,b,0.125,0.022,RED)
+        // Brass rowlocks on the rail.
+        let p=hull_point(0.445,1.0,s,-0.002)
+        beam(mut m,p,[p[0],p[1]+0.05,p[2]],0.042,0.042,BRASS)
+        for e in [-1.0f64,1.0] { beam(mut m,[p[0]+0.012*e,p[1]+0.045,p[2]],[p[0]+0.032*e,p[1]+0.105,p[2]],0.018,0.022,BRASS) }
+    }
+}
+
+priv fn rowboat() -> engine.Mesh {
+    let m=engine.Mesh { vertices:[],indices:[] }
+    planking(mut m)
+    backbone(mut m)
+    ribs_and_floor(mut m)
+    seats(mut m)
+    coil(mut m)
+    oars(mut m)
+    // Exactly the documented size, whatever changes above.
+    let (lo,hi)=bounds_of(m)
+    let low=[-1.732f64,KEEL,-0.85]
+    let size=[3.70f64,1.0,1.70]
+    for i in 0u64..m.vertices.len() {
+        let k=i%8
+        if k<3 { m.vertices[i]=(low[k]+(m.vertices[i]-lo[k]).to_f64()*size[k]/(hi[k]-lo[k]).to_f64()).to_f32() }
+    }
+    m
+}

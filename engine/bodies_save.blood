@@ -1,0 +1,91 @@
+namespace engine
+
+// PXBX v1. Every number has explicit little-endian storage. Contacts are
+// transient. The quiet counter and previous gravity affect the next tick.
+priv const BOX_MAGIC:u32 = 0x58425850
+pub const MAX_BOX_SAVE:u64 = 2564
+
+pub fn box_save_size(w:BoxWorld) -> u64 { 68+156*w.used }
+
+priv fn box_word(mut bytes:[u8],offset:u64,n:u32) {
+    for i in 0u64..4 { bytes[offset+i]=((n>>(8*i.to_u32()))&255).to_u8() }
+}
+
+priv fn box_number(mut bytes:[u8],offset:u64,x:f64) {
+    let n=x.to_bits()
+    for i in 0u64..8 { bytes[offset+i]=((n>>(8*i))&255).to_u8() }
+}
+
+priv fn read_number(bytes:[u8],offset:u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes,offset))
+}
+
+// The checksum detects accidental storage damage only.
+@overflow(wrap)
+priv fn box_checksum(bytes:[u8],count:u64) -> u32 {
+    let sum=2166136261u32
+    for i in 0u64..count { sum=(sum^bytes[i].to_u32())*16777619 }
+    sum
+}
+
+/// Short destinations stay untouched. The result is the exact byte count.
+pub fn box_save(w:BoxWorld,mut bytes:[u8]) -> u64 fails { BodyError } {
+    let size=box_save_size(w)
+    if bytes.len()<size { fail BodyError { why:"Box checkpoint needs $size bytes." } }
+    let header=[BOX_MAGIC,1u32,w.used.to_u32(),w.tick,w.quiet,w.contacts,w.steps,0u32]
+    for i in 0u64..8 { box_word(mut bytes,4*i,header[i]) }
+    for i in 0u64..3 { box_number(mut bytes,32+8*i,w.gravity[i]) }
+    box_number(mut bytes,56,w.penetration)
+    for i in 0u64..w.used {
+        let b=w.boxes[i]
+        let offset=64+i*156
+        box_word(mut bytes,offset,b.id)
+        let values=[b.center[0],b.center[1],b.center[2],b.size[0],b.size[1],b.size[2],
+                    b.rotation[0],b.rotation[1],b.rotation[2],b.rotation[3],
+                    b.velocity[0],b.velocity[1],b.velocity[2],b.spin[0],b.spin[1],b.spin[2],
+                    b.kg,b.friction,b.bounce]
+        for j in 0u64..19 { box_number(mut bytes,offset+4+j*8,values[j]) }
+    }
+    let check=box_checksum(bytes,size-4)
+    box_word(mut bytes,size-4,check)
+    size
+}
+
+/// Restore into a new world, including the exact IEEE-754 poses, velocities
+/// and sleep state. Overlap is legal in a snapshot of a contact solve.
+pub fn box_restore(bytes:[u8]) -> BoxWorld fails { BodyError } {
+    let size=bytes.len()
+    if size<68 || size>MAX_BOX_SAVE || std.bytes.load_u32_le(bytes,0)!=BOX_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 || std.bytes.load_u32_le(bytes,28)!=0 {
+        fail BodyError { why:"Expected one PXBX v1 box checkpoint (68–2564 bytes)." }
+    }
+    let count=std.bytes.load_u32_le(bytes,8).to_u64()
+    if count>BOX_LIMIT || size!=68+156*count || box_checksum(bytes,size-4)!=std.bytes.load_u32_le(bytes,size-4) {
+        fail BodyError { why:"Box checkpoint length, body count or checksum is damaged. Try the previous save." }
+    }
+    let w=BoxWorld { used:count,tick:std.bytes.load_u32_le(bytes,12),quiet:std.bytes.load_u32_le(bytes,16),
+        contacts:std.bytes.load_u32_le(bytes,20),steps:std.bytes.load_u32_le(bytes,24),penetration:read_number(bytes,56) }
+    for i in 0u64..3 { w.gravity[i]=read_number(bytes,32+8*i) }
+    if w.quiet>BOX_QUIET || w.quiet>w.tick || w.steps>64 || w.contacts>960 ||
+       !(w.penetration>=0.0 && w.penetration<=128.0 && bd(w.gravity,w.gravity)<=10000.0) {
+        fail BodyError { why:"Invalid box checkpoint counters, gravity or contact measurement." }
+    }
+    let previous=0u32
+    for i in 0u64..count {
+        let offset=64+i*156
+        let id=std.bytes.load_u32_le(bytes,offset)
+        if id<=previous { fail BodyError { why:"Box IDs must be positive and strictly increasing." } }
+        let values=[0.0f64;19]
+        for j in 0u64..19 { values[j]=read_number(bytes,offset+4+j*8) }
+        let b=BoxBody { id,center:[values[0],values[1],values[2]],size:[values[3],values[4],values[5]],
+            rotation:[values[6],values[7],values[8],values[9]],velocity:[values[10],values[11],values[12]],
+            spin:[values[13],values[14],values[15]],kg:values[16],friction:values[17],bounce:values[18] }
+        body_check(b)?
+        if w.quiet==BOX_QUIET && (bd(b.spin,b.spin)>0.0 || bd(b.velocity,b.velocity)>0.0) {
+            fail BodyError { why:"Sleeping box $id has nonzero velocity." }
+        }
+        previous=id
+        w.boxes[i]=b
+    }
+    move w
+}

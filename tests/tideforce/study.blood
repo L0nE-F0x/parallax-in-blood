@@ -1,0 +1,178 @@
+namespace testtide
+
+priv fn raft() -> [engine.BoxBody;3] {
+    [
+        engine.BoxBody { id:1,kg:0.0,center:[3.35,0.45,0.53],size:[0.32,0.9,0.32] },
+        engine.BoxBody { id:2,kg:48.0,center:[3.35,0.54,1.71],size:[0.32,0.18,1.5] },
+        engine.BoxBody { id:3,kg:48.0,center:[3.35,0.54,3.29],size:[0.32,0.18,1.5] }
+    ]
+}
+
+priv fn lash(limit:f64) -> [engine.ChainJoint;2] {
+    [engine.ChainJoint { id:10,a:1,b:2,pivot:[3.35,0.54,1.71],limit },
+     engine.ChainJoint { id:11,a:2,b:3,pivot:[3.35,0.54,2.5],limit:40.0 }]
+}
+
+@repr(C)
+pub struct Trial {
+    priv live:engine.ChainWorld
+    priv field:play.Basin
+    priv strength:f64
+    priv gate:u32 = 0
+    priv commands:[u8;720] = [0u8;720]
+    priv touched:[[f64;3];160] = [[0.0;3];160]
+    priv info:[f64;24] = [0.0;24]
+}
+
+@export("px_tide_size")
+pub fn size() -> u32 { std.mem.size_of<Trial>().to_u32() }
+
+priv fn create(strength:f64) -> Option<Trial> {
+    let live=engine.chain_world(raft(),lash(strength)) catch { engine.BodyError { .. } => return .None }
+    let field=play.basin_new(16,10,0.5) ?? return .None
+    for z in 0u32..10 {
+        for x in 0u32..16 {
+            let depth=if x<5 { 1.15f64 } else { 0.55f64 }
+            if !play.basin_cell(mut field,x,z,0.0,depth,false) { return .None }
+        }
+        if !play.basin_gate(mut field,4,z,true,true) { return .None }
+    }
+    .Some(Trial { live:move live,field:move field,strength })
+}
+
+@export("px_tide_reset")
+pub fn reset(mut s:Trial,strength:f64) -> u32 {
+    let fresh=create(strength) ?? return 0
+    s=move fresh
+    1
+}
+
+priv fn gates(mut b:play.Basin,setting:u32) -> bool {
+    for z in 0u32..10 {
+        let mask=if z<5 { 1u32 } else { 2u32 }
+        if !play.basin_gate(mut b,4,z,true,setting&mask==0) { return false }
+    }
+    true
+}
+
+@export("px_tide_step")
+pub fn step(mut s:Trial,gate:u32,release:u32) -> u32 {
+    let tick=engine.chain_stats(s.live).tick
+    if tick>=720 || gate>3 || release>1 { return 0 }
+    if gate!=s.gate && !gates(mut s.field,gate) { return 0 }
+    let patches=[tideforce.Patch {};64]
+    let drive=tideforce.Drive { drag:32.0,release:release*10 }
+    let r=tideforce.step(mut s.live,mut s.field,[2,3],drive,[],mut patches) catch {
+        engine.BodyError { .. } => {
+            if gate!=s.gate { let _=gates(mut s.field,s.gate) }
+            return 0
+        }
+    }
+    s.gate=gate
+    s.commands[tick.to_u64()]=(gate+4*release).to_u8()
+    s.touched=[[0.0;3];160]
+    for i in 0u64..r.patches {
+        let p=patches[i]
+        let k=p.z.to_u64()*16+p.x.to_u64()
+        s.touched[k][0]+=p.volume_m3
+        s.touched[k][1]+=p.water_impulse[0]
+        s.touched[k][2]+=p.water_impulse[1]
+    }
+    let a=r.bodies[0]
+    let b=r.bodies[1]
+    let x=a.applied.torque_nm
+    let y=b.applied.torque_nm
+    s.info=[r.candidates.to_f64(),r.patches.to_f64(),r.limited.to_f64(),r.chain.ruptures.to_f64(),
+            r.chain.solves.to_f64(),r.chain.retries.to_f64(),r.chain.correction_m,
+            r.body_impulse[0],r.body_impulse[1],r.water_impulse[0],r.water_impulse[1],
+            a.lift_n,b.lift_n,a.displaced_m3,b.displaced_m3,x[0],x[1],x[2],y[0],y[1],y[2],
+            a.patches.to_f64(),b.patches.to_f64(),if a.outside || b.outside { 1.0f64 } else { 0.0f64 }]
+    1
+}
+
+@export("px_tide_read")
+pub fn read(s:Trial,mut out:[f64]) -> u32 {
+    if out.len()<1248 { return 0 }
+    let stats=play.basin_stats(s.field)
+    let c=engine.chain_stats(s.live)
+    for i in 0u64..2 {
+        let b=engine.chain_body(s.live,2+i.to_u32()) ?? return 0
+        let p=b.center
+        let q=b.rotation
+        let v=b.velocity
+        let w=b.spin
+        let row=[b.id.to_f64(),p[0],p[1],p[2],b.size[0],b.size[1],b.size[2],q[0],q[1],q[2],q[3],
+                 v[0],v[1],v[2],w[0],w[1],w[2],b.kg]
+        for k in 0u64..18 { out[56+18*i+k]=row[k] }
+        let j=engine.chain_read(s.live,10+i.to_u32()) ?? return 0
+        let r=j.impulse
+        let joint=[j.joint.id.to_f64(),j.joint.a.to_f64(),j.joint.b.to_f64(),j.joint.limit,
+             j.a[0],j.a[1],j.a[2],j.b[0],j.b[1],j.b[2],j.load,j.gap_m,j.broke.to_f64(),j.substep.to_f64(),
+             if j.manual { 1.0f64 } else { 0.0f64 },r[0],r[1],r[2]]
+        for k in 0u64..18 { out[92+18*i+k]=joint[k] }
+    }
+    let dx=out[75]-4.78
+    let dz=out[77]-2.25
+    let offset=(dx*dx+dz*dz).sqrt()
+    let inside=offset<=0.31
+    let phase=if out[106]>0.0 { 5u32 } else if out[104]>0.0 || out[122]>0.0 { 4u32 }
+              else if stats.tick==0 { 0u32 } else if stats.tick<720 { 1u32 }
+              else if inside { 2u32 } else { 3u32 }
+    let fields=[stats.tick.to_f64(),720.0f64,s.gate.to_f64(),s.strength,stats.volume,stats.error,
+        stats.max_depth,stats.max_speed,stats.wet.to_f64(),stats.substeps.to_f64(),stats.clamped.to_f64(),
+        c.penetration_m,c.substeps.to_f64(),c.contacts.to_f64(),stats.nx.to_f64(),stats.nz.to_f64(),stats.spacing,
+        out[102],out[104],out[106],out[120],out[122],out[124],4.78,2.25,0.31,offset,if inside { 1.0f64 } else { 0.0f64 },phase.to_f64(),
+        out[103],out[121],out[105]]
+    for i in 0u64..32 { out[i]=fields[i] }
+    for i in 0u64..24 { out[32+i]=s.info[i] }
+    for z in 0u64..10 {
+        for x in 0u64..16 {
+            let sample=play.basin_sample(s.field,x.to_f64()*0.5+0.25,z.to_f64()*0.5+0.25) ?? return 0
+            let i=z*16+x
+            let r=s.touched[i]
+            let cell=[sample.height,sample.depth,sample.vx,sample.vz,r[0],r[1],r[2]]
+            for k in 0u64..7 { out[128+7*i+k]=cell[k] }
+        }
+    }
+    1248
+}
+
+// 16-byte fixed header, one byte per possible tick, PXTIDE01, digest.
+// 160 columns and 3 bodies with 2 links use 5836 + 664 + 52 bytes.
+@export("px_tide_save")
+pub fn save(s:Trial,mut out:[u8]) -> u32 {
+    if out.len()<7320 { return 0 }
+    let pair=tideforce.save(s.live,s.field) catch { engine.BodyError { .. } => return 0 }
+    if pair.len()!=6552 { return 0 }
+    let bytes=std.bytes.Bytes.with_capacity(7320)
+    bytes.push_u32_le(0x31565350)
+    bytes.push_u32_le(engine.chain_stats(s.live).tick)
+    bytes.push_u64_le(s.strength.to_bits())
+    bytes.push_bytes(s.commands)
+    bytes.push_bytes(pair)
+    let digest=std.crypto.sha256(bytes)
+    bytes.push_bytes(digest)
+    for i in 0u64..7320 { out[i]=bytes.byte(i) }
+    7320
+}
+
+@export("px_tide_restore")
+pub fn restore(mut s:Trial,bytes:[u8]) -> u32 {
+    if bytes.len()!=7320 || std.bytes.load_u32_le(bytes,0)!=0x31565350 ||
+       std.crypto.sha256(bytes[0..7288])!=bytes[7288..7320] { return 0 }
+    let ticks=std.bytes.load_u32_le(bytes,4)
+    let strength=std.f64.from_bits(std.bytes.load_u64_le(bytes,8))
+    if ticks>720 { return 0 }
+    let fresh=create(strength) ?? return 0
+    for i in 0u64..ticks.to_u64() {
+        let cmd=bytes[16+i].to_u32()
+        if step(mut fresh,cmd&3,cmd>>2)==0 { return 0 }
+    }
+    let canonical=[0u8;7320]
+    if save(fresh,mut canonical)==0 || canonical!=bytes { return 0 }
+    tideforce.restore(mut fresh.live,mut fresh.field,raft(),lash(strength),bytes[736..7288]) catch {
+        engine.BodyError { .. } => return 0
+    }
+    s=move fresh
+    1
+}

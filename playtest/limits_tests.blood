@@ -1,0 +1,153 @@
+namespace playtest
+
+// A test player that never comes back is worse than none.
+
+/// 120 platforms and jumps that cross the whole world.
+priv fn wide_world() -> play.Doc {
+    let d=world_of(play.WIN_COLLECT)
+    d.settings[21]=1850
+    d.settings[22]=1850
+    d.settings[6]=200
+    d.settings[7]=10
+    d.settings[1]=500
+    let _=add(mut d,play.PICKUP,140,140,3,1)
+    for i in 0i32..120 { let _=add(mut d,play.PLATFORM,i%11*30-165,i/11*30-165,2,1) }
+    d
+}
+
+/// A pickup that no one can reach, and a yard to walk around in.
+priv fn sealed() -> play.Doc {
+    let d=world_of(play.WIN_COLLECT)
+    d.settings[21]=200
+    d.settings[22]=200
+    let _=add(mut d,play.PICKUP,0,-8,3,1)
+    for x in -2i32..3 { for z in -2i32..3 { if x==2 || x== -2 || z==2 || z== -2 { let _=add(mut d,play.WALL,x,z-8,0,2) } } }
+    d
+}
+
+test "the map of a huge world is coarse instead of large, and still leads there" {
+    // High jumps come closest to the limit: from 4.4 m on every map is the same.
+    let d=wide_world()
+    d.settings[6]=47
+    let s=started(d)
+    let p=Pilot { run:Run { s:s.clone() },style:style_of("expert") ?? Style {},dice:1,work:WORK }
+    let t=terrain_for(mut p,[s.clone()],[1],false)
+    assert t.kind.len()<(MAX_NODES*1.05).to_u64()
+    assert t.kind.len()>(MAX_NODES*0.7).to_u64()
+    assert t.size>0.5 && to_go(t,s)<400.0
+    // It is paid for, by more than a nanosecond a cell.
+    assert WORK-p.work>t.kind.len()
+    // A gem between two coarse cells is still on the map.
+    for n in [1i32,3,6] {
+        d.items[1].x=137+n
+        d.items[1].z=150-n
+        assert to_go(terrain_for(mut p,[started(d)],[1],false),s)<400.0
+    }
+    // A small world keeps its half metre.
+    let small=started(sealed())
+    assert terrain_for(mut p,[small.clone()],[1],false).size==0.5
+}
+
+test "a map that cannot be paid for shows nothing, and says that by no work left" {
+    let s=started(sealed())
+    let p=Pilot { run:Run { s:s.clone() },style:style_of("expert") ?? Style {},dice:1,work:20000 }
+    let t=terrain_for(mut p,[s.clone()],[2],false)
+    assert p.work==0 && t.layers.is_empty() && to_go(t,s)==9999.0
+}
+
+test "a search state that was dropped comes back exactly" {
+    let d=sealed()
+    let foe=add(mut d,play.ENEMY,6,6,1,2)
+    put(mut d,foe,2,play.WANDER)
+    let from=started(d)
+    let p=Pilot { run:Run { s:from.clone() },style:Style {},dice:1,work:WORK }
+    let leaves:Vec<Leaf> = [Leaf { parent:FAR,hold:Hold {} }]
+    let place:Vec<u32> = [0]
+    let pool:Vec<play.State> = [from.clone()]
+    let s=from.clone()
+    for n in 0u32..6 {
+        let h=Hold { ticks:12,x:n.to_i32()*30-60,z:-100,keys:if n==3 { play.DASH } else { 0 } }
+        let _=try_hold(mut s,h)
+        leaves.push(Leaf { parent:n,hold:h })
+        place.push(n+1)
+        pool.push(s.clone())
+    }
+    let want=play.digest(s)
+    assert play.digest(state_of(mut p,from,leaves,place,pool,7,6))==want && p.work==WORK
+    // Leaf 6 is no longer kept, then none is, then it was never opened.
+    pool[6]=from.clone()
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+6+1,6))==want && p.work<WORK
+    for i in 0u64..7 { pool[i]=play.State {} }
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+100,6))==want
+    pool[5]=play.State {}
+    place[6]=FAR
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+100,6))==want
+}
+
+test "who runs out of thinking says that, and never that something is out of reach" {
+    let s=started(sealed())
+    for style in ["expert","careful"] { expect_same("$style in peace",ending(play_once(s,style,1,7200,WORK)),"unreachable") }
+    for style in ["expert","careful","reckless"] {
+        // A quarter is kept for the walk at the end, so even the whole cost is too little.
+        let enough=if style=="reckless" { 20000000u64 } else { WORK-play_once(s,style,1,7200,WORK).work }
+        // At every moment: while drawing, searching, waiting and explaining.
+        for work in [1u64,3000,100000,enough/20,enough/5,enough/2,enough*9/10,enough] {
+            let p=play_once(s,style,1,72000,work)
+            expect_same("$style with $work",ending(p),"stopped_early")
+            assert p.lost.is_empty() && p.why.is_empty() && p.aimless.is_empty()
+            assert std.text.contains(ending_json(p),"\"reason\":\"stopped_early\",\"why\":[{\"id\":0,\"because\":\"This scene")
+        }
+    }
+    // The budget may end in the middle of the explanation.
+    for work in [20000u64,WORK] {
+        let p=Pilot { run:Run { s:s.clone() },style:style_of("expert") ?? Style {},dice:1,work,tried:[1;128] }
+        give_up(mut p,[s.clone()],goals_of(s))
+        assert p.lost.len()==(if work==WORK { 1u64 } else { 0 }) && p.why.len()==p.lost.len()
+    }
+    // Tools put names in place of numbers.
+    for digit in ["0","1","2","3","4","5","6","7","8","9"] { assert !std.text.contains(STOPPED,digit) }
+}
+
+test "several seeds share one budget, and a game with too little of it does not count" {
+    let d=sealed()
+    let bytes=play.encode(d,SHAPES) ?? { assert false; [] }
+    let s=play.State {}
+    assert play.start(mut s,bytes,5)
+    // The games without a player are paid from the same purse.
+    let (_,used)=lazy_words(bytes,s,7200,1)
+    assert used>0
+    for seed in 5u32..8 {
+        assert play.start(mut s,bytes,seed)
+        let cost=WORK-play_once(s,"expert",seed,7200,WORK).work
+        assert cost>0
+        used+=if seed<7 { cost } else { cost/3 }
+    }
+    let short=several_json(bytes,"expert",5,9,7200,used)
+    assert std.text.contains(short,"\"of\":2,") && std.text.contains(short,"\"code\":\"stopped_early\"")
+    assert std.text.contains(short,"Only the first 2 of 9 games") && std.text.contains(short,"--seed 7.")
+    let whole=several_json(bytes,"expert",5,3,7200,SERIES_WORK)
+    assert std.text.contains(whole,"\"of\":3,") && !std.text.contains(whole,"stopped_early")
+}
+
+test "a level leaves something for each level after it" {
+    assert allowance(LEVELS_WORK,0)==std.num.min(WORK,LEVELS_WORK)
+    let purse=LEVELS_WORK
+    // Every level takes all it may, and still the last one can think.
+    for n in 0u64..12 {
+        let work=allowance(purse,11-n)
+        assert work>=200000000 && work<=purse
+        purse-=work
+    }
+}
+
+test "a tick is priced by what is in the scene" {
+    let few=started(world_of(0))
+    let crowd=world_of(0)
+    for i in 0i32..120 {
+        let one=add(mut crowd,play.PLATFORM,i%12*4-22,i/12*4-20,2,1)
+        put(mut crowd,one,2,play.WANDER)
+        put(mut crowd,one,5,20)
+        put(mut crowd,one,6,50)
+    }
+    assert price_of(few)<400 && price_of(started(crowd))>40000
+}

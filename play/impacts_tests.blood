@@ -1,0 +1,109 @@
+namespace play
+
+test "a loss on the clock's last tick has one reason, also after a save" {
+    for reason in [LOSS_NONE,LOSS_DAMAGE,LOSS_TIME,LOSS_SCRIPTED] {
+        let d=world_of(0)
+        d.settings[17]=2
+        if reason==LOSS_NONE { d.settings[18]=1 }
+        if reason==LOSS_SCRIPTED { when(mut d,9,0,2,10,0,0,0) }
+        if reason==LOSS_DAMAGE {
+            when(mut d,9,0,2,8,0,1,0)
+            when(mut d,9,0,2,7,0,1,0)
+            when(mut d,9,0,2,8,0,9,0)
+        }
+        let s=begin(d)
+        let _=hold(mut s,23,0,0,0)
+        assert loss_reason(s)==LOSS_NONE && s.time_left==1
+        let ordinary=s.clone()
+        let land=Land {}
+        let log=HitLog {}
+        assert step_observed(mut s,0,0,0,mut land,mut log)==1
+        assert step(mut ordinary,0,0,0) && digest(ordinary)==digest(s)
+        assert s.tick==24 && s.status!=PLAYING && loss_reason(s)==reason
+        let usual=if reason==LOSS_DAMAGE { "No health left." } else if reason==LOSS_TIME { "Time ran out." } else { "" }
+        assert loss_tip(s,d)==usual
+        d.texts=Vec.filled(MAX_TEXTS,"")
+        d.texts[DAMAGE_TIP_TEXT]="Mind the gap."
+        d.texts[TIME_TIP_TEXT]="Try the shortcut."
+        let custom=if reason==LOSS_DAMAGE { "Mind the gap." } else if reason==LOSS_TIME { "Try the shortcut." } else { "" }
+        assert loss_tip(s,d)==custom
+        if reason==LOSS_DAMAGE {
+            assert log.hits.len()==2 && s.deaths==1
+            let a=log.hits[0]
+            let b=log.hits[1]
+            assert a.kind==HIT_RULE && a.rule==0 && a.before==3 && a.after==2
+            assert b.kind==HIT_RULE && b.rule==2 && b.before==3 && b.after==0
+        } else if reason==LOSS_TIME {
+            assert log.hits.len()==1 && s.deaths==0
+            let hit=log.hits[0]
+            assert hit.kind==HIT_TIME && hit.before==3 && hit.after==3
+        } else { assert log.hits.is_empty() }
+        let back=State {}
+        assert load(mut back,dump(s),encode(d,SHAPES) ?? [])
+        assert digest(back)==digest(s) && loss_reason(back)==reason
+        assert step_observed(mut back,0,0,0,mut land,mut log)==1 && log.hits.is_empty()
+    }
+}
+
+test "observing damage separates contact, harmful ground and falling out of the world" {
+    let land=Land {}
+    let log=HitLog {}
+    for kind in [HIT_HAZARD,HIT_ENEMY,HIT_GROUND,HIT_FALL] {
+        let d=world_of(0)
+        if kind==HIT_GROUND { d.settings[41]=1 }
+        if kind==HIT_FALL { d.settings[33]=5 }
+        if kind==HIT_HAZARD || kind==HIT_ENEMY {
+            let _=add(mut d,if kind==HIT_HAZARD { HAZARD } else { ENEMY },0,0,1,1)
+        }
+        let s=begin(d)
+        for _ in 0i32..200 {
+            assert step_observed(mut s,0,0,0,mut land,mut log)==1
+            if !log.hits.is_empty() { break }
+        }
+        assert log.hits.len()==1 && log.hits[0].kind==kind
+        assert log.hits[0].before==3 && log.hits[0].after==2
+        assert log.hits[0].contact==(if d.items.len()>1 { 2u32 } else { 0u32 })
+    }
+}
+
+test "the shot and its author are different objects" {
+    let d=world_of(0)
+    let ball=add(mut d,SHOT,9,9,3,1)
+    put(mut d,ball,11,TEMPLATE)
+    let gun=add(mut d,TURRET,0,8,1,2)
+    put(mut d,gun,3,ball)
+    put(mut d,gun,7,180)
+    put(mut d,gun,8,600)
+    let s=begin(d)
+    let log=HitLog {}
+    let land=Land {}
+    let _=hold(mut s,121,0,0,0)
+    let id=s.objects[3].id
+    assert id!=gun.to_u32() && id!=0
+    for _ in 0i32..120 {
+        assert step_observed(mut s,0,0,0,mut land,mut log)==1
+        if !log.hits.is_empty() { break }
+    }
+    assert log.hits.len()==1 && log.hits[0].kind==HIT_SHOT && log.hits[0].contact==id
+    assert first_id([e for e in s.events[0..s.event_count.to_u64()]],E_HIT)==gun.to_i64()
+}
+
+test "a waiting tick records nothing and a full event queue counts omissions" {
+    let d=world_of(0)
+    d.settings[14]=99
+    for _ in 0u64..40 { when(mut d,1,0,0,8,0,1,0) }
+    let s=begin(d)
+    let log=HitLog {}
+    let land=Land {}
+    let n=land.announce(0,0,-2.0,-2.0,2.0,2.0)
+    assert step_observed(mut s,0,0,0,mut land,mut log)==WAIT
+    assert s.tick==0 && s.health==99 && log.hits.is_empty() && log.missed==0
+    land.put(n,[])
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert s.tick==1 && s.health==59 && log.hits.len()==MAX_EVENTS && log.missed==8
+    for i in 0u64..MAX_EVENTS {
+        assert log.hits[i].rule==i.to_i32() && log.hits[i].before==99-i.to_u32()
+    }
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.hits.is_empty() && log.missed==0
+}

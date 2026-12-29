@@ -1,0 +1,345 @@
+namespace play
+
+priv fn start_sample(name:str,seed:u32) -> (State,Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let doc=parse(sample(name)?) ?? { assert false; Doc {} }
+    let bytes=encode(doc,BOXES) ?? { assert false; [] }
+    let s=State {}
+    assert start(mut s,bytes,seed)
+    (move s,move bytes)
+}
+
+/// Varied controls: a new stick and buttons every 17 ticks, as `play trace`.
+@derive(Copy) priv struct Dice { roll:u64, x:i32 = 0, z:i32 = 0, keys:u32 = 0, tick:u64 = 0 }
+
+priv fn play_on(mut s:State,mut d:Dice,ticks:i32) {
+    for _ in 0i32..ticks {
+        if d.tick%17==0 {
+            d.roll=(d.roll*48271)%2147483647
+            d.x=(d.roll%201).to_i32()-100
+            d.z=(d.roll/211%201).to_i32()-100
+            d.keys=(d.roll/44521%8).to_u32()
+        }
+        d.tick+=1
+        assert step(mut s,d.x,d.z,d.keys)
+    }
+}
+
+priv const GAMES:[str;6] = ["minimal.pxs","rich.pxs","runner.pxs","climb.pxs","waves.pxs","slide.pxs"]
+
+test "save anywhere, load and continue to the same digest" {
+    provide { std.sys.Host } {
+        for name in GAMES {
+            for seed in [1u32,9] {
+                let (whole,payload)=start_sample(name,seed)?
+                let dice=Dice { roll:seed.to_u64()*2+1 }
+                for _ in 0i32..40 {
+                    let file=write_save(whole,payload)
+                    // A machine that never saw this game, with another one running.
+                    let (other,_)=start_sample("slide.pxs",5)?
+                    let _=step(mut other,100,0,7)
+                    std.r#test.assert_eq("$name $seed load at ${whole.tick}",read_save(mut other,file,payload),true)
+                    assert dump(other)==dump(whole) && digest(other)==digest(whole)
+                    let again=dice
+                    play_on(mut whole,mut dice,97)
+                    play_on(mut other,mut again,97)
+                    std.r#test.assert_eq("$name $seed after ${whole.tick}",digest(other),digest(whole))
+                }
+            }
+        }
+    }
+}
+
+test "a save of another game, a cut or damaged file is refused and changes nothing" {
+    provide { std.sys.Host } {
+        let (s,payload)=start_sample("rich.pxs",3)?
+        let (other,wrong)=start_sample("waves.pxs",3)?
+        let dice=Dice { roll:7 }
+        play_on(mut s,mut dice,900)
+        let file=write_save(s,payload)
+        let before=digest(other)
+        assert !read_save(mut other,file,wrong) && !load(mut other,dump(s),wrong)
+        for n in [0u64,1,8,39,40,41,file.len()-1] { assert !read_save(mut other,file[0..n],payload) }
+        // One bit anywhere is found, also in a score that would load.
+        for at in [0u64,7,8,39,40,52,53,5000,file.len()-1] {
+            let bad=file.clone()
+            bad[at]=bad[at]^1
+            assert !read_save(mut other,bad,payload) && save_error(bad,payload).starts_with("The save is damaged")
+        }
+        let old=file.clone()
+        old[7]=49
+        assert !read_save(mut other,old,payload) && save_error(old,payload).contains("earlier test version")
+        assert save_error(file,payload).is_empty() && save_error(file,wrong).starts_with("The save is damaged")
+        let long=file.clone()
+        long.push(0)
+        assert !read_save(mut other,long,payload)
+        assert !load(mut other,dump(s),payload[0..payload.len()-4]) && !load(mut other,[],payload)
+        assert digest(other)==before
+        assert read_save(mut other,file,payload)
+    }
+}
+
+test "the save covers the whole struct, whose size is fixed" {
+    let s=State {}
+    // Changing this number breaks every save. Take the space from `reserve`.
+    assert std.mem.size_of<State>()==41512 && dump(s).len()==41512 && std.mem.align_of<State>()==8
+    assert std.mem.size_of<Object>()==56 && std.mem.size_of<Event>()==32
+}
+
+priv fn put_word(mut bytes:Vec<u8>,at:u64,v:u32) { for i in 0u64..4 { bytes[at+i]=((v>>(i*8).to_u32())&255).to_u8() } }
+
+/// Load a damaged copy and play on. Whatever happens, nothing may trap.
+priv fn survives(bytes:Vec<u8>,payload:Vec<u8>) -> bool {
+    let s=State {}
+    if !load(mut s,bytes,payload) { return false }
+    let dice=Dice { roll:11 }
+    play_on(mut s,mut dice,600)
+    true
+}
+
+/// Followers, shots, spawners, rules, a door, keys: most fields are in use.
+priv fn busy_game() -> (Vec<u8>,Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let (s,payload)=start_sample("rich.pxs",3)?
+    let dice=Dice { roll:7 }
+    play_on(mut s,mut dice,700)
+    (dump(s),move payload)
+}
+
+// Word numbers: the counters, the public words with the player's movement, and
+// the single fields before the path field are all tried, the long tables only
+// here and there. browser/play/test_runtime.mjs tries every word.
+priv fn single_field(at:u64) -> bool { at<18 || (at>=2066 && at<2092) || (at>=9060 && at<9193) || at>=10345 }
+
+test "any single damaged word of a save is refused or played on, never a trap" {
+    provide { std.sys.Host } {
+        let (good,payload)=busy_game()?
+        assert survives(good,payload)
+        let taken=0i32
+        for at in 0u64..good.len()/4 {
+            if !single_field(at) && at%17!=0 { continue }
+            for value in [0x80000000u32,0x7fffffff,0xffffffff] {
+                let bad=good.clone()
+                put_word(mut bad,at*4,value)
+                if survives(bad,payload) { taken+=1 }
+            }
+        }
+        // Some words are free, such as counters. Most are not.
+        assert taken>50 && taken<1500
+    }
+}
+
+test "a save with a number that is none, infinite or huge is refused or played on" {
+    provide { std.sys.Host } {
+        let (good,payload)=busy_game()?
+        for at in 0u64..4596 {
+            if !single_field(at*2) && at%9!=0 { continue }
+            for value in [0x7ff80000u32,0x7ff00000,0xfff00000,0x7fefffff] {
+                let bad=good.clone()
+                put_word(mut bad,at*8,if value==0x7fefffff { 0xffffffffu32 } else { 0 })
+                put_word(mut bad,at*8+4,value)
+                let _=survives(bad,payload)
+            }
+        }
+    }
+}
+
+// Whatever step can reach must load. browser/play/test_runtime.mjs asks that of
+// random scenes. These are the cases that once failed.
+priv fn loads(s:State,d:Doc,extents:[i32]) -> bool {
+    let other=State {}
+    load(mut other,dump(s),encode(d,extents) ?? []) && digest(other)==digest(s)
+}
+
+test "a game with a saved ally, many keys, a slow shot or a lost spawner loads" {
+    // A spawned ally is led to the goal and leaves its place in the table.
+    let d=world_of(0)
+    let friend=add(mut d,ALLY,9,9,1,2)
+    put(mut d,friend,11,TEMPLATE)
+    let maker=add(mut d,SPAWNER,0,-4,3,1)
+    put(mut d,maker,3,friend)
+    put(mut d,maker,9,1)
+    let _=add(mut d,GOAL,0,-10,0,1)
+    let s=begin(d)
+    let _=hold(mut s,130,0,0,0)
+    let events=hold(mut s,260,0,-100,0)
+    assert s.gathered==1 && count_of(events,E_COLLECT)==1 && loads(s,d,SHAPES)
+
+    let k=world_of(0)
+    let key=add(mut k,KEY,9,-9,3,1)
+    put(mut k,key,11,TEMPLATE)
+    let source=add(mut k,SPAWNER,0,0,3,1)
+    put(mut k,source,3,key)
+    put(mut k,source,8,1)
+    let many=begin(k)
+    let _=hold(mut many,1800,0,0,0)
+    assert many.keys>128 && loads(many,k,SHAPES)
+
+    let t=world_of(0)
+    let slow=add(mut t,SHOT,9,-9,3,1)
+    put(mut t,slow,11,TEMPLATE)
+    put(mut t,slow,5,1)
+    put(mut t,slow,6,COLUMN_HIGH[6])
+    let gun=add(mut t,TURRET,0,-5,1,1)
+    put(mut t,gun,3,slow)
+    let shots=begin(t)
+    let _=hold(mut shots,300,0,0,0)
+    assert shots.timer[3]>shots.tick+500000 && loads(shots,t,SHAPES)
+
+    // Defeated with two of its three enemies still owed, then back again.
+    let n=world_of(4)
+    let foe=add(mut n,ENEMY,9,9,1,1)
+    put(mut n,foe,11,TEMPLATE)
+    let nest=add(mut n,SPAWNER,9,-9,3,1)
+    put(mut n,nest,3,foe)
+    put(mut n,nest,8,5)
+    put(mut n,nest,9,3)
+    put(mut n,nest,10,1)
+    put(mut n,nest,11,RESPAWNS)
+    let war=begin(n)
+    let _=hold(mut war,61,0,0,0)
+    assert war.enemies==3 && war.count==4
+    strike(mut war,2,1,1.0,0.0)
+    assert war.enemies==1
+    let _=hold(mut war,200,0,0,0)
+    assert war.count>4
+    for i in 3u64..war.count.to_u64() { strike(mut war,i,1,1.0,0.0) }
+    assert war.beaten>2 && war.defeated==1 && loads(war,n,SHAPES)
+}
+
+test "a wandering or stacked crate stays down, and wandering spikes still wander" {
+    let d=world_of(0)
+    let box=add(mut d,CRATE,3,-15,0,1)
+    put(mut d,box,2,WANDER)
+    put(mut d,box,13,30)
+    for x in [-6i32,-6] {
+        let thin=add(mut d,CRATE,x,6,0,1)
+        put(mut d,thin,12,10)
+    }
+    let spikes=add(mut d,HAZARD,12,12,0,1)
+    put(mut d,spikes,2,WANDER)
+    put(mut d,spikes,8,10)
+    let s=begin(d)
+    let _=hold(mut s,30,0,0,0)
+    assert near_to(s.objects[1].y,2.2,0.06)
+    let most=0.0f64
+    let low=0.0f64
+    let high= -9.0f64
+    for _ in 0i32..1500 {
+        let _=hold(mut s,1,0,0,0)
+        most=larger(most,larger(s.objects[2].y,s.objects[3].y))
+        low=smaller(low,s.objects[4].y)
+        high=larger(high,s.objects[4].y)
+        assert distance(s.objects[4].x-12.0,s.objects[4].z-12.0)<=4.0
+    }
+    // The spikes went all the way down and all the way up.
+    assert low< -0.9 && high==0.0
+    assert s.objects[1].y==0.0 && most<=0.11 && loads(s,d,SHAPES)
+}
+
+test "a time rule that ends the game, giants and the last tick load" {
+    let d=world_of(0)
+    d.settings[17]=600
+    when(mut d,9,0,5,15,0,-30,0)
+    when(mut d,9,0,5,9,0,0,0)
+    let s=begin(d)
+    let _=hold(mut s,80,0,0,0)
+    assert s.status==WON && loads(s,d,SHAPES)
+
+    // Two hunters wider than the world push each other apart.
+    let g=world_of(0)
+    let wide=[5000i32,5000,2500,2000,20000000,20000000]
+    for x in [-9i32,9] {
+        let giant=add(mut g,ENEMY,x,0,2,100)
+        put(mut g,giant,2,CHASE)
+    }
+    let big=State {}
+    assert start(mut big,encode(g,wide) ?? [],1)
+    let _=hold(mut big,20,0,0,0)
+    assert big.objects[1].x.abs()<=WORLD && big.objects[2].x.abs()<=WORLD && loads(big,g,wide)
+
+    let old=begin(world_of(0))
+    old.tick=LAST_TICK-1
+    assert step(mut old,0,0,0) && old.tick==LAST_TICK && !step(mut old,0,0,0) && loads(old,world_of(0),SHAPES)
+}
+
+test "every limit of a loaded state is checked" {
+    provide { std.sys.Host } {
+        let (good,payload)=start_sample("rich.pxs",3)?
+        let dice=Dice { roll:7 }
+        play_on(mut good,mut dice,700)
+        let probe=State {}
+        assert load(mut probe,dump(good),payload)
+        let none=0.0/0.0
+        for n in 0i32..58 {
+            let s=good.clone()
+            let late=s.tick+longest_wait()+1
+            match n {
+                0 => { s.settings[1]+=1 }
+                1 => { s.rules[5]+=1 }
+                2 => { s.reserve[15]=1 }
+                3 => { s.rule_count+=1 }
+                4 => { s.base-=1 }
+                5 => { s.player+=1 }
+                6 => { s.no_ground=1 }
+                7 => { s.total+=1 }
+                8 => { s.tick=LAST_TICK+1 }
+                9 => { s.status=3 }
+                10 => { s.count=129 }
+                11 => { s.event_count=33 }
+                12 => { s.limit=MOST+1 }
+                13 => { s.score=MOST+1 }
+                14 => { s.enemies+=1 }
+                15 => { s.phase=10000 }
+                16 => { s.next_id=1 }
+                17 => { s.random=0 }
+                18 => { s.lives=0 }
+                19 => { s.checkpoint=1 }
+                20 => { s.health=99 }
+                21 => { s.streak=10 }
+                22 => { s.message=32 }
+                23 => { s.animation=8 }
+                24 => { s.support=s.count+1 }
+                25 => { s.vel_x=none }
+                26 => { s.face_z=2.0 }
+                27 => { s.ready_shot=late }
+                28 => { s.down_until=late }
+                29 => { s.flow_x=MOST_CELL+1 }
+                30 => { s.role[2]=PLAYER }
+                31 => { s.motion[2]=11-s.motion[2] }
+                32 => { s.link[2]=99 }
+                33 => { s.speed[2]= -1 }
+                34 => { s.speed[2]=501 }
+                35 => { s.life[2]= -1 }
+                36 => { s.life[2]=s.full[2]+1 }
+                37 => { s.timer[2]=late }
+                38 => { s.flash[2]=late }
+                39 => { s.struck[2]=s.tick+1 }
+                40 => { s.objects[2].x=WORLD+1.0 }
+                41 => { s.objects[2].y=none }
+                42 => { s.objects[2].yaw=4.0 }
+                43 => { s.objects[2].scale=0.0 }
+                44 => { s.objects[2].id=77 }
+                45 => { s.phase_of[2]= -1.0 }
+                46 => { s.aim_x[2]=none }
+                47 => { s.live[0]=0 }
+                48 => { s.parent[2]=1 }
+                49 => { s.events[31].code=20 }
+                50 => { s.events[0]=Event { x:0.0,y:0.0,z:0.0,id:32,code:E_MESSAGE } }
+                51 => { s.changed=bit(0) }
+                52 => {
+                    s.changed=bit(6)
+                    s.settings[6]=SETTING_HIGH[6]+1
+                }
+                53 => {
+                    set_number(mut s,6,1)
+                    s.settings[1]+=1
+                }
+                54 => { s.lives+=1 }
+                55 => { s.phase_from=s.tick+1 }
+                56 => { s.live[2]|=STOPPED*2 }
+                _ => { s.events[5].y=none }
+            }
+            std.r#test.assert_eq("limit $n",load(mut probe,dump(s),payload),false)
+        }
+        assert digest(probe)==digest(good)
+    }
+}

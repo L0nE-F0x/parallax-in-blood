@@ -1,0 +1,127 @@
+namespace parallax
+
+// Follow only committed project data. A proposed change, a worker's private
+// scene or a running game is never a source of automatic edits.
+priv const FOLLOW_KEY:i32 = 1030
+priv struct StudioFollow {
+    enabled:bool=false
+    log:ChangeLog=ChangeLog {}
+    status:i32=0
+    rejected:bool=false
+    manifest:str=""
+    scene:str=""
+}
+
+priv fn follow_status(mut f:StudioFollow,status:i32,why:str) needs { Desktop } {
+    if f.status!=status && !why.is_empty() { notify_studio(why) }
+    f.status=status
+    let _=Desktop.follow(status)
+}
+
+priv fn follow_protected(p:Project,j:Journey,d:Draft) -> bool needs { std.sys.Fs } {
+    // Even after a local Save, Reload would silently erase Undo. Let the
+    // author decide when to start a new history via explicit Reload.
+    if p.mode!=0 || d.pending || !d.owned.is_empty() || project_dirty(p,j) ||
+       !j.editor.undo.is_empty() || !j.editor.redo.is_empty() { return true }
+    (try std.sys.Fs.lstat(std.path.join(p.root,draft_name(p)))) is .Ok
+}
+
+// Remote edits can remove, insert and reorder rows. Retain selection, hidden
+// objects and locks by stable ID. Never transfer them to an unrelated row.
+priv fn follow_selection(mut j:Journey,ids:Vec<i32>,hidden:Vec<i32>,locked:Vec<i32>) {
+    j.editor.hidden.clear()
+    j.editor.locked.clear()
+    j.editor.scene.none=true
+    j.editor.scene.active=[false;128]
+    for i in 0u64..j.editor.scene.count {
+        let id=j.editor.scene.items[i].id
+        if listed(hidden,id) { j.editor.hidden.push(id) }
+        if listed(locked,id) { j.editor.locked.push(id) }
+        if listed(ids,id) {
+            if j.editor.scene.none || id==ids[0] { j.editor.scene.selected=i }
+            j.editor.scene.none=false
+            j.editor.scene.active[i]=ids.len()>1
+        }
+    }
+    attach_props(mut j)
+}
+
+// Returns true only after installing a validated revision. The normal
+// project loader stages models and discards failed uploads as a unit.
+priv fn follow_poll(mut f:StudioFollow,mut p:Project,mut j:Journey,d:Draft,free:bool,current:bool)
+    -> bool needs { Desktop,std.sys.Fs,std.sys.Stdio } {
+    if !f.enabled { return false }
+    if follow_protected(p,j,d) {
+        follow_status(mut f,2,"Follow paused to protect local edits, history or recovery. Review and reload when ready.")
+        return false
+    }
+    let idle=Desktop.follow(f.status)
+    if current {
+        f.rejected=false
+        follow_status(mut f,1,"")
+        return false
+    }
+    if !free || idle==0 { return false }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { return false }
+    defer Desktop.project_unlock(lock)
+    if project_current(p) || follow_protected(p,j,d) { return false }
+    let manifest=project_text(p.root,"parallax.json",65536) ?? ""
+    let text=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? ""
+    // Don't decode a broken asset on every poll. Another scene or manifest
+    // edit retries. Re-enabling Follow retries a file repaired in place.
+    if f.rejected && f.manifest==manifest && f.scene==text { return false }
+    let stable=stable_scene(p.original)
+    let ids=selected_ids(j.editor.scene)
+    let hidden=j.editor.hidden.clone()
+    let locked=j.editor.locked.clone()
+    let revision=j.editor.revision
+    let previous=p.saved.clone()
+    let models:Vec<i32> = []
+    let assets=manifest!=p.manifest
+    let loaded=false
+    let why="Cannot follow this revision. Last good scene kept. Check the files or use Reload."
+    if manifest.is_empty() || text.is_empty() {
+        why="Follow waiting for the project and scene files. Last good scene kept."
+    } else if environment_fields(manifest)!=environment_fields(p.manifest) {
+        why="World, lighting or game changed. Reopen from the Hub to follow the new environment."
+    } else if !assets && text==p.original {
+        why="Another level needs attention. Check the level list. Last good scene kept."
+    } else if !assets {
+        loaded=project_reload(mut p,mut j)
+        if loaded && p.at<p.scenes.len() { p.scenes[p.at]=p.original.clone() }
+    } else if parse_project(manifest) is .Some(next) {
+        if next.scene!=p.scene || !next.levels_problem.is_empty() {
+            why="Follow paused. The project changed levels. Review and reload from the project menu."
+        } else {
+            for slot in 0i32..std.num.max(next.slots,p.slots) {
+                if slot>=p.slots || slot>=next.slots || project_asset_path(p,slot)!=project_asset_path(next,slot) { models.push(slot) }
+            }
+            let eye=j.pilot.clone()
+            let transit=j.transit.clone()
+            let root=p.root.clone()
+            if project_open(mut p,mut j,root) {
+                j.pilot=move eye
+                j.transit=move transit
+                loaded=true
+                let _=studio_labels(p)
+            }
+        }
+    }
+    if !loaded {
+        f.rejected=true
+        f.manifest=move manifest
+        f.scene=move text
+        follow_status(mut f,3,why)
+        return false
+    }
+    f.rejected=false
+    if stable && stable_scene(p.original) { follow_selection(mut j,ids,hidden,locked) }
+    j.editor.revision=revision+1
+    Desktop.cut()
+    follow_status(mut f,1,"")
+    change_log(mut f.log,p.scene,previous,p.saved,stable && stable_scene(p.original),models)
+    let entry=f.log.rows[0]
+    notify_studio("Follow   /   ${entry.title}   /   ${entry.detail}")
+    true
+}

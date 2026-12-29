@@ -1,0 +1,35 @@
+namespace engine
+
+// A scene group is a logical path, never a filesystem path. Validate the
+// same bounded ASCII vocabulary in the editor and the headless site audit.
+pub fn valid_node_text(text:str,path:bool) -> bool {
+    if text.is_empty() { return true }
+    if text.len()>if path { 39u64 } else { 24u64 } { return false }
+    let start=true
+    let space=false
+    let depth=1i32
+    for i in 0u64..text.len() {
+        let c=text.byte(i)
+        if path && c==47 {
+            if start || space || depth==3 { return false }
+            depth+=1
+            start=true
+            continue
+        }
+        let alnum=(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)
+        if !alnum && (start || (c!=32 && c!=45 && c!=95)) { return false }
+        start=false
+        space=c==32
+    }
+    !start && !space
+}
+
+// V5 uses whitespace-separated fields. A literal tilde is never a valid
+// character in a label, so '~' uniquely represents a space.
+pub fn decode_node_token(token:str,path:bool) -> Option<str> {
+    if token=="-" { return .Some("") }
+    if token.is_empty() || token.contains(" ") { return .None }
+    let text=token.replace("~"," ")
+    if !valid_node_text(text,path) { return .None }
+    .Some(move text)
+}

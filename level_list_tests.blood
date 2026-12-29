@@ -1,0 +1,233 @@
+namespace parallax
+
+// A game on the disk, opened the way Studio does it, without its models.
+priv fn level_game(root:str,mut j:Journey) -> Option<Project> needs { std.sys.Fs } {
+    std.sys.Fs.create_dir(root) ?? return .None
+    let text=std.sys.Fs.read_text("play/samples/minimal.pxs") ?? return .None
+    let manifest=GAME_PROJECT.replace("\"world\"","\"note\":[1, 2.50],\"world\"")
+    std.sys.Fs.write_atomic("$root/parallax.json",manifest) ?? return .None
+    std.sys.Fs.write_atomic("$root/scene.pxs",text) ?? return .None
+    let p=parse_project(manifest) ?? return .None
+    p.root=std.path.resolve(root) ?? return .None
+    j.editor.slots=4
+    if project_reload(mut p,mut j) { .Some(move p) } else { .None }
+}
+
+priv fn scenes_of(p:Project) -> str {
+    let out=""
+    for l in p.levels { out.push(l.scene); out.push(" ") }
+    out
+}
+
+test "levels are added, renamed, ordered and taken out, and no scene file is ever lost" {
+    provide { std.sys.Host } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let first=std.sys.Fs.read_text("$root/scene.pxs")?
+        let made= -1i32
+        // An unsaved edit goes into the copy and stays unsaved in the original.
+        assert project_select(mut j,2) && project_transform(mut j,0,7) && project_dirty(p,j)
+        let shown=encode_project_scene(j.editor.scene,j.settings,4)
+        std.r#test.assert_eq("copy",level_add(mut p,j,0,mut made),"")
+        assert made==1 && p.at==0 && p.scene=="scene.pxs" && project_dirty(p,j)
+        assert std.sys.Fs.read_text("$root/levels/level-2.pxs")?==shown && std.sys.Fs.read_text("$root/scene.pxs")?==first
+        assert p.levels[0].name=="Level 1" && p.levels[1].name=="Copy of Level 1"
+        std.r#test.assert_eq("blank",level_add(mut p,j,-1,mut made),"")
+        assert made==2 && p.levels[2].name=="Level 3" && project_current(p)
+        // What the project does not know stays as it was written.
+        let text=std.sys.Fs.read_text("$root/parallax.json")?
+        assert text==p.manifest && text.contains("[1, 2.50]")
+        // A refused name writes nothing.
+        for bad in ["","   ","Caf\u{e9}","x".repeat(41)] { assert !level_rename(mut p,1,bad).is_empty() }
+        assert std.sys.Fs.read_text("$root/parallax.json")?==text && p.levels[1].name=="Copy of Level 1"
+        assert level_rename(mut p,1," The \"cave\" \\ ").is_empty() && p.levels[1].name=="The \"cave\" \\"
+        // The open level keeps its place on screen, and the first one leads.
+        assert level_move(mut p,0,1).is_empty() && p.at==1 && p.scene=="scene.pxs"
+        assert scenes_of(p)=="levels/level-2.pxs scene.pxs levels/level-3.pxs "
+        let .Some(read)=parse_project(std.sys.Fs.read_text("$root/parallax.json")?) else { assert false; return }
+        assert read.scene=="levels/level-2.pxs" && read.levels.len()==3 && read.levels_problem.is_empty()
+        assert !level_move(mut p,0,-1).is_empty() && !level_move(mut p,2,1).is_empty() && !level_move(mut p,1,2).is_empty()
+        // Unsaved work is never taken out.
+        assert level_remove(mut p,mut j,1).contains("unsaved") && p.levels.len()==3
+        assert project_save(mut p,j) && !project_dirty(p,j) && std.sys.Fs.read_text("$root/levels/level-2.pxs")?==shown
+        assert level_remove(mut p,mut j,1).is_empty() && p.scene=="levels/level-3.pxs" && p.at==1
+        assert std.sys.Fs.read_text("$root/scene.pxs")?==shown
+        // A free name is used, so the file of a level taken out is not overwritten.
+        assert level_remove(mut p,mut j,0).is_empty() && p.levels.is_empty() && p.at==0 && p.scene=="levels/level-3.pxs"
+        assert !p.manifest.contains("levels\":") && environment_fields(p.manifest)==.Some((surface.GRID,0i32,GAME))
+        assert level_add(mut p,j,0,mut made).is_empty() && p.levels[1].scene=="levels/level-4.pxs"
+        assert std.sys.Fs.read_text("$root/levels/level-2.pxs")?==shown
+        for _ in 0i32..10 { assert level_add(mut p,j,0,mut made).is_empty() }
+        assert p.levels.len()==play.MAX_LEVELS && level_add(mut p,j,0,mut made).contains("at most")
+        // While a game runs, nothing on the list moves.
+        p.mode=1
+        assert !level_rename(mut p,0,"No").is_empty() && !level_remove(mut p,mut j,0).is_empty() && !level_open(mut p,mut j,1).is_empty()
+    }
+}
+
+test "each level keeps its own edits, undo, save and draft" {
+    provide { std.sys.Host } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let draft=Draft {}
+        assert project_select(mut j,2) && project_transform(mut j,0,7) && draft_write(mut draft,p,j)
+        assert std.sys.Fs.exists("$root/$DRAFT_NAME")?
+        let made= -1i32
+        // The draft of the game with one scene becomes that of level 1.
+        assert level_add(mut p,j,-1,mut made).is_empty() && draft_write(mut draft,p,j)
+        let one="$root/${draft_name(p)}"
+        assert !std.sys.Fs.exists("$root/$DRAFT_NAME")? && std.sys.Fs.exists(one)?
+        // The window is gone. A new one finds the draft in level 1 only.
+        let first=std.sys.Fs.read_text("$root/scene.pxs")?
+        let edited=encode_project_scene(j.editor.scene,j.settings,4)
+        assert project_reload(mut p,mut j)
+        let later=Draft {}
+        assert level_open(mut p,mut j,1).is_empty() && p.scene=="levels/level-2.pxs" && j.editor.undo.is_empty() && !project_dirty(p,j)
+        assert !draft_restore(mut later,p,mut j) && draft_name(p)!=one
+        // Work on level 2 has its own draft and is saved to its own file.
+        assert project_select(mut j,0) && project_transform(mut j,0,2) && draft_write(mut later,p,j)
+        let two="$root/${draft_name(p)}"
+        assert std.sys.Fs.exists(one)? && std.sys.Fs.exists(two)?
+        assert project_save(mut p,j) && draft_write(mut later,p,j) && !std.sys.Fs.exists(two)?
+        assert std.sys.Fs.read_text("$root/scene.pxs")?==first
+        assert std.sys.Fs.read_text("$root/levels/level-2.pxs")?==encode_project_scene(j.editor.scene,j.settings,4)
+        // A new name and a new order do not spoil the draft that waits.
+        assert level_rename(mut p,0,"Harbor").is_empty() && level_move(mut p,0,1).is_empty()
+        assert level_open(mut p,mut j,1).is_empty() && p.scene=="scene.pxs"
+        assert draft_restore(mut later,p,mut j) && encode_project_scene(j.editor.scene,j.settings,4)==edited
+    }
+}
+
+test "an agent may change the list and closed levels, and nothing open is lost" {
+    provide { std.sys.Host } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let made= -1i32
+        assert level_add(mut p,j,0,mut made).is_empty() && project_select(mut j,2) && project_transform(mut j,0,7)
+        // A closed level: Export waits until Studio knows the new version.
+        let text=std.sys.Fs.read_text("$root/levels/level-2.pxs")?
+        std.sys.write_text("$root/levels/level-2.pxs",text.replace("Hero","Ada"))?
+        assert !project_current(p) && levels_refresh(mut p)==[1] && project_current(p) && levels_refresh(mut p).is_empty()
+        // The list: added, renamed and moved by someone else while level 1 has edits.
+        std.sys.write_text("$root/levels/c.pxs",text)?
+        let listed=false
+        let agent=p.manifest.replace("[\n","[\n    {\"scene\": \"levels/c.pxs\", \"name\": \"Dawn\"},\n").replace("\"scene\": \"scene.pxs\",\n","\"scene\": \"levels/c.pxs\",\n")
+        assert agent!=p.manifest
+        std.sys.write_text("$root/parallax.json",agent)?
+        assert !project_current(p) && levels_follow(mut p,mut listed) && p.at==1 && p.levels.len()==3 && p.levels[0].name=="Dawn"
+        assert project_dirty(p,j) && p.scene=="scene.pxs" && project_current(p) && !levels_follow(mut p,mut listed)
+        assert listed
+        assert project_save(mut p,j) && std.sys.Fs.read_text("$root/scene.pxs")?!=text.replace("Hero","Ada")
+        // Spaces alone are no new list. Save refuses them as before.
+        std.sys.write_text("$root/parallax.json","$agent ")?
+        assert !levels_follow(mut p,mut listed) && !project_save(mut p,j)
+        // Another model or a list without the open level is not taken over.
+        for other in [agent.replace("models/a.glb","models/z.glb"),agent.replace("\"scene.pxs\"","\"levels/c2.pxs\""),agent.replace("Dawn",""),"{}"] {
+            std.sys.write_text("$root/parallax.json",other)?
+            assert !levels_follow(mut p,mut listed) && p.manifest==agent && !project_save(mut p,j)
+            assert level_rename(mut p,0,"Dusk").contains("Reload") && std.sys.Fs.read_text("$root/parallax.json")?==other
+        }
+    }
+}
+
+test "a blank level has the player, a goal and their ground, and plays at once" {
+    provide { std.sys.Host } {
+        for sample in ["minimal","rich","climb","slide","waves","runner"] {
+            let j=grid_fixture()
+            j.editor.slots=4
+            let text=std.sys.Fs.read_text("play/samples/$sample.pxs")?
+            let (scene,s)=validated_layout(j,text,true,4) ?? { assert false; return }
+            j.settings=s
+            apply_edit(mut j,move scene)
+            let .Some(blank)=blank_level(j) else { assert false; return }
+            let roles:[i32;19]=[0;19]
+            for c in blank.game.components { roles[c[COLUMN_ROLE].to_u64()]+=1; assert c[COLUMN_LINK]==0 }
+            assert roles[play.PLAYER.to_u64()]==1 && roles[play.GOAL.to_u64()]>=1 && roles[play.ENEMY.to_u64()]==0 && roles[play.PICKUP.to_u64()]==0
+            assert blank.game.rules.is_empty() && blank.game.settings[8]==j.editor.scene.game.settings[8]
+            let doc=game_doc(blank)
+            // It needs no danger to start with, and nothing else may be wrong.
+            for i in play.check(doc) { std.r#test.assert_eq("$sample: ${i.message}",i.code,"no_lose") }
+            assert play.encode(doc,host_extents(j.editor)) is .Some
+            assert validated_layout(j,encode_project_scene(blank,j.settings,4),true,4) is .Some
+        }
+    }
+}
+
+test "the page of levels only notes wishes, and Check speaks about every level" {
+    provide { std.sys.Host } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let t=Sheet { tab:2,section:S_LEVELS,levels:level_rows(p) }
+        // One level: nothing to arrange yet.
+        sheet_build(mut t,j)
+        assert sound_rows(t) && !labels(t).contains("Take it out") && press_row(mut t,mut j,"+ Copy of the open level",1,"")
+        assert t.wish.step==L_COPY && t.wish.level==0
+        let made= -1i32
+        for _ in 0i32..2 { assert level_add(mut p,j,0,mut made).is_empty() }
+        t.levels=level_rows(p)
+        let undo=j.editor.undo.len()
+        assert press_row(mut t,mut j,"2. ${p.levels[1].name}",1,"") && t.level==1
+        for want in [("Open this level",L_OPEN),("Earlier",L_UP),("Later",L_DOWN),("Copy",L_COPY),("Take it out",L_REMOVE)] {
+            assert press_row(mut t,mut j,want.0,1,"") && t.wish.step==want.1 && t.wish.level==1
+        }
+        assert press_row(mut t,mut j,"Name",1,"Cave") && t.wish.step==L_NAME && t.wish.text=="Cave" && sound_rows(t)
+        assert j.editor.undo.len()==undo
+        // A list that cannot be used says so on both pages and offers no step.
+        t.broken="Level 2 needs a name of 1 to 40 characters."
+        sheet_build(mut t,j)
+        assert sound_rows(t) && labels(t).contains(t.broken) && !labels(t).contains("+ Blank level")
+        t.broken=""
+        // One level without a player, one that is gone, and lives that count nowhere.
+        let text=std.sys.Fs.read_text("$root/scene.pxs")?
+        std.sys.write_text("$root/${p.levels[1].scene}",text.replace("\n1 1 0 0","\n1 3 0 0"))?
+        std.sys.Fs.remove("$root/${p.levels[2].scene}")?
+        let _=levels_refresh(mut p)
+        levels_check(mut t,p,j)
+        t.section=S_CHECK
+        sheet_build(mut t,j)
+        assert sound_rows(t) && t.checks.len()==2 && t.checks[0].level==1 && !t.checks[0].issues.is_empty() && t.checks[1].why.contains("missing")
+        assert labels(t).contains("LEVEL 2: ${p.levels[1].name.upper()}") && t.order.is_empty()
+        let (what,_)=issue_words_in(t.checks[0].scene,t.checks[0].issues[0])
+        assert press_row(mut t,mut j,what,1,"") && t.wish.step==L_GO && t.wish.level==1
+        assert level_remove(mut p,mut j,2).is_empty()
+        std.sys.write_text("$root/${p.levels[1].scene}",text.replace("150 1 0 0 1 0 200","150 5 0 0 1 0 200"))?
+        let _=levels_refresh(mut p)
+        t.levels=level_rows(p)
+        levels_check(mut t,p,j)
+        sheet_build(mut t,j)
+        assert t.checks[0].issues.is_empty() && t.order.len()==1 && t.order[0].code=="lives_ignored" && sound_rows(t)
+        assert press_row(mut t,mut j,t.order[0].message.clone(),1,"") && t.wish.step==L_GO && t.wish.level==1 && t.wish.page==0
+    }
+}
+
+test "Studio plays from the open level or from the start, with the open level as on screen" {
+    provide { std.sys.Host } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let host=PlayHost {}
+        let tune=Music {}
+        let clips=Clips {}
+        let note=""
+        assert game_begin(mut host,mut tune,mut clips,p,j,true,mut note).1.is_empty() && !has_levels(host) && note.is_empty()
+        let made= -1i32
+        for _ in 0i32..2 { assert level_add(mut p,j,0,mut made).is_empty() }
+        assert level_open(mut p,mut j,1).is_empty() && project_select(mut j,2) && project_transform(mut j,0,7)
+        assert game_begin(mut host,mut tune,mut clips,p,j,false,mut note).1.is_empty() && host.at.level==2 && host.levels.len()==3
+        assert host.levels[1].scene.items[2].x==j.editor.scene.items[2].x && host.levels[0].scene.items[2].x!=j.editor.scene.items[2].x
+        assert game_begin(mut host,mut tune,mut clips,p,j,true,mut note).1.is_empty() && host.at.level==1 && note.is_empty()
+        // A level that is not ready yet does not keep anyone from trying this one.
+        std.sys.Fs.remove("$root/${p.levels[2].scene}")?
+        assert game_begin(mut host,mut tune,mut clips,p,j,false,mut note).1.is_empty() && !has_levels(host) && note.contains("Level 3")
+        assert game_begin(mut host,mut tune,mut clips,p,j,true,mut note).1.contains("Level 3")
+    }
+}

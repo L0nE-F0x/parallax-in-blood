@@ -1,0 +1,516 @@
+namespace assets
+
+/// A validated GLB copy and a JSON report of the non-destructive edit.
+pub struct Pinned {
+    pub bytes:Vec<u8>
+    pub report:str
+}
+
+pub const MAX_PIN_PLAN:u64 = 16384
+
+// An optional, fully constrained trip between two planted endpoints.
+// Keep its error budget separate from the holds on either side.
+priv struct PinSwing {
+    lift:f64 = 0.0
+    until:u64 = 0
+    goal:[f64;3] = [0.0;3]
+    pole:[f64;3] = [0.0;3]
+    after:f64 = 0.0
+    worst:u64 = 0
+    limited:u64 = 0
+    unreachable:u64 = 0
+}
+
+priv struct PinContact {
+    chain:[u64;3]
+    target:[f64;3]
+    pole:[f64;3]
+    start:u64
+    end:u64
+    blend:u64
+    swing:PinSwing = PinSwing {}
+    follow:Option<u64> = .None
+    grip:Option<[f64;3]> = .None
+    relative:[f64;4] = [0.0,0.0,0.0,1.0]
+    grip_scale:f64 = 1.0
+    turn_before:f64 = 0.0
+    turn_after:f64 = 0.0
+    worst_turn:u64 = 0
+    before_worst:u64 = 0
+    worst:u64 = 0
+    local:[f64;3] = [0.0;3]
+    scale:f64 = 1.0
+    bend:[f64;2] = [0.0,180.0]
+    observed:[f64;2] = [180.0,0.0]
+    travel:f64 = 0.0
+    last:[f64;3] = [0.0;3]
+    limited:u64 = 0
+    before:f64 = 0.0
+    after:f64 = 0.0
+    unreachable:u64 = 0
+}
+
+priv struct PinPlan {
+    clip:u64
+    contacts:Vec<PinContact> = []
+}
+
+priv fn pin_fields(doc:std.json.Cursor,keys:[str]) fails { std.json.Bad, Unfit } {
+    let fields=doc
+    let seen:Set<str> = []
+    while fields.next_field()? is .Some(field) {
+        let key=field.key_str()?
+        let known=for name in keys { if key==name { break true } } else { false }
+        if !known || seen.contains(key) { fail Unfit { why:"Unknown or duplicate plan field '$key'." } }
+        seen.insert(move key)
+    }
+}
+
+priv fn pin_point(doc:std.json.Cursor) -> [f64;3] fails { std.json.Bad, Invalid, Unfit } {
+    let v=numbers(doc,3)?
+    for n in v { if n.abs()>10000.0 { fail Unfit { why:"Keep target, pole and grip coordinates within ±10000." } } }
+    [v[0],v[1],v[2]]
+}
+
+priv fn pin_plan(data:[u8]) -> PinPlan fails { std.json.Bad, Invalid, Unfit } {
+    let cursor=std.json.Cursor.new(data)
+    let doc=cursor.next_doc()? ?? fail Invalid {}
+    if !cursor.at_end() { fail Invalid {} }
+    pin_fields(doc,["schema","clip","contacts"])?
+    if doc.field("schema")?.as_u64()?!=1 { fail Unfit { why:"Use pin plan schema 1." } }
+    let plan=PinPlan { clip:doc.field("clip")?.as_u64()? }
+    let entries=doc.field("contacts")?
+    while entries.next_elem()? is .Some(row) {
+        if plan.contacts.len()>=16 { fail Unfit { why:"Use at most 16 contacts per clip." } }
+        pin_fields(row,["chain","target","pole","start","end","blend","follow","grip","bend_deg","swing_m"])?
+        let nodes=u64_list(row.field("chain")?,3)?
+        if nodes.len()!=3 { fail Unfit { why:"Specify three node IDs from root to tip." } }
+        let contact=PinContact {
+            chain:[nodes[0],nodes[1],nodes[2]],
+            target:pin_point(row.field("target")?)?,
+            pole:pin_point(row.field("pole")?)?,
+            start:row.field("start")?.as_u64()?,
+            end:row.field("end")?.as_u64()?,
+            blend:row.u64_or("blend",0)?
+        }
+        if row.get_field("follow")? is .Some(node) { contact.follow=.Some(node.as_u64()?) }
+        if row.get_field("swing_m")? is .Some(height) {
+            let lift=height.as_f64()?
+            if !lift.is_finite() || lift<=0.0 || lift>10.0 { fail Unfit { why:"Use swing_m above 0 and at most 10 metres." } }
+            contact.swing.lift=lift
+        }
+        if row.get_field("grip")? is .Some(offset) {
+            if contact.follow is .None { fail Unfit { why:"A grip needs an independent follow node. Give a local point on the tip." } }
+            contact.grip=.Some(pin_point(offset)?)
+        }
+        if row.get_field("bend_deg")? is .Some(limits) {
+            let v=numbers(limits,2)?
+            contact.bend=[v[0],v[1]]
+            if !valid_bend(contact.bend) {
+                fail Unfit { why:"Use bend_deg [minimum, maximum] with 0 ≤ minimum ≤ maximum ≤ 180 and minimum below 180." }
+            }
+        }
+        if contact.start>contact.end || contact.end>1200 || contact.blend>120 {
+            fail Unfit { why:"Use 0 ≤ start ≤ end ≤ 1200 ticks and 0 to 120 blend ticks." }
+        }
+        plan.contacts.push(move contact)
+    }
+    if plan.contacts.is_empty() { fail Unfit { why:"Specify at least one pin contact." } }
+    move plan
+}
+
+// A zero-weight ramp endpoint contributes no pose. A zero-length
+// ramp still reserves the entire inclusive hold, even a one-tick hold.
+priv fn pin_support(c:PinContact) -> (u64,u64) {
+    let pad=if c.blend==0 { 0u64 } else { c.blend-1 }
+    (c.start-std.num.min(pad,c.start),c.end+pad)
+}
+
+// Each group owns one set of three rotation channels. Checking all
+// positive-weight intervals first keeps the result independent of the
+// order in which the author added a chain's contacts.
+priv fn pin_chains(book:Book,plan:PinPlan,ticks:u64) -> Vec<Vec<u64>> fails { Unfit } {
+    let groups:Vec<Vec<u64>> = []
+    let used:Vec<bool> = Vec.filled(book.limbs.len(),false)
+    for i in 0u64..plan.contacts.len() {
+        let contact=plan.contacts[i]
+        if contact.end>ticks { fail Unfit { why:"Clip ${plan.clip} ends at tick $ticks." } }
+        let chain=contact.chain
+        let group=for j in 0u64..groups.len() {
+            if plan.contacts[groups[j][0]].chain==chain { break j }
+        } else { groups.len() }
+        if group<groups.len() {
+            let (start,end)=pin_support(contact)
+            for other in groups[group] {
+                let (a,b)=pin_support(plan.contacts[other])
+                if start<=b && a<=end {
+                    let tick=std.num.max(start,a)
+                    fail Unfit { why:"Contacts $other and $i overlap at node ${chain[2]}, tick $tick. Shorten a hold or its blend." }
+                }
+            }
+            groups[group].push(i)
+            continue
+        }
+        if groups.len()>=4 { fail Unfit { why:"Pin up to four independent chains at once." } }
+        groups.push([i])
+        for node in chain {
+            if node>=book.limbs.len() || book.limbs[node].parent==-2 || book.limbs[node].unseen {
+                fail Unfit { why:"Node $node is outside the active rig. Use an ID from the rig report." }
+            }
+            if book.limbs[node].fixed { fail Unfit { why:"Node $node has a fixed matrix. Export translation, rotation and scale." } }
+            if used[node] { fail Unfit { why:"Node $node appears twice. Pin independent chains only." } }
+            used[node]=true
+        }
+        if book.limbs[chain[1]].parent!=chain[0].to_i64() || book.limbs[chain[2]].parent!=chain[1].to_i64() {
+            fail Unfit { why:"Specify a direct parent, child and grandchild in that order." }
+        }
+    }
+    for contact in plan.contacts {
+        if contact.follow is .Some(node) {
+            if node>=book.limbs.len() || book.limbs[node].parent==-2 || book.limbs[node].unseen {
+                fail Unfit { why:"Follow node $node is outside the active rig." }
+            }
+            let ancestor=node.to_i64()
+            while ancestor>=0 {
+                if used[ancestor.to_u64()] { fail Unfit { why:"Follow node $node depends on a pinned chain. Choose an independent node." } }
+                ancestor=book.limbs[ancestor.to_u64()].parent
+            }
+        }
+        let id=book.limbs[contact.chain[0]].parent
+        while id>=0 {
+            if used[id.to_u64()] { fail Unfit { why:"A pinned chain descends from another. Pin independent chains only." } }
+            id=book.limbs[id.to_u64()].parent
+        }
+    }
+    move groups
+}
+
+// Resolve by time, independent of authoring order. pin_chains has
+// already ruled out overlaps, including the positive parts of ramps.
+priv fn pin_swings(mut plan:PinPlan,groups:Vec<Vec<u64>>) fails { Unfit } {
+    for group in groups {
+        for i in group {
+            let c=plan.contacts[i]
+            if c.swing.lift==0.0 { continue }
+            let next=i
+            for j in group {
+                let t=plan.contacts[j].start
+                if t>c.end && (next==i || t<plan.contacts[next].start) { next=j }
+            }
+            if next==i { fail Unfit { why:"Contact $i has swing_m but no later hold on the same chain." } }
+            let dest=plan.contacts[next]
+            if dest.start<c.end+4 { fail Unfit { why:"Leave at least four ticks from contact ${i}'s end to contact ${next}'s start for swing_m." } }
+            if c.blend!=0 || dest.blend!=0 || c.follow is .Some(_) || dest.follow is .Some(_) || c.bend!=dest.bend {
+                fail Unfit { why:"Join static contacts $i and $next with zero blend and matching bend_deg for swing_m." }
+            }
+            let swing=PinSwing { lift:c.swing.lift,until:dest.start,goal:dest.target,pole:dest.pole }
+            plan.contacts[i].swing=swing
+        }
+    }
+}
+
+priv fn in_swing(c:PinContact,tick:u64) -> bool { tick>c.end && tick<c.swing.until }
+
+priv fn pin_ease(u:f64) -> f64 {
+    let t=std.num.clamp(u,0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+// Keep XZ stationary while negotiating a change of level. Ease the
+// additional lift over the full arc. Velocity vanishes at both holds.
+priv fn pin_stride(c:PinContact,tick:u64) -> ([f64;3],[f64;3]) {
+    let u=(tick-c.end).to_f64()/(c.swing.until-c.end).to_f64()
+    let v=pin_ease(2.0*u-0.5)
+    let target=rig_add(c.target,rig_times(rig_delta(c.swing.goal,c.target),v))
+    let rise=c.swing.goal[1]-c.target[1]
+    let arc=4.0*u*(1.0-u)
+    target[1]=c.target[1]+rise*pin_ease(if rise>=0.0 { 4.0*u } else { 4.0*u-3.0 })+c.swing.lift*arc*arc
+    let pole=rig_add(c.pole,rig_times(rig_delta(c.swing.pole,c.pole),pin_ease(u)))
+    (target,pole)
+}
+
+priv fn influence(contact:PinContact,tick:u64) -> f64 {
+    if in_swing(contact,tick) { return 1.0 }
+    let outside=if tick<contact.start { contact.start-tick } else if tick>contact.end { tick-contact.end } else { 0u64 }
+    if outside==0 { return 1.0 }
+    if outside>=contact.blend { return 0.0 }
+    let t=1.0-outside.to_f64()/contact.blend.to_f64()
+    t*t*(3.0-2.0*t)
+}
+
+priv struct BoneKeys {
+    node:u64
+    translation:bool = false
+    values:Vec<[f64;4]>
+}
+
+priv fn append_rotation(mut track:BoneKeys,value:[f64;4]) {
+    let n=track.values.len()
+    let q=value
+    if n>0 {
+        let prev=track.values[n-1]
+        if prev[0]*q[0]+prev[1]*q[1]+prev[2]*q[2]+prev[3]*q[3]<0.0 {
+            for k in 0u64..4 { q[k]= -q[k] }
+        }
+    }
+    track.values.push(q)
+}
+
+// Extract the rotation of a rigid scene frame. Use a well-conditioned
+// quaternion pivot even for half turns about an arbitrary axis.
+priv fn grip_frame(m:[f64;16]) -> [f64;4] fails { Unfit } {
+    let _=quat_local([0.0,0.0,0.0,1.0],m)?
+    let s=rig_norm([m[0],m[1],m[2]])
+    let trace=m[0]+m[5]+m[10]
+    if trace>0.0 { return unit4([m[6]-m[9],m[8]-m[2],m[1]-m[4],s+trace]) }
+    if m[0]>=m[5] && m[0]>=m[10] { return unit4([s+2.0*m[0]-trace,m[1]+m[4],m[2]+m[8],m[6]-m[9]]) }
+    if m[5]>=m[10] { return unit4([m[1]+m[4],s+2.0*m[5]-trace,m[6]+m[9],m[8]-m[2]]) }
+    unit4([m[2]+m[8],m[6]+m[9],s+2.0*m[10]-trace,m[1]-m[4]])
+}
+
+priv fn grip_angle(delta:[f64;4]) -> f64 {
+    360.0/std.f64.PI*std.f64.atan2(rig_norm([delta[0],delta[1],delta[2]]),delta[3].abs())
+}
+
+// Target is a point in scene metres at the first fully planted sample.
+// Invert the reference frame once. A centimetre-scale armature is fine,
+// but changing scale would move the grip offset independently of the prop.
+priv fn prepare_follow(book:Book,clip:Clip,mut contact:PinContact,mut world:Vec<[f64;16]>) fails { Invalid, Unfit } {
+    let node=contact.follow ?? return
+    let id=node.to_i64()
+    while id>=0 {
+        for track in clip.tracks {
+            if track.limb==id.to_u64() && track.path==2 {
+                fail Unfit { why:"Follow node $node inherits animated scale from node $id. Use a rigid target." }
+            }
+        }
+        id=book.limbs[id.to_u64()].parent
+    }
+    let _=sample_nodes(book,.Some(clip),clip_time(clip,contact.start),mut world)?
+    let m=world[node]
+    let _=quat_local([0.0,0.0,0.0,1.0],m) ?? fail Unfit { why:"Follow node $node needs a proper rotation and constant uniform positive scale." }
+    let v=rig_delta(contact.target,joint_at(m))
+    // The cofactor inverse preserves the requested point despite tiny
+    // exporter rounding in the explicitly validated rigid basis.
+    let x=[m[0],m[1],m[2]]
+    let y=[m[4],m[5],m[6]]
+    let z=[m[8],m[9],m[10]]
+    contact.scale=rig_norm(x)
+    if contact.grip is .Some(_) {
+        let tip=world[contact.chain[2]]
+        contact.grip_scale=rig_norm([tip[0],tip[1],tip[2]])
+        let hand=grip_frame(tip) ?? fail Unfit {
+            why:"Grip node ${contact.chain[2]} needs a proper rotation and constant uniform positive scale."
+        }
+        contact.relative=quat_compose(quat_invert(grip_frame(m)?),hand)
+    }
+    let yz=rig_cross(y,z)
+    let inv=1.0/rig_dot(x,yz)
+    contact.local=rig_times([rig_dot(yz,v),rig_dot(rig_cross(z,x),v),rig_dot(rig_cross(x,y),v)],inv)
+}
+
+priv fn pin_target(contact:PinContact,world:Vec<[f64;16]>) -> [f64;3] {
+    if contact.follow is .Some(id) { point(world[id],contact.local) } else { contact.target }
+}
+
+priv fn pin_sample(book:Book,world:Vec<[f64;16]>,trs:Vec<[f64;10]>,mut contact:PinContact,tick:u64,
+                   mut tracks:Vec<BoneKeys>,offset:u64) fails { Unfit } {
+    let ids=contact.chain
+    let sampled=[[0.0f64;4];3]
+    for i in 0u64..3 {
+        let v=trs[ids[i]]
+        sampled[i]=unit4([v[3],v[4],v[5],v[6]])
+    }
+    let weight=influence(contact,tick)
+    let solved=sampled
+    if weight>0.0 {
+        let root=joint_at(world[ids[0]])
+        let bend=joint_at(world[ids[1]])
+        let tip=joint_at(world[ids[2]])
+        if contact.follow is .Some(anchor) {
+            let m=world[anchor]
+            let _=quat_local([0.0,0.0,0.0,1.0],m) ?? fail Unfit { why:"Follow node $anchor is not rigid at tick $tick." }
+            if (rig_norm([m[0],m[1],m[2]])/contact.scale-1.0).abs()>2e-6 {
+                fail Unfit { why:"Follow node $anchor changes scale at tick $tick." }
+            }
+        }
+        let moving=in_swing(contact,tick)
+        let (target,pole)=if moving { pin_stride(contact,tick) } else { (pin_target(contact,world),contact.pole) }
+        let wrist=target
+        let rotation=[0.0f64,0.0,0.0,1.0]
+        if contact.grip is .Some(offset) {
+            let m=world[ids[2]]
+            let scale=contact.grip_scale
+            if (rig_norm([m[0],m[1],m[2]])/scale-1.0).abs()>2e-6 {
+                fail Unfit { why:"Grip node ${ids[2]} changes scale at tick $tick. Use a rigid tip." }
+            }
+            let anchor=contact.follow ?? fail Unfit { why:"Missing grip frame." }
+            let q=quat_compose(grip_frame(world[anchor])?,contact.relative)
+            let hand=grip_frame(m) ?? fail Unfit { why:"Grip node ${ids[2]} is not rigid at tick $tick." }
+            rotation=quat_compose(quat_invert(hand),q)
+            // Solve for the wrist behind the palm, in scene metres.
+            let frame=trs_matrix([0.0,0.0,0.0,q[0],q[1],q[2],q[3],scale,scale,scale])
+            wrist=rig_delta(target,point(frame,offset))
+        }
+        let reach=two_bone_limited(root,bend,tip,wrist,pole,contact.bend) ?? fail Unfit {
+            why:"Degenerate chain at node ${ids[0]}, tick $tick. Check bone lengths, separate target from root and move the pole off their line."
+        }
+        solve_chain(book,world,ids,reach,mut solved)?
+        // solve_chain has already preserved the authored world orientation.
+        // Post-multiply in the tip's local frame to attach it to the prop.
+        if contact.grip is .Some(_) { solved[2]=quat_compose(solved[2],rotation) }
+        if moving {
+            if reach.limited { contact.swing.limited+=1 }
+            if reach.residual>1e-7 { contact.swing.unreachable+=1 }
+        } else if weight==1.0 {
+            let before=if contact.grip is .Some(offset) { point(world[ids[2]],offset) } else { tip }
+            let error=rig_norm(rig_delta(before,target))
+            if tick==contact.start || error>contact.before {
+                contact.before_worst=tick
+                contact.before=error
+            }
+            if contact.grip is .Some(_) { contact.turn_before=std.num.max(contact.turn_before,grip_angle(rotation)) }
+            if reach.limited { contact.limited+=1 }
+            if reach.residual>1e-7 { contact.unreachable+=1 }
+        }
+    }
+    for i in 0u64..3 { append_rotation(mut tracks[offset+i],slerp(sampled[i],solved[i],weight)) }
+}
+
+priv fn pin_rotations(book:Book,clip:Clip,mut plan:PinPlan) -> Vec<BoneKeys> fails { Invalid, Unfit } {
+    let ticks=clip_ticks(clip)
+    if ticks>1200 || clip.begin>=clip.end { fail Unfit { why:"Select a moving clip between one and 1200 ticks long." } }
+    let groups=pin_chains(book,plan,ticks)?
+    pin_swings(mut plan,groups)?
+    let tracks:Vec<BoneKeys> = []
+    for group in groups {
+        for node in plan.contacts[group[0]].chain { tracks.push(BoneKeys { node,values:Vec.with_capacity(ticks+1) }) }
+    }
+    let world:Vec<[f64;16]> = Vec.filled(book.limbs.len(),identity4())
+    for i in 0u64..plan.contacts.len() { prepare_follow(book,clip,mut plan.contacts[i],mut world)? }
+    for tick in 0u64..=ticks {
+        let trs=sample_nodes(book,.Some(clip),clip_time(clip,tick),mut world)?
+        for k in 0u64..groups.len() {
+            // In a gap, pin_sample retains the original sampled rotation.
+            let index=for i in groups[k] {
+                if influence(plan.contacts[i],tick)>0.0 { break i }
+            } else { groups[k][0] }
+            pin_sample(book,world,trs,mut plan.contacts[index],tick,mut tracks,k*3)?
+        }
+    }
+    move tracks
+}
+
+// Measure after reimporting packed float32 keys through the normal reader.
+// The report includes both reachable and clamped samples in the error.
+priv fn pin_measure(bytes:[u8],mut plan:PinPlan) -> str fails { std.json.Bad, Invalid, Unfit, GltfError } {
+    let rig=RigSource {}
+    let _=rig_model(bytes,mut rig)?
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let clip=read_clip(bytes[28+size..bytes.len()],rig.book,doc.field("animations")?.index(plan.clip)?)?
+    let ticks=clip_ticks(clip)
+    let world:Vec<[f64;16]> = Vec.filled(rig.book.limbs.len(),identity4())
+    for tick in 0u64..=ticks {
+        let _=sample_nodes(rig.book,.Some(clip),clip_time(clip,tick),mut world)?
+        for i in 0u64..plan.contacts.len() {
+            let c=plan.contacts[i]
+            if in_swing(c,tick) {
+                let (goal,_)=pin_stride(c,tick)
+                let error=rig_norm(rig_delta(joint_at(world[c.chain[2]]),goal))
+                if tick==c.end+1 || error>c.swing.after {
+                    plan.contacts[i].swing.worst=tick
+                    plan.contacts[i].swing.after=error
+                }
+                continue
+            }
+            if tick<c.start || tick>c.end { continue }
+            let target=pin_target(c,world)
+            let end=joint_at(world[c.chain[2]])
+            let joint=joint_at(world[c.chain[1]])
+            let upper=rig_delta(joint,joint_at(world[c.chain[0]]))
+            let lower=rig_delta(end,joint)
+            let cosine=rig_dot(upper,lower)/(rig_norm(upper)*rig_norm(lower))
+            if !cosine.is_finite() { fail Invalid {} }
+            let angle=std.num.clamp(cosine,-1.0,1.0).acos()*180.0/std.f64.PI
+            let previous=c.last
+            let start=c.start
+            let low=std.num.min(c.observed[0],angle)
+            let high=std.num.max(c.observed[1],angle)
+            let actual=if c.grip is .Some(offset) { point(world[c.chain[2]],offset) } else { end }
+            let error=rig_norm(rig_delta(actual,target))
+            if tick==start || error>c.after {
+                plan.contacts[i].worst=tick
+                plan.contacts[i].after=error
+            }
+            if c.grip is .Some(_) {
+                let anchor=c.follow ?? fail Invalid {}
+                let q=quat_compose(grip_frame(world[anchor])?,c.relative)
+                let turn=grip_angle(quat_compose(quat_invert(grip_frame(world[c.chain[2]])?),q))
+                if tick==start || turn>c.turn_after {
+                    plan.contacts[i].worst_turn=tick
+                    plan.contacts[i].turn_after=turn
+                }
+            }
+            plan.contacts[i].observed=[low,high]
+            if tick!=start { plan.contacts[i].travel+=rig_norm(rig_delta(target,previous)) }
+            plan.contacts[i].last=target
+        }
+    }
+    let out="{\"ok\":true,\"schema\":1,\"space\":\"gltf_scene_m\",\"hz\":120,\"clip\":${plan.clip},\"ticks\":$ticks,\"contacts\":["
+    for i in 0u64..plan.contacts.len() {
+        let c=plan.contacts[i]
+        if i!=0 { out.push(",") }
+        out.push("{\"chain\":[${c.chain[0]},${c.chain[1]},${c.chain[2]}],\"target\":${rig_array(c.target)},\"pole\":${rig_array(c.pole)},")
+        out.push("\"start\":${c.start},\"end\":${c.end},\"blend\":${c.blend},\"samples\":${c.end-c.start+1},")
+        let follow=if c.follow is .Some(id) { "$id" } else { "null" }
+        if c.swing.until!=0 {
+            let s=c.swing
+            out.push("\"swing\":{\"lift_m\":${s.lift},\"landing_tick\":${s.until},\"samples\":${s.until-c.end-1},")
+            out.push("\"limited\":${s.limited},\"unreachable\":${s.unreachable},\"worst_tick\":${s.worst},\"after_max_m\":${s.after}},")
+        }
+        out.push("\"follow\":$follow,\"target_travel_m\":${c.travel},\"limited\":${c.limited},")
+        out.push("\"bend_deg\":${rig_array(c.bend)},\"observed_bend_deg\":${rig_array(c.observed)},")
+        if c.grip is .Some(offset) {
+            out.push("\"grip\":${rig_array(offset)},\"before_max_deg\":${c.turn_before},\"after_max_deg\":${c.turn_after},")
+            out.push("\"worst_angle_tick\":${c.worst_turn},")
+        }
+        out.push("\"before_worst_tick\":${c.before_worst},\"worst_tick\":${c.worst},")
+        out.push("\"before_max_m\":${c.before},\"after_max_m\":${c.after},\"unreachable\":${c.unreachable}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn pin_bake(bytes:[u8],mut plan:PinPlan) -> Vec<u8> fails { std.json.Bad, Invalid, Unfit, GltfError } {
+    let rig=RigSource {}
+    let model=rig_model(bytes,mut rig)?
+    if plan.clip>=model.skin.clips.len() { fail Unfit { why:"Select an animation ID from the rig report." } }
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let bin=bytes[28+size..bytes.len()]
+    let clip=read_clip(bin,rig.book,doc.field("animations")?.index(plan.clip)?)?
+    let tracks=pin_rotations(rig.book,clip,mut plan)?
+    write_tracks(doc,bin,clip,tracks,.ReplaceRotations { id:plan.clip })?
+}
+
+/// Bake fixed and moving two-bone contacts into one animation (schema 1).
+/// The source is immutable. The result loads without a runtime IK dependency.
+pub fn pin_rig(bytes:[u8],data:[u8]) -> Pinned fails { GltfError } {
+    if data.len()>MAX_PIN_PLAN { fail GltfError { why:"Pin plans accept up to 16 KiB of JSON." } }
+    let plan=pin_plan(data) catch {
+        Unfit { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Expected one pin plan with three node IDs and three coordinates per point." }
+        std.json.Bad { .. } => fail GltfError { why:"Expected JSON with schema 1, clip and contacts with chain, target, pole, start, end." }
+    }
+    try {
+        let baked=pin_bake(bytes,mut plan)?
+        let report=pin_measure(baked.view_of(),mut plan)?
+        Pinned { bytes:move baked,report }
+    } catch {
+        Unfit { why } => fail GltfError { why }
+        GltfError { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Invalid node, transform or animation data in GLB." }
+        std.json.Bad { .. } => fail GltfError { why:"Missing or invalid GLB metadata." }
+    }
+}

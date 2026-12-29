@@ -1,0 +1,151 @@
+namespace swarm
+
+priv const TIDAL: u64 = 2455127194
+priv const DT: f32 = 1.0 / 120.0
+priv const SPEED: f32 = 20.0
+priv const CORE: f32 = 5.0
+priv const ORBIT_BLOCK_CHUNK: u64 = 4096
+
+// 8-wide tiled Structure-of-Arrays (AoSoA-8): 224 bytes per block of 8 bodies.
+// Eliminates all AoS gather/scatter shuffles while remaining a single flat Vec
+// for zero-lock par_for_chunks_mut across PoolTasks workers.
+priv struct OrbitBlock {
+    x: [f32; 8] = [0.0f32; 8]
+    y: [f32; 8] = [0.0f32; 8]
+    z: [f32; 8] = [0.0f32; 8]
+    vx: [f32; 8] = [0.0f32; 8]
+    vy: [f32; 8] = [0.0f32; 8]
+    vz: [f32; 8] = [0.0f32; 8]
+    vertical: [f32; 8] = [0.0f32; 8]
+}
+
+// Circular velocity in the softened logarithmic potential
+// Phi(R) = 0.5 * SPEED^2 * ln(CORE^2 + R^2). Vertical motion is a harmonic
+// oscillator at the initial circular frequency. Particles do not interact.
+priv fn orbits(points: [f32]) -> Vec<OrbitBlock> {
+    let count = points.len() / 4
+    let block_count = (count + 7) / 8
+    let result: Vec<OrbitBlock> = Vec.with_capacity(block_count)
+    let b_idx = 0u64
+    while b_idx < block_count {
+        let base = b_idx * 8
+        let blk = OrbitBlock {}
+        let lanes = std.num.min(8u64, count - base)
+        for k in 0u64..lanes {
+            let p = 4 * (base + k)
+            let x = points[p]
+            let z = points[p + 2]
+            let omega = SPEED / (CORE * CORE + x * x + z * z).sqrt()
+            blk.x[k] = x
+            blk.y[k] = points[p + 1]
+            blk.z[k] = z
+            blk.vx[k] = -z * omega
+            blk.vy[k] = 0.0f32
+            blk.vz[k] = x * omega
+            blk.vertical[k] = omega * omega
+        }
+        result.push(move blk)
+        b_idx += 1
+    }
+    result
+}
+
+// One drift-kick-drift leapfrog step with acceleration at the midpoint,
+// executed natively on 256-bit AVX2 vectors (0 gather/scatter shuffles,
+// 0-ULP identical to scalar IEEE-754 arithmetic order).
+priv fn integrate(mut blocks: [OrbitBlock]) {
+    let half = std.simd.f32x8.splat(DT * 0.5f32)
+    let dt_v = std.simd.f32x8.splat(DT)
+    let num = std.simd.f32x8.splat(DT * SPEED * SPEED)
+    let c2 = std.simd.f32x8.splat(CORE * CORE)
+    for b in mut blocks {
+        let bx = std.simd.f32x8.from_array(b.x)
+        let by = std.simd.f32x8.from_array(b.y)
+        let bz = std.simd.f32x8.from_array(b.z)
+        let vx = std.simd.f32x8.from_array(b.vx)
+        let vy = std.simd.f32x8.from_array(b.vy)
+        let vz = std.simd.f32x8.from_array(b.vz)
+        let vert = std.simd.f32x8.from_array(b.vertical)
+        let x = bx + half * vx
+        let y = by + half * vy
+        let z = bz + half * vz
+        let kick = num / (c2 + x * x + z * z)
+        let nvx = vx - kick * x
+        let nvy = vy - dt_v * vert * y
+        let nvz = vz - kick * z
+        b.vx = std.simd.f32x8.to_array(nvx)
+        b.vy = std.simd.f32x8.to_array(nvy)
+        b.vz = std.simd.f32x8.to_array(nvz)
+        b.x = std.simd.f32x8.to_array(x + half * nvx)
+        b.y = std.simd.f32x8.to_array(y + half * nvy)
+        b.z = std.simd.f32x8.to_array(z + half * nvz)
+    }
+}
+
+priv fn step(mut blocks: [OrbitBlock], parallel: bool) needs { std.tasks.Tasks } {
+    if parallel {
+        std.tasks.par_for_chunks_mut(mut blocks, ORBIT_BLOCK_CHUNK, |_i: u64, mut part: [OrbitBlock]| -> () {
+            integrate(mut part)
+        })
+    } else {
+        integrate(mut blocks)
+    }
+}
+
+@overflow(wrap)
+priv fn checksum(blocks: [OrbitBlock], count: u64) -> u64 {
+    let sum = 14695981039346656037u64
+    let full = count / 8
+    for bi in 0u64..full {
+        let b = blocks[bi]
+        for k in 0u64..8u64 {
+            for v in [b.x[k], b.y[k], b.z[k], b.vx[k], b.vy[k], b.vz[k]] {
+                sum = (sum ^ v.to_bits().to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    let rem = count % 8
+    if rem > 0 {
+        let b = blocks[full]
+        for k in 0u64..rem {
+            for v in [b.x[k], b.y[k], b.z[k], b.vx[k], b.vy[k], b.vz[k]] {
+                sum = (sum ^ v.to_bits().to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    sum
+}
+
+/// Fixed-step CPU benchmark. Generation covers the packed star buffer. The
+/// simulation interval includes one pool barrier per step in parallel mode.
+/// Velocity initialization, warm-up and the final state check are untimed.
+pub fn benchmark(count: u64, steps: u64, parallel: bool) -> str needs { std.tasks.Tasks } {
+    if count == 0 || count > MAX_STARS || steps == 0 {
+        return "expected 1..$MAX_STARS stars and at least one step\n"
+    }
+    let mode = if parallel { "pool width ${std.tasks.Tasks.width()}" } else { "serial" }
+    let warm_n = CHUNK * 2
+    let warm = orbits(stars(warm_n, TIDAL, parallel))
+    step(mut warm.view_of_mut(), parallel)
+    let _ = checksum(warm, warm_n).black_box()
+
+    let start = std.perf.now_ns()
+    let points = stars(count, TIDAL, parallel)
+    let generation = std.perf.now_ns() - start
+    let bodies = orbits(points)
+    let begin = std.perf.now_ns()
+    for _ in 0u64..steps { step(mut bodies.view_of_mut(), parallel) }
+    let elapsed = std.perf.now_ns() - begin
+    let hash = checksum(bodies, count)
+    "CPU orbits | $mode | seed $TIDAL | $count stars | $steps steps | $generation ns generation | $elapsed ns physics | ${elapsed / steps} ns/step | checksum $hash\n"
+}
+
+/// Pure single-thread AoSoA-8 orbit integrator entry point (no Tasks service)
+/// for statistical `blood bench` microbenchmarks.
+pub fn step_serial_bench(count: u64, steps: u64) -> u64 {
+    if count == 0 || count > MAX_STARS || steps == 0 { return 0 }
+    let points = stars_serial(count, TIDAL)
+    let bodies = orbits(points)
+    for _ in 0u64..steps { integrate(mut bodies.view_of_mut()) }
+    checksum(bodies, count)
+}

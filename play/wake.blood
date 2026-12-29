@@ -1,0 +1,281 @@
+namespace play
+
+// The visual history of a moving player. The same code feeds the Blood host
+// and the browser. It never writes to State or consumes the simulation RNG.
+@repr(C)
+pub struct Wake {
+    x:[f64;73] = [0.0;73]
+    z:[f64;73] = [0.0;73]
+    power:[f64;73] = [0.0;73]
+    cursor:u32 = 0
+    samples:u32 = 0
+    tick:u32 = 0
+    id:u32 = 0
+    breadth:f64 = 1.0
+    seed:u32 = 0
+    strike_age:u32 = 36
+    cx:f64 = 0.0
+    cz:f64 = 0.0
+    nx:f64 = 0.0
+    nz:f64 = 0.0
+    waves:RippleField = RippleField {}
+}
+
+// A rolling, world-aligned 6.75 m square. Heights (metres above still water)
+// and vertical speeds (m/s) are independent of the renderer's precision.
+@repr(C)
+priv struct RippleField {
+    h:[f64;100] = [0.0;100]
+    v:[f64;100] = [0.0;100]
+    x:f64 = 0.0
+    z:f64 = 0.0
+    remaining:u32 = 0
+}
+
+@derive(Copy)
+pub struct RippleSample {
+    pub height:f64
+    pub vertical_speed:f64
+}
+
+priv fn interpolate_ripple(a:[f64;100],i:u64,u:f64,v:f64) -> f64 {
+    let front=a[i]*(1.0-u)+a[i+1]*u
+    let back=a[i+10]*(1.0-u)+a[i+11]*u
+    front*(1.0-v)+back*v
+}
+
+/// Bilinear probe in world XZ metres. None outside the active patch.
+pub fn ripple_sample(path:Wake,x:f64,z:f64) -> Option<RippleSample> {
+    let f=path.waves
+    let u=(x-f.x)/0.75
+    let v=(z-f.z)/0.75
+    if f.remaining==0 || !(u>=0.0 && u<=9.0 && v>=0.0 && v<=9.0) { return .None }
+    let col=std.num.min(8u64,u.to_u64())
+    let row=std.num.min(8u64,v.to_u64())
+    let i=row*10+col
+    let a=u-col.to_f64()
+    let b=v-row.to_f64()
+    .Some(RippleSample { height:interpolate_ripple(f.h,i,a,b),vertical_speed:interpolate_ripple(f.v,i,a,b) })
+}
+
+// Keep overlap at its original world coordinates when the hull crosses a
+// cell boundary. Newly exposed water starts at rest.
+priv fn follow_hull(mut f:RippleField,x:f64,z:f64) {
+    let ox=(x/0.75).floor()*0.75-3.0
+    let oz=(z/0.75).floor()*0.75-3.0
+    if f.remaining>0 && f.x==ox && f.z==oz { return }
+    let next=RippleField { x:ox,z:oz,remaining:f.remaining }
+    if f.remaining>0 {
+        let dx=((ox-f.x)/0.75).to_i32()
+        let dz=((oz-f.z)/0.75).to_i32()
+        for i in 0u64..100 {
+            let col=(i%10).to_i32()+dx
+            let row=(i/10).to_i32()+dz
+            if col<0 || col>=10 || row<0 || row>=10 { continue }
+            let k=(row*10+col).to_u64()
+            next.h[i]=f.h[k]
+            next.v[i]=f.v[k]
+        }
+    }
+    f=next
+}
+
+// Damped linear shallow waves at 1.5 m reference depth, semi-implicit
+// Euler. g*depth/spacing² = 26.16, Courant number 0.043 at 120 Hz.
+// The moving pressure dip has a raised rim. An impact is a single kick.
+priv fn wave_step(mut f:RippleField,x:f64,z:f64,power:f64,cx:f64,cz:f64,hit:f64) {
+    if power==0.0 && hit==0.0 && f.remaining==0 { return }
+    follow_hull(mut f,x,z)
+    if power>0.0 || hit>0.0 { f.remaining=360 } else { f.remaining-=1 }
+    let h=f.h
+    for i in 0u64..100 {
+        let col=i%10
+        let row=i/10
+        let lap= -4.0*h[i]
+        if col>0 { lap+=h[i-1] }
+        if col<9 { lap+=h[i+1] }
+        if row>0 { lap+=h[i-10] }
+        if row<9 { lap+=h[i+10] }
+        let px=f.x+col.to_f64()*0.75
+        let pz=f.z+row.to_f64()*0.75
+        let q=std.num.max(0.0,1.0-((px-x)*(px-x)+(pz-z)*(pz-z))/2.1)
+        let pressure=54.0*power*q*(1.0-1.5*q)
+        let impulse=hit*std.num.max(0.0,1.0-((px-cx)*(px-cx)+(pz-cz)*(pz-cz)))
+        let damp=if col==0 || row==0 || row==9 || col==9 { 0.75 } else { 0.97 }
+        let speed=(f.v[i]+(26.16*lap+pressure)/120.0-impulse)*damp
+        f.v[i]=std.num.clamp(speed,-2.0,2.0)
+        f.h[i]=std.num.clamp(h[i]+f.v[i]/120.0,-0.125,0.125)
+    }
+}
+
+// Contact is on the edge facing the cause of real damage. The event position
+// is the player's centre before any respawn. A missing source has no bearing.
+priv fn splash(mut path:Wake,s:State,me:u64) {
+    for n in 0u64..std.num.min(s.event_count.to_u64(),MAX_EVENTS) {
+        let e=s.events[n]
+        if e.code!=E_HIT || e.id==0 || e.y>0.04 || e.y< -0.04 { continue }
+        for i in 0u64..std.num.min(s.count.to_u64(),MAX_OBJECTS) {
+            let o=s.objects[i]
+            if o.id!=e.id || i==me { continue }
+            let x=o.x-e.x
+            let z=o.z-e.z
+            let r=(x*x+z*z).sqrt()
+            if r<0.0001 { continue }
+            let reach=std.num.clamp(s.reach[me],0.25,1.15)
+            path.nx=x/r
+            path.nz=z/r
+            path.cx=e.x+reach*path.nx
+            path.cz=e.z+reach*path.nz
+            path.seed=s.seed^e.id^(s.tick<<8)^(s.tick>>24)
+            path.strike_age=0
+            return
+        }
+    }
+}
+
+pub fn water_breadth(reach:f64) -> f64 { std.num.clamp(0.38+1.24*reach,0.54,1.0) }
+
+/// Call only for committed simulation ticks, including the starting position.
+/// A blocked step or a repeated draw must never lengthen the path.
+pub fn wake_tick(mut path:Wake,s:State,reset:bool) {
+    water_tick(mut path,s,reset,0,0)
+}
+
+pub fn water_tick(mut path:Wake,s:State,reset:bool,wake:i32,spray:i32) {
+    let me=s.player.to_u64()
+    if wake!=RIPPLE_WAKE { path.waves.remaining=0 }
+    if me>=MAX_OBJECTS || me>=s.count.to_u64() {
+        path.samples=0
+        path.strike_age=36
+        path.waves.remaining=0
+        return
+    }
+    let p=s.objects[me]
+    if reset || path.id!=p.id || path.cursor>=73 || path.samples>73 || s.tick<path.tick || s.tick-path.tick>1 {
+        path.samples=0
+        path.cursor=0
+        path.strike_age=36
+        path.id=p.id
+    } else if path.samples>0 && s.tick==path.tick { return }
+    path.breadth=water_breadth(s.reach[me])
+    let at=path.cursor.to_u64()
+    let dx=p.x-path.x[at]
+    let dz=p.z-path.z[at]
+    let distance=(dx*dx+dz*dz).sqrt()
+    if path.samples>0 && distance>1.0 {
+        path.samples=0
+        path.strike_age=36
+    }
+    path.tick=s.tick
+    if path.strike_age<36 { path.strike_age+=1 }
+    if !reset && s.last_hit_tick==s.tick && s.tick>0 { splash(mut path,s,me) }
+    if s.grounded==0 || s.support!=0 || p.y>0.04 || p.y< -0.04 {
+        path.samples=0
+        path.waves.remaining=0
+        return
+    }
+    // Use realised speed, so pressing into a wall does not leave foam.
+    let speed=if path.samples==0 { 0.0 } else { distance*120.0 }
+    let force=std.num.clamp((speed-0.35)/6.0,0.0,1.0)
+    let extra=if s.dash_until>s.tick { 0.7 } else { std.num.clamp((speed-7.0)*0.07,0.0,0.7) }
+    path.cursor=(path.cursor+1)%73
+    let k=path.cursor.to_u64()
+    path.x[k]=p.x
+    path.z[k]=p.z
+    path.power[k]=force*(1.0+extra)
+    path.samples=std.num.min(73u32,path.samples+1)
+    if wake==RIPPLE_WAKE {
+        if path.samples==1 { path.waves.remaining=0 }
+        let strength=if spray==0 { path.breadth } else { std.num.clamp(spray,0,200).to_f64()*0.01 }
+        let hit=if path.strike_age==0 { strength*1.5 } else { 0.0 }
+        wave_step(mut path.waves,p.x,p.z,path.power[k]*path.breadth,path.cx,path.cz,hit)
+    }
+}
+
+priv fn cover_wake(mut out:[f32;64],x:f32,z:f32,r:f32) {
+    out[0]=std.num.min(out[0],x-r)
+    out[1]=std.num.min(out[1],z-r)
+    out[2]=std.num.max(out[2],x+r)
+    out[3]=std.num.max(out[3],z+r)
+}
+
+/// Six ticks between knots. Each strip expands and loses energy in place
+/// even after a hard turn, a dash or a complete stop.
+pub fn wake_rows(path:Wake) -> [f32;64] { water_rows(path,0,0) }
+
+// Two signed millimetre heights per exact 16-bit integer in a float.
+// The last two slots in the old knot block locate the patch. Its bounds
+// can be enlarged by a contact, so the shader needs the original corner.
+priv fn wave_rows(f:RippleField,mut out:[f32;64]) {
+    let active=false
+    for i in 0u64..50 {
+        let a=(127.5+1000.0*f.h[2*i]).to_u32()
+        let b=(127.5+1000.0*f.h[2*i+1]).to_u32()
+        if a!=127 || b!=127 { active=true }
+        out[4+i]=(a+256*b).to_f32()
+    }
+    if !active {
+        for i in 4u64..54 { out[i]=0.0 }
+        return
+    }
+    out[0]=f.x.to_f32()
+    out[1]=f.z.to_f32()
+    out[2]=out[0]+6.75f32
+    out[3]=out[1]+6.75f32
+    out[54]=out[0]
+    out[55]=out[1]
+    out[63]=1.0
+}
+
+/// Zero chooses the natural hull response. Positive values override the
+/// foam amplitude. -1 is off and RIPPLE_WAKE replaces the path with waves.
+pub fn water_rows(path:Wake,wake:i32,spray:i32) -> [f32;64] {
+    let out=[0.0f32;64]
+    out[0]=200000.0
+    out[1]=200000.0
+    out[2]= -200000.0
+    out[3]= -200000.0
+    if wake==RIPPLE_WAKE && path.waves.remaining>0 { wave_rows(path.waves,mut out) }
+    else if wake>=0 && path.samples>1 && path.samples<=73 && path.cursor<73 {
+        let gain=if wake==0 { path.breadth } else { std.num.min(200i32,wake).to_f64()*0.01 }
+        for i in 0u64..13 {
+            let back=std.num.min(i*6,path.samples.to_u64()-1)
+            let k=(path.cursor.to_u64()+73-back)%73
+            let age=back.to_f64()/72.0
+            let energy=path.power[k]
+            let radius=(0.13+age*(0.84+0.26*energy)+0.10*energy)*path.breadth
+            // Smooth the last third to zero and leave small hulls less foam.
+            let end=std.num.clamp(3.0*(1.0-age),0.0,1.0)
+            let strength=energy*gain*(1.0-age)*(1.0+0.45*age)*end*end*(3.0-2.0*end)
+            let j=4+i*4
+            out[j]=path.x[k].to_f32()
+            out[j+1]=path.z[k].to_f32()
+            out[j+2]=radius.to_f32()
+            out[j+3]=strength.to_f32()
+            if strength>0.0 { cover_wake(mut out,out[j],out[j+1],2.0) }
+        }
+    }
+    if path.strike_age<36 && spray>=0 {
+        out[56]=path.cx.to_f32()
+        out[57]=path.cz.to_f32()
+        out[58]=path.strike_age.to_f32()/36.0
+        out[59]=if spray==0 { 1.0f32 } else { std.num.min(200i32,spray).to_f32()*0.01f32 }
+        out[60]=path.nx.to_f32()
+        out[61]=path.nz.to_f32()
+        cover_wake(mut out,out[56],out[57],2.0)
+    }
+    if out[0]>out[2] { return [0.0f32;64] }
+    out
+}
+
+/// Anchored to the hit, independent of subsequent player and camera motion.
+/// The strongest preset still fits in the same fixed 32-particle budget.
+pub fn spray_rows(path:Wake,intensity:i32,mut out:[f32]) -> u32 {
+    if path.strike_age>=36 || intensity<0 { return 0 }
+    let gain=if intensity==0 { path.breadth } else { std.num.min(200i32,intensity).to_f64()*0.01 }
+    let count=std.num.min(32u32,std.num.max(1u32,(gain*24.0).to_u32()))
+    let b=Burst { seed:path.seed,count,x:path.cx,z:path.cz,nx:path.nx,nz:path.nz,
+                  offset:0.54*path.breadth,spread:1.96,hollow:0.84,
+                  speed:7.7*path.breadth,lift:6.0,gravity:48.0,size:0.083*gain.sqrt() }
+    burst_rows(b,path.strike_age,mut out)
+}

@@ -1,0 +1,258 @@
+namespace parallax
+
+// A scene edit shares its land. A square edit uses two independently bound indices.
+// A streamed game remains playable beyond these limits. They apply only to
+// this all-resident comparison, never to the game's ordinary scheduler.
+priv const COMPARE_CELLS:u64 = 512
+priv const COMPARE_PLACEMENTS:u32 = 32768
+priv const COMPARE_BLOCKS:u64 = 65536
+priv const COMPARE_INPUT:u64 = 16777216
+priv const COMPARE_INDICES:u64 = 4194304
+
+priv struct HistoryLand {
+    folder:str = ""
+    cells:Vec<PriorSquare> = []
+    index:Vec<regions.World> = []
+    solids:play.Land = play.Land {}
+    stamps:Vec<SquareStamp> = []
+    targets:Vec<(u64,i32)> = []
+    next:u64 = 0
+    blocks:u64 = 0
+    bytes:u64 = 0
+    index_bytes:u64 = 0
+}
+
+priv fn history_land(folder:str,expected:str) -> Result<HistoryLand,str> needs { std.sys.Fs } {
+    if folder.is_empty() && expected.is_empty() { return .Ok(HistoryLand {}) }
+    let missing="Choose a snapshot bound to this world's index."
+    if folder.is_empty() || expected.len()!=65 { return .Err(missing) }
+    let stamp=invite_stamp(folder,"index.pxr") ?? return .Err("Cannot read the world index.")
+    let raw=project_text(folder,"index.pxr",regions.INDEX_BYTES) ?? return .Err("Cannot read the world index.")
+    if invite_stamp(folder,"index.pxr")!=.Some(stamp.clone()) { return .Err("The world changed. Refresh History.") }
+    let stage=match history_from_index(folder,raw,expected) {
+        .Ok(v) => v
+        .Err(problem) => return .Err(move problem)
+    }
+    stage.stamps.push(SquareStamp { path:"index.pxr",stamp:move stamp })
+    .Ok(move stage)
+}
+
+priv fn history_from_index(folder:str,raw:str,expected:str) -> Result<HistoryLand,str> {
+    let w=regions.World {}
+    let code=regions.read_index(mut w,std.bytes.of_str(raw))
+    if code!=regions.OK { return .Err(regions.reason(code)) }
+    if expected!="${std.enc.hex_32(w.hash)}\n" {
+        return .Err("The world index differs. Compare two snapshots of the same world.")
+    }
+    if w.regions.to_u64()>COMPARE_CELLS || w.placements>COMPARE_PLACEMENTS {
+        return .Err("Compare play supports up to 512 squares and 32768 streamed placements.")
+    }
+    let bytes=0u64
+    for i in 0u64..w.regions.to_u64() { bytes+=w.rows[i].bytes.to_u64() }
+    if bytes>COMPARE_INPUT { return .Err("Compare play supports up to 16 MiB of square files.") }
+    let stage=HistoryLand { folder:folder.clone(),solids:squares.land_of(w),bytes,index_bytes:raw.len() }
+    stage.index.push(move w)
+    .Ok(move stage)
+}
+
+// The receipt binds the complete .pxw, current index and previous index.
+// Only the changed cells come from history. All unchanged cells are still
+// checked against the prior index as well as against the current index.
+priv const SQUARE_RECEIPT_BYTES:u64 = 195 + regions.INDEX_BYTES
+
+priv fn square_binding(raw:str,proof:str) -> Option<str> {
+    if proof.len()<=195 || proof.len()>SQUARE_RECEIPT_BYTES { return .None }
+    // Check the fixed ASCII header before slicing a possibly malformed string.
+    for i in 0u64..195 { if proof.byte(i)>127 { return .None } }
+    if proof[0..65]!="${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(raw)))}\n" { return .None }
+    .Some(proof[65..130].clone())
+}
+
+priv fn history_overlay(mut terrain:Vec<HistoryLand>,at:u64,raw:str,proof:str,folder:str) -> Result<str,str> {
+    let saved=square_binding(raw,proof) ?? return .Err("Invalid square receipt. Refresh History.")
+    if at>=terrain.len() || terrain[at].index.is_empty() || saved!="${std.enc.hex_32(history_hash(terrain[at]))}\n" {
+        return .Err("World changed since this square edit. Compare the latest square snapshot.")
+    }
+    let prior=world_save(raw,folder) ?? return .Err("Check the earlier squares.")
+    let stage=match history_from_index(terrain[at].folder,proof[195..proof.len()],proof[130..195]) {
+        .Ok(v) => v
+        .Err(_) => return .Err("Check the earlier world index.")
+    }
+    for cell in prior.cells {
+        if (regions.row_at(stage.index[0],cell.rx,cell.rz)<0)!=cell.raw.is_empty() {
+            return .Err("The saved squares disagree with the earlier index.")
+        }
+    }
+    stage.cells=move prior.cells
+    terrain.push(move stage)
+    if !history_overlay_budget(terrain,at) { return .Err("Compare play exceeds the shared world budget.") }
+    .Ok(move prior.scene)
+}
+
+// Record targets from both scenes before opening a single square. Validate
+// IDs alongside the ordinary hash check, without a second pass over files.
+priv fn history_targets(mut stage:HistoryLand,doc:play.Doc) -> bool {
+    for r in doc.rules {
+        if r[3]!=play.REMOVE_SCENERY { continue }
+        if stage.index.is_empty() || r[5]<0 || r[5]>=4096 || r[4]<1 || stage.targets.len()>=2*play.MAX_RULES { return false }
+        let n=stage.index[0].at[r[5].to_u64()].to_u64()
+        if n==0 { return false }
+        stage.targets.push((n-1,r[4]))
+    }
+    true
+}
+
+// One short batch per Studio frame. A missing solid must never turn into a
+// passable route. No comparison ticks are allowed until all cells are ready.
+priv fn history_prepare(mut stage:HistoryLand,budget:u64,available:u64) -> i32 needs { std.sys.Fs } {
+    if stage.index.is_empty() { return 1 }
+    let count=stage.index[0].regions.to_u64()
+    if stage.next==count { return 1 }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for _ in 0u64..budget {
+        let row=stage.next
+        let r=stage.index[0].rows[row]
+        let file="${r.rx}_${r.rz}.pxs"
+        let restored=false
+        for cell in stage.cells {
+            if cell.rx!=r.rx || cell.rz!=r.rz { continue }
+            if regions.read_region(stage.index[0],row,std.bytes.of_str(cell.raw),mut items.view_of_mut())!=regions.OK { return -2 }
+            restored=true
+            break
+        }
+        if !restored {
+            let stamp=invite_stamp(stage.folder,file) ?? return -2
+            let path=project_file(stage.folder,file) ?? return -2
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,regions.SCENE_BYTES) ?? return -2
+            if regions.read_region(stage.index[0],row,bytes.view_of(),mut items.view_of_mut())!=regions.OK { return -2 }
+            if invite_stamp(stage.folder,file)!=.Some(stamp.clone()) { return -2 }
+            stage.stamps.push(SquareStamp { path:file.clone(),stamp:move stamp })
+        }
+        let used=r.count.to_u64()
+        for t in stage.targets {
+            if t.0!=row { continue }
+            let found=for i in 0u64..used {
+                if items[i].id==t.1 { break true }
+            } else { false }
+            if !found { return -3 }
+        }
+        // At most 64 bin references (256 bytes) per block in Land.put.
+        for i in 0u64..used { stage.blocks+=regions.bodies(stage.index[0],items[i]) }
+        if stage.blocks>available { return -4 }
+        stage.solids.put(row,squares.blocks_of(stage.index[0],items.view_of()[0..used]))
+        stage.next+=1
+        if stage.next==count { return 1 }
+    }
+    0
+}
+
+priv fn history_land_problem(code:i32) -> str {
+    match code {
+        -2 => "A world file changed or is unreadable. Check the squares and refresh History."
+        -3 => "A rule names a missing streamed placement. Check both scenes against the world."
+        -4 => "Compare play supports up to 65536 solid parts."
+        _ => "Recording changed. Ask the agent to run it again."
+    }
+}
+
+priv fn history_hash(stage:HistoryLand) -> [u8;32] {
+    if stage.index.is_empty() { [0u8;32] } else { stage.index[0].hash }
+}
+
+// The current campaign already passed history_budget. Check the older
+// campaign and the simultaneous pair too. Charge both sets of file bytes
+// and all indices even though verified collision data retires at each card.
+priv fn history_overlay_budget(stages:Vec<HistoryLand>,at:u64) -> bool {
+    let last=stages.len()-1
+    if at>=last || stages[at].index.is_empty() || stages[last].index.is_empty() { return false }
+    let (cells,placements,bytes,indices)=(0u64,0u64,0u64,0u64)
+    for i in 0u64..stages.len() {
+        if stages[i].index.is_empty() { continue }
+        if i!=at {
+            cells+=stages[i].index[0].regions.to_u64()
+            placements+=stages[i].index[0].placements.to_u64()
+        }
+        bytes+=stages[i].bytes
+        indices+=stages[i].index_bytes
+    }
+    let current=stages[at].index[0]
+    let old=stages[last].index[0]
+    cells<=COMPARE_CELLS && placements<=COMPARE_PLACEMENTS.to_u64() && bytes<=COMPARE_INPUT && indices<=COMPARE_INDICES &&
+        current.regions.to_u64()+old.regions.to_u64()<=COMPARE_CELLS &&
+        current.placements.to_u64()+old.placements.to_u64()<=COMPARE_PLACEMENTS.to_u64()
+}
+
+// Charge a complete route before staging any bodies. Two levels may name
+// the same ID, so each also has its own square table and derived removals.
+priv fn history_budget(stages:Vec<HistoryLand>) -> bool {
+    let (cells,placements,bytes,indices)=(0u64,0u64,0u64,0u64)
+    for i in 0u64..stages.len() {
+        if stages[i].index.is_empty() { continue }
+        cells+=stages[i].index[0].regions.to_u64()
+        placements+=stages[i].index[0].placements.to_u64()
+        bytes+=stages[i].bytes
+        indices+=stages[i].index_bytes
+    }
+    cells<=COMPARE_CELLS && placements<=COMPARE_PLACEMENTS.to_u64() && bytes<=COMPARE_INPUT && indices<=COMPARE_INDICES
+}
+
+priv fn history_prepare_all(mut stages:Vec<HistoryLand>,budget:u64) -> i32 needs { std.sys.Fs } {
+    let (available,left)=(COMPARE_BLOCKS,budget)
+    for i in 0u64..stages.len() {
+        let previous=stages[i].next
+        let code=history_prepare(mut stages[i],left,available)
+        if code!=1 { return code }
+        left-=stages[i].next-previous
+        available-=stages[i].blocks
+    }
+    1
+}
+
+priv fn history_grounds(p:Project,binding:str) -> Result<Vec<HistoryLand>,str> needs { std.sys.Fs } {
+    let stages:Vec<HistoryLand> = []
+    for i in 0u64..std.num.max(1u64,p.levels.len()) {
+        let selected=p.levels.len()<2 || p.at==i
+        let scene=if selected { p.scene.clone() } else { p.levels[i].scene.clone() }
+        let folder=world_folder(scene)
+        let index=square_stamp(p.root,"$folder/index.pxr") ?? return .Err("Cannot read the world index.")
+        if index.is_empty() {
+            if selected && !binding.is_empty() { return .Err("Restore the world saved with this snapshot.") }
+            stages.push(HistoryLand {})
+            continue
+        }
+        let expected=if selected { binding.clone() } else {
+            // All other levels use the current files on both sides.
+            let data=history_index(p.root,scene) ?? return .Err("Check the index of level ${i+1}.")
+            "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}\n"
+        }
+        let stage=match history_land(std.path.join(p.root,folder),expected) {
+            .Ok(found) => found
+            .Err(problem) => return .Err(move problem)
+        }
+        stages.push(move stage)
+        if !history_budget(stages) { return .Err("Compare play exceeds the shared world budget. Try project_replay on one level.") }
+    }
+    .Ok(move stages)
+}
+
+// Existing CLI scene arguments are unchanged. A single-level comparison
+// accepts --world DIR. A campaign takes --world LEVEL=DIR per streamed level.
+priv fn history_folders(words:Vec<str>,levels:u64) -> Option<Vec<str>> {
+    if levels<1 || levels>play.MAX_LEVELS { return .None }
+    let start=if levels==1 { 5u64 } else { 6+levels }
+    if words.len()<start || words.len()>start+levels*2 || (words.len()-start)%2!=0 { return .None }
+    let folders:Vec<str> = ["" for _ in 0u64..levels]
+    let at=start
+    while at<words.len() {
+        if words[at]!="--world" { return .None }
+        let text=words[at+1]
+        if text.is_empty() { return .None }
+        if levels==1 { folders[0]=text.clone(); break }
+        let cut=text.find("=") ?? return .None
+        let level=std.num.parse_u64(text[0..cut]) ?? return .None
+        if level==0 || level>levels || cut+1>=text.len() || !folders[level-1].is_empty() { return .None }
+        folders[level-1]=text[cut+1..text.len()].clone()
+        at+=2
+    }
+    .Some(move folders)
+}

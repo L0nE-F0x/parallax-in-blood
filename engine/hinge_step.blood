@@ -1,0 +1,150 @@
+namespace engine
+
+// A pin permits exactly one generalized velocity. For a unit impulse
+// along e at a world-space contact, J = axis · ((arm + r) × e).
+// The inverse response is J² / I, with I taken about the fixed axis.
+// The same projection is used for both friction directions.
+@derive(Copy)
+priv struct PinDrive {
+    arm:[f64;3] = [0.0;3]
+    axis:[f64;3] = [0.0;3]
+    inverse:f64 = 0.0
+}
+
+priv fn pin_prepare(mut b:BoxBody,j:Bearing) -> PinDrive {
+    let f=body_frame(b)
+    let n=j.pin.axis
+    let arm=pin_world(f,j.arm)
+    let radius=bx(n,arm)
+    let inertia=bd(n,pin_momentum(f,n))+b.kg*bd(radius,radius)
+    let momentum=bd(n,pin_momentum(f,b.spin))+b.kg*bd(radius,b.velocity)
+    b.spin=scale3(n,momentum/inertia)
+    b.velocity=bx(b.spin,arm)
+    PinDrive { arm,axis:n,inverse:1.0/inertia }
+}
+
+priv fn pin_response(f:BodyFrame,p:PinDrive,r:[f64;3],e:[f64;3],mut inverse:f64) -> [f64;3] {
+    if p.inverse==0.0 {
+        let torque=bx(r,e)
+        let spin=angular_delta(f,torque)
+        inverse+=f.inv_mass+bd(torque,spin)
+        return spin
+    }
+    let jacobian=bd(p.axis,bx(plus3(p.arm,r,1.0),e))
+    inverse+=jacobian*jacobian*p.inverse
+    scale3(p.axis,jacobian*p.inverse)
+}
+
+priv fn pin_row(a:BodyFrame,b:BodyFrame,r:[f64;3],s:[f64;3],e:[f64;3],pa:PinDrive,pb:PinDrive) -> BodyRow {
+    let inverse=0.0f64
+    let wa=pin_response(a,pa,r,e,mut inverse)
+    let wb=pin_response(b,pb,s,e,mut inverse)
+    // A fixed object cannot push a hinge along its own spin axis.
+    let mass=if inverse>1e-12 { 1.0/inverse } else { 0.0 }
+    BodyRow { e,a:wa,b:wb,mass }
+}
+
+priv fn pin_advance(mut b:BoxBody,j:Bearing,h:f64) {
+    box_advance(mut b,h)
+    let arm=pin_world(body_frame(b),j.arm)
+    b.center=plus3(j.pin.pivot,arm,1.0)
+    b.velocity=bx(b.spin,arm)
+}
+
+// Reaction = change of the child's linear momentum less all known external
+// impulses. The input velocity already includes gravity and applied kicks.
+// Evaluating at the end of the rotation includes the radial support load.
+priv fn pin_load(j:Bearing,trial:BoxBody,original:BoxBody,h:f64,points:Vec<BodyPoint>) -> [f64;3] {
+    let b=trial
+    pin_advance(mut b,j,h)
+    let reaction=plus3(j.reaction,sub3(b.velocity,original.velocity),b.kg)
+    for p in points {
+        if p.i!=j.slot && p.j!=j.slot { continue }
+        let sign=if p.i==j.slot { 1.0f64 } else { -1.0f64 }
+        reaction=plus3(reaction,p.normal.e,p.push*sign)
+        reaction=plus3(reaction,p.u.e,p.x*sign)
+        reaction=plus3(reaction,p.v.e,p.y*sign)
+    }
+    reaction
+}
+
+// Solve tentatively, release every overloaded pin in ID order and repeat
+// from the same free velocities. Never apply the rejected bearing impulse
+// or count a rejected contact twice. Every retry loses at least one pin.
+priv fn pin_contacts(mut w:BoxWorld,h:f64,mut points:Vec<BodyPoint>,mut pins:[Bearing]) {
+    let free=w.boxes
+    let peak=w.penetration
+    loop {
+        w.boxes=free
+        w.penetration=peak
+        let drives=[PinDrive {};16]
+        for j in pins {
+            if j.broke==0 { drives[j.slot]=pin_prepare(mut w.boxes[j.slot],j) }
+        }
+        box_contacts(mut w,h,mut points,drives)
+        let loads=[[0.0f64;3];8]
+        let repeat=false
+        for i in 0u64..pins.len() {
+            let j=pins[i]
+            if j.broke!=0 { continue }
+            let load=pin_load(j,w.boxes[j.slot],free[j.slot],h,points)
+            loads[i]=load
+            if bd(load,load)>j.pin.limit*j.pin.limit {
+                pins[i].broke=w.tick
+                pins[i].substep=w.steps
+                pins[i].reaction=load
+                repeat=true
+            }
+        }
+        if repeat { continue }
+        for i in 0u64..pins.len() {
+            if pins[i].broke==0 { pins[i].reaction=loads[i] }
+        }
+        return
+    }
+}
+
+/// If the route vetoes the proposal, inspect the proposed sweep and
+/// optional pin of the blocking child. The contact also describes the
+/// proposal. Committed sweeps are returned only on a successful step.
+pub struct HingeRoute {
+    pub route:CrowdRoute
+    pub contact:BoxContact
+    pub blocked:BoxSweep = BoxSweep {}
+    pub bearing:Option<HingeReading> = .None
+}
+
+/// Atomically step hinged bodies and walkers on one floor. Static boxes
+/// belong in the permanent layout. Only dynamic sweeps become barriers.
+pub fn crowd_hinge_step(mut c:Crowd,mut h:HingeWorld,open:bool,layer:CrowdLayer,query:HingeQuery,
+                        kicks:[BoxKick],mut bounds:[BoxSweep]) -> HingeRoute fails { CrowdError, BodyError } {
+    if h.live.tick!=c.report.tick || bounds.len()<h.live.used {
+        fail CrowdError { why:"Align the hinge world and crowd ticks and supply a sweep slot per body." }
+    }
+    crowd_layer_check(layer)?
+    let paths=[BoxSweep {};16]
+    let contact=BoxContact {}
+    let next=hinge_propose(h,query,kicks,mut contact,mut paths)?
+    let barriers=[CrowdBarrier {};16]
+    let n=0u64
+    for i in 0u64..next.live.used {
+        if !paths[i].dynamic { continue }
+        if crowd_barrier(c,layer,paths[i])? is .Some(b) { barriers[n]=b; n+=1 }
+    }
+    let route=crowd_step_around(mut c,open,barriers[0..n])?
+    if route.blocked_agent!=0 {
+        let blocked=BoxSweep {}
+        let bearing:Option<HingeReading> = .None
+        for i in 0u64..next.live.used {
+            if paths[i].id==route.blocker { blocked=paths[i]; break }
+        }
+        for i in 0u64..next.count {
+            let p=next.pins[i].pin
+            if p.child==route.blocker { bearing=hinge_read(next,p.id); break }
+        }
+        return HingeRoute { route:move route,contact,blocked,bearing }
+    }
+    for i in 0u64..next.live.used { bounds[i]=paths[i] }
+    h=move next
+    HingeRoute { route:move route,contact }
+}

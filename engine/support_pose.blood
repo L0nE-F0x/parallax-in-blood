@@ -1,0 +1,208 @@
+namespace engine
+
+// The same 120 Hz Foot timing and top-face footprint checks, extended
+// to turning decks with pitch and roll. The support remains kinematic.
+priv const SUPPORT_NEUTRAL:[f64;4] = [0.0,0.0,0.0,1.0]
+
+@derive(Copy)
+@repr(C)
+pub struct SupportPose {
+    pub owner:u32
+    pub point:[f64;3]
+    pub rotation:[f64;4] // XYZW. Local +Y is sole up and +Z is toe.
+    pub up:[f64;3]
+    pub forward:[f64;3]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SupportRecord {
+    pub foot:FootRecord
+    pub launch:[f64;4] = SUPPORT_NEUTRAL
+}
+
+@derive(Copy)
+pub struct SupportFoot {
+    priv foot:Foot
+    priv launch:[f64;4] = SUPPORT_NEUTRAL
+    priv landing:[f64;4]
+    priv clearance:f64 = 0.0
+}
+
+priv fn support_axes(q:[f64;4]) -> [[f64;3];3] {
+    body_frame(BoxBody { id:1,center:[0.0;3],size:[1.0;3],rotation:q,kg:0.0 }).axes
+}
+
+priv fn support_yaw(x:f64,z:f64) -> [f64;4] {
+    if z>=0.0 {
+        let c=((1.0+z)*0.5).sqrt()
+        return [0.0,0.5*x/c,0.0,c]
+    }
+    let s=((1.0-z)*0.5).sqrt()
+    if x<0.0 { s= -s }
+    [0.0,s,0.0,0.5*x/s]
+}
+
+priv fn support_checked(q:[f64;4]) -> [f64;4] fails { FootingError } {
+    let length=(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]).sqrt()
+    if !((length-1.0).abs()<=1e-9) {
+        fail FootingError { why:"Supply a unit XYZW support orientation." }
+    }
+    if support_axes(q)[1][1]<0.7071067811865475 {
+        fail FootingError { why:"Keep the support within 45 degrees of level." }
+    }
+    // Remove the sign ambiguity so the same frame cannot change a
+    // transfer by negating all four input components.
+    for k in [3u64,1,0,2] {
+        if q[k]>0.0 { break }
+        if q[k]<0.0 { length= -length; break }
+    }
+    [q[0]/length,q[1]/length,q[2]/length,q[3]/length]
+}
+
+// Represent just the requested contact as a horizontal top face. Match
+// its world centre and horizontal toe direction so the ordinary Foot
+// state machine can retain the same steps, events and lateral swing arc.
+// The box is a coordinate transform, never a replacement collision body.
+priv fn support_deck(pin:FootPin,boxes:[BoxBody]) -> (BoxBody,[f64;4]) fails { FootingError } {
+    if boxes.len()>BOX_LIMIT || pin.support==0 || !foot_heading(pin.forward) {
+        fail FootingError { why:"Use up to 16 supports, a positive ID and a unit XZ toe direction." }
+    }
+    let at=boxes.len()
+    for i in 0u64..boxes.len() {
+        if boxes[i].id!=pin.support { continue }
+        if at<boxes.len() { fail FootingError { why:"The support ID is duplicated." } }
+        at=i
+    }
+    if at==boxes.len() { fail FootingError { why:"Restore the missing support and retry the same tick." } }
+    let b=boxes[at]
+    body_check(b) catch { BodyError { why } => fail FootingError { why } }
+    let q=support_checked(b.rotation)?
+    let local=foot_unit(pin.forward[0],pin.forward[1])
+    let yaw=support_yaw(local[0],local[1])
+    let s=yaw[1]
+    let c=yaw[3]
+    let rotation=support_checked([q[0]*c-q[2]*s,q[1]*c+q[3]*s,q[2]*c+q[0]*s,q[3]*c-q[1]*s])?
+    let toe=support_axes(rotation)[2]
+    let dir=foot_unit(toe[0],toe[2])
+    let axes=support_axes(q)
+    let depth=0.5*b.size[1]
+    let target=plus3(plus3(plus3(b.center,axes[0],pin.local[0]),axes[1],depth),axes[2],pin.local[1])
+    b.rotation=support_yaw(dir[0]*local[1]-dir[1]*local[0],dir[1]*local[1]+dir[0]*local[0])
+    let flat=support_axes(b.rotation)
+    b.center=plus3(plus3(plus3(target,flat[0],-pin.local[0]),flat[1],-depth),flat[2],-pin.local[1])
+    (b,rotation)
+}
+
+priv fn support_turn(a:[f64;4],b:[f64;4],ratio:f64) -> [f64;4] {
+    let u=foot_ease((ratio-0.2)/0.6)
+    if u<=0.0 { return a }
+    if u>=1.0 { return b }
+    let dot=a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]
+    let blend=if dot<0.0 { -u } else { u }
+    let q=[0.0f64;4]
+    let length=0.0f64
+    for i in 0u64..4 {
+        q[i]=(1.0-u)*a[i]+blend*b[i]
+        length+=q[i]*q[i]
+    }
+    length=length.sqrt()
+    [q[0]/length,q[1]/length,q[2]/length,q[3]/length]
+}
+
+pub fn support_pose(f:SupportFoot) -> SupportPose {
+    let r=foot_record(f.foot)
+    let sole=foot_pose(f.foot)
+    let rotation=if r.duration==0 { f.landing }
+        else { support_turn(f.launch,f.landing,(r.tick-r.start).to_f64()/r.duration.to_f64()) }
+    let axes=support_axes(rotation)
+    sole.point[1]+=f.clearance
+    SupportPose { owner:sole.owner,point:sole.point,rotation,up:axes[1],forward:axes[2] }
+}
+
+/// Extra vertical swing correction in metres for a moving top face.
+pub fn support_clearance(f:SupportFoot) -> f64 { f.clearance }
+
+// A rotating launch deck can climb through the departing boot before
+// it has cleared the tread. Test the whole rectangular footprint against
+// each nearby deck in the deck's frame, conservatively including corners
+// that overhang a deck edge. Only the destination is required in flight.
+// Recompute from the supplied poses when resuming the same tick.
+priv fn support_clear(mut f:SupportFoot,boxes:[BoxBody]) fails { FootingError } {
+    f.clearance=0.0
+    let r=foot_record(f.foot)
+    if r.duration==0 || r.tick==r.start { return }
+    let p=support_pose(f)
+    let axes=support_axes(p.rotation)
+    let seen=false
+    for b in boxes {
+        if b.id!=r.launch.owner && b.id!=r.pin.support { continue }
+        if b.id==r.launch.owner {
+            if seen { fail FootingError { why:"Restore a unique launch support for this swing." } }
+            seen=true
+        }
+        body_check(b) catch { BodyError { why } => fail FootingError { why } }
+        let deck=support_axes(support_checked(b.rotation)?)
+        let delta=sub3(p.point,b.center)
+        let distance=[0.0f64;3]
+        let radius=[0.0f64;3]
+        for k in 0u64..3 {
+            distance[k]=bd(delta,deck[k])
+            radius[k]=r.pin.half[0]*bd(axes[0],deck[k]).abs()+r.pin.half[1]*bd(axes[2],deck[k]).abs()
+        }
+        if distance[0].abs()>radius[0]+b.size[0]*0.5 || distance[2].abs()>radius[2]+b.size[2]*0.5 { continue }
+        let required=(0.5*b.size[1]+radius[1]+0.00025-distance[1])/deck[1][1]
+        f.clearance=std.num.max(f.clearance,required)
+    }
+    if f.clearance>r.lift {
+        fail FootingError { why:"A support overtook the swing. Reduce its motion or increase foot lift and retry this tick." }
+    }
+}
+
+pub fn support_record(f:SupportFoot) -> SupportRecord {
+    SupportRecord { foot:foot_record(f.foot),launch:f.launch }
+}
+
+pub fn support_resume(r:SupportRecord,boxes:[BoxBody]) -> SupportFoot fails { FootingError } {
+    let (deck,landing)=support_deck(r.foot.pin,boxes)?
+    let foot=foot_resume(r.foot,[deck])?
+    if r.foot.duration==0 && r.launch!=SUPPORT_NEUTRAL {
+        fail FootingError { why:"A held sole must have no saved launch orientation." }
+    }
+    let launch=r.launch
+    let _=support_checked(launch)?
+    if r.foot.duration!=0 {
+        let toe=support_axes(launch)[2]
+        let dir=foot_unit(toe[0],toe[2])
+        let saved=r.foot.launch.forward
+        if (dir[0]-saved[0]).abs()>1e-8 || (dir[1]-saved[1]).abs()>1e-8 {
+            fail FootingError { why:"Restore the launch direction and rotation from the same contact." }
+        }
+    }
+    let f=SupportFoot { foot,launch,landing }
+    support_clear(mut f,boxes)?
+    f
+}
+
+pub fn support_place(id:u32,tick:u32,pin:FootPin,boxes:[BoxBody]) -> SupportFoot fails { FootingError } {
+    support_resume(SupportRecord { foot:FootRecord { id,tick,pin } },boxes)?
+}
+
+pub fn support_transfer(mut f:SupportFoot,pin:FootPin,ticks:u32,lift:f64,lateral:f64,boxes:[BoxBody]) fails { FootingError } {
+    let (deck,landing)=support_deck(pin,boxes)?
+    let from=support_pose(f)
+    foot_transfer_arc(mut f.foot,pin,ticks,lift,lateral,[deck])?
+    f.launch=from.rotation
+    f.landing=landing
+}
+
+pub fn support_step(mut f:SupportFoot,boxes:[BoxBody]) -> FootEvent fails { FootingError } {
+    let (deck,landing)=support_deck(foot_record(f.foot).pin,boxes)?
+    let next=f
+    let event=foot_step(mut next.foot,[deck])?
+    next.landing=landing
+    if event.landed!=0 { next.launch=SUPPORT_NEUTRAL }
+    support_clear(mut next,boxes)?
+    f=next
+    event
+}

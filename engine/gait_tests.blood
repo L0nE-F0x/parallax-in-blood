@@ -1,0 +1,58 @@
+namespace engine
+
+priv fn gait_test_floor() -> BoxBody {
+    BoxBody { id:81,kg:0.0,center:[64.0,2.0,-32.0],size:[16.0,0.5,10.0] }
+}
+
+test "gait fixed-tick stride locks alternating soles to the walking plane and settles after a turn" {
+    let g=gait_start(17,gait_test_floor(),[64.0,-32.0],[1.0,0.0])?
+    let rest=gait_pose(g)
+    assert rest.active==0 && rest.tick==0 && rest.feet[0].owner==81 && rest.feet[1].owner==81
+    let at=rest.position
+    let released=0u32
+    let landed=0u32
+    let last=0u32
+    for tick in 1u32..501 {
+        if tick<=130 { at[0]+=0.019 }
+        else if tick<=250 { at[1]+=0.014 }
+        let prev=gait_pose(g)
+        let event=gait_step(mut g,tick,at)?
+        let p=gait_pose(g)
+        assert p.tick==tick && p.id==17 && p.position==at
+        assert p.feet[0].owner!=0 || p.feet[1].owner!=0
+        for i in 0u64..2 {
+            assert p.legs[i].miss<1e-10 && p.feet[i].point[1]>=2.25
+            if p.feet[i].owner!=0 {
+                assert p.feet[i].point[1]==2.25 && p.feet[i].owner==81
+                if prev.feet[i].owner!=0 {
+                    assert prev.feet[i].point==p.feet[i].point
+                    assert prev.feet[i].forward==p.feet[i].forward
+                }
+            }
+        }
+        if event.released!=0 {
+            assert event.released==81 && event.id==p.active
+            if tick<230 { assert event.id!=last }
+            last=event.id
+            released+=1
+        }
+        if event.landed!=0 { assert event.landed==81 && event.id==last; landed+=1 }
+        if tick>375 { assert p.active==0 && event.id==0 }
+    }
+    assert released==landed && gait_pose(g).landings==landed && landed>=8
+}
+
+test "gait rejects bad floors, stale time, teleports and unsupported steps without changing a pose" {
+    let floor=gait_test_floor()
+    let start=[64.0f64,-32.0]
+    let g=gait_start(1,floor,start,[0.0,1.0])?
+    assert (try gait_start(0,floor,start,[0.0,1.0])) is .Err
+    assert (try gait_start(1,floor,start,[0.0;2])) is .Err
+    floor.kg=1.0
+    assert (try gait_start(1,floor,start,[0.0,1.0])) is .Err
+    for tick in [0u32,2,4294967295] { assert (try gait_step(mut g,tick,start)) is .Err }
+    assert (try gait_step(mut g,1,[64.1,-32.0])) is .Err
+    assert (try gait_step(mut g,1,[80.0,-32.0])) is .Err
+    assert gait_pose(g).tick==0 && gait_pose(g).position==start
+    assert gait_step(mut g,1,[64.01,-32.0])?.tick==1
+}

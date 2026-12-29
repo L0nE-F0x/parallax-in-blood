@@ -1,0 +1,62 @@
+namespace engine
+
+test "finite water tiles meet without double-counting aligned or coincident planes" {
+    let b=BoxBody { id:2,kg:60.0,center:[0.0,0.5,0.0] }
+    let q=box_cell_immersion(b,FloatCell { width:0.5 })?
+    assert (q.fraction-0.25).abs()<1e-12
+    let diff=sub3(q.centre,[0.25,0.5,0.25])
+    assert bd(diff,diff)<1e-24
+    let shallow=box_cell_immersion(b,FloatCell { x:-0.5,z:-0.5,width:0.5,bed:0.125,level:0.375 })?
+    assert (shallow.fraction-0.0625).abs()<1e-12
+    let delta=sub3(shallow.centre,[-0.25,0.25,-0.25])
+    assert bd(delta,delta)<1e-24
+    let dry=box_cell_immersion(b,FloatCell { level:0.0 })?
+    assert dry.fraction==0.0
+    let beside=box_cell_immersion(b,FloatCell { x:0.5 })?
+    assert beside.fraction==0.0
+    let above=box_cell_immersion(b,FloatCell { bed:1.0,level:1.5 })?
+    assert above.fraction==0.0
+    assert (try box_cell_immersion(b,FloatCell { width:0.0 })) is .Err
+    assert (try box_cell_immersion(b,FloatCell { level:-0.1 })) is .Err
+}
+
+test "clipped water columns recover a tilted solid's displacement and torque" {
+    let b=BoxBody { id:5,kg:42.0,size:[1.36,0.44,0.36],center:[3.125,0.81,2.67] }
+    for rot in [[0.0f64,0.0,0.0,1.0],[0.25,-0.5,0.25,0.7905694150420949],
+                [0.0,0.0,0.7071067811865475,0.7071067811865476],
+                [0.0,0.0,0.000000001,1.0],[0.0,0.0,0.25881904510252074,0.9659258262890683]] {
+        b.rotation=rot
+        for level in [0.2f64,0.55,0.8,0.81,0.94,1.11,2.0] {
+            let whole=box_float_load(b,WaterPlane { level })?
+            let v=0.0f64
+            let moment=[0.0f64;3]
+            let torque=[0.0f64;3]
+            for z in 0u64..8 {
+                for x in 0u64..8 {
+                    let c=FloatCell { width:0.25,x:2.0+x.to_f64()*0.25,z:1.7+z.to_f64()*0.25,level }
+                    let patch=box_cell_load(b,c,1)?
+                    v+=patch.immersion.displaced_m3
+                    moment=plus3(moment,patch.immersion.centre,patch.immersion.displaced_m3)
+                    torque=plus3(torque,patch.torque_nm,1.0)
+                }
+            }
+            let err=plus3(moment,whole.immersion.centre,-whole.immersion.displaced_m3)
+            let diff=sub3(torque,whole.torque_nm)
+            assert (v-whole.immersion.displaced_m3).abs()<1e-11
+            assert bd(err,err)<1e-20 && bd(diff,diff)<1e-15
+        }
+    }
+}
+
+test "finite current reaction respects shared column inertia" {
+    let b=BoxBody { id:2,kg:25.0,size:[0.5;3],center:[0.25,0.25,0.25] }
+    let c=FloatCell { width:0.5,level:0.5,current:[12.0,0.0],drag:120.0 }
+    let f=box_cell_load(b,c,1)?
+    let g=box_cell_load(b,c,5)?
+    assert (f.drag_n[0]-15000.0).abs()<1e-8
+    assert (g.drag_n[0]-9000.0).abs()<1e-8 && f.lift_n==g.lift_n
+    assert (try box_cell_load(b,c,0)) is .Err
+    assert (try box_cell_load(b,c,9)) is .Err
+    c.current[1]=2.0
+    assert (try box_cell_load(b,c,1)) is .Err
+}

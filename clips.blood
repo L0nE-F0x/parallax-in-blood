@@ -1,0 +1,343 @@
+namespace parallax
+
+// The sound files of a project over the built-in sounds, section 15 of
+// PLAY.md. This file only computes. The samples come from clips_host.blood, and
+// a clip whose samples are not here yet holds, so the game never waits for a
+// disk. One block is 256 frames, 10.7 ms. Every volume moves in a straight line
+// through a block, so no start of a pause, no end and no turn of the head clicks.
+pub const EFFECT:i32 = 0
+pub const VOICE:i32 = 1
+pub const MUSIC:i32 = 2
+priv const CLIP_BLOCK:u64 = 256
+priv const SHOTS:u64 = 16              // effects and voices at once
+pub const LOOPS:u64 = 8
+priv const DUCKED:f32 = 0.35
+
+// The part of a change that one block takes.
+@inline priv fn share(seconds:f32) -> f32 { 256.0/(RATE*seconds) }
+
+/// One line of `sounds` in parallax.json, and what is in memory of it: all of
+/// an effect, the first second of a voice or a piece of music.
+pub struct ClipFile {
+    pub id:i32 = 0
+    pub path:str = ""
+    pub kind:i32 = EFFECT
+    pub volume:f32 = 1.0
+    pub form:soundfile.Wav = soundfile.Wav {}
+    pub head:Vec<u8> = []
+    pub state:i32 = 0                  // 0 not read yet, 1 ready, -1 cannot be read
+}
+
+/// Samples behind the head. `from` counts frames from the first start, also
+/// when music has gone round.
+pub struct ClipPart {
+    pub from:u64
+    pub bytes:Vec<u8>
+}
+
+pub struct Clip {
+    file:u64
+    at:f64 = 0.0                       // frames of the file played, never back to 0
+    speed:f64 = 1.0
+    around:bool = false                // starts again at its end
+    pan:f32 = 0.0
+    near:f32 = 1.0
+    left:f32 = 0.0                     // volumes where the next block begins
+    right:f32 = 0.0
+    fade:f32 = 1.0
+    to:f32 = 1.0
+    by:f32 = 1.0                       // the way of `fade` in one block
+    begun:bool = false
+    object:i32 = 0                     // of a loop: 1 + index in State, 0 everywhere
+    ticket:u32 = 0                     // parts for another clip are dropped
+    asked:u64 = 0                      // frames requested, as in ClipPart.from
+    parts:Vec<ClipPart> = []
+}
+
+pub struct Clips {
+    pub files:Vec<ClipFile> = []
+    pub cues:[i32;22] = [-1i32;22]     // by event code: -1 built in, 0 silent, else an id
+    priv shots:Vec<Clip> = []
+    priv loops:Vec<Clip> = []
+    priv tracks:Vec<Clip> = []
+    priv want:i32 = 0                  // 0 the composed tune, -1 silence, else an id
+    priv set:bool = false
+    priv tune:f32 = 1.0
+    priv duck:f32 = 1.0
+    priv tickets:u32 = 0
+    priv sum:Vec<f32> = []
+    priv near_by:Vec<f32> = []         // the samples under one block of one clip
+    root:str = ""
+    asked:bool = false
+    waiting:u64 = 0                    // jobs whose answer has not come
+    pub wait:bool = false              // wait for them, for recorded games
+    first:u32 = 0                      // the ticket of the heads
+    told:bool = false                  // that a file is missing
+}
+
+priv fn clip_file(c:Clips,id:i32) -> Option<u64> {
+    for i in 0u64..c.files.len() { if c.files[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn wide(f:ClipFile) -> u64 { f.form.channels.to_u64()*2 }
+
+// Frames from the start that need no reading.
+priv fn head_frames(f:ClipFile) -> u64 { if f.state==1 { f.head.len()/wide(f) } else { 0 } }
+
+priv fn whole_file(f:ClipFile) -> bool { f.state==1 && head_frames(f)==f.form.frames }
+
+// The first frame that is not here.
+priv fn clip_known(f:ClipFile,p:Clip) -> u64 {
+    if whole_file(f) { return if p.around { 18446744073709551615u64 } else { f.form.frames } }
+    if p.parts.is_empty() { return head_frames(f) }
+    let last=p.parts.len()-1
+    p.parts[last].from+p.parts[last].bytes.len()/wide(f)
+}
+
+// `n` frames from `from` on, as they lie in the file. Nothing is before the
+// start and behind the end.
+priv fn clip_frames(f:ClipFile,p:Clip,from:i64,n:u64,mut out:Vec<f32>) {
+    out.clear()
+    let w=wide(f)
+    let k=0u64
+    while k<n {
+        let frame=from+k.to_i64()
+        if frame<0 || (!p.around && frame>=f.form.frames.to_i64()) {
+            for _ in 0u64..w/2 { out.push(0.0f32) }
+            k+=1
+            continue
+        }
+        let at=frame.to_u64()
+        let head=head_frames(f)
+        let run=0u64
+        if at<head || whole_file(f) {
+            let a=at%f.form.frames
+            run=std.num.min(n-k,head-a)
+            soundfile.wav_samples(f.head[a*w..(a+run)*w],mut out)
+        } else {
+            for i in 0u64..p.parts.len() {
+                let a=p.parts[i].from
+                let b=a+p.parts[i].bytes.len()/w
+                if at<a || at>=b { continue }
+                run=std.num.min(n-k,b-at)
+                soundfile.wav_samples(p.parts[i].bytes[(at-a)*w..(at-a+run)*w],mut out)
+                break
+            }
+        }
+        if run==0 { for _ in 0u64..w/2 { out.push(0.0f32) }; run=1 }
+        k+=run
+    }
+}
+
+// A smooth curve through four neighbours. A file at our own rate comes out
+// exactly as it is.
+@inline priv fn curve(a:f32,b:f32,c:f32,d:f32,t:f32) -> f32 {
+    b+0.5*t*(c-a+t*(2.0*a-5.0*b+4.0*c-d+t*(3.0*(b-c)+d-a)))
+}
+
+// Add one block. A clip that has to hold, or whose samples end too soon, goes
+// down to silence in one block and stays where it is.
+priv fn clip_add(f:ClipFile,mut p:Clip,level:f32,hold:bool,mut near_by:Vec<f32>,mut sum:Vec<f32>) {
+    if f.state!=1 { return }
+    let step=f.form.rate.to_f64()/RATE.to_f64()*p.speed
+    let end=f.form.frames
+    let need=(p.at+step*(2*CLIP_BLOCK).to_f64()).ceil().to_u64()+3
+    let known=clip_known(f,p)
+    let run=!hold && (known>=need || (!p.around && known==end))
+    if !run && p.left==0.0 && p.right==0.0 { return }
+    if run {
+        p.fade=if p.fade<p.to { std.num.min(p.to,p.fade+p.by) } else { std.num.max(p.to,p.fade-p.by) }
+    }
+    let gain=if run { level*f.volume*soundfile.CLIP_LEVEL*p.near*p.fade } else { 0.0f32 }
+    let left=gain*(1.0-p.pan)
+    let right=gain*(1.0+p.pan)
+    // The attack of a sound belongs to the file.
+    if !p.begun { p.begun=true; p.left=left; p.right=right }
+    let first=p.at.floor().to_i64()-1
+    let count=(p.at+step*CLIP_BLOCK.to_f64()).ceil().to_i64()-first+3
+    clip_frames(f,p,first,count.to_u64(),mut near_by)
+    let both=f.form.channels==2
+    let dl=(left-p.left)/CLIP_BLOCK.to_f32()
+    let dr=(right-p.right)/CLIP_BLOCK.to_f32()
+    for i in 0u64..CLIP_BLOCK {
+        let x=p.at+step*i.to_f64()
+        let whole=x.floor()
+        let t=(x-whole).to_f32()
+        let k=(whole.to_i64()-first).to_u64()
+        let gl=p.left+dl*(i+1).to_f32()
+        let gr=p.right+dr*(i+1).to_f32()
+        if both {
+            sum[2*i]+=gl*curve(near_by[2*k-2],near_by[2*k],near_by[2*k+2],near_by[2*k+4],t)
+            sum[2*i+1]+=gr*curve(near_by[2*k-1],near_by[2*k+1],near_by[2*k+3],near_by[2*k+5],t)
+        } else {
+            let v=curve(near_by[k-1],near_by[k],near_by[k+1],near_by[k+2],t)
+            sum[2*i]+=gl*v
+            sum[2*i+1]+=gr*v
+        }
+    }
+    p.at+=step*CLIP_BLOCK.to_f64()
+    p.left=left
+    p.right=right
+    while !p.parts.is_empty() && p.parts[0].from+p.parts[0].bytes.len()/wide(f)+4<p.at.to_u64() { let _=p.parts.remove(0) ?? break }
+}
+
+priv fn clip_over(f:ClipFile,p:Clip) -> bool {
+    if f.state<0 { return true }
+    if p.to==0.0 && (!p.begun || (p.left==0.0 && p.right==0.0)) { return true }
+    f.state==1 && !p.around && p.at>=f.form.frames.to_f64()
+}
+
+priv fn clips_sweep(files:Vec<ClipFile>,mut list:Vec<Clip>) {
+    let i=0u64
+    while i<list.len() {
+        if clip_over(files[list[i].file],list[i]) { let _=list.remove(i) ?? break } else { i+=1 }
+    }
+}
+
+priv fn clip_end(mut p:Clip,seconds:f32) {
+    if p.to==0.0 { return }
+    p.to=0.0
+    p.by=std.num.min(1.0f32,share(seconds))
+}
+
+priv fn next_ticket(mut c:Clips) -> u32 {
+    c.tickets+=1
+    c.tickets
+}
+
+/// Start an effect or a voice. False when it cannot sound: it is unknown,
+/// music, broken, or an effect that is not here yet. A voice starts late instead.
+pub fn clip_start(mut c:Clips,id:i32,pan:f32,near:f32,speed:f64) -> bool {
+    let i=clip_file(c,id) ?? return false
+    let kind=c.files[i].kind
+    if kind==MUSIC || c.files[i].state<0 || (kind==EFFECT && !whole_file(c.files[i])) { return false }
+    let playing=0u64
+    for k in 0u64..c.shots.len() {
+        if kind==VOICE && c.files[c.shots[k].file].kind==VOICE { clip_end(mut c.shots[k],0.1) }
+        if c.shots[k].to>0.0 { playing+=1 }
+    }
+    if playing>=SHOTS {
+        // The oldest effect goes. The one voice stays.
+        for k in 0u64..c.shots.len() {
+            if c.shots[k].to>0.0 && c.files[c.shots[k].file].kind==EFFECT { clip_end(mut c.shots[k],0.01); break }
+        }
+    }
+    let ticket=next_ticket(mut c)
+    c.shots.push(Clip { file:i,pan,near,speed,ticket })
+    true
+}
+
+/// End an effect or a voice that still runs. 0 ends all.
+pub fn clip_stop(mut c:Clips,id:i32) {
+    for k in 0u64..c.shots.len() { if id==0 || c.files[c.shots[k].file].id==id { clip_end(mut c.shots[k],0.01) } }
+}
+
+/// The sound for an event code of PLAY.md, or false for the built-in one. As
+/// there, only left and right follow the place, and a streak raises a pickup.
+pub fn clip_cue(mut c:Clips,code:i32,pan:f32,streak:i32) -> bool {
+    let id=if code>=0 && code<22 { c.cues[code.to_u64()] } else { -1i32 }
+    if id<0 { return false }
+    if id==0 { return true }
+    let up=if code==2 { (2.0f64).pow(std.num.clamp(streak-1,0i32,12i32).to_f64()/12.0) } else { 1.0 }
+    clip_start(mut c,id,pan,1.0,up)
+}
+
+/// The music that should play. The first one starts at once, later ones cross.
+pub fn clips_music(mut c:Clips,want:i32) {
+    if c.set && c.want==want { return }
+    c.want=want
+    if !c.set { c.tune=if want==0 { 1.0f32 } else { 0.0f32 } }
+    let there=false
+    let mine=clip_file(c,want)
+    for k in 0u64..c.tracks.len() {
+        let same=mine==.Some(c.tracks[k].file)
+        c.tracks[k].to=if same { 1.0f32 } else { 0.0f32 }
+        there=there || same
+    }
+    if mine is .Some(i) {
+        if !there && c.files[i].kind==MUSIC && c.files[i].state>=0 {
+            let ticket=next_ticket(mut c)
+            c.tracks.push(Clip { file:i,around:true,fade:if c.set { 0.0f32 } else { 1.0f32 },by:share(1.5),ticket })
+        }
+    }
+    c.set=true
+}
+
+/// The loops that should play, as (sound, 1 + index of the object). What is
+/// missing here ends, what is new starts, the rest goes on.
+pub fn clips_loops(mut c:Clips,want:[(i32,i32)]) {
+    for k in 0u64..c.loops.len() {
+        let keep=false
+        for w in want { keep=keep || (c.files[c.loops[k].file].id==w.0 && c.loops[k].object==w.1) }
+        if !keep { clip_end(mut c.loops[k],0.01) }
+    }
+    for w in want {
+        if w.0<=0 { continue }
+        let i=clip_file(c,w.0) ?? continue
+        if c.files[i].kind!=EFFECT || !whole_file(c.files[i]) { continue }
+        let there=false
+        for k in 0u64..c.loops.len() { there=there || (c.loops[k].file==i && c.loops[k].object==w.1 && c.loops[k].to>0.0) }
+        if there { continue }
+        let ticket=next_ticket(mut c)
+        c.loops.push(Clip { file:i,around:true,object:w.1,near:if w.1>0 { 0.0f32 } else { 1.0f32 },ticket })
+    }
+}
+
+/// Move the loops of one object. Call it before the first block of a new loop.
+pub fn clips_place(mut c:Clips,object:i32,pan:f32,near:f32) {
+    for k in 0u64..c.loops.len() { if c.loops[k].object==object { c.loops[k].pan=pan; c.loops[k].near=near } }
+}
+
+/// Full volume up to 4 m, silence from 40 m.
+pub fn clip_near(metres:f64) -> f32 {
+    let v=std.num.max(0.0,1.0-std.num.max(0.0,metres-4.0)/36.0)
+    (v*v).to_f32()
+}
+
+/// A new run. Music goes on.
+pub fn clips_quiet(mut c:Clips) {
+    clip_stop(mut c,0)
+    for k in 0u64..c.loops.len() { clip_end(mut c.loops[k],0.01) }
+}
+
+/// How loud the composed tune is beside the files: exactly 1 without any.
+pub fn clips_tune(c:Clips) -> f32 { c.tune*c.duck }
+
+/// Add one block of stereo to `output`. `level` is the step of the music: title, game or
+/// menu. `hold` stops effects, voices and loops where they are.
+pub fn clips_mix(mut c:Clips,level:f32,hold:bool,audible:bool,mut output:[f32]) {
+    if output.len()!=2*CLIP_BLOCK { return }
+    if c.sum.is_empty() { c.sum=Vec.filled(2*CLIP_BLOCK,0.0f32) }
+    for i in 0u64..2*CLIP_BLOCK { c.sum[i]=0.0f32 }
+    let voice=false
+    for p in c.shots { voice=voice || (p.begun && p.to>0.0 && c.files[p.file].kind==VOICE) }
+    if !hold {
+        c.duck=if voice { std.num.max(DUCKED,c.duck-(1.0-DUCKED)*share(0.3)) } else { std.num.min(1.0f32,c.duck+(1.0-DUCKED)*share(0.8)) }
+    }
+    let on=if audible { 1.0f32 } else { 0.0f32 }
+    for k in 0u64..c.shots.len() { clip_add(c.files[c.shots[k].file],mut c.shots[k],on,hold,mut c.near_by,mut c.sum) }
+    for k in 0u64..c.loops.len() { clip_add(c.files[c.loops[k].file],mut c.loops[k],on*c.duck,hold,mut c.near_by,mut c.sum) }
+    // The old music goes only when the new one is here.
+    let here=true
+    for p in c.tracks { if p.to>0.0 && !p.begun && c.files[p.file].state>=0 { here=false } }
+    for k in 0u64..c.tracks.len() {
+        let old=c.tracks[k].to==0.0
+        if old && !here { c.tracks[k].to=1.0; c.tracks[k].by=0.0 }
+        clip_add(c.files[c.tracks[k].file],mut c.tracks[k],on*level*c.duck,false,mut c.near_by,mut c.sum)
+        if old { c.tracks[k].to=0.0 }
+        c.tracks[k].by=share(1.5)
+    }
+    let tune=if c.want==0 { 1.0f32 } else if here { 0.0f32 } else { c.tune }
+    c.tune=if c.tune<tune { std.num.min(tune,c.tune+share(1.5)) } else { std.num.max(tune,c.tune-share(1.5)) }
+    if c.files.is_empty() { return }
+    clips_sweep(c.files,mut c.shots)
+    clips_sweep(c.files,mut c.loops)
+    clips_sweep(c.files,mut c.tracks)
+    // Untouched up to half of full scale, then ever flatter.
+    for i in 0u64..2*CLIP_BLOCK {
+        let v=c.sum[i]
+        let over=v.abs()-0.5
+        output[i]+=if over<=0.0 { v } else { if v<0.0 { -0.5-over/(1.0+2.0*over) } else { 0.5+over/(1.0+2.0*over) } }
+    }
+}

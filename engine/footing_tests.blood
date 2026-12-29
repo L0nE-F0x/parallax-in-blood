@@ -1,0 +1,107 @@
+namespace engine
+
+priv fn ferry_pair() -> [BoxBody;2] {
+    [BoxBody { id:11,center:[0.0,-0.25,0.0],size:[2.0,0.5,2.0] },
+     BoxBody { id:21,center:[1.0,0.0,3.0],size:[2.0,0.5,2.0] }]
+}
+
+test "foot follows translation and deck yaw then transfers to a moving independent support" {
+    let boxes=ferry_pair()
+    let pin=FootPin { support:11,local:[0.25,0.5] }
+    let foot=foot_place(1,10,pin,boxes)?
+    assert foot_pose(foot).point==[0.25,0.0,0.5]
+    boxes[0].center[0]=1.0
+    boxes[0].rotation=[0.0,0.7071067811865475,0.0,0.7071067811865475]
+    let _=foot_step(mut foot,boxes)?
+    let here=foot_pose(foot)
+    assert here.owner==11 && (here.point[0]-1.5).abs()<1e-10 && (here.point[2]+0.25).abs()<1e-10
+    assert (here.forward[0]-1.0).abs()<1e-10 && here.forward[1].abs()<1e-10
+    let dest=FootPin { support:21,local:[-0.125,0.125] }
+    foot_transfer(mut foot,dest,24,0.075,boxes)?
+    assert foot_pose(foot).owner==11 && foot_record(foot).tick==11
+    assert (try foot_transfer(mut foot,dest,24,0.075,boxes)) is .Err
+    for tick in 1u32..25 {
+        let state=foot_record(foot)
+        let backup=foot_resume(state,[boxes[1],boxes[0]])?
+        boxes[1].center[0]+=0.01
+        let step=foot_step(mut foot,boxes[1..2])?
+        let again=foot_step(mut backup,[boxes[1],boxes[0]])?
+        assert step.tick==11+tick && step.id==1 && step.tick==again.tick
+        assert step.released==(if tick==1 {11} else {0}) && step.landed==(if tick==24 {21} else {0})
+        let pose=foot_pose(foot)
+        assert pose.point==foot_pose(backup).point && pose.forward==foot_pose(backup).forward
+        if tick<24 { assert pose.owner==0 }
+        if tick==12 { assert (pose.point[1]-0.325).abs()<1e-10 }
+    }
+    assert foot_pose(foot).owner==21 && foot_record(foot).duration==0
+    assert (foot_pose(foot).point[0]-1.115).abs()<1e-10
+    assert foot_step(mut foot,boxes)?.landed==0
+}
+
+test "foot missing support can retry and incomplete records never alter a contact" {
+    let b=ferry_pair()
+    let origin=FootPin { support:11 }
+    let dest=FootPin { support:21,forward:[0.0,-1.0] }
+    let f=foot_place(7,0,origin,b)?
+    assert (try foot_step(mut f,b[1..2])) is .Err && foot_record(f).tick==0
+    assert (try foot_step(mut f,[b[0],b[0]])) is .Err && foot_record(f).tick==0
+    assert (try foot_transfer(mut f,dest,3,0.2,b)) is .Err
+    assert (try foot_transfer(mut f,dest,1201,0.2,b)) is .Err
+    assert (try foot_transfer(mut f,dest,24,0.0,b)) is .Err
+    let bad=dest
+    bad.local[0]=0.98
+    assert (try foot_transfer(mut f,bad,24,0.2,b)) is .Err
+    assert foot_pose(f).owner==11 && foot_record(f).pin.support==11
+    foot_transfer(mut f,dest,4,0.15,b)?
+    let _=foot_step(mut f,b)?
+    let old=foot_pose(f)
+    assert (try foot_step(mut f,b[0..1])) is .Err && foot_record(f).tick==1 && foot_pose(f).point==old.point
+    let record=foot_record(f)
+    record.start=2
+    assert (try foot_resume(record,b)) is .Err
+    record.start=0
+    record.launch.point[0]=std.f64.from_bits(0x7ff8000000000000)
+    assert (try foot_resume(record,b)) is .Err
+    let _=foot_step(mut f,b)?
+    assert (foot_pose(f).forward[0]-1.0).abs()<1e-10
+    b[1].rotation=[1.0,0.0,0.0,0.0]
+    assert (try foot_step(mut f,b)) is .Err && foot_record(f).tick==2
+    let t=foot_place(1,4294967295,origin,b)?
+    assert (try foot_step(mut t,b)) is .Err
+    assert (try foot_transfer(mut t,origin,4,0.1,b)) is .Err
+}
+
+test "foot leg maintains segment lengths and reports the unreachable residual" {
+    let pose=SolePose { point:[0.0,0.0,0.0],owner:11 }
+    let hip=[0.0f64,0.8,0.0]
+    let pole=[0.0f64,0.5,1.0]
+    let leg=foot_leg(hip,pole,pose,0.42,0.41,0.08)?
+    let upper=sub3(leg.hip,leg.knee)
+    let lower=sub3(leg.ankle,leg.knee)
+    assert (bd(upper,upper)-0.42*0.42).abs()<1e-12 && (bd(lower,lower)-0.41*0.41).abs()<1e-12
+    assert leg.knee[2]>0.0 && leg.miss==0.0
+    let short=foot_leg(hip,pole,pose,0.2,0.25,0.08)?
+    assert (short.miss-0.27).abs()<1e-12 && (short.ankle[1]-0.35).abs()<1e-12
+    let folded=foot_leg(hip,pole,pose,1.2,0.25,0.08)?
+    assert (folded.miss-0.23).abs()<1e-12
+    assert (try foot_leg(hip,hip,pose,0.4,0.4,0.08)) is .Err
+    assert (try foot_leg(hip,pole,pose,0.4,0.4,0.8)) is .Err
+}
+
+test "foot swing can clear an adjacent boot and hold the live destination without a speed jump" {
+    let boxes=ferry_pair()
+    let f=foot_place(9,0,FootPin { support:11 },boxes)?
+    let target=FootPin { support:11,local:[0.0,0.5] }
+    assert (try foot_transfer_arc(mut f,target,30,0.1,2.1,boxes)) is .Err
+    assert foot_record(f).duration==0
+    foot_transfer_arc(mut f,target,30,0.1,-0.16,boxes)?
+    for t in 1u32..31 {
+        let _=foot_step(mut f,boxes)?
+        let p=foot_pose(f)
+        if t==15 {
+            assert (p.point[0]+0.16).abs()<1e-10 && (p.point[1]-0.1).abs()<1e-10 && (p.point[2]-0.25).abs()<1e-10
+        }
+        if t==29 { assert p.point[0]==0.0 && p.point[1]<0.002 && p.point[2]==0.5 }
+    }
+    assert foot_pose(f).point==[0.0,0.0,0.5] && foot_pose(f).owner==11
+}

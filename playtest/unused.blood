@@ -1,0 +1,91 @@
+namespace playtest
+
+// Which doors, keys, switches and platforms did a winning run get by without?
+// A gate one can walk around looks fine in every other number of a report.
+
+/// Placements with a job in the level. A platform has one when it moves or
+/// when a rule or zone acts on it. The others are ground.
+priv fn has_job(s:play.State,i:u64) -> bool {
+    let role=s.role[i]
+    if i>=s.base.to_u64() || play.has(s.flags[i],play.TEMPLATE) { return false }
+    if role==play.DOOR { return true }
+    if (role==play.KEY || role==play.SWITCH) && (s.link[i]>0 || (s.value[i]>0 && needs(s,play.WIN_SCORE))) { return true }
+    if role==play.PLATFORM && moving(s,i) { return true }
+    for k in 0u64..s.base.to_u64() { if role==play.PLATFORM && s.role[k]==play.ZONE && s.link[k]==i.to_i32()+1 { return true } }
+    for n in 0u64..s.rule_count.to_u64() {
+        if role==play.PLATFORM { if s.rules[n*7+4]==i.to_i32()+1 && s.rules[n*7+3]!=13 { return true } }
+        else if tells_of(s,n,i) { return true }
+    }
+    false
+}
+
+/// Does rule n wait for something that happens to thing i, a key or switch or door?
+priv fn tells_of(s:play.State,n:u64,i:u64) -> bool {
+    let event=if s.role[i]==play.KEY { 2i32 } else if s.role[i]==play.DOOR { 3i32 } else { 4i32 }
+    s.rules[n*7]==event && (s.rules[n*7+1]==i.to_i32()+1 || s.rules[n*7+1]==0)
+}
+
+/// Is the player going through this open door or standing on this platform now?
+priv fn using(s:play.State,i:u64) -> bool {
+    let me=s.player.to_u64()
+    if s.role[i]==play.PLATFORM { return s.grounded==1 && s.support.to_u64()==i+1 }
+    if s.role[i]!=play.DOOR || !play.here(s,i) || play.solid(s,i) { return false }
+    let p=s.objects[me]
+    // An open door has sunk into the floor. What counts is where it stood.
+    p.y<s.home_y[i]+s.tall[i] && s.home_y[i]<p.y+s.tall[me] && play.within_reach(s,i,p.x,p.z,s.reach[me]*0.5)
+}
+
+/// Did this rule fire, and was what it did of any use?
+priv fn paid_off(r:Run,n:u64) -> bool {
+    if r.s.seen[n]==0 { return false }
+    let object=r.s.rules[n*7+4]
+    match r.s.rules[n*7+3] {
+        1 => object>0 && r.used[(object-1).to_u64()]
+        3 | 4 | 11 => object==0 || r.s.role[(object-1).to_u64()]!=play.PLATFORM || r.used[(object-1).to_u64()]
+        5 => false    // a message helps nobody through
+        _ => true
+    }
+}
+
+/// Everything with a job that the player got by without in this run. A key
+/// counts as used when its door or its rule was, not when it was picked up.
+priv fn unused_in(r:Run) -> [bool;128] {
+    let out=[false;128]
+    let s=r.s
+    for i in 0u64..s.base.to_u64() {
+        if !has_job(s,i) { continue }
+        let used=r.used[i]
+        if s.role[i]!=play.PLATFORM && s.times[i]>0 {
+            if s.link[i]>0 && r.used[(s.link[i]-1).to_u64()] { used=true }
+            if s.role[i]==play.KEY && s.value[i]>0 && needs(s,play.WIN_SCORE) { used=true }
+            for n in 0u64..s.rule_count.to_u64() { if tells_of(s,n,i) && paid_off(r,n) { used=true } }
+        }
+        out[i]=!used
+    }
+    out
+}
+
+/// What no winning run of a report used. Nothing while no run won.
+priv struct Idle { wins:u32 = 0, list:[bool;128] = [false;128] }
+
+priv fn note_run(mut idle:Idle,r:Run) {
+    if r.s.status!=play.WON { return }
+    let now=unused_in(r)
+    for i in 0u64..128 { idle.list[i]=now[i] && (idle.wins==0 || idle.list[i]) }
+    idle.wins+=1
+}
+
+priv fn idle_json(idle:Idle,s:play.State) -> str {
+    ",\"unused\":${ids_json([s.objects[i].id.to_i32() for i in 0u64..s.base.to_u64() if idle.list[i]])}"
+}
+
+/// One sentence about all of them, or .None.
+priv fn idle_warning(idle:Idle,s:play.State) -> Option<str> {
+    let names:Vec<str> = []
+    for i in 0u64..s.base.to_u64() { if idle.list[i] { names.push("${play.ROLES[s.role[i].to_u64()]} ${s.objects[i].id}") } }
+    if names.is_empty() { return .None }
+    let n=names.len()
+    let all=if n==1 { names[0].clone() } else { "${std.text.join([names[k].clone() for k in 0u64..n-1],", ")} or ${names[n-1]}" }
+    let runs=if idle.wins==1 { "The one winning run did not use" } else { "None of the ${idle.wins} winning runs used" }
+    .Some(warning("unused","$runs $all: close the way around ${if n==1 { "it" } else { "them" }}, or take ${if n==1 { "it" } else { "them" }} out."))
+}

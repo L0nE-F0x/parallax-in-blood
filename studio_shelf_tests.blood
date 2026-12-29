@@ -1,0 +1,138 @@
+namespace parallax
+
+test "Shelf fits every model, scrolls without gaps and reaches every action" {
+    assert std.mem.size_of<Shelf>()==60 && std.mem.size_of<ShelfTile>()==32
+    for width in [1280.0f32,1600.0f32,2560.0f32] {
+        for height in [760.0f32,900.0f32,1440.0f32] {
+            for tray in [188i32,199i32,362i32] {
+                let d=Docks { preferred:[420,438,tray] }
+                dock_layout(mut d,width,height,0,0)
+                for n in 0i32..MAX_SLOTS+1 {
+                    let s=Shelf {}
+                    shelf_layout(mut s,d,n,-1,0,0,0,1,1,0)
+                    assert s.total==std.num.min(MAX_SLOTS,n+1) && s.fit>0
+                    let t=ShelfTile {}
+                    let action=shelf_nav(mut s,0,1)
+                    for slot in 0i32..s.total {
+                        if slot>0 { action=shelf_nav(mut s,action,3) }
+                        assert slot>=s.first && slot<s.first+s.fit
+                        assert s.first%s.step==0 && s.first<=s.last
+                        shelf_tile(s,slot,mut t)
+                        assert t.x>=14.0 && t.x+s.width<=s.right+0.01
+                        assert t.y>=s.top && t.y+s.row_height<=height-39.99
+                        if slot<n { assert action==500+slot && t.menu==3360+slot && t.add==action }
+                        else { assert action==3030+n && t.menu==0 && t.add==0 }
+                    }
+                    assert s.first==s.last
+                    let first=shelf_nav(mut s,action,6)
+                    assert s.first==0 && first!=0
+                    for page in [0i32,1i32] {
+                        for k in 0i32..s.total {
+                            let before=s.first
+                            shelf_scroll(mut s,1,page)
+                            assert before<=s.first && s.first<=before+s.fit && s.first<=s.last
+                        }
+                        assert s.first==s.last
+                        for k in 0i32..s.total { shelf_scroll(mut s,-1,page) }
+                        assert s.first==0
+                    }
+                    shelf_tile(s,s.total,mut t)
+                    assert t.slot== -1 && t.menu==0 && t.file==0
+                }
+            }
+        }
+    }
+}
+
+test "Shelf follows selection, import and resize but respects deliberate paging" {
+    let d=Docks { preferred:[232,290,362] }
+    let s=Shelf {}
+    dock_layout(mut d,1920.0,1080.0,0,0)
+    shelf_layout(mut s,d,23,20,3,1,0,1,1,0)
+    assert s.first>0 && s.step==s.columns
+    shelf_scroll(mut s,-1,1)
+    let saved=s.first
+    shelf_layout(mut s,d,23,20,3,1,0,1,1,0)
+    assert s.first==saved
+    dock_layout(mut d,1280.0,760.0,0,0)
+    shelf_layout(mut s,d,23,20,3,1,0,1,1,0)
+    assert s.first<=20 && s.first+s.fit>20
+    shelf_layout(mut s,d,23,0,3,1,0,1,1,0)
+    assert s.first==0
+    shelf_layout(mut s,d,24,0,3,1,0,1,1,0)
+    assert s.first==s.last && s.last>0 && s.total==24
+    assert shelf_nav(mut s,0,1)==500 && s.first==0
+    assert shelf_nav(mut s,500,9)==500+s.fit
+    assert shelf_nav(mut s,500+s.fit,8)==500
+    assert shelf_nav(mut s,500,5)==500+s.columns
+    assert shelf_nav(mut s,500+s.columns,4)==500
+    assert shelf_nav(mut s,500,7)==523 && s.first==s.last
+    assert shelf_nav(mut s,523,10)==3383
+}
+
+test "Shelf permissions keep assignment local and replacement project wide" {
+    let d=Docks {}
+    dock_layout(mut d,1280.0,760.0,0,0)
+    let s=Shelf {}
+    let t=ShelfTile {}
+    shelf_layout(mut s,d,2,0,3,1,0,1,1,0)
+    shelf_tile(s,1,mut t)
+    assert t.add==501 && t.menu==3361 && t.assign==3001 && t.file==3031
+    shelf_tile(s,0,mut t)
+    assert t.active==1 && t.assign==0 && t.file==3030
+    shelf_layout(mut s,d,2,0,3,1,1,1,1,0)
+    shelf_tile(s,1,mut t)
+    assert t.assign==0 && t.add!=0
+    shelf_layout(mut s,d,2,0,3,2,0,1,1,1)
+    shelf_tile(s,1,mut t)
+    assert t.assign==0 && t.file==0 && t.add!=0
+    shelf_layout(mut s,d,2,0,128,1,0,1,0,0)
+    shelf_tile(s,1,mut t)
+    assert t.assign!=0 && t.file==0 && t.add==0 && t.menu!=0
+    assert shelf_nav(mut s,0,1)==3360 && shelf_nav(mut s,3360,7)==3361
+    shelf_layout(mut s,d,2,0,3,1,0,0,1,0)
+    shelf_tile(s,1,mut t)
+    assert t.add==0 && t.file==0 && t.assign==0 && t.menu==0
+    assert shelf_nav(mut s,0,1)==0
+    shelf_layout(mut s,d,25,0,3,1,0,1,1,0)
+    assert s.fit==0 && s.total==0
+}
+
+test "Shelf labels preserve original names and disambiguate only conflicting imports" {
+    let names=[0u8;1536]
+    let out=[0u8;1536]
+    let i=0u64
+    for name in ["red_steps_abcd0123abcd1111.glb","red-steps_abcd0123abcd2222.glb",
+                 "red_steps_eeee0123abcd2222.glb","spire-174512345678901.glb","wall_2024.glb","stone.GLB"] {
+        for k in 0u64..name.len() { names[i+k]=name.byte(k) }
+        i+=256
+    }
+    shelf_titles(names,mut out,7)
+    assert out[0]==0
+    shelf_titles(names,mut out,6)
+    assert widget_text(out[0..256])=="Red steps 1111"
+    assert widget_text(out[256..512])=="Red steps abcd0123abcd2222"
+    assert widget_text(out[512..768])=="Red steps eeee0123abcd2222"
+    assert widget_text(out[768..1024])=="Spire"
+    assert widget_text(out[1024..1280])=="Wall 2024"
+    assert widget_text(out[1280..1536])=="Stone"
+    assert widget_text(names[0..256])=="red_steps_abcd0123abcd1111.glb"
+    shelf_titles(names,mut out,1)
+    assert widget_text(out[0..256])=="Red steps"
+}
+
+test "Replacement preview reports the active level and refuses a stale confirmation" {
+    let d=Docks { width:1280.0,height:760.0 }
+    let p=Painting {}
+    shelf_confirm(d,1,2,[1,1,0],b"Rowboat",b"Spire.gltf",0,mut p)
+    assert p.count==10 && widget_text(p.list[3].text)=="Rowboat" && widget_text(p.list[5].text)=="Spire.gltf"
+    assert widget_text(p.list[6].text)=="2 objects in this level. All levels will use the new file."
+    assert p.list[8].action==232 && p.list[9].action==233 && p.list[9].kind==PRIMARY
+    assert widget_text(p.list[9].text)=="Replace   Enter"
+    shelf_confirm(d,1,2,[1,0],b"Rowboat",b"Spire.gltf",1,mut p)
+    assert widget_text(p.list[6].text).starts_with("1 object in this level.") && p.list[9].action==0
+    shelf_confirm(d,2,2,[1,0],b"",b"Spire.gltf",0,mut p)
+    assert widget_text(p.list[3].text)=="Empty slot" && widget_text(p.list[9].text)=="Add model   Enter"
+    shelf_confirm(d,24,24,[],b"",b"Spire.gltf",0,mut p)
+    assert p.count==0
+}

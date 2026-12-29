@@ -1,0 +1,273 @@
+namespace engine
+
+// One validated floor owns each active actor. Only WalkTransit can transfer ownership.
+// Local XZ distances stay horizontal so existing planar layouts, preferred
+// speeds, steering and gate choices produce the same bits at any grade.
+@derive(Copy)
+@repr(C)
+pub struct WalkDeck {
+    pub id:u32 = 0
+    pub space:CrowdSpace = CrowdSpace { half_x:8.0,half_z:4.0 }
+    pub origin:[f64;3] = [0.0;3]   // world centre at the top of the crest
+    pub along_z:bool = false
+    pub crest:f64 = 0.0           // half-length of the level section
+    pub grade:f64 = 0.0           // drop / horizontal run on either side
+    pub thickness:f64 = 0.25      // vertical
+    pub height:f64 = 1.85         // required upright walker headroom
+}
+
+@derive(Copy)
+@repr(C)
+pub struct WalkPoint {
+    pub deck:u32
+    pub position:[f64;3]
+    pub normal:[f64;3]
+}
+
+@derive(Copy)
+pub struct WalkAgent {
+    pub agent:CrowdAgent
+    pub ground:WalkPoint
+    pub velocity:[f64;3]
+}
+
+@derive(Copy)
+pub struct WalkClearance {
+    pub upper:u32 = 0    // zero if the XZ footprints are disjoint
+    pub lower:u32 = 0
+    pub metres:f64 = 0.0
+    pub spare:f64 = 0.0
+}
+
+@repr(C)
+pub struct Walkways {
+    priv decks:[WalkDeck;4] = [WalkDeck {};4]
+    priv floors:[Crowd;4]
+    priv count:u64 = 0
+    priv tick:u32 = 0
+}
+
+priv fn walk_blank() -> Crowd {
+    Crowd { space:CrowdSpace { half_x:1.0,half_z:1.0 } }
+}
+
+pub fn walkways() -> Walkways {
+    Walkways { floors:[walk_blank(),walk_blank(),walk_blank(),walk_blank()] }
+}
+
+pub fn walkways_count(w:Walkways) -> u64 { w.count }
+pub fn walkways_tick(w:Walkways) -> u32 { w.tick }
+pub fn walkways_at(w:Walkways,index:u64) -> Option<WalkDeck> {
+    if index>=w.count { .None } else { .Some(w.decks[index]) }
+}
+
+priv fn walk_slot(w:Walkways,id:u32) -> Option<u64> {
+    for i in 0u64..w.count { if w.decks[i].id==id { return .Some(i) } }
+    .None
+}
+
+pub fn walkways_people(w:Walkways,id:u32) -> u64 {
+    let i=walk_slot(w,id) ?? return 0
+    crowd_count(w.floors[i])
+}
+
+pub fn walkways_report(w:Walkways,id:u32) -> Option<CrowdReport> {
+    let i=walk_slot(w,id) ?? return .None
+    .Some(crowd_report(w.floors[i]))
+}
+
+priv fn walk_check(d:WalkDeck) fails { CrowdError } {
+    let x=d.space.half_x.to_f64()
+    let z=d.space.half_z.to_f64()
+    let run=if d.along_z { z } else { x }
+    if d.id==0 || !(x>=1.0 && x<=256.0 && z>=1.0 && z<=256.0 &&
+       d.space.radius>=0.12 && d.space.radius<=0.8 && d.crest>=0.0 && d.crest<=run &&
+       d.grade>=0.0 && d.grade<=0.5 && d.thickness>=0.02 && d.thickness<=8.0 &&
+       d.height>=0.25 && d.height<=8.0) {
+        fail CrowdError { why:"Give each walkway a positive ID, a valid crowd space, crest inside the span, grade 0–0.5, thickness 0.02–8 m and height 0.25–8 m." }
+    }
+    for p in d.origin {
+        if !(p.abs()<=8192.0) { fail CrowdError { why:"Keep each walkway centre within ±8192 m." } }
+    }
+}
+
+priv fn walk_height(d:WalkDeck,x:f64,z:f64) -> f64 {
+    let u=if d.along_z { z } else { x }
+    d.origin[1]-d.grade*std.num.max(0.0f64,u.abs()-d.crest)
+}
+
+priv fn walk_sample(d:WalkDeck,x:f64,z:f64) -> WalkPoint {
+    let u=if d.along_z { z } else { x }
+    let gradient=if u< -d.crest { d.grade } else if u>d.crest { -d.grade } else { 0.0f64 }
+    let up=1.0/(1.0+gradient*gradient).sqrt()
+    let normal=if d.along_z { [0.0f64,up,-gradient*up] } else { [-gradient*up,up,0.0f64] }
+    WalkPoint { deck:d.id,position:[d.origin[0]+x,walk_height(d,x,z),d.origin[2]+z],normal }
+}
+
+pub fn walkways_ground(w:Walkways,id:u32,local:[f64;2]) -> Option<WalkPoint> {
+    let i=walk_slot(w,id) ?? return .None
+    let d=w.decks[i]
+    if !(local[0].abs()<=d.space.half_x.to_f64() && local[1].abs()<=d.space.half_z.to_f64()) { return .None }
+    .Some(walk_sample(d,local[0],local[1]))
+}
+
+pub fn walkways_agent(w:Walkways,id:u32,index:u64) -> Option<WalkAgent> {
+    let i=walk_slot(w,id) ?? return .None
+    let a=crowd_agent(w.floors[i],index) ?? return .None
+    let ground=walk_sample(w.decks[i],a.position.x.to_f64(),a.position.z.to_f64())
+    let x=a.velocity.x.to_f64()
+    let z=a.velocity.z.to_f64()
+    let n=ground.normal
+    let y= -(x*n[0]+z*n[2])/n[1]
+    .Some(WalkAgent { agent:a,ground,velocity:[x,y,z] })
+}
+
+// The height difference is affine on rectangles cut by the four crease
+// lines. Its exact extrema occur at rectangle corners. The lower surface
+// also reserves grade * radius so a walker beside a ramp keeps clearance
+// at the downhill edge of its horizontal disc.
+pub fn walkway_clearance(a:WalkDeck,b:WalkDeck) -> WalkClearance fails { CrowdError } {
+    walk_check(a)?
+    walk_check(b)?
+    if a.id==b.id { fail CrowdError { why:"Choose two distinct walkway IDs." } }
+    let left=std.num.max(a.origin[0]-a.space.half_x.to_f64(),b.origin[0]-b.space.half_x.to_f64())
+    let right=std.num.min(a.origin[0]+a.space.half_x.to_f64(),b.origin[0]+b.space.half_x.to_f64())
+    let back=std.num.max(a.origin[2]-a.space.half_z.to_f64(),b.origin[2]-b.space.half_z.to_f64())
+    let front=std.num.min(a.origin[2]+a.space.half_z.to_f64(),b.origin[2]+b.space.half_z.to_f64())
+    if right<=left || front<=back { return WalkClearance {} }
+    let low=100000.0f64
+    let high= -100000.0f64
+    for x in [left,right,a.origin[0]-a.crest,a.origin[0]+a.crest,b.origin[0]-b.crest,b.origin[0]+b.crest] {
+        if x<left || x>right { continue }
+        for z in [back,front,a.origin[2]-a.crest,a.origin[2]+a.crest,b.origin[2]-b.crest,b.origin[2]+b.crest] {
+            if z<back || z>front { continue }
+            let gap=walk_height(a,x-a.origin[0],z-a.origin[2])-walk_height(b,x-b.origin[0],z-b.origin[2])
+            low=std.num.min(low,gap)
+            high=std.num.max(high,gap)
+        }
+    }
+    let above=if low>= -high { a } else { b }
+    let below=if low>= -high { b } else { a }
+    let metres=std.num.max(low,-high)-above.thickness
+    WalkClearance { upper:above.id,lower:below.id,metres,
+        spare:metres-below.height-below.grade*below.space.radius.to_f64() }
+}
+
+priv fn walk_copy(c:Crowd) -> Crowd {
+    let next=Crowd { space:c.space,layout:c.layout,walls:c.walls,wall_count:c.wall_count,
+        stops:c.stops,stop_count:c.stop_count,agents:c.agents,count:c.count,report:c.report }
+    crowd_paths(mut next)
+    move next
+}
+
+/// Attach before tick one. The stable agent identity is (deck ID, agent ID).
+/// Supply no people for an empty deck awaiting a transit arrival.
+pub fn walkways_add(mut w:Walkways,d:WalkDeck,walls:[CrowdWall],stops:[CrowdPoint],
+                    people:[CrowdSpawn]) fails { CrowdError } {
+    if w.tick!=0 || w.count==4 { fail CrowdError { why:"Attach 1–4 walkways before stepping the scene." } }
+    walk_check(d)?
+    let insert=w.count
+    for i in 0u64..w.count {
+        let other=w.decks[i]
+        let clearance=walkway_clearance(d,other)?
+        if clearance.spare<0.0 {
+            fail CrowdError { why:"Walkways need more vertical clearance. Raise the upper deck or reduce the overlap." }
+        }
+        if other.id>d.id && insert==w.count { insert=i }
+    }
+    let crowd=crowd_begin(d.space,walls,stops,people,true)?
+    let i=w.count
+    while i>insert {
+        w.decks[i]=w.decks[i-1]
+        let prior=walk_copy(w.floors[i-1])
+        w.floors[i]=move prior
+        i-=1
+    }
+    w.decks[insert]=d
+    w.floors[insert]=move crowd
+    w.count+=1
+}
+
+/// All gated decks not listed request closure. Reject invalid IDs before
+/// the first step. Closing waits for local occupants only.
+pub fn walkways_step(mut w:Walkways,open:[u32]) fails { CrowdError } {
+    let requested=walk_requests(w,open)?
+    walk_advance(mut w,requested)?
+}
+
+priv fn walk_requests(w:Walkways,open:[u32]) -> [bool;4] fails { CrowdError } {
+    if w.count==0 || w.tick>=40000000 || open.len()>w.count {
+        fail CrowdError { why:"Use 1–4 walkways, no repeated gates and fewer than 40 million ticks." }
+    }
+    let requested=[false;4]
+    for id in open {
+        let i=walk_slot(w,id) ?? { fail CrowdError { why:"No walkway $id in this scene." } }
+        if requested[i] || !w.decks[i].space.gate {
+            fail CrowdError { why:"Walkway $id needs one existing gate and at most one request." }
+        }
+        requested[i]=true
+    }
+    for i in 0u64..w.count {
+        if w.floors[i].report.tick!=w.tick { fail CrowdError { why:"Reload the complete walkway scene at one tick." } }
+    }
+    requested
+}
+
+priv fn walk_advance(mut w:Walkways,requested:[bool;4]) fails { CrowdError } {
+    // The sole crowd_step failure is clock overflow, checked for all decks.
+    for i in 0u64..w.count { let _=crowd_step(mut w.floors[i],requested[i])? }
+    w.tick+=1
+}
+
+/// Pose only the selected walkers. The motion solver still operates on
+/// the unmodified horizontal crowd in deck-local coordinates.
+@derive(Copy)
+pub struct WalkPose {
+    pub pose:GaitPose
+    pub normal:[[f64;3];2]
+}
+
+/// Start a gait on a level proxy of this deck. Pass each tick's local XZ
+/// position to gait_step, then use walkways_pose for live grade and IK.
+pub fn walkways_gait(w:Walkways,id:u32,index:u64,heading:[f64;2]) -> Gait fails { FootingError } {
+    let i=walk_slot(w,id) ?? { fail FootingError { why:"Choose an active deck for the walker." } }
+    let a=crowd_agent(w.floors[i],index) ?? { fail FootingError { why:"Choose an active walker." } }
+    let d=w.decks[i]
+    if w.tick!=0 || d.space.half_x>32.0 || d.space.half_z>32.0 || d.space.radius<0.26 {
+        fail FootingError { why:"Begin at tick zero with a deck up to 64 m per side and radius at least 0.26 m." }
+    }
+    let floor=BoxBody { id,kg:0.0,center:[0.0,-0.125,0.0],
+        size:[2.0*d.space.half_x.to_f64(),0.25,2.0*d.space.half_z.to_f64()] }
+    gait_start(a.id,floor,[a.position.x.to_f64(),a.position.z.to_f64()],heading)?
+}
+
+/// Fit both soles to their own surface tangent. The crest and outward
+/// ramps form a concave height field. The tangent at a stance point stays
+/// on or above the surface even when the toe reaches across a crease.
+pub fn walkways_pose(w:Walkways,id:u32,index:u64,g:Gait) -> WalkPose fails { FootingError } {
+    let i=walk_slot(w,id) ?? { fail FootingError { why:"Choose an active deck for the pose." } }
+    let a=crowd_agent(w.floors[i],index) ?? { fail FootingError { why:"Choose an active walker for the pose." } }
+    let p=gait_pose(g)
+    let d=w.decks[i]
+    if g.floor.id!=id || g.floor.center!=[0.0,-0.125,0.0] || g.floor.size[0]!=2.0*d.space.half_x.to_f64() ||
+       g.floor.size[2]!=2.0*d.space.half_z.to_f64() || p.tick!=w.tick || p.id!=a.id ||
+       p.position!=[a.position.x.to_f64(),a.position.z.to_f64()] {
+        fail FootingError { why:"Use the matching walkway gait, actor, position and tick." }
+    }
+    let normal=[[0.0f64;3];2]
+    for j in 0u64..2 {
+        let f=p.feet[j].point
+        let surface=walkways_ground(w,id,[f[0],f[2]]) ?? {
+            fail FootingError { why:"The foot moved outside the walking surface." }
+        }
+        normal[j]=surface.normal
+        p.feet[j].point=surface.position
+        p.feet[j].point[1]+=f[1]
+    }
+    let height=walk_height(d,p.position[0],p.position[1])
+    p.position[0]+=d.origin[0]
+    p.position[1]+=d.origin[2]
+    p.legs[0].hip[1]+=height
+    gait_solve(mut p)?
+    WalkPose { pose:p,normal }
+}

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1018">
+<title>Parallax · Scene viewer</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}body{margin:0;color:#f5f4f5;background:#0d1018;font:500 14px/1.35 system-ui,sans-serif;
+  display:grid;grid-template-rows:auto minmax(0,1fr) auto;grid-template-columns:minmax(0,1fr);height:100vh;height:100dvh;color-scheme:dark;--edge:clamp(14px,2.4vw,40px);
+  --pink:#ff4965;--muted:#aaafc1;--stroke:#333746}
+header,footer,.brand,nav,.actions,.data,.controls{display:flex;align-items:center;gap:12px}
+header,footer{min-width:0;background:#141620;padding:14px var(--edge);justify-content:space-between}
+header{border-bottom:1px solid var(--stroke)}footer{border-top:1px solid var(--stroke);color:var(--muted);font-size:12px;gap:18px}
+.brand{gap:10px;font-size:20px;font-weight:720;letter-spacing:-.055em}.brand svg{width:32px;height:32px}
+.brand small{display:block;color:var(--pink);font:700 9px/1.1 ui-monospace,monospace;letter-spacing:.16em}
+h1{font-weight:600;letter-spacing:-.01em;font-size:15px;border-left:1px solid var(--stroke);padding:4px 0 4px 20px;
+  white-space:nowrap;text-overflow:ellipsis;overflow:hidden;min-width:0;margin:0 auto 0 10px}
+canvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+main{position:relative;min-width:0;min-height:0;overflow:hidden}
+main:after{content:"";position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse,#02051200 52%,#0306104a)}
+button,select{display:flex;align-items:center;justify-content:center;gap:7px;background:#202330;border:1px solid #393c4a;
+  border-radius:8px;height:38px;color:#eeeeef;font:600 13px system-ui,sans-serif;cursor:pointer;padding:0 12px}
+button:hover,select:hover{background:#303343}button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--pink);outline-offset:2px}
+button:active{transform:translateY(1px)}select{max-width:19em;text-overflow:ellipsis}
+button svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+nav{min-width:0;gap:8px}#fit{border-color:var(--pink);color:#150e12;background:var(--pink)}#fit:hover{background:#ff6a81}
+.data,.actions{position:absolute;z-index:1;top:var(--edge);left:var(--edge)}
+.data{align-items:start;flex-direction:column;gap:4px;pointer-events:none;text-shadow:0 1px 5px #0d1018}
+#count,#scale{font:500 12px/1.3 ui-monospace,monospace;font-variant-numeric:tabular-nums;color:#c5c8d9}
+#scale{color:#9ba4ba}#label{font-weight:670;letter-spacing:.01em}
+.actions{left:auto;right:var(--edge);gap:6px;flex-direction:column}.actions button{width:38px;padding:0;background:#151925e0}
+.actions button:hover{background:#343747}.actions button[aria-pressed=true]{color:#ff7187}
+.controls{gap:6px;margin:auto;color:#bac0d0}.controls span{display:inline-flex;align-items:center;gap:5px;margin-right:9px}
+kbd{font:11px/1.3 ui-monospace,monospace;color:#e3e6ef;padding:2px 6px;border-radius:5px;background:#252834;border:1px solid var(--stroke)}
+
+#mode{color:#b0b5c8;letter-spacing:.14em;white-space:nowrap;font:600 10px ui-monospace,monospace}
+#mode:before{content:"";width:7px;height:7px;background:#83dfbe;display:inline-block;margin-right:9px;border-radius:50%;box-shadow:0 0 10px #87e8ba6b}
+#message{z-index:2;position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);max-width:min(90%,550px);border:1px solid #3b3e50;
+  padding:16px 22px;border-radius:12px;background:#141721f0;color:#edf0f9;text-align:center;overflow-wrap:anywhere}
+body[data-mode=error] #message{border-color:var(--pink)}body:not([data-mode=gallery]) :is(.actions,.data,nav){visibility:hidden}
+.touch{display:none}
+@media(max-width:860px){#mode{display:none}.controls{margin-left:0}.controls span:last-child{display:none}}
+@media(max-width:700px){
+  header{flex-wrap:wrap;gap:12px;padding:10px var(--edge)}h1{flex:1;border:none;padding:0;margin:0;text-align:right;font-size:14px}
+  nav{flex-basis:100%}select{width:1px;min-width:0;flex:1;max-width:none}
+  .brand{font-size:17px}.brand svg{width:25px;height:25px}.brand small{font-size:8px}
+  .controls span{display:none}.touch{display:block;font-size:11px}footer{padding:10px var(--edge);gap:8px;font-size:11px}
+  #count,#scale{font-size:11px}.actions button{height:40px;width:40px}
+  .data{max-width:72%}#label{max-width:100%;text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+}
+@media(max-height:510px) and (orientation:landscape){
+  header{flex-wrap:nowrap;padding:5px var(--edge)}header h1{display:none}nav{flex:0 1 65%;min-width:0}
+  select{max-width:60%}footer{padding-block:6px}.actions,.data{top:9px}
+}
+</style>
+</head>
+<body data-mode="loading">
+<header>
+ <div class="brand">
+  <svg viewBox="0 0 32 28" aria-hidden="true" fill="none" stroke-width="3.2" stroke-linejoin="round">
+   <path stroke="#ff4965" d="M1 10 16 2l15 8"/><path stroke="#e82742" d="M1 18 16 10l15 8"/><path stroke="#ab1532" d="M1 26 16 18l15 8"/>
+  </svg>
+  <div>Parallax<small>IN BLOOD</small></div>
+ </div>
+ <h1 id="name">Scene viewer</h1>
+ <nav aria-label="View">
+  <select id="focus" title="Frame an object" aria-label="Frame an object"><option value="">Entire scene</option></select>
+  <button id="top" title="Top view (T)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 8 10 3l8 5-8 5ZM2 12l8 5 8-5"/></svg>Top</button>
+  <button id="fit" title="Fit entire scene (F)"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H3v5m0 4v5h5m4 0h5v-5m0-4V3h-5"/></svg>Fit</button>
+ </nav>
+</header>
+<main>
+ <canvas id="view" aria-label="Interactive 3D scene. Arrow keys orbit, Shift and arrows pan, plus and minus zoom."></canvas>
+ <aside class="data"><strong id="label"></strong><span id="count"></span><span id="scale"></span></aside>
+ <div class="actions">
+  <button id="plus" aria-label="Zoom in" title="Zoom in (+)"><svg viewBox="0 0 20 20"><path d="M10 3v14M3 10h14"/></svg></button>
+  <button id="minus" aria-label="Zoom out" title="Zoom out (−)"><svg viewBox="0 0 20 20"><path d="M3 10h14"/></svg></button>
+  <button id="grid" aria-pressed="true" aria-label="Show grid" title="Toggle grid (G)"><svg viewBox="0 0 20 20"><path d="M6 2v16m8-16v16M2 6h16M2 14h16"/></svg></button>
+ </div>
+ <div id="message" role="status">Preparing scene…</div>
+</main>
+<footer>
+ <span id="mode">SCENE VIEWER</span>
+ <div class="controls"><span><kbd>Drag</kbd> Orbit</span><span><kbd>Shift</kbd> Pan</span><span><kbd>Scroll</kbd> Zoom</span><span><kbd>F</kbd> Fit scene</span></div>
+ <span class="touch">Drag to orbit · Pinch to zoom</span>
+</footer>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

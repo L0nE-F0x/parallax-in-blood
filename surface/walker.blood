@@ -1,0 +1,243 @@
+namespace surface
+
+// The survey robot faces local +Z. Each joint is a rigid frame in metres.
+// Child joints inherit their parent's orientation without inheriting the
+// dimensions of the parent mesh, so elbows, wrists and eyes stay attached.
+priv struct Joint {
+    right: [f64;3]
+    up: [f64;3]
+    front: [f64;3]
+    at: [f64;3]
+}
+
+priv fn combine(a: [f64;3], s: f64, b: [f64;3], t: f64) -> [f64;3] {
+    [a[0]*s+b[0]*t,a[1]*s+b[1]*t,a[2]*s+b[2]*t]
+}
+
+priv fn dot(a: [f64;3], b: [f64;3]) -> f64 {
+    a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+}
+
+priv fn unit(a: [f64;3]) -> [f64;3] {
+    let n=std.num.max(1e-10,dot(a,a).sqrt())
+    [a[0]/n,a[1]/n,a[2]/n]
+}
+
+priv fn cross(a: [f64;3], b: [f64;3]) -> [f64;3] {
+    [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
+}
+
+priv fn point(parent: Joint, x: f64, y: f64, z: f64) -> [f64;3] {
+    let p=combine(parent.at,1.0,parent.right,x)
+    combine(combine(p,1.0,parent.up,y),1.0,parent.front,z)
+}
+
+priv fn child(parent: Joint, x: f64, y: f64, z: f64) -> Joint {
+    Joint { right: parent.right, up: parent.up, front: parent.front, at: point(parent,x,y,z) }
+}
+
+priv fn yaw_joint(j: Joint, angle: f64) -> Joint {
+    let (s,c)=angle.sin_cos()
+    Joint { right: combine(j.right,c,j.front,-s), up: j.up, front: combine(j.front,c,j.right,s), at: j.at }
+}
+
+priv fn pitch_joint(j: Joint, angle: f64) -> Joint {
+    let (s,c)=angle.sin_cos()
+    Joint { right: j.right, up: combine(j.up,c,j.front,-s), front: combine(j.front,c,j.up,s), at: j.at }
+}
+
+priv fn roll_joint(j: Joint, angle: f64) -> Joint {
+    let (s,c)=angle.sin_cos()
+    Joint { right: combine(j.right,c,j.up,s), up: combine(j.up,c,j.right,-s), front: j.front, at: j.at }
+}
+
+priv fn part(mut out: Vec<f32>, j: Joint, x: f64, y: f64, z: f64, w: f64, h: f64, d: f64) {
+    for v in j.right { out.push((w*v).to_f32()) }
+    out.push(0.0)
+    for v in j.up { out.push((h*v).to_f32()) }
+    out.push(0.0)
+    for v in j.front { out.push((d*v).to_f32()) }
+    out.push(0.0)
+    for v in point(j,x,y,z) { out.push(v.to_f32()) }
+    out.push(1.0)
+}
+
+// Fourteen one-second strides around a 2.15 m radius patrol. In stance a
+// foot targets the midpoint of its planted interval, fixed in world space.
+priv const STRIDE: f64 = std.f64.TAU/14.0
+priv const PATROL: f64 = 2.15
+
+pub fn walker_position(cx: f64, cz: f64, seconds: f64) -> (f64,f64) {
+    let (s,c)=(0.28+seconds*STRIDE).sin_cos()
+    (cx+PATROL*s,cz-PATROL*c)
+}
+
+// A frame on the ground path, with a horizontal unit direction.
+@derive(Copy)
+priv struct Facing {
+    x: f64
+    z: f64
+    fx: f64
+    fz: f64
+}
+
+// Sample the path at the centre of the stance, keeping the same point in
+// world space until the sole lifts. The second foot is half a cycle behind.
+priv fn foot_phase(t: f64, side: f64) -> (f64,f64) {
+    let cycle=if side>0.0 { t } else { t+0.5 }
+    let phase=cycle-cycle.floor()
+    let swing=std.num.clamp((phase-0.57)/0.43,0.0,1.0)
+    let lift=1.76*swing*swing*(1.0-swing)*(1.0-swing)
+    (t+0.285-phase+swing*swing*(3.0-2.0*swing),lift)
+}
+
+priv fn sole_frame(heights: Vec<f32>, pose: Facing, side: f64, lift: f64) -> Joint {
+    let x=pose.x+pose.fz*0.115*side
+    let z=pose.z-pose.fx*0.115*side
+    let y=height(heights,x,z)
+    let dx=height(heights,x-0.1,z)-height(heights,x+0.1,z)
+    let dz=height(heights,x,z-0.1)-height(heights,x,z+0.1)
+    let up=unit([dx,0.2,dz])
+    let right=unit(cross(up,[pose.fx,0.0,pose.fz]))
+    Joint { right, up, front: cross(right,up), at: combine([x,y+lift,z],1.0,up,0.132) }
+}
+
+priv fn circle(cx: f64, cz: f64, t: f64) -> Facing {
+    let (s,c)=(0.28+t*STRIDE).sin_cos()
+    Facing { x: cx+PATROL*s, z: cz-PATROL*c, fx: c, fz: s }
+}
+
+priv fn foot(heights: Vec<f32>, cx: f64, cz: f64, t: f64, side: f64) -> Joint {
+    let (plant,lift)=foot_phase(t,side)
+    sole_frame(heights,circle(cx,cz,plant),side,lift)
+}
+
+/// Orient a cuboid between a pair of joint centres.
+priv fn limb(mut out: Vec<f32>, a: [f64;3], b: [f64;3], facing: [f64;3], w: f64, d: f64) {
+    let axis=combine(a,1.0,b,-1.0)
+    let up=unit(axis)
+    let right=unit(cross(up,facing))
+    let joint=Joint { right, up, front: cross(right,up), at: combine(a,0.5,b,0.5) }
+    part(mut out,joint,0.0,0.0,0.0,w,dot(axis,axis).sqrt(),d)
+}
+
+priv fn leg(mut out: Vec<f32>, root: Joint, ankle: Joint, side: f64, material: i32) {
+    let hip=point(root,side*0.115,0.0,0.0)
+    let span=combine(ankle.at,1.0,hip,-1.0)
+    let axis=unit(span)
+    let bend=unit(combine(root.front,1.0,axis,-dot(root.front,axis)))
+    // Two equal links. Solve the knee on the perpendicular bisector of
+    // hip-to-ankle, bending forward without sliding a planted foot.
+    let reach=std.num.max(0.0,0.353*0.353-0.25*dot(span,span)).sqrt()
+    let knee=combine(combine(hip,0.5,ankle.at,0.5),1.0,bend,reach)
+    if material==1 {
+        limb(mut out,knee,ankle.at,root.front,0.125,0.133)
+        part(mut out,ankle,0.0,-0.035,0.06,0.167,0.1,0.242)
+    } else if material==2 {
+        limb(mut out,hip,knee,root.front,0.109,0.112)
+        part(mut out,ankle,0.0,-0.041,0.182,0.167,0.065,0.024)
+    } else if material==3 {
+        let pivot=Joint { right: root.right, up: root.up, front: root.front, at: knee }
+        part(mut out,pivot,0.0,0.0,0.0,0.157,0.11,0.14)
+        part(mut out,ankle,0.0,0.0,0.0,0.141,0.105,0.145)
+        part(mut out,ankle,0.0,-0.107,0.037,0.18,0.05,0.302)
+    }
+}
+
+priv fn arm(mut out: Vec<f32>, chest: Joint, side: f64, swing: f64, wave: f64, t: f64, material: i32) {
+    let raise=if side<0.0 { wave } else { 0.0 }
+    let shoulder=child(chest,side*0.288,0.122,0.0)
+    let bend=pitch_joint(shoulder,-side*0.43*swing*(1.0-raise))
+    let upper=roll_joint(bend,side*(0.12+1.29*raise))
+    let elbow=child(upper,0.0,-0.248,0.0)
+    let hinge=roll_joint(elbow,side*raise*(1.55+0.47*(t*8.0).sin()))
+    let forearm=pitch_joint(hinge,0.33-raise*0.13)
+    let wrist=child(forearm,0.0,-0.223,0.0)
+    if material==1 {
+        part(mut out,upper,0.0,-0.14,0.0,0.115,0.168,0.128)
+        part(mut out,forearm,0.0,-0.11,0.0,0.125,0.144,0.13)
+    } else if material==2 {
+        part(mut out,upper,0.0,0.0,0.0,0.164,0.168,0.199)
+        part(mut out,forearm,0.0,-0.195,0.0,0.131,0.04,0.14)
+        for x in [-0.04f64,0.04] { part(mut out,wrist,x,-0.079,0.0,0.038,0.077,0.078) }
+    } else if material==3 {
+        part(mut out,elbow,0.0,0.0,0.0,0.125,0.091,0.122)
+        part(mut out,wrist,0.0,-0.027,0.0,0.123,0.079,0.094)
+    }
+}
+
+priv fn face(mut out: Vec<f32>, head: Joint, t: f64, material: i32) {
+    if material==1 {
+        part(mut out,head,0.0,0.0,0.0,0.518,0.291,0.345)
+        part(mut out,head,0.0,0.153,0.022,0.444,0.034,0.387)
+    } else if material==2 {
+        for x in [-0.269f64,0.269] { part(mut out,head,x,-0.017,0.0,0.052,0.153,0.18) }
+        part(mut out,head,0.0,0.129,0.2,0.512,0.038,0.101)
+    } else if material==3 {
+        part(mut out,head,0.0,-0.004,0.168,0.463,0.208,0.055)
+        part(mut out,head,-0.157,0.226,-0.097,0.022,0.142,0.022)
+    } else {
+        let blink=if (t*1.47).cos() < -0.993 { 0.015f64 } else { 0.087f64 }
+        for x in [-0.103f64,0.103] { part(mut out,head,x,0.003,0.198,0.052,blink,0.013) }
+        part(mut out,head,-0.157,0.315,-0.097,0.049,0.049,0.049)
+    }
+}
+
+/// Matrices for the four batches of centered unit cubes. Only the head and
+/// raised arm follow the viewer. Patrol and foot placement depend on time.
+pub fn walker_frame(heights: Vec<f32>, pilot: Pilot, cx: f64, cz: f64, seconds: f64, material: i32) -> Vec<f32> {
+    if material<1 || material>4 || !seconds.is_finite() || !cx.is_finite() || !cz.is_finite() ||
+        cx.abs()>2045.0 || cz.abs()>2045.0 || heights.len()!=SIDE*SIDE { return [] }
+    draw_robot(heights,pilot,circle(cx,cz,seconds),foot(heights,cx,cz,seconds,-1.0),
+               foot(heights,cx,cz,seconds,1.0),seconds,seconds,1.0,material)
+}
+
+priv fn draw_robot(heights: Vec<f32>, pilot: Pilot, pose: Facing, left: Joint, right: Joint,
+                   seconds: f64, phase: f64, gait: f64, material: i32) -> Vec<f32> {
+    let floor=height(heights,pose.x,pose.z)
+    if floor<0.0 { return [] }
+    let out: Vec<f32> = Vec.with_capacity(17*16)
+    let (stride,arm_motion)=(std.f64.TAU*phase).sin_cos()
+    let swing=arm_motion*gait
+    let pelvis=floor+0.714+0.018*(stride*stride-arm_motion*arm_motion)*gait+0.005*(seconds*2.5).sin()*(1.0-gait)
+    let root=Joint {
+        right: [pose.fz,0.0,-pose.fx], up: [0.0,1.0,0.0], front: [pose.fx,0.0,pose.fz],
+        at: [pose.x,pelvis,pose.z],
+    }
+    let chest=yaw_joint(child(root,0.0,0.27,0.0),0.108*swing)
+    let neck=child(chest,0.0,0.386,0.004)
+    let delta=[pilot.x-neck.at[0],pilot.y-neck.at[1],pilot.z-neck.at[2]]
+    let d=dot(delta,delta).sqrt()
+    let wave=std.num.clamp((8.0-d)/3.0,0.0,1.0)
+    let ahead=dot(delta,chest.front)
+    let horizontal=(delta[0]*delta[0]+delta[2]*delta[2]).sqrt()
+    // Release the gaze when the viewer passes directly behind the robot.
+    let visible=std.num.clamp((ahead/std.num.max(0.001,horizontal)+0.98)/0.40,0.0,1.0)
+    let attention=std.num.clamp((22.0-d)/9.0,0.0,1.0)*visible
+    let turn=std.f64.atan2(dot(delta,chest.right),ahead)
+    let pitch=std.f64.atan2(delta[1],std.num.max(0.001,horizontal))
+    let head_yaw=std.num.clamp(turn,-1.17,1.17)*attention+0.22*(seconds*1.43).sin()*(1.0-attention)
+    let head=pitch_joint(yaw_joint(neck,head_yaw),std.num.clamp(pitch,-0.33,0.44)*attention)
+    if material==1 {
+        part(mut out,chest,0.0,0.0,0.0,0.429,0.358,0.313)
+        part(mut out,chest,0.0,0.0,-0.187,0.312,0.283,0.147)
+    } else if material==2 {
+        part(mut out,chest,0.0,0.061,0.0,0.437,0.118,0.326)
+        part(mut out,chest,0.0,0.0,-0.261,0.311,0.088,0.027)
+    } else if material==3 {
+        part(mut out,root,0.0,0.016,0.0,0.329,0.165,0.259)
+        part(mut out,chest,0.0,0.202,0.0,0.201,0.114,0.198)
+        part(mut out,chest,0.0,-0.062,0.157,0.223,0.082,0.026)
+    } else {
+        for dx in [-0.064f64,0.0,0.064] { part(mut out,chest,dx,-0.062,0.172,0.04,0.032,0.016) }
+    }
+    face(mut out,head,seconds,material)
+    for side in [-1.0f64,1.0] {
+        arm(mut out,chest,side,swing,wave,seconds,material)
+        if material!=4 {
+            if side<0.0 { leg(mut out,root,left,side,material) }
+            else { leg(mut out,root,right,side,material) }
+        }
+    }
+    out
+}

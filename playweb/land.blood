@@ -1,0 +1,69 @@
+namespace playweb
+
+// A game inside a large world. The page keeps the World as opaque memory, zeroed
+// before px_land_open. A Land grows as squares come, so the page has a handle to it.
+
+// One bounded projection for the separate browser renderer. Rules and
+// collision data stay in the gameplay module.
+@export("px_land_removals")
+pub fn land_removals(s:play.State,mut rows:[u32]) -> u32 {
+    play.removed_scenery(s,mut rows)
+}
+
+@export("px_land_size")
+pub fn land_size() -> u32 { std.mem.size_of<regions.World>().to_u32() }
+
+/// Read index.pxr and announce its squares. 0 when it is not the world that
+/// this payload was packed with, or not a world at all.
+@export("px_land_open")
+pub fn land_open(mut w:regions.World,index:[u8],payload:[u8]) -> u64 {
+    if std.crypto.sha256(index)!=play.world_hash(payload) { return 0 }
+    if regions.read_index(mut w,index)!=regions.OK { return 0 }
+    std.hot.box_new(squares.land_of(w))
+}
+
+@export("px_land_close")
+pub fn land_close(land:u64) { let _=std.hot.box_into_inner<play.Land>(land) }
+
+/// px_tick in a large world: 1, 0 for a refusal, or 2 when a square is missing.
+/// Then nothing has changed, and the same call comes again later.
+@export("px_tick_in")
+pub fn tick_in(mut s:play.State,x:i32,z:i32,buttons:u32,land:u64) -> u32 {
+    let l=std.hot.box_take<play.Land>(land)
+    let code=play.step_in(mut s,x,z,buttons,mut l)
+    std.hot.box_put(land,move l)
+    if code==play.WAIT { 2 } else { code.to_u32() }
+}
+
+/// The squares that ticks have asked for in vain, as many as fit.
+@export("px_land_wanted")
+pub fn land_wanted(land:u64,mut out:[u32]) -> u32 {
+    let l=std.hot.box_take<play.Land>(land)
+    let list=l.wanted()
+    std.hot.box_put(land,move l)
+    let n=std.num.min(list.len(),out.len())
+    for i in 0u64..n { out[i]=list[i].to_u32() }
+    n.to_u32()
+}
+
+/// Check the bytes of a square against the index and hand over its solids. 0 is
+/// success, other numbers are those of regions.reason.
+@export("px_land_put")
+pub fn land_put(land:u64,w:regions.World,row:u32,data:[u8]) -> i32 {
+    if row>=w.regions { return regions.E_SIZE }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    let code=regions.read_region(w,row.to_u64(),data,mut items.view_of_mut())
+    if code!=regions.OK { return code }
+    let l=std.hot.box_take<play.Land>(land)
+    l.put(row.to_u64(),squares.blocks_of(w,items.view_of()[0..w.rows[row.to_u64()].count.to_u64()]))
+    std.hot.box_put(land,move l)
+    0
+}
+
+/// Keep at most this many squares. What is needed again is asked for again.
+@export("px_land_trim")
+pub fn land_trim(land:u64,most:u32) {
+    let l=std.hot.box_take<play.Land>(land)
+    l.trim(most.to_u64())
+    std.hot.box_put(land,move l)
+}

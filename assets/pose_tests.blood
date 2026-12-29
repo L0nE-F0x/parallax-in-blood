@@ -1,0 +1,49 @@
+namespace assets
+
+// Two equal influences, animating in opposite axes. Each take ends at a
+// different X to catch accidental reuse of a prior palette or clip offset.
+priv fn pose_fixture() -> Vec<u8> {
+    let b=std.bytes.Bytes.new()
+    b.push_str("PXP1")
+    for value in [1u32,2,5] { b.push_u32_le(value) }
+    for _ in 0u64..5 { b.push_u32_le(120); b.push_u32_le(1) }
+    for f in [0.0f32,0.0,0.0,0.0,1.0,0.0, 0.0,1.0,0.0,0.0, 0.5,0.5,0.0,0.0] { b.push_u32_le(f.to_bits()) }
+    for clip in 1u64..6 {
+        for end in 0u64..2 {
+            let d=end.to_f32()
+            for joint in 0u64..2 {
+                let x=if joint==0 { d*clip.to_f32() } else { 0.0f32 }
+                let z=if joint==1 { d } else { 0.0f32 }
+                for f in [1.0f32,0.0,0.0,x, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,z,
+                          1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0] { b.push_u32_le(f.to_bits()) }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "joint motion blends two weights, selects takes, preserves UVs and loops" {
+    let raw=pose_fixture()
+    let rest=[0.0f32,0.0,0.0,0.0,1.0,0.0,0.25,0.75]
+    let r=read_pose(raw.view_of(),rest) ?? { assert false; return }
+    for clip in 0u64..5 {
+        assert sample_pose(mut r,clip,60)
+        assert r.vertices[0]==0.25f32*(clip+1).to_f32() && r.vertices[2]==0.25
+        assert r.vertices[4]==1.0 && r.vertices[6]==0.25 && r.vertices[7]==0.75
+        assert sample_pose(mut r,clip,120)
+        assert r.vertices[0]==0.0 && r.vertices[2]==0.0
+    }
+    assert !sample_pose(mut r,5,0)
+}
+
+test "joint motion rejects truncated, unbounded and malformed bindings" {
+    let rest=[0.0f32;8]
+    let raw=pose_fixture()
+    assert (try read_pose(raw[0..raw.len()-1],rest)) is .Err
+    assert (try read_pose(raw.view_of(),[])) is .Err
+    for byte in [0u64,4,8,12,23,83,99,111] {
+        let damaged=raw.clone()
+        damaged[byte]=255u8
+        assert (try read_pose(damaged.view_of(),rest)) is .Err
+    }
+}

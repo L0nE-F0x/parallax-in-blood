@@ -1,0 +1,73 @@
+namespace guest
+
+priv fn garden() -> [Object; 3] {
+    [Object { id: 1, kind: PLAYER, z: 6.0 },
+     Object { id: 2, kind: SHRINE, z: -4.0 },
+     Object { id: 3, kind: FIREFLY }]
+}
+
+test "guest ABI v1 header and object table" {
+    assert layout(0) == 1
+    assert layout(1) == 8544
+    assert layout(2) == 56
+    assert layout(3) == 32
+    assert layout(4) == 8
+}
+
+test "guest rejects bad objects and controls" {
+    let s = State {}
+    let rows = garden()
+    rows[1].id = 1
+    assert start(mut s, rows, 42) == 0
+    rows[1].id = 2
+    rows[1].x = 12.0
+    assert start(mut s, rows, 42) == 0
+    rows[1].x = 0.0
+    rows[1].kind = PLAYER
+    assert start(mut s, rows, 42) == 0
+    assert start(mut s, garden(), 42) == 1
+    assert step(mut s, 1.1, 0.0, 0, 0) == 0
+    assert step(mut s, 0.0, 0.0, 2, 0) == 0
+    assert s.tick == 0
+}
+
+test "dash is edge triggered and bounded by rocks and walls" {
+    let s = State {}
+    let rows = garden()
+    let scene = [rows[0], rows[1], rows[2], Object { id: 4, kind: ROCK, x: 3.0, z: 6.0 }]
+    assert start(mut s, scene, 3) == 1
+    let pulses = 0u32
+    for i in 0..180 {
+        assert step(mut s, 1.0, 0.0, 1, 0) == 1
+        pulses += s.event_count
+        assert s.objects[0].x <= 1.720001
+    }
+    assert pulses == 1 && s.cooldown == 0.0
+    for i in 0..400 { assert step(mut s, -1.0, 0.0, 0, 0) == 1 }
+    assert s.objects[0].x == -11.0
+}
+
+test "collect, light and escape freeze the score" {
+    let s = State {}
+    assert start(mut s, garden(), 1) == 1
+    for i in 0..240 { assert step(mut s, 0.0, -1.0, 0, 0) == 1 }
+    assert s.objects[1].flags == 2 && s.objects[2].flags == 1
+    assert s.phase == 2 && s.score == 350
+    for i in 0..240 { assert step(mut s, 0.0, 1.0, 0, 0) == 1 }
+    assert s.status == WON && s.health == 3 && s.score > 1000
+    let tick = s.tick
+    assert step(mut s, 0.0, 0.0, 0, 0) == 1
+    assert s.tick == tick
+}
+
+test "an unguarded wisp can end the round but restart clears damage" {
+    let s = State {}
+    let rows = garden()
+    let scene = [rows[0], rows[1], rows[2], Object { id: 4, kind: WISP, x: 2.0, z: 6.0 }]
+    assert start(mut s, scene, 5) == 1
+    for i in 0..48 { assert step(mut s, 1.0, 0.0, 0, 0) == 1 }
+    for i in 0..750 { assert step(mut s, 0.0, 0.0, 0, 0) == 1 }
+    assert s.status == LOST && s.health == 0
+    assert start(mut s, scene, 5) == 1
+    assert s.tick == 0 && s.health == 3 && s.invulnerable == 0.0
+}

@@ -1,0 +1,82 @@
+namespace play
+
+/// A..D are logical bag slots shared by every level. Only the names are local.
+pub fn inventory_event(event:i32) -> bool { within(event,HAS_A,SPEND_A+3) }
+pub fn inventory_action(action:i32) -> bool { within(action,ADD_A,ADD_A+3) }
+
+priv fn inventory_contact(s:State,subject:i32) -> bool {
+    if subject<=0 || subject.to_u32()>s.base { return false }
+    let zone=(subject-1).to_u64()
+    s.role[zone]==ZONE && present(s,zone) && is(s.live[zone],INSIDE)
+}
+
+/// Rules run in their authored order. A debit and its action are one rule.
+/// The subject is an optional zone sampled by this tick's ordinary contact
+/// pass. Failed tests leave both stock and the rule's one-shot latch untouched.
+priv fn inventory_ready(mut s:State,event:i32,subject:i32,count:i32) -> bool {
+    if !within(count,1,ITEM_LIMIT.to_i32()) || !alive(s) { return false }
+    if subject>0 && !inventory_contact(s,subject) { return false }
+    let slot=((event-HAS_A)%4).to_u64()
+    if s.inventory[slot]<count.to_u32() { return false }
+    if event>=SPEND_A { s.inventory[slot]-=count.to_u32() }
+    true
+}
+
+/// Visible slots are those mentioned in this level or brought here with stock.
+pub fn inventory_mask(s:State) -> u32 {
+    let mask=0u32
+    for slot in 0u64..4 { if s.inventory[slot]>0 { mask|=bit(slot) } }
+    for i in 0u64..s.rule_count.to_u64() {
+        let event=rule(s,i,0)
+        let action=rule(s,i,3)
+        if inventory_event(event) { mask|=bit(((event-HAS_A)%4).to_u64()) }
+        if inventory_action(action) { mask|=bit((action-ADD_A).to_u64()) }
+    }
+    mask
+}
+
+/// One unmet requirement at a zone. Rule and slot are zero based, while
+/// subject uses the placement ID that the author and tick inspector see.
+@derive(Copy)
+pub struct ItemShortage {
+    pub rule:u32
+    pub subject:u32
+    pub slot:u32
+    pub required:u32
+    pub have:u32
+    pub spends:bool
+}
+
+/// Report the first waiting rule underfoot, in authored order. Global
+/// conditions stay quiet. No state is written and no latch is consumed.
+pub fn inventory_shortage(s:State) -> Option<ItemShortage> {
+    if !alive(s) || s.tick==0 || s.base>s.count || s.count.to_u64()>MAX_OBJECTS ||
+        s.player>=s.count || s.rule_count.to_u64()>MAX_RULES { return .None }
+    for i in 0u64..s.rule_count.to_u64() {
+        let event=rule(s,i,0)
+        if !inventory_event(event) || s.seen[i]!=0 { continue }
+        let subject=rule(s,i,1)
+        let count=rule(s,i,2)
+        if !inventory_contact(s,subject) || !within(count,1,ITEM_LIMIT.to_i32()) { continue }
+        let slot=((event-HAS_A)%4).to_u64()
+        let have=s.inventory[slot]
+        if have>=count.to_u32() { continue }
+        // A teleport after the trigger pass can leave an old INSIDE bit.
+        // Only offer help while still touching or standing on this zone.
+        let zone=(subject-1).to_u64()
+        let me=s.player.to_u64()
+        let p=s.objects[me]
+        let r=if is_solid(s,zone) { s.reach[me]+SOLID_REACH } else { s.reach[me] }
+        if !stands_on(s,zone) && (!overlaps(p.y,s.tall[me],s.objects[zone].y,s.tall[zone]) || !touches(s,zone,p.x,p.z,r)) { continue }
+        return .Some(ItemShortage { rule:i.to_u32(),subject:placed_id(s,subject),slot:slot.to_u32(),
+                                   required:count.to_u32(),have,spends:event>=SPEND_A })
+    }
+    .None
+}
+
+/// A single optional browser read. Bits 0..1 name the slot, the remaining
+/// bits give the positive shortfall. Zero means there is no nearby offer.
+pub fn shortage_word(s:State) -> u32 {
+    let needed=inventory_shortage(s) ?? return 0
+    ((needed.required-needed.have)<<2)|needed.slot
+}

@@ -1,0 +1,404 @@
+namespace parallax
+
+// Interleaved stereo, 24 kHz, both the SDL stream and offline tour use the
+// same sample clock. Keep the game thread's refill work and voice count bounded.
+priv const AUDIO_BLOCK: i32 = 256
+priv const QUEUE_TARGET: i32 = 7*AUDIO_BLOCK
+priv const QUEUE_BLOCKS: i32 = 14
+priv const QUEUE_CEILING: i32 = QUEUE_BLOCKS*AUDIO_BLOCK
+
+// SDL measures pending source frames before any device-rate conversion.
+// A busy render loop can leave a 75 ms queue dry. Keep the normal latency
+// on steady frames. If the device just drained nearly a queue, retain room
+// for three more source blocks. A dry interval only tells us a lower bound.
+priv struct AudioLead {
+    last: i32 = 0
+    target: i32 = QUEUE_TARGET
+    stable: i32 = 0
+}
+
+priv fn lead_target(mut q:AudioLead,queued:i32) -> i32 {
+    if queued<0 { return q.target }
+    let drained=std.num.clamp(q.last-queued,0,QUEUE_CEILING)
+    let demand=if queued==0 && q.last>0 { q.target+5*AUDIO_BLOCK }
+               else { drained+3*AUDIO_BLOCK }
+    if demand>q.target {
+        q.target=std.num.min(QUEUE_CEILING,demand)
+        q.stable=0
+    } else if demand>q.target-AUDIO_BLOCK {
+        q.stable=0
+    } else if q.target>QUEUE_TARGET {
+        // Decay in sample time. Paused devices and fast empty polls
+        // cannot make a recent stall disappear sooner.
+        q.stable+=drained
+        if q.stable>=24000 {
+            q.target=std.num.max(QUEUE_TARGET,q.target-AUDIO_BLOCK)
+            q.stable-=24000
+        }
+    }
+    q.target
+}
+priv const RATE: f32 = 24000.0
+priv const TAU: f32 = 6.2831853
+
+@derive(Copy)
+priv struct Ear {
+    seed: u32
+    spray: f32 = 0.0
+    foam: f32 = 0.0
+    water: f32 = 0.0
+    low: f32 = 0.0
+    dc: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Levels {
+    surf: f32 = 0.0
+    rain: f32 = 0.0
+    wind: f32 = 0.0
+    motor: f32 = 0.0
+    rpm: f32 = 45.0
+}
+
+// A short mechanical or liquid resonance. The separate excitation and
+// decay envelopes keep both ends continuous, including retriggered sounds.
+@derive(Copy)
+priv struct Voice {
+    delay: u32 = 0
+    left: u32 = 0
+    phase: f32 = 0.0
+    rate: f32 = 0.0
+    sweep: f32 = 1.0
+    pressure: f32 = 0.0
+    gain: f32 = 0.0
+    attack: f32 = 0.0
+    decay: f32 = 0.0
+    pan: f32 = 0.0
+    texture: f32 = 0.0
+}
+
+pub struct Sound {
+    priv lead: AudioLead = AudioLead {}
+    priv left: Ear = Ear { seed: 0x1593a5bf }
+    priv right: Ear = Ear { seed: 0xec37b741 }
+    priv levels: Levels = Levels {}
+    priv volume: f32 = 0.0
+    priv swell: f32 = 0.0
+    priv wash: f32 = 0.68
+    priv gust: f32 = 0.21
+    priv rotor: f32 = 0.0
+    priv fan: f32 = 0.0
+    priv voices: [Voice;24] = [Voice {};24]
+    priv active: u64 = 0
+    priv x: f64 = 0.0
+    priv z: f64 = 0.0
+    priv walking: bool = false
+    priv distance: f64 = 0.0
+    priv right_foot: bool = false
+    priv view: i32 = -1
+    priv passage: i32 = 0
+    priv grounded: bool = false
+    priv airborne: bool = false
+    priv pieces: u64 = 0
+    priv broken: u64 = 0
+    priv stride: u64 = 0
+    priv thunder:u64 = 0
+    priv nearby: bool = false
+    priv listening: bool = false
+}
+
+// Times in milliseconds, frequencies in Hz. Refuse additional layers at
+// capacity instead of abruptly cutting off an already sounding resonance.
+priv fn strike(mut m: Sound, delay: u32, duration: u32, start: f32, end: f32, gain: f32, pan: f32, texture: f32) {
+    if m.active>=24 { return }
+    let samples=duration*24
+    let n=samples.to_f32()
+    m.voices[m.active]=Voice {
+        delay: delay*24, left: samples, rate: start/RATE, sweep: (end/start).pow(1.0/n),
+        pressure: gain, pan, texture, attack: std.num.min(0.7f32,74.0/n), decay: (-6.4/n).exp(),
+    }
+    m.active+=1
+}
+
+/// Optional game events, fired once on each state change. The cell seats
+/// with a latch, the robot engages its servo, and the lamp relay spins up.
+pub fn cue(mut sound: Sound, event: i32) {
+    if event==1 {
+        strike(mut sound,0,126,483.0,372.0,0.16,-0.12,0.14)
+        strike(mut sound,16,275,1180.0,1920.0,0.073,0.12,0.0)
+        strike(mut sound,58,90,744.0,516.0,0.078,0.0,0.18)
+    } else if event==2 {
+        strike(mut sound,0,172,170.0,85.0,0.18,0.0,0.14)
+        strike(mut sound,28,510,342.0,714.0,0.084,-0.20,0.04)
+        strike(mut sound,188,318,792.0,470.0,0.062,0.20,0.05)
+    } else if event==3 {
+        strike(mut sound,0,176,253.0,129.0,0.18,-0.2,0.28)
+        strike(mut sound,74,338,168.0,62.0,0.19,0.16,0.24)
+        strike(mut sound,142,2240,48.0,154.0,0.112,0.0,0.055)
+        strike(mut sound,377,1370,953.0,1470.0,0.036,0.12,0.0)
+    } else if event==4 {
+        // Squelch opening and a short two-way radio acknowledgement.
+        strike(mut sound,0,118,368.0,98.0,0.14,-0.15,0.65)
+        strike(mut sound,71,330,970.0,996.0,0.062,-0.15,0.08)
+        strike(mut sound,400,120,293.0,118.0,0.13,0.12,0.73)
+        strike(mut sound,444,425,706.0,675.0,0.076,0.12,0.12)
+    }
+}
+
+priv fn boot(mut m: Sound) {
+    m.right_foot=!m.right_foot
+    let pan=if m.right_foot { 0.24f32 } else { -0.24f32 }
+    let weight=if m.right_foot { 1.0f32 } else { 0.93f32 }
+    strike(mut m,0,155,124.0*weight,68.0,0.11,pan,0.30)
+    strike(mut m,24,137,188.0,92.0,0.067,pan,0.69)
+    strike(mut m,47,57,1249.0*weight,764.0,0.024,pan,0.52)
+}
+
+priv fn servo(mut m: Sound, level: f32, pan: f32) {
+    strike(mut m,0,160,193.0,109.0,0.155*level,pan,0.16)
+    strike(mut m,5,98,1667.0,926.0,0.075*level,pan,0.07)
+    strike(mut m,22,152,814.0,723.0,0.047*level,pan,0.11)
+    strike(mut m,81,240,281.0,479.0,0.031*level,pan,0.04)
+}
+
+priv fn splinter(mut m: Sound) {
+    strike(mut m,0,312,128.0,49.0,0.264,0.0,0.28)
+    strike(mut m,2,68,1453.0,808.0,0.135,0.03,0.36)
+    strike(mut m,13,85,2243.0,1595.0,0.065,-0.33,0.22)
+    strike(mut m,19,141,321.0,193.0,0.139,0.24,0.27)
+    strike(mut m,60,105,452.0,313.0,0.07,-0.5,0.14)
+    strike(mut m,144,104,572.0,465.0,0.058,0.46,0.2)
+    strike(mut m,237,124,287.0,169.0,0.054,-0.42,0.22)
+    strike(mut m,345,112,339.0,256.0,0.04,0.34,0.16)
+}
+
+@inline
+priv fn pressure(mut ear: Ear) {
+    let x=ear.seed
+    x ^= x<<13
+    x ^= x>>17
+    x ^= x<<5
+    ear.seed=x
+    let drive=(x>>8).to_f32()*(1.0/8388608.0)-1.0
+    // Cascaded poles. No dry noise reaches either channel.
+    ear.spray+=0.265*(drive-ear.spray)
+    ear.foam+=0.134*(ear.spray-ear.foam)
+    ear.water+=0.057*(ear.foam-ear.water)
+    ear.low+=0.014*(ear.water-ear.low)
+}
+
+@inline
+priv fn ambience(ear: Ear, levels: Levels, swell: f32, air: f32) -> f32 {
+    let foam=(ear.foam-ear.water)*swell*swell*0.096
+    let curl=(ear.water-ear.low)*swell*0.23
+    let breeze=(ear.water-ear.low)*air*0.041*levels.wind
+    let rain=(ear.spray-ear.foam)*levels.rain*(0.014+0.012*air)
+    (curl+foam)*levels.surf+breeze+rain
+}
+
+@inline
+priv fn master(mut ear: Ear, value: f32, volume: f32) -> f32 {
+    // Remove subsonic drift, then apply a continuous overload curve.
+    ear.dc+=0.0045*(value-ear.dc)
+    let x=value-ear.dc
+    volume*x/(1.0+1.18*x.abs())
+}
+
+@inline
+priv fn phase(old: f32, step: f32) -> f32 {
+    let p=old+step
+    if p>=1.0 { p-1.0 } else { p }
+}
+
+priv fn synth(mut m: Sound, target: Levels, audible: bool, mut output: [f32]) {
+    let gain=if audible { 1.0f32 } else { 0.0f32 }
+    for i in 0u64..output.len()/2 {
+        m.volume+=0.0038*(gain-m.volume)
+        m.levels.surf+=0.00022*(target.surf-m.levels.surf)
+        m.levels.rain+=0.00022*(target.rain-m.levels.rain)
+        m.levels.wind+=0.00022*(target.wind-m.levels.wind)
+        m.levels.motor+=0.00022*(target.motor-m.levels.motor)
+        m.levels.rpm+=0.00012*(target.rpm-m.levels.rpm)
+        m.swell=phase(m.swell,1.0/(RATE*6.7))
+        m.wash=phase(m.wash,1.0/(RATE*4.2))
+        m.gust=phase(m.gust,1.0/(RATE*11.3))
+        let roll=4.0*m.swell*(1.0-m.swell)
+        let crest=roll*roll*roll*roll
+        let wash=4.0*m.wash*(1.0-m.wash)
+        let air=4.0*m.gust*(1.0-m.gust)
+        let surge=0.08+0.73*crest+0.24*wash*wash
+        let spread=(m.wash-0.5)*wash*0.43
+        // Short pressure pulses from a passing drive, separated by near
+        // silence. Independent slip and speed variation keep it off-pitch.
+        let passing=wash*wash*wash*wash
+        let rpm=m.levels.rpm+17.3*crest-7.9*wash
+        m.rotor=phase(m.rotor,rpm/RATE)
+        m.fan=phase(m.fan,(rpm*2.07+6.3*air)/RATE)
+        let blade=(m.rotor*TAU).sin()
+        let bearing=(m.fan*TAU).sin()
+        let motor=m.levels.motor*(0.003+0.019*crest+0.013*passing)*(blade+0.47*bearing+0.49*blade*bearing)
+        pressure(mut m.left)
+        pressure(mut m.right)
+        let left=motor*(1.0-spread)+ambience(m.left,m.levels,surge-spread,air)
+        let right=motor*(1.0+spread)+ambience(m.right,m.levels,surge+spread,air)
+        // A pair of small entrained air bubbles as a breaker recedes.
+        if audible && m.wash<1.0/(RATE*4.2) && m.levels.surf>0.34 {
+            let pan=(m.gust-0.5)*1.25
+            strike(mut m,0,139,448.0+139.0*air,892.0,0.016*m.levels.surf,pan,0.22)
+            strike(mut m,151,97,853.0-130.0*air,1261.0,0.009*m.levels.surf,-pan,0.18)
+        }
+        let grain=(m.left.foam+m.right.foam)*2.8
+        let k=0u64
+        while k<m.active {
+            let v=m.voices[k]
+            if v.delay>0 { v.delay-=1 }
+            else {
+                v.gain+=v.attack*(v.pressure-v.gain)
+                v.pressure*=v.decay
+                v.phase=phase(v.phase,v.rate)
+                v.rate*=v.sweep
+                let wave=(v.phase*TAU).sin()
+                let tail=std.num.min(1.0f32,v.left.to_f32()/48.0)
+                let sample=v.gain*tail*(wave*(1.0-v.texture)+grain*v.texture)
+                left+=sample*(1.0-v.pan)
+                right+=sample*(1.0+v.pan)
+                v.left-=1
+                if v.left==0 {
+                    m.active-=1
+                    m.voices[k]=m.voices[m.active]
+                    continue
+                }
+            }
+            m.voices[k]=v
+            k+=1
+        }
+        output[2*i]=master(mut m.left,left,m.volume)
+        output[2*i+1]=master(mut m.right,right,m.volume)
+    }
+}
+
+priv fn listen(mut m: Sound, j: Journey, audible: bool) -> Levels {
+    let p=j.pilot
+    let coast=j.view==COAST
+    let foot=coast && surface.grounded(p)
+    let jumping=foot && surface.airborne(p)
+    let moving=audible && foot && !jumping && !surface.moving(j.transit) && j.passage.direction==0
+    let fresh=m.view<0
+    let pieces=surface.crate_count(j.debris)
+    let breaks=surface.crate_breaks(j.debris)
+    let now=engine.seconds(j.viewer.clock)
+    // A muted or paused session consumes the event. Never build a backlog.
+    let clock=j.viewer.clock.ticks
+    let event=(clock+960)/1440
+    let strength=weather_strength(j)
+    if event>m.thunder && audible && !fresh && coast && strength>0.1 && !j.effects_only {
+        // A spreading pressure front arrives two seconds after the flash.
+        strike(mut m,0,460,79.0,36.0,0.19*strength,-0.44,0.64)
+        strike(mut m,124,2100,54.0,29.0,0.14*strength,-0.21,0.44)
+        strike(mut m,365,2860,41.0,25.0,0.12*strength,0.26,0.65)
+    }
+    m.thunder=event
+    // Free patrol plants twice per second. The 0.64 s escort gait runs on
+    // its own clock, which stops when the robot waits for the player.
+    let stride=if j.rescue.active { (std.num.max(0.0,j.rescue.escort)/0.32).to_u64() } else { (now*2.0).to_u64() }
+    if audible && m.listening && !fresh {
+        if j.view!=m.view {
+            strike(mut m,0,790,121.0,47.0,0.071,0.0,0.20)
+            strike(mut m,22,177,649.0,431.0,0.025,0.14,0.025)
+        }
+        if j.passage.direction!=0 && m.passage!=j.passage.direction {
+            strike(mut m,0,2180,55.0,201.0,0.088,0.0,0.063)
+        }
+        if coast && m.view==COAST {
+            if jumping && !m.airborne {
+                strike(mut m,0,178,77.0,140.0,0.083,0.0,0.26)
+            }
+            if (foot && !m.grounded) || (!jumping && m.airborne) {
+                strike(mut m,0,285,136.0,44.0,0.171,0.0,0.18)
+                strike(mut m,48,132,207.0,114.0,0.066,0.16,0.49)
+            }
+            if !foot && m.grounded && !surface.moving(j.transit) {
+                strike(mut m,0,787,88.0,325.0,0.085,0.0,0.12)
+            }
+            if breaks>m.broken { splinter(mut m) }
+            else if pieces==m.pieces+1 || pieces+7==m.pieces {
+                strike(mut m,0,213,289.0,64.0,0.131,-0.14,0.17)
+                strike(mut m,15,365,139.0,40.0,0.09,0.17,0.42)
+            }
+        }
+    }
+    // Tie the user's steps to actual ground travel. Camera cuts, collisions,
+    // scripted motion, jumps and pauses cannot accumulate a step backlog.
+    if moving && m.walking {
+        let dx=p.x-m.x
+        let dz=p.z-m.z
+        let distance=(dx*dx+dz*dz).sqrt()
+        if distance<=1.4 { m.distance+=distance }
+        if m.distance>=1.75 { m.distance-=1.75; boot(mut m) }
+    } else { m.distance=0.0 }
+    m.walking=moving
+    m.x=p.x
+    m.z=p.z
+    m.view=j.view
+    m.grounded=foot
+    m.airborne=jumping
+    m.passage=j.passage.direction
+    m.pieces=pieces
+    m.broken=breaks
+    if coast && j.passage.direction==0 && audible && !j.editor.project {
+        let (x,z)=robot_position(j)
+        let dx=x-p.x
+        let dz=z-p.z
+        let dy=surface.height(j.heights,x,z)+1.1-p.y
+        let d=(dx*dx+dy*dy+dz*dz).sqrt()
+        if d<15.0 && (fresh || m.listening) {
+            let pan=(0.6*(dx*p.yaw.cos()+dz*p.yaw.sin())/std.num.max(0.8,d)).to_f32()
+            let level=((15.0-d)/(15.0+d)).to_f32()
+            if d<6.0 && !m.nearby {
+                strike(mut m,95,379,459.0,678.0,0.067*level,pan,0.01)
+                strike(mut m,233,266,896.0,510.0,0.051*level,pan,0.01)
+            }
+            if (!j.rescue.active || (j.rescue.stage==2 && !j.rescue.waiting)) && !fresh && stride>m.stride { servo(mut m,level,pan) }
+        }
+        m.nearby=d<7.0
+    } else { m.nearby=false }
+    m.stride=stride
+    m.listening=audible
+    if j.effects_only { return Levels {} }
+    if coast {
+        let altitude=if j.passage.direction!=0 { passage_position(j.passage,p).y } else { p.y }
+        let near=1.0f32/(1.0+std.num.max(0.0f32,altitude.to_f32()-2.0)*0.04)
+        let flight=if foot { 0.0f32 } else { 0.66f32*(1.0-near) }
+        let rain=if !j.rescue.storm { strength } else if j.rescue.stage==4 { 0.33f32 } else { 1.0f32 }
+        let surf=near
+        let wind=1.0f32-0.72f32*near+rain*0.7f32
+        if j.islands.stream.active==surface.RIME {
+            surf=near*0.72f32
+            wind=(1.0f32-0.58f32*near)*1.18f32+rain*0.7f32
+        } else if j.islands.stream.active==surface.EMBER {
+            surf=near*0.58f32
+            wind=(1.0f32-0.45f32*near)*1.28f32+rain*0.7f32
+        }
+        return Levels { surf, rain, wind, motor: flight, rpm: 69.0-20.0*near }
+    }
+    if j.view==SCOUT { return Levels { motor: 0.66, rpm: 61.0 } }
+    if j.view==GALAXY { return Levels { motor: 0.11, rpm: 39.0 } }
+    Levels { motor: 0.25, rpm: 47.0 }
+}
+
+pub fn sound_tick(mut m: Sound, j: Journey, enabled: bool) -> bool needs { Desktop } {
+    let audible=enabled && !j.viewer.clock.paused
+    let target=listen(mut m,j,audible)
+    if !audible && m.volume<0.0001 { m.active=0; return true }
+    let queued=Desktop.audio_queue([])
+    let enough=lead_target(mut m.lead,queued)
+    let block=[0.0f32;512]
+    for _ in 0..QUEUE_BLOCKS {
+        if queued<0 { return false }
+        if queued>=enough { break }
+        synth(mut m,target,audible,mut block)
+        queued=Desktop.audio_queue(block)
+    }
+    if queued>=0 { m.lead.last=queued }
+    queued>=0
+}

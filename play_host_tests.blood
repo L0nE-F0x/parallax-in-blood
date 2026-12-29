@@ -1,0 +1,464 @@
+namespace parallax
+
+priv fn sample_host(name:str) -> Option<PlayHost> needs { std.sys.Fs } {
+    let text=std.sys.Fs.read_text("play/samples/$name.pxs") ?? return .None
+    let j=grid_fixture()
+    j.editor.slots=4
+    if !install_layout(mut j,text,true) { return .None }
+    host_open_in(j,"Garden",false,"",[0u8;32])
+}
+
+// Walk north for n ticks.
+priv fn walk(mut h:PlayHost,n:i32) -> bool {
+    for _ in 0i32..n { if !host_tick(mut h,0,-100,0) { return false } }
+    true
+}
+
+test "a win runs its effects before the end screen, and R starts over at tick 0" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let first=play.digest(h.state)
+        assert h.menu==MENU_NONE && h.state.tick==0 && walk(mut h,400)
+        assert h.state.status==play.WON && h.menu==MENU_WON && h.state.collected==1
+        // The runtime stops at the win. Only the picture goes on.
+        let last=h.state.tick
+        assert walk(mut h,20) && h.state.tick==last
+        assert host_key(mut h,KEY_RESTART) is .Restart
+        assert host_restart(mut h,1) && play.digest(h.state)==first && h.menu==MENU_NONE && h.over==0
+    }
+}
+
+test "final impact retires earlier advice and still shows an authored final line" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.say=120
+        h.intro=120
+        h.state.tick=355
+        h.state.message=7
+        h.state.message_tick=232
+        assert host_numbers(h)[19]==100
+        for status in [play.WON,play.LOST] {
+            h.state.status=status
+            h.state.message_tick=232
+            assert host_numbers(h)[19]==0 && host_numbers(h)[29]==0
+            h.state.message_tick=h.state.tick
+            assert host_numbers(h)[19]==100 && host_numbers(h)[29]==0
+        }
+    }
+}
+
+test "both players show the same time: a countdown rounds up, a result rounds down" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let time_at=13u64
+        let elapsed_at=24u64
+        h.doc.settings[17]=30
+        h.state.tick=959
+        // 7.99 s is 0:07.9, never 0:08.
+        assert host_numbers(h)[elapsed_at]==79
+        // 10 s and one tick still shows 0:11. The screen divides by ten, rounded up.
+        for (left,shown) in [(1201u32,11i32),(1200,10),(1,1),(0,0)] {
+            h.state.time_left=left
+            assert (host_numbers(h)[time_at]+9)/10==shown
+        }
+        h.doc.settings[17]=0
+        assert host_numbers(h)[time_at]== -1
+    }
+}
+
+test "menus move with keys, pause freezes the rules and only wanted keys leave" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        host_title(mut h)
+        assert walk(mut h,50) && h.state.tick==0
+        assert host_key(mut h,KEY_BACK) is .Leave
+        // P and Start never leave, wherever the player is.
+        assert host_key(mut h,KEY_PAUSE) is .Nothing && h.menu==MENU_TITLE
+        for ended in [MENU_WON,MENU_LOST] {
+            h.menu=ended
+            assert host_key(mut h,KEY_PAUSE) is .Nothing && h.menu==ended && host_key(mut h,KEY_BACK) is .Leave
+        }
+        h.menu=MENU_PAUSED
+        assert host_key(mut h,KEY_PAUSE) is .Resume
+        host_title(mut h)
+        assert host_key(mut h,KEY_ACCEPT) is .Begin
+        h.menu=MENU_NONE
+        assert walk(mut h,10) && h.state.tick==10
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing
+        let _=host_key(mut h,KEY_BACK)
+        assert h.menu==MENU_PAUSED && walk(mut h,30) && h.state.tick==10
+        assert host_key(mut h,KEY_BACK) is .Resume
+        h.saved=true
+        host_title(mut h)
+        assert host_key(mut h,KEY_ACCEPT) is .Continue
+    }
+}
+
+test "a save continues tick for tick, and a damaged, foreign or finished one changes nothing" {
+    provide { std.sys.Host } {
+        let .Some(a)=sample_host("waves") else { assert false; return }
+        assert walk(mut a,90)
+        let file=host_save(a)
+        let .Some(b)=sample_host("waves") else { assert false; return }
+        assert host_load(mut b,file.view_of()) && b.state.tick==90 && b.menu==MENU_NONE
+        assert walk(mut a,60) && walk(mut b,60) && play.digest(a.state)==play.digest(b.state)
+        let kept=play.digest(b.state)
+        for at in [0u64,20,60,file.len()/2,file.len()-1] {
+            let bad=file.clone()
+            bad[at]=bad[at]^255u8
+            if host_load(mut b,bad.view_of()) {
+                // Some bytes hold free values. A file that still loads must run.
+                assert at>40 && walk(mut b,5) && host_load(mut b,file.view_of()) && walk(mut b,60)
+            }
+            assert play.digest(b.state)==kept
+        }
+        assert !host_load(mut b,file[0..file.len()-1]) && !host_load(mut b,[]) && play.digest(b.state)==kept
+        let .Some(other)=sample_host("minimal") else { assert false; return }
+        let before=play.digest(other.state)
+        assert !host_load(mut other,file.view_of()) && play.digest(other.state)==before
+        assert walk(mut other,400) && other.state.status==play.WON
+        let done=host_save(other)
+        assert host_restart(mut other,1) && !host_load(mut other,done.view_of()) && other.state.tick==0
+    }
+}
+
+test "the stick follows the camera and keys reach the button the game uses" {
+    let s=[0i32;48]
+    for i in 0u64..48u64 { s[i]=play.SETTING_DEFAULT[i] }
+    assert host_aim(s,play.Gaze {},0.0,-1.0)==(0,-100) && host_aim(s,play.Gaze {},1.0,0.0)==(100,0)
+    // A quarter turn of the camera turns "up" with it.
+    s[29]=90
+    let (x,z)=host_aim(s,play.Gaze {},0.0,-1.0)
+    assert x== -100 && z.abs()<=1
+    let (dx,dz)=host_aim(s,play.Gaze {},1.0,1.0)
+    assert dx*dx+dz*dz<=10200
+    s[6]=0
+    assert (host_buttons(s,1)&play.DASH)!=0
+    s[6]=20
+    assert host_buttons(s,1)==play.JUMP && host_buttons(s,2)==play.DASH
+}
+
+test "a plan names the step that is wrong and frames are title, end or different ticks" {
+    let steps:Vec<PlanStep> = []
+    assert read_plan("{\"steps\":[{\"ticks\":60,\"z\":-100},{\"ticks\":3,\"x\":50,\"dash\":true,\"jump\":true}]}",mut steps).is_empty()
+    assert steps.len()==2 && steps[1].until==63 && steps[1].buttons==(play.DASH|play.JUMP) && steps[0].z== -100
+    for bad in [("{","JSON"),("{\"steps\":[]}","steps"),("{\"steps\":[{\"x\":1}]}","Step 1"),("{\"steps\":[{\"ticks\":0}]}","Step 1"),
+                ("{\"steps\":[{\"ticks\":1},{\"ticks\":1,\"x\":101}]}","Step 2"),("{\"steps\":[{\"ticks\":1,\"dash\":1}]}","step 1"),
+                ("{\"steps\":[{\"ticks\":72000},{\"ticks\":1}]}","longer"),("{\"steps\":[{\"ticks\":1.5}]}","Step 1")] {
+        let none:Vec<PlanStep> = []
+        assert read_plan(bad.0,mut none).contains(bad.1)
+    }
+    let .Some(m)=read_moments("title,0,240,end") else { assert false; return }
+    assert m.len()==4 && m[0].kind==0 && m[2].tick==240 && m[3].kind==2
+    for bad in ["","1,1","-1","01","2.5","win","1,,2","title,title","../x"] { assert read_moments(bad) is .None }
+}
+
+test "game tools take exactly their own arguments, also from an exported player" {
+    let .Some(o)=options(["--game-replay","dir","--plan","p.json","--frames","title,240,end","--out","o","--size","1280x720","--seed","7"]) else { assert false; return }
+    assert o.mode is .GameReplay && o.moments=="title,240,end" && o.seed==7 && o.project=="dir" && o.width==1280
+    let own=Options { studio:3,project:"bundled" }
+    let .Some(q)=parse_options(["--game-replay","--plan","p.json","--frames","end","--out","o"],own) else { assert false; return }
+    assert q.project=="bundled" && q.width==1280 && q.seed==1
+    assert options(["--game-report","dir"]) is .Some
+    for bad in ["--game-replay dir","--game-replay --plan","--plan p.json","--seed 2","--game-report dir --plan p","--game-report dir --frames 1"] {
+        assert options(bad.split(" ")) is .None
+    }
+}
+
+test "the drawn hero turns to each shot, holds that look and returns to walking" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        assert host_tick(mut h,0,0,0)
+        let fired=false
+        for _ in 0i32..240i32 {
+            // Walk east. The target decides where the shot goes.
+            assert host_tick(mut h,100,0,play.ACTION)
+            if h.aim.hold<0.34 { continue }
+            fired=true
+            for i in 0u64..h.count {
+                let o=h.now[i]
+                if o.source==2 && (o.flags&1)==0 && around(h.aim.to-o.yaw).abs()<0.001 { break }
+                assert i+1<h.count
+            }
+            break
+        }
+        assert fired
+        for _ in 0i32..12i32 { assert host_tick(mut h,100,0,0) }
+        let p=h.now[player_row(h)]
+        // A tenth of a second later the picture still shows the attack.
+        assert around(held_yaw(h,p.yaw,1.0)-h.aim.to).abs()<0.15
+        for _ in 0i32..150i32 { assert host_tick(mut h,100,0,0) }
+        let q=h.now[player_row(h)]
+        assert around(held_yaw(h,q.yaw,1.0)-q.yaw).abs()<0.01
+    }
+}
+
+test "shots at the player are red unless the author chose a colour" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        let mine=0i32
+        let theirs=0i32
+        for _ in 0i32..600i32 {
+            if !host_tick(mut h,0,0,play.ACTION) { assert false; return }
+            for i in 0u64..h.count {
+                let o=h.now[i]
+                if (o.flags&1)!=0 || role_of(h,o)!=play.SHOT { continue }
+                if o.source==2 { mine+=1; assert !hostile(h,o) }
+                if o.source==12 {
+                    theirs+=1
+                    assert hostile(h,o) && shot_ink(h,o)==DANGER
+                    let part=o.part.to_u64()
+                    h.doc.components[part][14]=0x44aaff
+                    assert !hostile(h,o)
+                    h.doc.components[part][14]= -1
+                }
+            }
+        }
+        assert mine>0 && theirs>0
+    }
+}
+
+test "the ground follows the interpolated player without a second sprite underfoot" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let at=player_row(h)
+        h.order=[at.to_i32()]
+        h.now[at].x=h.before[at].x+1.0
+        let camera=[0.0f64;8]
+        let floor=host_stage(h,0.0,0.5,camera,0.5)
+        assert floor[44]==(h.before[at].x+0.5).to_f32() && floor[75]>0.0
+        let marks:Vec<f32> = []
+        host_marks(h,mut marks,0.5,0.0)
+        assert marks.is_empty()
+        // Shield and haste still have their own effects.
+        h.state.shield=30
+        h.state.haste=30
+        host_marks(h,mut marks,0.5,0.0)
+        assert marks.len()==24 && marks[8]==0.0 && marks[20]==3.0
+        h.doc.settings[26]=play.FIRST_PERSON
+        assert host_stage(h,0.0,0.5,camera,0.5)[75]==0.0
+        h.doc.settings[26]=1
+        host_title(mut h)
+        assert host_stage(h,0.0,0.5,camera,0.5)[75]==0.0
+    }
+}
+
+test "a melee attack draws an arc in the accent colour towards the nearest target" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        assert host_tick(mut h,0,0,0)
+        h.state.settings[8]=play.BY_MELEE
+        h.sparks.clear()
+        let at=player_row(h)
+        let foe=0u64
+        for i in 0u64..h.count { if role_of(h,h.now[i])==play.TURRET { foe=i } }
+        h.now[foe].x=h.now[at].x+1.2
+        h.now[foe].z=h.now[at].z
+        host_event(mut h,play.Event { code:8,id:h.now[at].id,x:h.now[at].x,y:0.0,z:h.now[at].z })
+        assert h.aim.swing==1.0 && h.aim.to==std.f64.atan2(1.2,0.0)
+        let accent=scale3(h.looks.accent,1.5)
+        assert h.sparks.len()==20
+        for s in h.sparks { assert s.ink==accent && s.x>h.now[at].x-0.6 }
+    }
+}
+
+test "a new run replaces an older one at a checkpoint, or when it has gone on for longer" {
+    let h=PlayHost {}
+    h.state.tick=300
+    assert save_ripe(h)
+    h.kept=true
+    h.disk=300
+    assert !save_ripe(h)
+    h.state.tick=301
+    assert save_ripe(h)
+    // Playing for longer is no match for a checkpoint.
+    h.marked=true
+    assert !save_ripe(h)
+    h.state.checkpoint=4
+    assert save_ripe(h)
+}
+
+test "keys, hearts and the dash meter follow what rules have given the player" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let start=h.doc.settings
+        let before=host_numbers(h)
+        assert start[6]==0 && start[8]!=play.BY_MELEE && (host_buttons(host_now(h),1)&play.JUMP)==0 && before[4]==start[14]
+        // Boots, a sword, five hearts and a slower dash, as set_jump and its kin leave them.
+        h.state.settings[6]=20
+        h.state.settings[8]=play.BY_MELEE
+        h.state.settings[14]=5
+        h.state.settings[3]=100
+        h.state.settings[5]=1200
+        h.state.cooldown=0.6
+        let after=host_numbers(h)
+        assert host_buttons(host_now(h),1)==play.JUMP && host_buttons(host_now(h),4)==play.ACTION
+        // More hearts start empty.
+        assert after[4]==5 && after[3]==before[3]
+        std.r#test.assert_eq("moves",after[23],before[23]|7)
+        // 0.6 of 10 seconds are left.
+        std.r#test.assert_eq("dash meter",after[27],94i32)
+        assert h.doc.settings==start
+        // Colours and light are never the player's and stay those of the scene.
+        for k in 26u64..48 { assert host_now(h)[k]==start[k] }
+    }
+}
+
+test "the author's words go in turn to the counters on the screen, and none keeps the old ones" {
+    let own=counter_names("",[true,true,true],"Score")
+    assert own[0]=="Collected" && own[1]=="Defeated" && own[2]=="Score"
+    assert counter_names("Pots",[true,false,false],"Score")[0]=="Pots" && counter_names("Pots",[false,false,true],"Score")[2]=="Pots"
+    let two=counter_names("Gems, Wolves",[true,true,false],"Score")
+    assert two[0]=="Gems" && two[1]=="Wolves"
+    // With levels the corner has the total, so the points of this one need another word.
+    assert counter_names("",[false,false,true],"This level")[2]=="This level" && counter_names("Pots",[false,false,true],"This level")[2]=="Pots"
+    // A missing or empty name keeps its own word, and one too many is left out.
+    let gap=counter_names(" , Wolves,Pots,More",[true,true,true],"Score")
+    assert gap[0]=="Collected" && gap[1]=="Wolves" && gap[2]=="Pots" && counter_names("Gems",[true,true,false],"Score")[1]=="Defeated"
+}
+
+test "the goal line changes when the goal opens, and the screen gets twelve lines" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        while h.doc.texts.len()<34 { h.doc.texts.push("") }
+        h.doc.texts[1]="Find the key."
+        h.state.goal_open=1
+        assert goal_text(h)=="Find the key." && host_words(h).ends_with("\nReach the goal") && host_words(h).split("\n").len()==12
+        h.doc.settings[19]=play.WIN_GOAL
+        assert goal_text(h)=="Find the key."
+        h.doc.settings[19]=play.WIN_COLLECT+play.WIN_GOAL
+        assert goal_text(h)=="Now get to the exit"
+        h.doc.texts[33]="Go home to your den"
+        assert goal_text(h)=="Go home to your den" && host_words(h).ends_with("\nGo home to your den")
+        h.state.goal_open=0
+        assert goal_text(h)=="Find the key."
+        h.state.goal_open=1
+        h.doc.settings[19]=play.WIN_COLLECT
+        assert goal_text(h)=="Find the key."
+    }
+}
+
+test "a level is edited in the light it is played in" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let s=h.doc.settings
+        s[40]=2
+        let light=Settings { exposure:4,sun:7,cover:3 }
+        let rows=play_looks(s,light).rows
+        let seen=edit_stage(s,light,1.5)
+        assert seen.len()==108 && seen[3]==1.5f32
+        // Sun, fill, sky, ground colour and tone are those of the game. Only the mist and the far edge differ.
+        for i in 4u64..40u64 { assert i==19 || i==35 || seen[i]==rows[i] }
+        assert seen[79]==rows[56] && seen[75]==0.0f32
+        assert seen[19]<=rows[19] && seen[35]>=rows[35]
+        for i in 48u64..56u64 { assert seen[i+52]==rows[i] }
+    }
+}
+
+test "a camera behind the player turns with the look, steers the stick and keeps out of walls" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.doc.settings[26]=play.THIRD_PERSON
+        h.doc.settings[27]=20
+        h.doc.settings[28]=60
+        assert host_restart(mut h,1)
+        for turn in [0i32,700,2048,3333] {
+            host_watch(mut h,play.look_units(turn,-200))
+            h.room=1.0
+            let c=host_camera(h,1.0,play.title_camera(h.portrait,1.78,0.0))
+            // It looks at the player along the look, from the other side.
+            let gap=[c[5]-c[0],c[6]+surface.GRID_Y-c[1],c[7]-c[2]]
+            let long=(gap[0]*gap[0]+gap[1]*gap[1]+gap[2]*gap[2]).sqrt()
+            // Here a yaw of 0 looks along -Z.
+            let off=c[3]-std.f64.atan2(gap[0],-gap[2])
+            assert off.sin().abs()<0.0001 && off.cos()>0.0 && (c[4]-(gap[1]/long).asin()).abs()<0.0001
+            assert long<6.33 && c[1]>surface.GRID_Y
+            // Up on the stick goes the same way over the ground.
+            let (x,z)=host_aim(h.doc.settings,h.gaze,0.0,-1.0)
+            let flat=(gap[0]*gap[0]+gap[2]*gap[2]).sqrt()
+            assert (x.to_f64()-100.0*gap[0]/flat).abs()<0.8 && (z.to_f64()-100.0*gap[2]/flat).abs()<0.8
+        }
+        // Without a look in the buttons it stays, and other cameras never turn.
+        let was=h.gaze.turn
+        host_watch(mut h,7)
+        assert h.gaze.turn==was && look_word(h)!=0
+        h.doc.settings[26]=1
+        host_watch(mut h,play.look_units(5,5))
+        assert h.gaze.turn==was && look_word(h)==0
+    }
+}
+
+test "inventory labels use level words and single-letter fallbacks only while needed" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        while h.doc.texts.len()<play.MAX_TEXTS { h.doc.texts.push("") }
+        h.doc.texts[play.ITEM_TEXT]=" Bolts "
+        h.doc.texts[play.ITEM_TEXT+2]="Blue glass"
+        assert host_numbers(h)[40]==0 && host_words(h).split("\n").len()==12
+        h.state.inventory=[1u32,0,9999,0]
+        let n=host_numbers(h)
+        assert n[40]==5 && n[41]==1 && n[42]==0 && n[43]==9999 && n[44]==0
+        assert host_words(h).ends_with("\nBolts\nB\nBlue glass\nD")
+    }
+}
+
+test "a waiting shop keeps the author's message and clears its hint on departure" {
+    provide { std.sys.Host } {
+        let text=std.sys.Fs.read_text("play/samples/minimal.pxs") ?? { assert false; return }
+        let scene=text.replace("3 3 0 0\n","3 3 1 1\n").replace("3 0 1 0 0 3 - -","0 4 1 0 0 3 - -")
+            .replace("3 4 1 0 0 0 60 270 0 0 0 0 100 0 -1","3 15 0 0 0 0 0 0 0 0 0 0 100 0 -1\n18 3 2 6 0 1 0\n37 Pearls")
+        let j=grid_fixture()
+        j.editor.slots=4
+        assert install_layout(mut j,scene,true)
+        let h=host_open_in(j,"Market",false,"",[0u8;32]) ?? { assert false; return }
+        assert walk(mut h,1)
+        let n=host_numbers(h)
+        assert host_lines(h,mut n).split("\n")[5]=="Pearls · need 2 more" && n[19]==100
+        h.said="The bell rings"
+        h.say=1
+        n=host_numbers(h)
+        assert host_lines(h,mut n).split("\n")[5]=="The bell rings" && n[19]==4
+        assert walk(mut h,90)
+        n=host_numbers(h)
+        assert !host_lines(h,mut n).contains("need 2 more") && n[19]==0
+    }
+}
+
+test "title camera glides around the player, saves no pose and reaches the authored view" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let .Some(ref)=sample_host("minimal") else { assert false; return }
+        let first=play.digest(h.state)
+        host_title(mut h)
+        assert walk(mut h,60) && play.digest(h.state)==first && h.sway>0.0
+        // Worst-case half turn. A chord between these eyes would come
+        // straight through the player on Start.
+        h.portrait.yaw=std.f64.PI
+        let row=play.title_camera(h.portrait,1.78,h.sway)
+        let camera=host_camera(h,1.0,row)
+        let tall=hero_height(h)
+        assert ((camera[1]-surface.GRID_Y)-row[3]*tall).abs()<0.00001
+        assert (host_lens(h,0.0,row)-(38.0*std.f64.PI/360.0).tan()).abs()<0.00001
+        h.menu=MENU_NONE
+        h.age=0
+        assert host_camera(h,0.0,row)==camera
+        let last=camera
+        for _ in 0..100 {
+            assert host_tick(mut h,0,0,0) && host_tick(mut ref,0,0,0)
+            let c=host_camera(h,1.0,row)
+            let dist=flat(c[0]-c[5],c[2]-c[7])
+            assert dist>tall*2.4 && flat(c[0]-last[0],c[2]-last[2])<1.0
+            last=c
+        }
+        assert h.blend==1.0
+        assert play.digest(ref.state)==play.digest(h.state)
+        let still=play.title_camera(ref.portrait,1.78,0.0)
+        assert host_camera(ref,1.0,still)==last
+        assert host_lens(h,1.0,row)==host_lens(ref,1.0,still)
+        host_title(mut h)
+        h.menu=MENU_NONE
+        cut_to_game(mut h)
+        assert h.blend==1.0 && h.blend_was==1.0
+        assert host_camera(h,0.0,row)==host_camera(ref,0.0,still)
+    }
+}

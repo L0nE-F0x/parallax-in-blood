@@ -1,0 +1,88 @@
+namespace parallax
+
+// Sound output through SDL3. The game thread fills interleaved stereo floats.
+// SDL copies them, converts the rate and owns the playback thread, so no
+// callback crosses the language boundary. These are the calls audio.c used to
+// provide, under the same C names, so main.blood and Studio did not change.
+priv extern service Speaker {
+    fn start(flags:u32) -> bool = "SDL_InitSubSystem"
+    fn stop(flags:u32) = "SDL_QuitSubSystem"
+    fn device(id:u32,spec:AudioSpec,callback:u64,user:u64) -> u64 = "SDL_OpenAudioDeviceStream"
+    fn destroy(stream:u64) = "SDL_DestroyAudioStream"
+    fn put(stream:u64,@ptr samples:[f32],bytes:i32) -> bool = "SDL_PutAudioStreamData"
+    fn queued(stream:u64) -> i32 = "SDL_GetAudioStreamQueued"
+    fn paused(stream:u64) -> bool = "SDL_AudioStreamDevicePaused"
+    fn resume(stream:u64) -> bool = "SDL_ResumeAudioStreamDevice"
+    fn globals() -> u32 = "SDL_GetGlobalProperties"
+    fn keep(group:u32,name:std.ffi.CStr,value:u64) -> bool = "SDL_SetPointerProperty"
+    fn kept(group:u32,name:std.ffi.CStr,missing:u64) -> u64 = "SDL_GetPointerProperty"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+}
+
+// SDL_AudioSpec
+@repr(C) @derive(Copy)
+priv struct AudioSpec {
+    format:u32
+    channels:i32
+    freq:i32
+}
+
+priv const AUDIO:u32 = 0x10
+priv const FLOAT32:u32 = 0x8120
+priv const DEFAULT_PLAYBACK:u32 = 0xffffffff
+// Blood has no mutable globals. SDL keeps the one open stream under this name.
+priv const STREAM:std.ffi.CStr = c"parallax.playback"
+
+priv fn stream() -> u64 needs { Speaker } { Speaker.kept(Speaker.globals(),STREAM,0) }
+
+priv fn no_sound() -> i32 needs { Speaker,std.sys.Stdio } {
+    let why=Speaker.error().to_str() ?? "unknown"
+    std.sys.Stdio.eprintln("Parallax | sound disabled | $why")
+    -1
+}
+
+@export("px_audio_close")
+pub fn audio_close() {
+    provide { Speaker } {
+        let s=stream()
+        if s==0 { return }
+        Speaker.destroy(s)
+        let _=Speaker.keep(Speaker.globals(),STREAM,0)
+        Speaker.stop(AUDIO)
+    }
+}
+
+@export("px_audio_open")
+pub fn audio_open() -> i32 {
+    provide { Speaker,std.sys.SystemStdio } {
+        if stream()!=0 { return 0 }
+        if !Speaker.start(AUDIO) { return no_sound() }
+        let s=Speaker.device(DEFAULT_PLAYBACK,AudioSpec { format:FLOAT32,channels:2,freq:24000 },0,0)
+        if s==0 || !Speaker.keep(Speaker.globals(),STREAM,s) {
+            let code=no_sound()
+            if s!=0 { Speaker.destroy(s) }
+            Speaker.stop(AUDIO)
+            return code
+        }
+        0
+    }
+}
+
+// Empty input queries the current backlog. SDL counts bytes before conversion,
+// so the return value is always in 24 kHz stereo frames.
+@export("px_audio_queue")
+pub fn audio_queue(samples:[f32]) -> i32 {
+    provide { Speaker,std.sys.SystemStdio } {
+        let s=stream()
+        let n=samples.len()
+        if s==0 || n%2!=0 || n>536870911 { return -1 }
+        if n>0 && !Speaker.put(s,samples,n.to_i32()*4) { return no_sound() }
+        let bytes=Speaker.queued(s)
+        if bytes<0 { return no_sound() }
+        let frames=bytes/8
+        // SDL opens the device paused. Start it on real sound, or its first
+        // callback races the first synthesis.
+        if frames>=1024 && Speaker.paused(s) && !Speaker.resume(s) { return no_sound() }
+        frames
+    }
+}

@@ -1,0 +1,134 @@
+namespace play
+
+// Can this game go on from a loaded state? Everything the payload decides must
+// equal a fresh start of this level (`o`). The rest is refused only where step could trap,
+// read past a table or never end. A tighter limit would sooner or later refuse
+// a save the game wrote itself, so every number here is a wide one, one that
+// step keeps by the same name, or comes from the tables in schema.blood.
+priv const FASTEST:f64 = 1000.0      // m/s, ten times what the settings allow
+priv const FARTHEST:f64 = 30000.0    // a step or an aim starts and ends near the world
+priv const MOST_CELL:i32 = 20100     // half metres in the world, and half a path field
+
+priv fn bounded(v:f64,most:f64) -> bool { v.abs()<=most }
+
+/// Nothing waits longer than the slowest shot flies.
+priv fn soon(until:u32,tick:u32) -> bool { until<=tick+longest_wait() }
+
+priv fn sound(s:State,o:State) -> bool {
+    sound_rules(s,o) && sound_player(s,o) && sound_objects(s,o) && sound_view(s) && sound_heard(s)
+}
+
+priv fn sound_rules(s:State,o:State) -> bool {
+    // What a rule has set stays marked for the rest of the run.
+    if (s.changed&o.changed)!=o.changed || !changes_fit(s.changed,s.settings) { return false }
+    for i in 0u64..26 { if s.settings[i]!=o.settings[i] && !is(s.changed,bit(i)) { return false } }
+    for i in 0u64..448 { if s.rules[i]!=o.rules[i] { return false } }
+    if !sound_footsteps(s,o) { return false }
+    let mutable=0u32
+    for i in 0u64..o.rule_count.to_u64() {
+        let event=rule(o,i,0)
+        let action=rule(o,i,3)
+        if inventory_event(event) && event>=SPEND_A { mutable|=bit((event-SPEND_A).to_u64()) }
+        if inventory_action(action) { mutable|=bit((action-ADD_A).to_u64()) }
+    }
+    for i in 0u64..4 {
+        if s.inventory[i]>ITEM_LIMIT || (!is(mutable,bit(i)) && s.inventory[i]!=o.inventory[i]) { return false }
+    }
+    s.rule_count==o.rule_count && s.base==o.base && s.player==o.player && s.no_ground==o.no_ground && s.by_look==o.by_look && s.total==o.total &&
+        s.tick<=LAST_TICK && s.status<=2 && s.count>=s.base && s.count<=128 && s.event_count<=32 &&
+        s.limit<=MOST && (s.limit>0)==(o.limit>0) && s.time_left<=MOST && s.score<=MOST &&
+        // settle adds these up.
+        s.enemies<=o.enemies && s.phase<=RULE_HIGH[5].to_u32() && s.phase_from<=s.tick &&
+        s.next_id>=SPAWN_ID && s.next_id<=2147483000 && s.random!=0
+}
+
+priv fn sound_player(s:State,o:State) -> bool {
+    let t=s.tick
+    let playing=s.status!=PLAYING || (s.lives>0 && (s.health>0)==(s.down_until==0))
+    let point=for i in 0u64..s.base.to_u64() {
+        if o.objects[i].id==s.checkpoint && o.role[i]==CHECKPOINT { break true }
+    } else { s.checkpoint==0 }
+    playing && point && s.health<=s.settings[14].to_u32() && s.lives<=o.lives && s.last_dash<=1 && s.last_action<=1 && s.buttons<=7 &&
+        s.streak<=9 && s.message<32 && s.message_tick<=t && s.last_hit_tick<=t && s.animation<=7 && s.goal_open<=1 &&
+        s.at_goal<=1 && s.grounded<=1 && (s.support<=s.count || s.support==LAND) && s.shield<=longest_wait() && s.haste<=longest_wait() &&
+        bounded(s.vel_x,FASTEST) && bounded(s.vel_y,FASTEST) && bounded(s.vel_z,FASTEST) &&
+        bounded(s.face_x,1.001) && bounded(s.face_z,1.001) &&
+        bounded(s.cooldown,FASTEST) && bounded(s.dash,FASTEST) && bounded(s.invulnerable,FASTEST) &&
+        soon(s.ledge_until,t) && soon(s.jump_until,t) && soon(s.dash_wait,t) && soon(s.dash_until,t) && s.dash_from<=t &&
+        soon(s.ready_dash,t) && soon(s.safe_until,t) && soon(s.ready_shot,t) && soon(s.swing_until,t) && s.swing_from<=t &&
+        soon(s.magnet_until,t) && soon(s.rapid_until,t) && soon(s.streak_until,t) && soon(s.down_until,t) &&
+        soon(s.push_tick,t) && soon(s.flow_tick,t) &&
+        // Not abs(): it traps on the lowest integer.
+        within(s.flow_x,-MOST_CELL,MOST_CELL) && within(s.flow_z,-MOST_CELL,MOST_CELL)
+}
+
+/// The template a copy was made from, by its public source ID.
+priv fn origin_of(o:State,source:u32) -> Option<u64> {
+    for k in 0u64..o.base.to_u64() {
+        if o.objects[k].id==source && has(o.flags[k],TEMPLATE) { return .Some(k) }
+    }
+    .None
+}
+
+/// Places never used are as a fresh start leaves them, so nothing can hide there.
+priv fn blank(s:State,o:State,i:u64) -> bool {
+    let p=s.objects[i]
+    let q=o.objects[i]
+    p.x==q.x && p.y==q.y && p.z==q.z && p.yaw==q.yaw && p.scale==q.scale && p.id==q.id && p.kind==q.kind && p.flags==q.flags && p.source==q.source &&
+        s.home_x[i]==o.home_x[i] && s.home_y[i]==o.home_y[i] && s.home_z[i]==o.home_z[i] &&
+        s.step_x[i]==o.step_x[i] && s.step_y[i]==o.step_y[i] && s.step_z[i]==o.step_z[i] &&
+        s.half_x[i]==o.half_x[i] && s.half_z[i]==o.half_z[i] && s.reach[i]==o.reach[i] && s.tall[i]==o.tall[i] && s.size[i]==o.size[i] &&
+        s.sin_yaw[i]==o.sin_yaw[i] && s.cos_yaw[i]==o.cos_yaw[i] && s.phase_of[i]==o.phase_of[i] && s.aim_x[i]==o.aim_x[i] && s.aim_z[i]==o.aim_z[i] &&
+        s.role[i]==o.role[i] && s.motion[i]==o.motion[i] && s.link[i]==o.link[i] && s.speed[i]==o.speed[i] && s.range[i]==o.range[i] &&
+        s.angle[i]==o.angle[i] && s.period[i]==o.period[i] && s.value[i]==o.value[i] && s.life[i]==o.life[i] && s.full[i]==o.full[i] &&
+        s.flags[i]==o.flags[i] && s.live[i]==o.live[i] && s.timer[i]==o.timer[i] && s.times[i]==o.times[i] && s.made[i]==o.made[i] &&
+        s.parent[i]==o.parent[i] && s.flash[i]==o.flash[i] && s.struck[i]==o.struck[i] && s.owner[i]==o.owner[i]
+}
+
+priv fn sound_objects(s:State,o:State) -> bool {
+    for i in 0u64..128 {
+        if i>=s.count.to_u64() {
+            if !blank(s,o,i) { return false }
+            continue
+        }
+        let copy=i>=s.base.to_u64()
+        let k=if copy { origin_of(o,s.objects[i].source) ?? return false } else { i }
+        let p=s.objects[i]
+        let q=o.objects[k]
+        let gone=copy && (s.live[i]&(PRESENT|DYING))==0
+        // A released copy keeps its numbers but no longer has a role.
+        let role=if gone { SCENERY } else { o.role[k] }
+        let motion=if gone { STILL } else { o.motion[k] }
+        let flags=if copy { (o.flags[k]&(SOLID|ONCE))|(s.flags[i]&OPTIONAL) } else { o.flags[k] }
+        if s.role[i]!=role || s.motion[i]!=motion || s.flags[i]!=flags || s.link[i]!=o.link[k] || s.range[i]!=o.range[k] ||
+            s.angle[i]!=o.angle[k] || s.period[i]!=o.period[k] || s.value[i]!=o.value[k] || s.full[i]!=o.full[k] ||
+            s.half_x[i]!=o.half_x[k] || s.half_z[i]!=o.half_z[k] || s.reach[i]!=o.reach[k] || s.tall[i]!=o.tall[k] ||
+            s.size[i]!=o.size[k] || p.kind!=q.kind || p.source!=q.id { return false }
+        if copy {
+            if p.id<SPAWN_ID || p.id>2147483000 || s.parent[i]>128 { return false }
+            if !bounded(s.home_x[i],WORLD) || !bounded(s.home_y[i],WORLD) || !bounded(s.home_z[i],WORLD) { return false }
+        } else if p.id!=q.id || s.parent[i]!=0 || s.owner[i]!=0 || s.home_x[i]!=o.home_x[i] || s.home_y[i]!=o.home_y[i] ||
+            s.home_z[i]!=o.home_z[i] { return false }
+        if !gone && (s.live[i]&ROUND)!=(o.live[k]&ROUND) { return false }
+        if s.live[i]>=STOPPED*2 || (!copy && has(s.flags[i],TEMPLATE) && (s.live[i]&(PRESENT|DYING))!=0) { return false }
+        if i==s.player.to_u64() && !present(s,i) { return false }
+        if s.speed[i]<0 || s.speed[i]>COLUMN_HIGH[5] || s.life[i]<0 || s.life[i]>s.full[i] { return false }
+        if !soon(s.timer[i],s.tick) || !soon(s.flash[i],s.tick) || s.struck[i]>s.tick { return false }
+        if !bounded(p.x,WORLD) || !bounded(p.y,WORLD) || !bounded(p.z,WORLD) || !bounded(p.yaw,3.1416) ||
+            !(p.scale>0.0 && p.scale<=s.size[i]) || p.flags>4095 { return false }
+        if !bounded(s.step_x[i],FARTHEST) || !bounded(s.step_y[i],FARTHEST) || !bounded(s.step_z[i],FARTHEST) ||
+            !bounded(s.sin_yaw[i],1.0001) || !bounded(s.cos_yaw[i],1.0001) || !(s.phase_of[i]>=0.0 && s.phase_of[i]<=1100.0) ||
+            !bounded(s.aim_x[i],FARTHEST) || !bounded(s.aim_z[i],FARTHEST) { return false }
+    }
+    true
+}
+
+/// Events are only shown, but a host looks up a message by its number.
+priv fn sound_view(s:State) -> bool {
+    for e in s.events {
+        // 20 and 21 are cues of the hosts and never come from here.
+        let known=if e.code>19 { e.code>=E_SOUND_AT && e.code<=E_SOUND_END && e.id<=64 && (e.id>0 || e.code==E_SOUND_END) } else { true }
+        if !known || (e.code==E_MESSAGE && e.id>=32) || !bounded(e.x,WORLD) || !bounded(e.y,WORLD) || !bounded(e.z,WORLD) { return false }
+    }
+    true
+}

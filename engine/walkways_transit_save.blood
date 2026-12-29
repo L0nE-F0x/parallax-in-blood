@@ -1,0 +1,148 @@
+namespace engine
+
+// PXTR v1 binds the initial deck geometry, initial spawn layouts and
+// directed links. Record ownership in the link seats and variable-length
+// floor records. Speed and legal destinations come from the authored roster.
+pub const MAX_TRANSIT_SAVE:u64 = 25056
+priv const TRANSIT_MAGIC:u32 = 0x52545850
+
+pub fn transit_save_size(t:WalkTransit) -> u64 {
+    let n=32+16*t.count
+    for i in 0u64..t.world.count { n+=crowd_save_size(t.world.floors[i]) }
+    n
+}
+
+pub fn transit_save(t:WalkTransit,mut out:[u8]) -> u64 fails { CrowdError } {
+    let n=transit_save_size(t)
+    if out.len()<n { fail CrowdError { why:"Provide $n bytes for this transit checkpoint." } }
+    crowd_put(mut out,0,[TRANSIT_MAGIC,1u32,t.layout,t.world.tick,t.world.count.to_u32(),
+                          t.count.to_u32(),t.population.to_u32()])
+    let at=28u64
+    for i in 0u64..t.count {
+        let r=t.rides[i]
+        crowd_put(mut out,at,[r.actor,r.departed,r.boarded.x.to_bits(),r.boarded.z.to_bits()])
+        at+=16
+    }
+    for i in 0u64..t.world.count {
+        let len=crowd_save_size(t.world.floors[i])
+        let _=crowd_save(t.world.floors[i],mut out[at..at+len])?
+        at+=len
+    }
+    let sum=crowd_checksum(out[0..at])
+    crowd_put(mut out,at,[sum])
+    n
+}
+
+// One outgoing edge per terminal stop. After at most count edges the
+// route ends or repeats. Gates and queues can delay a trip indefinitely,
+// never shorten the travel time or skip an intermediate stop.
+priv fn transit_earliest(t:WalkTransit,p:WalkTicket,deck:u32,goal:u32) -> u32 {
+    let floor=p.home
+    let stop=p.goal
+    let when=0u32
+    if p.goal==p.next {
+        for _ in 0u64..t.count+1 {
+            if floor==deck && stop==goal { return when }
+            let i=transit_link(t,floor,stop) ?? break
+            let l=t.links[i]
+            if when==0 { when=1 }
+            when+=1+l.ticks
+            floor=l.to
+            stop=l.goal
+        }
+    }
+    0xffffffff
+}
+
+priv fn transit_claim(t:WalkTransit,actor:u32,mut seen:[bool;768]) -> WalkTicket fails { CrowdError } {
+    let i=transit_ticket(t,actor) ?? { fail CrowdError { why:"Unknown traveller $actor in checkpoint." } }
+    if seen[i] { fail CrowdError { why:"Traveller $actor cannot occupy two decks or passages." } }
+    seen[i]=true
+    t.roster[i]
+}
+
+/// Recreate the original network first. The candidate's decks, roster
+/// coverage, seats and clocks are validated before replacing live state.
+pub fn transit_load(mut t:WalkTransit,bytes:[u8]) fails { CrowdError } {
+    let n=bytes.len()
+    if n<32+16*t.count+48*t.world.count || n>MAX_TRANSIT_SAVE ||
+       crowd_read(bytes,0)!=TRANSIT_MAGIC || crowd_read(bytes,4)!=1 ||
+       crowd_read(bytes,8)!=t.layout || crowd_read(bytes,12)>40000000 ||
+       crowd_read(bytes,16).to_u64()!=t.world.count || crowd_read(bytes,20).to_u64()!=t.count ||
+       crowd_read(bytes,24).to_u64()!=t.population || crowd_checksum(bytes[0..n-4])!=crowd_read(bytes,n-4) {
+        fail CrowdError { why:"Expected an intact PXTR v1 checkpoint for this network and roster." }
+    }
+    let tick=crowd_read(bytes,12)
+    let seen=[false;768]
+    let rides=[WalkCab {};16]
+    let at=28u64
+    for i in 0u64..t.count {
+        let id=crowd_read(bytes,at)
+        let when=crowd_read(bytes,at+4)
+        let boarded=crowd_point(crowd_float(bytes,at+8),crowd_float(bytes,at+12))
+        at+=16
+        if id==0 {
+            if when!=0 || boarded.x.to_bits()!=0 || boarded.z.to_bits()!=0 {
+                fail CrowdError { why:"Empty passage has a boarding record." }
+            }
+            continue
+        }
+        let p=transit_claim(t,id,mut seen)?
+        let l=t.links[i]
+        if when<2 || when>tick || transit_earliest(t,p,l.from,l.board)>=when {
+            fail CrowdError { why:"Invalid trip or departure time for traveller $id." }
+        }
+        let a=walk_slot(t.world,l.from) ?? { fail CrowdError { why:"No boarding deck." } }
+        let stop=t.world.floors[a].stops[l.board.to_u64()]
+        if !crowd_clear(t.world.floors[a],boarded,0) ||
+           crowd_len(crowd_delta(boarded,stop))>t.world.decks[a].space.radius+0.26 {
+            fail CrowdError { why:"Traveller $id did not board at this stop." }
+        }
+        rides[i]=WalkCab { actor:id,departed:when,speed:p.speed,boarded }
+    }
+    let next=walkways()
+    next.count=t.world.count
+    next.decks=t.world.decks
+    next.tick=tick
+    for i in 0u64..next.count {
+        if at+48>n-4 { fail CrowdError { why:"Missing a transit floor record." } }
+        let amount=crowd_read(bytes,at+12).to_u64()
+        if amount>CROWD_LIMIT || at+48+32*amount>n-4 {
+            fail CrowdError { why:"Invalid transit floor size. Check counts and byte length." }
+        }
+        let deck=next.decks[i].id
+        let f=walk_copy(t.world.floors[i])
+        f.count=amount
+        f.agents=[CrowdAgent {};192]
+        for j in 0u64..amount {
+            let k=at+44+32*j
+            let id=crowd_read(bytes,k)
+            let p=transit_claim(t,id,mut seen)?
+            if j>0 && f.agents[j-1].id>=id { fail CrowdError { why:"Keep floor travellers in ID order." } }
+            let goal=crowd_read(bytes,k+4)
+            if p.goal==p.next {
+                if transit_earliest(t,p,deck,goal)>tick {
+                    fail CrowdError { why:"Unreachable deck or destination for traveller $id." }
+                }
+                p.goal=goal
+                p.next=goal
+            } else if p.home!=deck {
+                fail CrowdError { why:"Local patrol $id cannot transfer to another deck." }
+            }
+            f.agents[j]=CrowdAgent { id,speed:p.speed,goal:p.goal,next:p.next }
+        }
+        let len=crowd_save_size(f)
+        crowd_load(mut f,bytes[at..at+len])?
+        if f.report.tick!=tick || (tick==0 && (f.report.open!=f.space.gate || crowd_layout(f)!=f.layout)) {
+            fail CrowdError { why:"Use matching clocks and original tick-zero positions." }
+        }
+        at+=len
+        next.floors[i]=move f
+    }
+    if at!=n-4 { fail CrowdError { why:"Unexpected bytes after the transit decks." } }
+    for i in 0u64..t.population {
+        if !seen[i] { fail CrowdError { why:"Missing traveller in the transit checkpoint." } }
+    }
+    t.world=move next
+    t.rides=rides
+}

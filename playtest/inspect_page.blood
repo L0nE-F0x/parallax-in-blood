@@ -1,0 +1,211 @@
+namespace playtest
+
+// Every quoted token in this file comes from the engine's enums. Placements,
+// messages, sound files and rules keep their numeric identities. The caller
+// resolves human-facing labels against the same project revision.
+priv fn frame_input(h:Hold) -> str {
+    let word="{\"x\":${h.x},\"z\":${h.z},\"dash\":${h.keys&play.DASH!=0},\"action\":${h.keys&play.ACTION!=0},\"jump\":${h.keys&play.JUMP!=0}"
+    if play.units_of(h.keys) is .Some(pair) { word.push(",\"turn\":${pair.0},\"tilt\":${pair.1}") }
+    word.push("}")
+    word
+}
+
+priv fn frame_objective(q:play.Objective,s:play.State) -> str {
+    let need:Vec<str> = []
+    for i in 0u64..play.WINS.len() {
+        if q.win&(1i32<<i.to_i32())!=0 { need.push("\"${play.WINS[i]}\"") }
+    }
+    let word="{\"requires\":[${std.text.join(need,",")}],\"required_left\":${q.required_left},\"left\":${ids_json(q.left)}"
+    if q.left_more>0 { word.push(",\"left_more\":${q.left_more}") }
+    if q.win&play.WIN_GOAL!=0 { word.push(",\"goal_open\":${q.goal_open}") }
+    if q.win&play.WIN_COLLECT!=0 { word.push(",\"collected\":${s.collected},\"total\":${s.total}") }
+    if q.win&play.WIN_DEFEAT!=0 { word.push(",\"defeated\":${s.defeated},\"enemies\":${s.enemies}") }
+    if q.win&play.WIN_SCORE!=0 { word.push(",\"target_score\":${q.target_score}") }
+    if q.time_wins { word.push(",\"time_wins\":true") }
+    word.push("}")
+    word
+}
+
+priv fn frame_contacts(log:play.HitLog) -> str {
+    let rows:Vec<str> = []
+    for c in log.contacts {
+        let word="{\"id\":${c.id},\"role\":\"${play.ROLES[c.role.to_u64()]}\",\"entered\":${c.entered}"
+        if c.source!=0 && c.source!=c.id { word.push(",\"source_id\":${c.source}") }
+        if c.link!=0 { word.push(",\"link_id\":${c.link}") }
+        if c.role==play.GOAL { word.push(",\"goal_open\":${c.goal_open}") }
+        if c.role==play.HAZARD { word.push(",\"active\":${c.active}") }
+        if c.role==play.ENEMY && c.dodging { word.push(",\"dodging\":true") }
+        if c.role==play.HAZARD || c.role==play.ENEMY {
+            if c.protected { word.push(",\"invulnerable\":true") }
+            if c.shield { word.push(",\"shielded\":true") }
+        }
+        if play.contact_damage(log,c.id) is .Some(amount) { word.push(",\"damage\":$amount") }
+        word.push("}")
+        rows.push(move word)
+    }
+    let out=",\"contacts\":[${std.text.join(rows,",")}]"
+    if log.contacts_more>0 { out.push(",\"contacts_more\":${log.contacts_more}") }
+    out
+}
+
+priv fn frame_actions(f:play.TickFrame) -> str {
+    let rows:Vec<str> = []
+    for a in f.actions {
+        let word="{\"rule\":${a.index},\"event\":\"${play.EVENTS[a.event.to_u64()]}\",\"action\":\"${play.ACTIONS[a.action.to_u64()]}\""
+        if a.event==play.ON_PHASE { word.push(",\"phase\":${a.phase}") }
+        if a.subject!=0 { word.push(",\"subject_id\":${a.subject}") }
+        if a.object!=0 { word.push(",\"object_id\":${a.object}") }
+        if a.action==5 { word.push(",\"text\":${a.text}") }
+        word.push(",\"count\":${a.count},\"value\":${a.value},\"times\":${a.times}}")
+        rows.push(move word)
+    }
+    let out=",\"actions\":[${std.text.join(rows,",")}]"
+    if f.actions_more>0 { out.push(",\"actions_more\":${f.actions_more}") }
+    rows.clear()
+    for g in f.gates {
+        rows.push("{\"id\":${g.id},\"role\":\"${play.ROLES[g.role.to_u64()]}\",\"open\":${g.open}}")
+    }
+    if !rows.is_empty() { out.push(",\"gate_changes\":[${std.text.join(rows,",")}]") }
+    if f.gates_more>0 { out.push(",\"gate_changes_more\":${f.gates_more}") }
+    out
+}
+
+priv fn damage_event(d:play.HitDetail,id:u32) -> str {
+    let out=",\"cause\":\"${play.HIT_KINDS[d.kind.to_u64()]}\",\"health_before\":${d.before},\"health_after\":${d.after},\"damage\":${d.before-d.after}"
+    if d.contact>0 && d.contact!=id { out.push(",\"contact_id\":${d.contact}") }
+    if d.rule>=0 { out.push(",\"rule\":${d.rule}") }
+    out
+}
+
+priv fn frame_events(s:play.State,log:play.HitLog) -> str {
+    let rows:Vec<str> = []
+    let hit=0u64
+    for i in 0u64..s.event_count.to_u64() {
+        let e=s.events[i]
+        let kind=EVENT_NAMES[e.code.to_u64()]
+        let word="{\"event\":\"$kind\""
+        if e.code>=play.E_SOUND_AT && e.code<=play.E_SOUND_END { word.push(",\"sound\":${e.id}") }
+        else if e.code==play.EVENT_MESSAGE { word.push(",\"text\":${e.id}") }
+        else if e.id>0 { word.push(",\"id\":${e.id}") }
+        if e.code!=play.E_SOUND && e.code!=play.E_SOUND_END {
+            word.push(",\"at\":{\"x\":${e.x},\"y\":${e.y},\"z\":${e.z}}")
+        }
+        // Spark and message have built-in sounds even though the project
+        // cannot replace them. Flashes and file commands have no cue.
+        if play.cue_requested(e.code,s.tick) {
+            word.push(",\"cue\":\"$kind\"")
+        }
+        if e.code==play.EVENT_HIT {
+            if hit<log.hits.len() { word.push(damage_event(log.hits[hit],e.id)) }
+            hit+=1
+        }
+        word.push("}")
+        rows.push(move word)
+    }
+    let out=",\"events\":[${std.text.join(rows,",")}]"
+    if s.event_count.to_u64()==play.MAX_EVENTS { out.push(",\"event_limit_reached\":true") }
+    if log.missed>0 { out.push(",\"hits_omitted\":${log.missed}") }
+    out
+}
+
+priv fn changed_number(mut rows:Vec<str>,name:str,before:u32,after:u32) {
+    if before!=after { rows.push("\"$name\":{\"before\":$before,\"after\":$after}") }
+}
+
+priv fn frame_changes(before:play.State,s:play.State) -> str {
+    let rows:Vec<str> = []
+    changed_number(mut rows,"health",before.health,s.health)
+    changed_number(mut rows,"lives",before.lives,s.lives)
+    changed_number(mut rows,"score",before.score,s.score)
+    changed_number(mut rows,"collected",before.collected,s.collected)
+    changed_number(mut rows,"defeated",before.defeated,s.defeated)
+    changed_number(mut rows,"phase",before.phase,s.phase)
+    changed_number(mut rows,"keys",before.keys,s.keys)
+    let bag=["item_a","item_b","item_c","item_d"]
+    for i in 0u64..4 { changed_number(mut rows,bag[i],before.inventory[i],s.inventory[i]) }
+    changed_number(mut rows,"required_left",before.required_left,s.required_left)
+    changed_number(mut rows,"checkpoint",before.checkpoint,s.checkpoint)
+    if before.status!=s.status {
+        rows.push("\"status\":{\"before\":\"${status_word(before.status)}\",\"after\":\"${status_word(s.status)}\"}")
+    }
+    let out=",\"changes\":{${std.text.join(rows,",")}}"
+    let now=play.sounds(s)
+    if now!=play.sounds(before) {
+        rows.clear()
+        for k in 0u64..8 {
+            let sound=now[1+k*2]
+            let slot=now[2+k*2]
+            if sound<=0 { continue }
+            let at=if slot>0 { ",\"id\":${s.objects[slot.to_u64()-1].id}" } else { "" }
+            rows.push("{\"sound\":$sound$at}")
+        }
+        out.push(",\"audio_after\":{\"music\":${now[0]},\"loops\":[${std.text.join(rows,",")}]}")
+    }
+    out
+}
+
+priv fn frame_bursts(track:play.BurstTrack) -> str {
+    if track.active==0 && track.dropped==0 { return "" }
+    let layers:Vec<str> = []
+    for i in 0u64..track.active.to_u64() {
+        let e=track.layers[i]
+        let style=play.BURST_PRESETS[e.preset.to_u64()].clone()
+        layers.push("{\"rule\":${e.rule},\"tick\":${e.tick},\"object_id\":${e.object},\"preset\":\"$style\",\"x\":${e.x},\"y\":${e.y},\"z\":${e.z}}")
+    }
+    ",\"particle_bursts\":{\"added\":${track.added},\"dropped\":${track.dropped},\"active\":[${std.text.join(layers,",")}]}"
+}
+
+priv fn frame_removals(s:play.State) -> str {
+    let data=[0u32;192]
+    let n=play.removed_scenery(s,mut data)
+    if n==0 { return "" }
+    let rows:Vec<str> = []
+    for i in 0u64..n.to_u64() {
+        let k=i*3
+        let at=data[k].to_i32()
+        rows.push("{\"rule\":${data[k+2]},\"object_id\":${data[k+1]},\"square\":[${at%64-32},${at/64-32}]}")
+    }
+    ",\"removed_scenery\":[${std.text.join(rows,",")}]"
+}
+
+priv fn inspect_row(before:play.State,s:play.State,h:Hold,log:play.HitLog,bursts:play.BurstTrack,words:play.Doc) -> str {
+    let f=play.observe_tick(before,s)
+    let p=f.player
+    let input=if s.tick==0 { "null" } else { frame_input(h) }
+    let out="{\"tick\":${s.tick},\"digest\":\"${hex(play.digest(s))}\",\"input\":$input,\"status\":\"${status_word(s.status)}\""
+    out.push(",\"health\":${s.health},\"lives\":${s.lives},\"score\":${s.score},\"phase\":${s.phase},\"time_left\":${s.time_left}")
+    out.push(inventory_json(s))
+    // Only the authored hints. Host notices, gate overrides and menu text
+    // can replace them, so this is not a claim about the pixels on screen.
+    if !words.texts.is_empty() {
+        let goal=words.text(1).trim().clone()
+        let message=if s.message>=6 && s.message<=31 && s.tick>=s.message_tick && s.tick-s.message_tick<420 &&
+            (s.status==play.PLAYING || s.message_tick==s.tick) {
+            words.text(s.message.to_u64()).trim().clone()
+        } else { "" }
+        out.push(",\"guidance\":{\"goal\":${quote(play.guidance(goal,s.inventory))},\"message\":${quote(play.guidance(message,s.inventory))}}")
+    }
+    if play.inventory_shortage(s) is .Some(item) {
+        let slot=["A","B","C","D"][item.slot.to_u64()]
+        out.push(",\"inventory_shortage\":{\"rule\":${item.rule},\"subject_id\":${item.subject},\"slot\":\"$slot\",\"required\":${item.required},\"have\":${item.have},\"missing\":${item.required-item.have},\"spends\":${item.spends}}")
+    }
+    out.push(",\"player\":{\"id\":${p.id},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"vx\":${f.vx},\"vy\":${f.vy},\"vz\":${f.vz},\"grounded\":${f.grounded}")
+    if f.support>0 { out.push(",\"support_id\":${f.support}") }
+    out.push("},\"objective\":${frame_objective(f.objective,s)}")
+    out.push(frame_changes(before,s))
+    out.push(frame_contacts(log))
+    if log.landing>0 {
+        out.push(",\"landing\":{\"speed_tenths\":${log.landing},\"surface_id\":${log.surface}}")
+    }
+    if log.foot>0 {
+        let side=if log.foot==1 { "left" } else { "right" }
+        out.push(",\"footstep\":{\"side\":\"$side\",\"surface_id\":${log.surface}}")
+    }
+    out.push(frame_actions(f))
+    out.push(frame_bursts(bursts))
+    out.push(frame_removals(s))
+    out.push(frame_events(s,log))
+    out.push(loss_json(s))
+    out.push("}")
+    out
+}

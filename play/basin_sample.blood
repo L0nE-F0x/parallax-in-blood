@@ -1,0 +1,91 @@
+namespace play
+
+pub struct BasinSample {
+    pub bed:f64 = 0.0
+    pub depth:f64 = 0.0
+    pub height:f64 = 0.0
+    pub vx:f64 = 0.0
+    pub vz:f64 = 0.0
+    pub nx:f64 = 0.0
+    pub ny:f64 = 1.0
+    pub nz:f64 = 0.0
+    pub wet:bool = false
+    pub wall:bool = false
+}
+
+// Centred slope over wet neighbours, one-sided at shore or a closed gate.
+// A wall never lends a height (or normal) to the water on its other side.
+priv fn water_slope(b:Basin,i:u64,x:u32,count:u32,stride:u64,mask:u32) -> f64 {
+    let a=b.cells[i]
+    let diff=0.0
+    let distance=0.0
+    if x>0 {
+        let before=b.cells[i-stride]
+        if before.flags&mask==0 && before.h>BASIN_DRY {
+            diff+=a.bed+a.h-(before.bed+before.h)
+            distance+=b.spacing
+        }
+    }
+    if x+1<count && a.flags&mask==0 {
+        let after=b.cells[i+stride]
+        if after.h>BASIN_DRY {
+            diff+=after.bed+after.h-(a.bed+a.h)
+            distance+=b.spacing
+        }
+    }
+    if distance>0.0 { diff/distance } else { 0.0 }
+}
+
+/// Piecewise-constant finite-volume state. Upper bounds are exclusive.
+/// A wall is a valid dry location. A point outside the grid returns None.
+pub fn basin_sample(b:Basin,x:f64,z:f64) -> Option<BasinSample> {
+    if !(x>=0.0 && z>=0.0 && x<b.spacing*b.nx.to_f64() && z<b.spacing*b.nz.to_f64()) ||
+       !basin_shape(b.nx,b.nz,b.spacing) { return .None }
+    let ix=std.num.min((x/b.spacing).floor().to_u32(),b.nx-1)
+    let iz=std.num.min((z/b.spacing).floor().to_u32(),b.nz-1)
+    let i=basin_at(b,ix,iz) ?? return .None
+    let c=b.cells[i]
+    let s=BasinSample { bed:c.bed,depth:c.h,height:c.bed+c.h,vx:c.vx,vz:c.vz,wet:c.h>BASIN_DRY,wall:c.flags&BANK!=0 }
+    if s.wet {
+        let sx=water_slope(b,i,ix,b.nx,1,GATE_X)
+        let sz=water_slope(b,i,iz,b.nz,b.nx.to_u64(),GATE_Z)
+        let scale=1.0/(1.0+sx*sx+sz*sz).sqrt()
+        s.nx= -sx*scale
+        s.ny=scale
+        s.nz= -sz*scale
+    }
+    .Some(move s)
+}
+
+/// Vertical centre, vertical speed, full height and density relative to water.
+/// The caller controls horizontal motion, ownership and persistence.
+pub struct Buoy {
+    pub y:f64 = 0.0
+    pub vy:f64 = 0.0
+    pub height:f64 = 1.0
+    pub density:f64 = 0.5
+}
+
+/// Fraction under water for an upright body with constant cross section.
+pub fn basin_immersion(body:Buoy,s:BasinSample) -> f64 {
+    if !s.wet || s.wall || !s.height.is_finite() || !body.y.is_finite() ||
+       !body.height.is_finite() || body.height<=0.0 { return 0.0 }
+    std.num.clamp((s.height-body.y)/body.height+0.5,0.0,1.0)
+}
+
+/// One 120 Hz tick of vertical buoyancy, drag and bed contact. A submerged
+/// body feels gravity times its submerged fraction divided by relative
+/// density, upward. The reaction on the water is intentionally omitted.
+pub fn basin_float(mut body:Buoy,s:BasinSample) -> bool {
+    if s.wall || !s.height.is_finite() || !s.bed.is_finite() || !(s.bed>= -128.0 && s.bed<=128.0) ||
+       !(body.height>=0.05 && body.height<=8.0 && body.density>=0.05 && body.density<=8.0) ||
+       !body.y.is_finite() || !body.vy.is_finite() || body.y.abs()>100000.0 || body.vy.abs()>10000.0 { return false }
+    let floor=s.bed+0.5*body.height
+    body.y=std.num.max(floor,body.y)
+    let fraction=basin_immersion(body,s)
+    let force=GRAVITY_WATER*(fraction/body.density-1.0)
+    body.vy=(body.vy+force/120.0)/(1.0+5.0*fraction/120.0)
+    body.y+=body.vy/120.0
+    if body.y<=floor { body.y=floor; body.vy=std.num.max(0.0,body.vy) }
+    true
+}

@@ -1,0 +1,77 @@
+namespace soundfile
+
+// Measurements of an import or a short audition.
+pub const BARS:u64 = 60
+
+pub struct Measure {
+    pub form:Wav = Wav {}
+    pub peak:i32 = 0                 // 0..32768
+    pub loudness:f64 = 0.0           // mean square of the parts that are not silent, 0..1
+    pub silence_start:u64 = 0        // frames
+    pub silence_end:u64 = 0
+    pub clipped:u64 = 0              // samples at full scale
+    pub loop_jump:i32 = 0            // from the last frame to the first, 0..65535
+    pub bars:Vec<i32> = []           // the peak of each part, in percent
+}
+
+priv const QUIET:i32 = 33            // -60 dB
+priv const GATE:f64 = 0.00001        // -50 dB, as a mean square
+
+@inline priv fn size_of(v:i32) -> i32 { if v<0 { -v } else { v } }
+
+pub fn measure(bytes:[u8]) -> Option<Measure> {
+    let form=wav(bytes,bytes.len()) ?? return .None
+    let m=Measure { form: form, silence_start: form.frames, silence_end: form.frames }
+    let wide=form.channels.to_u64()
+    let block=(form.rate/20).to_u64()
+    let sum=0.0f64
+    let loud=0.0f64
+    let blocks=0u64
+    let bar=0u64
+    let high=0
+    for f in 0u64..form.frames {
+        for c in 0u64..wide {
+            let v=sample(bytes,HEADER+(f*wide+c)*2)
+            let a=size_of(v)
+            if a>high { high=a }
+            if a>=32767 { m.clipped+=1 }
+            if a>QUIET {
+                if m.silence_start==form.frames { m.silence_start=f }
+                m.silence_end=form.frames-1-f
+            }
+            let part=v.to_f64()/32768.0
+            sum+=part*part
+        }
+        if (f+1)%block==0 || f+1==form.frames {
+            let mean=sum/((f%block+1)*wide).to_f64()
+            if mean>GATE { loud+=mean; blocks+=1 }
+            sum=0.0
+        }
+        // A short file has fewer frames than bars. Then a frame fills several.
+        while bar<BARS && (bar+1)*form.frames<=(f+1)*BARS {
+            m.bars.push((high*100+16384)/32768)
+            if high>m.peak { m.peak=high }
+            bar+=1
+            if (bar+1)*form.frames>(f+1)*BARS { high=0 }
+        }
+    }
+    if blocks>0 { m.loudness=loud/blocks.to_f64() }
+    // The first frame, then the last. A loop goes from one to the other.
+    let ends:Vec<f32> = []
+    let last=HEADER+(form.frames-1)*wide*2
+    wav_samples(bytes[HEADER..HEADER+wide*2],mut ends)
+    wav_samples(bytes[last..last+wide*2],mut ends)
+    for c in 0u64..wide {
+        let jump=size_of(((ends[c]-ends[wide+c])*32768.0f32).to_i32())
+        if jump>m.loop_jump { m.loop_jump=jump }
+    }
+    .Some(move m)
+}
+
+/// The volume at which the file stands beside the built-in sounds, whose mix
+/// lies near -28 dB. Voices and effects come 4 dB above it.
+pub fn volume_for(m:Measure,music:bool) -> i32 {
+    if m.loudness<=0.0 { return 100 }
+    let want=if music { 0.0398 } else { 0.0631 }
+    std.num.clamp((want/m.loudness.sqrt()/0.35*100.0).round(),1.0,100.0).to_i32()
+}

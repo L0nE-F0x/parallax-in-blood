@@ -1,0 +1,162 @@
+namespace host
+
+// A single window owned by a trusted Blood client. Its context owns the
+// program, vertex array and stream. Closing it frees all three together.
+pub struct Stage {
+    window:Window = Window {}
+    g:Gl = Gl {}
+    data:i32 = -1
+    away:bool = false
+}
+
+@derive(Copy)
+pub struct StageInput {
+    pub w:i32 = 0
+    pub h:i32 = 0
+    pub ns:u64 = 0
+    pub open:bool = false
+    pub close:bool = false
+    pub reset:bool = false
+    pub pause:bool = false
+    pub quit:bool = false
+}
+
+priv fn stage_part(g:Gl,program:u32,kind:u32,text:str,name:str) needs { GL } fails { Failure } {
+    let id=GL.create_shader(g.create_shader,kind)
+    if id==0 { fail Failure { why:"Cannot create $name shader" } }
+    defer GL.enums(g.delete_shader,id)
+    provide { std.mem.Arena } {
+        let source=std.ffi.CStr.from_str(text) ?? fail Failure { why:"Zero byte in $name shader" }
+        let head:std.ffi.CStr=c"#version 410 core\n#line 1\n"
+        GL.source(g.source,id,2,[head.as_ptr(),source.as_ptr()],.None)
+    }
+    GL.enums(g.compile,id)
+    let ok=[0i32;1]
+    GL.read_int(g.shader_int,id,COMPILED,mut ok)
+    if ok[0]==0 { fail Failure { why:"$name shader\n${info_log(g.shader_log,id)}" } }
+    GL.enums2(g.attach,program,id)
+}
+
+priv fn stage_program(vertex:str,fragment:str) -> (Gl,i32) needs { Desk } fails { Failure } {
+    let g=load_gl(true) catch { NoGl { name } => fail Failure { why:"The driver has no ${words(.Some(name))}" } }
+    let clear=Sdl.gl_proc(c"glClearColor")
+    if clear==0 { fail Failure { why:"The driver has no glClearColor" } }
+    let program=GL.create(g.create_program)
+    if program==0 { fail Failure { why:"Cannot create mesh program" } }
+    stage_part(g,program,VERTEX,vertex,"Vertex")?
+    stage_part(g,program,FRAGMENT,fragment,"Fragment")?
+    GL.enums(g.link,program)
+    let ok=[0i32;1]
+    GL.read_int(g.program_int,program,LINKED,mut ok)
+    if ok[0]==0 { fail Failure { why:"Mesh link\n${info_log(g.program_log,program)}" } }
+    GL.enums(g.use_program,program)
+    GL.enums(g.bind_array,one(g.gen_arrays))
+    GL.enums2(g.bind_buffer,ARRAY,one(g.gen_buffers))
+    for i in 0u32..3 {
+        GL.attribute(g.attribute,i,4,FLOATS,0,48,i.to_u64()*16)
+        GL.enums(g.enable_attribute,i)
+    }
+    GL.enums(g.disable,DITHER)
+    GL.enums(g.disable,0x0b44) // GL_CULL_FACE
+    GL.enums(g.enable,DEPTH_TEST)
+    GL.enums(g.depth_func,LESS)
+    GL.clear_colour(clear,12.0/255.0,12.0/255.0,13.0/255.0,1.0)
+    let data=find(g,program,c"data[0]")
+    if !clean(g) { fail Failure { why:"Cannot set up mesh attributes" } }
+    (g,data)
+}
+
+priv fn stage_size(w:i32,h:i32) -> bool {
+    w>0 && h>0 && w<=8192 && h<=8192 && w*h<=16777216
+}
+
+/// Open one resizable preview or a hidden frame. Supply both shaders without
+/// a version line. Pass trusted GLSL only. Defer stage.close() on success.
+pub fn open_stage(w:i32,h:i32,shown:bool,vertex:str,fragment:str) -> Stage needs { Desk } fails { Failure } {
+    if !stage_size(w,h) { fail Failure { why:"Mesh window requires 1 to 8192 pixels per side, up to 16 megapixels" } }
+    if vertex.len()>1048576 || fragment.len()>1048576 { fail Failure { why:"Each shader must fit in 1 MiB" } }
+    if Sdl.gl_current()!=0 { fail Failure { why:"Close the current OpenGL window before opening a mesh preview" } }
+    let window=open_core(w,h,shown,true,true) catch {
+        Failure { why } => { Sdl.quit(); fail Failure { why } }
+    }
+    window.w=w
+    window.h=h
+    let setup=try stage_program(vertex,fragment)
+    match setup {
+        .Err(e) => { window.close(); fail Failure { why:e.why.clone() } }
+        .Ok((g,data)) => Stage { window:move window,g,data }
+    }
+}
+
+/// Fresh presses of Space or O, C, R, P and Escape, drawable pixels and
+/// monotonic nanoseconds. Window close also requests quit.
+/// Skip rendering when minimized. The short sleep here avoids a busy loop.
+pub fn Stage.poll(mut s:Stage) -> StageInput needs { Sdl } {
+    if s.window.id==0 { return StageInput { quit:true } }
+    let input=StageInput {}
+    let e=[0u64;16]
+    while Sdl.poll(mut e) {
+        match field(e,0) {
+            0x100 | 0x210 => { input.quit=true }
+            0x20e => { s.away=false }
+            0x20f => { s.away=true; input=StageInput { quit:input.quit } }
+            0x300 => {
+                // Ignore repeats and shortcuts with Ctrl, Alt or GUI.
+                if s.away || field(e,32)&0x0fc0!=0 || (field(e,36)>>8)&255!=0 { continue }
+                match field(e,28) {
+                    ' ' | 'o' => { input.open=true }
+                    'c' => { input.close=true }
+                    'r' => { input.reset=true }
+                    'p' => { input.pause=true }
+                    27 => { input.quit=true }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let minimized=s.window.shown && Sdl.window_flags(s.window.id)&0x40!=0
+    if !minimized && !Sdl.pixels(s.window.id,mut input.w,mut input.h) { input.quit=true }
+    if !input.quit && (input.w==0 || input.h==0) { Sdl.delay(16000000) }
+    s.window.w=input.w
+    s.window.h=input.h
+    input.ns=Sdl.ticks()
+    input
+}
+
+/// Stream a triangle list. Each vertex supplies three vec4 attributes at
+/// 0, 1 and 2. Uniform vec4 data[4] is optional. A nonempty path saves the
+/// current frame as PNG before presentation, including in a hidden window.
+pub fn Stage.draw(s:Stage,vertices:[f32],data:[f32;16],png:str) needs { Desk } fails { Failure } {
+    if s.window.id==0 { fail Failure { why:"Mesh window is closed" } }
+    let w=s.window.w
+    let h=s.window.h
+    if w==0 || h==0 {
+        if !png.is_empty() { fail Failure { why:"Cannot capture a minimized window" } }
+        return
+    }
+    if !stage_size(w,h) { fail Failure { why:"Reduce the mesh window below 16 megapixels" } }
+    if vertices.len()%36!=0 || vertices.len()>16777216 {
+        fail Failure { why:"Supply 36 floats per triangle and at most 64 MiB of vertices" }
+    }
+    let g=s.g
+    GL.viewport(g.viewport,0,0,w,h)
+    GL.enums(g.clear,0x4000|DEPTH_BIT)
+    if !vertices.is_empty() {
+        GL.floats(g.buffer,ARRAY,(vertices.len()*4).to_i64(),.Some(vertices),STREAM)
+        if s.data>=0 { GL.vectors(g.u4fv,s.data,4,data) }
+        GL.draw(g.draw,TRIANGLES,0,(vertices.len()/12).to_i32())
+    }
+    if !clean(g) { fail Failure { why:"Mesh draw failed. Check attributes and uniform vec4 data[4]" } }
+    if !png.is_empty() {
+        let pixels=Vec.filled(w.to_u64()*h.to_u64()*4,0u8)
+        GL.pixels(g.pixels,0,0,w,h,RGBA,BYTES,mut pixels.view_of_mut())
+        if !clean(g) { fail Failure { why:"Mesh readback failed" } }
+        if !save_frame(png,w,h,pixels.view_of()) { fail sdl_error("Cannot write mesh capture") }
+    }
+    if s.window.shown && !Sdl.gl_swap(s.window.id) { fail sdl_error("Mesh present") }
+}
+
+pub fn Stage.close(mut s:Stage) needs { Sdl } {
+    if s.window.id!=0 { s.window.close() }
+}

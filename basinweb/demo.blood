@@ -1,0 +1,73 @@
+namespace basinweb
+
+// Native reference for test.mjs. The browser module exports only the bridge.
+// Inputs are applied at tick t and take effect over the interval to t+1.
+priv fn reservoir(mut b:play.Basin) -> bool {
+    if !play.basin_init(mut b,32,18,0.5) { return false }
+    for z in 0u32..18 {
+        for x in 0u32..32 {
+            let wall=x==24 && (z<7 || z>11)
+            let bed=if wall { 1.5f64 } else if x==20 { 0.125 } else { 0.0 }
+            if !play.basin_cell(mut b,x,z,bed,if x<13 { 2.0 } else { 0.0 },wall) { return false }
+        }
+        if !play.basin_gate(mut b,12,z,true,true) { return false }
+    }
+    true
+}
+
+priv fn release(mut b:play.Basin,t:u32) -> bool {
+    if t==120 {
+        for z in 4u32..10 { if !play.basin_gate(mut b,12,z,true,false) { return false } }
+    }
+    if t==300 && !play.basin_impulse(mut b,15,6,0.4,-0.8) { return false }
+    if t==480 {
+        for z in 4u32..7 { if !play.basin_gate(mut b,12,z,true,true) { return false } }
+    }
+    if t>=480 && t<720 && t%12==0 && !play.basin_impulse(mut b,4,12,0.12,0.15) { return false }
+    play.basin_step(mut b)
+}
+
+priv fn probe(b:play.Basin,body:play.Buoy) -> Option<str> {
+    let s=play.basin_stats(b)
+    let at=play.basin_sample(b,8.25,3.25) ?? return .None
+    let grid=Vec.filled(4*32*18,0.0f32)
+    if !play.basin_grid(b,mut grid.view_of_mut()) { return .None }
+    let data=std.bytes.Bytes.with_capacity(grid.len()*4)
+    for v in grid { data.push_u32_le(v.to_bits()) }
+    let summary="{\"tick\":${s.tick},\"wet\":${s.wet},\"volume_m3\":${s.volume},\"error_m3\":${s.error}"
+    summary.push(",\"max_depth_m\":${s.max_depth},\"max_speed_mps\":${s.max_speed},\"substeps\":${s.substeps},\"clamped\":${s.clamped}")
+    summary.push(",\"at\":{\"x\":8.25,\"z\":3.25,\"depth\":${at.depth},\"vx\":${at.vx},\"vz\":${at.vz}}")
+    summary.push(",\"buoy\":{\"y\":${body.y},\"vy\":${body.vy},\"immersion\":${play.basin_immersion(body,at)}")
+    summary.push(",\"y_bits\":\"${std.text.fmt_hex_u64(body.y.to_bits(),16)}\",\"vy_bits\":\"${std.text.fmt_hex_u64(body.vy.to_bits(),16)}\"}")
+    summary.push(",\"state_bytes\":${s.bytes},\"grid_sha256\":\"${std.enc.hex_32(std.crypto.sha256(data))}\"}\n")
+    .Some(move summary)
+}
+
+pub fn main() -> u8 needs { std.sys.Env,std.sys.Stdio,std.sys.Clock } {
+    let args=std.os.args()
+    if args.len()==1 && args[0]=="--measure" {
+        if !basin_cost(32,18) || !basin_cost(64,64) { return 1 }
+        return 0
+    }
+    let ticks=if args.is_empty() { 720u64 } else { std.num.parse_u64(args[0]) ?? 7201u64 }
+    if ticks>7200 || args.len()>2 || (args.len()==2 && args[1]!="--bytes") {
+        std.sys.Stdio.eprintln("Usage: basin [ticks 0..7200] [--bytes] or basin --measure")
+        return 2
+    }
+    let b=play.Basin {}
+    let body=play.Buoy { y:2.7,height:0.75,density:0.4 }
+    if !reservoir(mut b) { return 1 }
+    for t in 0u32..ticks.to_u32() {
+        if !release(mut b,t) { return 1 }
+        let s=play.basin_sample(b,8.25,3.25) ?? return 1
+        if !play.basin_float(mut body,s) { return 1 }
+    }
+    if args.len()==2 {
+        let bytes=play.basin_save(b)
+        std.sys.Stdio.write_out(bytes.view_of()) ?? return 1
+    } else {
+        let out=probe(b,body) ?? return 1
+        std.sys.Stdio.write_out(out) ?? return 1
+    }
+    0
+}

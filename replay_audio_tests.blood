@@ -1,0 +1,61 @@
+namespace parallax
+
+test "replay audio stops at its bounded work limit before another block" {
+    let p=ReplayMix { first:0,stop:4,work:MIX_BUDGET-CLIP_BLOCK }
+    begin_wave(mut p)
+    assert mix_to(mut p,256) && p.cursor==256 && p.work==MIX_BUDGET
+    assert !mix_to(mut p,512) && p.cursor==256
+    assert p.wave.len()==soundfile.HEADER+4*CLIP_BLOCK
+    assert p.high==0 && p.clipped==0
+}
+
+test "replay audio measures overload before writing clamped 16 bit samples" {
+    let p=ReplayMix { first:0,stop:1 }
+    begin_wave(mut p)
+    for f in 0u64..MIX_TICK {
+        put_sample(mut p,if f==10 { 1.8f32 } else { 0.0f32 },f,0)
+        put_sample(mut p,if f==15 { -1.5f32 } else { 0.0f32 },f,1)
+    }
+    assert p.high==32767 && p.raw_peak==1.8 && p.clipped==2 && p.peak_frame==10
+    assert p.first_clip==10 && p.meters.stereo[0].clipped==1 && p.meters.stereo[1].clipped==1
+    let seen=soundfile.measure(p.wave.view_of()) ?? { assert false; return }
+    assert seen.form.frames==MIX_TICK && seen.form.channels==2 && seen.form.rate==24000
+    assert seen.peak==32767 && seen.silence_start==10
+}
+
+test "replay audio can isolate every built-in event, including nonreplaceable sounds" {
+    for code in 1i32..22 {
+        let name=audio_cue(code)
+        if code==20 { assert name.is_empty(); continue }
+        assert !name.is_empty() && (cue_filter(name) ?? 0)==code
+        let p=ReplayMix { first:0,stop:30,only:code }
+        begin_wave(mut p)
+        let h=PlayHost {}
+        mix_cue(mut p,h,code,0,0.0)
+        assert p.requests==1 && p.sound.active>0
+        assert mix_to(mut p,30*MIX_TICK)
+        assert p.high>33
+    }
+    assert cue_filter("").is_none() && cue_filter("menu").is_none()
+}
+
+test "replay audio compares active buses only, at absolute tick boundaries and without a second mix" {
+    let meters=ReplayMeters {}
+    let quiet=[0.01f32,0.01f32]
+    let loud=[0.05f32,0.05f32]
+    let none=[0.0f32,0.0f32]
+    for i in 0u64..MIX_TICK {
+        meter_frame(mut meters,7*MIX_TICK+i,none,loud)
+    }
+    assert meters.overlap==0
+    for i in 0u64..MIX_TICK {
+        meter_frame(mut meters,8*MIX_TICK+i,quiet,loud)
+    }
+    assert meters.overlap==1 && meters.builtin.quiet==1 && meters.builtin.first==8
+    assert meters.files.quiet==0
+    for i in 0u64..MIX_TICK {
+        meter_frame(mut meters,9*MIX_TICK+i,[0.049f32,0.049f32],loud)
+    }
+    assert meters.overlap==2 && meters.files.quiet==1 && meters.files.first==9
+    assert meters.builtin.quiet==1
+}

@@ -1,0 +1,153 @@
+namespace play
+
+// Contacts are recorded during the actual trigger pass, before a pickup
+// disappears or a switch fires. An INSIDE bit alone could belong to a
+// previous tick if a death or teleport ended the pass early.
+pub const OBSERVE_LIMIT:u64 = 8
+
+@derive(Copy)
+pub struct TickContact {
+    pub id:u32
+    pub source:u32
+    pub role:i32
+    pub entered:bool
+    pub link:u32
+    pub goal_open:bool
+    pub active:bool
+    pub dodging:bool
+    pub protected:bool
+    pub shield:bool
+}
+
+priv fn placed_id(s:State,slot:i32) -> u32 {
+    if slot>0 && slot.to_u32()<=s.base { s.objects[slot.to_u64()-1].id } else { 0u32 }
+}
+
+priv fn note_contact(mut log:HitLog,s:State,i:u64,entering:bool) {
+    if log.contacts.len()>=OBSERVE_LIMIT { log.contacts_more+=1; return }
+    let p=s.objects[i]
+    log.contacts.push(TickContact { id:p.id,source:p.source,role:s.role[i],entered:entering,link:placed_id(s,s.link[i]),
+                                   goal_open:s.goal_open==1,active:is_dangerous(s,i),dodging:dodging(s),
+                                   protected:s.tick<s.safe_until,shield:s.shield>0 })
+}
+
+/// A contact can be harmless even for an active hazard. A full event queue
+/// can hide a hit. None means the observer cannot say how much damage.
+pub fn contact_damage(log:HitLog,id:u32) -> Option<u32> {
+    if !log.enabled || !log.inspect_contacts || id==0 { return .None }
+    let found=for c in log.contacts { if c.id==id { break true } } else { false }
+    if !found { return .None }
+    for h in log.hits { if h.contact==id { return .Some(h.before-h.after) } }
+    if log.missed>0 { .None } else { .Some(0) }
+}
+
+/// A rule's subject and target are stable placement IDs, never table
+/// offsets. A phase subject is a phase number and uses its own field.
+@derive(Copy)
+pub struct RuleUse {
+    pub index:u32
+    pub times:u32
+    pub event:i32
+    pub subject:u32
+    pub phase:i32
+    pub count:i32
+    pub action:i32
+    pub object:u32
+    pub value:i32
+    pub text:i32
+}
+
+/// Compare successive states of the same run. Rules execute in index order.
+/// Repeatable triggers may fire several times. A phase counter names the
+/// generation observed by a rule, not the number of times it ran.
+pub fn rule_use(before:State,s:State,i:u64) -> Option<RuleUse> {
+    rule_after(before.seen,s,i)
+}
+
+// Comparison only needs the previous counters, not a copy of both full states.
+priv fn rule_after(seen:[u32],s:State,i:u64) -> Option<RuleUse> {
+    if i>=MAX_RULES || i>=s.rule_count.to_u64() || seen[i]>=s.seen[i] { return .None }
+    let kind=rule(s,i,0)
+    let sub=rule(s,i,1)
+    let phase=kind==ON_PHASE
+    .Some(RuleUse { index:i.to_u32(),times:if phase { 1u32 } else { s.seen[i]-seen[i] },event:kind,
+                    subject:if phase { 0u32 } else { placed_id(s,sub) },phase:if phase { sub } else { 0i32 },
+                    count:rule(s,i,2),action:rule(s,i,3),
+                    object:if rule(s,i,3)==REMOVE_SCENERY { rule(s,i,4).to_u32() } else { placed_id(s,rule(s,i,4)) },
+                    value:rule(s,i,5),text:rule(s,i,6) })
+}
+
+/// Compact progress for HUDs, agents and editors. required_left counts
+/// prerequisites, while left includes the goal placement itself.
+pub struct Objective {
+    pub win:i32
+    pub target_score:i32
+    pub required_left:u32
+    pub goal_open:bool
+    pub left:Vec<i32>
+    pub left_more:u32
+    pub time_wins:bool
+}
+
+pub fn objective(s:State) -> Objective {
+    let ids=left(s)
+    let more=0u32
+    while ids.len()>OBSERVE_LIMIT { let _=ids.pop() ?? break; more+=1 }
+    Objective { win:s.settings[19],target_score:s.settings[20],required_left:s.required_left,
+                goal_open:s.goal_open!=0,left:move ids,left_more:more,time_wins:s.limit>0 && s.settings[18]==1 }
+}
+
+/// Stable ID of the object supporting the player.
+/// Zero means no supporting game object (including bare terrain).
+priv fn support_id(s:State) -> u32 {
+    if s.grounded==1 && s.support>0 && s.support<=s.count { s.objects[s.support.to_u64()-1].id } else { 0u32 }
+}
+
+/// A gate or a switch can close without emitting an event.
+priv fn open_change(before:State,s:State,i:u64) -> bool {
+    if i>=s.base.to_u64() || i>=before.base.to_u64() { return false }
+    let r=s.role[i]
+    (r==DOOR || r==SWITCH || r==GOAL) && is_open(before,i)!=is_open(s,i)
+}
+
+@derive(Copy)
+pub struct GateChange {
+    pub id:u32
+    pub role:i32
+    pub open:bool
+}
+
+/// Extra facts that require internal simulation state. Inputs, ordered
+/// events and per-impact damage already have public representations.
+pub struct TickFrame {
+    pub player:Object
+    pub vx:f64
+    pub vy:f64
+    pub vz:f64
+    pub grounded:bool
+    pub support:u32
+    pub objective:Objective
+    pub actions:Vec<RuleUse> = []
+    pub actions_more:u32 = 0
+    pub gates:Vec<GateChange> = []
+    pub gates_more:u32 = 0
+}
+
+/// Use successive states of a valid game. At tick zero pass the same initial
+/// state twice. This query is independent of any display and never advances.
+pub fn observe_tick(before:State,s:State) -> TickFrame {
+    let frame=TickFrame { player:s.objects[s.player.to_u64()],vx:s.vel_x,vy:s.vel_y,vz:s.vel_z,
+                          grounded:s.grounded==1,support:support_id(s),objective:objective(s) }
+    for i in 0u64..s.rule_count.to_u64() {
+        if rule_use(before,s,i) is .Some(use) {
+            if frame.actions.len()<OBSERVE_LIMIT { frame.actions.push(use) }
+            else { frame.actions_more+=1 }
+        }
+    }
+    for i in 0u64..s.base.to_u64() {
+        if !open_change(before,s,i) { continue }
+        if frame.gates.len()>=OBSERVE_LIMIT { frame.gates_more+=1; continue }
+        frame.gates.push(GateChange { id:s.objects[i].id,role:s.role[i],open:is_open(s,i) })
+    }
+    move frame
+}

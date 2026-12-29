@@ -1,0 +1,180 @@
+namespace engine
+
+priv fn chain_speed(b:BoxBody) -> f64 {
+    bd(b.velocity,b.velocity).sqrt()+0.5*bd(b.size,b.size).sqrt()*bd(b.spin,b.spin).sqrt()
+}
+
+// Repeat the substep from its unconstrained velocities when a joint
+// ruptures. Release the largest overload relative to its own limit.
+// Resolve ties in stable joint ID order. No rejected impulse is applied.
+priv fn chain_trial(mut w:BoxWorld,h:f64,mut links:[ChainLink],mut system:ChainSystem,
+                    mut points:Vec<BodyPoint>,mut report:ChainReport) fails { BodyError } {
+    let free=w.boxes
+    let penetration=w.penetration
+    while true {
+        if report.solves>=240 { fail BodyError { why:"Too many chain solves. Reduce impact speed or link count." } }
+        report.solves+=1
+        w.boxes=free
+        w.penetration=penetration
+        chain_factor(w,h,links,mut system)?
+        let impulses=[[0.0f64;3];15]
+        chain_contacts(mut w,h,mut points,system,mut impulses)
+        let peak=1.0f64
+        let index=links.len()
+        for i in 0u64..links.len() {
+            let l=links[i]
+            if l.broke!=0 { continue }
+            let total=plus3(l.impulse,impulses[i],1.0)
+            let square=bd(total,total)
+            if !(square<=1e20) { fail BodyError { why:"Joint reaction exceeded the safe solve range." } }
+            let ratio=square/(l.joint.limit*l.joint.limit)
+            if ratio>peak { index=i; peak=ratio }
+        }
+        if index==links.len() {
+            for i in 0u64..links.len() {
+                if links[i].broke==0 { links[i].impulse=plus3(links[i].impulse,impulses[i],1.0) }
+            }
+            return
+        }
+        links[index].impulse=plus3(links[index].impulse,impulses[index],1.0)
+        links[index].broke=w.tick
+        links[index].substep=w.steps
+        report.ruptures+=1
+    }
+}
+
+/// A world-space force through the centre of mass plus a world-space
+/// torque about it. Held constant for this tick, including all retries.
+@derive(Copy)
+pub struct BoxLoad {
+    pub id:u32 = 0
+    pub force_n:[f64;3] = [0.0;3]
+    pub torque_nm:[f64;3] = [0.0;3]
+}
+
+priv fn chain_run(mut c:ChainWorld,drive:ChainDrive,loads:[BoxLoad],mut report:ChainReport) fails { BodyError } {
+    let slots=[0u64;16]
+    for i in 0u64..loads.len() {
+        let load=loads[i]
+        let slot=chain_slot(c.live,load.id)?
+        if c.live.boxes[slot].kg==0.0 || !(bd(load.force_n,load.force_n)<=1e14 &&
+            bd(load.torque_nm,load.torque_nm)<=1e14) {
+            fail BodyError { why:"Apply forces up to 10 MN and torques up to 10 MN·m to dynamic bodies." }
+        }
+        slots[i]=slot
+    }
+    let points:Vec<BodyPoint> = Vec.with_capacity(32)
+    let system=ChainSystem {}
+    c.live.gravity=drive.gravity
+    c.live.tick+=1
+    c.live.penetration=0.0
+    c.live.steps=0
+    for i in 0u64..c.count {
+        if c.links[i].broke!=0 { continue }
+        c.links[i].impulse=[0.0;3]
+        if c.links[i].joint.id==drive.release {
+            c.links[i].broke=c.live.tick
+            c.links[i].substep=1
+            c.links[i].manual=true
+            report.released=drive.release
+        }
+    }
+    if drive.release!=report.released { fail BodyError { why:"Release an attached joint by its positive ID." } }
+    let thin=64.0f64
+    for i in 0u64..c.live.used {
+        for size in c.live.boxes[i].size { thin=std.num.min(thin,size) }
+    }
+    let remaining=1.0f64/120.0
+    while remaining>1e-14 {
+        if c.live.steps>=64 { fail BodyError { why:"Chain needs over 64 substeps. Slow the impact or use thicker bodies." } }
+        c.live.steps+=1
+        let h=std.num.min(remaining,1.0f64/480.0)
+        for i in 0u64..c.live.used {
+            h=std.num.min(h,0.2*thin/(chain_speed(c.live.boxes[i])+1.0))
+        }
+        let bodies=c.live.boxes
+        let links=c.links
+        let before=c.live.penetration
+        let breaks=report.ruptures
+        while true {
+            c.live.boxes=bodies
+            c.links=links
+            c.live.penetration=before
+            report.ruptures=breaks
+            for i in 0u64..c.live.used {
+                if c.live.boxes[i].kg>0.0 {
+                    c.live.boxes[i].velocity=plus3(bodies[i].velocity,drive.gravity,h)
+                }
+            }
+            // Continuous loads and gravity act over the *same* interval.
+            // An initial impulse here would spuriously rupture a joint
+            // in hydrostatic balance before gravity had caught up.
+            for i in 0u64..loads.len() {
+                let k=slots[i]
+                let b=c.live.boxes[k]
+                let spin=angular_delta(body_frame(b),loads[i].torque_nm)
+                b.velocity=plus3(b.velocity,loads[i].force_n,h/b.kg)
+                b.spin=plus3(b.spin,spin,h)
+                body_check(b)?
+                c.live.boxes[k]=b
+            }
+            chain_trial(mut c.live,h,mut c.links[0..c.count],mut system,mut points,mut report)?
+            let travel=0.0f64
+            for i in 0u64..c.live.used {
+                let b=c.live.boxes[i]
+                if b.kg==0.0 { continue }
+                travel=std.num.max(travel,h*chain_speed(b))
+                box_advance(mut c.live.boxes[i],h)
+            }
+            let correction=chain_align(mut c.live,c.links[0..c.count])
+            if travel>0.25*thin || correction>0.00025 {
+                if report.retries>=96 || h<1e-8 {
+                    fail BodyError { why:"Chain correction too large. Lower the speed or shorten the lever arms." }
+                }
+                h*=0.5
+                report.retries+=1
+                continue
+            }
+            report.correction_m=std.num.max(report.correction_m,correction)
+            for i in 0u64..c.live.used { body_check(c.live.boxes[i])? }
+            c.live.contacts=0
+            for p in points {
+                if p.push<=1e-10 { continue }
+                c.live.contacts+=1
+                let a=bodies[p.i]
+                let b=bodies[p.j]
+                if report.contact.tick==0 && (drive.pair[0]==0 || drive.pair==[a.id,b.id] || drive.pair==[b.id,a.id]) {
+                    report.contact=BoxContact { tick:c.live.tick,a:a.id,b:b.id,point:plus3(a.center,p.r,1.0),
+                                               normal:p.normal.e,impulse:p.push }
+                }
+            }
+            break
+        }
+        remaining-=h
+    }
+}
+
+/// Apply at most 16 world-space kicks and advance 1/120 second. A
+/// failed request leaves the complete pre-tick state available.
+pub fn chain_step(mut c:ChainWorld,drive:ChainDrive,kicks:[BoxKick]) -> ChainReport fails { BodyError } {
+    chain_load_step(mut c,drive,kicks,[])?
+}
+
+/// Apply instantaneous kicks, then distribute continuous loads over each
+/// actual substep. At most 16 inputs combined. Rejection is atomic.
+pub fn chain_load_step(mut c:ChainWorld,drive:ChainDrive,kicks:[BoxKick],loads:[BoxLoad]) -> ChainReport fails { BodyError } {
+    if c.live.tick==4294967295 || kicks.len()>16 || loads.len()>16-kicks.len() || !(bd(drive.gravity,drive.gravity)<=10000.0) {
+        fail BodyError { why:"Use up to 16 kicks and loads combined, gravity up to 100 m/s² and an available chain tick." }
+    }
+    if drive.pair!=[0u32;2] {
+        if drive.pair[0]==drive.pair[1] { fail BodyError { why:"Choose two distinct bodies for a contact query." } }
+        let _=chain_slot(c.live,drive.pair[0])?
+        let _=chain_slot(c.live,drive.pair[1])?
+    }
+    let next=ChainWorld { live:copy_boxes(c.live),links:c.links,count:c.count,source:c.source }
+    for kick in kicks { box_impulse(mut next.live,kick.id,kick.at,kick.impulse)? }
+    let report=ChainReport {}
+    chain_run(mut next,drive,loads,mut report)?
+    c=move next
+    report
+}

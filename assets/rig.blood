@@ -1,0 +1,202 @@
+namespace assets
+
+// Retain the validated node tree and the palette-to-node mapping only when
+// authoring. Ordinary loads still discard both after baking the skin.
+priv struct RigSource {
+    requested:bool = false
+    book:Book = Book {}
+    joints:Vec<Joint> = []
+}
+
+pub const MAX_RIG_BYTES:u64 = 33554432
+
+priv fn rig_model(bytes:[u8],mut source:RigSource) -> Model fails { GltfError } {
+    if bytes.len()>MAX_RIG_BYTES { fail GltfError { why:"Rig tools accept GLBs up to 32 MiB." } }
+    source.requested=true
+    let result=import_glb(bytes,mut source)
+    let model=result.model ?? fail GltfError { why:result.reason }
+    if source.joints.is_empty() {
+        fail GltfError { why:"This model has no skinned or animated nodes. Export a GLB with a rig." }
+    }
+    move model
+}
+
+priv fn clip_ticks(clip:Clip) -> u64 {
+    std.num.max(1u64,((clip.end-clip.begin)*120.0).round().to_u64())
+}
+priv fn clip_time(clip:Clip,tick:u64) -> f64 {
+    clip.begin+(clip.end-clip.begin)*tick.to_f64()/clip_ticks(clip).to_f64()
+}
+
+priv fn joint_at(m:[f64;16]) -> [f64;3] { [m[12],m[13],m[14]] }
+priv fn rig_delta(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[0]-b[0],a[1]-b[1],a[2]-b[2]] }
+priv fn rig_dot(a:[f64;3],b:[f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn rig_norm(a:[f64;3]) -> f64 { rig_dot(a,a).sqrt() }
+
+priv fn rig_array(values:[f64]) -> str {
+    let out="["
+    for i in 0u64..values.len() {
+        if i!=0 { out.push(",") }
+        out.push("${values[i]}")
+    }
+    out.push("]")
+    out
+}
+
+// Exact CPU position bounds for this source pose, using the four quantized
+// weights and palette indices actually used by the two players.
+priv fn skin_bounds(skin:Skin,pose:Vec<[f64;16]>,mut weights:Vec<u64>) -> str {
+    let low=[1e30f64;3]
+    let high=[-1e30f64;3]
+    for i in 0u64..skin.bind.len()/8 {
+        let v=[skin.bind[i*8].to_f64(),skin.bind[i*8+1].to_f64(),skin.bind[i*8+2].to_f64()]
+        let p=[0.0f64;3]
+        for k in 0u64..4 {
+            let w=std.bytes.load_u16_le(skin.binding.view_of(),i*BINDING+4+k*2)
+            if w==0 { continue }
+            let j=skin.binding[i*BINDING+k].to_u64()
+            let q=point(pose[j],v)
+            for a in 0u64..3 { p[a]+=q[a]*(w.to_f64()/65535.0) }
+            let unique=for a in 0u64..k {
+                if skin.binding[i*BINDING+a].to_u64()==j &&
+                   std.bytes.load_u16_le(skin.binding.view_of(),i*BINDING+4+a*2)>0 { break false }
+            } else { true }
+            if unique { weights[j]+=1 }
+        }
+        for a in 0u64..3 { low[a]=std.num.min(low[a],p[a]); high[a]=std.num.max(high[a],p[a]) }
+    }
+    "{\"min\":${rig_array(low)},\"max\":${rig_array(high)}}"
+}
+
+priv fn rig_label(name:str) -> str {
+    if name.len()>128 { return "null" }
+    std.json.encode(name)
+}
+
+// A glTF channel ID counts every entry, including channels ignored by
+// read_clip. Keep those IDs separate from sampler and palette indices.
+priv struct RigChannels {
+    by_node:Vec<i64>
+    ids:Vec<u64> = []
+    count:u64 = 0
+}
+
+priv fn rig_channels(animation:std.json.Cursor,clip:Clip,n:u64) -> RigChannels fails { std.json.Bad, Invalid } {
+    let map=RigChannels { by_node:Vec.filled(n,-1i64) }
+    let rows=animation.field("channels")?
+    while rows.next_elem()? is .Some(channel) {
+        let target=channel.field("target")?
+        let path=target.field("path")?.as_str()?
+        if (path=="rotation" || path=="translation" || path=="scale") && target.get_field("node")? is .Some(id) {
+            let node=id.as_u64()?
+            if node>=n || map.ids.len()>=clip.tracks.len() || clip.tracks[map.ids.len()].limb!=node { fail Invalid {} }
+            if path=="rotation" { map.by_node[node]=map.count.to_i64() }
+            map.ids.push(map.count)
+        }
+        map.count+=1
+    }
+    if map.ids.len()!=clip.tracks.len() { fail Invalid {} }
+    move map
+}
+
+priv fn rig_channel_report(animation:std.json.Cursor,clip:Clip,n:u64) -> str fails { std.json.Bad, Invalid } {
+    let map=rig_channels(animation,clip,n)?
+    let out="["
+    for i in 0u64..clip.tracks.len() {
+        let track=clip.tracks[i]
+        let path=if track.path==0 { "translation" } else if track.path==1 { "rotation" } else { "scale" }
+        let mode=if track.mode==0 { "LINEAR" } else if track.mode==1 { "STEP" } else { "CUBICSPLINE" }
+        if i!=0 { out.push(",") }
+        out.push("{\"id\":${map.ids[i]},\"node\":${track.limb},\"path\":\"$path\",\"interpolation\":\"$mode\",\"keys\":${track.times.len()}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn rig_report(bytes:[u8],model:Model,rig:RigSource,clip:Option<u64>,tick:u64) -> str fails { std.json.Bad, Invalid, Unfit } {
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let world:Vec<[f64;16]> = Vec.filled(rig.book.limbs.len(),identity4())
+    let pose:Vec<[f64;16]> = Vec.filled(rig.joints.len(),identity4())
+    let ticks=0u64
+    let index="null"
+    let channels="[]"
+    if clip is .Some(id) {
+        if id>=model.skin.clips.len() { fail Unfit { why:"No such animation. Use a zero-based clip index from the rig report." } }
+        let animation=doc.field("animations")?.index(id)?
+        let c=read_clip(bytes[28+size..bytes.len()],rig.book,animation)?
+        channels=rig_channel_report(animation,c,rig.book.limbs.len())?
+        ticks=clip_ticks(c)
+        if tick>ticks { fail Unfit { why:"Clip $id ends at tick $ticks." } }
+        index="$id"
+        pose_joints(rig.book,rig.joints,.Some(c),clip_time(c,tick),mut world,mut pose)?
+    } else {
+        if tick!=0 { fail Unfit { why:"Select a clip before requesting a nonzero tick." } }
+        pose_joints(rig.book,rig.joints,.None,0.0,mut world,mut pose)?
+    }
+    let weights:Vec<u64> = Vec.filled(rig.joints.len(),0u64)
+    let bounds=skin_bounds(model.skin,pose,mut weights)
+    let out="{\"ok\":true,\"schema\":1,\"space\":\"gltf_scene_m\",\"up\":\"Y\",\"hz\":120,\"clip\":$index,\"tick\":$tick,\"ticks\":$ticks,"
+    out.push("\"bounds\":$bounds,\"clips\":[")
+    for i in 0u64..model.skin.clips.len() {
+        if i!=0 { out.push(",") }
+        out.push("{\"id\":$i,\"name\":${rig_label(model.skin.clips[i])}}")
+    }
+    let names:Vec<str> = []
+    let nodes=doc.field("nodes")?
+    while nodes.next_elem()? is .Some(node) { names.push(node.str_or("name","")?) }
+    let used:Vec<bool> = Vec.filled(rig.book.limbs.len(),false)
+    if doc.get_field("skins")? is .Some(list) {
+        let skins=list
+        while skins.next_elem()? is .Some(skin) {
+            for id in u64_list(skin.field("joints")?,MAX_LIMBS)? {
+                if id>=used.len() { fail Unfit { why:"A skin refers to a missing joint node." } }
+                used[id]=true
+            }
+        }
+    }
+    out.push("],\"channels\":$channels,\"nodes\":[")
+    let first=true
+    for id in rig.book.order {
+        let parent=rig.book.limbs[id].parent
+        let above=if parent<0 { "null" } else { "$parent" }
+        let m=world[id]
+        let p=joint_at(m)
+        let length=if parent<0 { 0.0f64 } else { rig_norm(rig_delta(p,joint_at(world[parent.to_u64()]))) }
+        let count=0u64
+        for j in 0u64..rig.joints.len() { if rig.joints[j].limb==id { count+=weights[j] } }
+        let ambiguous=for other in rig.book.order {
+            if other!=id && names[id]==names[other] { break true }
+        } else { false }
+        let b=basis(m)
+        let cof=cofactor(b)
+        let determinant=b[0]*cof[0]+b[1]*cof[1]+b[2]*cof[2]
+        let scale=[0.0f64;3]
+        for k in 0u64..3 { scale[k]=rig_norm([m[k*4],m[k*4+1],m[k*4+2]]) }
+        if !first { out.push(",") }
+        first=false
+        out.push("{\"id\":$id,\"name\":${rig_label(names[id])},\"parent\":$above,\"joint\":${used[id]},")
+        out.push("\"position\":${rig_array(p)},\"length\":$length,\"weighted_vertices\":$count,")
+        out.push("\"matrix\":${rig_array(m)},\"scale\":${rig_array(scale)},\"mirrored\":${determinant<0.0},\"duplicate_name\":$ambiguous}")
+    }
+    out.push("],\"palette\":[")
+    for i in 0u64..rig.joints.len() {
+        let j=rig.joints[i]
+        if i!=0 { out.push(",") }
+        out.push("{\"id\":$i,\"node\":${j.limb},\"inverse_bind\":${rig_array(j.inverse)}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Inspect a specific GLB revision in source scene metres. No clip selects
+/// the rest transforms. A clip uses Parallax's 120 Hz logical sample times.
+pub fn inspect_rig(bytes:[u8],clip:Option<u64>,tick:u64) -> str fails { GltfError } {
+    let rig=RigSource {}
+    let model=rig_model(bytes,mut rig)?
+    rig_report(bytes,model,rig,clip,tick) catch {
+        Unfit { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Invalid source transform or skin." }
+        std.json.Bad { .. } => fail GltfError { why:"Invalid node or animation metadata." }
+    }
+}

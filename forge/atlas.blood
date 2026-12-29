@@ -1,0 +1,88 @@
+namespace forge
+
+priv const OAK: u64 = 0
+priv const CEDAR: u64 = 1
+priv const PINE: u64 = 2
+priv const DARK: u64 = 3
+priv const TRIM: u64 = 4
+priv const INK: u64 = 5
+priv const ROOF: u64 = 6
+priv const RIDGE: u64 = 7
+priv const GLASS: u64 = 8
+priv const LIGHT: u64 = 9
+priv const FLAG: u64 = 10
+priv const BRASS: u64 = 11
+priv const STONE: u64 = 12
+priv const RED: u64 = 13
+priv const BLUE: u64 = 14
+priv const GREEN: u64 = 15
+
+priv fn pigment(tile: u64, x: f64, y: f64, grain: f64) -> [u8;3] {
+    let hue=[
+        0x885534u32,0xae7145,0xc99462,0x593221,
+        0xffe9b9,0x193142,0x137075,0x41a8a1,
+        0x397d98,0xffb436,0xe44924,0xf9b54d,
+        0x98928b,0xc94b2f,0x267fab,0x489478,
+    ][tile]
+    let value=0.94+grain*0.12
+    if tile<=DARK {
+        let curl=(y*14.0+(x*6.0).sin()).sin()
+        value=0.87+grain*0.13+0.13*(x*123.0+2.1*curl).sin()
+    }
+    if tile==GLASS {
+        let streak=if (x+0.54*y-0.65).abs()<0.055 { 0.23 } else { 0.0 }
+        value=0.63+0.56*y+streak
+    }
+    if tile==LIGHT { value=0.94+0.31*(1.0-y) }
+    if tile==STONE { value=0.78+grain*0.36 }
+    if tile==ROOF { value+=0.12*(x*47.0).sin() }
+    let rgb=[0u8,0,0]
+    for i in 0u64..3u64 {
+        let channel=(hue>>((2-i)*8).to_u32())&255
+        rgb[i]=std.num.min(255.0,channel.to_f64()*value).to_u8()
+    }
+    rgb
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let mark=out.len()
+    out.push_str(tag)
+    out.push_bytes(payload)
+    let crc=std.hash.crc32(out.view_range(mark,out.len()))
+    out.push_u32_be(crc)
+}
+
+// A 4 by 4 palette. Use a smaller second atlas for roughness and metalness.
+priv fn atlas(seed: u64, surfaces: bool) -> Vec<u8> {
+    let cell=if surfaces { 8u64 } else { 64u64 }
+    let size=4*cell
+    let raw=std.bytes.Bytes.with_capacity(size*(1+size*3))
+    let rng=std.rand.seeded(seed)
+    for j in 0u64..size {
+        raw.push_byte(0)
+        for i in 0u64..size {
+            let tile=(j/cell)*4+(i/cell)
+            if surfaces {
+                let metal=tile==BRASS || tile==ROOF || tile==RIDGE
+                let rough=if tile==GLASS { 43u8 } else if metal { 113u8 } else { 205u8 }
+                raw.push_bytes([255u8,rough,if metal { 135u8 } else { 0u8 }])
+            } else {
+                let x=(i%cell).to_f64()/cell.to_f64()
+                let y=(j%cell).to_f64()/cell.to_f64()
+                raw.push_bytes(pigment(tile,x,y,rng.unit()))
+            }
+        }
+    }
+    let out=std.bytes.Bytes.new()
+    out.push_bytes([137u8,80,78,71,13,10,26,10])
+    let header=std.bytes.Bytes.new()
+    header.push_u32_be(size.to_u32())
+    header.push_u32_be(size.to_u32())
+    header.push_bytes([8u8,2,0,0,0])
+    chunk(mut out,"IHDR",header.view_of())
+    let pixels=std.compress.deflate.deflate_zlib(raw.view_of())
+    chunk(mut out,"IDAT",pixels.view_of())
+    chunk(mut out,"IEND",b"")
+    std.bytes.Bytes.into_vec(move out)
+}

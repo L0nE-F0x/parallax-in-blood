@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mooring • Cable study</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#0c0c0d;color:#f5f5f3;font:16px/1.4 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1200px;margin:auto;padding:22px 28px}
+header,nav,section,footer{display:flex;flex-wrap:wrap;align-items:center;gap:12px}
+header,footer{justify-content:space-between}
+h1{font-size:26px;font-weight:600;margin:0;letter-spacing:-.8px}
+header{margin-bottom:16px}
+small,footer{color:#a9a9ad;font-size:14px}
+button,select,#timeline,#moments label{min-width:44px;min-height:44px}
+button,select{cursor:pointer;font:inherit;font-weight:500;background:#18181a;color:inherit;border:1px solid #39393c;border-radius:5px;padding:6px 12px}
+button:hover,select:hover{border-color:#a9a9ad}
+:focus-visible{outline:2px solid #ff594c;outline-offset:2px}
+#play{background:#ff392b;border-color:#ff392b;color:#0c0c0d;min-width:86px;font-weight:650}
+#stamp{color:#f5f5f3}
+canvas{display:block;width:100%;height:auto;cursor:grab;touch-action:none}
+canvas:active{cursor:grabbing}
+section{background:#18181a;justify-content:space-between;padding:13px 20px;gap:16px}
+section div{min-width:110px}
+section b{display:block;font-size:21px;font-weight:550}
+nav{margin-top:18px}
+#timeline{flex:1 1 160px;min-width:128px;height:44px;margin:0;accent-color:#ff594c}
+#moments button{font-size:14px}
+footer{border-top:1px solid #39393c;margin-top:18px;padding-top:12px}
+label{display:flex;align-items:center;gap:10px}
+#warning{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:clamp(230px,41vw,468px);gap:14px;padding:26px;background:#18181a;text-align:center}
+#warning strong{color:#ff594c;font-size:22px}
+#warning span{max-width:52ch;overflow-wrap:anywhere}
+.unavailable header label,.unavailable section,.unavailable nav,.unavailable footer,.unavailable #contact{display:none}
+#normal{width:20px;height:20px;margin:0;accent-color:#ff594c}
+#stage{position:relative}
+#contact{position:absolute;left:16px;top:14px;max-width:calc(100% - 32px);color:#82e9ce;background:#0c0c0dee;padding:6px 12px;margin:0;pointer-events:none}
+#moments label{font-size:14px;margin-left:auto}
+@media(max-width:860px){#contact{position:static;max-width:none;padding:10px 12px;font-size:14px}}
+@media(max-width:630px){main{padding:18px 12px}section{gap:10px;padding:10px}section b{font-size:17px}button{padding:5px 8px}}
+</style>
+<main>
+<header>
+<div><h1>Mooring</h1><small>Blood cable study &nbsp; / &nbsp; 5.10 m &nbsp; / &nbsp; 0.72 kg line &nbsp; / &nbsp; 0.45 kg load</small></div>
+<label>Solver passes <select id="passes"><option>1</option><option>4</option><option>8</option><option selected>16</option><option>24</option></select></label>
+</header>
+<div id="stage">
+<canvas width="1376" height="562" tabindex="0" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home"
+ aria-label="Cable over two balls. Drag or press the arrow keys to orbit. Press Home to reset the camera."></canvas>
+<div id="warning" role="alert" hidden></div>
+<p id="contact" hidden></p>
+</div>
+<section>
+<div><small>Right end</small><b id="lock"></b></div>
+<div><small>End distance</small><b id="span"></b></div>
+<div><small>Excess length</small><b id="excess"></b></div>
+<div><small>Worst link stretch</small><b id="extension"></b></div>
+<div><small>Contacts</small><b id="contacts"></b></div>
+<div><small>Penetration</small><b id="depth"></b></div>
+</section>
+<nav aria-label="Playback">
+<button id="play">Play</button>
+<button id="back" aria-label="−1 tick">−1</button><button id="next" aria-label="+1 tick">+1</button>
+<input id="timeline" aria-label="Tick" type="range" min="1" max="720" value="240">
+<output id="stamp"></output>
+</nav>
+<nav id="moments" aria-label="Jump to a tick">
+<button data-t="1">Start</button><button data-t="90">Side load</button><button data-t="240">Contact</button>
+<button data-t="350">Overstretch</button><button data-t="361">Release</button><button data-t="480">Landing</button><button data-t="608">Retrieval</button>
+<label><input type="checkbox" id="normal"> Contact normal</label>
+</nav>
+<footer>
+<span>Teal pins follow keyed paths. The ivory node carries the load. Drag or use arrow keys to orbit. Home resets the camera.</span>
+<span>120 Hz &nbsp; / &nbsp; Blood Wasm &nbsp; / &nbsp; WebGL 2</span>
+</footer>
+</main>
+<script>
+'use strict';
+const item=id=>document.getElementById(id),canvas=document.querySelector('canvas');
+function statusPanel(title='',message=''){
+  const failed=Boolean(title),box=item('warning');
+  document.querySelector('main').classList.toggle('unavailable',failed);
+  for(const control of document.querySelectorAll('button,select,input'))control.disabled=failed;
+  canvas.hidden=failed;
+  box.replaceChildren();
+  box.hidden=!failed;
+  if(failed){
+    const heading=document.createElement('strong'),details=document.createElement('span');
+    heading.textContent=title;
+    details.textContent=message;
+    box.append(heading,details);
+  }
+}
+function noGraphics(){
+  statusPanel('3D view unavailable','Mooring requires WebGL 2. Enable hardware acceleration and reload the page, or try another WebGL 2 browser.');
+}
+function load(){
+  const bytes=Uint8Array.from(atob("PX_CABLE_MODULE"),c=>c.charCodeAt(0));
+  const module=new WebAssembly.Module(bytes),api=new WebAssembly.Instance(module).exports;
+  api.__wasm_call_ctors?.();
+  const total=api.px_cable_meta(0),stride=api.px_cable_meta(1),count=api.px_cable_meta(2);
+  if(total!==720||stride!==149||count!==17)throw Error('The cable trace format does not match this viewer.');
+  function trace(passes,resume=0){
+    const len=total*stride,ptr=api.blood_alloc(4*len,16);
+    try{
+      if(api.px_cable_frames(passes,resume,ptr,len)!==total)throw Error('The selected cable could not be simulated.');
+      return new Float32Array(api.memory.buffer,ptr,len).slice();
+    }finally{api.blood_free(ptr,4*len);}
+  }
+  return {total,stride,count,trace};
+}
+const sub=(a,b)=>a.map((v,i)=>v-b[i]);
+const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const unit=a=>{const n=Math.hypot(...a);return a.map(v=>v/n);};
+const vertical=[0,1,0],identity=[1,0,0,0,1,0,0,0,1];
+function stage(){
+  const gl=canvas.getContext('webgl2',{antialias:true,preserveDrawingBuffer:true});
+  if(!gl)return null;
+  const program=gl.createProgram();
+  function shader(type,text){
+    const s=gl.createShader(type);
+    gl.shaderSource(s,'#version 300 es\nprecision highp float;\n'+text);
+    gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(program,s);gl.deleteShader(s);
+  }
+  shader(gl.VERTEX_SHADER,VERTEX);
+  shader(gl.FRAGMENT_SHADER,FRAGMENT);
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const u=Object.fromEntries(['origin','basis','size','color','mode','eye','ratio','bodies[0]'].map(k=>[k,gl.getUniformLocation(program,k)]));
+  gl.enable(gl.DEPTH_TEST);
+  gl.uniform1f(u.ratio,canvas.width/canvas.height);
+
+  // Unit meshes stay on the GPU. Only their poses change on each tick.
+  function mesh(n,m,point){
+    const data=[];
+    for(let i=0;i<n;i++)for(let j=0;j<m;j++){
+      for(const k of [0,1,3,3,2,0])data.push(...point((i+(k&1))/n,(j+(k>>1))/m));
+    }
+    const vao=gl.createVertexArray();
+    gl.bindVertexArray(vao);gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);
+    for(let i=0;i<2;i++){
+      gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,i*12);
+    }
+    return (origin,size,color,basis=identity,mode=0)=>{
+      gl.uniform3fv(u.origin,origin);gl.uniform3fv(u.size,size);gl.uniform3fv(u.color,color);
+      gl.uniformMatrix3fv(u.basis,false,basis);gl.uniform1i(u.mode,mode);
+      gl.bindVertexArray(vao);gl.drawArrays(gl.TRIANGLES,0,data.length/6);
+    };
+  }
+  const sphere=mesh(36,22,(s,t)=>{
+    const v=(t-.5)*Math.PI,a=s*2*Math.PI,r=Math.cos(v);
+    const p=[r*Math.cos(a),Math.sin(v),r*Math.sin(a)];return [...p,...p];
+  });
+  const rod=mesh(20,1,(s,t)=>{
+    const a=s*2*Math.PI,x=Math.cos(a),z=Math.sin(a);return [x,t,z,x,0,z];
+  });
+  const floor=mesh(1,1,(s,t)=>[s-.5,0,t-.5,0,1,0]);
+  function link(a,b,r,color,mode=0){
+    const v=sub(b,a),h=Math.hypot(...v);
+    if(h<.0001)return;
+    const y=unit(v),x=unit(cross(y,Math.abs(y[1])>.9?[0,0,1]:vertical));
+    rod(a,[r,h,r],color,[...x,...y,...cross(x,y)],mode);
+  }
+  const teal=[.08,.88,.76],steel=[.25,.36,.47],ivory=[1,.96,.8];
+  return (row,angle,height)=>{
+    const nodes=Array.from({length:17},(_,i)=>Array.from(row.subarray(29+i*7,32+i*7)));
+    const balls=[19,23].map(i=>Array.from(row.subarray(i,i+4)));
+    const radius=row[11],line=row[2]>0?[1,.07,.025]:[1,.32,.024];
+    gl.clearColor(.045,.066,.09,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+    gl.uniform3fv(u.eye,[.3+9.7*Math.sin(angle),height,9.7*Math.cos(angle)]);
+    gl.uniform4fv(u['bodies[0]'],[...balls,...nodes.map(p=>[...p,radius])].flat());
+    floor([0,0,0],[180,1,180],[.055,.074,.095],identity,1);
+    for(const [x,y,z,r] of balls){
+      sphere([x,y,z],[r,r,r],steel,identity,2);
+    }
+    for(let i=0;i<nodes.length;i++){
+      const p=nodes[i],pinned=row[35+7*i],load=i===row[28];
+      if(i)link(nodes[i-1],p,radius,line,3);
+      if(pinned){
+        const [x,y,z]=p;
+        link([x,0,z],p,.028,[.12,.22,.27]);
+        sphere([x,0,z],[.145,.06,.145],[.055,.085,.13]);
+        link([x,.05,z],[x,.14,z],.049,teal);
+      }
+      const r=radius*(pinned?1.85:1);
+      sphere(p,[r,r,r],pinned?teal:load?ivory:line);
+      if(load){
+        for(const j of [i-1,i+1]){
+          const v=sub(nodes[j],p),h=Math.hypot(...v);
+          if(h>.0001)link(p,p.map((x,k)=>x+v[k]*Math.min(.40,.1/h)),radius*1.005,ivory);
+        }
+      }
+    }
+    const enabled=item('normal').checked,contact=item('contact');
+    contact.hidden=!enabled;
+    if(enabled){
+      contact.textContent='No correction on this tick.';
+      if(row[15]>0){
+        const i=row[13],j=row[14],normal=Array.from(row.subarray(16,19));
+        const origin=j===0?nodes[i]:normal.map((v,k)=>balls[j-1][k]+v*balls[j-1][3]);
+        const towards=d=>origin.map((v,k)=>v+d*normal[k]);
+        link(origin,towards(.38),.016,teal);
+        sphere(towards(.38),[.036,.036,.036],teal);
+        contact.textContent='Largest correction   /   '+(row[148]?'Link ':'Node ')+i+'   /   '+
+          (j===0?'Floor':'Sphere '+j)+'   /   '+(row[15]*1000).toFixed(2)+' mm   /   Normal ('+
+          normal.map(v=>v.toFixed(3)).join(', ')+')';
+      }
+    }
+    if(gl.getError()!==gl.NO_ERROR)throw Error('WebGL failed to draw this tick.');
+  };
+}
+const VERTEX=`
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+uniform mat3 basis;
+uniform vec3 origin,size,eye;
+uniform float ratio;
+out vec3 world,way;
+void main(){
+  world=origin+basis*(position*size);
+  way=basis*normal;
+  vec3 f=normalize(vec3(.3,1.47,0.)-eye),right=normalize(cross(f,vec3(0.,1.,0.))),up=cross(right,f);
+  vec3 d=world-eye;
+  float z=dot(d,f);
+  gl_Position=vec4(4.85*dot(d,right)/ratio,4.85*dot(d,up),(z-.18)*1.004,z);
+}`;
+const FRAGMENT=`
+in vec3 world,way;
+uniform vec3 color,eye,origin;
+uniform mat3 basis;
+uniform int mode;
+uniform vec4 bodies[19];
+out vec4 pixel;
+void main(){
+  vec3 n=normalize(way),v=normalize(eye-world),s=normalize(vec3(-.45,1.,.55));
+  vec3 base=color;
+  if(mode==1){
+    vec2 p=world.xz*2.,d=abs(fract(p+.5)-.5)/fwidth(p);
+    base+=.035*(1.-smoothstep(.1,1.,min(d.x,d.y)));
+    float shade=0.;
+    for(int i=0;i<19;++i){
+      vec3 a=bodies[i].xyz-world;
+      float r=bodies[i].w;
+      float b=length(a-max(0.,dot(a,s))*s);
+      float soft=.03+.21*max(0.,a.y-r);
+      shade=max(shade,1.-smoothstep(r*.87,r+soft,b));
+      shade=max(shade,.5*(1.-smoothstep(r*.12,r*2.2,length(a.xz)))/(1.+a.y));
+    }
+    base*=1.-.68*shade;
+    base*=1.-.72*smoothstep(2.,12.,length(world.xz));
+  }
+  if(mode==2){
+    float band=1.-smoothstep(.025,.035,abs(n.y));
+    base=mix(base,vec3(.06,.1,.15),band);
+  }
+  if(mode==3){
+    float t=dot(world-origin,basis[1]);
+    float spin=atan(dot(n,basis[0]),dot(n,basis[2]));
+    base*=.88+.12*cos(t*68.+spin*4.);
+  }
+  float key=max(0.,dot(n,s)),edge=pow(1.-max(0.,dot(n,v)),3.);
+  vec3 value=base*(vec3(.22,.27,.34)+key*vec3(.91,.84,.76));
+  if(mode!=1){
+    value+=vec3(.10,.21,.26)*edge+.26*pow(max(0.,dot(n,normalize(s+v))),48.);
+    value*=.69+.31*smoothstep(0.,.55,world.y);
+  }
+  pixel=vec4(pow(max(value,vec3(0.)),vec3(.4545)),1.);
+}`;
+
+function start(){
+  let draw=stage();
+  if(!draw){noGraphics();return;}
+  const {trace,total,stride}=load(),startAngle=.24,startHeight=5.5;
+  let angle=startAngle,height=startHeight,values=trace(16),tick=240,playing=false,elapsed=0,last=0,request=0;
+  const timeline=item('timeline'),play=item('play');
+  function seek(t){
+    tick=Math.max(1,Math.min(total,t));
+    timeline.value=tick;
+    const row=values.subarray((tick-1)*stride,tick*stride);
+    item('stamp').textContent='Tick '+String(tick).padStart(3,'0')+' / '+total;
+    item('lock').textContent=row[147]?'Pinned':'Free';
+    item('span').textContent=row[1].toFixed(3)+' m';
+    item('excess').textContent=(row[2]*1000).toFixed(1)+' mm';
+    item('excess').style.color=row[2]>0?'#ff594c':'';
+    item('extension').textContent=(row[3]*1000).toFixed(2)+' mm';
+    item('contacts').textContent=row[5];
+    item('depth').textContent=(row[4]*1000).toFixed(3)+' mm';
+    try{draw(row,angle,height);}
+    catch(error){pause();statusPanel('3D view interrupted',error.message+' Reload to try again.');}
+  }
+  function pause(){playing=false;cancelAnimationFrame(request);play.textContent='Play';}
+  function frame(now){
+    if(!playing)return;
+    elapsed+=Math.min(.25,(now-last)/1000)*120;
+    last=now;
+    const steps=Math.floor(elapsed);
+    elapsed-=steps;
+    if(steps)seek(tick+steps);
+    if(tick===total)pause();else request=requestAnimationFrame(frame);
+  }
+  play.onclick=()=>{
+    if(playing){pause();return;}
+    if(tick===total)seek(1);
+    playing=true;play.textContent='Pause';
+    last=performance.now();elapsed=0;request=requestAnimationFrame(frame);
+  };
+  for(const button of document.querySelectorAll('[data-t]'))button.onclick=()=>{pause();seek(+button.dataset.t);};
+  item('back').onclick=()=>{pause();seek(tick-1);};
+  item('next').onclick=()=>{pause();seek(tick+1);};
+  timeline.oninput=()=>{pause();seek(+timeline.value);};
+  item('normal').onchange=()=>seek(tick);
+  item('passes').onchange=e=>{pause();values=trace(+e.target.value);seek(tick);};
+  canvas.onkeydown=e=>{
+    if(e.altKey||e.ctrlKey||e.metaKey)return;
+    switch(e.key){
+      case 'ArrowLeft':angle-=Math.PI/18;break;
+      case 'ArrowRight':angle+=Math.PI/18;break;
+      case 'ArrowUp':height=Math.min(8,height+.5);break;
+      case 'ArrowDown':height=Math.max(2.5,height-.5);break;
+      case 'Home':angle=startAngle;height=startHeight;break;
+      default:return;
+    }
+    e.preventDefault();seek(tick);
+  };
+  let x=0;
+  canvas.onpointerdown=e=>{x=e.clientX;canvas.setPointerCapture(e.pointerId);};
+  canvas.onpointermove=e=>{
+    if(!canvas.hasPointerCapture(e.pointerId))return;
+    angle+=(x-e.clientX)/canvas.clientWidth*4;
+    x=e.clientX;seek(tick);
+  };
+  canvas.addEventListener('webglcontextlost',e=>{
+    e.preventDefault();pause();
+    statusPanel('3D view paused','Waiting for the graphics context to recover. Reload if the view stays unavailable.');
+  });
+  canvas.addEventListener('webglcontextrestored',()=>{
+    try{
+      draw=stage();
+      if(!draw){noGraphics();return;}
+      statusPanel();seek(tick);
+    }catch(error){statusPanel('3D view interrupted',error.message+' Reload to try again.');}
+  });
+  seek(tick);
+  return {trace,seek};
+}
+try{window.mooring=start();}
+catch(error){statusPanel('Could not start the study',error.message+' Reload in a WebGL 2 browser with WebAssembly support.');}
+</script>
+</html>

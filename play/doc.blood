@@ -1,0 +1,71 @@
+namespace play
+
+// The gameplay sections of a v6 scene, independent of either host. Placements
+// repeat the scene rows so every tool can use one parser.
+@derive(Copy)
+pub struct Item {
+    pub x:i32 = 0
+    pub z:i32 = 0
+    pub height:i32 = 1
+    pub yaw:i32 = 0
+    pub slot:i32 = 0
+    pub id:i32 = 0
+}
+
+pub struct Doc {
+    pub items:Vec<Item> = []
+    pub settings:[i32;48] = SETTING_DEFAULT
+    pub components:Vec<[i32;15]> = []
+    pub rules:Vec<[i32;7]> = []
+    /// Scene-local authoring IDs. Runtime payloads keep only the ordered
+    /// rules. In a document without this metadata, row i has ID i+1.
+    pub rule_ids:Vec<i32> = []
+    pub next_rule_id:i32 = 1
+    /// Up to 32 strings. An absent or empty entry means no text.
+    pub texts:Vec<str> = []
+    /// Lights that objects carry, see lamps.blood. An ID may come more than
+    /// once when a model brings several. Rules and payload know nothing of them.
+    pub lamps:Vec<[i32;11]> = []
+}
+
+pub struct Issue {
+    pub code:str = ""
+    pub id:i32 = 0
+    pub message:str = ""
+}
+
+/// Text by index, or "" when it is absent.
+pub fn Doc.text(d:Doc,index:u64) -> str {
+    if index<d.texts.len() { d.texts[index].clone() } else { "" }
+}
+
+/// Index of the component for a placement.
+pub fn Doc.find(d:Doc,id:i32) -> Option<u64> {
+    for i in 0u64..d.components.len() {
+        if d.components[i][0]==id { return .Some(i) }
+    }
+    .None
+}
+
+/// What collect, save_ally and strike give points for.
+priv fn pays(c:[i32;15]) -> bool {
+    c[9]>0 && (c[1]==PICKUP || c[1]==KEY || c[1]==ALLY || c[1]==ENEMY || c[1]==TURRET || (c[1]==WALL && c[10]>0))
+}
+
+/// Does the score matter in the game with this payload? Only then a host shows
+/// it: something gives points, or winning needs them.
+pub fn has_points(payload:[u8]) -> bool {
+    let (doc,_)=unpack(payload) ?? return false
+    if has(doc.settings[19],WIN_SCORE) { return true }
+    for c in doc.components { if pays(c) { return true } }
+    for r in doc.rules { if r[3]==6 && r[5]>0 { return true } }
+    false
+}
+
+/// The placement with this ID.
+pub fn place(d:Doc,id:i32) -> Option<Item> {
+    for p in d.items {
+        if p.id==id { return .Some(p) }
+    }
+    .None
+}

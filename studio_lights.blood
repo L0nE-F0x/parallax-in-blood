@@ -1,0 +1,73 @@
+namespace parallax
+
+// The same object-space rows that project_patch, play.shine and the
+// editor's viewport use. A closed selector never resets the stored beam.
+priv const NEW_LIGHT:i32 = 1
+priv const EDIT_LIGHT:i32 = 2
+priv const MOVE_LIGHT:i32 = 3
+priv const DROP_LIGHT:i32 = 4
+priv const LIGHT_LABELS:[str;11] = ["","Light colour","Reach","Strength","Height Y","Right X","Front Z","Flicker","Cone","Tilt","Turn"]
+
+priv fn light_zero(index:i32) -> str {
+    if index==8 { "All directions" } else if index==7 { "Off" } else { "" }
+}
+
+priv fn light_word(row:[i32;11],k:u64) -> str {
+    if k==1 { return hex_colour(row[k]) }
+    let zero=light_zero(k.to_i32())
+    if row[k]==0 && !zero.is_empty() { return zero }
+    with_unit(row[k],play.LAMP_UNITS[k])
+}
+
+priv fn light_action(mut t:Sheet,mut j:Journey,id:i32,action:i32) -> bool {
+    if !light_editable(j,id) { return false }
+    let has=object_light(j.editor.scene.game,id).is_some()
+    t.open=0
+    if action==NEW_LIGHT && !has {
+        let row=play.LAMP_DEFAULT
+        row[0]=id
+        if !game_light(mut j,id,.Some(row)) { return false }
+        t.light=true
+        t.offsets=false
+        return true
+    }
+    if !has { return false }
+    if action==EDIT_LIGHT { t.light= !t.light; return true }
+    if action==MOVE_LIGHT { t.offsets= !t.offsets; return true }
+    if action==DROP_LIGHT { return game_light(mut j,id,.None) }
+    false
+}
+
+priv fn light_rows(mut t:Sheet,j:Journey,id:i32) {
+    if !light_editable(j,id) {
+        hint(mut t,"Show and unlock this object to edit its light.")
+        return
+    }
+    let f=Field { group:OF_LIGHT,row:id }
+    let row=object_light(j.editor.scene.game,id) ?? {
+        let code=act(mut t,.Light,f,NEW_LIGHT)
+        press(mut t,"Add light",false,code)
+        return
+    }
+    put_row(mut t,[ROW_HEAD,0,0,0,0,-1],"LIGHT",light_word(row,2))
+    let code=act(mut t,.Light,f,EDIT_LIGHT)
+    if !t.light {
+        put_row(mut t,[ROW_PICK,code,0,0,0,row[1]],"Edit light",light_word(row,1))
+        return
+    }
+    put_row(mut t,[ROW_PICK,code,0,0,1,-1],"","Edit light")
+    for k in [1i32,2,3,7,8,9,10] {
+        if k==8 { head(mut t,"Direction") }
+        if k>8 && row[8]==0 { continue }
+        field_row(mut t,j,Field { group:OF_LIGHT,row:id,index:k },LIGHT_LABELS[k.to_u64()])
+    }
+    if row[8]!=0 { hint(mut t,"Tilt 90° points down. Turn follows the object’s rotation.") }
+    let pos=act(mut t,.Light,f,MOVE_LIGHT)
+    put_row(mut t,[ROW_PICK,pos,0,0,if t.offsets { 1i32 } else { 0i32 },-1],"","Offset from object")
+    if t.offsets {
+        hint(mut t,"Relative to the object, in percent of its height.")
+        for k in [5i32,4,6] { field_row(mut t,j,Field { group:OF_LIGHT,row:id,index:k },LIGHT_LABELS[k.to_u64()]) }
+    }
+    let drop=act(mut t,.Light,f,DROP_LIGHT)
+    press(mut t,"Remove light",false,drop)
+}

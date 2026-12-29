@@ -1,0 +1,284 @@
+namespace assets
+
+test "rig inspection reports source-space skin bounds and stable node IDs at 120 Hz" {
+    let bytes=banner(BANNER)
+    let rest=inspect_rig(bytes.view_of(),.None,0) ?? { assert false; return }
+    assert rest.contains("\"clip\":null")
+    assert rest.contains("\"max\":[0.5,2.0,0.0]")
+    assert rest.contains("\"parent\":0,\"joint\":true")
+    assert rest.contains("\"weighted_vertices\":2")
+    let middle=inspect_rig(bytes.view_of(),.Some(0),60) ?? { assert false; return }
+    assert middle.contains("\"clip\":0,\"tick\":60,\"ticks\":120")
+    let root=std.json.Cursor.new(middle)
+    let list=root.field("nodes") ?? { assert false; return }
+    let high=list.index(1) ?? { assert false; return }
+    let point=high.field("position") ?? { assert false; return }
+    let v=numbers(point,3) ?? { assert false; return }
+    assert near(v[2],0.8)
+    assert (try inspect_rig(bytes.view_of(),.Some(0),121)) is .Err
+    assert (try inspect_rig(bytes.view_of(),.Some(3),0)) is .Err
+    assert (try inspect_rig(bytes.view_of(),.None,1)) is .Err
+}
+
+test "rig tools preserve node identity for ambiguous labels and refuse corrupt input" {
+    let twin=BANNER.replace("{\"children\":[1]}","{\"name\":\"Bone\",\"children\":[1]}").replace("{\"translation\":[0,1,0]}","{\"name\":\"Bone\",\"translation\":[0,1,0]}")
+    let poses=inspect_rig(banner(twin).view_of(),.None,0) ?? { assert false; return }
+    assert poses.contains("\"duplicate_name\":true")
+    let cycle=banner(BANNER.replace("\"children\":[1]","\"children\":[0]"))
+    assert (try inspect_rig(cycle.view_of(),.None,0)) is .Err
+    assert (try inspect_rig(cycle.view_of()[0..13],.None,0)) is .Err
+}
+
+test "two-bone reach preserves lengths, chooses pole side and clamps either limit" {
+    let root=[0.0f64;3]
+    let knee=[2.0f64,0.0,0.0]
+    let tip=[3.0f64,0.0,0.0]
+    for sign in [-1.0f64,1.0] {
+        let pole=[0.0f64,sign,0.0]
+        for d in [0.2f64,1.0,1.5,2.0,3.0,4.0] {
+            let result=two_bone(root,knee,tip,[d,0.0,0.0],pole) ?? { assert false; return }
+            assert near(rig_norm(result.bend),2.0)
+            assert near(rig_norm(rig_delta(result.tip,result.bend)),1.0)
+            assert near(result.tip[0],std.num.clamp(d,1.0,3.0))
+            assert near(result.residual,(result.tip[0]-d).abs())
+            if d>1.0 && d<3.0 { assert result.bend[1]*sign>0.0 }
+        }
+    }
+    assert two_bone(root,knee,tip,root,knee) is .None
+    assert two_bone(root,knee,tip,tip,knee) is .None
+    assert two_bone(root,knee,knee,tip,[0.0,1.0,0.0]) is .None
+    let reverse=quat_between(tip,[-1.0,0.0,0.0])
+    assert near(reverse[3],0.0) && near(reverse[0],0.0)
+}
+
+priv const BANNER_PLAN:str = """
+{"schema":1,"clip":2,"contacts":[
+  {"chain":[0,1,3],"target":[0.75,1.25,0.25],"pole":[0,0,2],"start":30,"end":90,"blend":12}
+]}
+"""
+
+priv fn banner_chain() -> str {
+    BANNER.replace("{\"translation\":[0,1,0]},{\"mesh\":0,\"skin\":0}]",
+        "{\"translation\":[0,1,0],\"children\":[3]},{\"mesh\":0,\"skin\":0},{\"translation\":[0,1,0]}]")
+}
+
+test "bake composes a cubic rotation with parent and tip compensation" {
+    let bytes=banner(banner_chain())
+    let pinned=pin_rig(bytes.view_of(),std.bytes.of_str(BANNER_PLAN))?
+    assert pinned.report.contains("\"samples\":61")
+    assert pinned.report.contains("\"unreachable\":0")
+    let old=inspect_rig(bytes.view_of(),.Some(0),12)?
+    let unchanged=inspect_rig(pinned.bytes.view_of(),.Some(0),12)?
+    assert old==unchanged
+    for tick in [0u64,30,60,90,120] {
+        let before=inspect_rig(bytes.view_of(),.Some(2),tick)?
+        let after=inspect_rig(pinned.bytes.view_of(),.Some(2),tick)?
+        let a=std.json.Cursor.new(before)
+        let b=std.json.Cursor.new(after)
+        let original=numbers(a.field("nodes")?.index(2)?.field("matrix")?,16)?
+        let solved=numbers(b.field("nodes")?.index(2)?.field("matrix")?,16)?
+        for k in 0u64..12 { assert near(original[k],solved[k]) }
+        if tick==0 || tick==120 {
+            for k in 12u64..15 { assert near(original[k],solved[k]) }
+        } else {
+            assert near(solved[12],0.75)
+            assert near(solved[13],1.25)
+            assert near(solved[14],0.25)
+        }
+    }
+    let far=BANNER_PLAN.replace("0.75,1.25,0.25","0,4,0")
+    let out=pin_rig(bytes.view_of(),std.bytes.of_str(far))?
+    assert out.report.contains("\"unreachable\":61")
+    let error=std.json.Cursor.new(out.report).field("contacts")?.index(0)?.field("after_max_m")?.as_f64()?
+    assert near(error,2.0)
+}
+
+test "contact plans reject unsafe or ambiguous edits" {
+    let bytes=banner(banner_chain())
+    for (from,to) in [
+        ("\"schema\":1","\"schema\":2"),("\"schema\":1","\"schema\":1,\"extra\":true"),
+        ("\"clip\":2","\"clip\":2,\"clip\":2"),("\"clip\":2","\"clip\":3"),
+        ("0,1,3","0,1,0"),("0,1,3","0,3,1"),("0,1,3","0,1,9"),("0,1,3","0,1"),
+        ("0,0,2","0,0,0"),("0,0,2","0,0,10001"),("0,0,2","0,0,\"NaN\""),
+        ("\"start\":30","\"start\":91"),("\"end\":90","\"end\":121"),("\"blend\":12","\"blend\":121")
+    ] {
+        let plan=BANNER_PLAN.replace(from,to)
+        assert (try pin_rig(bytes.view_of(),std.bytes.of_str(plan))) is .Err
+    }
+    for scale in ["1,2,1","1,1.0001,1","-1,1,1","0,0,0"] {
+        let source=banner(banner_chain().replace("{\"children\":[1]}","{\"scale\":[$scale],\"children\":[1]}"))
+        assert (try pin_rig(source.view_of(),std.bytes.of_str(BANNER_PLAN))) is .Err
+    }
+}
+
+test "flexion bounds clamp both ends of the hinge without stretching" {
+    let a=[0.0f64;3]
+    let b=[1.0f64,0.0,0.0]
+    let c=[2.0f64,0.0,0.0]
+    let pole=[0.0f64,1.0,0.0]
+    let far=two_bone_limited(a,b,c,c,pole,[60.0,120.0]) ?? { assert false; return }
+    assert near(far.tip[0],3.0f64.sqrt()) && far.limited
+    let close=two_bone_limited(a,b,c,[0.1,0.0,0.0],pole,[60.0,120.0]) ?? { assert false; return }
+    assert near(close.tip[0],1.0) && near(close.residual,0.9) && close.limited
+    assert near(rig_norm(close.bend),1.0)
+    assert near(rig_norm(rig_delta(close.tip,close.bend)),1.0)
+    assert two_bone_limited(a,b,c,c,pole,[180.0,180.0]) is .None
+    let plan=BANNER_PLAN.replace("\"blend\":12","\"bend_deg\":[95,112]")
+    let result=pin_rig(banner(banner_chain()).view_of(),std.bytes.of_str(plan))?
+    let contact=std.json.Cursor.new(result.report).field("contacts")?.index(0)?
+    assert contact.field("limited")?.as_u64()?==61
+    assert contact.field("unreachable")?.as_u64()?==61
+    let observed=numbers(contact.field("observed_bend_deg")?,2)?
+    assert near(observed[0],95.0) && near(observed[1],95.0)
+}
+
+priv fn banner_rail(scale:str) -> Vec<u8> {
+    let doc=banner_chain().replace("[0,2]","[0,2,4]")
+        .replace("{\"translation\":[0,1,0]}]","{\"translation\":[0,1,0]},{\"scale\":[$scale],\"children\":[5]},{\"translation\":[10,0,0]}]")
+        .replace("\"node\":1,\"path\":\"rotation\"","\"node\":4,\"path\":\"rotation\"")
+    banner(doc)
+}
+
+test "a point at the first held tick follows the rotation of an independent scaled parent" {
+    let plan=BANNER_PLAN.replace("\"blend\":12","\"blend\":12,\"follow\":5,\"bend_deg\":[12,130]")
+    let bytes=banner_rail("0.01,0.01,0.01")
+    let out=pin_rig(bytes.view_of(),std.bytes.of_str(plan))?
+    let c=std.json.Cursor.new(out.report).field("contacts")?.index(0)?
+    assert c.field("after_max_m")?.as_f64()?<0.00001
+    assert c.field("target_travel_m")?.as_f64()?>2.28
+    assert c.field("limited")?.as_u64()?==0
+    for tick in [30u64,60,90] {
+        let report=inspect_rig(out.bytes.view_of(),.Some(2),tick)?
+        let pos=numbers(std.json.Cursor.new(report).field("nodes")?.index(2)?.field("position")?,3)?
+        assert near(pos[0],if tick==60 { -0.353553 } else { 0.75 })
+        assert near(pos[1],if tick==60 { 1.414214 } else { 1.25 })
+        assert near(pos[2],0.25)
+    }
+    for scale in ["1,1,2","0,0,0","-1,1,1"] {
+        let invalid=banner_rail(scale)
+        assert (try pin_rig(invalid.view_of(),std.bytes.of_str(plan))) is .Err
+    }
+}
+
+test "moving pins reject cyclic targets and malformed hinge ranges" {
+    let bytes=banner_rail("1,1,1")
+    for field in ["\"follow\":1","\"follow\":3","\"follow\":999","\"follow\":null",
+                  "\"grip\":[0,0,0]","\"follow\":5,\"grip\":[0,1]","\"follow\":5,\"grip\":[1,2,3,4]",
+                  "\"bend_deg\":[12,11]","\"bend_deg\":[-1,10]","\"bend_deg\":[0,181]",
+                  "\"bend_deg\":[12]","\"bend_deg\":[12,34,56]","\"bend_deg\":[180,180]"] {
+        let plan=BANNER_PLAN.replace("\"blend\":12",field)
+        assert (try pin_rig(bytes.view_of(),std.bytes.of_str(plan))) is .Err
+    }
+}
+
+test "a local palm point and the whole hand follow a rotating centimetre rig" {
+    let plan=BANNER_PLAN.replace("\"blend\":12","\"blend\":12,\"follow\":5,\"grip\":[0.1,0,0]")
+    let bytes=banner_rail("0.01,0.01,0.01")
+    let out=pin_rig(bytes.view_of(),std.bytes.of_str(plan))?
+    let c=std.json.Cursor.new(out.report).field("contacts")?.index(0)?
+    assert c.field("after_max_m")?.as_f64()?<0.00001
+    assert c.field("before_max_deg")?.as_f64()?>44.0
+    assert c.field("after_max_deg")?.as_f64()?<0.0001
+    for field in ["worst_tick","worst_angle_tick"] {
+        let tick=c.field(field)?.as_u64()?
+        assert tick>=30 && tick<=90
+    }
+    let report=inspect_rig(out.bytes.view_of(),.Some(2),60)?
+    let m=numbers(std.json.Cursor.new(report).field("nodes")?.index(2)?.field("matrix")?,16)?
+    assert near(m[0],0.70710678) && near(m[1],0.70710678)
+    assert near(m[12]+0.1*m[0],-0.35355339)
+    assert near(m[13]+0.1*m[1],1.41421356)
+    assert near(m[14],0.25)
+    let far=plan.replace("0.75,1.25,0.25","0,4,0")
+    let miss=pin_rig(bytes.view_of(),std.bytes.of_str(far))?
+    let error=std.json.Cursor.new(miss.report).field("contacts")?.index(0)?
+    assert error.field("unreachable")?.as_u64()?==61
+    assert error.field("after_max_m")?.as_f64()?>1.5
+    assert error.field("after_max_deg")?.as_f64()?<0.0001
+}
+
+test "grip frames at and past half turns preserve handedness and reject shear" {
+    for rotation in [[1.0f64,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],
+                     [0.4,-0.8,0.9,-0.1],[0.7,0.6,-0.2,0.1],[-0.6,0.9,-0.4,0.2]] {
+        let q=unit4(rotation)
+        let m=trs_matrix([1.0,2.0,3.0,q[0],q[1],q[2],q[3],0.01,0.01,0.01])
+        let delta=quat_compose(grip_frame(m)?,quat_invert(q))
+        assert grip_angle(delta)<0.00001
+        m[4]+=0.1
+        assert (try grip_frame(m)) is .Err
+    }
+}
+
+test "repeated contacts emit one track per joint, preserving gaps and rejecting colliding blends" {
+    let bytes=banner(banner_chain())
+    let a="{\"chain\":[0,1,3],\"target\":[0.75,1.25,0.25],\"pole\":[0,0,2],\"start\":5,\"end\":40,\"blend\":10}"
+    let b="{\"chain\":[0,1,3],\"target\":[-0.25,1.5,0.1],\"pole\":[0,0,2],\"start\":60,\"end\":99,\"blend\":10}"
+    let plan="{\"schema\":1,\"clip\":2,\"contacts\":[$a,$b]}"
+    let out=pin_rig(bytes.view_of(),std.bytes.of_str(plan))?
+    let flipped=plan.replace("[$a,$b]","[$b,$a]")
+    assert pin_rig(bytes.view_of(),std.bytes.of_str(flipped))?.bytes==out.bytes
+    let rows=std.json.Cursor.new(out.report).field("contacts")?
+    for i in 0u64..2 {
+        assert rows.index(i)?.field("after_max_m")?.as_f64()?<1e-5
+    }
+    for t in [5u64,40,50,60,99] {
+        let rig=inspect_rig(out.bytes.view_of(),.Some(2),t)?
+        let point=numbers(std.json.Cursor.new(rig).field("nodes")?.index(2)?.field("position")?,3)?
+        if t==50 {
+            let old=inspect_rig(bytes.view_of(),.Some(2),t)?
+            let expected=numbers(std.json.Cursor.new(old).field("nodes")?.index(2)?.field("position")?,3)?
+            for i in 0u64..3 { assert near(point[i],expected[i]) }
+        } else { assert near(point[0],if t<=40 { 0.75 } else { -0.25 }) }
+    }
+    // Ramps first collide at 49 with the second hold starting at 58.
+    for start in [5u64,40,41,58] {
+        let bad=plan.replace("\"start\":60","\"start\":$start")
+        assert (try pin_rig(bytes.view_of(),std.bytes.of_str(bad))) is .Err
+    }
+    let sharp=plan.replace("\"blend\":10","\"blend\":0")
+    let collide=sharp.replace("\"start\":60","\"start\":40")
+    assert (try pin_rig(bytes.view_of(),std.bytes.of_str(collide))) is .Err
+    let adjacent=sharp.replace("\"start\":60","\"start\":41")
+    let _=pin_rig(bytes.view_of(),std.bytes.of_str(adjacent))?
+}
+
+test "swing connects by time, keeps endpoints planted and reports clamped arcs separately" {
+    let bytes=banner(banner_chain())
+    let a="{\"chain\":[0,1,3],\"target\":[0.75,1.25,0.25],\"pole\":[0,0,2],\"start\":5,\"end\":20,\"swing_m\":0.1}"
+    let b="{\"chain\":[0,1,3],\"target\":[-0.25,1.5,0.1],\"pole\":[0.1,0,2],\"start\":60,\"end\":68,\"swing_m\":0.1}"
+    let c="{\"chain\":[0,1,3],\"target\":[0.75,1.25,0.25],\"pole\":[0,0,2],\"start\":108,\"end\":112}"
+    let plan="{\"schema\":1,\"clip\":2,\"contacts\":[$a,$b,$c]}"
+    let out=pin_rig(bytes.view_of(),std.bytes.of_str(plan))?
+    let reordered=plan.replace("[$a,$b,$c]","[$c,$a,$b]")
+    assert pin_rig(bytes.view_of(),std.bytes.of_str(reordered))?.bytes==out.bytes
+    let rows=std.json.Cursor.new(out.report).field("contacts")?
+    for i in 0u64..2 {
+        let s=rows.index(i)?.field("swing")?
+        assert s.field("samples")?.as_u64()?==39
+        assert s.field("after_max_m")?.as_f64()?<1e-5
+    }
+    for tick in [20u64,30,40,50,60] {
+        let pose=inspect_rig(out.bytes.view_of(),.Some(2),tick)?
+        let back=inspect_rig(out.bytes.view_of(),.Some(2),128-tick)?
+        let v=numbers(std.json.Cursor.new(pose).field("nodes")?.index(2)?.field("position")?,3)?
+        let w=numbers(std.json.Cursor.new(back).field("nodes")?.index(2)?.field("position")?,3)?
+        for i in 0u64..3 { assert near(v[i],w[i]) }
+        if tick==40 {
+            assert near(v[0],0.25) && near(v[1],1.6) && near(v[2],0.175)
+        } else { assert near(v[0],if tick<40 { 0.75 } else { -0.25 }) }
+    }
+    let high=plan.replace("\"swing_m\":0.1","\"swing_m\":3")
+    let miss=pin_rig(bytes.view_of(),std.bytes.of_str(high))?
+    let hold=std.json.Cursor.new(miss.report).field("contacts")?.index(0)?
+    assert hold.field("unreachable")?.as_u64()?==0
+    assert hold.field("swing")?.field("unreachable")?.as_u64()?>0
+    assert hold.field("swing")?.field("after_max_m")?.as_f64()?>2.4
+    for bad in [plan.replace(",$c",""),plan.replace("\"start\":60","\"start\":23"),
+                plan.replace("\"end\":20","\"end\":20,\"blend\":1"),
+                plan.replace("\"end\":68","\"end\":68,\"follow\":2"),
+                plan.replace("\"end\":68","\"end\":68,\"bend_deg\":[1,130]"),
+                plan.replace("\"swing_m\":0.1","\"swing_m\":0"),
+                plan.replace("\"swing_m\":0.1","\"swing_m\":10.01")] {
+        assert (try pin_rig(bytes.view_of(),std.bytes.of_str(bad))) is .Err
+    }
+}

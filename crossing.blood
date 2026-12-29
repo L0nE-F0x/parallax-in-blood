@@ -1,0 +1,244 @@
+namespace parallax
+
+// The west-to-east chain occupies one continuous sea. Simulation and
+// mesh coordinates stay local so the existing metre-scale editor, collision
+// and animations retain their precision.
+priv const SPAN: f64 = 4096.0
+priv const BORDER: f64 = 2048.0
+
+priv fn world_x(j: Journey) -> f64 {
+    j.pilot.x+SPAN*(j.islands.stream.active-1).to_f64()
+}
+
+priv fn horizons(mut j: Journey) -> bool needs { Desktop,std.tasks.Tasks } {
+    let samples: Vec<f32> = Vec.with_capacity(3*surface.PREVIEW_SIDE*surface.PREVIEW_SIDE)
+    for id in surface.ASTER..=surface.EMBER {
+        let grid=surface.preview(island_seed(id),id)
+        j.islands.previews.push(surface.preview_index(grid))
+        samples.append_copy(grid)
+    }
+    Desktop.horizons(samples.view_of())==0
+}
+
+priv fn adjacent(j: Journey) -> i32 {
+    surface.ready_neighbor(j.islands.stream)
+}
+
+priv fn approaching(j: Journey) -> i32 {
+    if j.pilot.x>422.0 && j.islands.stream.active<surface.EMBER { return j.islands.stream.active+1 }
+    if j.pilot.x< -422.0 && j.islands.stream.active>surface.ASTER { return j.islands.stream.active-1 }
+    -1
+}
+
+// Keep the last complete neighbour for immediate reversals. The opposite
+// neighbour may reclaim the slot only after the camera clears the centre.
+priv fn prefetch(mut j: Journey) -> bool needs { Desktop,std.tasks.Tasks } {
+    if j.view!=COAST || j.islands.previews.is_empty() || j.rescue.active || streaming(j) ||
+        j.viewer.clock.paused || surface.grounded(j.pilot) || j.passage.direction<0 { return true }
+    let id=approaching(j)
+    if id<0 || id==adjacent(j) { return true }
+    if !surface.prepare_prefetch(mut j.islands.stream,id) { return false }
+    if !surface.streamer_complete(j.islands.stream) { return upload_strip(mut j,id,32) }
+    if Desktop.prepare_neighbor(id)!=0 { return false }
+    surface.finish_prefetch(mut j.islands.stream)
+}
+
+priv fn airspace(j: Journey,side: i32) -> f64 {
+    let id=j.islands.stream.active+side
+    if id<surface.ASTER || id>surface.EMBER || j.islands.previews.is_empty() || surface.grounded(j.pilot) {
+        return 1970.0
+    }
+    // Never allow a fast arrival from a chart pin to sample an incomplete
+    // grid. Speed is 110 m/s and a single update is capped at 250 ms.
+    if adjacent(j)==id { BORDER+28.0 } else { BORDER }
+}
+
+priv fn crossed(j: Journey) -> i32 {
+    if j.view!=COAST || j.passage.direction!=0 || surface.moving(j.transit) || surface.grounded(j.pilot) { return 0 }
+    if j.pilot.x>BORDER { return 1 }
+    if j.pilot.x< -BORDER { return -1 }
+    0
+}
+
+priv fn exchange_grids(mut j: Journey) {
+    let old_active=j.islands.stream.active
+    let next_active=j.islands.stream.neighbor
+    let _=surface.exchange_neighbor(mut j.islands.stream,mut j.heights,mut j.terrain,next_active)
+    j.islands.stream.active=old_active
+}
+
+priv fn rebase(mut j: Journey,side: i32) {
+    let next=j.islands.stream.active+side
+    exchange_grids(mut j)
+    j.islands.crossings+=1
+    j.pilot.x-=side.to_f64()*SPAN
+    switch_port(mut j,next)
+}
+
+// Run after movement, before audio and drawing. Do not touch the camera
+// angles, altitude, simulation clock or the fraction of a step past the edge.
+priv fn cross_edge(mut j: Journey) -> bool needs { Desktop } {
+    let side=crossed(j)
+    if side==0 { return true }
+    let id=j.islands.stream.active+side
+    if !j.islands.stream.ready || j.islands.stream.neighbor!=id || Desktop.exchange(j.islands.stream.active,id)!=0 { return false }
+    rebase(mut j,side)
+    true
+}
+
+// Append two more validated patch batches in island ID order. Both
+// cameras use the same basis, with the eye expressed relative to each port.
+priv fn other_coasts(j: Journey,p: surface.Pilot,aspect: f64,mut batches: Vec<i32>) -> i32 {
+    if j.islands.previews.len()!=3 { return 0 }
+    let split=0i32
+    let camera=p.clone()
+    for id in surface.ASTER..=surface.EMBER {
+        if id==j.islands.stream.active { continue }
+        camera.x=p.x+(j.islands.stream.active-id).to_f64()*SPAN
+        let tiles=if adjacent(j)==id { surface.tiles(j.islands.stream.bounds,camera,aspect) }
+            else { surface.tiles(j.islands.previews[id.to_u64()],camera,aspect) }
+        if split==0 { split=tiles.len().to_i32() }
+        batches.append_copy(tiles)
+    }
+    split
+}
+
+priv const CROSSING_FRAMES: u64 = 46*30
+
+priv fn crossing_start() -> surface.Pilot {
+    let p=surface.start([])
+    p.x=334.0
+    p.y=190.0
+    p.z=870.0
+    p.yaw=1.31
+    p.pitch= -0.17
+    p
+}
+
+// A ten-second right turn with one second of easing at each end. Feed
+// the same inputs as a player, with no edits to the camera between frames.
+priv fn turn_progress(t: f64) -> f64 {
+    let u=std.num.clamp(t-21.0,0.0,10.0)
+    if u<1.0 { return u*u/18.0 }
+    if u>9.0 { return 1.0-(10.0-u)*(10.0-u)/18.0 }
+    (u-0.5)/9.0
+}
+
+priv fn fly_strait(mut j: Journey,frame: u64) {
+    let input=Vec.filled(8,0.0f32)
+    let t=(frame+1).to_f64()/30.0
+    let yaw=1.31+3.55*turn_progress(t)
+    let y=190.0-130.0*ease((t-6.0)/7.0)+284.0*ease((t-15.0)/8.0)
+          - 254.0*ease((t-26.0)/8.0)+294.0*ease((t-38.0)/7.0)
+    let pitch= -0.17+0.10*ease((t-4.0)/6.0)-0.28*ease((t-18.0)/6.0)+0.39*ease((t-26.0)/6.0)
+              - 0.12*ease((t-40.0)/6.0)
+    input[0]=((yaw-j.pilot.yaw)/0.005).to_f32()
+    input[1]=((j.pilot.pitch-pitch)/0.005).to_f32()
+    input[3]=1.0f32
+    input[5]=std.num.clamp((y-j.pilot.y)*30.0/77.0,-1.0,1.0).to_f32()
+    update(mut j,(frame+1)*1000000000/30-frame*1000000000/30,input)
+}
+
+priv fn crossing_complete(j: Journey) -> bool {
+    j.view==COAST && j.islands.stream.active==surface.RIME && j.islands.crossings==2 &&
+        j.passage.direction==0 && !surface.grounded(j.pilot)
+}
+
+priv fn replay_crossing(mut j: Journey,net: Network, profile: bool) -> u8 needs { Desktop,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError } {
+    let frames: Vec<u64> = []
+    let loading: Vec<u64> = []
+    let prof=engine.profiler(CROSSING_FRAMES, 16666667)
+    let worst=0u64
+    let slow=0u64
+    let distance=0.0
+    let min_clearance=1e6
+    let closest=0u64
+    for _ in 0..24 { if !draw(mut j,net) { return 1 } }
+    for i in 0u64..CROSSING_FRAMES {
+        let start=std.perf.now_ns()
+        let x=world_x(j)
+        let z=j.pilot.z
+        let building=approaching(j)>=0 && adjacent(j)!=approaching(j)
+        if !prefetch(mut j) { return 1 }
+        let t_sim=std.perf.now_ns()
+        engine.record_stage(mut prof, engine.STAGE_STREAM, t_sim - start)
+        fly_strait(mut j,i)
+        let seam=crossed(j)
+        if !cross_edge(mut j) { return 1 }
+        engine.record_stage(mut prof, engine.STAGE_SIM, std.perf.now_ns() - t_sim)
+        if !draw_timed(mut j,net,mut prof) { return 1 }
+        let elapsed=std.perf.now_ns()-start
+        engine.end_frame(mut prof, elapsed, Desktop.gpu_time_ns())
+        if i==0 || elapsed>frames[worst] { worst=i }
+        if elapsed>16666667 { slow+=1 }
+        frames.push(elapsed)
+        if building { loading.push(elapsed) }
+        let dx=world_x(j)-x
+        let dz=j.pilot.z-z
+        let travel=(dx*dx+dz*dz).sqrt()
+        distance+=travel
+        let clearance=surface.altitude(j.pilot,j.heights)
+        if clearance<min_clearance { min_clearance=clearance; closest=i }
+        if j.view!=COAST || j.passage.direction!=0 || (travel-110.0/30.0).abs()>0.001 {
+            std.sys.Stdio.eprintln("Unexpected motion at frame $i")
+            return 1
+        }
+        if seam!=0 {
+            std.sys.Stdio.write_out("Seam | frame $i | world X ${world_x(j)} | ${j.pilot.y} m ASL | $elapsed ns\n")?
+        }
+    }
+    if !crossing_complete(j) || loading.len()!=65 || min_clearance<45.0 {
+        std.sys.Stdio.eprintln("Crossing incomplete | ${j.islands.crossings} transitions | ${loading.len()} prefetch frames | minimum $min_clearance m at $closest")
+        return 1
+    }
+    frames.sort()
+    loading.sort()
+    let n=frames.len()
+    std.sys.Stdio.write_out("Rime > Ember > Rime | $n frames | ${distance.round()} m | ${min_clearance.round()} m min clearance | ${frames[n/2]} ns median | ${frames[n*95/100]} ns p95 | ${frames[n-1]} ns max at $worst | $slow above 16.67 ms\n")?
+    std.sys.Stdio.write_out("Prefetch including draw | ${loading.len()} frames | ${loading[61]} ns p95 | ${loading[64]} ns max\n")?
+    if profile { std.sys.Stdio.write_out(engine.format_profile("crossing", engine.summary(prof)))? }
+    if !audit_straits(mut j,net)? { return 1 }
+    0
+}
+
+// Separate from timing. Approach each boundary with ordinary movement,
+// then freeze the world for a pair of reads from the exact same viewpoint.
+// A different origin must not change the rendered view or reset the pilot.
+priv fn audit_straits(mut j: Journey,net: Network) -> bool needs { Desktop,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError } {
+    j.viewer.hud=false
+    let before=Vec.filled(1600*900*4,0u8)
+    let after=Vec.filled(1600*900*4,0u8)
+    for side in [1i32,-1,-1,1] {
+        let id=j.islands.stream.active
+        let sign=side.to_f64()
+        j.pilot.x=sign*1750.0
+        j.pilot.y=90.0
+        j.pilot.z=410.0
+        j.pilot.pitch= -0.08
+        j.pilot.yaw=sign*std.f64.PI*0.5
+        let motion=Vec.filled(8,0.0f32)
+        motion[3]=1.0
+        for _ in 0..82 {
+            if !prefetch(mut j) { return false }
+            update(mut j,33333333,motion)
+        }
+        let x=world_x(j)
+        if crossed(j)!=side || adjacent(j)!=id+side || !draw(mut j,net) || Desktop.read(mut before.view_of_mut())!=0 { return false }
+        if !cross_edge(mut j) || j.islands.stream.active!=id+side || adjacent(j)!=id || (x-world_x(j)).abs()>1e-8 ||
+            !draw(mut j,net) || Desktop.read(mut after.view_of_mut())!=0 { return false }
+        let error=0u64
+        let changed=0u64
+        for i in 0u64..before.len() {
+            let diff=(before[i].to_i32()-after[i].to_i32()).abs()
+            error+=diff.to_u64()
+            if diff>8 { changed+=1 }
+        }
+        let mean=error.to_f64()/(1600.0*900.0*3.0)
+        std.sys.Stdio.write_out("Rebase $id > ${j.islands.stream.active} | mean RGB error $mean / 255 | $changed channels over 8\n")?
+        if mean>1.0 || changed>43200 { return false }
+    }
+    // The warm western neighbour must also work through the chart,
+    // without repeating its 32 strip uploads.
+    if !command(mut j,'l') || !command(mut j,'1') || !stream_tick(mut j) { return false }
+    j.landing.open && j.islands.stream.active==surface.ASTER && adjacent(j)==surface.RIME && !streaming(j)
+}

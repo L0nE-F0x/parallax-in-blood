@@ -1,0 +1,93 @@
+namespace parallax
+
+test "the wave follows actual directed links, one new system per vertex pair" {
+    let net=network()
+    assert net.reached[0]==1 && net.reached[1]==8
+    assert net.reached[net.reached.len()-1]==1718
+    assert net.lines.len()==1717*8
+    for i in 1u64..net.reached.len() {
+        assert net.reached[i]>net.reached[i-1]
+        for j in net.reached[i-1]-1..net.reached[i]-1 {
+            assert net.lines[j*8+3]==(i-1).to_f32()
+            assert net.lines[j*8+7]==i.to_f32()
+        }
+    }
+}
+
+test "pause, relaunch probes, reframe and reset" {
+    let v=Viewer { clock: engine.Clock {}, camera: preset(3) }
+    engine.advance(mut v.clock,125000000)
+    assert control(mut v,'g') && v.probes && v.launch==0.125
+    assert control(mut v,' ') && v.clock.paused
+    assert control(mut v,'h') && !v.hud
+    assert control(mut v,'2') && v.camera.elevation==preset(2).elevation
+    assert control(mut v,'r') && !v.probes && v.clock.ticks==0 && !v.clock.paused
+    assert !control(mut v,'q')
+}
+
+test "refuse invalid sizes and conflicting modes before opening a window" {
+    assert options(["--stars","1000001"]) is .None
+    assert options(["--view","4"]) is .None
+    assert options(["--physics","-3"]) is .None
+    assert options(["--bench","0"]) is .None
+    assert options(["--capture","x.png","--bench","1"]) is .None
+    assert options(["--film","--frames","30"]) is .None
+    assert options(["--bench","120","--stars","1000000"]) is .Some
+    assert options(["--capture","x.png","--size","1512x912"]) is .Some
+    assert options(["--capture","x.png","--size","800x450"]) is .Some
+    assert options(["--capture","x.png","--size","799x450"]) is .None
+    assert options(["--capture","x.png","--size","1600x2200"]) is .None
+    assert options(["--capture","x.png","--size","1600"]) is .None
+    assert options(["--bench","10","--size","800x450"]) is .None
+}
+
+test "the opening shot matches the comparison frame and moves continuously" {
+    let a=shot(0)
+    assert a.azimuth==0.36 && a.distance==183.0 && a.elevation==0.55
+    for i in 1u64..360u64 {
+        let prev=shot(i-1)
+        let next=shot(i)
+        assert (prev.distance-next.distance).abs()<1.0
+        assert next.elevation>0.1 && next.azimuth>prev.azimuth
+    }
+}
+
+test "a grid game can choose one exact spotlight ID and override its packaged default" {
+    let .Some(o)=options(["--play-project","test","--shadow-lamp","16777217"]) else { assert false; return }
+    assert o.shadow_lamp==16777217
+    assert options(["--project","test","--shadow-lamp","1"]) is .None
+    for bad in ["-1","01","2147483647","1.0"] {
+        assert options(["--play-project","test","--shadow-lamp",bad.clone()]) is .None
+        assert lamp_default("$bad\n")==0
+    }
+    assert lamp_default("2147483646\n")==2147483646 && lamp_default("1")==0 && lamp_default("2\n3\n")==0
+    let .Some(p)=parse_options(["--shadow-lamp","0"],Options { studio:3,project:"test",shadow_lamp:5 }) else { assert false; return }
+    assert p.shadow_lamp==0
+}
+
+test "weather transition accepts a complete grid game cue and keeps its file local" {
+    let row="120,240,2,75,45,35,8"
+    let .Some(o)=options(["--play-project","test","--weather-transition",row.clone()]) else { assert false; return }
+    assert o.weather_transition==[120,240,2,75,45,35,8] && weather_default("$row\n")==o.weather_transition
+    assert options(["--project","test","--weather-transition",row.clone()]) is .None
+    for bad in ["120,0,2,75,45,35,8","120,240,2,75,45,35,11","1,2,3","1,2,3,4,5,6,7,8","1,02,3,4,5,6,7","1,2,3,4,5,-1,7"] {
+        assert options(["--play-project","test","--weather-transition",bad.clone()]) is .None
+        assert weather_default("$bad\n")==[0i32;7]
+    }
+    assert weather_default(row)==[0i32;7] && weather_default("$row\n\n")==[0i32;7]
+    let .Some(p)=parse_options(["--weather-transition","off"],Options { studio:3,project:"test",weather_transition:o.weather_transition }) else { assert false; return }
+    assert p.weather_transition==[0i32;7]
+}
+
+test "studio entry points preserve explicit sample modes and reject mixed worlds" {
+    let .Some(o)=options([]) else { assert false; return }
+    assert o.studio==1 && o.scene==COAST
+    let .Some(p)=options(["--project","my island","--quality","low","--mute","--fps","30"]) else { assert false; return }
+    assert p.studio==2 && p.project=="my island" && p.cap==30 && p.quality==0 && p.mute
+    assert options(["--editor","--island","rime"]) is .None
+    assert options(["--project","coast","--game"]) is .None
+    assert options(["--project","coast","--editor"]) is .None
+    assert options(["--play-project",""]) is .None
+    let .Some(sample)=options(["--scene","galaxy"]) else { assert false; return }
+    assert sample.studio==0 && sample.scene==GALAXY
+}

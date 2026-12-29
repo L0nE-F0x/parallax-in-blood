@@ -1,0 +1,187 @@
+namespace character
+
+// Report what the importer made of a model, for agents and for the tests that
+// hold the desktop and browser importers to the same numbers.
+
+priv const HELP: str = """
+character inspect MODEL.glb       Print one JSON report. Exit 1 if it is refused.
+character rig MODEL.glb [CLIP TICK]   Nodes, skin and bounds at rest or a 120 Hz sample. CLIP is zero-based.
+character map SOURCE.glb TARGET.glb   Suggest unique joint pairs and list ambiguity.
+character retarget SOURCE.glb TARGET.glb PLAN.json NEW.glb   Append a mapped motion and bind one state.
+character layer MODEL.glb PLAN.json [NEW.glb]   Preview a masked rotation layer, or write a new GLB.
+character pin MODEL.glb PLAN.json NEW.glb   Bake fixed targets into a new GLB and report residuals.
+character pack MODEL.glb OUT.bin  Write the runtime form for tools/cast_view.c and tests.
+"""
+
+priv fn json_text(s: str) -> str {
+    let out="\""
+    for c in s.chars() {
+        if c=='"' || c=='\\' { out.push("\\"); out.push_char(c) }
+        else if c<' ' { out.push(" ") }
+        else { out.push_char(c) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn mode_name(mode: i32) -> str {
+    match mode { 0 => "loop", 1 => "hold", 2 => "once", _ => "stride" }
+}
+
+pub fn report(model: assets.Model) -> str {
+    let skin=model.skin
+    let out="{\"ok\":true,\"vertices\":${model.vertices.len()/8},\"triangles\":${model.indices.len()/3},\"materials\":${std.num.max(1u64,skin.parts.len())},"
+    // Both streamed hosts draw the standing vertices, even when the
+    // original bind pose has different proportions or facing.
+    let half=[0.0f32;2]
+    for i in 0u64..model.vertices.len()/8 {
+        half[0]=std.num.max(half[0],model.vertices[8*i].abs())
+        half[1]=std.num.max(half[1],model.vertices[8*i+2].abs())
+    }
+    out.push("\"standing_half_xz\":[${half[0]},${half[1]}],")
+    out.push("\"radius\":${model.radius},\"joints\":${skin.joints},\"clips\":[")
+    for i in 0u64..skin.clips.len() { if i>0 { out.push(",") }; out.push(json_text(skin.clips[i])) }
+    out.push("],\"states\":{")
+    for i in 0u64..skin.motions.len() {
+        let m=skin.motions[i]
+        if i>0 { out.push(",") }
+        out.push("\"${assets.state_name(i)}\":{\"clip\":")
+        out.push(if m.source.is_empty() { "null" } else { json_text(m.source) })
+        out.push(",\"seconds\":${m.ticks.to_f64()/120.0},\"plays\":\"${mode_name(m.mode)}\"")
+        if m.mode==assets.STRIDE { out.push(",\"stride\":${m.stride}") }
+        out.push("}")
+    }
+    out.push("}}")
+    out
+}
+
+priv fn push_floats(mut out: Vec<u8>, v: [f32]) { for f in v { out.push_u32_le(f.to_bits()) } }
+
+priv fn push_blob(mut out: Vec<u8>, v: [u8]) {
+    out.push_u32_le(v.len().to_u32())
+    for b in v { out.push(b) }
+    for _ in 0u64..(4-v.len()%4)%4 { out.push(0) }
+}
+
+/// Little endian: "PXC1", eight counts, radius, then every array in order.
+pub fn pack(model: assets.Model) -> Vec<u8> {
+    let skin=model.skin
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str("PXC1") { out.push(b) }
+    let parts=std.num.max(1u64,skin.parts.len())
+    for n in [model.vertices.len(),model.indices.len(),skin.joints,skin.shown,skin.bind.len(),skin.binding.len(),skin.frames.len(),parts] {
+        out.push_u32_le(n.to_u32())
+    }
+    out.push_u32_le(model.radius.to_bits())
+    let (takes,strides)=assets.motion_table(skin)
+    for v in takes { out.push_u32_le(v.to_u32()) }
+    push_floats(mut out,strides.view_of())
+    push_floats(mut out,model.vertices.view_of())
+    for i in model.indices { out.push_u32_le(i) }
+    push_floats(mut out,skin.bind.view_of())
+    for b in skin.binding { out.push(b) }
+    push_floats(mut out,skin.frames.view_of())
+    for i in 0u64..parts {
+        let own=skin.parts.len()>0
+        out.push_u32_le(if own { skin.parts[i].first.to_u32() } else { 0u32 })
+        out.push_u32_le(if own { skin.parts[i].count.to_u32() } else { model.indices.len().to_u32() })
+        push_floats(mut out,if i==0 { model.factors.view_of() } else { skin.parts[i].factors.view_of() })
+        for k in 0u64..4 { out.push_u32_le(if own && skin.parts[i].same[k]>=0 { skin.parts[i].same[k].to_u32() } else { 0xffffffffu32 }) }
+        if i==0 {
+            for map in [model.albedo.view_of(),model.normal.view_of(),model.orm.view_of(),model.emissive.view_of()] { push_blob(mut out,map) }
+        } else {
+            for map in [skin.parts[i].albedo.view_of(),skin.parts[i].normal.view_of(),skin.parts[i].orm.view_of(),skin.parts[i].emissive.view_of()] { push_blob(mut out,map) }
+        }
+    }
+    out
+}
+
+priv fn refuse(reason:str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("{\"ok\":false,\"reason\":${std.json.encode(reason)}}\n") ?? return 1
+    1
+}
+
+priv fn rig(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=2 && args.len()!=4 { return refuse("Use character rig MODEL.glb [CLIP_INDEX TICK].") }
+    let clip:Option<u64> = .None
+    let tick=0u64
+    if args.len()==4 {
+        let id=std.num.parse_u64(args[2]) ?? return refuse("Use a zero-based clip index.")
+        tick=std.num.parse_u64(args[3]) ?? return refuse("Use a nonnegative tick.")
+        clip=.Some(id)
+    }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a readable regular GLB up to 32 MiB.")
+    let out=assets.inspect_rig(data.view_of(),clip,tick) catch { assets.GltfError { why } => return refuse(why) }
+    std.sys.Stdio.write_out("$out\n") ?? return 1
+    0
+}
+
+priv fn rig_map(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=3 { return refuse("Use character map SOURCE.glb TARGET.glb.") }
+    let source=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular source GLB up to 32 MiB.")
+    let target=std.sys.Fs.read_regular_bounded_nofollow(args[2],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular target GLB up to 32 MiB.")
+    let out=assets.suggest_rig_map(source.view_of(),target.view_of()) catch { assets.GltfError { why } => return refuse(why) }
+    std.sys.Stdio.write_out("$out\n") ?? return 1
+    0
+}
+
+priv fn pin(args:Vec<str>) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=4 { return refuse("Use character pin MODEL.glb PLAN.json NEW.glb.") }
+    let plan=std.sys.Fs.read_regular_bounded_nofollow(args[2],assets.MAX_PIN_PLAN) ?? return refuse("Expected a readable regular JSON plan up to 16 KiB.")
+    let data=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a readable regular GLB up to 32 MiB.")
+    let result=assets.pin_rig(data.view_of(),plan.view_of()) catch { assets.GltfError { why } => return refuse(why) }
+    save_rig(result,args[3])
+}
+
+priv fn retarget(args:Vec<str>) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=5 { return refuse("Use character retarget SOURCE.glb TARGET.glb PLAN.json NEW.glb.") }
+    let plan=std.sys.Fs.read_regular_bounded_nofollow(args[3],assets.MAX_PIN_PLAN) ?? return refuse("Expected a regular JSON plan up to 16 KiB.")
+    let source=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular source GLB up to 32 MiB.")
+    let target=std.sys.Fs.read_regular_bounded_nofollow(args[2],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular target GLB up to 32 MiB.")
+    let result=assets.retarget_rig(source.view_of(),target.view_of(),plan.view_of()) catch { assets.GltfError { why } => return refuse(why) }
+    save_rig(result,args[4])
+}
+
+priv fn layer(args:Vec<str>) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=3 && args.len()!=4 { return refuse("Use character layer MODEL.glb PLAN.json [NEW.glb].") }
+    let plan=std.sys.Fs.read_regular_bounded_nofollow(args[2],assets.MAX_PIN_PLAN) ?? return refuse("Expected a regular JSON plan up to 16 KiB.")
+    let data=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular GLB up to 32 MiB.")
+    let result=assets.layer_rig(data.view_of(),plan.view_of(),args.len()==3) catch { assets.GltfError { why } => return refuse(why) }
+    if args.len()==4 { return save_rig(result,args[3]) }
+    std.sys.Stdio.write_out("${result.report}\n") ?? return 1
+    0
+}
+
+priv fn save_rig(result:assets.Pinned,path:str) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } {
+    let temp=std.fs_ops.TempFile.create("px-rig-") ?? return refuse("Cannot create a temporary GLB. Check free space.")
+    defer std.fs_ops.TempFile.remove(move temp)
+    temp.write_all(result.bytes.view_of()) ?? return refuse("Cannot write the temporary GLB. Check free space.")
+    let _=std.sys.Fs.copy_file_with(temp.path(),path,std.sys.CopyOptions { overwrite:.FailIfExists }) ??
+        return refuse("Cannot save the new GLB. Use an unoccupied path in a writable directory.")
+    std.sys.Stdio.write_out("${result.report}\n") ?? return 1
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args=std.os.args()
+    if args.len()==1 && args[0]=="gather" { return gather_files() }
+    if !args.is_empty() && args[0]=="rig" { return rig(args) }
+    if !args.is_empty() && args[0]=="map" { return rig_map(args) }
+    if !args.is_empty() && args[0]=="pin" { return pin(args) }
+    if !args.is_empty() && args[0]=="layer" { return layer(args) }
+    if !args.is_empty() && args[0]=="retarget" { return retarget(args) }
+    let valid=(args.len()==2 && args[0]=="inspect") || (args.len()==3 && args[0]=="pack")
+    if !valid { std.sys.Stdio.eprintln(HELP); return 2 }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(args[1],134217728) ?? {
+        std.sys.Stdio.write_out("{\"ok\":false,\"reason\":\"The file is missing, unreadable or larger than 128 MiB.\"}\n") ?? return 1
+        return 1
+    }
+    let result=assets.read_glb(bytes.view_of())
+    let model=result.model ?? {
+        std.sys.Stdio.write_out("{\"ok\":false,\"reason\":${json_text(result.reason)}}\n") ?? return 1
+        return 1
+    }
+    if args[0]=="pack" { std.sys.Fs.write_atomic(args[2],pack(model).view_of()) ?? { std.sys.Stdio.eprintln("Could not write ${args[2]}."); return 1 } }
+    std.sys.Stdio.write_out("${report(model)}\n") ?? return 1
+    0
+}

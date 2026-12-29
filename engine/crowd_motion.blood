@@ -1,0 +1,162 @@
+namespace engine
+
+/// A conservative obstacle for one tick in crowd-local XZ metres. Unlike
+/// a fixed wall it can move or disappear on the next call. IDs must be
+/// positive and unique within the moving set.
+@derive(Copy)
+pub struct CrowdBarrier {
+    pub id:u32 = 0
+    pub bounds:CrowdWall = CrowdWall {}
+}
+
+/// Origin of the XZ crowd in world space and vertical clearance of walkers.
+@derive(Copy)
+pub struct CrowdLayer {
+    pub origin:[f64;3] = [0.0;3]
+    pub height:f64 = 1.7
+}
+
+pub struct CrowdRoute {
+    pub report:CrowdReport
+    pub blocked_agent:u32 = 0
+    pub blocker:u32 = 0
+    pub count:u32 = 0
+    pub diverted:u32 = 0
+    pub ids:[u32;192] = [0u32;192]
+}
+
+@inline
+priv fn crowd_wall_clear(b:CrowdWall,p:CrowdPoint,q:CrowdPoint,r:f32) -> bool {
+    if (p.x<=b.left-r && q.x<=b.left-r) || (p.x>=b.right+r && q.x>=b.right+r) ||
+       (p.z<=b.back-r && q.z<=b.back-r) || (p.z>=b.front+r && q.z>=b.front+r) { return true }
+    if p.x==q.x || p.z==q.z { return false }
+    let a=(b.left-r-p.x)/(q.x-p.x)
+    let d=(b.right+r-p.x)/(q.x-p.x)
+    let e=(b.back-r-p.z)/(q.z-p.z)
+    let f=(b.front+r-p.z)/(q.z-p.z)
+    std.num.max(std.num.min(a,d),std.num.min(e,f))>=std.num.min(std.num.max(a,d),std.num.max(e,f))
+}
+
+priv fn crowd_blocked(c:Crowd,barrier:u32,agent:u32,count:u32) -> CrowdRoute {
+    CrowdRoute { report:c.report,blocked_agent:agent,blocker:barrier,count }
+}
+
+/// Propose one tick with temporary obstacles. A blocked_agent result means a
+/// swept wall crossed a walker. The clock and every position remain unchanged.
+/// Move the obstacle differently, or run a tick with its stationary bounds.
+pub fn crowd_step_around(mut c:Crowd,open:bool,barriers:[CrowdBarrier]) -> CrowdRoute fails { CrowdError } {
+    if barriers.len()>CROWD_WALLS-c.wall_count {
+        fail CrowdError { why:"Allow up to 12 fixed and moving walls in total, including the optional gate." }
+    }
+    if barriers.is_empty() {
+        let report=crowd_step(mut c,open)?
+        return CrowdRoute { report }
+    }
+    let moving=[CrowdBarrier {};12]
+    for i in 0u64..barriers.len() {
+        let item=barriers[i]
+        let b=item.bounds
+        if item.id==0 || !(b.left>= -c.space.half_x && b.left<b.right && b.right<=c.space.half_x &&
+                            b.back>= -c.space.half_z && b.back<b.front && b.front<=c.space.half_z) {
+            fail CrowdError { why:"Moving wall $i needs a positive ID and ordered bounds on the floor." }
+        }
+        let j=i
+        while j>0 && moving[j-1].id>item.id { moving[j]=moving[j-1]; j-=1 }
+        if j>0 && moving[j-1].id==item.id { fail CrowdError { why:"Two moving walls have the same ID." } }
+        moving[j]=item
+    }
+    // Keep the permanent graph and layout fingerprint independent of motion.
+    let candidate=Crowd { space:c.space,wall_count:c.wall_count+barriers.len(),walls:c.walls,
+        stops:c.stops,stop_count:c.stop_count,agents:c.agents,count:c.count,report:c.report }
+    for j in 0u64..barriers.len() { candidate.walls[c.wall_count+j]=moving[j].bounds }
+    let result=CrowdRoute { report:c.report,count:barriers.len().to_u32() }
+    let radius=c.space.radius
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        let diverted=false
+        for j in 0u64..barriers.len() {
+            let w=moving[j]
+            if crowd_inside(a.position,w.bounds,radius) {
+                return crowd_blocked(c,w.id,a.id,result.count)
+            }
+            if !crowd_wall_clear(w.bounds,a.position,c.stops[a.goal.to_u64()],radius) { diverted=true }
+        }
+        if diverted { result.ids[result.diverted.to_u64()]=a.id; result.diverted+=1 }
+    }
+    crowd_paths(mut candidate)
+    result.report=crowd_step(mut candidate,open)?
+    // A velocity or a correction around another walker may cut diagonally
+    // through the corner of an expanded sweep, even when its endpoints fit.
+    for i in 0u64..c.count {
+        let a=c.agents[i]
+        for j in 0u64..barriers.len() {
+            let w=moving[j]
+            if !crowd_wall_clear(w.bounds,a.position,candidate.agents[i].position,radius) {
+                return crowd_blocked(c,w.id,a.id,result.count)
+            }
+        }
+    }
+    let prior=crowd_first(c)
+    c.report=candidate.report
+    c.agents=candidate.agents
+    if crowd_first(c)!=prior { crowd_paths(mut c) }
+    move result
+}
+
+priv fn crowd_layer_check(layer:CrowdLayer) fails { CrowdError } {
+    if !(layer.height>=0.1 && layer.height<=16.0) {
+        fail CrowdError { why:"Use a 0.1–16 m walker height." }
+    }
+    for v in layer.origin {
+        if !(v.abs()<=8192.0) { fail CrowdError { why:"Use a floor origin within ±8192 m." } }
+    }
+}
+
+/// Project an actual box sweep onto a floor. Leave room for outward f32
+/// rounding even at the edge of the maximum 256 m crowd half extent.
+pub fn crowd_barrier(c:Crowd,layer:CrowdLayer,path:BoxSweep) -> Option<CrowdBarrier> fails { CrowdError } {
+    crowd_layer_check(layer)?
+    if path.id==0 { fail CrowdError { why:"Use a positive obstacle ID." } }
+    for i in 0u64..3 {
+        if !(path.low[i]>= -16384.0 && path.low[i]<path.high[i] && path.high[i]<=16384.0) {
+            fail CrowdError { why:"Check the swept box extents in world metres." }
+        }
+    }
+    let p=layer.origin
+    if path.low[1]>=p[1]+layer.height || path.high[1]<=p[1] { return .None }
+    let x=c.space.half_x
+    let z=c.space.half_z
+    let b=CrowdWall {
+        left:std.num.max(-x,(path.low[0]-p[0]-0.00005).to_f32()),
+        right:std.num.min(x,(path.high[0]-p[0]+0.00005).to_f32()),
+        back:std.num.max(-z,(path.low[2]-p[2]-0.00005).to_f32()),
+        front:std.num.min(z,(path.high[2]-p[2]+0.00005).to_f32()) }
+    if b.left>=b.right || b.back>=b.front { return .None }
+    .Some(CrowdBarrier { id:path.id,bounds:b })
+}
+
+/// Advance rotating bodies and reroute walkers around their actual swept
+/// volume. Static bodies (including the floor) belong to the permanent layout.
+/// Collisions with a walker veto both steps. Their IDs are in the result.
+pub fn crowd_page_step(mut c:Crowd,mut p:BoxPage,open:bool,layer:CrowdLayer,mut bounds:[BoxSweep]) -> CrowdRoute fails { CrowdError, BodyError } {
+    if p.live.used==0 || p.live.tick!=c.report.tick || bounds.len()<p.live.used {
+        fail CrowdError { why:"Load a box page at the crowd tick and supply one sweep slot per body." }
+    }
+    crowd_layer_check(layer)?
+    let next=copy_boxes(p.live)
+    let paths=[BoxSweep {};16]
+    let contact=BoxContact {}
+    box_page_run(mut next,p.site,mut contact,mut paths)?
+    let barriers=[CrowdBarrier {};16]
+    let n=0u64
+    for i in 0u64..next.used {
+        if !paths[i].dynamic { continue }
+        if crowd_barrier(c,layer,paths[i])? is .Some(b) { barriers[n]=b; n+=1 }
+    }
+    let result=crowd_step_around(mut c,open,barriers[0..n])?
+    if result.blocked_agent==0 {
+        for i in 0u64..next.used { bounds[i]=paths[i] }
+        p.live=move next
+    }
+    move result
+}

@@ -1,0 +1,108 @@
+namespace engine
+
+priv fn check_faces(m: Mesh) {
+    assert m.indices.len() > 0 && m.indices.len() % 3 == 0
+    assert m.vertices.len() > 0 && m.vertices.len() % 8 == 0
+    for f in m.vertices { assert f.is_finite() }
+    for i in 0u64..m.vertices.len()/8 {
+        let x = m.vertices[8*i+3]
+        let y = m.vertices[8*i+4]
+        let z = m.vertices[8*i+5]
+        assert (x*x+y*y+z*z-1.0f32).abs() < 0.000001f32
+    }
+    let used = Vec.filled(m.vertices.len()/8,false)
+    for t in 0u64..m.indices.len()/3 {
+        let a = m.indices[3*t].to_u64()*8
+        let b = m.indices[3*t+1].to_u64()*8
+        let c = m.indices[3*t+2].to_u64()*8
+        assert a < m.vertices.len() && b < m.vertices.len() && c < m.vertices.len()
+        let dx = m.vertices[b] - m.vertices[a]
+        let dy = m.vertices[b+1] - m.vertices[a+1]
+        let dz = m.vertices[b+2] - m.vertices[a+2]
+        let ex = m.vertices[c] - m.vertices[a]
+        let ey = m.vertices[c+1] - m.vertices[a+1]
+        let ez = m.vertices[c+2] - m.vertices[a+2]
+        let x = dy*ez-dz*ey
+        let y = dz*ex-dx*ez
+        let z = dx*ey-dy*ex
+        for offset in [a,b,c] {
+            used[offset/8] = true
+            assert x*m.vertices[offset+3]+y*m.vertices[offset+4]+z*m.vertices[offset+5] > 0.0f32
+        }
+    }
+    for hit in used { assert hit }
+}
+
+test "unit sphere has outward caps, closed seam and continuous polar UV wedges" {
+    for count in [(2u64,3u64), (20u64,48u64)] {
+        let rings = count.0
+        let sectors = count.1
+        let m = sphere(rings,sectors)
+        check_faces(m)
+        assert m.indices.len() == (rings-1)*6*sectors
+        for k in 0u64..m.vertices.len()/8 {
+            let base = k*8
+            for j in 0u64..3u64 { assert m.vertices[base+j] == m.vertices[base+3+j] }
+            for j in 6u64..8u64 {
+                assert m.vertices[base+j] >= 0.0f32 && m.vertices[base+j] <= 1.0f32
+            }
+        }
+        for row in 0u64..(rings-1) {
+            let a = (sectors + row*(sectors+1))*8
+            let b = a + sectors*8
+            for j in 0u64..6u64 { assert m.vertices[a+j] == m.vertices[b+j] }
+            assert m.vertices[a+6] == 0.0f32 && m.vertices[b+6] == 1.0f32
+            assert m.vertices[a+7] == m.vertices[b+7]
+        }
+    }
+}
+
+test "annulus faces up and closes with matching inner and outer vertices" {
+    let m = ring(1.25,2.0,56)
+    check_faces(m)
+    assert m.indices.len() == 56*6
+    for i in 0u64..m.vertices.len()/8 {
+        let base = i*8
+        let x = m.vertices[base]
+        let z = m.vertices[base+2]
+        let radius = if i%2==0 { 1.25f32 } else { 2.0f32 }
+        assert (x*x+z*z-radius*radius).abs() < 0.000001f32
+        assert m.vertices[base+1] == 0.0f32 && m.vertices[base+4] == 1.0f32
+        assert m.vertices[base+6] == (i%2).to_f32()
+    }
+    for side in 0u64..2u64 {
+        let a = side*8
+        let b = a + 56*16
+        for j in 0u64..7u64 { assert m.vertices[a+j] == m.vertices[b+j] }
+        assert m.vertices[a+7] == 0.0f32 && m.vertices[b+7] == 1.0f32
+    }
+}
+
+test "scout has flat facets and distinct ceramic, graphite, cell, gold and emitter surfaces" {
+    let m = scout()
+    check_faces(m)
+    let materials = 0u32
+    for t in 0u64..m.indices.len()/3 {
+        let a = m.indices[3*t].to_u64()*8
+        let tag = m.vertices[a+6]
+        assert tag >= 0.0f32 && tag <= 4.0f32 && tag.floor() == tag
+        materials |= 1u32 << tag.to_u32()
+        for i in 1u64..3u64 {
+            let b = m.indices[3*t+i].to_u64()*8
+            for j in 3u64..7u64 { assert m.vertices[a+j] == m.vertices[b+j] }
+        }
+    }
+    assert materials == 31
+}
+
+test "invalid tessellation and collapsed radial bands produce empty meshes" {
+    assert sphere(1,24).vertices.is_empty()
+    assert sphere(8,2).indices.is_empty()
+    assert sphere(std.u64.MAX,std.u64.MAX).vertices.is_empty()
+    assert ring(0.0,1.0,48).vertices.is_empty()
+    assert ring(1.0,1.0,48).indices.is_empty()
+    assert ring(2.0,1.0,48).indices.is_empty()
+    assert ring(1.0,std.f64.INFINITY,24).vertices.is_empty()
+    assert ring(1.0,1.00000000001,48).indices.is_empty()
+    assert ring(1.0,2.0,2).vertices.is_empty()
+}

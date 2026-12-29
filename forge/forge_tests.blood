@@ -1,0 +1,153 @@
+namespace forge
+
+test "lookout rejects invalid heights and ambiguous CLI arguments" {
+    assert lookout(42,0) is .None
+    assert lookout(42,6) is .None
+    assert options(["--stories","0"]) is .None
+    assert options(["--seed"]) is .None
+    assert options(["tower.obj"]) is .None
+    let .Some(o)=options(["dock.glb","--stories","4","--seed","10"]) else { assert false; return }
+    assert o.path=="dock.glb" && o.levels==4 && o.seed==10
+}
+
+priv fn point(v: Vec<f32>, at: u64) -> [f64;3] {
+    [v[at].to_f64(),v[at+1].to_f64(),v[at+2].to_f64()]
+}
+
+test "all lookout variations use nondegenerate indexed triangles with matching unit normals" {
+    let last=0u64
+    for levels in 1u64..6u64 {
+        let m=tower(42,levels)
+        assert m.indices.len()%3==0 && m.indices.len()>last
+        last=m.indices.len()
+        for i in 0u64..m.indices.len()/3 {
+            let first=m.indices[3*i].to_u64()*8
+            let a=point(m.vertices,first)
+            let b=point(m.vertices,m.indices[3*i+1].to_u64()*8)
+            let c=point(m.vertices,m.indices[3*i+2].to_u64()*8)
+            let normal=unit(cross(direction(a,b),direction(a,c)))
+            for corner in 0u64..3u64 {
+                let idx=m.indices[3*i+corner].to_u64()*8
+                for j in 0u64..3u64 {
+                    assert (normal[j]-m.vertices[idx+j+3].to_f64()).abs()<0.0002
+                }
+                for j in 6u64..8u64 { assert m.vertices[idx+j]>0.0 && m.vertices[idx+j]<1.0 }
+            }
+        }
+    }
+}
+
+priv fn verify_png(png: Vec<u8>, width: u64) {
+    assert std.bytes.load_u32_be(png,16).to_u64()==width
+    assert std.bytes.load_u32_be(png,20).to_u64()==width
+    let at=8u64
+    for tag in ["IHDR","IDAT","IEND"] {
+        let size=std.bytes.load_u32_be(png,at).to_u64()
+        let end=at+8+size
+        let bytes=png.view_of()
+        assert std.bytes.cmp(bytes[at+4..at+8],tag) is .Equal
+        assert std.hash.crc32(bytes[at+4..end])==std.bytes.load_u32_be(bytes,end)
+        if tag=="IDAT" {
+            let limit=width*(width*3+1)
+            let opt=std.compress.deflate.Options { max_out: limit }
+            let raw=std.compress.deflate.inflate_zlib(bytes[at+8..end],opt) ?? []
+            assert raw.len()==limit
+            for row in 0u64..width { assert raw[row*(width*3+1)]==0 }
+        }
+        at=end+4
+    }
+    assert at==png.len()
+}
+
+test "generated lookout is repeatable and imports with two valid embedded PNG atlases" {
+    let .Some(data)=lookout(42,3) else { assert false; return }
+    let .Some(again)=lookout(42,3) else { assert false; return }
+    let .Some(other)=lookout(43,3) else { assert false; return }
+    assert std.bytes.cmp(data,again) is .Equal
+    assert !(std.bytes.cmp(data,other) is .Equal)
+    let .Some(model)=assets.decode(data.view_of()) else { assert false; return }
+    assert model.radius>0.2 && model.radius<0.4
+    verify_png(model.albedo,256)
+    verify_png(model.orm,32)
+}
+
+test "coastal station builds multi-node GLB across bays and validates through assets.decode" {
+    assert station(42,0) is .None
+    assert station(42,5) is .None
+    assert options(["--kind","bogus"]) is .None
+    assert options(["--kind","station","--bays","0"]) is .None
+    let .Some(o)=options(["pier.glb","--kind","station","--bays","3","--seed","7"]) else { assert false; return }
+    assert o.path=="pier.glb" && o.kind=="station" && o.bays==3 && o.seed==7
+    let prev_tris=0u64
+    for bays in 1u64..=4u64 {
+        let .Some(data)=station(42,bays) else { assert false; return }
+        let .Some(model)=assets.decode(data.view_of()) else { assert false; return }
+        let tris=model.indices.len()/3
+        assert tris>prev_tris && model.radius>0.4 && model.radius<2.0
+        prev_tris=tris
+        verify_png(model.albedo,256)
+        verify_png(model.orm,32)
+    }
+    let .Some(a)=station(42,2) else { assert false; return }
+    let .Some(b)=station(42,2) else { assert false; return }
+    let .Some(c)=station(99,2) else { assert false; return }
+    assert std.bytes.cmp(a,b) is .Equal
+    assert !(std.bytes.cmp(a,c) is .Equal)
+}
+
+test "coastal buildings and lamps are repeatable standalone GLBs" {
+    assert village("missing") is .None
+    assert coastal_prop(42,"unknown") is .None
+    for kind in ["beacon","lamp","cottage","boathouse","chandlery"] {
+        let .Some(bytes)=coastal_prop(42,kind) else { assert false; return }
+        let .Some(second)=coastal_prop(42,kind) else { assert false; return }
+        assert std.bytes.cmp(bytes,second) is .Equal
+        let .Some(model)=assets.decode(bytes.view_of()) else { assert false; return }
+        assert model.indices.len()>120 && model.indices.len()%3==0 && model.radius>0.0
+        verify_png(model.albedo,256)
+        verify_png(model.orm,32)
+    }
+    for world in ["aster","rime","ember"] {
+        let .Some(layout)=village(world) else { assert false; return }
+        assert layout.starts_with("PARALLAX 4\n0 3 7 16 ")
+        assert layout.ends_with("4 0 5 15\n")
+    }
+}
+
+// Saved scenes and the lamp in rescue.blood count on these measures.
+test "the sample lighthouse and rowboat keep their size, and the lens stands where the engine lights it" {
+    for kind in ["lighthouse","rowboat"] {
+        let boat=kind=="rowboat"
+        let m=if boat { rowboat() } else { lighthouse(42) }
+        let (lo,hi)=bounds_of(m)
+        let low=if boat { [-1.732f32,-0.296,-0.85] } else { [-8.288f32,0.0,-6.69] }
+        let high=if boat { [1.968f32,0.704,0.85] } else { [8.288f32,22.0,6.69] }
+        for i in 0u64..3u64 { assert (lo[i]-low[i]).abs()<0.002 && (hi[i]-high[i]).abs()<0.002 }
+        for i in 0u64..m.indices.len()/3 {
+            let a=point(m.vertices,m.indices[3*i].to_u64()*8)
+            let b=point(m.vertices,m.indices[3*i+1].to_u64()*8)
+            let c=point(m.vertices,m.indices[3*i+2].to_u64()*8)
+            let face=cross(direction(a,b),direction(a,c))
+            assert face[0]*face[0]+face[1]*face[1]+face[2]*face[2]>1e-14
+            // Round parts have soft normals, but every triangle faces outward with them.
+            let n=point(m.vertices,m.indices[3*i].to_u64()*8+3)
+            assert (n[0]*n[0]+n[1]*n[1]+n[2]*n[2]-1.0).abs()<0.001
+            let soft=face[0]*n[0]+face[1]*n[1]+face[2]*n[2]
+            assert soft>0.0
+        }
+        let .Some(data)=coastal_prop(42,kind) else { assert false; return }
+        assert data.len()<900000 && assets.decode(data.view_of()) is .Some(_)
+    }
+    // The middle of the glass: 80% up, 8.6% of the height left of the middle.
+    let m=lighthouse(42)
+    let x=[1e9f64,-1e9]
+    let y=[1e9f64,-1e9]
+    for i in 0u64..m.vertices.len()/8 {
+        let p=point(m.vertices,i*8)
+        let glass=(m.vertices[i*8+6]*4.0).to_u64()+(m.vertices[i*8+7]*4.0).to_u64()*4==GLASS
+        if !glass || p[1]<16.7 { continue }
+        x=[std.num.min(x[0],p[0]),std.num.max(x[1],p[0])]
+        y=[std.num.min(y[0],p[1]),std.num.max(y[1],p[1])]
+    }
+    assert ((x[0]+x[1])*0.5+0.086*22.0).abs()<0.03 && ((y[0]+y[1])*0.5-0.8*22.0).abs()<0.03
+}

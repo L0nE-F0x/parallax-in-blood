@@ -1,0 +1,66 @@
+namespace assets
+
+priv const TRANSFER_TEST:str = """
+{"schema":1,"clip":2,"name":"Refit","state":"attack","pairs":[
+  {"source":0,"target":0},{"source":1,"target":1}
+]}
+"""
+
+test "mapping resolves side labels and will not pick from duplicate names" {
+    let a=BANNER.replace("{\"children\":[1]}","{\"name\":\"rig:LeftUpLeg\",\"children\":[1]}")
+                .replace("{\"translation\":[0,1,0]}","{\"name\":\"rig:LeftLeg\",\"translation\":[0,1,0]}")
+    let b=a.replace("rig:LeftUpLeg","Thigh.L").replace("rig:LeftLeg","Shin.L")
+    let source=banner(a)
+    let target=banner(b)
+    let pairs=suggest_rig_map(source.view_of(),target.view_of())?
+    assert pairs.contains("\"pairs\":[{\"source\":0,\"target\":0},{\"source\":1,\"target\":1}]")
+    let duplicate=banner(b.replace("Shin.L","thigh_l"))
+    let report=suggest_rig_map(source.view_of(),duplicate.view_of())?
+    assert report.contains("\"pairs\":[]")
+    assert report.contains("\"source\":[0],\"target\":[0,1]")
+    assert report.contains("\"unmatched\":[1]")
+}
+
+test "mapped cubic motion appends a bound clip without disturbing the other takes" {
+    let bytes=banner(BANNER)
+    let result=retarget_rig(bytes.view_of(),bytes.view_of(),std.bytes.of_str(TRANSFER_TEST))?
+    assert result.report.contains("\"source_clip\":2,\"target_clip\":3")
+    assert result.report.contains("\"ignored_tracks\":0")
+    let model=read_glb(result.bytes.view_of()).model ?? { assert false; return }
+    assert model.skin.motions[5].source=="Refit"
+    assert model.skin.motions[0].source=="Idle"
+    for tick in [0u64,30,60,90,120] {
+        let before=inspect_rig(bytes.view_of(),.Some(2),tick)?
+        let after=inspect_rig(result.bytes.view_of(),.Some(3),tick)?
+        let a=numbers(std.json.Cursor.new(before).field("nodes")?.index(1)?.field("matrix")?,16)?
+        let b=numbers(std.json.Cursor.new(after).field("nodes")?.index(1)?.field("matrix")?,16)?
+        for i in 0u64..16 { assert near(a[i],b[i]) }
+    }
+}
+
+test "explicit translation ratio is in scene metres even for centimetre bones" {
+    let source=banner(BANNER)
+    let target=banner(BANNER.replace("{\"children\":[1]}","{\"children\":[1],\"scale\":[0.01,0.01,0.01]}")
+                            .replace("\"translation\":[0,1,0]","\"translation\":[0,100,0]"))
+    let motion=TRANSFER_TEST.replace("\"clip\":2","\"clip\":0")
+    assert (try retarget_rig(source.view_of(),target.view_of(),std.bytes.of_str(motion))) is .Err
+    let plan=motion.replace("\"target\":1","\"target\":1,\"translation_scale\":0.5")
+    let result=retarget_rig(source.view_of(),target.view_of(),std.bytes.of_str(plan))?
+    let report=inspect_rig(result.bytes.view_of(),.Some(3),60)?
+    let p=numbers(std.json.Cursor.new(report).field("nodes")?.index(1)?.field("position")?,3)?
+    assert near(p[0],0.0) && near(p[1],1.0) && near(p[2],0.4)
+}
+
+test "invalid transfers refuse ambiguous pairs, unsupported targets and malformed plans" {
+    let bytes=banner(BANNER)
+    for (from,to) in [
+        ("\"schema\":1","\"schema\":2"),("\"clip\":2","\"clip\":2,\"clip\":1"),
+        ("\"source\":1","\"source\":0"),("\"target\":1","\"target\":0"),
+        ("\"target\":1","\"target\":2"),("\"source\":1","\"source\":1111"),
+        ("\"target\":1","\"target\":1,\"translation_scale\":1"),
+        ("\"attack\"","\"unknown\""),("\"Refit\"","\"Idle\""),("\"Refit\"","\" \"")
+    ] {
+        let plan=TRANSFER_TEST.replace(from,to)
+        assert (try retarget_rig(bytes.view_of(),bytes.view_of(),std.bytes.of_str(plan))) is .Err
+    }
+}

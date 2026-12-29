@@ -1,0 +1,180 @@
+namespace assets
+
+priv fn numbers(value: std.json.Cursor, n: u64) -> Vec<f64> fails { std.json.Bad, Invalid } {
+    let iter=value
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let item=iter.next_elem()? ?? fail Invalid {}
+        let x=item.as_f64()?
+        if !x.is_finite() || x.abs()>1e8 { fail Invalid {} }
+        out.push(x)
+    }
+    if iter.next_elem()? is .Some { fail Invalid {} }
+    out
+}
+
+priv fn identity4() -> [f64;16] {
+    [
+        1.0,0.0,0.0,0.0,
+        0.0,1.0,0.0,0.0,
+        0.0,0.0,1.0,0.0,
+        0.0,0.0,0.0,1.0
+    ]
+}
+
+/// Column-major 4x4 affine node-to-parent transform.
+priv fn local_matrix(node: std.json.Cursor) -> [f64;16] fails { std.json.Bad, Invalid } {
+    if node.get_field("matrix")? is .Some(matrix) {
+        for key in ["scale","rotation","translation"] {
+            if node.get_field(key)? is .Some { fail Invalid {} }
+        }
+        let m=numbers(matrix,16)?
+        if m[3]!=0.0 || m[7]!=0.0 || m[11]!=0.0 || m[15]!=1.0 { fail Invalid {} }
+        return [
+            m[0],m[1],m[2],0.0,
+            m[4],m[5],m[6],0.0,
+            m[8],m[9],m[10],0.0,
+            m[12],m[13],m[14],1.0
+        ]
+    }
+    let t: Vec<f64> = if node.get_field("translation")? is .Some(tr) { numbers(tr,3)? } else { [0.0,0.0,0.0] }
+    let s: Vec<f64> = if node.get_field("scale")? is .Some(scale) { numbers(scale,3)? } else { [1.0,1.0,1.0] }
+    let q: Vec<f64> = if node.get_field("rotation")? is .Some(rot) { numbers(rot,4)? } else { [0.0,0.0,0.0,1.0] }
+    let x=q[0]
+    let y=q[1]
+    let z=q[2]
+    let w=q[3]
+    let d=x*x+y*y+z*z+w*w
+    if (d-1.0).abs()>0.001 { fail Invalid {} }
+    let k=2.0/d
+    [
+        s[0]*(1.0-k*(y*y+z*z)),s[0]*k*(x*y+w*z),s[0]*k*(x*z-w*y),0.0,
+        s[1]*k*(x*y-w*z),s[1]*(1.0-k*(x*x+z*z)),s[1]*k*(y*z+w*x),0.0,
+        s[2]*k*(x*z+w*y),s[2]*k*(y*z-w*x),s[2]*(1.0-k*(x*x+y*y)),0.0,
+        t[0],t[1],t[2],1.0
+    ]
+}
+
+priv fn mul4(a: [f64;16], b: [f64;16]) -> [f64;16] fails { Invalid } {
+    let out=[0.0f64;16]
+    for col in 0u64..4u64 {
+        for row in 0u64..4u64 {
+            let sum=0.0f64
+            for k in 0u64..4u64 { sum+=a[k*4+row]*b[col*4+k] }
+            if !sum.is_finite() || sum.abs()>1e12 { fail Invalid {} }
+            out[col*4+row]=sum
+        }
+    }
+    out
+}
+
+priv fn cofactor(m: [f64;9]) -> [f64;9] {
+    [
+        m[4]*m[8]-m[5]*m[7],m[5]*m[6]-m[3]*m[8],m[3]*m[7]-m[4]*m[6],
+        m[7]*m[2]-m[8]*m[1],m[8]*m[0]-m[6]*m[2],m[6]*m[1]-m[7]*m[0],
+        m[1]*m[5]-m[2]*m[4],m[2]*m[3]-m[0]*m[5],m[0]*m[4]-m[1]*m[3]
+    ]
+}
+
+@inline
+priv fn float_at(data: [u8], offset: u64) -> f64 fails { Invalid } {
+    let f=std.f32.from_bits(std.bytes.load_u32_le(data,offset))
+    if !f.is_finite() || f.abs()>1e8f32 { fail Invalid {} }
+    f.to_f64()
+}
+
+@inline
+priv fn transformed(data: [u8], offset: u64, m: [f64;9]) -> [f64;3] fails { Invalid } {
+    let x=float_at(data,offset)?
+    let y=float_at(data,offset+4)?
+    let z=float_at(data,offset+8)?
+    [m[0]*x+m[3]*y+m[6]*z,m[1]*x+m[4]*y+m[7]*z,m[2]*x+m[5]*y+m[8]*z]
+}
+
+priv struct MeshBuilder {
+    positions: Vec<f64> = []
+    normals: Vec<f32> = []
+    uvs: Vec<f32> = []
+    indices: Vec<u32> = []
+    low: [f64;3] = [1e20,1e20,1e20]
+    high: [f64;3] = [-1e20,-1e20,-1e20]
+    count: u64 = 0
+}
+
+priv fn append_primitive(mut dst: MeshBuilder, world: [f64;16], data: [u8], pos: Stream, norm: Stream, uv: Option<Stream>, tris: Stream) fails { Invalid } {
+    if dst.count+pos.count>1000000 || dst.indices.len()+tris.count>3000000 { fail Invalid {} }
+    let basis3=[world[0],world[1],world[2],world[4],world[5],world[6],world[8],world[9],world[10]]
+    let co=cofactor(basis3)
+    let det=basis3[0]*co[0]+basis3[1]*co[1]+basis3[2]*co[2]
+    if det==0.0 || !det.is_finite() { fail Invalid {} }
+    let sign=if det<0.0 { -1.0f64 } else { 1.0f64 }
+    let base=dst.count.to_u32()
+    dst.indices.reserve(tris.count)
+    dst.positions.reserve(pos.count*3)
+    dst.normals.reserve(pos.count*3)
+    dst.uvs.reserve(pos.count*2)
+    for i in 0u64..tris.count {
+        let at=tris.at+i*tris.step
+        let index=match tris.step {
+            1 => data[at].to_u32()
+            2 => std.bytes.load_u16_le(data,at).to_u32()
+            _ => std.bytes.load_u32_le(data,at)
+        }
+        if index.to_u64()>=pos.count { fail Invalid {} }
+        dst.indices.push(base+index)
+        if det<0.0 && i%3==2 {
+            let last=dst.indices.len()-1
+            dst.indices.swap(last-1,last)
+        }
+    }
+    for i in 0u64..pos.count {
+        let p=transformed(data,pos.at+i*pos.step,basis3)?
+        for k in 0u64..3u64 {
+            let v=p[k]+world[12+k]
+            if !v.is_finite() || v.abs()>1e12 { fail Invalid {} }
+            dst.low[k]=std.num.min(dst.low[k],v)
+            dst.high[k]=std.num.max(dst.high[k],v)
+            dst.positions.push(v)
+        }
+        // Inverse transpose up to a positive factor, normalized per vertex.
+        let n=transformed(data,norm.at+i*norm.step,co)?
+        let length=(n[0]*n[0]+n[1]*n[1]+n[2]*n[2]).sqrt()
+        if length==0.0 || !length.is_finite() { fail Invalid {} }
+        for v in n { dst.normals.push((v*sign/length).to_f32()) }
+        if uv is .Some(tex) {
+            dst.uvs.push(float_at(data,tex.at+i*tex.step)?.to_f32())
+            dst.uvs.push(float_at(data,tex.at+i*tex.step+4)?.to_f32())
+        } else {
+            dst.uvs.push(0.0f32)
+            dst.uvs.push(0.0f32)
+        }
+    }
+    dst.count+=pos.count
+}
+
+priv fn finalize_mesh(move b: MeshBuilder) -> (Vec<f32>,Vec<u32>,f32) fails { Invalid } {
+    if b.count==0 || b.indices.is_empty() { fail Invalid {} }
+    let height=b.high[1]-b.low[1]
+    if height<=0.0 || !height.is_finite() { fail Invalid {} }
+    let center=[(b.low[0]+b.high[0])*0.5,b.low[1],(b.low[2]+b.high[2])*0.5]
+    let vertices: Vec<f32> = Vec.with_capacity(b.count*8)
+    let radius2=0.0f64
+    for i in 0u64..b.count {
+        let x=((b.positions[i*3]-center[0])/height).to_f32()
+        let y=((b.positions[i*3+1]-center[1])/height).to_f32()
+        let z=((b.positions[i*3+2]-center[2])/height).to_f32()
+        vertices.push(x)
+        vertices.push(y)
+        vertices.push(z)
+        vertices.push(b.normals[i*3])
+        vertices.push(b.normals[i*3+1])
+        vertices.push(b.normals[i*3+2])
+        vertices.push(b.uvs[i*2])
+        vertices.push(b.uvs[i*2+1])
+        let xf=x.to_f64()
+        let zf=z.to_f64()
+        radius2=std.num.max(radius2,xf*xf+zf*zf)
+    }
+    if radius2<=0.0 || radius2>1e8 || !radius2.is_finite() { fail Invalid {} }
+    (move vertices,move b.indices,radius2.sqrt().to_f32())
+}

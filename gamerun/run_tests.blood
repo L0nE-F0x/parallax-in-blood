@@ -1,0 +1,36 @@
+namespace gamerun
+
+// These run in the repository, where nobody has own code. tools/test_game_code.py
+// builds real projects with it.
+priv fn arena() -> Vec<u8> {
+    let d=play.Doc {}
+    d.settings[19]=2
+    d.settings[6]=20
+    for (role,x,z) in [(play.PLAYER,0i32,0i32),(play.ENEMY,5,3),(play.ENEMY,-6,2)] {
+        d.items.push(play.Item { x,z,id:d.items.len().to_i32()+1 })
+        d.components.push(play.component(d.items.len().to_i32(),role))
+    }
+    play.encode(d,[5000i32,5000]) ?? []
+}
+
+test "without own code it is the same game, save and digest" {
+    let bytes=arena()
+    let r=Run.new()
+    let s=play.State {}
+    assert start(mut r,bytes,3) && play.start(mut s,bytes,3)
+    for t in 0u32..900 {
+        let x=(t/50%3).to_i32()*100-100
+        assert step(mut r,x,100-x,t/20%8) && play.step(mut s,x,100-x,t/20%8)
+    }
+    std.r#test.assert_eq("digest",digest(r),play.digest(s))
+    assert dump(r)==play.dump(s) && write_save(r,bytes)==play.write_save(s,bytes)
+    let back=Run.new()
+    assert read_save(mut back,play.write_save(s,bytes),bytes) && digest(back)==digest(r)
+    assert !read_save(mut back,b"PXSAVE02",bytes) && save_error(b"PXSAVE02",bytes)==play.save_error(b"PXSAVE02",bytes)
+    assert progress(r)==0 && likeness(r)==0 && r.own.is_empty()
+}
+
+test "a payload that is none leaves the game as it was" {
+    let r=Run.new()
+    assert !start(mut r,b"nothing",1) && r.w.state().count==0
+}

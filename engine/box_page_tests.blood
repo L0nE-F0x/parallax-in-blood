@@ -1,0 +1,147 @@
+namespace engine
+
+priv fn harbour_site() -> BoxSite { BoxSite { world:[7u8;32],rx:1,rz: -2 } }
+
+priv fn harbour_boxes() -> [BoxBody;2] {
+    [BoxBody { id:801,center:[128.0,3.0,-256.0] },
+     BoxBody { id:105,kg:0.0,center:[128.0,-0.5,-256.0],size:[28.0,1.0,20.0] }]
+}
+
+test "box page evicts a spinning body then reproduces every resumed byte and first support contact" {
+    let site=harbour_site()
+    let boxes=harbour_boxes()
+    let p=box_page(site,boxes)?
+    let control=box_world()
+    for b in boxes { box_add(mut control,b)? }
+    let hit=[128.0f64,3.3,-255.94]
+    let push=[2.75f64,0.7,0.25]
+    box_page_impulse(mut p,0,801,hit,push)?
+    box_impulse(mut control,801,hit,push)?
+    let stored=[0u8;2648]
+    let resumed=[0u8;2564]
+    let actual=[0u8;2564]
+    let first=BoxContact {}
+    let uninterrupted=BoxContact {}
+    let expected=0u32
+    let target=0u32
+    for jump in [1u32,16,51,97,101,110,150,210,380,720] {
+        target=jump
+        while expected<target {
+            let step=box_page_advance(mut p,target,13)?
+            assert step.tick>expected && step.tick-expected<=13 && step.remaining==target-step.tick
+            if first.tick==0 { first=step.first }
+            for _ in expected..step.tick {
+                let impact=box_step_contact(mut control,site.gravity)?
+                if uninterrupted.tick==0 { uninterrupted=impact }
+            }
+            expected=step.tick
+            assert box_save(control,mut actual)?==box_save(p.live,mut resumed)? && actual==resumed
+            if step.remaining>0 { assert (try box_page_impulse(mut p,target,801,hit,push)) is .Err }
+        }
+        let n=box_page_evict(mut p,mut stored)?
+        assert n==464 && box_page_size(p)==0 && box_page_stats(p).count==0 && box_page_body(p,801) is .None
+        assert (try box_page_advance(mut p,target+1,1)) is .Err
+        assert (try box_page_impulse(mut p,target,801,hit,push)) is .Err
+        assert (try box_page_save(p,mut stored)) is .Err
+        // Restore from a fresh read with reversed authoring order.
+        p=box_page_restore(site,[boxes[1],boxes[0]],stored[0..n])?
+        assert box_page_stats(p).tick==expected && box_page_stats(p).count==2
+        assert box_page_at(p,0) is .Some(base) && base.id==105
+        if expected==16 {
+            let b=box_page_body(p,801) ?? { assert false; return }
+            assert b.rotation[3]<0.999 && b.spin[2]< -0.1
+        }
+    }
+    assert first.a==105 && first.b==801 && first.tick>51 && first.tick<=110 && first.impulse>0.0
+    assert first.tick==uninterrupted.tick && first.point==uninterrupted.point && first.normal==uninterrupted.normal
+    assert first.impulse==uninterrupted.impulse && box_page_stats(p).sleeping==1
+    assert box_save(control,mut actual)?==box_save(p.live,mut resumed)? && actual==resumed
+}
+
+test "box page resists stale squares, short outputs and forged static bodies even with fresh checksums" {
+    let boxes=harbour_boxes()
+    let site=harbour_site()
+    let p=box_page(site,boxes)?
+    let out=[0u8;2648]
+    let n=box_page_save(p,mut out)?
+    let short=[91u8;463]
+    assert (try box_page_evict(mut p,mut short)) is .Err && short==[91u8;463]
+    assert box_page_stats(p).count==2 && box_page_size(p)==n
+    for len in [0u64,80,307,n-1,n+1] { assert (try box_page_restore(site,boxes,out[0..len])) is .Err }
+    let revised=site
+    revised.world[0]=8
+    assert (try box_page_restore(revised,boxes,out[0..n])) is .Err
+    revised=site
+    revised.gravity[1]= -4.0
+    assert (try box_page_restore(revised,boxes,out[0..n])) is .Err
+    let moved=boxes
+    moved[0].center[2]+=0.125
+    assert (try box_page_restore(site,moved,out[0..n])) is .Err
+    for offset in [0u64,4,8,40,44,48,200,n-4] {
+        out[offset]^=1
+        assert (try box_page_restore(site,boxes,out[0..n])) is .Err
+        out[offset]^=1
+    }
+    // Change the square and re-checksum, then alter a fixed support pose.
+    box_word(mut out,40,32)
+    let checksum=box_checksum(out,n-4)
+    box_word(mut out,n-4,checksum)
+    assert (try box_page_restore(site,boxes,out[0..n])) is .Err
+    assert box_page_save(p,mut out)?==n
+    box_number(mut out,80+68,127.0)
+    let inner=box_checksum(out[80..n-4],n-88)
+    box_word(mut out,n-8,inner)
+    let outer=box_checksum(out,n-4)
+    box_word(mut out,n-4,outer)
+    assert (try box_page_restore(site,boxes,out[0..n])) is .Err
+    assert box_page_stats(p).count==2
+}
+
+test "box page refuses invalid ownership, overlap, excess catch-up and boundary crossings atomically" {
+    let site=harbour_site()
+    let boxes=harbour_boxes()
+    let bad=site
+    bad.rx=32
+    assert (try box_page(bad,boxes)) is .Err
+    bad=site
+    bad.world=[0u8;32]
+    assert (try box_page(bad,boxes)) is .Err
+    bad=site
+    bad.gravity=[101.0;3]
+    assert (try box_page(bad,boxes)) is .Err
+    assert (try box_page(site,boxes[0..0])) is .Err
+    assert (try box_page(site,[boxes[0],boxes[0]])) is .Err
+    let outside=boxes[0]
+    outside.center[0]=191.6
+    assert (try box_page(site,[outside])) is .Err
+    outside.center[0]=191.25
+    outside.velocity[0]=10.0
+    let p=box_page(site,[outside])?
+    let before=[0u8;2648]
+    let after=[0u8;2648]
+    let n=box_page_save(p,mut before)?
+    for budget in [0u32,31,4294967295] { assert (try box_page_advance(mut p,1,budget)) is .Err }
+    assert (try box_page_advance(mut p,12,12)) is .Err
+    assert box_page_save(p,mut after)?==n && before==after
+    let step=box_page_advance(mut p,4294967295,1)?
+    assert step.tick==1 && step.remaining==4294967294
+    assert (try box_page_advance(mut p,0,1)) is .Err
+    assert box_page_stats(p).tick==1
+}
+
+test "full box page storage is bounded to sixteen boxes and the old PXBX format remains readable" {
+    let boxes=[BoxBody {};17]
+    for i in 0u64..17 {
+        boxes[i].id=(i+1).to_u32()
+        boxes[i].center=[128.0+i.to_f64()*2.0,3.0,-256.0]
+    }
+    let site=harbour_site()
+    assert (try box_page(site,boxes)) is .Err
+    let p=box_page(site,boxes[0..16])?
+    let bytes=[0u8;2648]
+    assert box_page_save(p,mut bytes)?==MAX_BOX_PAGE
+    let loaded=box_page_restore(site,boxes[0..16],bytes)?
+    assert box_page_stats(loaded).count==BOX_LIMIT
+    let legacy=box_restore(bytes[80..2644])?
+    assert box_stats(legacy).count==16
+}

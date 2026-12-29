@@ -1,0 +1,51 @@
+namespace playtest
+
+/// Controls that change often and use every button, from a small generator
+/// that is easy to repeat in JavaScript. For comparing hosts.
+priv fn trace_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()!=5 { return usage() }
+    let payload=std.sys.Fs.read_regular_bounded(args[1],SCENE_LIMIT) ?? return problem("Cannot read the payload.")
+    let seed=std.num.parse_u64(args[2]) ?? return usage()
+    let ticks=std.num.parse_u64(args[3]) ?? return usage()
+    let every=std.num.parse_u64(args[4]) ?? return usage()
+    if seed>4294967295 || ticks>72000 || every==0 { return usage() }
+    // Own code has its own run. The others may stand in a large world.
+    let r=gamerun.Run.new()
+    let s=play.State {}
+    if gamerun.OWN_CODE {
+        if !gamerun.start(mut r,payload,seed.to_u32()) { return problem(if r.problem.is_empty() { "The payload is not valid." } else { "game: ${r.problem}" }) }
+    } else if !play.start(mut s,payload,seed.to_u32()) { return problem("The payload is not valid.") }
+    let land=land_for(payload.view_of(),worlds,1) ?? return .None
+    let x=0i32
+    let z=0i32
+    let keys=0u32
+    let dice=seed*2+1
+    let out="["
+    for t in 0u64..ticks {
+        if t%17==0 {
+            dice=(dice*48271)%2147483647
+            x=(dice%201).to_i32()-100
+            z=(dice/211%201).to_i32()-100
+            keys=(dice/44521%8).to_u32()
+        }
+        if gamerun.OWN_CODE { if !gamerun.step(mut r,x,z,keys) { return problem("game: ${r.problem}") } }
+        else if play.step_in(mut s,x,z,keys,mut land)!=1 { return problem("Step refused a valid state.") }
+        if (t+1)%every==0 {
+            if out.len()>1 { out.push(",") }
+            let bits=if gamerun.OWN_CODE { gamerun.digest(r) } else { play.digest(s) }
+            out.push("\"${hex(bits)}\"")
+        }
+    }
+    out.push("]\n")
+    .Some(move out)
+}
+
+priv fn hex(n:u64) -> str {
+    let digits="0123456789abcdef"
+    let out=""
+    for i in 0u64..16 {
+        let d=(n>>((15-i)*4).to_u32())&15
+        out.push(digits[d..d+1])
+    }
+    out
+}

@@ -1,0 +1,543 @@
+namespace parallax
+
+// parallax --world DIR: fly or walk through a large world, take a picture, or
+// measure a fixed flight. The game runtime calls the same region_ functions.
+priv const WORLD_HELP:str = """
+parallax --world DIR               Fly through the world. G walks, Q quits.
+  --capture FILE.png --pose X,Y,Z,YAW,PITCH   Whole metres and degrees
+  --flight SECONDS [--loops N]     Measure a fixed flight at 60 frames a second
+  --stop SECONDS                   End the flight early, for short repeats
+                                   At most 3600 measured seconds across loops
+  --walk SECONDS [--pace N]        Walk a fixed way with collisions, N metres a second
+  --cycles N                       Cross the world N times and check for leaks
+  --rehearse                       Print the digest that the browser must match
+  --changes FILE                   Restore removed scenery and collision
+  --remove-placement RX,RZ,ID      Take a placement out of its square
+  --restore-placement RX,RZ,ID     Return the original model and collision
+  --save-changes NEWFILE           Write a new checkpoint and exit headlessly
+  --all                            Load every region at once, for comparison
+  --memory MIB                     Budget for things and models (default 1024)
+  --sight 64..704                  Metres (default 640)
+  --slow MS                        Delay every read, to test a slow disk
+  --coarse 0|1|2                   Skip levels of detail, to look at them
+  --temporal 0|1                   Temporal smoothing at high quality (default 1)
+  --size WxH  --quality low|balanced|high  --fps 0|30|60
+"""
+
+priv struct WorldOptions {
+    dir:str = ""
+    capture:str = ""
+    changes:str = ""
+    save_changes:str = ""
+    change:[i32;4] = [0;4]     // square coordinates, ID, remove (1) or restore (0)
+    pose:[f64;5] = [0.0,24.0,60.0,0.0,-10.0]
+    flight:u64 = 0
+    loops:u64 = 1
+    stop:u64 = 0
+    cycles:u64 = 0
+    walk:u64 = 0
+    pace:f64 = 60.0
+    all:bool = false
+    rehearse:bool = false
+    memory:u32 = 1024
+    sight:f64 = 640.0
+    slow:u64 = 0
+    coarse:u32 = 0
+    smooth:i32 = 1
+    width:i32 = 1600
+    height:i32 = 900
+    quality:i32 = 2
+    cap:i32 = 0
+}
+
+priv fn world_options(args:Vec<str>) -> Option<WorldOptions> {
+    let o=WorldOptions {}
+    if args.len()<2 { return .None }
+    o.dir=args[1].clone()
+    let i=2u64
+    while i<args.len() {
+        let key=args[i]
+        i+=1
+        if key=="--all" { o.all=true; continue }
+        if key=="--rehearse" { o.rehearse=true; continue }
+        if i>=args.len() { return .None }
+        let value=args[i]
+        i+=1
+        if key=="--capture" { o.capture=value.clone(); continue }
+        if key=="--changes" && !value.is_empty() { o.changes=value.clone(); continue }
+        if key=="--save-changes" && !value.is_empty() { o.save_changes=value.clone(); continue }
+        if key=="--remove-placement" || key=="--restore-placement" {
+            let parts=value.split(",")
+            if o.change[2]!=0 || parts.len()!=3 { return .None }
+            for k in 0u64..3 { o.change[k]=std.num.parse_i32(parts[k]) ?? return .None }
+            if o.change[2]<1 || !regions.inside_grid(o.change[0],o.change[1]) { return .None }
+            o.change[3]=if key=="--remove-placement" { 1i32 } else { 0i32 }
+            continue
+        }
+        if key=="--pose" {
+            let parts=value.split(",")
+            if parts.len()!=5 { return .None }
+            for k in 0u64..5 { o.pose[k]=(std.num.parse_i64(parts[k]) ?? return .None).to_f64() }
+            continue
+        }
+        if key=="--quality" {
+            o.quality=if value=="low" { 0i32 } else if value=="balanced" { 1i32 } else if value=="high" { 2i32 } else { return .None }
+            continue
+        }
+        if key=="--size" {
+            let parts=value.split("x")
+            if parts.len()!=2 { return .None }
+            let w=std.num.parse_u64(parts[0]) ?? return .None
+            let h=std.num.parse_u64(parts[1]) ?? return .None
+            if w<800 || w>3840 || h<450 || h>2160 { return .None }
+            o.width=w.to_i32()
+            o.height=h.to_i32()
+            continue
+        }
+        let n=std.num.parse_u64(value) ?? return .None
+        if key=="--flight" && n>=1 && n<=3600 { o.flight=n }
+        else if key=="--walk" && n>=1 && n<=600 { o.walk=n }
+        else if key=="--pace" && n>=1 && n<=256 { o.pace=n.to_f64() }
+        else if key=="--stop" && n>=1 && n<=3600 { o.stop=n }
+        else if key=="--loops" && n>=1 && n<=1000 { o.loops=n }
+        else if key=="--cycles" && n>=1 && n<=1000 { o.cycles=n }
+        else if key=="--memory" && n>=1 && n<=4096 { o.memory=n.to_u32() }
+        else if key=="--sight" && n>=64 && n<=704 { o.sight=n.to_f64() }
+        else if key=="--slow" && n<=2000 { o.slow=n }
+        else if key=="--coarse" && n<=2 { o.coarse=n.to_u32() }
+        else if key=="--temporal" && n<=1 { o.smooth=n.to_i32() }
+        else if key=="--fps" && (n==0 || n==30 || n==60) { o.cap=n.to_i32() }
+        else { return .None }
+    }
+    if !o.save_changes.is_empty() && (o.rehearse || !o.capture.is_empty() || o.flight>0 || o.cycles>0 || o.walk>0) { return .None }
+    .Some(o)
+}
+
+// A clear day on a meadow. A game brings its own light.
+priv fn world_draw(mut h:RegionHost,c:regions.Camera,yaw:f64,pitch:f64,sun:i32,time:f64) -> bool needs { Desktop,WorldView } {
+    let s=play.Doc {}.settings
+    s[32]=6131525 // ground, its style, sky above and at the horizon, as in browser/regions/layer.js
+    s[33]=2
+    s[21]=0        // no edge of an arena
+    s[22]=0
+    s[35]=5217248
+    s[36]=14282751
+    let rows=edit_stage(s,Settings { sun,cover:3 },time)
+    rows[19]=0.0f32
+    stage_reach(mut rows,c.eye[0],c.eye[2],h.sight)
+    if Desktop.play_scene(rows.view_of())!=0 || !region_show(mut h,c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],0.0) { return false }
+    let data=[c.eye[0].to_f32(),c.eye[1].to_f32(),c.eye[2].to_f32(),yaw.to_f32(),pitch.to_f32()]
+    let none=[0.0f32;16]
+    // The same frame the grid editor submits, without any placements.
+    let config=[COAST,0i32,0,0,sun,0,0,0,1,0,0,0,0, 0,0,0,0,0,0, 0,0,0,surface.GRID,surface.GRID,0,0,-1,0,0,0,0,0,0]
+    let no_floats:[f32]=[]
+    let no_ints:[i32]=[]
+    Desktop.draw(data,no_floats,none,no_ints,no_floats,config,no_ints,no_floats,time.to_f32(),1.0f32)==0
+}
+
+// Resident memory of this process in KiB. Zero where the system has no /proc.
+priv fn resident_kib() -> u64 needs { std.sys.Fs } {
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("/proc/self/statm",256) ?? return 0
+    let text=raw.to_str() ?? return 0
+    let parts=text.split(" ")
+    if parts.len()<2 { return 0 }
+    (std.num.parse_u64(parts[1]) ?? 0u64)*4
+}
+
+priv fn world_spread(mut list:Vec<u64>) -> str {
+    if list.is_empty() { return "null" }
+    list.sort()
+    let n=list.len()
+    let at=[list[(n-1)/2],list[(n*95+99)/100-1],list[(n*99+99)/100-1],list[n-1]]
+    let out="["
+    for i in 0u64..4 { if i>0 { out.push(", ") }; out.push("${at[i]/1000}") }
+    "$out]"
+}
+
+priv fn world_flight(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,o:WorldOptions,aspect:f64) -> u8 needs { Desktop,WorldView,std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { std.sys.IoError } {
+    let ticks=o.flight*60
+    let total=if o.stop>0 { std.num.min(o.stop*60,ticks) } else { ticks*o.loops }
+    let view=regions.View { sight:o.sight,memory:o.memory*1024,all:if o.all { 1u32 } else { 0u32 } }
+    let words=[0u32;3]
+    // Fill the first view before the clock starts, and say how long it took.
+    let opened=std.perf.now_ns()
+    let full=0u64
+    let least=o.sight
+    let hazed=0u64
+    let (p0,v0,_)=regions.tour(h.world,0,ticks)
+    view.x=p0[0]
+    view.z=p0[2]
+    view.vx=v0[0]
+    view.vz=v0[1]
+    loop {
+        if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+        if if o.all { h.stream.live==h.world.regions && h.stream.models_busy==0 } else { region_near(h,view) } { break }
+        if std.perf.now_ns()-opened>60000000000 { std.sys.Stdio.eprintln("The world did not load: ${h.problem}"); return 1 }
+        std.sys.Clock.sleep(std.time.nanos(1000000))
+    }
+    let ready=std.perf.now_ns()-opened
+    // Shaders and the first shadow map compile here and not in the results.
+    let digest=0u64
+    let work:Vec<u64> = Vec.with_capacity(total)
+    let gpu:Vec<u64> = Vec.with_capacity(total)
+    let stream:Vec<u64> = Vec.with_capacity(total)
+    let upload:Vec<u64> = Vec.with_capacity(total)
+    let cull:Vec<u64> = Vec.with_capacity(total)
+    let hitches=0u64
+    let holes=0u64
+    let blocked=0u64
+    let fastest=0.0
+    let most=0u32
+    let models=0u32
+    let shown=0u64
+    let triangles=0u32
+    let rows=""
+    let warm=30u64
+    let due=std.perf.now_ns()
+    for f in 0u64..total+warm {
+        let tick=if f<warm { 0u64 } else { f-warm }
+        let begin=std.perf.now_ns()
+        let (p,v,d)=regions.tour(h.world,tick,ticks)
+        view.x=p[0]
+        view.z=p[2]
+        view.vx=v[0]
+        view.vz=v[1]
+        fastest=std.num.max(fastest,(v[0]*v[0]+v[1]*v[1]).sqrt())
+        if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+        let yaw=d[0].atan2(-d[2])
+        let pitch=d[1].asin()
+        let c=region_camera(p[0],p[1]+h.ground,p[2],yaw,pitch,aspect,0.59,o.sight)
+        if !world_draw(mut h,c,yaw,pitch,6,tick.to_f64()/60.0) { return 1 }
+        let spent=std.perf.now_ns()-begin
+        if full==0 && h.stream.holes==0 { full=std.perf.now_ns()-opened }
+        if f>=warm {
+            work.push(spent)
+            if spent>16666667 { hitches+=1 }
+            let g=Desktop.gpu_time_ns()
+            if g>0 { gpu.push(g) }
+            stream.push(h.stream_ns)
+            upload.push(h.upload_ns)
+            cull.push(h.cull_ns)
+            holes+=h.stream.holes.to_u64()
+            least=std.num.min(least,h.sight)
+            if h.sight<o.sight-1.0 { hazed+=1 }
+            blocked+=h.stream.blocked.to_u64()
+            most=std.num.max(most,h.stream.live)
+            models=std.num.max(models,h.stream.models_live)
+            shown+=h.visible.to_u64()
+            WorldView.stats(mut words)
+            triangles=std.num.max(triangles,words[2])
+            digest=(digest%1000000007)*31+regions.digest(h.stream)%1000000007
+            if tick%std.num.max(60,total/60)==0 {
+                if !rows.is_empty() { rows.push(", ") }
+                rows.push("[${tick/60}, ${h.stream.live}, ${h.stream.used}, ${words[0]}, ${resident_kib()}]")
+            }
+        }
+        due+=16666667
+        let now=std.perf.now_ns()
+        if due>now { std.sys.Clock.sleep(std.time.nanos(due-now)) } else { due=now }
+    }
+    let s=h.stream
+    std.sys.Stdio.write_out("{\"host\": \"desktop\", \"mode\": \"${if o.all { "all" } else { "stream" }}\", \"frames\": $total, \"size\": [${o.width}, ${o.height}], \"top_speed\": ${fastest.round().to_i64()},\n \"slow_ms\": ${o.slow}, \"first_view_ms\": ${ready/1000000}, \"full_view_ms\": ${full/1000000}, \"least_sight\": ${least.to_i64()}, \"hazed_frames\": $hazed, \"work_us\": ${world_spread(mut work)}, \"gpu_us\": ${world_spread(mut gpu)}, \"stream_us\": ${world_spread(mut stream)}, \"upload_us\": ${world_spread(mut upload)}, \"cull_us\": ${world_spread(mut cull)},\n \"over_16ms\": $hitches, \"holes\": $holes, \"blocked\": $blocked, \"starved\": ${s.starved}, \"most_models\": $models, \"shrink\": ${s.shrink}, \"failures\": ${s.failures}, \"loads\": ${s.loads}, \"drops\": ${s.drops}, \"cancels\": ${s.cancels}, \"most_live\": $most, \"peak_kib\": ${s.peak}, \"mean_visible\": ${shown/total}, \"most_triangles\": $triangles,\n \"timeline\": [$rows]}\n")?
+    0
+}
+
+// Jump between far corners so that every cell and every model turns over.
+priv fn world_cycles(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,o:WorldOptions,aspect:f64) -> u8 needs { Desktop,WorldView,std.sys.Fs,std.sys.Stdio,std.sys.Clock } fails { std.sys.IoError } {
+    let view=regions.View { sight:o.sight,memory:o.memory*1024 }
+    let words=[0u32;3]
+    let rows=""
+    let w=h.world
+    let low=[((w.min_rx+3)*regions.SIZE).to_f64(),((w.min_rz+3)*regions.SIZE).to_f64()]
+    let high=[((w.max_rx-3)*regions.SIZE).to_f64(),((w.max_rz-3)*regions.SIZE).to_f64()]
+    for i in 0u64..o.cycles {
+        for corner in 0u64..5 {
+            // The fifth stop is far outside, where everything is dropped.
+            view.x=if corner==4 { 20000.0 } else if corner%2==0 { low[0] } else { high[0] }
+            view.z=if corner==4 { 20000.0 } else if corner<2 { low[1] } else { high[1] }
+            for f in 0u64..4000 {
+                if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+                let c=region_camera(view.x,40.0,view.z,0.4,-0.2,aspect,0.59,o.sight)
+                if f%16==0 && !world_draw(mut h,c,0.4,-0.2,6,0.0) { return 1 }
+                if corner==4 && h.stream.live==0 && h.stream.models_live==0 && h.stream.loading==0 && h.stream.models_busy==0 { break }
+                if corner<4 && h.stream.holes==0 && h.uploads.is_empty() { break }
+                std.sys.Clock.sleep(std.time.nanos(100000))
+            }
+            if corner<4 && h.stream.holes!=0 { std.sys.Stdio.eprintln("Cycle $i did not load: ${h.problem}"); return 1 }
+        }
+        if h.stream.live!=0 || h.stream.models_live!=0 || h.stream.used!=0 { std.sys.Stdio.eprintln("Cycle $i kept ${h.stream.live} regions."); return 1 }
+        WorldView.stats(mut words)
+        if !rows.is_empty() { rows.push(", ") }
+        rows.push("[${words[0]}, ${resident_kib()}]")
+    }
+    std.sys.Stdio.write_out("{\"host\": \"desktop\", \"cycles\": ${o.cycles}, \"loads\": ${h.stream.loads}, \"drops\": ${h.stream.drops}, \"cancels\": ${h.stream.cancels}, \"gpu_kib_and_resident_kib\": [$rows]}\n")?
+    0
+}
+
+@derive(Copy)
+priv struct Visitor {
+    x:f64
+    y:f64
+    z:f64
+    yaw:f64
+    pitch:f64
+    walking:bool = false
+    left:f64 = 0.0
+    waits:u64 = 0
+}
+
+// Walking steps run at 120 a second and only where every solid is known.
+priv fn stroll(mut m:Visitor,h:RegionHost,mx:f64,mz:f64,elapsed:f64) {
+    m.left=std.num.min(m.left+elapsed,0.1)
+    while m.left>=1.0/120.0 {
+        let (x,z)=region_walk(h,m.x,m.z,mx/120.0,mz/120.0,0.45,0.0,1.8) ?? { m.waits+=1; return }
+        m.left-=1.0/120.0
+        m.x=x
+        m.z=z
+    }
+}
+
+// A fixed walk with collisions. The path must be the same however slow the
+// files are, so tools/test_regions_host.py compares it between runs.
+priv fn world_walk(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,o:WorldOptions,aspect:f64) -> u8 needs { Desktop,WorldView,std.sys.Stdio,std.sys.Clock } fails { std.sys.IoError } {
+    let view=regions.View { x:o.pose[0],z:o.pose[2],sight:o.sight,memory:o.memory*1024 }
+    let ticks=0u64
+    let waits=0u64
+    let least=o.sight
+    let path=1469598103934665603u64
+    let began=std.perf.now_ns()
+    let due=began
+    let started=0u64
+    while ticks<o.walk*120 {
+        let (s,c)=(0.6+ticks.to_f64()*0.0004).sin_cos()
+        view.vx=s*o.pace
+        view.vz= -c*o.pace
+        if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+        if h.stream.dead>0 { std.sys.Stdio.eprintln(h.problem); return 1 }
+        for _ in 0u64..2 {
+            // A wait can end on an odd step.
+            if ticks==o.walk*120 { break }
+            // The heading belongs to the step, so waiting does not change it.
+            let (a,b)=(0.6+ticks.to_f64()*0.0004).sin_cos()
+            let (x,z)=region_walk(h,view.x,view.z,a*o.pace/120.0,-b*o.pace/120.0,0.45,0.0,1.8) ?? { waits+=1; break }
+            if ticks==0 { started=std.perf.now_ns()-began }
+            view.x=x
+            view.z=z
+            ticks+=1
+            for n in [(x*4096.0).round().to_i64(),(z*4096.0).round().to_i64()] { regions.mix(mut path,(n%1000000007+1000000007).to_u32()) }
+        }
+        if ticks>0 {
+            least=std.num.min(least,h.sight)
+            if !world_draw(mut h,region_camera(view.x,2.7,view.z,s.atan2(c),-0.02,aspect,0.59,o.sight),s.atan2(c),-0.02,6,ticks.to_f64()/120.0) { return 1 }
+        }
+        due+=16666667
+        let now=std.perf.now_ns()
+        if due>now { std.sys.Clock.sleep(std.time.nanos(due-now)) } else { due=now }
+    }
+    std.sys.Stdio.write_out("{\"host\": \"desktop\", \"walk\": ${o.walk}, \"pace\": ${o.pace.to_i64()}, \"slow_ms\": ${o.slow}, \"path\": \"$path\", \"x\": ${view.x}, \"z\": ${view.z}, \"first_step_ms\": ${started/1000000}, \"waits\": $waits, \"least_sight\": ${least.to_i64()}}\n")?
+    0
+}
+
+priv fn world_visit(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,o:WorldOptions) -> u8 needs { Desktop,WorldView,std.sys.Stdio,std.sys.Clock } {
+    let m=Visitor { x:o.pose[0],y:o.pose[1],z:o.pose[2],yaw:o.pose[3]*std.f64.PI/180.0,pitch:o.pose[4]*std.f64.PI/180.0 }
+    let view=regions.View { sight:o.sight,memory:o.memory*1024 }
+    let delta=Vec.filled(10,0.0f32)
+    let last=std.perf.now_ns()
+    let began=last
+    loop {
+        for i in 0u64..10 { delta[i]=0.0f32 }
+        loop {
+            let key=Desktop.input(mut delta.view_of_mut())
+            if key<0 { return 1 }
+            if key==0 { break }
+            if key=='q' || key==27 { return 0 }
+            if key=='g' { m.walking=!m.walking }
+        }
+        let now=std.perf.now_ns()
+        let elapsed=std.num.min(0.1,(now-last).to_f64()*1e-9)
+        last=now
+        m.yaw+=delta[0].to_f64()*0.0028+delta[6].to_f64()*elapsed*1.5
+        m.pitch=std.num.clamp(m.pitch-delta[1].to_f64()*0.0028+delta[7].to_f64()*elapsed,-1.4,1.4)
+        let (s,c)=m.yaw.sin_cos()
+        let fast=delta[9]>0.0f32
+        let pace=if m.walking { if fast { 14.0 } else { 5.0 } } else if fast { 140.0 } else { 36.0 }
+        let f=delta[3].to_f64()
+        let r=delta[4].to_f64()
+        let k=pace/std.num.max(1.0,(f*f+r*r).sqrt())
+        let mx=(s*f+c*r)*k
+        let mz=(-c*f+s*r)*k
+        if m.walking { stroll(mut m,h,mx,mz,elapsed); m.y=2.7 } else {
+            m.x+=mx*elapsed
+            m.z+=mz*elapsed
+            m.y=std.num.clamp(m.y+delta[5].to_f64()*pace*0.5*elapsed,2.0,400.0)
+        }
+        m.x=std.num.clamp(m.x,-6000.0,6000.0)
+        m.z=std.num.clamp(m.z,-6000.0,6000.0)
+        view.x=m.x
+        view.z=m.z
+        view.vx=mx
+        view.vz=mz
+        if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+        // Hold the first picture until the ground around the player is there.
+        if !h.drawn && !region_near(h,view) { std.sys.Clock.sleep(std.time.nanos(1000000)); continue }
+        let camera=region_camera(m.x,m.y,m.z,m.yaw,m.pitch,Desktop.aspect(),0.59,o.sight)
+        if !world_draw(mut h,camera,m.yaw,m.pitch,6,(now-began).to_f64()*1e-9) { return 1 }
+    }
+}
+
+priv fn world_picture(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,o:WorldOptions,aspect:f64) -> u8 needs { Desktop,WorldView,std.sys.Stdio,std.sys.Clock } {
+    let view=regions.View { x:o.pose[0],z:o.pose[2],sight:o.sight,memory:o.memory*1024 }
+    for _ in 0u64..20000 {
+        if !region_step(mut h,reads,builds,parcels,view) { std.sys.Stdio.eprintln(h.problem); return 1 }
+        if h.stream.holes==0 && h.uploads.is_empty() { break }
+        std.sys.Clock.sleep(std.time.nanos(1000000))
+    }
+    if h.stream.holes!=0 { std.sys.Stdio.eprintln("The world did not load: ${h.problem}"); return 1 }
+    let yaw=o.pose[3]*std.f64.PI/180.0
+    let pitch=o.pose[4]*std.f64.PI/180.0
+    let c=region_camera(o.pose[0],o.pose[1],o.pose[2],yaw,pitch,aspect,0.59,o.sight)
+    c.coarse=o.coarse
+    // Enough frames for temporal smoothing to settle.
+    for _ in 0u64..16 { if !world_draw(mut h,c,yaw,pitch,6,20.0) { return 1 } }
+    let words=[0u32;3]
+    WorldView.stats(mut words)
+    std.sys.Stdio.eprintln("${h.stream.live} squares, ${h.stream.models_live} models with images at 1/${1u32<<h.stream.shrink}, ${h.visible} visible, ${words[1]} draws, ${words[2]} triangles, ${words[0]/1024} MiB of GPU memory")
+    if Desktop.save(o.capture)!=0 { return 1 }
+    0
+}
+
+// Check each referenced square against the index. Do not take ownership of
+// a cell, start workers or mutate the authored world while opening a save.
+priv fn world_changes(mut s:regions.Stream,w:regions.World,folder:str,o:WorldOptions) -> str needs { std.sys.Fs } {
+    if !o.changes.is_empty() {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(o.changes,regions.MAX_CHANGES_BYTES) ?? return "Cannot read a bounded world change file."
+        let plan=regions.restore_plan()
+        let code=regions.stage_changes(mut plan,s,w,bytes.view_of())
+        if code!=regions.OK { return regions.reason(code) }
+        loop {
+            let row=regions.next_change_row(plan)
+            if row<0 { break }
+            let r=w.rows[row.to_u64()]
+            let data=std.sys.Fs.read_regular_bounded_nofollow("$folder/${r.rx}_${r.rz}.pxs",regions.SCENE_BYTES) ?? return "Cannot open square ${r.rx}, ${r.rz}."
+            code=regions.verify_changes(mut plan,w,data.view_of())
+            if code!=regions.OK { return regions.reason(code) }
+        }
+        code=regions.apply_changes(mut s,w,plan)
+        if code!=regions.OK { return regions.reason(code) }
+    }
+    if o.change[2]!=0 {
+        let x=o.change[0]
+        let z=o.change[1]
+        let data=std.sys.Fs.read_regular_bounded_nofollow("$folder/${x}_${z}.pxs",regions.SCENE_BYTES) ?? return "Cannot open square $x, $z."
+        let code=regions.set_removed_from_square(mut s,w,data.view_of(),x,z,o.change[2],o.change[3]==1)
+        if code!=regions.OK { return regions.reason(code) }
+    }
+    ""
+}
+
+// No window and no timing. The same calls run in browser/regions/test.mjs.
+priv fn world_rehearse(folder:str,o:WorldOptions) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let w=regions.World {}
+    let raw=std.sys.Fs.read_regular_bounded_nofollow("$folder/index.pxr",regions.INDEX_BYTES) ?? return 1
+    if regions.read_index(mut w,raw.view_of())!=regions.OK { return 1 }
+    let s=regions.Stream {}
+    if !regions.begin(mut s,w.regions,0) { return 1 }
+    let why=world_changes(mut s,w,folder,o)
+    if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
+    if !o.save_changes.is_empty() {
+        let bytes=regions.save_changes(s,w)
+        if !write_new(o.save_changes,bytes.view_of()) {
+            std.sys.Stdio.eprintln("Cannot create the world checkpoint. Choose a new writable file.")
+            return 1
+        }
+        std.sys.Stdio.eprintln("${regions.removed_count(s)} removed placements, ${bytes.len()} bytes.")
+        return 0
+    }
+    let items=Vec.filled(w.regions.to_u64()*regions.CELL_ITEMS,regions.Item {})
+    let all=regions.View { all:1,loads:32,memory:4194304,time:1000000 }
+    while s.live<w.regions {
+        if !regions.step(mut s,w,all) || s.failures>0 { return 1 }
+        for i in 0u64..s.count.to_u64() {
+            let c=s.commands[i]
+            if c.kind==regions.LOAD { let _=regions.arrive(mut s,c.index) }
+            if c.kind==regions.MODEL_LOAD { let _=regions.model_ready(mut s,c.index) }
+            if c.kind==regions.PLACE {
+                let r=w.rows[c.index.to_u64()]
+                let bytes=std.sys.Fs.read_regular_bounded_nofollow("$folder/${r.rx}_${r.rz}.pxs",regions.SCENE_BYTES) ?? return 1
+                let first=c.cell.to_u64()*regions.CELL_ITEMS
+                let _=regions.placed(mut s,w,c.index,regions.read_region(w,c.index.to_u64(),bytes.view_of(),mut items[first..first+regions.CELL_ITEMS]))
+            }
+        }
+    }
+    let scratch=Vec.filled(131072,0u32)
+    let out=Vec.filled(65536*regions.STRIDE,0.0f32)
+    let seen=0u64
+    for i in 0u64..24 {
+        let d=regions.survey(s,w,items.view_of(),i*150,3600,mut scratch.view_of_mut(),mut out.view_of_mut())
+        regions.mix(mut seen,(d%4294967296).to_u32())
+        regions.mix(mut seen,(d/4294967296).to_u32())
+    }
+    if (try std.sys.Stdio.write_out("${regions.rehearse(w,3600,3)} ${regions.rehearse(w,3600,40)} $seen\n")) is .Err(_) { return 1 }
+    0
+}
+
+pub fn world_main(args:Vec<str>) -> u8 needs { Desktop,WorldView,Pictures,std.tasks.Tasks,std.sys.Fs,std.sys.Stdio,std.sys.Clock } {
+    let .Some(o)=world_options(args) else { std.sys.Stdio.eprintln(WORLD_HELP); return 2 }
+    o.dir=std.path.resolve(o.dir) ?? { std.sys.Stdio.eprintln("There is no folder ${o.dir}."); return 1 }
+    let text=project_text(o.dir,"parallax.json",65536) ?? { std.sys.Stdio.eprintln("Cannot read ${o.dir}/parallax.json."); return 1 }
+    let project=parse_project(text) ?? { std.sys.Stdio.eprintln("${o.dir}/parallax.json is not a Parallax project."); return 1 }
+    let models=project_models(project)
+    let folder=world_folder(project.scene)
+    if o.rehearse || !o.save_changes.is_empty() { return world_rehearse("${o.dir}/$folder",o) }
+    if o.flight>0 {
+        // Five timing vectors use 40 bytes per frame. Refuse a huge request
+        // before creating a window, allocating samples or starting workers.
+        if o.stop==0 && o.flight*o.loops>3600 {
+            std.sys.Stdio.eprintln("Measure at most 3600 seconds in total. Reduce --loops or add --stop.")
+            return 2
+        }
+        let index=match world_index(o.dir,folder) { .Ok(w) => w, .Err(problem) => { std.sys.Stdio.eprintln(problem); return 1 } }
+        let seconds=regions.tour_seconds(index)
+        if o.flight<seconds.to_u64() {
+            std.sys.Stdio.eprintln("${regions.reason(regions.E_VELOCITY)} Use --flight $seconds or longer for this world.")
+            return 2
+        }
+    }
+    let live=o.capture.is_empty() && o.flight==0 && o.cycles==0 && o.walk==0
+    let star=[0.0f32,0.0,0.0,1.0]
+    let none:[f32]=[]
+    defer Desktop.close()
+    Desktop.look(1,o.smooth,0)
+    if Desktop.open(if live { 1i32 } else { 0i32 },o.quality,o.cap,o.width,o.height,star,none)<0 { return 1 }
+    if Desktop.world_init(surface.GRID,surface.grid_map().view_of())!=0 { return 1 }
+    // Loading everything needs a cell for every region. Streaming never does.
+    let h=match region_open(o.dir,folder,models,if o.all { 4096u32 } else { STREAM_CELLS },o.quality,o.sight,o.memory*1024) {
+        .Ok(host) => host
+        .Err(problem) => { std.sys.Stdio.eprintln(problem); return 1 }
+    }
+    let why=world_changes(mut h.stream,h.world,"${o.dir}/$folder",o)
+    if !why.is_empty() { std.sys.Stdio.eprintln(why); WorldView.close(); return 1 }
+    let reads=std.sync.Channel.new<RegionJob>(0)
+    let builds=std.sync.Channel.new<ModelJob>(0)
+    let parcels=std.sync.Channel.new<RegionParcel>(0)
+    let code=scope {
+        let reader=fork { region_reader(reads,parcels,o.slow) }
+        let modeler=fork { region_modeler(builds,parcels,o.slow) }
+        let aspect=o.width.to_f64()/o.height.to_f64()
+        let result=if live { world_visit(mut h,reads,builds,parcels,o) }
+            else if o.flight>0 { try { world_flight(mut h,reads,builds,parcels,o,aspect)? } catch { std.sys.IoError { .. } => 1u8 } }
+            else if o.walk>0 { try { world_walk(mut h,reads,builds,parcels,o,aspect)? } catch { std.sys.IoError { .. } => 1u8 } }
+            else if o.cycles>0 { try { world_cycles(mut h,reads,builds,parcels,o,aspect)? } catch { std.sys.IoError { .. } => 1u8 } }
+            else { world_picture(mut h,reads,builds,parcels,o,aspect) }
+        // A closed channel ends its worker.
+        std.sync.Channel.close(reads)
+        std.sync.Channel.close(builds)
+        std.tasks.Task.join_ok(move reader)
+        std.tasks.Task.join_ok(move modeler)
+        result
+    }
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move builds)
+    std.sync.Channel.release(move parcels)
+    code
+}

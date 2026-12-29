@@ -1,0 +1,187 @@
+namespace engine
+
+/// One finite-volume column from its minimum XZ corner up to its free
+/// surface. Water occupies a square footprint and [bed,level] in Y.
+@derive(Copy)
+pub struct FloatCell {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub width:f64 = 1.0
+    pub bed:f64 = 0.0
+    pub level:f64 = 1.0
+    pub current:[f64;2] = [0.0;2]
+    pub density:f64 = 1000.0
+    pub drag:f64 = 12.0
+}
+
+@derive(Copy)
+pub struct FloatFootprint {
+    pub min_x:f64
+    pub min_z:f64
+    pub max_x:f64
+    pub max_z:f64
+}
+
+priv fn float_bounds(b:BoxBody,f:BodyFrame) -> FloatFootprint {
+    let x=0.0f64
+    let z=0.0f64
+    for i in 0u64..3 {
+        x+=f.axes[i][0].abs()*f.half[i]
+        z+=f.axes[i][2].abs()*f.half[i]
+    }
+    FloatFootprint { min_x:b.center[0]-x,min_z:b.center[2]-z,max_x:b.center[0]+x,max_z:b.center[2]+z }
+}
+
+pub fn box_float_footprint(b:BoxBody) -> FloatFootprint fails { BodyError } {
+    body_check(b)?
+    float_bounds(b,body_frame(b))
+}
+
+priv fn column_check(c:FloatCell) fails { BodyError } {
+    if !(c.x.abs()<=8192.0 && c.z.abs()<=8192.0 && c.width>=0.125 && c.width<=64.0 &&
+       c.bed.abs()<=8192.0 && c.level.abs()<=8192.0 && c.level>=c.bed &&
+       c.density>=1.0 && c.density<=2000.0 && c.drag>=0.0 && c.drag<=120.0 &&
+       c.current[0]*c.current[0]+c.current[1]*c.current[1]<=144.000001) {
+        fail BodyError { why:"Use a 0.125–64 m column within ±8192 m, nonnegative depth, 1–2000 kg/m³, drag 0–120/s and speed ≤12 m/s." }
+    }
+}
+
+@derive(Copy)
+priv struct ClipBox {
+    centre:[f64;3]
+    half:[f64;3]
+    axes:[[f64;3];3]
+}
+
+@derive(Copy)
+priv struct ClipSum {
+    started:bool = false
+    origin:[f64;3] = [0.0;3]
+    six:f64 = 0.0
+    moment:[f64;3] = [0.0;3]
+}
+
+// Clip each oriented face of the source against all six target planes.
+// The resulting convex face has at most 4 + 6 vertices. The two passes
+// jointly include the cap faces. Assign coincident planes to the body
+// exactly once. Every vertex is relative to the body's centre.
+priv fn column_faces(a:ClipBox,b:ClipBox,cap:bool,mut sum:ClipSum) fails { BodyError } {
+    for i in 0u64..3 {
+        for sign in [-1.0f64,1.0] {
+            let n=scale3(a.axes[i],sign)
+            let mid=plus3(a.centre,n,a.half[i])
+            let u=scale3(a.axes[(i+1)%3],a.half[(i+1)%3]*sign)
+            let v=scale3(a.axes[(i+2)%3],a.half[(i+2)%3])
+            let face=[[0.0f64;3];12]
+            face[0]=sub3(sub3(mid,u),v)
+            face[1]=sub3(plus3(mid,u,1.0),v)
+            face[2]=plus3(plus3(mid,u,1.0),v,1.0)
+            face[3]=plus3(sub3(mid,u),v,1.0)
+            let count=4u64
+            for plane in 0u64..6 {
+                if count<3 { break }
+                let k=plane/2
+                let normal=scale3(b.axes[k],if plane%2==0 { -1.0f64 } else { 1.0f64 })
+                let rel=bd(sub3(mid,b.centre),normal)-b.half[k]
+                let parallel=bx(n,normal)
+                if bd(parallel,parallel)<1e-26 {
+                    if rel>1e-12 || (cap && rel.abs()<=1e-12 && bd(n,normal)>0.0) { count=0 }
+                    continue
+                }
+                let temp=[[0.0f64;3];12]
+                let total=0u64
+                let p=face[count-1]
+                let d=bd(sub3(p,b.centre),normal)-b.half[k]
+                for j in 0u64..count {
+                    let q=face[j]
+                    let h=bd(sub3(q,b.centre),normal)-b.half[k]
+                    // A convex face has at most ten true vertices. Fail
+                    // closed if nearly coincident edges become ambiguous.
+                    if total>10 { fail BodyError { why:"Unstable clipped water face. Move the box slightly from the cell boundary." } }
+                    if (d<0.0 && h>0.0) || (d>0.0 && h<0.0) {
+                        temp[total]=plus3(p,sub3(q,p),d/(d-h))
+                        total+=1
+                    }
+                    if h<=0.0 { temp[total]=q; total+=1 }
+                    p=q
+                    d=h
+                }
+                count=total
+                face=temp
+            }
+            if count<3 { continue }
+            if !sum.started { sum.origin=face[0]; sum.started=true }
+            let p=sub3(face[0],sum.origin)
+            for j in 2u64..count {
+                let q=sub3(face[j-1],sum.origin)
+                let r=sub3(face[j],sum.origin)
+                let six=bd(p,bx(q,r))
+                if six>0.0 {
+                    sum.six+=six
+                    sum.moment=plus3(sum.moment,plus3(plus3(p,q,1.0),r,1.0),six)
+                }
+            }
+        }
+    }
+}
+
+priv fn cell_part(b:BoxBody,f:BodyFrame,c:FloatCell) -> Immersion fails { BodyError } {
+    let x=c.x+c.width
+    let z=c.z+c.width
+    let rect=float_bounds(b,f)
+    if c.level<=c.bed || c.x>=rect.max_x || c.z>=rect.max_z || x<=rect.min_x || z<=rect.min_z {
+        return Immersion { centre:b.center }
+    }
+    if c.x<=rect.min_x && c.z<=rect.min_z && x>=rect.max_x && z>=rect.max_z {
+        return wet_layer(b,f,c.bed,c.level)
+    }
+    let solid=ClipBox { centre:[0.0;3],half:f.half,axes:f.axes }
+    let h=c.width*0.5
+    let centre=[c.x+h,(c.bed+c.level)*0.5,c.z+h]
+    let cell=ClipBox { centre:sub3(centre,b.center),half:[h,(c.level-c.bed)*0.5,h],
+                       axes:[[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]] }
+    let sum=ClipSum {}
+    column_faces(solid,cell,false,mut sum)?
+    column_faces(cell,solid,true,mut sum)?
+    let full=solid_volume(b)
+    if sum.six<=6e-14*full { return Immersion { centre:b.center } }
+    let local=plus3(sum.origin,sum.moment,0.25/sum.six)
+    let volume=std.num.min(full,sum.six/6.0)
+    Immersion { centre:plus3(b.center,local,1.0),displaced_m3:volume,fraction:volume/full }
+}
+
+pub fn box_cell_immersion(b:BoxBody,c:FloatCell) -> Immersion fails { BodyError } {
+    body_check(b)?
+    column_check(c)?
+    cell_part(b,body_frame(b),c)?
+}
+
+/// Per-cell lift and drag. Split finite cell inertia among the possible
+/// participants so bodies sharing a thin water film do not act against
+/// an infinite mass. The caller applies the opposite horizontal impulse
+/// to this column and accumulates each torque about the same box centre.
+pub fn box_cell_load(b:BoxBody,c:FloatCell,shares:u32) -> FloatLoad fails { BodyError } {
+    body_check(b)?
+    column_check(c)?
+    float_check(b,c.density)?
+    if shares==0 || shares>8 { fail BodyError { why:"Use 1–8 bodies sharing a water column." } }
+    let f=body_frame(b)
+    let wet=cell_part(b,f,c)?
+    let water=WaterPlane { level:c.level,density:c.density,drag:c.drag,current:c.current }
+    let load=water_load(b,water,f,wet)
+    let drag=load.drag_n
+    let square=bd(drag,drag)
+    if square>1e-30 {
+        let arm=sub3(wet.centre,b.center)
+        let torque=bx(arm,drag)
+        let inv=f.inv_mass+bd(torque,angular_delta(f,torque))/square
+        let mass=(c.level-c.bed)*c.width*c.width*c.density/shares.to_f64()
+        let extra=(drag[0]*drag[0]+drag[2]*drag[2])/(mass*square)
+        load.drag_n=scale3(drag,inv/(inv+extra))
+        let force=load.drag_n
+        force[1]+=load.lift_n
+        load.torque_nm=bx(arm,force)
+        load.applied=BoxLoad { id:b.id,force_n:force,torque_nm:load.torque_nm }
+    }
+    load
+}

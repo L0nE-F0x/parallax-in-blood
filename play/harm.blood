@@ -1,0 +1,253 @@
+namespace play
+
+// Points, damage, defeat and coming back.
+
+/// Add points. Within the combo window each gain multiplies the next, up to 9.
+priv fn award(mut s:State,points:i32) {
+    if points==0 { return }
+    let worth=points.to_i64()
+    if s.settings[25]>0 && points>0 {
+        s.streak=if s.tick<=s.streak_until { std.num.min(s.streak+1,9u32) } else { 1u32 }
+        s.streak_until=s.tick+s.settings[25].to_u32()
+        worth*=s.streak.to_i64()
+    }
+    s.score=std.num.clamp(s.score.to_i64()+worth,0,MOST.to_i64()).to_u32()
+}
+
+priv fn damageable(s:State,i:u64) -> bool {
+    let role=s.role[i]
+    s.full[i]>0 && (role==ENEMY || role==TURRET || role==SPAWNER || role==WALL)
+}
+
+/// The roles that rules can name for an event. check refuses the others.
+priv fn takes_part(event:i32,role:i32) -> bool {
+    match event {
+        2 => role==PICKUP || role==KEY || role==POWER || role==ALLY
+        3 => role==DOOR
+        4 => role==SWITCH
+        5 => role==ENEMY || role==TURRET || role==SPAWNER || role==WALL
+        6 => role==ZONE || role==GOAL || role==CHECKPOINT
+        _ => false
+    }
+}
+
+/// Does a rule about any subject count this role? Everything that can be named
+/// counts, except that breaking a wall is no defeat.
+pub fn counts_for_any(event:i32,role:i32) -> bool { takes_part(event,role) && role!=WALL }
+
+/// Every event about a thing passes here, so that rules about one and about any agree.
+priv fn happened(mut s:State,event:i32,i:u64) {
+    if counts_for_any(event,s.role[i]) {
+        match event {
+            2 => { s.gathered=bump(s.gathered) }
+            3 => { s.opened=bump(s.opened) }
+            4 => { s.pressed=bump(s.pressed) }
+            5 => { s.beaten=bump(s.beaten) }
+            _ => { s.entered=bump(s.entered) }
+        }
+    }
+    credit(mut s,i)
+}
+
+/// Rules may name a template to mean all of its copies.
+priv fn credit(mut s:State,i:u64) {
+    s.times[i]=bump(s.times[i])
+    let id=s.objects[i].source
+    if s.parent[i]==0 || id==s.objects[i].id { return }
+    for k in 0u64..s.base.to_u64() {
+        if s.objects[k].id==id {
+            s.times[k]=bump(s.times[k])
+            return
+        }
+    }
+}
+
+/// The player's attack hits something. (dx, dz) is the unit direction.
+priv fn strike(mut s:State,i:u64,damage:i32,dx:f64,dz:f64) {
+    if !present(s,i) || !damageable(s,i) { return }
+    s.life[i]=std.num.max(0,s.life[i]-damage)
+    s.flash[i]=s.tick+14
+    if s.motion[i]==CHASE || s.motion[i]==FOLLOW || s.motion[i]==FLEE {
+        s.aim_x[i]=dx*6.0
+        s.aim_z[i]=dz*6.0
+    }
+    if s.life[i]>0 {
+        emit_at(mut s,E_SPARK,i)
+        return
+    }
+    emit_at(mut s,E_DEFEAT,i)
+    mark(mut s,i,DYING,true)
+    s.timer[i]=s.tick+30
+    // A spawner's value is its count, not points.
+    if s.role[i]!=SPAWNER { award(mut s,s.value[i]) }
+    happened(mut s,5,i)
+    if s.role[i]==ENEMY && !has(s.flags[i],OPTIONAL) && !is(s.live[i],COUNTED) {
+        mark(mut s,i,COUNTED,true)
+        s.defeated=bump(s.defeated)
+    }
+    // Enemies this spawner still owed will never come.
+    if promises(s,i) && !is(s.live[i],COUNTED) {
+        mark(mut s,i,COUNTED,true)
+        let owed=std.num.max(0,s.value[i]-std.num.min(s.made[i],9999u32).to_i32()).to_u32()
+        s.enemies-=std.num.min(owed,s.enemies)
+    }
+}
+
+/// Something hurts the player. `cause` is the placement to blame.
+priv fn hurt(mut s:State,damage:i32,cause:u32,from_x:f64,from_z:f64,detail:HitDetail,mut log:HitLog) {
+    if !alive(s) || s.tick<s.safe_until || damage<=0 { return }
+    let me=s.player.to_u64()
+    if s.shield>0 {
+        // The shield takes one hit and is gone.
+        s.shield=0
+        s.safe_until=s.tick+60
+        emit_at(mut s,E_SPARK,me)
+        return
+    }
+    if s.settings[0]!=2 {
+        let dx=s.objects[me].x-from_x
+        let dz=if s.settings[0]==1 { 0.0 } else { s.objects[me].z-from_z }
+        let d=distance(dx,dz)
+        if d>0.001 {
+            s.vel_x=dx/d*7.0
+            s.vel_z=dz/d*7.0
+        }
+    }
+    s.dash_until=std.num.min(s.dash_until,s.tick)
+    wound(mut s,damage,cause,detail,mut log)
+}
+
+/// Lose health without asking whether the player is protected.
+priv fn wound(mut s:State,damage:i32,cause:u32,detail:HitDetail,mut log:HitLog) {
+    if !alive(s) { return }
+    let me=s.player.to_u64()
+    let taken=std.num.min(s.health,std.num.max(0,damage).to_u32())
+    s.health-=taken
+    s.hurt_total=std.num.min(s.hurt_total,MOST)+taken
+    s.last_hit_tick=s.tick
+    s.flash[me]=s.tick+30
+    s.safe_until=s.tick+s.settings[15].to_u32()
+    record_hit(mut log,s,detail,s.health+taken)
+    emit(mut s,E_HIT,cause,s.objects[me].x,s.objects[me].y,s.objects[me].z)
+    if s.health==0 { lose_life(mut s) }
+}
+
+priv fn lose_life(mut s:State) {
+    s.deaths=bump(s.deaths)
+    s.lives=if s.lives>0 { s.lives-1 } else { 0 }
+    s.vel_x=0.0
+    s.vel_y=0.0
+    s.vel_z=0.0
+    s.dash_until=std.num.min(s.dash_until,s.tick)
+    s.haste=0
+    s.shield=0
+    if s.lives==0 { finish(mut s,LOST) } else { s.down_until=s.tick+90 }
+}
+
+/// Falling off the world costs one health and returns to the checkpoint.
+priv fn fell(mut s:State,land:Land,kind:u32,mut log:HitLog) {
+    wound(mut s,1,0,HitDetail { kind },mut log)
+    if s.status!=PLAYING { return }
+    if s.down_until==0 { place_player(mut s,land) }
+}
+
+/// Where a player returns to checkpoint i. The slide control keeps to its line,
+/// so a checkpoint beside the line must not pull the player off it. The line
+/// is the current one, or the first one when a teleport led away since.
+priv fn return_z(s:State,i:u64) -> f64 {
+    let me=s.player.to_u64()
+    if s.settings[0]==1 {
+        for z in [s.objects[me].z,s.home_z[me]] {
+            if (s.objects[i].z-z).abs()<=s.reach[i]+s.reach[me]+SOLID_REACH { return z }
+        }
+    }
+    s.objects[i].z
+}
+
+priv fn place_player(mut s:State,land:Land) {
+    let me=s.player.to_u64()
+    let spot=me
+    for i in 0u64..s.base.to_u64() {
+        if s.checkpoint>0 && s.objects[i].id==s.checkpoint { spot=i }
+    }
+    // A checkpoint on the ground may be a thick model. Stand on its base.
+    s.objects[me].x=if spot==me { s.home_x[me] } else { s.objects[spot].x }
+    s.objects[me].y=if spot==me { s.home_y[me] } else { s.objects[spot].y }
+    s.objects[me].z=if spot==me { s.home_z[me] } else { return_z(s,spot) }
+    s.step_x[me]=0.0
+    s.step_y[me]=0.0
+    s.step_z[me]=0.0
+    s.vel_x=0.0
+    s.vel_y=0.0
+    s.vel_z=0.0
+    s.grounded=0
+    s.support=0
+    s.ledge_until=0
+    stand_clear(mut s,land)
+    s.safe_until=s.tick+std.num.max(s.settings[15],120).to_u32()
+    emit_at(mut s,E_RESPAWN,me)
+}
+
+/// Whoever is put inside a solid stands on top of it instead. Touching only
+/// its side is not enough: walking resolves that.
+priv fn stand_clear(mut s:State,land:Land) {
+    let me=s.player.to_u64()
+    let x=s.objects[me].x
+    let z=s.objects[me].z
+    let near=Solids {}
+    gather(s,mut near)
+    let fixed=blocks_in(land,x,z,x,z)
+    // A pile of blocks is climbed one by one, lowest first or not.
+    for _ in 0u64..near.count+fixed.len() {
+        let y=s.objects[me].y
+        let top=for n in 0u64..near.count {
+            let k=near.list[n].to_u64()
+            let low=s.objects[k].y
+            let inside=y<low+s.tall[k] && (if one_way(s,k) { y>=low } else { y+s.tall[me]>low })
+            if inside && way_out(block_of(s,k),x,z,0.0).2>0.05 { break low+s.tall[k] }
+        } else {
+            for b in fixed {
+                if y<b.y+b.tall && y+s.tall[me]>b.y && way_out(b,x,z,0.0).2>0.05 { break b.y+b.tall }
+            } else { y }
+        }
+        if top<=y { return }
+        s.objects[me].y=top
+    }
+}
+
+priv fn respawn(mut s:State,land:Land) {
+    s.down_until=0
+    s.health=s.settings[14].to_u32()
+    place_player(mut s,land)
+}
+
+/// Put an object back where it started, whole and in the game.
+priv fn restore(mut s:State,i:u64) {
+    s.objects[i].x=s.home_x[i]
+    s.objects[i].y=s.home_y[i]
+    s.objects[i].z=s.home_z[i]
+    s.objects[i].scale=s.size[i]
+    s.life[i]=s.full[i]
+    s.step_x[i]=0.0
+    s.step_y[i]=0.0
+    s.step_z[i]=0.0
+    mark(mut s,i,DYING,false)
+    mark(mut s,i,GONE,false)
+    mark(mut s,i,PRESENT,true)
+    arm(mut s,i)
+}
+
+priv fn revive(mut s:State) {
+    for i in 0u64..s.base.to_u64() {
+        if is(s.live[i],GONE) && s.tick>=s.timer[i] {
+            restore(mut s,i)
+            emit_at(mut s,E_SPAWN,i)
+        }
+    }
+}
+
+priv fn finish(mut s:State,status:u32) {
+    if s.status!=PLAYING { return }
+    s.status=status
+    emit_at(mut s,if status==WON { E_WIN } else { E_LOSE },s.player.to_u64())
+}

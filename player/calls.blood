@@ -1,0 +1,515 @@
+namespace player
+
+// The C names of the app, answered by host.Player. One player is open at a
+// time. Every call takes it, works and gives it back.
+priv fn ok(good:bool) -> i32 { if good { 0 } else { -1 } }
+
+priv fn told(r:Result<(),host.Failure>) -> i32 needs { std.sys.Stdio } {
+    match r {
+        .Ok(_) => 0,
+        .Err(f) => { std.sys.Stdio.eprintln("Parallax | ${f.why}"); -1 }
+    }
+}
+
+// Bytes for the app, which passes a buffer and reads the count.
+priv fn hand(text:str,mut buf:[u8]) -> i32 {
+    let n=text.len()
+    if n==0 || n>=buf.len() { return -1 }
+    for i in 0u64..n { buf[i]=text.byte(i) }
+    n.to_i32()
+}
+
+@export("px_entities")
+pub fn entities(pairs:[i32],materials:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.entities(pairs,materials))
+    } }
+}
+
+@export("px_play_stage")
+pub fn play_stage(values:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_stage(values))
+    } }
+}
+
+@export("px_reduced_motion")
+pub fn reduced_motion() -> i32 {
+    provide { std.Unsafe } { provide { host.Live } { if host.reduced_motion() { 1 } else { 0 } } }
+}
+
+@export("px_play_sparks")
+pub fn play_sparks(values:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_sparks(values))
+    } }
+}
+
+@export("px_play_lights")
+pub fn play_lights(rows:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_lights(rows))
+    } }
+}
+
+@export("px_play_spot")
+pub fn play_spot(values:[f32],slot:i32,bearer:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.set_spot(values,slot,bearer)
+    } }
+}
+
+@export("px_spot_draws")
+pub fn spot_draws() -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.spot_draws()
+    } }
+}
+
+@export("px_play_hud")
+pub fn play_hud(info:[i32],text:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_hud(info,text))
+    } }
+}
+
+@export("px_play_pad")
+pub fn play_pad(mut axes:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.pad(mut axes)
+    } }
+}
+
+@export("px_play_look")
+pub fn play_look(mut out:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.look_around(mut out)
+    } }
+}
+
+@export("px_play_capture")
+pub fn play_capture(on:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        if p.capture(on!=0) { 1 } else { 0 }
+    } }
+}
+
+@export("px_heights")
+pub fn heights(metres:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.heights(metres))
+    } }
+}
+
+@export("px_tints")
+pub fn tints(rgb:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.tints(rgb))
+    } }
+}
+
+@export("px_actors")
+pub fn actors(values:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.actors(values))
+    } }
+}
+
+@export("px_look")
+pub fn look(enabled:i32,_aa:i32,_mist:i32) {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.set_look(enabled==1)
+    } }
+}
+
+@export("px_begin_assets")
+pub fn begin_assets(complete:i32) {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.begin_models(complete!=0)
+    } }
+}
+
+@export("px_finish_assets")
+pub fn finish_assets(commit:i32) {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.finish_models(commit!=0)
+    } }
+}
+
+@export("px_open")
+pub fn open(mode:i32,quality:i32,cap:i32,width:i32,height:i32,_stars:[f32],_links:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        told(try p.start(mode,quality,cap,width,height))
+    } }
+}
+
+@export("px_input")
+pub fn input(mut motion:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.input(mut motion)
+    } }
+}
+
+@export("px_world_init")
+pub fn world_init(id:i32,heights:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        told(try p.world(id,heights))
+    } }
+}
+
+@export("px_prop")
+pub fn prop(slot:i32,radius:f32,v:[f32],indices:[u32],albedo:[u8],normal:[u8],orm:[u8],emissive:[u8],factors:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.model(slot,radius,v,indices,albedo,normal,orm,emissive,factors))
+    } }
+}
+
+@export("px_skin")
+pub fn skin(slot:i32,joints:i32,_shown:i32,bind:[f32],binding:[u8],frames:[f32],takes:[i32],strides:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.skin(slot,joints,bind,binding,frames,takes,strides))
+    } }
+}
+
+@export("px_prop_part")
+pub fn prop_part(slot:i32,index:i32,first:i32,count:i32,albedo:[u8],normal:[u8],orm:[u8],emissive:[u8],factors:[f32],same:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.part(slot,index,first,count,albedo,normal,orm,emissive,factors,same))
+    } }
+}
+
+@export("px_preview")
+pub fn preview(tick:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.preview(tick))
+    } }
+}
+
+@export("px_cube")
+pub fn cube(v:[f32],indices:[u32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.cube(v,indices))
+    } }
+}
+
+@export("px_aspect")
+pub fn aspect() -> f64 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.aspect()
+    } }
+}
+
+@export("px_draw")
+pub fn draw(data:[f32],_ships:[f32],extra:[f32],_tiles:[i32],motion:[f32],config:[i32],_status:[i32],lights:[f32],time:f32,_front:f32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        told(try p.draw(data,extra,motion,config,lights,time))
+    } }
+}
+
+@export("px_gpu_time_ns")
+pub fn gpu_time_ns() -> u64 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.gpu_ns
+    } }
+}
+
+@export("px_save")
+pub fn save(path:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.save(path))
+    } }
+}
+
+@export("px_read")
+pub fn read(mut frame:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.read(mut frame))
+    } }
+}
+
+@export("px_close")
+pub fn close() {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.close()
+    } }
+}
+
+@export("px_root")
+pub fn root(mut buf:[u8]) -> i32 { provide { std.Unsafe } { provide { host.Live } { hand(host.base_path(),mut buf) } } }
+
+@export("px_save_dir")
+pub fn save_dir(mut buf:[u8]) -> i32 { provide { std.Unsafe } { provide { host.Live } { hand(host.save_folder(false),mut buf) } } }
+
+@export("px_play_dir")
+pub fn play_dir(mut buf:[u8]) -> i32 { provide { std.Unsafe } { provide { host.Live } { hand(host.save_folder(true),mut buf) } } }
+
+@export("px_project_lock")
+pub fn project_lock(root:[u8]) -> i32 { provide { std.os.Libc,host.Folder } { host.lock_folder(root) } }
+
+@export("px_project_unlock")
+pub fn project_unlock(fd:i32) { provide { std.os.Libc,host.Folder } { host.unlock_folder(fd) } }
+
+@export("px_message")
+pub fn message(text:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } { std.sys.Stdio.eprintln("Parallax | ${std.text.from_utf8_lossy(text)}") } }
+    0
+}
+
+@export("px_studio")
+pub fn studio(_kind:i32,_title:[u8],_root:[u8],_a:[u8],_b:[u8],_world:i32,_interactive:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } { std.sys.Stdio.eprintln("Parallax | This player has no Studio. Use the full build to edit a project.") } }
+    -1
+}
+
+// Weather, history and editor names have no meaning in a game on the grid.
+@export("px_cut")
+pub fn cut() {}
+
+@export("px_weather")
+pub fn weather(_amount:f32,_safe:i32,_village:i32,_street:[f32]) {}
+
+@export("px_label_asset")
+pub fn label_asset(_index:i32,_path:[u8]) -> i32 { 0 }
+
+@export("px_telemetry")
+pub fn telemetry(_stats:[i32]) {}
+
+// Large worlds.
+@export("px_region_open")
+pub fn region_open(quality:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.open_land(quality))
+    } }
+}
+
+@export("px_region_ground")
+pub fn region_ground(pixels:[u8],side:i32,place:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_map(pixels,side,place))
+    } }
+}
+
+@export("px_region_mesh")
+pub fn region_mesh(slot:i32,lod:i32,vertices:[f32],indices:[u32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_mesh(slot,lod,vertices,indices))
+    } }
+}
+
+@export("px_region_texture")
+pub fn region_texture(slot:i32,which:i32,width:i32,height:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_texture(slot,which,width,height))
+    } }
+}
+
+@export("px_region_rows")
+pub fn region_rows(slot:i32,which:i32,first:i32,rows:i32,pixels:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_rows(slot,which,first,rows,pixels))
+    } }
+}
+
+@export("px_region_ready")
+pub fn region_ready(slot:i32,factors:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_ready(slot,factors))
+    } }
+}
+
+@export("px_region_drop")
+pub fn region_drop(slot:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_drop(slot))
+    } }
+}
+
+@export("px_region_frame")
+pub fn region_frame(shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_frame(shown,runs,cast,cast_runs,lights))
+    } }
+}
+
+@export("px_region_stats")
+pub fn region_stats(mut out:[u32]) {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        let v=p.land_stats()
+        if out.len()==3 { for i in 0u64..3 { out[i]=v[i] } }
+    } }
+}
+
+@export("px_region_close")
+pub fn region_close() {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.close_land()
+    } }
+}
+
+// Runs on a worker, so it must not take the player.
+@export("px_region_decode")
+pub fn region_decode(data:[u8],shrink:i32,mut out:[u8],mut size:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } { ok(host.land_decode(data,shrink,mut out,mut size)) } }
+}
+
+// Studio dresses the scene that is being edited. Here only the empty call comes.
+@export("px_play_scene")
+pub fn play_scene(values:[f32]) -> i32 { ok(values.is_empty()) }
+
+// Islands, space and the editor's panels stay with the full build.
+@export("px_game_hud")
+pub fn game_hud(_title:[u8],_info:[i32],_target:[f32]) -> i32 { -1 }
+
+@export("px_sheet")
+pub fn sheet(_head:[i32],_rows:[i32],_text:[u8]) -> i32 { -1 }
+
+@export("px_sheet_text")
+pub fn sheet_text(mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_scene_node")
+pub fn scene_node(_index:i32,_active:i32,_name:[u8],_group:[u8]) -> i32 { -1 }
+
+@export("px_node_input")
+pub fn node_input(mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_approve_build")
+pub fn approve_build(_current:i32) {}
+
+@export("px_invite_page")
+pub fn invite_page(_state:i32,_lines:[u8]) -> i32 { 0 }
+@export("px_change_page")
+pub fn change_page(_meta:[i32],_lines:[u8]) -> i32 { 0 }
+@export("px_review_page")
+pub fn review_page(_meta:[i32],_lines:[u8]) -> i32 { -1 }
+@export("px_follow")
+pub fn follow(_status:i32) -> i32 { 0 }
+@export("px_changed")
+pub fn changed(_value:i32) {}
+
+@export("px_browser_info")
+pub fn browser_info(_mode:[u8],_role:[u8],_issue:[u8],_format:i32,_backend:i32) {}
+
+@export("px_panel")
+pub fn panel(_mode:i32,_dirty:i32,_undo:i32,_redo:i32,_slot:i32) {}
+
+@export("px_site")
+pub fn site(_values:[i32],_outline:[f32]) -> i32 { -1 }
+
+// The list of levels and its questions belong to Studio. Only the empty list comes here.
+@export("px_levels")
+pub fn levels(count:i32,_at:i32,_names:[u8]) -> i32 { if count==0 { 0 } else { -1 } }
+@export("px_ask")
+pub fn ask(_answers:i32,_main:i32,_text:[u8]) -> i32 { -1 }
+@export("px_here")
+pub fn here(_kind:i32,_copied:i32) {}
+@export("px_sound_file")
+pub fn sound_file(_kind:i32,_id:i32) -> i32 { -1 }
+@export("px_studio_click")
+pub fn studio_click(_action:i32) -> i32 { -1 }
+
+@export("px_chosen")
+pub fn chosen(mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_adopt")
+pub fn adopt(_source:[u8],_target:[u8],_character:[u8],mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_mesh")
+pub fn mesh(_index:i32,_vertices:[f32],_indices:[u32]) -> i32 { -1 }
+
+@export("px_band")
+pub fn band(_id:i32,_first:i32,_rows:[f32]) -> i32 { -1 }
+
+@export("px_publish")
+pub fn publish(_id:i32) -> i32 { -1 }
+
+@export("px_horizons")
+pub fn horizons(_samples:[f32]) -> i32 { -1 }
+
+@export("px_prepare_neighbor")
+pub fn prepare_neighbor(_id:i32) -> i32 { -1 }
+
+@export("px_exchange")
+pub fn exchange(_old:i32,_id:i32) -> i32 { -1 }
+
+@export("px_trail_map")
+pub fn trail_map(_heights:[f32],_route:[f32]) -> i32 { -1 }

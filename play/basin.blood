@@ -1,0 +1,155 @@
+namespace play
+
+// One closed shallow-water field, entirely separate from a game's State.
+// Local metres, Y up, +X columns and +Z rows from the minimum corner.
+// Callers own a bounded opaque value. No heap allocation in a tick or query.
+pub const BASIN_SIDE:u32 = 64
+pub const BASIN_DRY:f64 = 0.00001
+pub const BASIN_SPEED:f64 = 12.0
+priv const GRAVITY_WATER:f64 = 9.81
+priv const BANK:u32 = 1
+priv const GATE_X:u32 = 2
+priv const GATE_Z:u32 = 4
+
+@repr(C) @derive(Copy)
+priv struct Column {
+    bed:f64 = 0.0
+    h:f64 = 0.0
+    vx:f64 = 0.0
+    vz:f64 = 0.0
+    flags:u32 = 0
+}
+
+@repr(C)
+pub struct Basin {
+    nx:u32 = 0
+    nz:u32 = 0
+    spacing:f64 = 0.0
+    tick:u32 = 0
+    substeps:u32 = 0
+    clamped:u32 = 0
+    reference:f64 = 0.0
+    cells:[Column;4096] = [Column {};4096]
+}
+
+priv fn basin_shape(nx:u32,nz:u32,spacing:f64) -> bool {
+    nx>=1 && nx<=BASIN_SIDE && nz>=1 && nz<=BASIN_SIDE && spacing>=0.5 && spacing<=8.0
+}
+
+/// Initialise a caller-owned value. A rejected shape leaves it alone.
+pub fn basin_init(mut b:Basin,nx:u32,nz:u32,spacing:f64) -> bool {
+    if !basin_shape(nx,nz,spacing) { return false }
+    b.nx=nx
+    b.nz=nz
+    b.spacing=spacing
+    b.tick=0
+    b.substeps=0
+    b.clamped=0
+    b.reference=0.0
+    for i in 0u64..nx.to_u64()*nz.to_u64() { b.cells[i]=Column {} }
+    true
+}
+
+pub fn basin_new(nx:u32,nz:u32,spacing:f64) -> Option<Basin> {
+    if !basin_shape(nx,nz,spacing) { return .None }
+    .Some(Basin { nx,nz,spacing })
+}
+
+priv fn basin_at(b:Basin,x:u32,z:u32) -> Option<u64> {
+    if x>=b.nx || z>=b.nz || !basin_shape(b.nx,b.nz,b.spacing) { return .None }
+    .Some(z.to_u64()*b.nx.to_u64()+x.to_u64())
+}
+
+/// Author a column before the first tick. A static wall is dry. A high bed
+/// instead of a wall forms a bank that can be overtopped.
+pub fn basin_cell(mut b:Basin,x:u32,z:u32,bed:f64,depth:f64,wall:bool) -> bool {
+    let i=basin_at(b,x,z) ?? return false
+    if b.tick!=0 || !(bed>= -128.0 && bed<=128.0 && depth>=0.0 && depth<=8.0) || (wall && depth!=0.0) { return false }
+    let edges=b.cells[i].flags&(GATE_X|GATE_Z)
+    b.cells[i]=Column { bed,h:depth,flags:if wall { edges|BANK } else { edges } }
+    true
+}
+
+/// Toggle one internal face. Gates can close on wet cells without removing
+/// water. The positive X or Z face belongs to the cell with the lower index.
+pub fn basin_gate(mut b:Basin,x:u32,z:u32,along_x:bool,closed:bool) -> bool {
+    let i=basin_at(b,x,z) ?? return false
+    if (along_x && x+1>=b.nx) || (!along_x && z+1>=b.nz) { return false }
+    let j=i+(if along_x { 1u64 } else { b.nx.to_u64() })
+    if (b.cells[i].flags|b.cells[j].flags)&BANK!=0 { return false }
+    let flag=if along_x { GATE_X } else { GATE_Z }
+    if closed { b.cells[i].flags|=flag }
+    else { b.cells[i].flags=b.cells[i].flags&(7-flag) }
+    true
+}
+
+/// Add a horizontal velocity in m/s. Reject invalid or oversized impulses
+/// atomically. Two legal impulses may still exceed the final speed limit.
+pub fn basin_impulse(mut b:Basin,x:u32,z:u32,vx:f64,vz:f64) -> bool {
+    let i=basin_at(b,x,z) ?? return false
+    let c=b.cells[i]
+    if c.h<=BASIN_DRY || c.flags&BANK!=0 || !vx.is_finite() || !vz.is_finite() ||
+       vx.abs()>BASIN_SPEED || vz.abs()>BASIN_SPEED || vx*vx+vz*vz>BASIN_SPEED*BASIN_SPEED { return false }
+    let u=c.vx+vx
+    let v=c.vz+vz
+    if u*u+v*v>BASIN_SPEED*BASIN_SPEED { return false }
+    b.cells[i].vx=u
+    b.cells[i].vz=v
+    true
+}
+
+pub struct BasinStats {
+    pub nx:u32 = 0
+    pub nz:u32 = 0
+    pub spacing:f64 = 0.0
+    pub tick:u32 = 0
+    pub wet:u32 = 0
+    pub volume:f64 = 0.0
+    pub error:f64 = 0.0
+    pub max_depth:f64 = 0.0
+    pub max_speed:f64 = 0.0
+    pub substeps:u32 = 0
+    pub clamped:u32 = 0
+    pub bytes:u64 = 0
+}
+
+/// Signed volume error in cubic metres relative to the first tick's input.
+/// substeps and clamped refer to the last tick. bytes is resident state.
+pub fn basin_stats(b:Basin) -> BasinStats {
+    if !basin_shape(b.nx,b.nz,b.spacing) { return BasinStats {} }
+    let s=BasinStats { nx:b.nx,nz:b.nz,spacing:b.spacing,tick:b.tick,substeps:b.substeps,
+                       clamped:b.clamped,bytes:std.mem.size_of<Basin>() }
+    let rest=0.0
+    for i in 0u64..b.nx.to_u64()*b.nz.to_u64() {
+        let c=b.cells[i]
+        if !water_valid(c) { return BasinStats {} }
+        // Compensated summation keeps the measurement sensitive to small films.
+        let add=c.h-rest
+        let total=s.volume+add
+        rest=(total-s.volume)-add
+        s.volume=total
+        if c.h>BASIN_DRY { s.wet+=1 }
+        s.max_depth=std.num.max(s.max_depth,c.h)
+        s.max_speed=std.num.max(s.max_speed,c.vx*c.vx+c.vz*c.vz)
+    }
+    s.max_speed=s.max_speed.sqrt()
+    s.volume*=b.spacing*b.spacing
+    if b.tick>0 { s.error=s.volume-b.reference }
+    s
+}
+
+/// Snapshot [surface height, depth, velocity X, velocity Z], X fastest.
+/// A wrong length never writes a prefix. Walls and dry columns have zero flow.
+pub fn basin_grid(b:Basin,mut out:[f32]) -> bool {
+    if !basin_shape(b.nx,b.nz,b.spacing) { return false }
+    let n=b.nx.to_u64()*b.nz.to_u64()
+    if out.len()!=n*4 { return false }
+    for i in 0u64..n {
+        let c=b.cells[i]
+        out[4*i]=(c.bed+c.h).to_f32()
+        out[4*i+1]=c.h.to_f32()
+        out[4*i+2]=c.vx.to_f32()
+        out[4*i+3]=c.vz.to_f32()
+    }
+    true
+}

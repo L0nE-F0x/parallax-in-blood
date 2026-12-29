@@ -1,0 +1,192 @@
+namespace play
+
+test "start, respawn, checkpoint and teleport stand on top of a solid" {
+    // A block 2 m high and 2 m wide exactly where the player starts.
+    let d=world_of(0)
+    d.settings[14]=1
+    d.settings[16]=9
+    let block=add(mut d,WALL,0,0,0,2)
+    let far=add(mut d,PLATFORM,8,0,0,1)
+    let flag=add(mut d,CHECKPOINT,8,0,2,1)
+    let above=add(mut d,WALL,8,0,0,1)
+    put(mut d,above,13,10)
+    let s=begin(d)
+    assert s.objects[0].y==2.0 && s.objects[0].x==0.0
+    let _=hold(mut s,60,0,0,0)
+    assert s.objects[0].x==0.0 && s.objects[0].y==2.0 && s.support==2 && s.health==1
+    // Back at the start after losing a life, then at a checkpoint under two blocks.
+    let log=HitLog {}
+    wound(mut s,9,0,HitDetail {},mut log)
+    let _=hold(mut s,100,0,0,0)
+    assert s.objects[0].y==2.0 && s.objects[0].x==0.0 && s.lives==8
+    s.checkpoint=flag.to_u32()
+    wound(mut s,9,0,HitDetail {},mut log)
+    let _=hold(mut s,100,0,0,0)
+    assert s.objects[0].x==8.0 && s.objects[0].y==2.0 && s.lives==7
+    let t=world_of(0)
+    let there=add(mut t,SCENERY,5,5,0,1)
+    let _=add(mut t,WALL,5,5,0,3)
+    t.rules.push([9,0,1,13,there,0,0])
+    let u=begin(t)
+    let _=hold(mut u,40,0,0,0)
+    assert u.objects[0].x==5.0 && u.objects[0].z==5.0 && u.objects[0].y==3.0
+    let _=block+far
+}
+
+test "the slide control never leaves its line" {
+    let d=world_of(0)
+    d.settings[0]=1
+    // Blocks beside the line, turned, round and moving across it.
+    let turned=add(mut d,WALL,4,0,0,1)
+    d.items[1].yaw=30
+    let s=begin(d)
+    let _=hold(mut s,200,100,0,0)
+    assert s.objects[0].z==0.0 && s.objects[0].x>2.0 && s.objects[0].x<3.6
+    assert way_out(block_of(s,1),s.objects[0].x,0.0,s.reach[0]).2<0.02
+    put(mut d,turned,2,PATROL)
+    put(mut d,turned,5,30)
+    put(mut d,turned,6,30)
+    let _=add(mut d,WALL,-3,1,0,2)
+    let m=begin(d)
+    for t in 0i32..1500 {
+        let _=hold(mut m,1,if t%600<300 { 100 } else { -100 },if t%7==0 { 100 } else { 0 },0)
+        assert m.objects[0].z==0.0
+    }
+}
+
+test "an idle stick aims at the nearest target that is not behind a solid" {
+    let d=world_of(0)
+    d.settings[8]=BY_SHOT
+    let bolt=add(mut d,SHOT,15,15,3,1)
+    put(mut d,bolt,11,TEMPLATE)
+    put(mut d,bolt,12,30)
+    d.settings[9]=bolt
+    let hidden=add(mut d,ENEMY,-3,0,1,1)
+    let _=add(mut d,WALL,-1,0,0,1)
+    let near_one=add(mut d,ENEMY,4,3,1,1)
+    let far_one=add(mut d,ENEMY,-5,9,1,1)
+    let s=begin(d)
+    let events=hold(mut s,60,0,0,ACTION)
+    assert first_id(events,E_DEFEAT)==near_one.to_i64() && s.objects[0].x==0.0 && s.objects[0].z==0.0
+    let more=hold(mut s,90,0,0,ACTION)
+    assert first_id(more,E_DEFEAT)==far_one.to_i64()
+    // Only the one behind the wall is left: shots go where the player looks.
+    let looking=(s.face_x,s.face_z)
+    assert count_of(hold(mut s,120,0,0,ACTION),E_DEFEAT)==0 && s.face_x==looking.0 && s.face_z==looking.1
+    let _=hidden
+    // A moving stick aims ahead only: walking away from all of them hits none.
+    let u=begin(d)
+    let _=hold(mut u,1,0,-100,0)
+    assert count_of(hold(mut u,40,0,-100,ACTION),E_DEFEAT)==0 && u.face_z== -1.0
+    // Equal distances: the lowest ID, wherever it stands in the scene.
+    let tie=world_of(0)
+    tie.settings[8]=BY_MELEE
+    let left_one=add(mut tie,ENEMY,-2,0,1,2)
+    let right_one=add(mut tie,ENEMY,2,0,1,2)
+    let v=begin(tie)
+    let first=hold(mut v,10,0,0,ACTION)
+    assert first_id(first,E_DEFEAT)==left_one.to_i64() && right_one>left_one
+}
+
+/// Shots on, one enemy, the stick held along -Z. How many ticks until it falls?
+priv fn ticks_to_hit(x:i32,z:i32,control:i32,covered:bool) -> i32 {
+    let d=world_of(0)
+    d.settings[0]=control
+    d.settings[8]=BY_SHOT
+    d.settings[1]=5
+    let bolt=add(mut d,SHOT,15,15,3,1)
+    put(mut d,bolt,11,TEMPLATE)
+    put(mut d,bolt,12,30)
+    d.settings[9]=bolt
+    let _=add(mut d,ENEMY,x,z,1,1)
+    if covered { let _=add(mut d,WALL,x/2,z/2,0,1) }
+    let s=begin(d)
+    for t in 0i32..100 {
+        if count_of(hold(mut s,1,0,-100,ACTION),E_DEFEAT)>0 { return t }
+    }
+    -1
+}
+
+test "a moving stick aims at targets within 60 degrees ahead" {
+    // 56 degrees to the side is hit, 63 is not, on either side.
+    assert ticks_to_hit(6,-4,0,false)>0 && ticks_to_hit(-6,-4,0,false)>0
+    assert ticks_to_hit(6,-3,0,false)== -1 && ticks_to_hit(-6,-3,0,false)== -1 && ticks_to_hit(0,6,0,false)== -1
+    // Not behind a solid, and a runner keeps shooting straight.
+    assert ticks_to_hit(6,-4,0,true)== -1 && ticks_to_hit(6,-4,2,false)== -1
+    // Two ahead: the nearer one first, though the other is straight in front.
+    let two=world_of(0)
+    two.settings[8]=BY_SHOT
+    two.settings[1]=5
+    let dart=add(mut two,SHOT,15,15,3,1)
+    put(mut two,dart,11,TEMPLATE)
+    put(mut two,dart,12,30)
+    two.settings[9]=dart
+    let _=add(mut two,ENEMY,0,-6,1,1)
+    let side=add(mut two,ENEMY,3,-3,1,1)
+    let s=begin(two)
+    assert first_id(hold(mut s,60,0,-100,ACTION),E_DEFEAT)==side.to_i64()
+    // A dash goes where the stick pointed, whatever is shot at on the way.
+    let far=world_of(0)
+    far.settings[8]=BY_SHOT
+    let bolt=add(mut far,SHOT,15,15,3,1)
+    put(mut far,bolt,11,TEMPLATE)
+    far.settings[9]=bolt
+    let target=add(mut far,ENEMY,5,-5,1,1)
+    put(mut far,target,10,99)
+    let m=begin(far)
+    let _=hold(mut m,20,0,-100,DASH|ACTION)
+    assert m.objects[0].x==0.0 && m.objects[0].z< -1.0
+}
+
+test "ground that hurts costs health and returns, platforms are safe" {
+    let d=world_of(0)
+    d.settings[41]=1
+    d.settings[14]=2
+    let base=add(mut d,PLATFORM,0,0,2,1)
+    let s=begin(d)
+    assert s.objects[0].y==1.0 && s.no_ground==2
+    let calm=hold(mut s,60,0,0,0)
+    assert count_of(calm,E_HIT)==0 && s.health==2
+    let events=hold(mut s,90,100,0,0)
+    assert first_id(events,E_HIT)==0 && count_of(events,E_RESPAWN)==1 && s.health==1
+    let last=hold(mut s,400,100,0,0)
+    assert s.status==LOST && count_of(last,E_LOSE)==1
+    // Without the setting the same walk is safe.
+    d.settings[41]=0
+    let dry=begin(d)
+    assert count_of(hold(mut dry,120,100,0,0),E_HIT)==0
+    let _=base
+}
+
+priv fn placed_codes(d:Doc) -> Vec<str> { ["${i.code} ${i.id}" for i in check_placed(d,BOXES)] }
+
+test "check finds things sealed in solids and starts without footing" {
+    let d=world_of(WIN_COLLECT|WIN_GOAL)
+    let gem=add(mut d,PICKUP,6,0,3,1)
+    let _=add(mut d,GOAL,0,-6,0,1)
+    let _=add(mut d,WALL,6,0,0,4)
+    assert placed_codes(d)==["inside_solid $gem"]
+    // Sticking out of a thinner wall, on top of it, or behind a breakable one is fine.
+    d.items[3].height=1
+    assert placed_codes(d).is_empty()
+    d.items[3].height=4
+    put(mut d,gem,13,40)
+    assert placed_codes(d).is_empty()
+    put(mut d,gem,13,0)
+    put(mut d,4,10,2)
+    d.settings[8]=BY_MELEE
+    assert placed_codes(d).is_empty()
+
+    let sea=world_of(0)
+    sea.settings[41]=1
+    assert placed_codes(sea)==["no_footing 1"]
+    let _=add(mut sea,PLATFORM,0,0,2,1)
+    let flag=add(mut sea,CHECKPOINT,9,9,2,1)
+    assert placed_codes(sea)==["no_footing $flag"]
+    let _=add(mut sea,PLATFORM,9,9,2,1)
+    assert placed_codes(sea).is_empty()
+    sea.settings[41]=0
+    sea.settings[33]=5
+    sea.items[1].x=5
+    assert placed_codes(sea)==["no_footing 1"]
+}

@@ -1,0 +1,243 @@
+namespace play
+
+// Rule-authored visuals are not gameplay events. Never consume a slot in the
+// audio/damage queue, write a position back, or advance the game's RNG.
+pub const PARTICLE_BURST:i32 = 34
+pub const BURST_PRESETS:[str;9] = ["sparks","sparks_small","sparks_large","dust","dust_small","dust_large","water_splash","water_splash_small","water_splash_large"]
+pub const BURST_LAYERS:u64 = 3
+pub const BURST_ROWS:u64 = 72
+pub const BURST_WIDTH:u64 = 10
+
+@repr(C) @derive(Copy)
+pub struct Emission {
+    pub rule:u32 = 0
+    pub tick:u32 = 0
+    pub preset:i32 = 0
+    pub object:u32 = 0
+    pub seed:u32 = 1
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+}
+
+/// Visual history is reset on load. The counts of fired rules come from
+/// State, so restoring a checkpoint cannot play an earlier burst again.
+@repr(C)
+pub struct BurstTrack {
+    seen:[u32;64] = [0;64]
+    pub layers:[Emission;3] = [Emission {};3]
+    pub active:u32 = 0
+    pub added:u32 = 0
+    pub dropped:u32 = 0
+    pub rejected:u32 = 0
+    pub tick:u32 = 0
+}
+
+priv fn lifetime(choice:i32) -> u32 {
+    match choice/3 { 0 => 56, 1 => 88, _ => 70 }
+}
+
+/// Call once after each successful tick. Rule order resolves simultaneous
+/// requests. Multiple firings of one rule in the same tick coalesce.
+pub fn burst_tick(mut t:BurstTrack,s:State,reset:bool) {
+    if reset || t.tick>s.tick {
+        t=BurstTrack { seen:s.seen,tick:s.tick }
+        return
+    }
+    if t.tick==s.tick { return }
+    t.tick=s.tick
+    t.added=0
+    t.dropped=0
+    let used=0u64
+    for i in 0u64..std.num.min(t.active.to_u64(),BURST_LAYERS) {
+        let e=t.layers[i]
+        if e.tick<=s.tick && s.tick-e.tick<lifetime(e.preset) {
+            t.layers[used]=e
+            used+=1
+        }
+    }
+    for i in 0u64..std.num.min(s.rule_count.to_u64(),64u64) {
+        if rule(s,i,3)!=PARTICLE_BURST || s.seen[i]==t.seen[i] { continue }
+        t.seen[i]=s.seen[i]
+        let target=rule(s,i,4)
+        let value=rule(s,i,5)
+        let index=if target>0 { (target-1).to_u64() } else { s.player.to_u64() }
+        if used==BURST_LAYERS || index>=s.base.to_u64() || index>=128 || target<0 || !within(value,0,8) {
+            t.dropped+=1
+            continue
+        }
+        let obj=s.objects[index]
+        let seed=s.seed^s.tick^(i.to_u32()<<16)^obj.id^0x39d802b7u32
+        t.layers[used]=Emission { rule:i.to_u32(),tick:s.tick,preset:value,object:obj.id,
+            seed:if seed==0 { 1u32 } else { seed },x:obj.x,y:obj.y,z:obj.z }
+        used+=1
+        t.added+=1
+    }
+    t.active=used.to_u32()
+    t.rejected=std.num.min(t.rejected,4294967295u32-t.dropped)+t.dropped
+}
+
+/// A presentation-only snapshot, read after the last catch-up tick. Every
+/// admitted layer lasts longer than the host's maximum 30-tick catch-up.
+/// Doubles keep both u32 seeds and exact world positions across the Wasm ABI.
+/// Header: tick, active, added and dropped this tick, dropped since reset.
+/// Then three rows: rule index, birth tick, preset, object ID, seed, XYZ, life.
+pub fn burst_sources(t:BurstTrack,mut out:[f64]) -> bool {
+    let n=t.active.to_u64()
+    if out.len()!=32 || n>BURST_LAYERS || t.added>t.active || t.dropped>t.rejected { return false }
+    for i in 0u64..n {
+        let e=t.layers[i]
+        if e.rule>=64 || !within(e.preset,0,8) || e.object==0 || e.seed==0 ||
+           e.tick>t.tick || t.tick-e.tick>=lifetime(e.preset) ||
+           !e.x.is_finite() || !e.y.is_finite() || !e.z.is_finite() { return false }
+    }
+    out[0]=t.tick.to_f64()
+    out[1]=t.active.to_f64()
+    out[2]=t.added.to_f64()
+    out[3]=t.dropped.to_f64()
+    out[4]=t.rejected.to_f64()
+    for i in 0u64..n {
+        let e=t.layers[i]
+        let j=5+9*i
+        out[j]=e.rule.to_f64()
+        out[j+1]=e.tick.to_f64()
+        out[j+2]=e.preset.to_f64()
+        out[j+3]=e.object.to_f64()
+        out[j+4]=e.seed.to_f64()
+        out[j+5]=e.x
+        out[j+6]=e.y
+        out[j+7]=e.z
+        out[j+8]=lifetime(e.preset).to_f64()
+    }
+    for i in 5+9*n..32u64 { out[i]=0.0 }
+    true
+}
+
+// Each row contains a world centre, radius in metres, linear RGB, opacity,
+// form (0 tapered spark, 1 dust, 2 droplet, 3 ground ring) and orientation.
+priv fn particle(mut out:[f32],i:u64,x:f64,y:f64,z:f64,size:f64,ink:[f64;3],opacity:f64,form:i32,turn:f64) {
+    let k=i*BURST_WIDTH
+    out[k]=x.to_f32()
+    out[k+1]=y.to_f32()
+    out[k+2]=z.to_f32()
+    out[k+3]=size.to_f32()
+    for j in 0u64..3u64 { out[k+4+j]=ink[j].to_f32() }
+    out[k+7]=std.num.clamp(opacity,0.0,1.0).to_f32()
+    out[k+8]=form.to_f32()
+    out[k+9]=turn.to_f32()
+}
+
+priv fn emit_layer(e:Emission,tick:u32,calm:bool,mut out:[f32]) -> u64 {
+    if !within(e.preset,0,8) || tick<e.tick || tick-e.tick>=lifetime(e.preset) { return 0 }
+    let age=tick-e.tick
+    let style=e.preset/3
+    let scale=[1.0f64,0.66,1.48][(e.preset%3).to_u64()]
+    let ground=e.y+0.04
+    let amber=[1.55f64,0.49,0.045]
+    let clay=[0.51f64,0.31,0.16]
+    let water=[0.30f64,0.86,1.0]
+    if calm {
+        if age>=30 { return 0 }
+        let ink=if style==0 { amber } else if style==1 { clay } else { water }
+        particle(mut out,0,e.x,ground,e.z,0.93*scale+0.35,ink,0.72*(1.0-age.to_f64()/30.0),3,0.0)
+        return 1
+    }
+    let t=age.to_f64()/120.0
+    let u=age.to_f64()/lifetime(e.preset).to_f64()
+    let fade=1.0-u*u
+    let used=0u64
+    if style==2 {
+        let fan=Burst { seed:e.seed,x:e.x,y:e.y,z:e.z,spread:std.f64.PI,count:21,lifetime:61,
+            speed:4.7*scale,lift:7.9*scale,gravity:34.0*scale,drag:2.5,size:0.095*scale,offset:0.50*scale }
+        let rows=[0.0f32;256]
+        let n=burst_rows(fan,age,mut rows)
+        for i in 0u64..n.to_u64() {
+            let k=i*BURST_STRIDE
+            let v=rows[k+5].to_f64()
+            let ink=[0.33+0.48*v,0.76+0.22*v,1.0]
+            particle(mut out,used,rows[k].to_f64(),rows[k+1].to_f64(),rows[k+2].to_f64(),
+                     rows[k+3].to_f64(),ink,rows[k+4].to_f64(),if rows[k+6]>0.0 { 3i32 } else { 2i32 },0.0)
+            used+=1
+        }
+        particle(mut out,used,e.x,ground,e.z,scale*(0.62+2.55*u*(2.0-u)),water,0.76*fade,3,0.0)
+        return used+1
+    }
+    let count=if style==1 { 15u64 } else { 24u64 }
+    let random=Scatter { bits:e.seed }
+    for i in 0u64..count {
+        let drift=scatter_next(mut random)-0.5
+        let angle=(i.to_f64()+0.5+drift*(if style==1 { 1.80 } else { 1.0 }))*2.0*std.f64.PI/count.to_f64()
+        let speed=0.52+0.64*scatter_next(mut random)
+        let lift=0.46+0.62*scatter_next(mut random)
+        let v=scatter_next(mut random)
+        let radius=scatter_next(mut random)
+        let turn=scatter_next(mut random)
+        let dust=style==1
+        let travel=if dust { 1.70*(1.0-(-5.0*t).exp()) } else { 7.8*t/(1.0+1.6*t) }
+        let d=(0.53+speed*travel)*scale
+        let x=e.x+angle.cos()*d
+        let z=e.z+angle.sin()*d
+        if dust {
+            let elapsed=std.num.min(1.0,u/(0.63+0.37*turn))
+            let height=(0.07+0.54*lift*lift*u)*scale
+            let size=(0.15+0.32*radius+(0.27+0.56*radius)*u)*scale
+            let ink=[0.37+0.27*v,0.22+0.20*v,0.13+0.12*v]
+            particle(mut out,used,x,ground+height,z,size,ink,(0.64-0.26*elapsed)*(1.0-elapsed*elapsed),1,turn*6.28)
+        } else {
+            // The second flight has 34% of the original launch speed.
+            let flight=lift*0.36
+            let bounced=t>flight
+            let dt=if bounced { t-flight } else { t }
+            let duration=if bounced { flight*0.34 } else { flight }
+            if dt>=duration || (bounced && i%3!=0) { continue }
+            let height=scale*22.0*dt*(duration-dt)
+            let size=scale*(0.09+0.19*radius)*(if bounced { 0.57 } else { 1.0 })
+            let ink=[1.8f64,0.39+0.61*v,0.08+0.26*v]
+            let orient=std.f64.atan2(-angle.cos()*speed,(duration-2.0*dt)*4.2+angle.sin()*0.55)
+            particle(mut out,used,x,ground+height,z,size,ink,fade,0,orient)
+        }
+        used+=1
+    }
+    used
+}
+
+pub fn particle_rows(t:BurstTrack,calm:bool,mut out:[f32]) -> u32 {
+    if t.active.to_u64()>BURST_LAYERS || out.len()<BURST_ROWS*BURST_WIDTH { return 0 }
+    let used=0u64
+    let length=out.len()
+    for i in 0u64..t.active.to_u64() {
+        used+=emit_layer(t.layers[i],t.tick,calm,mut out[used*BURST_WIDTH..length])
+    }
+    used.to_u32()
+}
+
+/// Optional visual-only sample, after a successful tick. The first eight
+/// upright walls and closed doors in placement order use exactly the solid
+/// extents, elevation and yaw of this tick. No dynamic or circular proxies.
+/// Rows of 12 floats. Split IDs in halves so even a 31-bit ID stays exact.
+pub fn burst_boxes(s:State,mut out:[f32]) -> bool {
+    if out.len()!=100 || s.base>128 || s.base>s.count { return false }
+    let n=0u64
+    let skipped=0u32
+    let overflow=0u32
+    for i in 0u64..s.base.to_u64() {
+        if (s.role[i]!=WALL && s.role[i]!=DOOR) || !is_solid(s,i) { continue }
+        let b=block_of(s,i)
+        if b.round || s.motion[i]!=STILL { skipped+=1; continue }
+        if n==8 { overflow+=1; continue }
+        let at=4+12*n
+        let half=b.tall*0.5
+        let row=[b.x,b.y+half,b.z,b.sin,b.half_x,half,b.half_z,b.cos]
+        for k in 0u64..8 { out[at+k]=row[k].to_f32() }
+        out[at+8]=(b.id&65535).to_f32()
+        out[at+9]=(b.id>>16).to_f32()
+        out[at+10]=0.0
+        out[at+11]=0.0
+        n+=1
+    }
+    out[0]=n.to_f32()
+    out[1]=skipped.to_f32()
+    out[2]=overflow.to_f32()
+    out[3]=(s.tick%88).to_f32()
+    true
+}

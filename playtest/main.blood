@@ -1,0 +1,160 @@
+namespace playtest
+
+// Headless front end for the gameplay runtime. JSON on stdout, usage and I/O
+// problems on stderr. Exit 0 means the command ran, 2 that it could not.
+priv const HELP:str = """
+play schema
+play check SCENE... MODEL.glb...
+play pack SCENE... MODEL.glb... --out FILE
+play stick PLAN.json                 Print a separate plan for world-aligned stick percentages.
+play replay PAYLOAD PLAN.json [--seed N] [--trace N] [--save-at TICK --state FILE] [--resume FILE]
+play inspect PAYLOAD PLAN.json [--guidance SCENE] [--seed N] [--from TICK] [--count 1..8] [--compare OTHER.json | --resume FILE]
+play pilot PAYLOAD [--style expert|careful|reckless|idle|stand|random] [--seed N] [--seeds COUNT] [--ticks MAX] [--plan-out FILE] [--resume FILE]
+  Models are GLB files in slot order. Every used slot needs one.
+  More than one scene makes a game with levels, in this order. There --save-at is LEVEL-TICK, such as 2-600.
+  A scene inside a large world also needs --world LEVEL=FOLDER, such as --world 1=Game/scene.world. pilot does not know large worlds yet.
+"""
+priv const SCENE_LIMIT:u64 = 65536
+priv const PAYLOAD_LIMIT:u64 = 786492
+priv const MODEL_LIMIT:u64 = 134217728
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { Guard } { limit_memory() }
+    let args=std.os.args()
+    if args.is_empty() || args[0]=="--help" || args[0]=="-h" {
+        std.sys.Stdio.eprintln(HELP)
+        return if args.is_empty() { 2u8 } else { 0u8 }
+    }
+    if args[0]=="serve" && args.len()==1 {
+        serve()
+        return 0
+    }
+    let worlds=take_worlds(mut args) ?? return 2
+    if args.is_empty() { return 2 }
+    let result:Option<str> = match args[0] {
+        "schema" => if args.len()==1 { Option.Some(schema_json()) } else { usage() }
+        "check" => check_command(args,worlds)
+        "pack" => pack_command(args,worlds)
+        "stick" => if args.len()==2 && worlds.is_empty() { stick_command(args[1]) } else { usage() }
+        "replay" => replay_command(args,worlds)
+        "inspect" => inspect_command(args,worlds)
+        "pilot" => pilot_command(args)
+        "trace" => trace_command(args,worlds)
+        _ => usage()
+    }
+    // Whoever returned nothing has already said why.
+    let .Some(out)=result else { return 2 }
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => { return 2 } }
+    0
+}
+
+priv fn problem(message:str) -> Option<str> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    .None
+}
+
+priv fn usage() -> Option<str> needs { std.sys.Stdio } { problem(HELP) }
+
+priv fn quote(text:str) -> str {
+    let out=std.bytes.Bytes.new()
+    std.json.push_str(mut out,text)
+    out.to_str() ?? "\"\""
+}
+
+/// Issues surely cannot work and decide `ok`. Warnings are what check is not sure about.
+priv fn check_json(issues:Vec<play.Issue>,warnings:Vec<play.Issue>) -> str {
+    "{\"ok\":${issues.is_empty()},\"issues\":[${issue_rows(issues)}],\"warnings\":[${issue_rows(warnings)}]}\n"
+}
+
+priv fn issue_rows(list:Vec<play.Issue>) -> str {
+    std.text.join(["{\"code\":${quote(i.code)},\"id\":${i.id},\"message\":${quote(i.message)}}" for i in list],",")
+}
+
+priv fn read_scene(path:str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes=std.sys.Fs.read_regular_bounded(path,SCENE_LIMIT) ?? {
+        std.sys.Stdio.eprintln("Cannot read the scene (limit 64 KiB).")
+        return .None
+    }
+    // Bytes that are not text fail the parser with a line number.
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Half extents of the importer's 1 m tall model, measured from its vertices
+/// like the editor does, in 1/10000.
+priv fn read_extents(paths:[str]) -> Option<Vec<i32>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out:Vec<i32> = []
+    for path in paths {
+        let bytes=std.sys.Fs.read_regular_bounded(path,MODEL_LIMIT) ?? {
+            std.sys.Stdio.eprintln("Cannot read the model for slot ${out.len()/2}.")
+            return .None
+        }
+        let .Some(m)=assets.decode(bytes.view_of()) else {
+            std.sys.Stdio.eprintln("Slot ${out.len()/2} is not a supported GLB.")
+            return .None
+        }
+        for half in model_extents(m) { out.push(half) }
+    }
+    .Some(move out)
+}
+
+priv fn model_extents(m:assets.Model) -> [i32;2] {
+    let x=0.0f64
+    let z=0.0f64
+    for i in 0u64..m.vertices.len()/8 {
+        x=std.num.max(x,m.vertices[i*8].to_f64().abs())
+        z=std.num.max(z,m.vertices[i*8+2].to_f64().abs())
+    }
+    [(x*10000.0+0.5).to_i32(),(z*10000.0+0.5).to_i32()]
+}
+
+// The scene's own problems first. A model for every used slot comes after.
+priv fn inspect(text:str,extents:[i32],worlds:Vec<Place>,level:u32) -> Option<(Vec<play.Issue>,Vec<play.Issue>,Option<Vec<u8>>)> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(doc)=play.parse(text) else {
+        return .Some(([play.Issue { code:"format",message:play.parse_error(text) }],[],.None))
+    }
+    let issues=play.check(doc)
+    let (world,target)=bind_world(doc,worlds,level) ?? return .None
+    if target is .Some(problem) {
+        if issues.len()<40 { issues.push(problem.clone()) }
+        return .Some((move issues,[],.None))
+    }
+    for p in doc.items {
+        if p.slot.to_u64()*2>=extents.len() {
+            issues.push(play.Issue { code:"no_model",id:p.id,
+                message:"Placement ${p.id} uses model slot ${p.slot}, but only ${extents.len()/2} models were given." })
+            return .Some((move issues,[],.None))
+        }
+    }
+    if issues.len()<40 { for issue in play.check_placed(doc,extents) { issues.push(issue.clone()) } }
+    .Some((move issues,play.warnings(doc,extents),play.encode_in(doc,extents,world)))
+}
+
+priv fn check_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()<2 { return usage() }
+    if scenes_in(args)>1 { return check_levels(args,args.len(),worlds) }
+    let text=read_scene(args[1]) ?? return .None
+    let extents=read_extents(args[2..args.len()]) ?? return .None
+    let (issues,warnings,_)=inspect(text,extents,worlds,1) ?? return .None
+    .Some(check_json(issues,warnings))
+}
+
+priv fn pack_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let n=args.len()
+    if n<4 || args[n-2]!="--out" { return usage() }
+    if scenes_in(args)>1 { return pack_levels(args,n-2,worlds) }
+    let text=read_scene(args[1]) ?? return .None
+    let extents=read_extents(args[2..n-2]) ?? return .None
+    let (issues,warnings,payload)=inspect(text,extents,worlds,1) ?? return .None
+    let .Some(bytes)=payload else {
+        std.sys.Stdio.eprintln(check_json(issues,warnings))
+        return problem("The scene cannot run, so nothing was written.")
+    }
+    write_payload(args[n-1],bytes)
+}
+
+priv fn write_payload(path:str,bytes:Vec<u8>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let size=bytes.len()
+    let hash=std.enc.hex_32(std.crypto.sha256(bytes))
+    try { std.sys.Fs.write(path,bytes)? } catch { std.sys.IoError { .. } => { return problem("Cannot write the payload.") } }
+    .Some("{\"bytes\":$size,\"sha256\":\"$hash\"}\n")
+}

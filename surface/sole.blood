@@ -1,0 +1,155 @@
+namespace surface
+
+/// A rigid sole in terrain world metres. The footprint is centred on the
+/// bottom of the shoe, with +Z toward the toe and +Y out of the shoe.
+@derive(Copy)
+@repr(C)
+pub struct SoleRect {
+    pub point:[f64;3]
+    pub up:[f64;3] = [0.0,1.0,0.0]
+    pub forward:[f64;3] = [0.0,0.0,1.0]
+    pub half:[f64;2] = [0.080,0.145]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SoleRange {
+    pub low:f64 = 1e100             // minimum vertical clearance, metres
+    pub high:f64 = -1e100
+    pub contact:[f64;3] = [0.0;3]  // terrain point under the minimum
+    pub triangles:u32 = 0
+    pub probes:u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct SoleContact {
+    pub sole:SoleRect
+    pub rotation:[f64;4] // XYZW
+    pub range:SoleRange
+}
+
+pub struct SoleError { pub why:str }
+
+priv fn sole_size(half:[f64;2]) -> bool {
+    half[0]>=0.005 && half[0]<=0.50 && half[1]>=0.005 && half[1]<=0.50
+}
+
+// Invert the XZ projection of two perpendicular sole axes. In this
+// basis the footprint is axis aligned and a terrain triangle is affine.
+priv fn sole_corner(r:SoleRect,right:[f64;3],dx:f64,dz:f64,y:f32) -> SiteVertex {
+    let x=(dx*r.forward[2]-dz*r.forward[0])/r.up[1]
+    let z=(dz*right[0]-dx*right[2])/r.up[1]
+    SiteVertex { x,z,y:r.point[1]+x*right[1]+z*r.forward[1]-y.to_f64() }
+}
+
+priv fn sole_patch(mut out:SoleRange,r:SoleRect,right:[f64;3],a:SiteVertex,b:SiteVertex,c:SiteVertex) {
+    let p=SitePolygon { count:3 }
+    p.v[0]=a; p.v[1]=b; p.v[2]=c
+    p=site_clip(p,1.0,0.0,r.half[0])
+    p=site_clip(p,-1.0,0.0,r.half[0])
+    p=site_clip(p,0.0,1.0,r.half[1])
+    p=site_clip(p,0.0,-1.0,r.half[1])
+    if p.count==0 { return }
+    out.triangles+=1
+    for i in 0u64..p.count {
+        let v=p.v[i]
+        out.probes+=1
+        out.high=std.num.max(out.high,v.y)
+        if v.y<out.low {
+            out.low=v.y
+            let point=combine(combine(r.point,1.0,right,v.x),1.0,r.forward,v.z)
+            point[1]-=v.y
+            out.contact=point
+        }
+    }
+}
+
+/// Vertical distance from an oriented sole to the finest terrain mesh.
+/// Negative low means penetration. Sample all extrema by clipping the
+/// two collision triangles per cell against the projected rectangle.
+/// The size and slope bounds limit a query to at most 4 cells / 8 triangles.
+/// This tests one pose, so callers must also check their motion samples.
+pub fn sole_gap(h:Vec<f32>,r:SoleRect) -> SoleRange fails { SoleError } {
+    if h.len()!=SIDE*SIDE || !sole_size(r.half) {
+        fail SoleError { why:"Use the full terrain grid and sole half extents between 0.005 and 0.50 metres." }
+    }
+    if !((dot(r.up,r.up)-1.0).abs()<=1e-9 && (dot(r.forward,r.forward)-1.0).abs()<=1e-9 &&
+         dot(r.up,r.forward).abs()<=1e-9 && r.up[1]>=0.7071067811865475) {
+        fail SoleError { why:"Use perpendicular unit sole axes within 45 degrees of level." }
+    }
+    let right=cross(r.up,r.forward)
+    let ex=right[0].abs()*r.half[0]+r.forward[0].abs()*r.half[1]
+    let ez=right[2].abs()*r.half[0]+r.forward[2].abs()*r.half[1]
+    let x=r.point[0]
+    let z=r.point[2]
+    if !(x.abs()+ex<=EDGE && z.abs()+ez<=EDGE && r.point[1].abs()<=8192.0) {
+        fail SoleError { why:"Keep the entire footprint inside the terrain and its height within ±8192 metres." }
+    }
+    let lo_x=((x-ex+EDGE)/CELL).floor().to_u64()
+    let hi_x=((x+ex+EDGE)/CELL).ceil().to_u64()
+    let lo_z=((z-ez+EDGE)/CELL).floor().to_u64()
+    let hi_z=((z+ez+EDGE)/CELL).ceil().to_u64()
+    let out=SoleRange {}
+    for j in lo_z..hi_z {
+        let dz=j.to_f64()*CELL-EDGE-z
+        for i in lo_x..hi_x {
+            let dx=i.to_f64()*CELL-EDGE-x
+            let k=j*SIDE+i
+            let a=sole_corner(r,right,dx,dz,h[k])
+            let b=sole_corner(r,right,dx+CELL,dz,h[k+1])
+            let c=sole_corner(r,right,dx,dz+CELL,h[k+SIDE])
+            let d=sole_corner(r,right,dx+CELL,dz+CELL,h[k+SIDE+1])
+            if !a.y.is_finite() || !b.y.is_finite() || !c.y.is_finite() || !d.y.is_finite() {
+                fail SoleError { why:"Restore finite terrain heights under the whole sole." }
+            }
+            sole_patch(mut out,r,right,a,b,c)
+            sole_patch(mut out,r,right,d,c,b)
+        }
+    }
+    if out.probes==0 { fail SoleError { why:"No terrain triangles under the sole. Verify the grid and footprint." } }
+    out
+}
+
+// The Y column is within 45 degrees of upright. Whenever the trace is
+// nonpositive the Y term is safely away from zero, even facing -Z.
+priv fn sole_quat(x:[f64;3],y:[f64;3],z:[f64;3]) -> [f64;4] {
+    let t=x[0]+y[1]+z[2]
+    if t>0.0 {
+        let s=2.0*(1.0+t).sqrt()
+        return [(y[2]-z[1])/s,(z[0]-x[2])/s,(x[1]-y[0])/s,0.25*s]
+    }
+    let s=2.0*(1.0+y[1]-x[0]-z[2]).sqrt()
+    [(x[1]+y[0])/s,0.25*s,(y[2]+z[1])/s,(z[0]-x[2])/s]
+}
+
+/// Fit a plane to the four nominal sole corners and raise it to first
+/// contact using the complete triangle query. The caller decides how
+/// much heel/toe gap to accept and whether this land is traversable.
+pub fn plant_sole(h:Vec<f32>,x:f64,z:f64,toe:[f64;2],half:[f64;2]) -> SoleContact fails { SoleError } {
+    if h.len()!=SIDE*SIDE || !sole_size(half) || !((toe[0]*toe[0]+toe[1]*toe[1]-1.0).abs()<=1e-9) {
+        fail SoleError { why:"Use a full terrain grid, a unit toe heading and sole half extents from 0.005 to 0.50 metres." }
+    }
+    let sample=[0.0f64;4]
+    for i in 0u64..4 {
+        let dx=if i%2==0 { -half[0] } else { half[0] }
+        let dz=if i<2 { -half[1] } else { half[1] }
+        let u=x+toe[1]*dx+toe[0]*dz
+        let v=z-toe[0]*dx+toe[1]*dz
+        if !(u.abs()<=EDGE && v.abs()<=EDGE) {
+            fail SoleError { why:"Keep all four sole corners inside the terrain." }
+        }
+        sample[i]=height(h,u,v)
+    }
+    let slope_x=((sample[1]-sample[0])+(sample[3]-sample[2]))/(4.0*half[0])
+    let slope_z=((sample[2]-sample[0])+(sample[3]-sample[1]))/(4.0*half[1])
+    let forward=unit([toe[0],slope_z,toe[1]])
+    let up=unit(cross(forward,[toe[1],slope_x,-toe[0]]))
+    let right=cross(up,forward)
+    let sole=SoleRect { point:[x,height(h,x,z),z],up,forward,half }
+    let range=sole_gap(h,sole)?
+    sole.point[1]-=range.low
+    range.high-=range.low
+    range.low=0.0
+    SoleContact { sole,rotation:sole_quat(right,up,forward),range }
+}

@@ -1,0 +1,99 @@
+namespace parallax
+
+// Private SDK transport. Like bin/sound --listen, one short JSON line and
+// then a WAV go to stdout. There is no output path, window or audio device.
+priv const PREVIEW_TICKS:u64 = 360
+priv const PREVIEW_FILES:u64 = 32*1024*1024
+priv const MIX_TICK:u64 = 200               // 24 kHz / 120 Hz
+priv const MIX_NOTES:u64 = 24
+priv const MIX_BUDGET:u64 = 24000000        // weighted frames, including pre-roll
+
+priv fn audio_problem(why:str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    2
+}
+
+priv fn audio_cue(code:i32) -> str {
+    if code==16 { return "spark" }
+    if code==17 { return "message" }
+    if code==21 { return "clock" }
+    if code>0 && code<20 { CUE_NAMES[code.to_u64()] } else { "" }
+}
+
+priv fn cue_filter(name:str) -> Option<i32> {
+    if name=="all" { return .Some(0) }
+    if !name.is_empty() {
+        for i in 1i32..22 {
+            if name==audio_cue(i) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Read the player format with the same limits and decoder as clips_host.
+/// This short offline run keeps complete effects and voices. It never loads
+/// a soundtrack. Reject the size before allocating or reading any PCM.
+priv fn preview_clips(mut clips:Clips,root:str) -> str needs { std.sys.Fs } {
+    let remaining=PREVIEW_FILES
+    for i in 0u64..clips.files.len() {
+        let kind=clips.files[i].kind
+        if kind==MUSIC { continue }
+        let id=clips.files[i].id
+        let why="Cannot read sound $id. Reimport its WAV with project_sound."
+        let path=project_file(root,clips.files[i].path) ?? return why
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return why
+        let bytes=std.sys.Fs.size(fd) ?? (PREVIEW_FILES+1)
+        if bytes>remaining {
+            std.sys.Fs.close(move fd) ?? return why
+            return "Replay audio exceeds 32 MiB of effects and voices. Select one cue."
+        }
+        remaining-=bytes
+        let piece=read_open(fd,ClipJob { root:"",path:"",file:i,ticket:0,kind,at:0,from:0,frames:120*48000 })
+        std.sys.Fs.close(move fd) ?? return why
+        let (form,data)=piece ?? return why
+        if data.len()+soundfile.HEADER!=bytes || data.len()!=form.frames*2*form.channels.to_u64() { return why }
+        clips.files[i].head=move data
+        clips.files[i].form=form
+        clips.files[i].state=1
+    }
+    ""
+}
+
+priv fn replay_audio(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if words.len()!=6 { return audio_problem("Expected --replay-audio ROOT SEED FROM TICKS all|CUE.") }
+    let root=words[1]
+    let seed=std.num.parse_u64(words[2]) ?? 4294967296
+    let first=std.num.parse_u64(words[3]) ?? (PLAN_TICKS+1)
+    let ticks=std.num.parse_u64(words[4]) ?? 0
+    if seed>4294967295 { return audio_problem("Use a seed from 0 to 4294967295.") }
+    if first>PLAN_TICKS || ticks==0 || ticks>PREVIEW_TICKS {
+        return audio_problem("Use a start from 0 to $PLAN_TICKS and a duration from 1 to $PREVIEW_TICKS ticks.")
+    }
+    let only=cue_filter(words[5]) ?? return audio_problem("Unknown audio cue. Use all or a cue such as hit.")
+    let file=project_file(root,"game.bin") ?? return audio_problem("Use an absolute, private folder with the packed game.")
+    let raw=std.sys.Fs.read_regular_bounded_nofollow(file,65536) ?? return audio_problem("Use one packed grid level.")
+    let payload=std.bytes.Bytes.into_vec(move raw)
+    let doc=play.payload_scene(payload) ?? return audio_problem("Invalid game.bin. Pack one grid level.")
+    if play.world_hash(payload)!=[0u8;32] { return audio_problem("Audio preview needs a grid level.") }
+    let plan=project_text(root,"plan.json",8388608) ?? return audio_problem("Cannot read plan.json. Use up to 8 MiB.")
+    let steps:Vec<PlanStep> = []
+    let wrong=read_plan(plan,mut steps)
+    if !wrong.is_empty() { return audio_problem(wrong) }
+    if steps.is_empty() || first>steps[steps.len()-1].until { return audio_problem("Audio starts after the plan.") }
+    let manifest=project_text(root,"parallax.json",65536) ?? return audio_problem("Cannot read the sound list.")
+    let clips=clips_list(manifest) ?? return audio_problem("Invalid sound or cue in parallax.json.")
+    let issue=preview_clips(mut clips,root)
+    if !issue.is_empty() { return audio_problem(issue) }
+    let h=PlayHost { doc:move doc,payload:move payload }
+    if !host_restart(mut h,seed.to_u32()) { return audio_problem("Could not start the audio replay.") }
+    let m=ReplayMix { first,stop:first+ticks,only,clips:move clips }
+    let error=render_preview(mut m,mut h,steps)
+    if !error.is_empty() { return audio_problem(error) }
+    let wav=m.wave.view_of()
+    let measured=soundfile.measure(wav) ?? return audio_problem("Could not measure the mixed audio.")
+    if measured.form.frames!=MIX_TICK*ticks { return audio_problem("The preview was interrupted.") }
+    let report=mix_report(m,h,measured)
+    std.sys.Stdio.write_out(report) ?? return 2
+    std.sys.Stdio.write_out(wav) ?? return 2
+    0
+}

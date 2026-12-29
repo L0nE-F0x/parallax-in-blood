@@ -1,0 +1,191 @@
+namespace tideforce
+
+pub const MAX_PATCHES:u64 = 64
+
+@derive(Copy)
+pub struct Drive {
+    pub density:f64 = 1000.0
+    pub drag:f64 = 12.0
+    pub release:u32 = 0
+    pub pair:[u32;2] = [0u32;2]
+}
+
+/// An actual wet intersection, including both sides of drag exchange.
+/// The water impulse is horizontal in XZ, measured in N·s.
+@derive(Copy)
+pub struct Patch {
+    pub id:u32 = 0
+    pub x:u32 = 0
+    pub z:u32 = 0
+    pub level:f64 = 0.0
+    pub volume_m3:f64 = 0.0
+    pub centre:[f64;3] = [0.0;3]
+    pub lift_n:f64 = 0.0
+    pub drag_n:[f64;3] = [0.0;3]
+    pub torque_nm:[f64;3] = [0.0;3]
+    pub water_impulse:[f64;2] = [0.0;2]
+    pub transfer:f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Body {
+    pub id:u32 = 0
+    pub outside:bool = false
+    pub first:u64 = 0
+    pub patches:u64 = 0
+    pub displaced_m3:f64 = 0.0
+    pub lift_n:f64 = 0.0
+    pub applied:engine.BoxLoad = engine.BoxLoad {}
+}
+
+@derive(Copy)
+pub struct Report {
+    pub tick:u32 = 0
+    pub candidates:u64 = 0
+    pub patches:u64 = 0
+    pub limited:u64 = 0
+    pub count:u64 = 0
+    pub bodies:[Body;8] = [Body {};8]
+    pub water_impulse:[f64;2] = [0.0;2]
+    pub body_impulse:[f64;2] = [0.0;2]
+    pub chain:engine.ChainReport = engine.ChainReport {}
+}
+
+@derive(Copy)
+priv struct Span {
+    box:engine.BoxBody = engine.BoxBody {}
+    x0:u32 = 0
+    z0:u32 = 0
+    x1:u32 = 0
+    z1:u32 = 0
+    outside:bool = false
+}
+
+priv fn span(b:engine.BoxBody,s:play.BasinStats) -> Span fails { engine.BodyError } {
+    let rect=engine.box_float_footprint(b)?
+    let m=s.spacing
+    let nx=s.nx.to_f64()
+    let nz=s.nz.to_f64()
+    let x0=std.num.clamp((rect.min_x/m).floor(),0.0,nx).to_u32()
+    let x1=std.num.clamp((rect.max_x/m).ceil(),0.0,nx).to_u32()
+    let z0=std.num.clamp((rect.min_z/m).floor(),0.0,nz).to_u32()
+    let z1=std.num.clamp((rect.max_z/m).ceil(),0.0,nz).to_u32()
+    let outside=rect.min_x<0.0 || rect.min_z<0.0 || rect.max_x>nx*m || rect.max_z>nz*m
+    Span { box:b,x0,z0,x1,z1,outside }
+}
+// Use the same initial surface and currents for every sample. If several
+// bodies share a cell, debit its staged momentum in stable ID order.
+// The velocity cap applies symmetrically to both sides of every transfer.
+priv fn exchange(mut next:play.Basin,b:engine.BoxBody,c:engine.FloatCell,x:u32,z:u32,
+                 load:engine.FloatLoad) -> Patch {
+    let mass=(c.level-c.bed)*c.width*c.width*c.density
+    let u= -load.drag_n[0]/(120.0*mass)
+    let v= -load.drag_n[2]/(120.0*mass)
+    let factor=1.0f64
+    if u!=0.0 || v!=0.0 {
+        factor=0.0
+        let attempt=1.0f64
+        for _ in 0u64..16 {
+            if play.basin_impulse(mut next,x,z,u*attempt,v*attempt) {
+                factor=attempt
+                break
+            }
+            attempt*=0.5
+        }
+    }
+    let p=load.immersion.centre
+    let rx=p[0]-b.center[0]
+    let ry=p[1]-b.center[1]
+    let rz=p[2]-b.center[2]
+    let f=load.drag_n
+    for i in 0u64..3 { f[i]*=factor }
+    let fy=f[1]+load.lift_n
+    let torque=[ry*f[2]-rz*fy,rz*f[0]-rx*f[2],rx*fy-ry*f[0]]
+    Patch { id:b.id,x,z,level:c.level,volume_m3:load.immersion.displaced_m3,centre:p,
+            lift_n:load.lift_n,drag_n:f,torque_nm:torque,
+            water_impulse:[mass*u*factor,mass*v*factor],transfer:factor }
+}
+
+/// One coupled 120 Hz tick. Up to eight selected dynamic boxes share
+/// sixty-four candidate cells. Pass [] to omit detailed diagnostics,
+/// or reserve MAX_PATCHES slots. Both live states and the output slice
+/// are unchanged on failure. A closed field traps water, not bodies.
+/// Add explicit static colliders for banks, beds or locked gate faces.
+pub fn step(mut chain:engine.ChainWorld,mut water:play.Basin,ids:[u32],d:Drive,
+            kicks:[engine.BoxKick],mut out:[Patch]) -> Report fails { engine.BodyError } {
+    if ids.is_empty() || ids.len()>8 || kicks.len()>16-ids.len() ||
+       (!out.is_empty() && out.len()<MAX_PATCHES) {
+        fail engine.BodyError { why:"Use 1–8 float IDs, at most 16 combined loads and kicks, and zero or 64 patch slots." }
+    }
+    let stats=play.basin_stats(water)
+    if stats.nx==0 || stats.tick!=engine.chain_stats(chain).tick || stats.tick==4294967295 {
+        fail engine.BodyError { why:"Start from a valid basin and chain at the same available tick." }
+    }
+    let bodies=[Span {};8]
+    let r=Report {}
+    for id in ids {
+        let b=engine.chain_body(chain,id) ?? { fail engine.BodyError { why:"Missing floating body $id." } }
+        let a=span(b,stats)?
+        r.candidates+=(a.x1-a.x0).to_u64()*(a.z1-a.z0).to_u64()
+        if r.candidates>MAX_PATCHES {
+            fail engine.BodyError { why:"Body $id exceeds the shared 64-cell footprint budget. Use larger grid cells or fewer floats." }
+        }
+        // Enforce dynamic, density, drag and mass limits even for dry bodies.
+        let dry=engine.FloatCell { width:stats.spacing,level:0.0,density:d.density,drag:d.drag }
+        let _=engine.box_cell_load(b,dry,ids.len().to_u32())?
+        let k=r.count
+        while k>0 && bodies[k-1].box.id>id { bodies[k]=bodies[k-1]; k-=1 }
+        if k>0 && bodies[k-1].box.id==id { fail engine.BodyError { why:"Body $id is enrolled twice." } }
+        bodies[k]=a
+        r.count+=1
+    }
+    let staged=play.basin_snapshot(water)
+    let loads=[engine.BoxLoad {};8]
+    let pending=[Patch {};64]
+    let m=stats.spacing
+    for i in 0u64..r.count {
+        let a=bodies[i]
+        let b=a.box
+        let summary=Body { id:b.id,outside:a.outside,first:r.patches,applied:engine.BoxLoad { id:b.id } }
+        for z in a.z0..a.z1 {
+            for x in a.x0..a.x1 {
+                let cx=x.to_f64()*m
+                let cz=z.to_f64()*m
+                let sample=play.basin_sample(water,cx+0.5*m,cz+0.5*m) ?? {
+                    fail engine.BodyError { why:"No basin sample in the selected cell." }
+                }
+                if !sample.wet || sample.wall { continue }
+                let c=engine.FloatCell { x:cx,z:cz,width:m,bed:sample.bed,level:sample.height,
+                                          density:d.density,drag:d.drag,current:[sample.vx,sample.vz] }
+                let load=engine.box_cell_load(b,c,r.count.to_u32())?
+                if load.immersion.displaced_m3<=0.0 { continue }
+                let p=exchange(mut staged,b,c,x,z,load)
+                if p.transfer<1.0 { r.limited+=1 }
+                if !out.is_empty() { pending[r.patches]=p }
+                r.patches+=1
+                summary.patches+=1
+                summary.displaced_m3+=p.volume_m3
+                summary.lift_n+=p.lift_n
+                for j in 0u64..3 {
+                    summary.applied.force_n[j]+=p.drag_n[j]
+                    summary.applied.torque_nm[j]+=p.torque_nm[j]
+                }
+                for j in 0u64..2 { r.water_impulse[j]+=p.water_impulse[j] }
+            }
+        }
+        summary.applied.force_n[1]+=summary.lift_n
+        loads[i]=summary.applied
+        r.body_impulse[0]+=loads[i].force_n[0]/120.0
+        r.body_impulse[1]+=loads[i].force_n[2]/120.0
+        r.bodies[i]=summary
+    }
+    if !play.basin_step(mut staged) { fail engine.BodyError { why:"Basin refused this tick. Check the starting water volume." } }
+    let request=engine.ChainDrive { release:d.release,pair:d.pair }
+    r.chain=engine.chain_load_step(mut chain,request,kicks,loads[0..r.count])?
+    water=move staged
+    if !out.is_empty() {
+        for i in 0u64..r.patches { out[i]=pending[i] }
+    }
+    r.tick=stats.tick+1
+    r
+}

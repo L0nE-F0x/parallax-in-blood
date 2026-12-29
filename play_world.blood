@@ -1,0 +1,182 @@
+namespace parallax
+
+// The large world around the scene on screen. It stands beside the scene in
+// scene.world/, see WORLD.md. Playing, editing and taking pictures all draw it
+// through one Surround. Its workers live as long as the session, because a
+// session opens several worlds: every level can have its own.
+//
+// The rules get the solid scenery from here too. A tick that needs a square
+// which is not loaded changes nothing and runs again later, so a slow disk
+// can delay a game and never change it.
+priv const WORLD_SIGHT:f64 = 640.0
+priv const WORLD_MEMORY:u32 = 1048576   // KiB
+priv const LAND_KEPT:u64 = 512          // squares of solids that stay after somebody looked into them
+
+pub struct Surround {
+    hosts:Vec<RegionHost> = []          // the open world, one or none
+    folder:str = ""
+    hash:[u8;32] = [0u8;32]
+    quality:i32 = 2
+    priv x:f64 = 0.0
+    priv z:f64 = 0.0
+    priv at:u64 = 0
+    priv next_ticket:u32 = 1
+    priv told:str = ""
+}
+
+/// The SHA-256 of the index beside a scene, zeros without a world.
+priv fn index_hash(root:str,scene:str) -> [u8;32] needs { std.sys.Fs } {
+    let none=[0u8;32]
+    if root.is_empty() { return none }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow("$root/${world_folder(scene)}/index.pxr",regions.INDEX_BYTES) ?? return none
+    std.crypto.sha256(bytes.view_of())
+}
+
+/// The world that a scene plays in: its folder and the hash of its index, both
+/// empty for a game that is only a scene. The error is a sentence for the user.
+pub fn scene_world(root:str,scene:str) -> Result<(str,[u8;32]),str> needs { std.sys.Fs } {
+    let folder=world_folder(scene)
+    if root.is_empty() || (try std.sys.Fs.lstat("$root/$folder/index.pxr")) is .Err(_) { return .Ok(("",[0u8;32])) }
+    match world_index(root,folder) {
+        .Ok(w) => .Ok((move folder,w.hash))
+        .Err(problem) => .Err(move problem)
+    }
+}
+
+pub fn surround_close(mut s:Surround) needs { WorldView } {
+    if !s.hosts.is_empty() {
+        // Late answers of this world must not fit the next one.
+        s.next_ticket=s.hosts[0].next_ticket
+        s.hosts=[]
+        WorldView.close()
+    }
+    s.folder=""
+    s.hash=[0u8;32]
+    s.told=""
+}
+
+/// Show this world, or none for an empty folder. The open one stays when it is
+/// the same. A sentence for the user when it cannot be used. It is not tried
+/// again until its index changes.
+pub fn surround_open(mut s:Surround,root:str,folder:str,hash:[u8;32],models:Vec<str>) -> str needs { std.sys.Fs,WorldView,Pictures } {
+    if s.folder==folder && s.hash==hash { return s.told.clone() }
+    surround_close(mut s)
+    if folder.is_empty() { return "" }
+    s.folder=folder.clone()
+    s.hash=hash
+    match region_open(root,folder,models,STREAM_CELLS,s.quality,WORLD_SIGHT,WORLD_MEMORY) {
+        .Ok(host) => {
+            if host.world.hash!=hash { WorldView.close(); s.told="$folder changed since the game was started. Start it again."; return s.told.clone() }
+            host.next_ticket=s.next_ticket
+            s.hosts.push(move host)
+            s.at=0
+            ""
+        }
+        .Err(problem) => { s.told=move problem; s.told.clone() }
+    }
+}
+
+/// The world of the level that is being played, and its solid scenery.
+pub fn surround_follow(mut s:Surround,mut h:PlayHost,p:Project) -> str needs { std.sys.Fs,WorldView,Pictures } {
+    let why=surround_open(mut s,p.root,h.world,play.world_hash(h.payload),project_models(p))
+    if !why.is_empty() || h.land_at==h.world { return why }
+    if !h.world.is_empty() {
+        if squares.scenery_targets(h.doc,s.hosts[0].world,"${p.root}/${h.world}") is .Some(problem) {
+            return problem.message.clone()
+        }
+    }
+    h.land=if h.world.is_empty() { play.Land {} } else { squares.land_of(s.hosts[0].world) }
+    h.land_at=h.world.clone()
+    ""
+}
+
+/// One frame of loading around a place. The error is a sentence for the user.
+pub fn surround_step(mut s:Surround,x:f64,z:f64,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>) -> str needs { WorldView } {
+    if s.hosts.is_empty() { return "" }
+    let now=std.perf.now_ns()
+    let view=regions.View { x,z,sight:WORLD_SIGHT,memory:WORLD_MEMORY }
+    let seconds=(now-s.at).to_f64()*1e-9
+    // Read ahead of a player who walks. A jump has no direction.
+    if s.at>0 && seconds>0.001 && (x-s.x).abs()+(z-s.z).abs()<30.0 {
+        view.vx=std.num.clamp((x-s.x)/seconds,-200.0,200.0)
+        view.vz=std.num.clamp((z-s.z)/seconds,-200.0,200.0)
+    }
+    s.x=x
+    s.z=z
+    s.at=now
+    if region_step(mut s.hosts[0],reads,builds,parcels,view) { "" } else { s.hosts[0].problem.clone() }
+}
+
+/// For a picture: wait until everything in sight is there.
+pub fn surround_settle(mut s:Surround,x:f64,z:f64,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>) -> str needs { WorldView,std.sys.Clock } {
+    if s.hosts.is_empty() { return "" }
+    for _ in 0u64..20000 {
+        s.at=0
+        let why=surround_step(mut s,x,z,reads,builds,parcels)
+        if !why.is_empty() { return why }
+        if s.hosts[0].stream.holes==0 && s.hosts[0].uploads.is_empty() {
+            // The haze opens slowly in a game. A picture shows the whole view.
+            s.hosts[0].sight=WORLD_SIGHT
+            return ""
+        }
+        std.sys.Clock.sleep(std.time.nanos(1000000))
+    }
+    "The world did not load. ${s.hosts[0].problem}"
+}
+
+/// Let the ground end where the loaded world ends, seen from this place.
+priv fn stage_reach(mut rows:Vec<f32>,x:f64,z:f64,sight:f64) {
+    rows[35]=sight.to_f32()
+    rows[40]=x.to_f32()
+    rows[42]=z.to_f32()
+}
+
+/// Everything of the world that the next Desktop.draw shows. `eye` is x, y, z,
+/// yaw and pitch, and rows the look of the game, which gets the open sight.
+pub fn surround_show(mut s:Surround,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64) -> bool needs { WorldView } {
+    // Studio can retain the same streamed world after Stop.
+    let clear:Vec<u32> = []
+    surround_render(mut s,mut rows,eye,lens,aspect,x,z,clear)
+}
+
+priv fn surround_game(mut s:Surround,state:play.State,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64) -> bool needs { WorldView } {
+    if s.hosts.is_empty() { return true }
+    let hidden=[0u32;192]
+    let count=play.removed_scenery(state,mut hidden).to_u64()
+    surround_render(mut s,mut rows,eye,lens,aspect,x,z,hidden[0..3*count])
+}
+
+priv fn surround_projection(mut host:RegionHost,hidden:[u32]) -> bool {
+    regions.project_game(mut host.stream,host.world,hidden)==regions.OK
+}
+
+priv fn surround_render(mut s:Surround,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64,hidden:[u32]) -> bool needs { WorldView } {
+    if s.hosts.is_empty() { return true }
+    if !surround_projection(mut s.hosts[0],hidden) { return false }
+    let sight=s.hosts[0].sight
+    stage_reach(mut rows,x,z,sight)
+    let c=region_camera(eye[0],eye[1],eye[2],eye[3],eye[4],aspect,lens,WORLD_SIGHT)
+    let (dx,dz)=(eye[0]-x,eye[2]-z)
+    region_show(mut s.hosts[0],c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],(dx*dx+dz*dz).sqrt())
+}
+
+/// Squares that the rules asked for. True when the tick can run now.
+pub fn surround_feed(mut s:Surround,mut land:play.Land,reads:std.sync.Channel<RegionJob>) -> bool {
+    !s.hosts.is_empty() && region_feed(mut s.hosts[0],mut land,reads)
+}
+
+/// The same for a recording, which has no clock: read them on the spot.
+pub fn land_read(mut land:play.Land,w:regions.World,folder:str) -> str needs { std.sys.Fs } {
+    let list=land.wanted()
+    if list.is_empty() { return "The rules wait for nothing." }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for n in list {
+        let r=w.rows[n]
+        let path="$folder/${r.rx}_${r.rz}.pxs"
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,regions.SCENE_BYTES) ?? return "Cannot read $path."
+        let code=regions.read_region(w,n,raw.view_of(),mut items.view_of_mut())
+        if code!=regions.OK { return "$path: ${regions.reason(code)}" }
+        land.put(n,squares.blocks_of(w,items.view_of()[0..r.count.to_u64()]))
+    }
+    ""
+}

@@ -1,0 +1,178 @@
+namespace engine
+
+// One rigid prop, two articulated arms and a single owner. The caller
+// supplies live animation samples and commands at 120 Hz, in metres Y up.
+// A free prop stays in its last world pose until picked up or moved by the
+// caller. The owner drives its rotation and its *solved* palm drives position.
+
+@derive(Copy)
+@repr(C)
+pub struct GripProp {
+    pub id:u32
+    pub tick:u32 = 0
+    pub owner:u32 = 0
+    pub center:[f64;3] = [0.0;3]
+    pub rotation:[f64;4] = [0.0,0.0,0.0,1.0]
+}
+
+@derive(Copy)
+@repr(C)
+pub struct GripArm {
+    pub id:u32
+    pub shoulder:[f64;3]
+    pub pole:[f64;3]
+    pub upper:f64
+    pub lower:f64
+    pub aim:[f64;3]               // animated palm position, world metres
+    pub socket:[f64;3]            // contact in prop-local coordinates
+    pub palm:[f64;3] = [0.0;3]    // wrist to contact, in the same frame
+    pub blend:f64 = 0.0           // free hand only, 1 requests full contact
+}
+
+@derive(Copy)
+@repr(C)
+pub struct GripInput {
+    pub tick:u32
+    pub turn:[f64;4] = [0.0,0.0,0.0,1.0] // desired absolute XYZW orientation while held
+    pub take:u32 = 0             // requesting hand, 0 for no ownership change
+    pub release:u32 = 0          // only the current owner may set the prop down
+}
+
+@derive(Copy)
+@repr(C)
+pub struct GripPose {
+    pub id:u32
+    pub shoulder:[f64;3]
+    pub elbow:[f64;3]
+    pub wrist:[f64;3]
+    pub palm:[f64;3]
+    pub socket:[f64;3]          // world space
+    pub miss:f64                // distance from the requested palm pose
+    pub gap:f64                 // distance to the actual prop contact
+}
+
+@derive(Copy)
+@repr(C)
+pub struct GripFrame {
+    pub hands:[GripPose;2]      // same order as input
+    pub prior:u32
+    pub owner:u32
+    pub denied:u32 = 0          // incomplete or unreachable grasp, by hand ID
+}
+
+priv fn grip_rotation(q:[f64;4]) -> bool {
+    (q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]-1.0).abs()<=1e-9
+}
+
+priv fn grip_offset(f:BodyFrame,v:[f64;3]) -> [f64;3] {
+    plus3(plus3(scale3(f.axes[0],v[0]),f.axes[1],v[1]),f.axes[2],v[2])
+}
+
+// The half-angle form stays well conditioned with nearly equal lengths
+// and a tightly flexed elbow. A straight arm is zero degrees.
+priv fn grip_span(a:GripArm,degrees:f64) -> f64 {
+    if degrees==0.0 { return a.upper+a.lower }
+    if degrees==180.0 { return (a.upper-a.lower).abs() }
+    let d=a.upper-a.lower
+    let c=(degrees*std.f64.PI/360.0).cos()
+    (d*d+4.0*a.upper*a.lower*c*c).sqrt()
+}
+
+priv fn grip_solve(a:GripArm,mut prop:GripProp,axes:BodyFrame,limits:[f64;2]) -> GripPose fails { FootingError } {
+    let mounted=prop.owner==a.id
+    let handle=grip_offset(axes,a.socket)
+    let reach=grip_offset(axes,a.palm)
+    if !(a.blend>=0.0 && a.blend<=1.0 && bd(handle,handle)<=100.0 && bd(reach,reach)<=4.0) {
+        fail FootingError { why:"Hand ${a.id} needs blend 0–1, socket within 10 m and palm offset within 2 m." }
+    }
+    for x in a.aim {
+        if !(x.abs()<=8300.0) { fail FootingError { why:"Keep hand ${a.id}'s animated target within ±8300 m." } }
+    }
+    let socket=plus3(prop.center,handle,1.0)
+    let target=if mounted { a.aim } else { plus3(a.aim,sub3(socket,a.aim),a.blend) }
+    let wrist=plus3(target,reach,-1.0)
+    let limb=foot_leg(a.shoulder,a.pole,SolePose { point:wrist },a.upper,a.lower,0.0) catch {
+        FootingError { .. } => fail FootingError { why:"Check hand ${a.id}'s shoulder, elbow pole and arm lengths. Keep the pole off the shoulder–wrist line." }
+    }
+    if limits[0]>0.0 || limits[1]<180.0 {
+        // Validate the original request with foot_leg first, then re-solve
+        // on the same ray only when the elbow would leave its allowed arc.
+        let ray=sub3(wrist,a.shoulder)
+        let length=bd(ray,ray).sqrt()
+        let span=std.num.clamp(length,grip_span(a,limits[1]),grip_span(a,limits[0]))
+        if span!=length {
+            let point=plus3(a.shoulder,ray,span/length)
+            limb=foot_leg(a.shoulder,a.pole,SolePose { point },a.upper,a.lower,0.0) catch {
+                FootingError { .. } => fail FootingError { why:"Hand ${a.id} has a singular elbow pose. Widen its flexion range." }
+            }
+            limb.miss=(length-span).abs()
+        }
+    }
+    let palm=plus3(limb.ankle,reach,1.0)
+    if mounted {
+        prop.center=plus3(palm,handle,-1.0)
+        socket=plus3(prop.center,handle,1.0)
+    }
+    let delta=sub3(palm,socket)
+    GripPose { id:a.id,shoulder:a.shoulder,elbow:limb.knee,wrist:limb.ankle,palm,socket,miss:limb.miss,gap:bd(delta,delta).sqrt() }
+}
+
+/// A transfer uses the previous owner's solved world pose on that tick.
+/// Take effect only at full contact with a gap of at most one micrometre.
+/// An interrupted approach or unreachable hand reports denied, retaining
+/// the carrier. Missing animation data or malformed commands reject the
+/// whole tick, so the caller can retry it without releasing the prop.
+pub fn grip_step(mut prop:GripProp,arms:[GripArm;2],input:GripInput) -> GripFrame fails { FootingError } {
+    grip_step_limited(mut prop,arms,input,[[0.0,180.0];2])?
+}
+
+/// Give one [minimum, maximum] flexion range per arm in input order.
+/// Keep 0 <= min <= max <= 180 and min < 180 degrees. Restrict the
+/// owner's reach before moving the prop and the receiver's reach before
+/// deciding whether it can take the prop. No arm is stretched.
+pub fn grip_step_limited(mut prop:GripProp,arms:[GripArm;2],input:GripInput,limits:[[f64;2];2]) -> GripFrame fails { FootingError } {
+    for j in 0u64..2 {
+        let pair=limits[j]
+        if !(pair[0]>=0.0 && pair[0]<=pair[1] && pair[1]<=180.0 && pair[0]<180.0) {
+            fail FootingError { why:"Hand ${arms[j].id} needs ordered elbow flexion limits from 0 to 180 degrees, starting below 180." }
+        }
+    }
+    let a=arms[0].id
+    let b=arms[1].id
+    let prior=prop.owner
+    if prop.id==0 || a==0 || b==0 || a==b || (prior!=0 && prior!=a && prior!=b) {
+        fail FootingError { why:"Supply a positive prop ID and two distinct positive hand IDs including the carrier." }
+    }
+    if prop.tick==4294967295 || input.tick!=prop.tick+1 {
+        fail FootingError { why:"Step each prop exactly once per 120 Hz tick." }
+    }
+    if input.take!=0 && (input.release!=0 || (input.take!=a && input.take!=b) || input.take==prior) ||
+       input.release!=0 && input.release!=prior {
+        fail FootingError { why:"Ask one free hand to grasp, or the current holder to release." }
+    }
+    if !grip_rotation(prop.rotation) || !grip_rotation(input.turn) {
+        fail FootingError { why:"Normalize the prop's XYZW orientation." }
+    }
+    let next=prop
+    next.tick=input.tick
+    if prior!=0 { next.rotation=input.turn }
+    let axes=body_frame(BoxBody { rotation:next.rotation,kg:0.0 })
+    let i=if prior==b { 1u64 } else { 0u64 }
+    let first=grip_solve(arms[i],mut next,axes,limits[i])?
+    let other=grip_solve(arms[1-i],mut next,axes,limits[1-i])?
+    for center in [prop.center,next.center] {
+        for x in center {
+            if !(x.abs()<=8300.0) { fail FootingError { why:"Keep the prop within ±8300 m." } }
+        }
+    }
+    let hands=if i==0 { [first,other] } else { [other,first] }
+    let denied=0u32
+    if input.take!=0 {
+        let k=if input.take==a { 0u64 } else { 1u64 }
+        if arms[k].blend==1.0 && hands[k].gap<=0.000001 { next.owner=input.take }
+        else { denied=input.take }
+    }
+    if input.release!=0 { next.owner=0 }
+    prop=next
+    GripFrame { hands,prior,owner:next.owner,denied }
+}

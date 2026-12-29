@@ -1,0 +1,297 @@
+namespace surface
+
+// A* on a metre grid, with 12 m of detour space on each side of the
+// endpoints. Integer costs make equal paths deterministic across builds.
+@derive(Copy, Eq, Ord)
+priv struct Candidate {
+    score: u64
+    id: u64
+}
+
+@derive(Copy)
+priv struct Grid {
+    x: i32
+    z: i32
+    w: u64
+    h: u64
+}
+
+priv fn node(g: Grid,x: i32,z: i32) -> u64 {
+    (z-g.z).to_u64()*g.w+(x-g.x).to_u64()
+}
+
+priv fn spot(g: Grid,id: u64) -> (f64,f64) {
+    ((g.x+(id%g.w).to_i32()).to_f64(),(g.z+(id/g.w).to_i32()).to_f64())
+}
+
+// The octile lower bound charges 1000 for a metre, 1414 for a diagonal.
+priv fn estimate(g: Grid,i: u64,goal: u64) -> u64 {
+    let dx=((i%g.w).to_i32()-(goal%g.w).to_i32()).abs().to_u64()
+    let dz=((i/g.w).to_i32()-(goal/g.w).to_i32()).abs().to_u64()
+    1000*std.num.max(dx,dz)+414*std.num.min(dx,dz)
+}
+
+priv fn hits_dynamic(dynamic: [f64], x: f64, z: f64, margin: f64) -> bool {
+    let i = 0u64
+    while i + 2 < dynamic.len() {
+        let dx = x - dynamic[i]
+        let dz = z - dynamic[i + 1]
+        let r = dynamic[i + 2] + margin
+        if r > 0.0 && dx * dx + dz * dz < r * r { return true }
+        i += 3
+    }
+    false
+}
+
+// Probe both sides of the walking corridor using locally culled static solids
+// and dynamic obstacles.
+priv fn safe_step_local(h: Vec<f32>,solids: [Solid],dynamic: [f64],x: f64,z: f64,y: f64) -> bool {
+    if !y.is_finite() || y<1.15 || x.abs()>1969.0 || z.abs()>1969.0 { return false }
+    for wall in solids { if contains(wall,x,z,1.18) { return false } }
+    if !dynamic.is_empty() && hits_dynamic(dynamic,x,z,0.95) { return false }
+    for side in [-0.8f64,0.8] {
+        let a=height(h,x+side,z)
+        let b=height(h,x,z+side)
+        if !(a>0.78 && b>0.78 && (y-a).abs()<0.47 && (y-b).abs()<0.47) { return false }
+    }
+    true
+}
+
+priv fn safe_step(h: Vec<f32>,p: Pilot,dynamic: [f64],x: f64,z: f64,y: f64) -> bool {
+    safe_step_local(h,p.solids.view_of(),dynamic,x,z,y)
+}
+
+priv fn node_safe(h: Vec<f32>,solids: [Solid],dynamic: [f64],g: Grid,
+                  mut states: Vec<u8>,mut ys: Vec<f64>,id: u64) -> bool {
+    let st=states[id]
+    if st!=0 { return st==2 }
+    let (x,z)=spot(g,id)
+    let y=height(h,x,z)
+    ys[id]=y
+    let ok=safe_step_local(h,solids,dynamic,x,z,y)
+    states[id]=if ok { 2u8 } else { 1u8 }
+    ok
+}
+
+priv fn edge_cost_cached(h: Vec<f32>,solids: [Solid],dynamic: [f64],g: Grid,
+                         mut states: Vec<u8>,mut ys: Vec<f64>,from_id: u64,to_id: u64) -> Option<u64> {
+    if !node_safe(h,solids,dynamic,g,mut states,mut ys,to_id) { return .None }
+    let (x,z)=spot(g,from_id)
+    let (bx,bz)=spot(g,to_id)
+    let dx=bx-x
+    let dz=bz-z
+    let distance=(dx*dx+dz*dz).sqrt()
+    let steps=(distance*2.5).ceil().to_u64()
+    let last=if states[from_id]!=0 { ys[from_id] } else { height(h,x,z) }
+    let climb=0.0
+    let inv_steps=1.0/steps.to_f64()
+    let max_grade=distance*0.54*inv_steps
+    for step in 1u64..steps {
+        let t=step.to_f64()*inv_steps
+        let u=x+dx*t
+        let v=z+dz*t
+        let y=height(h,u,v)
+        if !safe_step_local(h,solids,dynamic,u,v,y) || (last-y).abs()>max_grade { return .None }
+        climb+=(last-y).abs()
+        last=y
+    }
+    let end_y=ys[to_id]
+    if (last-end_y).abs()>max_grade { return .None }
+    climb+=(last-end_y).abs()
+    .Some((distance*1000.0).to_u64()+(climb*1800.0).to_u64())
+}
+
+// Pull the chain taut only when the shortcut passes the same clearance
+// tests as a single edge and doesn't replace a level path with a hill.
+priv fn simplify(h: Vec<f32>,solids: [Solid],dynamic: [f64],g: Grid,
+                 mut states: Vec<u8>,mut ys: Vec<f64>,
+                 parents: Vec<u64>,costs: Vec<u64>,start_id: u64,goal: u64) -> Vec<Patrol> {
+    let chain: Vec<u64> = [goal]
+    let next=goal
+    while next!=start_id {
+        next=parents[next]
+        chain.push(next)
+    }
+    let result: Vec<Patrol> = []
+    let start=chain.len()-1
+    while start>0 {
+        let end=start-1
+        for i in 0u64..end {
+            let .Some(cost)=edge_cost_cached(h,solids,dynamic,g,mut states,mut ys,chain[start],chain[i]) else { continue }
+            if cost*100<=(costs[chain[i]]-costs[chain[start]])*106 { end=i; break }
+        }
+        let (ax,az)=spot(g,chain[start])
+        let (bx,bz)=spot(g,chain[end])
+        result.push(patrol(ax,az,bx,bz))
+        start=end
+    }
+    result
+}
+
+/// Plan a local escort in metres. An empty path means blocked, already
+/// there or beyond the local search radius. Never substitute a direct walk.
+pub fn trail(h: Vec<f32>,p: Pilot,ax: i32,az: i32,bx: i32,bz: i32) -> Vec<Patrol> {
+    let empty: Vec<f64> = []
+    trail_dynamic(h,p,empty.view_of(),ax,az,bx,bz,72)
+}
+
+/// Configurable-span A* planner supporting both static building footprints
+/// and dynamic circular obstacles ([x, z, radius, ...] in metres).
+pub fn trail_dynamic(h: Vec<f32>,p: Pilot,dynamic: [f64],ax: i32,az: i32,bx: i32,bz: i32,max_span: i32) -> Vec<Patrol> {
+    if h.len()!=SIDE*SIDE { return [] }
+    for v in [ax,az,bx,bz] { if v< -1969 || v>1969 { return [] } }
+    let limit=std.num.clamp(max_span,1i32,256i32)
+    let dx=(ax-bx).abs()
+    let dz=(az-bz).abs()
+    if (dx==0 && dz==0) || dx>limit || dz>limit { return [] }
+    let g=Grid { x: std.num.min(ax,bx)-12,z: std.num.min(az,bz)-12,w: dx.to_u64()+25,h: dz.to_u64()+25 }
+    // Pre-cull static solids and dynamic footprints against the search AABB.
+    let x_lo=g.x.to_f64()-2.0
+    let x_hi=(g.x+g.w.to_i32()).to_f64()+2.0
+    let z_lo=g.z.to_f64()-2.0
+    let z_hi=(g.z+g.h.to_i32()).to_f64()+2.0
+    let local_solids: Vec<Solid> = []
+    for wall in p.solids {
+        let reach=std.num.max(wall.radius,(wall.half_x*wall.half_x+wall.half_z*wall.half_z).sqrt())+1.5
+        if wall.x+reach>=x_lo && wall.x-reach<=x_hi && wall.z+reach>=z_lo && wall.z-reach<=z_hi {
+            local_solids.push(wall)
+        }
+    }
+    let local_dyn: Vec<f64> = []
+    let di=0u64
+    while di+2<dynamic.len() {
+        let ox=dynamic[di]
+        let oz=dynamic[di+1]
+        let r=dynamic[di+2]+1.2
+        if ox+r>=x_lo && ox-r<=x_hi && oz+r>=z_lo && oz-r<=z_hi {
+            local_dyn.push(ox); local_dyn.push(oz); local_dyn.push(dynamic[di+2])
+        }
+        di+=3
+    }
+    let s_view=local_solids.view_of()
+    let d_view=local_dyn.view_of()
+    let n_cells=g.w*g.h
+    let states=Vec.filled(n_cells,0u8)
+    let ys=Vec.filled(n_cells,0.0f64)
+    let first=node(g,ax,az)
+    let goal=node(g,bx,bz)
+    if !node_safe(h,s_view,d_view,g,mut states,mut ys,first) ||
+       !node_safe(h,s_view,d_view,g,mut states,mut ys,goal) { return [] }
+    let pending: std.BinaryHeap<std.Reverse<Candidate>> = std.BinaryHeap.new()
+    let costs=Vec.filled(n_cells,1000000000u64)
+    let parents=Vec.filled(n_cells,first)
+    costs[first]=0
+    pending.push(std.Reverse.new(Candidate { score: estimate(g,first,goal),id: first }))
+    while pending.pop() is .Some(item) {
+        let at=item.value.id
+        if item.value.score!=costs[at]+estimate(g,at,goal) { continue }
+        if at==goal { return simplify(h,s_view,d_view,g,mut states,mut ys,parents,costs,first,goal) }
+        for v in [-1i32,0,1] {
+            let z=(at/g.w).to_i32()+v
+            if z<0 || z>=g.h.to_i32() { continue }
+            for u in [-1i32,0,1] {
+                let x=(at%g.w).to_i32()+u
+                if x<0 || x>=g.w.to_i32() || (v==0 && u==0) { continue }
+                let id=z.to_u64()*g.w+x.to_u64()
+                if costs[id]<=costs[at]+1000 { continue }
+                let .Some(step)=edge_cost_cached(h,s_view,d_view,g,mut states,mut ys,at,id) else { continue }
+                let total=costs[at]+step
+                if total>=costs[id] { continue }
+                costs[id]=total
+                parents[id]=at
+                pending.push(std.Reverse.new(Candidate { score: total+estimate(g,id,goal),id }))
+            }
+        }
+    }
+    []
+}
+
+/// Test whether any remaining portion of `path` from `from_seconds` onward
+/// is blocked by updated static footprints or dynamic debris.
+pub fn trail_obstructed(h: Vec<f32>,p: Pilot,dynamic: [f64],path: Vec<Patrol>,from_seconds: f64) -> bool {
+    if path.is_empty() || h.len()!=SIDE*SIDE { return false }
+    let total=trail_duration(path)
+    let t=std.num.max(0.0,from_seconds)
+    while t<total {
+        let (x,z)=trail_position(path,t)
+        if !safe_step(h,p,dynamic,x,z,height(h,x,z)) { return true }
+        t+=0.25
+    }
+    let (gx,gz)=trail_position(path,total)
+    !safe_step(h,p,dynamic,gx,gz,height(h,gx,gz))
+}
+
+/// Replan the remainder of an obstructed trail from the agent's current
+/// position (nudging to the nearest clear metre cell if needed) to its goal.
+pub fn replan_trail(h: Vec<f32>,p: Pilot,dynamic: [f64],path: Vec<Patrol>,from_seconds: f64,max_span: i32) -> Option<Vec<Patrol>> {
+    if path.is_empty() || h.len()!=SIDE*SIDE { return .None }
+    let (sx,sz)=trail_position(path,std.num.max(0.0,from_seconds))
+    let (gx,gz)=trail_position(path,trail_duration(path))
+    let bx=gx.round().to_i32()
+    let bz=gz.round().to_i32()
+    let ax=sx.round().to_i32()
+    let az=sz.round().to_i32()
+    let best_x=ax
+    let best_z=az
+    let found=safe_step(h,p,dynamic,ax.to_f64(),az.to_f64(),height(h,ax.to_f64(),az.to_f64()))
+    if !found {
+        for dz in -2i32..=2i32 {
+            for dx in -2i32..=2i32 {
+                let cx=ax+dx
+                let cz=az+dz
+                if safe_step(h,p,dynamic,cx.to_f64(),cz.to_f64(),height(h,cx.to_f64(),cz.to_f64())) {
+                    best_x=cx; best_z=cz; found=true; break
+                }
+            }
+            if found { break }
+        }
+    }
+    if !found { return .None }
+    let next=trail_dynamic(h,p,dynamic,best_x,best_z,bx,bz,max_span)
+    if next.is_empty() { return .None }
+    .Some(move next)
+}
+
+// Use the existing whole gait cycles and pivot in place between them.
+// The body, planted feet, compass and checkpoint all use this same clock.
+pub fn trail_duration(path: Vec<Patrol>) -> f64 {
+    let total=0.0
+    for i in 0u64..path.len() {
+        if i>0 { total+=GREETING }
+        total+=patrol_duration(path[i])
+    }
+    total
+}
+
+priv fn trail_segment(path: Vec<Patrol>,t: f64) -> (u64,f64) {
+    let seconds=std.num.max(t,0.0)
+    let i=0u64
+    while i+1<path.len() && seconds>=patrol_duration(path[i])+GREETING {
+        seconds-=patrol_duration(path[i])+GREETING
+        i+=1
+    }
+    (i,seconds)
+}
+
+pub fn trail_position(path: Vec<Patrol>,seconds: f64) -> (f64,f64) {
+    if path.is_empty() { return (0.0,0.0) }
+    let (i,t)=trail_segment(path,seconds)
+    patrol_position(path[i],std.num.min(t,patrol_duration(path[i])))
+}
+
+pub fn trail_frame(h: Vec<f32>,p: Pilot,path: Vec<Patrol>,seconds: f64,material: i32) -> Vec<f32> {
+    if path.is_empty() || !seconds.is_finite() { return [] }
+    if seconds<0.0 { return patrol_departure_frame(h,p,path[0],seconds+GREETING,material) }
+    let (i,t)=trail_segment(path,seconds)
+    let leg=path[i]
+    let duration=patrol_duration(leg)
+    if t<=duration { return patrol_frame(h,p,leg,t,material) }
+    if i+1==path.len() { return patrol_idle_frame(h,p,leg,true,t-duration,material) }
+    if !valid_route(h,leg,t,material) { return [] }
+    let at=sample(leg,leg.cycles)
+    let to=path[i+1]
+    let angle=std.f64.atan2(to.fx*at.fz-to.fz*at.fx,to.fx*at.fx+to.fz*at.fz)
+    let phase=2.0*(t-duration)/GREETING
+    draw_robot(h,p,greet_pose(at,angle,phase),greet_foot(h,at,angle,phase,-1.0),
+               greet_foot(h,at,angle,phase,1.0),seconds,phase,1.0,material)
+}

@@ -1,0 +1,138 @@
+namespace assets
+
+// The adapter resolves URIs and supplies bytes in document order. Only Blood
+// assigns offsets. Retain node, material, skin, clip and accessor indices.
+pub struct GltfError { pub why:str }
+priv const SOURCE_ROOM:u64 = 33554432
+
+priv fn gltf_number(row:std.json.Value,key:str) -> u64 fails { GltfError } {
+    let n=row.get_view(key) ?? fail GltfError { why:"Missing $key." }
+    n.as_u64() ?? fail GltfError { why:"Expected a nonnegative integer for $key." }
+}
+
+priv fn gltf_fields(row:std.json.Value,skip:[str],mut out:str) fails { GltfError } {
+    let .Object { keys,values }=row else { fail GltfError { why:"Expected a glTF object." } }
+    for i in 0u64..keys.len() {
+        let key=keys.get(i)
+        let omit=for name in skip { if key==name { break true } } else { false }
+        if omit { continue }
+        out.push(",")
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(values.get(i).encode())
+    }
+}
+
+priv fn gltf_append(mut bin:std.bytes.Bytes,data:[u8]) -> u64 fails { GltfError } {
+    let at=bin.len()
+    if data.len()==0 || data.len()>SOURCE_ROOM-at {
+        fail GltfError { why:"Use nonempty glTF buffers and images totaling up to 32 MiB including padding." }
+    }
+    bin.push_bytes(data)
+    while bin.len()%4!=0 { bin.push_byte(0) }
+    at
+}
+
+priv fn gltf_mime(data:[u8]) -> str fails { GltfError } {
+    if data.len()>=8 && std.bytes.load_u32_le(data,0)==0x474e5089 && std.bytes.load_u32_le(data,4)==0x0a1a0a0d { return "image/png" }
+    if data.len()>=3 && data[0]==255 && data[1]==216 && data[2]==255 { return "image/jpeg" }
+    if data.len()>=12 && std.bytes.load_u32_le(data,0)==0x46464952 && std.bytes.load_u32_le(data,8)==0x50424557 { return "image/webp" }
+    fail GltfError { why:"Use a PNG, JPEG or WebP image with a valid header." }
+}
+
+/// Gather a glTF 2.0 document with pre-resolved resources into one GLB.
+/// A buffer-view image requires an empty entry in pictures. The ordinary GLB
+/// importer checks the resulting mesh, animation, materials and texture limits.
+pub fn gather_gltf(doc:std.json.Value,buffers:Vec<Vec<u8>>,pictures:Vec<Vec<u8>>) -> Vec<u8> fails { GltfError } {
+    let asset=doc.get_view("asset") ?? fail GltfError { why:"Missing glTF asset." }
+    let version=asset.get_view("version") ?? fail GltfError { why:"Missing glTF version." }
+    if version.as_str()!=.Some("2.0") { fail GltfError { why:"Expected glTF version 2.0." } }
+    let rows=doc.get_view("buffers") ?? fail GltfError { why:"Missing glTF buffers." }
+    if !rows.is_array() || rows.len()==0 || rows.len()>64 || buffers.len()!=rows.len() {
+        fail GltfError { why:"Provide 1 to 64 glTF buffers with their files." }
+    }
+    let offsets:Vec<u64> = []
+    let bin=std.bytes.Bytes.with_capacity(4096)
+    for i in 0u64..rows.len() {
+        let row=rows.at_view(i) ?? fail GltfError { why:"Missing buffer $i." }
+        if gltf_number(row,"byteLength")?!=buffers[i].len() {
+            fail GltfError { why:"Buffer $i does not match its byteLength. Check the matching .bin file." }
+        }
+        offsets.push(gltf_append(mut bin,buffers[i].view_of())?)
+    }
+    let views=doc.get_view("bufferViews") ?? fail GltfError { why:"Missing glTF bufferViews." }
+    if !views.is_array() || views.len()==0 || views.len()>65536 { fail GltfError { why:"Expected 1 to 65536 buffer views." } }
+    let text="{\"bufferViews\":["
+    for i in 0u64..views.len() {
+        let row=views.at_view(i) ?? fail GltfError { why:"Missing buffer view $i." }
+        if row.get_view("extensions") is .Some(ext) {
+            for key in ["EXT_meshopt_compression","KHR_meshopt_compression"] {
+                if ext.get_view(key) is .Some { fail GltfError { why:"Export uncompressed glTF or use a meshopt GLB." } }
+            }
+        }
+        let b=gltf_number(row,"buffer")?
+        let n=gltf_number(row,"byteLength")?
+        let at=if row.get_view("byteOffset") is .Some { gltf_number(row,"byteOffset")? } else { 0u64 }
+        // Check before rebasing. A bad view must never spill into a neighbour.
+        if b>=buffers.len() || n==0 || at>buffers[b].len() || n>buffers[b].len()-at {
+            fail GltfError { why:"Buffer view $i lies outside buffer $b." }
+        }
+        if i!=0 { text.push(",") }
+        text.push("{\"buffer\":0,\"byteOffset\":${offsets[b]+at}")
+        gltf_fields(row,["buffer","byteOffset"],mut text)?
+        text.push("}")
+    }
+    let images=""
+    let next=views.len()
+    if doc.get_view("images") is .Some(list) {
+        if !list.is_array() || list.len()>64 || pictures.len()!=list.len() { fail GltfError { why:"Expected up to 64 glTF images." } }
+        images.push(",\"images\":[")
+        for i in 0u64..list.len() {
+            let row=list.at_view(i) ?? fail GltfError { why:"Missing image $i." }
+            if i!=0 { images.push(",") }
+            let data=pictures[i].view_of()
+            if row.get_view("uri") is .None {
+                if data.len()!=0 || gltf_number(row,"bufferView")?>=views.len() { fail GltfError { why:"Invalid image view $i." } }
+                images.push(row.encode())
+                continue
+            }
+            if row.get_view("bufferView") is .Some { fail GltfError { why:"Image $i has both a URI and a buffer view." } }
+            let mime=gltf_mime(data)?
+            if row.get_view("mimeType") is .Some(mark) && mark.as_str()!=.Some(mime.clone()) {
+                fail GltfError { why:"Image $i does not match its mimeType." }
+            }
+            let at=gltf_append(mut bin,data)?
+            text.push(",{\"buffer\":0,\"byteOffset\":$at,\"byteLength\":${data.len()}}")
+            images.push("{\"bufferView\":$next,\"mimeType\":\"$mime\"")
+            gltf_fields(row,["uri","mimeType"],mut images)?
+            images.push("}")
+            next+=1
+        }
+        images.push("]")
+    } else if !pictures.is_empty() { fail GltfError { why:"Unexpected glTF images." } }
+    text.push("],\"buffers\":[{\"byteLength\":${bin.len()}}]")
+    text.push(images)
+    gltf_fields(doc,["buffers","bufferViews","images"],mut text)?
+    text.push("}")
+    gltf_binary(text,bin.view_of(),[])?
+}
+
+priv fn gltf_binary(text:str,bin:[u8],append:[u8]) -> Vec<u8> fails { GltfError } {
+    if text.len()>8388608 { fail GltfError { why:"The gathered glTF JSON exceeds 8 MiB." } }
+    let n=(text.len()+3)/4*4
+    let total=28+n+bin.len()+append.len()
+    if !append.is_empty() && total>MAX_RIG_BYTES { fail GltfError { why:"The animated GLB would exceed 32 MiB." } }
+    let out=std.bytes.Bytes.with_capacity(total)
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(n.to_u32())
+    out.push_str("JSON")
+    out.push_str(text)
+    while out.len()%4!=0 { out.push_byte(32) }
+    out.push_u32_le((bin.len()+append.len()).to_u32())
+    out.push_u32_le(0x004e4942)
+    out.push_bytes(bin)
+    out.push_bytes(append)
+    std.bytes.Bytes.into_vec(move out)
+}

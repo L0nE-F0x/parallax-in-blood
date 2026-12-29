@@ -1,0 +1,408 @@
+namespace engine
+
+/// A unilateral distance constraint between each pair of particles. Mass
+/// covers the whole cable except the optional attached load. Damping is /s.
+@derive(Copy)
+pub struct CableSpec {
+    pub segments:u64 = 12
+    pub length_m:f32 = 3.0
+    pub radius_m:f32 = 0.025
+    pub mass_kg:f32 = 1.0
+    pub damping:f32 = 2.0
+    pub iterations:u64 = 12
+}
+
+@derive(Copy)
+pub struct CableLoad {
+    pub node:u64
+    pub mass_kg:f32 = 0.0
+    pub force_n:Vec3 = Vec3 {}
+}
+
+/// Supply scene positions for pins on every tick. An absent pin leaves
+/// the end free, carrying the preceding tick's velocity. Y is up.
+pub struct CableDrive {
+    pub a:Option<Vec3> = .None
+    pub b:Option<Vec3> = .None
+    pub gravity:Vec3 = Vec3 { y: -9.81 }
+    pub floor:Option<f32> = .None
+    pub load:Option<CableLoad> = .None
+}
+
+@derive(Copy)
+pub struct CableNode {
+    pub position:Vec3 = Vec3 {}
+    pub velocity:Vec3 = Vec3 {}
+    pub pinned:bool = false
+}
+
+pub struct Cable {
+    priv spec:CableSpec
+    priv tick:u32 = 0
+    priv nodes:[CableNode;33] = [CableNode {};33]
+}
+
+pub struct CableError { pub why:str }
+
+/// Deepest correction during projection. Collider zero is the floor.
+/// Sphere IDs are one plus the index in the supplied slice.
+@derive(Copy)
+pub struct CableContact {
+    pub node:u64
+    pub collider:u64
+    pub on_link:bool
+    pub normal:Vec3
+    pub correction_m:f32
+}
+
+pub struct CableReport {
+    pub tick:u32
+    pub span_m:f32 = 0.0
+    pub excess_m:f32 = 0.0
+    pub stretch_m:f32 = 0.0
+    pub worst_segment:u64 = 0
+    pub penetration_m:f32 = 0.0
+    pub contacts:u64 = 0
+    pub deepest:Option<CableContact> = .None
+    pub released:u64 = 0
+    pub speed_limited:u64 = 0
+    pub link_checks:u64 = 0
+    pub sphere_checks:u64 = 0
+}
+
+priv fn cable_inside(p:Vec3,bound:f32) -> bool {
+    p.x.abs()<=bound && p.y.abs()<=bound && p.z.abs()<=bound
+}
+
+@inline
+priv fn cable_move(p:Vec3,v:Vec3,s:f32) -> Vec3 {
+    vec3(p.x+s*v.x,p.y+s*v.y,p.z+s*v.z)
+}
+
+@inline
+priv fn cable_diff(a:Vec3,b:Vec3) -> Vec3 { vec3(a.x-b.x,a.y-b.y,a.z-b.z) }
+
+priv fn cable_valid(s:CableSpec) fails { CableError } {
+    if s.segments<2 || s.segments>32 || s.iterations<1 || s.iterations>24 {
+        fail CableError { why:"Use 2–32 cable segments and 1–24 solver passes." }
+    }
+    let link=s.length_m/s.segments.to_f32()
+    if !(s.length_m>=0.1 && s.length_m<=128.0 && link>=0.02 && link<=10.0) {
+        fail CableError { why:"Cable length must be 0.1–128 m with 0.02–10 m per segment." }
+    }
+    if !(s.radius_m>=0.001 && s.radius_m<=1.0 && 2.0*s.radius_m<=link) {
+        fail CableError { why:"Use a radius of 0.001–1 m with diameter no greater than one segment." }
+    }
+    if !(s.mass_kg>=0.01 && s.mass_kg<=1000.0 && s.damping>=0.0 && s.damping<=60.0) {
+        fail CableError { why:"Use 0.01–1000 kg of cable mass and 0–60 per second of damping." }
+    }
+}
+
+/// Start at rest, evenly spaced between the two pins. Coincident pins are
+/// allowed. A span longer than the payout is reported on each held tick.
+pub fn cable_start(spec:CableSpec,a:Vec3,b:Vec3) -> Cable fails { CableError } {
+    cable_valid(spec)?
+    if !cable_inside(a,4096.0) || !cable_inside(b,4096.0) {
+        fail CableError { why:"Keep cable endpoints within ±4096 m on each axis." }
+    }
+    let cable=Cable { spec }
+    let delta=cable_diff(b,a)
+    for i in 1u64..spec.segments {
+        cable.nodes[i].position=cable_move(a,delta,i.to_f32()/spec.segments.to_f32())
+    }
+    cable.nodes[0]=CableNode { position:a,pinned:true }
+    cable.nodes[spec.segments]=CableNode { position:b,pinned:true }
+    move cable
+}
+
+pub fn cable_spec(c:Cable) -> CableSpec { c.spec }
+pub fn cable_tick(c:Cable) -> u32 { c.tick }
+
+pub fn cable_node(c:Cable,index:u64) -> Option<CableNode> {
+    if index>c.spec.segments { .None } else { .Some(c.nodes[index]) }
+}
+
+priv fn cable_check(c:Cable,d:CableDrive,spheres:[Sphere]) fails { CableError } {
+    if c.tick==4294967295 { fail CableError { why:"The cable tick counter is full. Start a new cable." } }
+    if !cable_inside(d.gravity,100.0) { fail CableError { why:"Gravity must be within ±100 m/s² per axis." } }
+    if d.floor is .Some(y) {
+        if !(y.abs()<=4096.0) { fail CableError { why:"The floor must be within ±4096 m." } }
+    }
+    for pin in [d.a,d.b] {
+        if pin is .Some(p) {
+            if !cable_inside(p,4096.0) { fail CableError { why:"Keep cable pins within ±4096 m on each axis." } }
+        }
+    }
+    if d.load is .Some(load) {
+        if load.node>c.spec.segments { fail CableError { why:"Load node is outside this cable." } }
+        if (load.node==0 && d.a is .Some(_)) || (load.node==c.spec.segments && d.b is .Some(_)) {
+            fail CableError { why:"Attach a load to a free node or release the pin first." }
+        }
+        if !(load.mass_kg>=0.0 && load.mass_kg<=1000.0) || !cable_inside(load.force_n,10000.0) {
+            fail CableError { why:"Use 0–1000 kg of extra mass and ±10000 N per force component." }
+        }
+    }
+    if spheres.len()>8 { fail CableError { why:"Supply at most eight cable collision spheres." } }
+    for i in 0u64..spheres.len() {
+        let s=spheres[i]
+        if !cable_inside(s.center,4096.0) || !(s.radius>=0.001 && s.radius<=128.0) {
+            fail CableError { why:"Sphere $i needs a 0.001–128 m radius and centre within ±4096 m." }
+        }
+    }
+}
+
+// Cap inherited speed after teleports and impulses. The prescribed pin
+// location is never moved by this safety bound.
+priv fn cable_speed(v:Vec3,mut limited:bool) -> Vec3 {
+    let q=vec3_dot(v,v)
+    if q<=10000.0 { return v }
+    limited=true
+    cable_move(Vec3 {},v,100.0/q.sqrt())
+}
+
+// Project only extension. A slack segment has no compressive stiffness.
+priv fn cable_link(mut nodes:[CableNode],inv:[f32],i:u64,length:f32) {
+    let a=nodes[i].position
+    let b=nodes[i+1].position
+    let sep=cable_diff(b,a)
+    let q=vec3_dot(sep,sep)
+    if q<=length*length { return }
+    let amount=(1.0-length/q.sqrt())/(inv[i]+inv[i+1])
+    if inv[i]>0.0 { nodes[i].position=cable_move(a,sep,inv[i]*amount) }
+    if inv[i+1]>0.0 { nodes[i+1].position=cable_move(b,sep,-inv[i+1]*amount) }
+}
+
+priv struct CableHits {
+    masks:[u32;65] = [0u32;65]
+    offsets:[Vec3;33] = [Vec3 {};33]
+    peak:f32 = 0.0
+}
+
+priv fn cable_hit(mut report:CableReport,mut hits:CableHits,id:u64,other:u64,normal:Vec3,gap:f32) {
+    let bit=1u32<<other.to_u32()
+    if (hits.masks[id]&bit)==0 {
+        hits.masks[id]|=bit
+        report.contacts+=1
+    }
+    if gap>hits.peak {
+        hits.peak=gap
+        report.deepest=.Some(CableContact {
+            node:if id<33 { id } else { id-33 },collider:other,on_link:id>=33,normal,correction_m:gap
+        })
+    }
+}
+
+// Sweep the particle centre against the expanded static ball. Project
+// the predicted point onto the entry tangent plane. Even when the final
+// point has already left on the far side this prevents tunnelling.
+priv fn cable_ball(old:Vec3,goal:Vec3,center:Vec3,r:f32) -> Option<(Vec3,f32)> {
+    let origin=cable_diff(old,center)
+    let offset=cable_diff(goal,center)
+    let margin=vec3_dot(origin,origin)-r*r
+    if margin>= -1e-5*r*r {
+        let ray=cable_diff(goal,old)
+        let inward= -vec3_dot(origin,ray)
+        if inward<=0.0 { return .None }
+        let q=vec3_dot(ray,ray)
+        if q<1e-20 { return .None }
+        // Distance at the nearest point on the ray avoids cancellation
+        // in the quadratic discriminant on long jumps past a small ball.
+        let closest=cable_move(origin,ray,inward/q)
+        let radial=r*r-vec3_dot(closest,closest)
+        if radial<=0.0 { return .None }
+        let t=std.num.max(0.0,margin)/(inward+(q*radial).sqrt())
+        if t>=1.0 { return .None }
+        let normal=vec3_norm(cable_move(origin,ray,t))
+        let depth=r-vec3_dot(offset,normal)
+        if depth>0.0 { return .Some((normal,depth)) }
+    }
+    let q=vec3_dot(offset,offset)
+    if q>=r*r { return .None }
+    if q<1e-16 { return .Some((vec3(0.0,1.0,0.0),r)) }
+    .Some((vec3_norm(offset),r-q.sqrt()))
+}
+
+// Interior of a link only. End caps belong to the swept particle tests.
+// Return a barycentric weight, normal and signed penetration.
+priv fn cable_interior(a:Vec3,b:Vec3,s:Sphere,radius:f32) -> Option<(f32,Vec3,f32)> {
+    let link=cable_diff(b,a)
+    let square=vec3_dot(link,link)
+    if square<1e-14 { return .None }
+    let base=cable_diff(a,s.center)
+    let t= -vec3_dot(base,link)/square
+    if t<=0.0 || t>=1.0 { return .None }
+    let q=cable_move(base,link,t)
+    let d=vec3_len(q)
+    let gap=(s.radius+radius)-d
+    if gap< -1e-5 { return .None }
+    // Exact centre. Prefer up projected perpendicular to the link.
+    let normal=vec3_norm(q)
+    if d<1e-6 {
+        let axis=if link.y*link.y<0.9*square { vec3(0.0,1.0,0.0) } else { vec3(1.0,0.0,0.0) }
+        normal=vec3_norm(cable_move(axis,link,-vec3_dot(axis,link)/square))
+    }
+    .Some((t,normal,gap))
+}
+
+priv fn cable_edges(mut c:Cable,spheres:[Sphere],inv:[f32],mut hits:CableHits,mut report:CableReport) {
+    for i in 0u64..c.spec.segments {
+        for j in 0u64..spheres.len() {
+            let a=c.nodes[i].position
+            let b=c.nodes[i+1].position
+            let (t,normal,gap)=cable_interior(a,b,spheres[j],c.spec.radius_m) ?? continue
+            if gap<=0.0 { continue }
+            cable_hit(mut report,mut hits,33+i,j+1,normal,gap)
+            // Apply the least mass-weighted correction at the contact
+            // point. Bound the amplification near an immovable endpoint.
+            let wa=inv[i]*(1.0-t)
+            let wb=inv[i+1]*t
+            let denom=wa*(1.0-t)+wb*t
+            c.nodes[i].position=cable_move(a,normal,gap*std.num.min(2.0,wa/denom))
+            c.nodes[i+1].position=cable_move(b,normal,gap*std.num.min(2.0,wb/denom))
+            hits.offsets[i]=cable_move(hits.offsets[i],cable_diff(c.nodes[i].position,a),1.0)
+            hits.offsets[i+1]=cable_move(hits.offsets[i+1],cable_diff(c.nodes[i+1].position,b),1.0)
+        }
+    }
+}
+
+// Resolve in stable user order, then the plane. Incompatible contacts
+// retain a measurable residual. Neither collision nor tension moves a pin.
+priv fn cable_collide(mut c:Cable,old:Cable,d:CableDrive,spheres:[Sphere],
+                       mut hits:CableHits,mut report:CableReport) {
+    for i in 0u64..=c.spec.segments {
+        let p=c.nodes[i].position
+        let locked=c.nodes[i].pinned
+        for j in 0u64..spheres.len() {
+            let s=spheres[j]
+            if cable_ball(old.nodes[i].position,p,s.center,s.radius+c.spec.radius_m) is .Some((normal,depth)) {
+                cable_hit(mut report,mut hits,i,j+1,normal,depth)
+                if !locked { p=cable_move(p,normal,depth) }
+            }
+        }
+        if d.floor is .Some(y) {
+            let gap=(y+c.spec.radius_m)-p.y
+            if gap>0.0 {
+                cable_hit(mut report,mut hits,i,0,vec3(0.0,1.0,0.0),gap)
+                if !locked { p.y=y+c.spec.radius_m }
+            }
+        }
+        hits.offsets[i]=cable_move(hits.offsets[i],cable_diff(p,c.nodes[i].position),1.0)
+        c.nodes[i].position=p
+    }
+}
+
+// A position correction should neither drive a particle through a surface
+// nor launch an initially overlapping particle at depenetration speed.
+priv fn cable_slide(v:Vec3,predicted:Vec3,normal:Vec3) -> Vec3 {
+    let speed=vec3_dot(v,normal)
+    let out=std.num.clamp(speed,0.0,std.num.max(0.0,vec3_dot(predicted,normal)))
+    cable_move(v,normal,out-speed)
+}
+
+priv fn cable_result(mut c:Cable,old:Cable,d:CableDrive,spheres:[Sphere],limited:[bool],hits:CableHits,
+                      mut report:CableReport) fails { CableError } {
+    let length=c.spec.length_m/c.spec.segments.to_f32()
+    for i in 0u64..=c.spec.segments {
+        let node=c.nodes[i]
+        let p=node.position
+        if !cable_inside(p,4096.0) {
+            fail CableError { why:"Cable node $i left the ±4096 m volume. Rebase the scene or add a floor." }
+        }
+        if i>0 {
+            let gap=vec3_len(cable_diff(p,c.nodes[i-1].position))-length
+            if gap>report.stretch_m { report.stretch_m=gap; report.worst_segment=i-1 }
+        }
+        // Position repairs are not impulses. Remove their contribution
+        // before clipping inward velocity at each surface.
+        let travel=cable_diff(cable_diff(p,old.nodes[i].position),hits.offsets[i])
+        let v=cable_move(Vec3 {},travel,120.0)
+        for s in spheres {
+            let offset=cable_diff(p,s.center)
+            let gap=(s.radius+c.spec.radius_m)-vec3_len(offset)
+            report.penetration_m=std.num.max(report.penetration_m,gap)
+            if !node.pinned && gap>= -1e-5 { v=cable_slide(v,node.velocity,vec3_norm(offset)) }
+        }
+        if d.floor is .Some(y) {
+            let gap=(y+c.spec.radius_m)-p.y
+            report.penetration_m=std.num.max(report.penetration_m,gap)
+            if !node.pinned && gap>= -1e-5 { v=cable_slide(v,node.velocity,vec3(0.0,1.0,0.0)) }
+        }
+        let capped=limited[i]
+        c.nodes[i].velocity=cable_speed(v,mut capped)
+        if capped { report.speed_limited+=1 }
+    }
+    for i in 0u64..c.spec.segments {
+        for s in spheres {
+            let (_,normal,gap)=cable_interior(c.nodes[i].position,c.nodes[i+1].position,s,c.spec.radius_m) ?? continue
+            report.penetration_m=std.num.max(report.penetration_m,gap)
+            for k in i..=i+1 {
+                if c.nodes[k].pinned { continue }
+                c.nodes[k].velocity=cable_slide(c.nodes[k].velocity,old.nodes[k].velocity,normal)
+            }
+        }
+    }
+    report.span_m=vec3_len(cable_diff(c.nodes[0].position,c.nodes[c.spec.segments].position))
+}
+
+/// One 120 Hz position-based solve. No persistent state changes on failure.
+/// Drive inputs and obstacles belong to this tick only. A new drive may
+/// attach a released end or move a pin any distance in the supported volume.
+pub fn cable_step(mut cable:Cable,drive:CableDrive,spheres:[Sphere]) -> CableReport fails { CableError } {
+    cable_check(cable,drive,spheres)?
+    let next=Cable { spec:cable.spec,tick:cable.tick+1,nodes:cable.nodes }
+    let spec=next.spec
+    let n=spec.segments
+    let report=CableReport {
+        tick:next.tick,
+        link_checks:n*spec.iterations,
+        sphere_checks:(2*n+1)*spheres.len()*(spec.iterations+1)
+    }
+    let inv=[0.0f32;33]
+    let limited=[false;33]
+    let dt=1.0f32/120.0
+    let retain=1.0f32/(1.0+dt*spec.damping)
+    for i in 0u64..=n {
+        let pin:Option<Vec3> = if i==0 { drive.a } else if i==n { drive.b } else { .None }
+        if pin is .Some(point) {
+            next.nodes[i].position=point
+            next.nodes[i].pinned=true
+            continue
+        }
+        if next.nodes[i].pinned {
+            next.nodes[i].pinned=false
+            report.released+=1
+        }
+        let mass=spec.mass_kg/(n+1).to_f32()
+        let v=cable_move(cable.nodes[i].velocity,drive.gravity,dt)
+        if drive.load is .Some(load) {
+            if load.node==i {
+                mass+=load.mass_kg
+                v=cable_move(v,load.force_n,dt/mass)
+            }
+        }
+        inv[i]=1.0/mass
+        v=cable_speed(cable_move(Vec3 {},v,retain),mut limited[i])
+        next.nodes[i].velocity=v
+        next.nodes[i].position=cable_move(cable.nodes[i].position,v,dt)
+    }
+    // An impossible span needs extension somewhere. Share the minimum
+    // unavoidable excess evenly instead of throwing it onto the last link.
+    if next.nodes[0].pinned && next.nodes[n].pinned {
+        let span=vec3_len(cable_diff(next.nodes[n].position,next.nodes[0].position))
+        report.excess_m=std.num.max(0.0,span-spec.length_m)
+    }
+    let length=(spec.length_m+report.excess_m)/n.to_f32()
+    let hits=CableHits {}
+    for pass in 0u64..spec.iterations {
+        // Alternate direction between passes and ticks to avoid end bias.
+        let reverse=(pass+next.tick.to_u64())%2==0
+        for j in 0u64..n {
+            cable_link(mut next.nodes,inv,if reverse { n-1-j } else { j },length)
+        }
+        cable_edges(mut next,spheres,inv,mut hits,mut report)
+        cable_collide(mut next,cable,drive,spheres,mut hits,mut report)
+    }
+    cable_result(mut next,cable,drive,spheres,limited,hits,mut report)?
+    cable=move next
+    move report
+}

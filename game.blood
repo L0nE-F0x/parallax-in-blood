@@ -1,0 +1,69 @@
+namespace parallax
+
+// This file is also the editable logic/game.blood in a Circuit project.
+// The standard preview uses built-in rules. Only an explicit trusted build
+// links your local replacement into the graphical player.
+priv const GAME_TITLE:str = "SKYLINE"
+priv const GATE_RADIUS:f32 = 12.0
+priv const POINTS_PER_GATE:i32 = 100
+
+@derive(Copy)
+priv struct Game {
+    next:u64 = 0
+    score:i32 = 0
+    ticks:u64 = 0
+    altitude:f32 = 0.0
+    last:engine.Vec3 = engine.vec3(0.0,0.0,0.0)
+}
+
+priv fn target_gate(g:Game,j:Journey) -> engine.Sphere {
+    let item=j.editor.scene.items[g.next]
+    engine.Sphere { center:engine.vec3(item.x.to_f32(),g.altitude,item.z.to_f32()),radius:GATE_RADIUS }
+}
+
+priv fn game_start(mut j:Journey) -> Game {
+    let g=Game {}
+    let scene=j.editor.scene
+    for i in 0u64..scene.count {
+        let item=scene.items[i]
+        let top=base(item,j.heights)+item.height.to_f64()
+        g.altitude=std.num.max(g.altitude,top.to_f32()+16.0)
+    }
+    let first=scene.items[0]
+    let second=scene.items[1]
+    let yaw=std.f64.atan2((second.x-first.x).to_f64(),(first.z-second.z).to_f64())
+    j.pilot=surface.start(j.heights)
+    j.transit=surface.idle()
+    j.pilot.x=first.x.to_f64()-yaw.sin()*68.0
+    j.pilot.z=first.z.to_f64()+yaw.cos()*68.0
+    j.pilot.y=std.num.max(surface.height(j.heights,j.pilot.x,j.pilot.z)+4.0,g.altitude.to_f64())
+    j.pilot.yaw=yaw
+    j.pilot.pitch= -0.098
+    attach_props(mut j)
+    g.last=player_position(j)
+    g
+}
+
+// Called once per 120 Hz tick. Return zero for silence or a cue from sound.blood.
+priv fn game_tick(mut g:Game,mut j:Journey) -> i32 {
+    if g.next>=j.editor.scene.count { return 0 }
+    g.ticks+=1
+    let now=player_position(j)
+    let crossed=engine.trigger_entry(g.last,now,target_gate(g,j)) is .Some
+    g.last=now
+    if !crossed { return 0 }
+    g.next+=1
+    g.score+=POINTS_PER_GATE
+    if g.next==j.editor.scene.count { j.lantern=true; return 4 }
+    1
+}
+
+priv fn game_display(g:Game,j:Journey) -> GameDisplay {
+    let end=g.next>=j.editor.scene.count
+    let goal=if end { g.last } else { target_gate(g,j).center }
+    let next=g
+    if !end { next.next+=1 }
+    let following=if next.next>=j.editor.scene.count { goal } else { target_gate(next,j).center }
+    GameDisplay { following:following, radius:GATE_RADIUS, title:GAME_TITLE.clone(), target:goal,score:g.score,completed:g.next.to_i32(),
+                  total:j.editor.scene.count.to_i32(),ticks:g.ticks,finished:end }
+}

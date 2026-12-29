@@ -1,0 +1,173 @@
+namespace play
+
+test "inspection names fields across the exact save layout including the last reserved word" {
+    let a=begin(world_of(0))
+    let b=a.clone()
+    assert first_difference(a,b).is_none()
+    let size=std.mem.size_of<State>()
+    assert state_field(size).at==size && state_field(size).field.is_empty()
+    b.reserve[15]=1
+    let late=first_difference(a,b) ?? { assert false; return }
+    assert late.field=="reserve[15]" && late.offset==size-4 && late.left=="0" && late.right=="1"
+    b.music= -1
+    let sound=first_difference(a,b) ?? { assert false; return }
+    assert sound.field=="music" && sound.right=="-1"
+    b.flow[1151]=1
+    assert (first_difference(a,b) ?? { assert false; return }).field=="flow[1151]"
+    b.seen[63]=123
+    assert (first_difference(a,b) ?? { assert false; return }).field=="seen[63]"
+    b.rules[72]= -50
+    assert (first_difference(a,b) ?? { assert false; return }).field=="rules[72]"
+    b.settings[17]=70
+    assert (first_difference(a,b) ?? { assert false; return }).field=="settings[17]"
+    b.flash[0]=33
+    let hit=first_difference(a,b) ?? { assert false; return }
+    assert hit.field=="flash[0]" && hit.id==1 && hit.other_id==1 && hit.right=="33"
+    b.motion[0]=2
+    assert (first_difference(a,b) ?? { assert false; return }).field=="motion[0]"
+    b.half_z[3]=4.0
+    assert (first_difference(a,b) ?? { assert false; return }).field=="half_z[3]"
+    b.vel_x=std.f64.from_bits(0x8000000000000000)
+    let zero=first_difference(a,b) ?? { assert false; return }
+    assert zero.field=="vel_x" && zero.right=="-0.0"
+    b.events[31].code=EVENT_LOSE
+    assert (first_difference(a,b) ?? { assert false; return }).field=="events[31].code"
+    b.objects[0].yaw=0.001
+    assert (first_difference(a,b) ?? { assert false; return }).field=="objects[0].yaw"
+    b.invulnerable=0.75
+    assert (first_difference(a,b) ?? { assert false; return }).field=="invulnerable"
+    b.score=3
+    assert (first_difference(a,b) ?? { assert false; return }).field=="score"
+}
+
+test "inspection separates contact from injury, and a departed player leaves no stale contacts" {
+    let d=world_of(0)
+    let _=add(mut d,HAZARD,0,0,0,1)
+    let s=begin(d)
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.contacts.len()==1 && log.contacts[0].id==2 && log.contacts[0].entered
+    assert !log.contacts[0].protected && (contact_damage(log,2) ?? 99)==1
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.contacts.len()==1 && !log.contacts[0].entered && log.contacts[0].protected
+    assert (contact_damage(log,2) ?? 99)==0
+    assert contact_damage(log,7).is_none()
+    log.missed=1
+    assert contact_damage(log,2).is_none()
+    s.objects[0].x=10.0
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.contacts.is_empty() && log.contacts_more==0 && log.missed==0
+    s.objects[0].x=0.0
+    log.inspect_contacts=false
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.contacts.is_empty() && contact_damage(log,2).is_none()
+}
+
+test "inspection separates a rising hazard from a damaging one" {
+    let d=world_of(0)
+    let thorns=add(mut d,HAZARD,0,0,0,1)
+    put(mut d,thorns,8,60)
+    let s=begin(d)
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    for n in 1u32..7 {
+        assert step_observed(mut s,0,0,0,mut land,mut log)==1
+        assert log.contacts.len()==1 && log.contacts[0].active==(n>=6)
+        assert (contact_damage(log,thorns.to_u32()) ?? 9)==(if n>=6 { 1u32 } else { 0u32 })
+    }
+}
+
+test "inspection reports the spawned contact separately from its template" {
+    let d=world_of(0)
+    let imp=add(mut d,ENEMY,9,9,1,1)
+    put(mut d,imp,11,TEMPLATE)
+    let nest=add(mut d,SPAWNER,0,0,3,1)
+    put(mut d,nest,3,imp)
+    put(mut d,nest,9,1)
+    let s=begin(d)
+    assert spawn_from(mut s,2)
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    let copy=s.objects[3].id
+    assert copy>=SPAWN_ID && (contact_damage(log,copy) ?? 9)==1
+    let seen=for c in log.contacts { if c.id==copy { break c.source } } else { 0u32 }
+    assert seen==imp.to_u32() && log.hits.len()==1 && log.hits[0].contact==copy
+    assert s.events[0].code==EVENT_HIT && s.events[0].id==seen
+}
+
+test "inspection resolves a switch, door and ordered rule activations to placement IDs" {
+    let d=world_of(WIN_GOAL)
+    let _=add(mut d,SWITCH,0,0,1,1)
+    let _=add(mut d,DOOR,0,-4,0,2)
+    let _=add(mut d,GOAL,0,-8,1,1)
+    d.items[1].id=70
+    d.components[1][0]=70
+    d.components[1][3]=99
+    d.items[2].id=99
+    d.components[2][0]=99
+    d.items[3].id=110
+    d.components[3][0]=110
+    when(mut d,4,70,0,6,0,25,0)
+    when(mut d,3,99,0,14,0,4,0)
+    when(mut d,ON_PHASE,4,0,2,99,0,0)
+    let s=begin(d)
+    let start=s.clone()
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    assert log.contacts.len()==1 && log.contacts[0].id==70 && log.contacts[0].link==99
+    assert s.events[0].code==EVENT_PRESS && s.events[0].id==70
+    assert s.events[1].code==EVENT_OPEN && s.events[1].id==99
+    let f=observe_tick(start,s)
+    assert f.actions.len()==2 && f.actions[0].subject==70 && f.actions[0].action==6
+    assert f.actions[1].subject==99 && f.actions[1].action==14 && s.phase==4 && s.score==25
+    assert f.gates.len()==2 && f.gates[0].open && f.gates[1].open
+    let early=s.clone()
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    let g=observe_tick(early,s)
+    assert g.actions.len()==1 && g.actions[0].subject==0 && g.actions[0].phase==4
+    assert g.actions[0].object==99 && g.actions[0].times==1
+    assert g.gates.len()==1 && !g.gates[0].open && g.gates[0].id==99
+}
+
+test "inspection caps contacts, prerequisites and actions without altering gameplay" {
+    let d=world_of(WIN_GOAL|WIN_COLLECT)
+    for _ in 0u32..12 {
+        let _=add(mut d,PICKUP,8,0,3,1)
+        let _=add(mut d,ZONE,0,0,1,1)
+        when(mut d,1,0,0,6,0,1,0)
+    }
+    let _=add(mut d,GOAL,0,0,0,1)
+    let s=begin(d)
+    let start=s.clone()
+    let land=Land {}
+    let log=HitLog { inspect_contacts:true }
+    assert step_observed(mut s,0,0,0,mut land,mut log)==1
+    let f=observe_tick(start,s)
+    assert f.actions.len()==8 && f.actions_more==4 && s.score==12
+    assert f.objective.required_left==12 && f.objective.left.len()==8 && f.objective.left_more==5
+    assert !f.objective.goal_open && log.contacts.len()==8 && log.contacts_more==5
+    let other=start.clone()
+    assert step(mut other,0,0,0) && first_difference(other,s).is_none()
+}
+
+test "inspection never changes the digest over six existing games" {
+    provide { std.sys.Host } {
+        for name in GAMES {
+            let (a,_)=start_sample(name,7)?
+            let b=a.clone()
+            let land=Land {}
+            let log=HitLog { inspect_contacts:true }
+            let dice=Dice { roll:17 }
+            for n in 0u32..300 {
+                play_on(mut a,mut dice,1)
+                let before=b.clone()
+                assert step_observed(mut b,dice.x,dice.z,dice.keys,mut land,mut log)==1
+                let _=observe_tick(before,b)
+                if n%10==0 || n==299 { assert first_difference(a,b).is_none() && digest(a)==digest(b) }
+            }
+        }
+    }
+}

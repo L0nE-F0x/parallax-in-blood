@@ -1,0 +1,47 @@
+namespace squares
+
+/// Check identities before a game or export starts. The index hash binds
+/// the square bytes used here to the payload. Read only named squares, one
+/// at a time, using the same parser and byte limits as ordinary streaming.
+pub fn scenery_targets(doc:play.Doc,w:regions.World,folder:str) -> Option<play.Issue> needs { std.sys.Fs } {
+    let used=0u64
+    for i in 0u64..doc.rules.len() {
+        let r=doc.rules[i]
+        if r[3]!=play.REMOVE_SCENERY { continue }
+        used+=1
+        if used>play.MAX_RULES || r[4]<1 || r[4]>play.ID_LIMIT || r[5]<0 || r[5]>4095 {
+            return .Some(play.Issue { code:"scenery_target",id:r[4],message:"Invalid streamed placement or square in rule $i." })
+        }
+    }
+    if used==0 { return .None }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    let previous= -1i32
+    for i in 0u64..doc.rules.len() {
+        let r=doc.rules[i]
+        if r[3]!=play.REMOVE_SCENERY { continue }
+        let (rx,rz)=(r[5]%64-32,r[5]/64-32)
+        let id=r[4]
+        let hint="Rule $i removes placement $id in square ($rx,$rz)."
+        let index=regions.row_at(w,rx,rz)
+        if index<0 {
+            return .Some(play.Issue { code:"scenery_target",id,message:"$hint That square is absent. Query the current world and retarget the rule." })
+        }
+        if index!=previous {
+            let data=std.sys.Fs.read_regular_bounded_nofollow("$folder/${rx}_$rz.pxs",regions.SCENE_BYTES) ?? {
+                return .Some(play.Issue { code:"scenery_target",id,message:"$hint Cannot read that square. Restore it or rebuild the world index." })
+            }
+            let code=regions.read_region(w,index.to_u64(),data.view_of(),mut items.view_of_mut())
+            if code!=regions.OK {
+                return .Some(play.Issue { code:"scenery_target",id,message:"$hint ${regions.reason(code)}" })
+            }
+            previous=index
+        }
+        let found=for k in 0u64..w.rows[index.to_u64()].count.to_u64() {
+            if items[k].id==id { break true }
+        } else { false }
+        if !found {
+            return .Some(play.Issue { code:"scenery_target",id,message:"$hint That ID is absent. Query the current world and retarget the rule." })
+        }
+    }
+    .None
+}

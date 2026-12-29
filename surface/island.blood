@@ -1,0 +1,478 @@
+namespace surface
+
+// Metres, Y up. The GPU reads this same grid at texel centres. Each 128 m
+// terrain tile shares its last row and column with its neighbours.
+pub const SIDE: u64 = 2049
+priv const EDGE: f64 = 2048.0
+priv const CELL: f64 = 2.0
+
+@inline
+@overflow(wrap)
+priv fn lattice(x: i32, z: i32, seed: u32) -> f32 {
+    let h = x.to_u32() * 0x8da6b343u32 ^ z.to_u32() * 0xd8163841u32 ^ seed
+    h = (h ^ (h >> 16)) * 0x7feb352du32
+    h = (h ^ (h >> 15)) * 0x846ca68bu32
+    ((h ^ (h >> 16)) >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+@inline
+priv fn noise(x: f32, z: f32, seed: u32) -> f32 {
+    let i = x.floor().to_i32()
+    let j = z.floor().to_i32()
+    let u = x - i.to_f32()
+    let v = z - j.to_f32()
+    u = u*u*(3.0 - 2.0*u)
+    v = v*v*(3.0 - 2.0*v)
+    let a = lattice(i,j,seed)
+    let b = lattice(i+1,j,seed)
+    let c = lattice(i,j+1,seed)
+    let d = lattice(i+1,j+1,seed)
+    (a + u*(b-a)) * (1.0-v) + (c + u*(d-c)) * v
+}
+
+@inline
+priv fn cone(x: f32, z: f32, summit: f32, slope: f32) -> f32 {
+    summit - (x*x + z*z).sqrt() * slope
+}
+
+@inline
+priv fn max_cone(current: f32, x: f32, z: f32, summit: f32, slope: f32) -> f32 {
+    if summit <= current { return current }
+    let gap = summit - current
+    let r2 = x*x + z*z
+    if r2 * (slope * slope) > gap * gap * 1.0001f32 + 1.0f32 { return current }
+    std.num.max(current, summit - r2.sqrt() * slope)
+}
+
+// A chain of eroded volcanic cones. Warp their drainage lines before
+// layering ridges, so the coast and summit contours bend together.
+priv fn relief(x: f32, z: f32, seed: u32) -> f32 {
+    let u = x + 128.0*noise(x/295.0,z/295.0,seed) + 31.0*noise(x/83.0,z/83.0,seed)
+    let v = z + 122.0*noise(z/307.0,x/307.0,seed ^ 7) + 33.0*noise(z/78.0,x/78.0,seed ^ 7)
+    let h = cone(u+330.0,v+175.0,638.0,0.84)
+    h = max_cone(h,u+755.0,v-203.0,405.0,0.84)
+    h = max_cone(h,u+1010.0,v-620.0,339.0,0.70)
+    h = max_cone(h,u+930.0,v+550.0,473.0,0.73)
+    h = max_cone(h,u+80.0,v-245.0,197.0,0.78)
+    h = max_cone(h,u+410.0,v-919.0,186.0,0.52)
+    h = max_cone(h,u-980.0,v+554.0,316.0,0.86)
+    h = max_cone(h,u-735.0,v-91.0,133.0,0.74)
+    h = max_cone(h,u-80.0,v+1340.0,342.0,0.83)
+    if h < -210.0 { return -100.0 }
+    let gain = std.num.clamp(0.55f32 + h*0.0017,0.39f32,1.0f32)
+    let height = h
+    let px = x / 229.0
+    let pz = z / 229.0
+    let amp = 149.0f32
+    for _ in 0..7 {
+        let ridge = 0.39 - noise(px,pz,seed ^ 91).abs()
+        height += gain * amp * ridge
+        let rotated = 1.64 * px - 1.23 * pz + 2.76
+        pz = 1.23 * px + 1.64 * pz + 3.31
+        px = rotated
+        amp *= 0.493
+    }
+    // A shelf with space to walk between the surf and the steeper slopes.
+    let shore = std.num.clamp(height.abs()/78.0,0.0f32,1.0f32)
+    height * (0.23 + 0.77*shore*shore*(3.0-2.0*shore))
+}
+
+pub const ASTER: i32 = 0
+pub const RIME: i32 = 1
+pub const EMBER: i32 = 2
+
+/// A project-only stage, never a member of the streaming archipelago.
+/// Keep the plane above the dry-site threshold and align every mesh to it.
+pub const GRID: i32 = 3
+pub const GRID_Y: f64 = 1.0
+
+pub fn grid_map() -> Vec<f32> {
+    Vec.filled(SIDE*SIDE,GRID_Y.to_f32())
+}
+
+pub fn project_map(seed:u64,world:i32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if world==GRID { return grid_map() }
+    island_map(seed,world)
+}
+
+@inline
+priv fn fade(t: f32) -> f32 {
+    let u=std.num.clamp(t,0.0f32,1.0f32)
+    u*u*(3.0-2.0*u)
+}
+
+// A low marine terrace below the snow line. At Rime, a tidal channel
+// cuts west into the terrace between the landing and the beacon.
+priv fn outpost(x: f32,z: f32,h: f32,key: u32,ice: bool) -> f32 {
+    let dx=x+218.0
+    let dz=z-1218.0
+    let r2=dx*dx+dz*dz
+    if r2>260.0f32*260.0f32 { return h }
+    let d=r2.sqrt()
+    if d>260.0 { return h }
+    let t=fade((d-70.0)/190.0+0.17*noise(x/64.0,z/52.0,key)*fade((d-70.0)/55.0)*fade((260.0-d)/55.0))
+    let bluff=3.6 + 0.42*noise(x/8.0,z/8.0,key) + 1.25*noise(x/31.0,z/31.0,key)
+    let ledge=bluff*(1.0-t)+t*h
+    if ice {
+        let axis=z-1234.0-(1.5+0.13*std.num.max(0.0f32,dx-41.0))*noise(x/28.0,0.0,key)
+        let end=std.num.min(0.0f32,x+210.0)
+        let width=5.4+std.num.max(0.0f32,dx-18.0)*0.098
+        let bed=((axis*axis+end*end).sqrt()-width)*0.80
+        let carve=(1.0-fade((d-175.0)/85.0))*(1.0-fade((bed-9.0)/28.0))
+        ledge+=carve*(std.num.min(ledge,std.num.max(-7.0f32,bed))-ledge)
+    }
+    ledge
+}
+
+priv fn region_height(x: f32,z: f32,key: u32,island: i32) -> f32 {
+    if island==ASTER { return relief(x,z,key) }
+    let a=noise(x/329.0,z/329.0,key)
+    let b=noise(z/271.0,x/271.0,key^173)
+    let u=x+125.0*a+36.0*noise(x/90.0,z/90.0,key)
+    let v=z+148.0*b+37.0*noise(z/83.0,x/83.0,key)
+    let h= -100.0f32
+    if island==RIME {
+        // Parallel glacial ridges, cut by a long sound with a side arm.
+        h=cone((u+672.0)*1.22,v-124.0,943.0,0.83)
+        h=max_cone(h,(u-643.0)*1.34,v+173.0,909.0,0.87)
+        h=max_cone(h,u+83.0,v+883.0,762.0,1.1)
+        h=max_cone(h,u+440.0,v-927.0,369.0,0.82)
+        h=std.num.min(h,(u.abs()-110.0)*1.7+std.num.max(0.0f32,-v-450.0))
+        h=std.num.min(h,((v-u*0.46+39.0).abs()-27.0)*2.0+std.num.max(0.0f32,u))
+        if h> -160.0 {
+            let ridge=0.48-noise(u/185.0,v/225.0,key^67).abs()
+            let detail=0.45-noise(x/45.0,z/51.0,key^31).abs()
+            h+=(225.0*ridge+61.0*detail+16.0*noise(z/14.0,x/14.0,key))*(0.48+0.52*fade(h/210.0))
+            h*=0.26+0.74*fade(h.abs()/96.0)
+        }
+    } else {
+        // Eroded, flat-topped mesas around a drowned caldera. Harder
+        // bands resist erosion and leave steps of exposed sandstone.
+        let r=(u*u+v*v).sqrt()
+        let rim=610.0-(r-906.0).abs()-0.23*(v+0.22*u).abs()
+        let channel=(u-0.24*v).abs()-146.0
+        let rock=std.num.min(rim,channel)+98.0*noise(u/175.0,v/154.0,key^17)
+        if rock> -140.0 {
+            let mesa=std.num.min(rock,404.0f32)
+            let layers=(mesa/62.0).floor()
+            let step=fade((mesa/62.0-layers-0.28)/0.31)
+            let dune=4.3*(x*0.053+z*0.109+2.0*a).sin()+2.9*noise(x/27.0,z/36.0,key)
+            h=mesa*0.20+39.0*(layers+step)+dune+13.0*b
+            h*=0.30+0.70*fade(h.abs()/52.0)
+        }
+    }
+    outpost(x,z,h,key,island==RIME)
+}
+
+// ---------------------------------------------------------------------------
+// 8-wide AVX2 SIMD procedural terrain kernel (bit-exact with scalar above).
+// Uses branchless magic-bias IEEE-754 floor (exact for |x| < 2^22), Murmur3
+// u32x8 lattice hashing, conservative domain-warp bounding-circle culling,
+// and identical non-FMA IEEE-754 arithmetic order for 0-ULP reproducibility.
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn floor8(x: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let magic = std.simd.f32x8.splat(12582912.0f32)
+    let rounded = (x + magic) - magic
+    let fl = std.simd.f32x8.select(rounded > x, rounded - std.simd.f32x8.splat(1.0f32), rounded)
+    let biased = fl + magic
+    let raw = [0u8; 32]
+    std.simd.f32x8.store(biased, mut raw, 0)
+    let bits = std.simd.u32x8.load(raw, 0)
+    (bits - std.simd.u32x8.splat(0x4b400000u32), fl)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lattice8(ix: simd<u32, 8>, iz: simd<u32, 8>, seed: simd<u32, 8>) -> simd<f32, 8> {
+    let h = ix * std.simd.u32x8.splat(0x8da6b343u32) ^ iz * std.simd.u32x8.splat(0xd8163841u32) ^ seed
+    h = (h ^ (h >> std.simd.u32x8.splat(16u32))) * std.simd.u32x8.splat(0x7feb352du32)
+    h = (h ^ (h >> std.simd.u32x8.splat(15u32))) * std.simd.u32x8.splat(0x846ca68bu32)
+    let m = (h ^ (h >> std.simd.u32x8.splat(16u32))) >> std.simd.u32x8.splat(8u32)
+    let raw = [0u8; 32]
+    std.simd.u32x8.store(m, mut raw, 0)
+    let mi = std.simd.i32x8.load(raw, 0)
+    std.simd.i32x8.to_f32(mi) / std.simd.f32x8.splat(8388608.0f32) - std.simd.f32x8.splat(1.0f32)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn noise8(x: simd<f32, 8>, z: simd<f32, 8>, seed: simd<u32, 8>) -> simd<f32, 8> {
+    let (ix, fx) = floor8(x)
+    let (iz, fz) = floor8(z)
+    let one_u = std.simd.u32x8.splat(1u32)
+    let u = x - fx
+    let v = z - fz
+    u = u * u * (std.simd.f32x8.splat(3.0f32) - std.simd.f32x8.splat(2.0f32) * u)
+    v = v * v * (std.simd.f32x8.splat(3.0f32) - std.simd.f32x8.splat(2.0f32) * v)
+    let a = lattice8(ix, iz, seed)
+    let b = lattice8(ix + one_u, iz, seed)
+    let c = lattice8(ix, iz + one_u, seed)
+    let d = lattice8(ix + one_u, iz + one_u, seed)
+    (a + u * (b - a)) * (std.simd.f32x8.splat(1.0f32) - v) + (c + u * (d - c)) * v
+}
+
+@inline(always)
+priv fn fade8(t: simd<f32, 8>) -> simd<f32, 8> {
+    let u = std.simd.f32x8.clamp(t, 0.0f32, 1.0f32)
+    u * u * (std.simd.f32x8.splat(3.0f32) - std.simd.f32x8.splat(2.0f32) * u)
+}
+
+@inline(always)
+priv fn cone8(x: simd<f32, 8>, z: simd<f32, 8>, summit: f32, slope: f32) -> simd<f32, 8> {
+    std.simd.f32x8.splat(summit) - std.simd.f32x8.sqrt(x * x + z * z) * std.simd.f32x8.splat(slope)
+}
+
+// Conservative domain-warp bounding-circle reject for Cape Aster.
+// Since |noise| <= 1, |u - x| <= 159 and |v - z| <= 155. For an 8-column
+// block spanning [x0, x0 + span], midpoint xm = x0 + 0.5*span satisfies
+// |u - xm| <= 159 + 0.5*span and |v - z| <= 155, giving radial pad <= pad.
+@inline(always)
+priv fn aster_block_ocean(xm: f32, z: f32, pad: f32) -> bool {
+    let d0x = xm + 330.0f32; let d0z = z + 175.0f32
+    let r0 = 1009.6f32 + pad
+    if d0x * d0x + d0z * d0z <= r0 * r0 { return false }
+    let d1x = xm + 755.0f32; let d1z = z - 203.0f32
+    let r1 = 732.2f32 + pad
+    if d1x * d1x + d1z * d1z <= r1 * r1 { return false }
+    let d2x = xm + 1010.0f32; let d2z = z - 620.0f32
+    let r2 = 784.3f32 + pad
+    if d2x * d2x + d2z * d2z <= r2 * r2 { return false }
+    let d3x = xm + 930.0f32; let d3z = z + 550.0f32
+    let r3 = 935.7f32 + pad
+    if d3x * d3x + d3z * d3z <= r3 * r3 { return false }
+    let d4x = xm + 80.0f32; let d4z = z - 245.0f32
+    let r4 = 521.8f32 + pad
+    if d4x * d4x + d4z * d4z <= r4 * r4 { return false }
+    let d5x = xm + 410.0f32; let d5z = z - 919.0f32
+    let r5 = 761.6f32 + pad
+    if d5x * d5x + d5z * d5z <= r5 * r5 { return false }
+    let d6x = xm - 980.0f32; let d6z = z + 554.0f32
+    let r6 = 611.7f32 + pad
+    if d6x * d6x + d6z * d6z <= r6 * r6 { return false }
+    let d7x = xm - 735.0f32; let d7z = z - 91.0f32
+    let r7 = 463.6f32 + pad
+    if d7x * d7x + d7z * d7z <= r7 * r7 { return false }
+    let d8x = xm - 80.0f32; let d8z = z + 1340.0f32
+    let r8 = 665.1f32 + pad
+    d8x * d8x + d8z * d8z > r8 * r8
+}
+
+priv fn relief8(x: simd<f32, 8>, z: simd<f32, 8>, seed: simd<u32, 8>) -> simd<f32, 8> {
+    let seed7 = seed ^ std.simd.u32x8.splat(7u32)
+    let u = x + std.simd.f32x8.splat(128.0f32) * noise8(x / std.simd.f32x8.splat(295.0f32), z / std.simd.f32x8.splat(295.0f32), seed)
+              + std.simd.f32x8.splat(31.0f32) * noise8(x / std.simd.f32x8.splat(83.0f32), z / std.simd.f32x8.splat(83.0f32), seed)
+    let v = z + std.simd.f32x8.splat(122.0f32) * noise8(z / std.simd.f32x8.splat(307.0f32), x / std.simd.f32x8.splat(307.0f32), seed7)
+              + std.simd.f32x8.splat(33.0f32) * noise8(z / std.simd.f32x8.splat(78.0f32), x / std.simd.f32x8.splat(78.0f32), seed7)
+    let h = cone8(u + std.simd.f32x8.splat(330.0f32), v + std.simd.f32x8.splat(175.0f32), 638.0f32, 0.84f32)
+    h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(755.0f32), v - std.simd.f32x8.splat(203.0f32), 405.0f32, 0.84f32))
+    h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(1010.0f32), v - std.simd.f32x8.splat(620.0f32), 339.0f32, 0.70f32))
+    h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(930.0f32), v + std.simd.f32x8.splat(550.0f32), 473.0f32, 0.73f32))
+    h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(80.0f32), v - std.simd.f32x8.splat(245.0f32), 197.0f32, 0.78f32))
+    h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(410.0f32), v - std.simd.f32x8.splat(919.0f32), 186.0f32, 0.52f32))
+    h = std.simd.f32x8.max(h, cone8(u - std.simd.f32x8.splat(980.0f32), v + std.simd.f32x8.splat(554.0f32), 316.0f32, 0.86f32))
+    h = std.simd.f32x8.max(h, cone8(u - std.simd.f32x8.splat(735.0f32), v - std.simd.f32x8.splat(91.0f32), 133.0f32, 0.74f32))
+    h = std.simd.f32x8.max(h, cone8(u - std.simd.f32x8.splat(80.0f32), v + std.simd.f32x8.splat(1340.0f32), 342.0f32, 0.83f32))
+    let ocean = std.simd.f32x8.splat(-100.0f32)
+    let active = h >= std.simd.f32x8.splat(-210.0f32)
+    if !std.simd.boolx8.any(active) { return ocean }
+    let gain = std.simd.f32x8.clamp(std.simd.f32x8.splat(0.55f32) + h * std.simd.f32x8.splat(0.0017f32), 0.39f32, 1.0f32)
+    let height = h
+    let px = x / std.simd.f32x8.splat(229.0f32)
+    let pz = z / std.simd.f32x8.splat(229.0f32)
+    let amp = 149.0f32
+    let seed91 = seed ^ std.simd.u32x8.splat(91u32)
+    for _ in 0..7 {
+        let ridge = std.simd.f32x8.splat(0.39f32) - std.simd.f32x8.abs(noise8(px, pz, seed91))
+        height = height + gain * std.simd.f32x8.splat(amp) * ridge
+        let rotated = std.simd.f32x8.splat(1.64f32) * px - std.simd.f32x8.splat(1.23f32) * pz + std.simd.f32x8.splat(2.76f32)
+        pz = std.simd.f32x8.splat(1.23f32) * px + std.simd.f32x8.splat(1.64f32) * pz + std.simd.f32x8.splat(3.31f32)
+        px = rotated
+        amp *= 0.493f32
+    }
+    let shore = std.simd.f32x8.clamp(std.simd.f32x8.abs(height) / std.simd.f32x8.splat(78.0f32), 0.0f32, 1.0f32)
+    let shaped = height * (std.simd.f32x8.splat(0.23f32) + std.simd.f32x8.splat(0.77f32) * shore * shore * (std.simd.f32x8.splat(3.0f32) - std.simd.f32x8.splat(2.0f32) * shore))
+    std.simd.f32x8.select(active, shaped, ocean)
+}
+
+priv fn outpost8(x: simd<f32, 8>, z: simd<f32, 8>, h: simd<f32, 8>, key: simd<u32, 8>, ice: bool) -> simd<f32, 8> {
+    let dx = x + std.simd.f32x8.splat(218.0f32)
+    let dz = z - std.simd.f32x8.splat(1218.0f32)
+    let r2 = dx * dx + dz * dz
+    let near = r2 <= std.simd.f32x8.splat(260.0f32 * 260.0f32)
+    if !std.simd.boolx8.any(near) { return h }
+    let d = std.simd.f32x8.sqrt(r2)
+    let inside = d <= std.simd.f32x8.splat(260.0f32)
+    if !std.simd.boolx8.any(inside) { return h }
+    let t = fade8((d - std.simd.f32x8.splat(70.0f32)) / std.simd.f32x8.splat(190.0f32)
+        + std.simd.f32x8.splat(0.17f32) * noise8(x / std.simd.f32x8.splat(64.0f32), z / std.simd.f32x8.splat(52.0f32), key)
+        * fade8((d - std.simd.f32x8.splat(70.0f32)) / std.simd.f32x8.splat(55.0f32))
+        * fade8((std.simd.f32x8.splat(260.0f32) - d) / std.simd.f32x8.splat(55.0f32)))
+    let bluff = std.simd.f32x8.splat(3.6f32)
+        + std.simd.f32x8.splat(0.42f32) * noise8(x / std.simd.f32x8.splat(8.0f32), z / std.simd.f32x8.splat(8.0f32), key)
+        + std.simd.f32x8.splat(1.25f32) * noise8(x / std.simd.f32x8.splat(31.0f32), z / std.simd.f32x8.splat(31.0f32), key)
+    let ledge = bluff * (std.simd.f32x8.splat(1.0f32) - t) + t * h
+    if ice {
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let axis = z - std.simd.f32x8.splat(1234.0f32)
+            - (std.simd.f32x8.splat(1.5f32) + std.simd.f32x8.splat(0.13f32) * std.simd.f32x8.max(zero, dx - std.simd.f32x8.splat(41.0f32)))
+            * noise8(x / std.simd.f32x8.splat(28.0f32), zero, key)
+        let end = std.simd.f32x8.min(zero, x + std.simd.f32x8.splat(210.0f32))
+        let width = std.simd.f32x8.splat(5.4f32) + std.simd.f32x8.max(zero, dx - std.simd.f32x8.splat(18.0f32)) * std.simd.f32x8.splat(0.098f32)
+        let bed = (std.simd.f32x8.sqrt(axis * axis + end * end) - width) * std.simd.f32x8.splat(0.80f32)
+        let carve = (std.simd.f32x8.splat(1.0f32) - fade8((d - std.simd.f32x8.splat(175.0f32)) / std.simd.f32x8.splat(85.0f32)))
+            * (std.simd.f32x8.splat(1.0f32) - fade8((bed - std.simd.f32x8.splat(9.0f32)) / std.simd.f32x8.splat(28.0f32)))
+        ledge = ledge + carve * (std.simd.f32x8.min(ledge, std.simd.f32x8.max(std.simd.f32x8.splat(-7.0f32), bed)) - ledge)
+    }
+    std.simd.f32x8.select(inside, ledge, h)
+}
+
+priv fn region_height8(x: simd<f32, 8>, z: simd<f32, 8>, key: simd<u32, 8>, island: i32) -> simd<f32, 8> {
+    if island == ASTER { return relief8(x, z, key) }
+    let a = noise8(x / std.simd.f32x8.splat(329.0f32), z / std.simd.f32x8.splat(329.0f32), key)
+    let b = noise8(z / std.simd.f32x8.splat(271.0f32), x / std.simd.f32x8.splat(271.0f32), key ^ std.simd.u32x8.splat(173u32))
+    let u = x + std.simd.f32x8.splat(125.0f32) * a + std.simd.f32x8.splat(36.0f32) * noise8(x / std.simd.f32x8.splat(90.0f32), z / std.simd.f32x8.splat(90.0f32), key)
+    let v = z + std.simd.f32x8.splat(148.0f32) * b + std.simd.f32x8.splat(37.0f32) * noise8(z / std.simd.f32x8.splat(83.0f32), x / std.simd.f32x8.splat(83.0f32), key)
+    let h = std.simd.f32x8.splat(-100.0f32)
+    if island == RIME {
+        let zero = std.simd.f32x8.splat(0.0f32)
+        h = cone8((u + std.simd.f32x8.splat(672.0f32)) * std.simd.f32x8.splat(1.22f32), v - std.simd.f32x8.splat(124.0f32), 943.0f32, 0.83f32)
+        h = std.simd.f32x8.max(h, cone8((u - std.simd.f32x8.splat(643.0f32)) * std.simd.f32x8.splat(1.34f32), v + std.simd.f32x8.splat(173.0f32), 909.0f32, 0.87f32))
+        h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(83.0f32), v + std.simd.f32x8.splat(883.0f32), 762.0f32, 1.1f32))
+        h = std.simd.f32x8.max(h, cone8(u + std.simd.f32x8.splat(440.0f32), v - std.simd.f32x8.splat(927.0f32), 369.0f32, 0.82f32))
+        h = std.simd.f32x8.min(h, (std.simd.f32x8.abs(u) - std.simd.f32x8.splat(110.0f32)) * std.simd.f32x8.splat(1.7f32) + std.simd.f32x8.max(zero, std.simd.f32x8.neg(v) - std.simd.f32x8.splat(450.0f32)))
+        h = std.simd.f32x8.min(h, (std.simd.f32x8.abs(v - u * std.simd.f32x8.splat(0.46f32) + std.simd.f32x8.splat(39.0f32)) - std.simd.f32x8.splat(27.0f32)) * std.simd.f32x8.splat(2.0f32) + std.simd.f32x8.max(zero, u))
+        let active = h > std.simd.f32x8.splat(-160.0f32)
+        if std.simd.boolx8.any(active) {
+            let ridge = std.simd.f32x8.splat(0.48f32) - std.simd.f32x8.abs(noise8(u / std.simd.f32x8.splat(185.0f32), v / std.simd.f32x8.splat(225.0f32), key ^ std.simd.u32x8.splat(67u32)))
+            let detail = std.simd.f32x8.splat(0.45f32) - std.simd.f32x8.abs(noise8(x / std.simd.f32x8.splat(45.0f32), z / std.simd.f32x8.splat(51.0f32), key ^ std.simd.u32x8.splat(31u32)))
+            let h2 = h + (std.simd.f32x8.splat(225.0f32) * ridge + std.simd.f32x8.splat(61.0f32) * detail + std.simd.f32x8.splat(16.0f32) * noise8(z / std.simd.f32x8.splat(14.0f32), x / std.simd.f32x8.splat(14.0f32), key)) * (std.simd.f32x8.splat(0.48f32) + std.simd.f32x8.splat(0.52f32) * fade8(h / std.simd.f32x8.splat(210.0f32)))
+            let h3 = h2 * (std.simd.f32x8.splat(0.26f32) + std.simd.f32x8.splat(0.74f32) * fade8(std.simd.f32x8.abs(h2) / std.simd.f32x8.splat(96.0f32)))
+            h = std.simd.f32x8.select(active, h3, h)
+        }
+    } else {
+        let r = std.simd.f32x8.sqrt(u * u + v * v)
+        let rim = std.simd.f32x8.splat(610.0f32) - std.simd.f32x8.abs(r - std.simd.f32x8.splat(906.0f32)) - std.simd.f32x8.splat(0.23f32) * std.simd.f32x8.abs(v + std.simd.f32x8.splat(0.22f32) * u)
+        let channel = std.simd.f32x8.abs(u - std.simd.f32x8.splat(0.24f32) * v) - std.simd.f32x8.splat(146.0f32)
+        let rock = std.simd.f32x8.min(rim, channel) + std.simd.f32x8.splat(98.0f32) * noise8(u / std.simd.f32x8.splat(175.0f32), v / std.simd.f32x8.splat(154.0f32), key ^ std.simd.u32x8.splat(17u32))
+        let active = rock > std.simd.f32x8.splat(-140.0f32)
+        if std.simd.boolx8.any(active) {
+            let mesa = std.simd.f32x8.min(rock, std.simd.f32x8.splat(404.0f32))
+            let ratio = mesa / std.simd.f32x8.splat(62.0f32)
+            let (_, layers) = floor8(ratio)
+            let step = fade8((ratio - layers - std.simd.f32x8.splat(0.28f32)) / std.simd.f32x8.splat(0.31f32))
+            let phase = std.simd.f32x8.to_array(x * std.simd.f32x8.splat(0.053f32) + z * std.simd.f32x8.splat(0.109f32) + std.simd.f32x8.splat(2.0f32) * a)
+            let sines = std.simd.f32x8.from_array([
+                phase[0].sin(), phase[1].sin(), phase[2].sin(), phase[3].sin(),
+                phase[4].sin(), phase[5].sin(), phase[6].sin(), phase[7].sin(),
+            ])
+            let dune = std.simd.f32x8.splat(4.3f32) * sines + std.simd.f32x8.splat(2.9f32) * noise8(x / std.simd.f32x8.splat(27.0f32), z / std.simd.f32x8.splat(36.0f32), key)
+            let he = mesa * std.simd.f32x8.splat(0.20f32) + std.simd.f32x8.splat(39.0f32) * (layers + step) + dune + std.simd.f32x8.splat(13.0f32) * b
+            let he2 = he * (std.simd.f32x8.splat(0.30f32) + std.simd.f32x8.splat(0.70f32) * fade8(std.simd.f32x8.abs(he) / std.simd.f32x8.splat(52.0f32)))
+            h = std.simd.f32x8.select(active, he2, h)
+        }
+    }
+    outpost8(x, z, h, key, island == RIME)
+}
+
+priv fn fill_row_simd(mut row_dst: [f32], z: f32, key: u32, island: i32, step: f32) {
+    let n = row_dst.len()
+    let kv = std.simd.u32x8.splat(key)
+    let zv = std.simd.f32x8.splat(z)
+    let offsets = std.simd.f32x8.from_array([0.0f32, step, 2.0f32*step, 3.0f32*step, 4.0f32*step, 5.0f32*step, 6.0f32*step, 7.0f32*step])
+    let pad = 223.0f32 + 3.5f32 * step
+    let ocean = std.simd.f32x8.splat(-100.0f32)
+    let col = 0u64
+    while col + 8 <= n {
+        let x0 = col.to_f32() * step - 2048.0f32
+        let vals = if island == ASTER && aster_block_ocean(x0 + 3.5f32 * step, z, pad) {
+            ocean
+        } else {
+            region_height8(std.simd.f32x8.splat(x0) + offsets, zv, kv, island)
+        }
+        std.simd.f32x8.store_slice(vals, mut row_dst, col)
+        col += 8
+    }
+    while col < n {
+        row_dst[col] = region_height(col.to_f32() * step - 2048.0f32, z, key, island)
+        col += 1
+    }
+}
+
+/// Zero-copy parallel strip generator writing `rows * SIDE` samples directly
+/// into `dst[0 .. rows * SIDE]` using the 8-wide AVX2 terrain kernel.
+pub fn fill_strip(seed: u64, island: i32, first: u64, rows: u64, mut dst: [f32]) -> bool needs { std.tasks.Tasks } {
+    if rows == 0 || first + rows > SIDE || island < ASTER || island > EMBER || dst.len() < rows * SIDE { return false }
+    let key = (std.rand.splitmix_mix(seed) >> 32).to_u32()
+    std.tasks.par_for_chunks_mut(mut dst[0..rows * SIDE], SIDE * 4, |chunk: u64, mut data: [f32]| -> () {
+        for row in 0u64..data.len() / SIDE {
+            let z = (first + 4 * chunk + row).to_f32() * 2.0f32 - 2048.0f32
+            fill_row_simd(mut data[row * SIDE..(row + 1) * SIDE], z, key, island, 2.0f32)
+        }
+    })
+    true
+}
+
+/// Serial single-thread strip generator (same 8-wide SIMD kernel, no Tasks
+/// service) for deterministic single-core throughput benchmarking.
+pub fn fill_strip_serial(seed: u64, island: i32, first: u64, rows: u64, mut dst: [f32]) -> bool {
+    if rows == 0 || first + rows > SIDE || island < ASTER || island > EMBER || dst.len() < rows * SIDE { return false }
+    let key = (std.rand.splitmix_mix(seed) >> 32).to_u32()
+    for row in 0u64..rows {
+        let z = (first + row).to_f32() * 2.0f32 - 2048.0f32
+        fill_row_simd(mut dst[row * SIDE..(row + 1) * SIDE], z, key, island, 2.0f32)
+    }
+    true
+}
+
+// Each strip uses absolute sample indices, including the last edge row.
+// Cold starts and chart transfers generate exactly the same triangles.
+pub fn strip(seed: u64,island: i32,first: u64,end: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    if first>=end || end>SIDE || island<ASTER || island>EMBER { return [] }
+    let rows = end - first
+    let result=Vec.filled(SIDE*rows,0.0f32)
+    let _ = fill_strip(seed,island,first,rows,mut result.view_of_mut())
+    result
+}
+
+pub fn island_map(seed: u64,island: i32) -> Vec<f32> needs { std.tasks.Tasks } {
+    strip(seed,island,0,SIDE)
+}
+
+pub fn map(seed: u64) -> Vec<f32> needs { std.tasks.Tasks } { island_map(seed,ASTER) }
+
+// One sample every 16 m. These coincide exactly with every eighth vertex
+// of the incoming grid. Only patch bounds stay on the CPU after upload.
+pub const PREVIEW_SIDE: u64 = (SIDE-1)/8+1
+pub fn preview(seed: u64,island: i32) -> Vec<f32> needs { std.tasks.Tasks } {
+    if island<ASTER || island>EMBER { return [] }
+    let result=Vec.filled(PREVIEW_SIDE*PREVIEW_SIDE,0.0f32)
+    let key=(std.rand.splitmix_mix(seed)>>32).to_u32()
+    std.tasks.par_for_chunks_mut(mut result.view_of_mut(),PREVIEW_SIDE,|row: u64, mut data: [f32]| -> () {
+        let z=row.to_f32()*16.0f32-2048.0f32
+        fill_row_simd(mut data, z, key, island, 16.0f32)
+    })
+    result
+}
+
+/// Sample the two triangles split along the top-right to bottom-left diagonal
+/// of the finest mesh, including on a slope where bilinear filtering differs.
+pub fn height(heights: Vec<f32>, x: f64, z: f64) -> f64 {
+    if heights.len()!=SIDE*SIDE || x.abs()>EDGE || z.abs()>EDGE { return -100.0 }
+    let u = (x+EDGE)/CELL
+    let v = (z+EDGE)/CELL
+    let i = std.num.min(u.to_u64(),SIDE-2)
+    let j = std.num.min(v.to_u64(),SIDE-2)
+    let s = u - i.to_f64()
+    let t = v - j.to_f64()
+    let k = i + j*SIDE
+    let b = heights[k+1].to_f64()
+    let c = heights[k+SIDE].to_f64()
+    if s+t<=1.0 {
+        heights[k].to_f64()*(1.0-s-t)+b*s+c*t
+    } else {
+        heights[k+SIDE+1].to_f64()*(s+t-1.0)+b*(1.0-t)+c*(1.0-s)
+    }
+}

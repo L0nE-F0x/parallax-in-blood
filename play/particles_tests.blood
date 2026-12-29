@@ -1,0 +1,53 @@
+namespace play
+
+test "burst seeks without state and never grows outside its output" {
+    let b=Burst { seed:0, count:32, nx:0.0,nz:1.0, z:5.0 }
+    let a=[0.0f32;256]
+    let rows=[0.0f32;256]
+    assert burst_rows(b,6,mut a)==32
+    let splats=0u32
+    for age in 0u32..38 {
+        let n=burst_rows(b,age,mut rows)
+        if age>=36 { assert n==0 }
+        let id= -1.0f32
+        for i in 0u64..n.to_u64() {
+            let j=i*8
+            for k in j..j+8 { assert rows[k].is_finite() }
+            assert rows[j+1]>=0.0f32 && rows[j+2]>5.0f32
+            assert rows[j+3]>0.0f32 && rows[j+4]>0.0f32 && rows[j+4]<=1.0f32
+            assert rows[j+7]>id
+            id=rows[j+7]
+            if rows[j+6]!=0.0f32 { splats+=1 }
+        }
+    }
+    assert splats>0 && burst_rows(b,6,mut rows)==32 && a==rows
+    b.seed=9
+    assert burst_rows(b,6,mut rows)==32 && a!=rows
+    let before=rows
+    b.count=33
+    assert burst_rows(b,0,mut rows)==0 && rows==before
+    b.count=32
+    let short=[1.0f32;255]
+    assert burst_rows(b,0,mut short)==0 && short==[1.0f32;255]
+    b.nz=0.0
+    assert burst_rows(b,0,mut rows)==0 && rows==before
+    b.nz=1.0
+    b.gravity=0.0
+    assert burst_rows(b,0,mut rows)==0 && rows==before
+}
+
+test "burst gravity and drag affect travel and the landing point stays still" {
+    let b=Burst { count:1, spread:0.0,offset:0.0,drag:0.0,nx:2.0 }
+    let free=[0.0f32;8]
+    let slow=[0.0f32;8]
+    assert burst_rows(b,4,mut free)==1
+    b.drag=3.5
+    b.gravity=85.0
+    assert burst_rows(b,4,mut slow)==1
+    assert slow[0]<free[0] && slow[1]<free[1] && slow[2]==0.0f32
+    b.lift=0.0
+    assert burst_rows(b,1,mut free)==1 && burst_rows(b,5,mut slow)==1
+    assert free[6]==1.0f32 && slow[6]==1.0f32
+    assert free[0]==slow[0] && free[3]<slow[3] && free[4]>slow[4]
+    assert burst_rows(b,6,mut slow)==0
+}

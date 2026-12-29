@@ -1,0 +1,103 @@
+namespace surface
+
+test "patrol follows the beach to the lighthouse with stable feet on dry ground" {
+    provide { std.tasks.PoolTasks } {
+        let heights=map(42)
+        let route=patrol(-183.0,1247.0,-213.0,1217.0)
+        let duration=patrol_duration(route)
+        assert duration>28.0 && duration<31.0
+        let (x,z)=patrol_position(route,duration)
+        assert (x+213.0).abs()<1e-7 && (z-1217.0).abs()<1e-7
+        let pilot=Pilot {}
+        for i in 0u64..=480u64 {
+            let t=i.to_f64()*duration/480.0
+            let pose=sample(route,t/CYCLE)
+            assert height(heights,pose.x,pose.z)>1.5
+            for side in [-1.0f64,1.0] {
+                let ankle=patrol_foot(heights,route,t/CYCLE,side)
+                let sole=point(ankle,0.0,-0.132,0.0)
+                let ground=height(heights,sole[0],sole[2])
+                assert ground>1.5 && sole[1]-ground>=-1e-6 && sole[1]-ground<0.111
+            }
+            for material in 1i32..5i32 {
+                let frame=patrol_frame(heights,pilot,route,t,material)
+                assert frame.len()==[12u64,17,15,6][material.to_u64()-1]*16
+                for v in frame { assert v.is_finite() }
+            }
+        }
+    }
+}
+
+test "patrol brakes, pivots, returns and closes the loop" {
+    let r=patrol(5.0,8.0,1.0,5.0)
+    let outward=sample(r,0.0)
+    let end=sample(r,r.cycles)
+    let turning=sample(r,r.cycles+TURN_CYCLES/2.0)
+    let back=sample(r,r.cycles+TURN_CYCLES)
+    let repeat=sample(r,(r.cycles+TURN_CYCLES)*2.0)
+    assert end.x==1.0 && end.z==5.0 && turning.x==end.x && back.z==end.z
+    assert (turning.fx*end.fx+turning.fz*end.fz).abs()<1e-9
+    assert (back.fx+end.fx).abs()<1e-9 && (back.fz+end.fz).abs()<1e-9
+    assert repeat.x==outward.x && repeat.z==outward.z && repeat.fx==outward.fx
+    let prev=outward
+    for i in 1u64..=1000u64 {
+        let pose=sample(r,i.to_f64()*0.02)
+        let dx=pose.x-prev.x
+        let dz=pose.z-prev.z
+        assert (dx*dx+dz*dz).sqrt()<=1.5*0.02*CYCLE+1e-8
+        assert pose.fx*prev.fx+pose.fz*prev.fz>0.999
+        prev=pose
+    }
+}
+
+test "patrol locks during stance, waves while stationary and handles a single waypoint" {
+    let h=Vec.filled(SIDE*SIDE,2.0f32)
+    let r=patrol(0.0,0.0,0.0,8.0)
+    let early=patrol_foot(h,r,2.01,1.0)
+    let late=patrol_foot(h,r,2.56,1.0)
+    assert (early.at[2]-late.at[2]).abs()<1e-8
+    let p=Pilot { x: 1.0, y: 4.0, z: 9.0 }
+    let a=patrol_idle_frame(h,p,r,true,GREETING,1)
+    let b=patrol_idle_frame(h,p,r,true,GREETING+0.2,1)
+    assert a.len()==12*16 && a[5*16+12]!=b[5*16+12]
+    for index in [7u64,11u64] {
+        for k in 0u64..16u64 { assert a[index*16+k]==b[index*16+k] }
+    }
+    let idle_route=patrol(0.0,8.0,0.0,8.0)
+    assert patrol_duration(idle_route)==0.0
+    let stationary=patrol_frame(h,p,idle_route,GREETING+patrol_duration(r),1)
+    for i in 0u64..a.len() { assert a[i]==stationary[i] }
+    assert patrol_frame([],p,r,0.0,1).is_empty()
+    assert patrol_frame(h,p,r,0.0,0).is_empty()
+}
+
+test "patrol greets a following player, pivots, and matches both walking poses" {
+    let h=Vec.filled(SIDE*SIDE,2.0f32)
+    let r=patrol(0.0,0.0,0.0,8.0)
+    let p=Pilot { x: 0.0,y: 3.7,z: -3.0 }
+    let idle=patrol_idle_frame(h,p,r,false,0.0,3)
+    assert idle[10]<0.0
+    for material in 1i32..5i32 {
+        let a=patrol_departure_frame(h,p,r,GREETING,material)
+        let b=patrol_frame(h,p,r,0.0,material)
+        assert a.len()==b.len()
+        for i in 0u64..a.len() { assert (a[i]-b[i]).abs()<1e-5 }
+    }
+    p.z=5.0
+    for material in 1i32..5i32 {
+        let a=patrol_frame(h,p,r,patrol_duration(r),material)
+        let b=patrol_idle_frame(h,p,r,true,0.0,material)
+        assert a.len()==b.len()
+        for i in 0u64..a.len() { assert (a[i]-b[i]).abs()<1e-5 }
+    }
+    let prev=patrol_idle_frame(h,p,r,true,0.0,3)
+    for i in 1u64..=120u64 {
+        p.x=if i%2==1 { -0.001 } else { 0.001 }
+        let frame=patrol_idle_frame(h,p,r,true,GREETING*i.to_f64()/120.0,3)
+        assert (frame[10]-prev[10]).abs()<0.02 && (frame[8]-prev[8]).abs()<0.02
+        assert frame[12]==0.0 && frame[14]==8.0
+        prev=frame
+    }
+    assert prev[10] < -0.25f32
+    assert patrol_idle_frame(h,p,patrol(0.0,0.0,std.f64.INFINITY,1.0),true,1.0,1).is_empty()
+}

@@ -1,0 +1,87 @@
+namespace engine
+
+// PXCL v1. Header and particles are explicit little-endian words. Nothing
+// depends on native struct padding, pointer size or compiler object layout.
+priv const CABLE_MAGIC:u32 = 0x4c435850
+pub const MAX_CABLE_SAVE:u64 = 836
+
+pub fn cable_save_size(c:Cable) -> u64 { 44+24*(c.spec.segments+1) }
+
+priv fn cable_put(mut bytes:[u8],at:u64,value:u32) {
+    for i in 0u64..4 { bytes[at+i]=((value>>(8*i.to_u32()))&255).to_u8() }
+}
+
+// Accidental corruption detection only.
+@overflow(wrap)
+priv fn cable_sum(bytes:[u8],count:u64) -> u32 {
+    let h=2166136261u32
+    for i in 0u64..count { h=(h^bytes[i].to_u32())*16777619 }
+    h
+}
+
+priv fn cable_store_point(mut bytes:[u8],at:u64,p:Vec3) {
+    cable_put(mut bytes,at,p.x.to_bits())
+    cable_put(mut bytes,at+4,p.y.to_bits())
+    cable_put(mut bytes,at+8,p.z.to_bits())
+}
+
+priv fn cable_float(bytes:[u8],at:u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes,at))
+}
+
+priv fn cable_point(bytes:[u8],at:u64) -> Vec3 {
+    vec3(cable_float(bytes,at),cable_float(bytes,at+4),cable_float(bytes,at+8))
+}
+
+/// Return the number of bytes written. A short destination stays unchanged.
+pub fn cable_save(c:Cable,mut bytes:[u8]) -> u64 fails { CableError } {
+    let size=cable_save_size(c)
+    if bytes.len()<size { fail CableError { why:"The cable snapshot needs $size bytes." } }
+    let spec=c.spec
+    let mask=if c.nodes[0].pinned { 1u32 } else { 0u32 }
+    if c.nodes[spec.segments].pinned { mask+=2 }
+    let header=[CABLE_MAGIC,1u32,spec.segments.to_u32(),c.tick,mask,spec.iterations.to_u32(),
+                spec.length_m.to_bits(),spec.radius_m.to_bits(),spec.mass_kg.to_bits(),spec.damping.to_bits()]
+    for i in 0u64..10 { cable_put(mut bytes,4*i,header[i]) }
+    for i in 0u64..=spec.segments {
+        cable_store_point(mut bytes,40+24*i,c.nodes[i].position)
+        cable_store_point(mut bytes,52+24*i,c.nodes[i].velocity)
+    }
+    let check=cable_sum(bytes,size-4)
+    cable_put(mut bytes,size-4,check)
+    size
+}
+
+/// Decode into a new cable. Persist future pin motion, gravity, loads and
+/// external colliders alongside the world's other tick inputs.
+pub fn cable_restore(bytes:[u8]) -> Cable fails { CableError } {
+    let size=bytes.len()
+    if size<116 || size>MAX_CABLE_SAVE || std.bytes.load_u32_le(bytes,0)!=CABLE_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 {
+        fail CableError { why:"Expected one PXCL version 1 cable snapshot (116–836 bytes)." }
+    }
+    let n=std.bytes.load_u32_le(bytes,8).to_u64()
+    let mask=std.bytes.load_u32_le(bytes,16)
+    if n<2 || n>32 || size!=44+24*(n+1) || mask>3 {
+        fail CableError { why:"Invalid cable segment count, pin mask or snapshot length." }
+    }
+    if cable_sum(bytes,size-4)!=std.bytes.load_u32_le(bytes,size-4) {
+        fail CableError { why:"Damaged cable snapshot. Restore an earlier checkpoint." }
+    }
+    let spec=CableSpec {
+        segments:n,iterations:std.bytes.load_u32_le(bytes,20).to_u64(),
+        length_m:cable_float(bytes,24),radius_m:cable_float(bytes,28),
+        mass_kg:cable_float(bytes,32),damping:cable_float(bytes,36)
+    }
+    cable_valid(spec)?
+    let c=Cable { spec,tick:std.bytes.load_u32_le(bytes,12) }
+    for i in 0u64..=n {
+        let p=cable_point(bytes,40+24*i)
+        let v=cable_point(bytes,52+24*i)
+        if !cable_inside(p,4096.0) || !(vec3_dot(v,v)<=10000.02) {
+            fail CableError { why:"Cable node $i has an invalid position or velocity." }
+        }
+        c.nodes[i]=CableNode { position:p,velocity:v,pinned:(i==0 && (mask&1)!=0) || (i==n && (mask&2)!=0) }
+    }
+    move c
+}

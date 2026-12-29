@@ -1,0 +1,140 @@
+namespace engine
+
+// A vertical pelvis adjustment shared by two fixed-length legs. The host
+// supplies world-space hip sockets from an uncorrected animation sample,
+// intended ankle pivots and a pole point for each knee, in metres Y up.
+@derive(Copy)
+@repr(C)
+pub struct PelvisLeg {
+    pub hip:[f64;3]
+    pub ankle:[f64;3]
+    pub pole:[f64;3]
+    pub upper:f64
+    pub lower:f64
+    pub flex:[f64;2] = [5.0,135.0] // degrees, zero is straight
+    pub planted:bool = true
+}
+
+@derive(Copy)
+@repr(C)
+pub struct PelvisPose {
+    pub offset:f64                  // add this Y offset to the animated body
+    pub low:f64                     // allowed interval for the planted legs
+    pub high:f64                    // low > high means vertical conflict
+    pub legs:[LegPose;2]
+    pub planted:u32                 // bit i for leg i
+    pub missed:u32                  // solved ankle error > 1 µm
+    pub horizontal:u32              // XZ alone exceeds maximum reach
+}
+
+priv fn pelvis_span(leg:PelvisLeg,bend:f64) -> f64 {
+    if bend==0.0 { return leg.upper+leg.lower }
+    if bend==180.0 { return (leg.upper-leg.lower).abs() }
+    let c=(bend*std.f64.PI/360.0).cos()
+    let d=leg.upper-leg.lower
+    (d*d+4.0*leg.upper*leg.lower*c*c).sqrt()
+}
+
+priv fn pelvis_leg(leg:PelvisLeg,shift:f64,radii:[f64;2]) -> LegPose fails { FootingError } {
+    let hip=leg.hip
+    hip[1]+=shift
+    let ray=sub3(leg.ankle,hip)
+    if ray[1]>0.0 {
+        // Budget exhausted below a high target. Stay on the downward
+        // half of the shell and report the real separation from the ankle.
+        ray[1]=0.0
+        if bd(ray,ray)<1e-16 { ray[1]= -std.num.max(1e-6f64,radii[0]) }
+    }
+    let distance=bd(ray,ray).sqrt()
+    if distance<1e-8 { fail FootingError { why:"Keep each target ankle distinct from the compensated hip." } }
+    let length=std.num.clamp(distance,radii[0],radii[1])
+    let point=plus3(hip,ray,length/distance)
+    let pose=foot_leg(hip,leg.pole,SolePose { point },leg.upper,leg.lower,0.0)?
+    let residual=sub3(pose.ankle,leg.ankle)
+    pose.miss=bd(residual,residual).sqrt()
+    pose
+}
+
+/// Choose the smallest vertical shift that keeps both knees in their
+/// flexion arcs. A planted leg takes priority over a swing. With disjoint
+/// planted intervals, split the vertical disagreement within the travel
+/// budget and expose the remaining misses instead of stretching a bone.
+/// No planted legs means no displacement. The caller decides how to react
+/// to an unreachable target and owns support and animation continuity.
+pub fn pelvis_solve(legs:[PelvisLeg;2],drop:f64,rise:f64) -> PelvisPose fails { FootingError } {
+    pelvis_soft(legs,drop,rise,0.0)?
+}
+
+// Polynomial smooth minimum. The derivative changes continuously as
+// which leg limits extension changes. Elsewhere the lesser value wins.
+// The margin bounds the transition, not how far the body moves.
+priv fn pelvis_min(a:f64,b:f64,margin:f64) -> f64 {
+    let x=std.num.max(0.0f64,margin-(a-b).abs())
+    std.num.min(a,b)-0.25*x*(x/margin)
+}
+
+/// Blend the upper reach limits of the two legs and the authored
+/// height across a margin in metres. This starts bending the knees
+/// before extension becomes limiting, without filtering targets through
+/// time. The full hard interval and the feasible contacts are preserved.
+/// Taper margin to zero to keep the original resting pose. When a leg
+/// cannot reach or the intervals are disjoint, use the ordinary fallback.
+pub fn pelvis_soft(legs:[PelvisLeg;2],drop:f64,rise:f64,margin:f64) -> PelvisPose fails { FootingError } {
+    if !(margin>=0.0 && margin<=5.0) {
+        fail FootingError { why:"Use a knee transition margin from 0 to 5 metres." }
+    }
+    if !(drop>=0.0 && drop<=5.0 && rise>=0.0 && rise<=5.0) {
+        fail FootingError { why:"Use a pelvis drop and rise from 0 to 5 metres." }
+    }
+    let low= -drop
+    let high=rise
+    let both_low=low
+    let both_high=high
+    let planted=0u32
+    let horizontal=0u32
+    let radii=[[0.0f64;2];2]
+    let ceiling=[0.0f64;2]
+    for i in 0u64..2 {
+        let leg=legs[i]
+        let bit=1u32<<i.to_u32()
+        if !(leg.upper>=0.01 && leg.upper<=10.0 && leg.lower>=0.01 && leg.lower<=10.0 &&
+             leg.flex[0]>=0.0 && leg.flex[0]<=leg.flex[1] && leg.flex[1]<=180.0 && leg.flex[0]<180.0) {
+            fail FootingError { why:"Leg $i needs 0.01–10 m segments and ordered flexion limits from 0 to 180 degrees, starting below 180." }
+        }
+        for v in [leg.hip,leg.ankle,leg.pole] {
+            for x in v {
+                if !(x.abs()<=8300.0) { fail FootingError { why:"Keep leg $i coordinates within ±8300 metres." } }
+            }
+        }
+        let near=pelvis_span(leg,leg.flex[1])
+        let far=pelvis_span(leg,leg.flex[0])
+        radii[i]=[near,far]
+        let ray=sub3(leg.ankle,leg.hip)
+        let plane=ray[0]*ray[0]+ray[2]*ray[2]
+        if plane>far*far { horizontal|=bit }
+        // The leg points down. The intersection of its reachable shell
+        // with the vertical line through the hip is one closed interval.
+        let bottom=ray[1]+std.num.max(0.0f64,near*near-plane).sqrt()
+        let top=ray[1]+std.num.max(0.0f64,far*far-plane).sqrt()
+        ceiling[i]=top
+        both_low=std.num.max(both_low,bottom)
+        both_high=std.num.min(both_high,top)
+        if leg.planted {
+            planted|=bit
+            low=std.num.max(low,bottom)
+            high=std.num.min(high,top)
+        }
+    }
+    let preferred=if margin>0.0 && horizontal==0 {
+        pelvis_min(0.0,pelvis_min(ceiling[0],ceiling[1],margin),margin)
+    } else { 0.0f64 }
+    let offset=if planted==0 { 0.0f64 }
+        else if both_low<=both_high { std.num.clamp(preferred,both_low,both_high) }
+        else if low<=high { std.num.clamp((both_low+both_high)*0.5,low,high) }
+        else { std.num.clamp((low+high)*0.5,-drop,rise) }
+    let first=pelvis_leg(legs[0],offset,radii[0])?
+    let second=pelvis_leg(legs[1],offset,radii[1])?
+    let missed=if first.miss>1e-6 { 1u32 } else { 0u32 }
+    if second.miss>1e-6 { missed|=2 }
+    PelvisPose { offset,low,high,legs:[first,second],planted,missed,horizontal }
+}

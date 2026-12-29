@@ -1,0 +1,51 @@
+namespace playtest
+
+// Which sound files a game asks for, so that a sound can be proved without ears.
+priv const MOST_HEARD:u32 = 64
+
+priv fn heard_row(mut r:Run,what:str,sound:i32,more:str) {
+    r.heard_count+=1
+    if r.heard_count<=MOST_HEARD { r.heard.push("{\"tick\":${r.s.tick},\"what\":\"$what\",\"sound\":$sound$more}") }
+}
+
+priv fn has_loop(all:[i32;17],sound:i32,place:i32) -> bool {
+    for k in 0u64..8 { if all[1+k*2]==sound && all[2+k*2]==place { return true } }
+    false
+}
+
+priv fn loop_place(s:play.State,place:i32) -> str {
+    if place==0 { "" } else { ",\"object\":${s.objects[(place-1).to_u64()].id}" }
+}
+
+/// After every tick: the sounds that began in it, and changes of music and loops.
+priv fn listen(mut r:Run) {
+    for i in 0u64..r.s.event_count.to_u64() {
+        let e=r.s.events[i]
+        match e.code {
+            play.E_SOUND_AT => { heard_row(mut r,"play",e.id.to_i32(),",\"x\":${tenth(e.x)},\"z\":${tenth(e.z)}") }
+            play.E_SOUND => { heard_row(mut r,"play",e.id.to_i32(),"") }
+            play.E_SOUND_END => { heard_row(mut r,"stop",e.id.to_i32(),"") }
+            _ => {}
+        }
+    }
+    let now=play.sounds(r.s)
+    if now==r.sounding { return }
+    let before=r.sounding
+    if now[0]!=before[0] { heard_row(mut r,"music",now[0],"") }
+    for k in 0u64..8 {
+        let (sound,place)=(now[1+k*2],now[2+k*2])
+        if sound>0 && !has_loop(before,sound,place) { let at=loop_place(r.s,place); heard_row(mut r,"loop",sound,at) }
+    }
+    for k in 0u64..8 {
+        let (sound,place)=(before[1+k*2],before[2+k*2])
+        if sound>0 && !has_loop(now,sound,place) { let at=loop_place(r.s,place); heard_row(mut r,"loop_end",sound,at) }
+    }
+    r.sounding=now
+}
+
+/// Nothing for a game without sounds in its rules.
+priv fn heard_json(r:Run) -> str {
+    if r.heard.is_empty() { return "" }
+    let more=if r.heard_count>MOST_HEARD { ",\"heard_more\":${r.heard_count-MOST_HEARD}" } else { "" }
+    ",\"heard\":[${std.text.join(r.heard,",")}]$more"
+}

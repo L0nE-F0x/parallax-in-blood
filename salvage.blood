@@ -1,0 +1,330 @@
+namespace parallax
+
+// Resolve stable component references once per Play. Decorative placements
+// can be inserted or reordered without changing the mission sequence.
+priv struct SalvageConfig {
+    depot:engine.Vec3 = engine.Vec3 {}
+    pods:[engine.Vec3;8] = [engine.Vec3 {};8]
+    count:u64 = 0
+    load:engine.TowPrefab = engine.TowPrefab {}
+}
+
+pub struct Salvage {
+    active:bool = false
+    route:SalvageConfig = SalvageConfig {}
+    at:engine.Vec3 = engine.Vec3 {}
+    velocity:engine.Vec3 = engine.Vec3 {}
+    heading:f64 = 0.0
+    turning:f64 = 0.0
+    cruise:f32 = 0.0
+    carrying:bool = false
+    payload:engine.Payload = engine.Payload { position:engine.Vec3 {} }
+    clamp_angle:f64 = 0.0
+    delivered:u64 = 0
+    ticks:u64 = 0
+}
+
+priv fn tagged_point(scene:Layout,id:u64) -> Option<engine.Vec3> {
+    if id==0 || id>=ID_LIMIT.to_u64() { return .None }
+    for i in 0u64..scene.count {
+        let item=scene.items[i]
+        if item.id==id.to_i32() { return .Some(engine.vec3(item.x.to_f32(),0.0,item.z.to_f32())) }
+    }
+    .None
+}
+
+priv fn ground_distance(a:engine.Vec3,b:engine.Vec3) -> f32 {
+    let x=a.x-b.x
+    let z=a.z-b.z
+    (x*x+z*z).sqrt()
+}
+
+priv fn salvage_config(manifest:str,scene:Layout) -> Option<SalvageConfig> {
+    if scene.count<2 || scene.count>MAX_PLACEMENTS || manifest.len()>65536 { return .None }
+    try {
+        let reader=std.json.Cursor.new(manifest)
+        let doc=reader.next_doc()? ?? return .None
+        if !reader.at_end() { return .None }
+        let data=doc.field("salvage")?
+        let fields=data
+        let seen:Set<str> = []
+        while fields.next_field()? is .Some(field) {
+            let key=field.key_str()?
+            if seen.contains(key) || (key!="depot" && key!="pods" && key!="mass") { return .None }
+            seen.insert(move key)
+        }
+        let id=data.field("depot")?.as_u64()?
+        let depot=tagged_point(scene,id) ?? return .None
+        let mass=data.field("mass")?.as_u64()?
+        if mass==0 || mass>5 { return .None }
+        let spec=SalvageConfig { depot:depot,load:engine.TowPrefab { mass:mass.to_f32(),spring:12.0,damping:5.5,payout:4.2 } }
+        let pods=data.field("pods")?
+        let ids:Set<u64> = []
+        while pods.next_elem()? is .Some(item) {
+            let pod=item.as_u64()?
+            if spec.count>=8 || ids.contains(pod) { return .None }
+            let p=tagged_point(scene,pod) ?? return .None
+            if ground_distance(depot,p)<12.0 { return .None }
+            spec.pods[spec.count]=p
+            spec.count+=1
+            ids.insert(pod)
+        }
+        if spec.count==0 { return .None }
+        .Some(spec)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn salvage_goal(s:Salvage) -> engine.Vec3 {
+    if s.carrying || s.delivered>=s.route.count { return s.route.depot }
+    s.route.pods[s.delivered]
+}
+
+priv fn cargo_distance(s:Salvage) -> f32 {
+    let from=if s.carrying { s.payload.position } else { s.at }
+    ground_distance(from,salvage_goal(s))
+}
+
+priv fn salvage_camera(mut j:Journey) {
+    // North stays up. Screen directions and control axes agree through
+    // 180-degree turns. Follow height with bounded, frame-independent lag.
+    let craft=j.salvage.at
+    let x=craft.x.to_f64()
+    let z=craft.z.to_f64()+12.0
+    let y=craft.y.to_f64()+11.0
+    let floor=surface.height(j.heights,x,z)+4.0
+    j.pilot.x=x
+    j.pilot.z=z
+    let desired=std.num.max(y,floor)
+    j.pilot.y=if j.salvage.ticks==0 { desired } else { std.num.max(floor,j.pilot.y+(desired-j.pilot.y)*0.08) }
+    j.pilot.yaw=0.0
+    j.pilot.pitch=std.f64.atan2(craft.y.to_f64()-j.pilot.y,12.0)+0.065
+}
+
+priv fn salvage_start(mut j:Journey,manifest:str) {
+    let spec=salvage_config(manifest,j.editor.scene) ?? return
+    let level=22.0f32
+    for i in 0u64..j.editor.scene.count {
+        let item=j.editor.scene.items[i]
+        let ground=surface.height(j.heights,item.x.to_f64(),item.z.to_f64()).to_f32()
+        level=std.num.max(level,ground+std.num.max(item.height.to_f32()+9.0,19.0f32))
+    }
+    let dock=spec.depot
+    let s=Salvage { active:true,route:move spec,cruise:level,at:dock }
+    s.at.y=level
+    s.route.depot.y=level-4.0
+    for i in 0u64..s.route.count { s.route.pods[i].y=level-3.2 }
+    s.heading=std.f64.atan2((s.at.x-s.route.pods[0].x).to_f64(),(s.at.z-s.route.pods[0].z).to_f64())
+    j.salvage=move s
+    j.transit=surface.idle()
+    j.pilot=surface.start(j.heights)
+    salvage_camera(mut j)
+}
+
+priv fn salvage_display(s:Salvage) -> GameDisplay {
+    GameDisplay { title:"SALVAGE",target:salvage_goal(s),following:s.at,radius:if s.carrying { 4.2f32 } else { 3.6f32 },
+                  score:s.delivered.to_i32()*250,completed:s.delivered.to_i32(),total:s.route.count.to_i32(),
+                  ticks:s.ticks,finished:s.delivered>=s.route.count }
+}
+
+// One control step at 120 Hz. Pickup depends on the tug, delivery on the
+// payload. Crossing the depot too fast leaves the cargo attached.
+priv fn salvage_tick(mut j:Journey,input:Vec<f32>) -> i32 {
+    if !j.salvage.active || j.salvage.delivered>=j.salvage.route.count { return 0 }
+    let event=salvage_step(mut j.salvage,j.heights,input)
+    salvage_camera(mut j)
+    event
+}
+
+priv fn salvage_step(mut s:Salvage,heights:Vec<f32>,input:Vec<f32>) -> i32 {
+    let old=if s.carrying { hook_position(s) } else { engine.Vec3 {} }
+    s.ticks+=1
+    let brake=input[5]>0.5
+    let speed=if brake { 0.0f32 } else if s.carrying { 18.0f32-s.route.load.mass } else { 20.0f32 }
+    let k=if brake { 0.13f32 } else { 0.04f32 }
+    let scale=speed/std.num.max(1.0f32,(input[3]*input[3]+input[4]*input[4]).sqrt())
+    let v=s.velocity
+    v.x+=(input[4]*scale-v.x)*k
+    v.z+=(-input[3]*scale-v.z)*k
+    if v.x.abs()<0.002 { v.x=0.0 }
+    if v.z.abs()<0.002 { v.z=0.0 }
+    let desired=if v.x*v.x+v.z*v.z>0.12 { std.f64.atan2(-v.x.to_f64(),-v.z.to_f64()) } else { s.heading }
+    let arc=desired-s.heading
+    s.turning=std.num.clamp(std.f64.atan2(arc.sin(),arc.cos()),-0.85,0.85)
+    s.heading+=s.turning*0.075
+    s.velocity=v
+    s.at.x=std.num.clamp(s.at.x+v.x/120.0,-1950.0f32,1950.0f32)
+    s.at.z=std.num.clamp(s.at.z+v.z/120.0,-1950.0f32,1950.0f32)
+    let ground=surface.height(heights,s.at.x.to_f64(),s.at.z.to_f64()).to_f32()
+    let desired_y=std.num.max(s.cruise,ground+19.0)
+    s.at.y=std.num.max(ground+8.0,s.at.y+(desired_y-s.at.y)*0.055)
+    s.clamp_angle+=((if s.carrying { 1.0 } else { 0.0 })-s.clamp_angle)*0.08
+    let event=0i32
+    if !s.carrying {
+        if cargo_distance(s)<=3.6 {
+            s.payload=engine.Payload { position:salvage_goal(s) }
+            s.carrying=true
+            event=1
+        }
+    } else {
+        let hook=hook_position(s)
+        let under=surface.height(heights,s.payload.position.x.to_f64(),s.payload.position.z.to_f64()).to_f32()
+        let floor=std.num.min(hook.y,std.num.max(0.0f32,under)+1.0)
+        if !engine.tow_step(mut s.payload,s.route.load,old,hook,floor) { return 0 }
+        let drift=s.payload.velocity
+        if cargo_distance(s)<=4.2 && drift.x*drift.x+drift.z*drift.z<=25.0 {
+            s.delivered+=1
+            s.carrying=false
+            event=if s.delivered==s.route.count { 4i32 } else { 2i32 }
+        }
+    }
+    event
+}
+
+// Same analogue axes and brake as the live tug. No direct transform changes.
+priv fn salvage_demo(s:Salvage,mut input:Vec<f32>) {
+    let goal=salvage_goal(s)
+    let length=ground_distance(s.at,goal)
+    let scale=1.0f32/std.num.max(8.0f32,length)
+    input[4]=(goal.x-s.at.x)*scale
+    input[3]=(s.at.z-goal.z)*scale
+    if s.carrying && length<1.35 { input[5]=1.0 }
+}
+
+// Rigid hierarchy, indexed in parent-first order. A moving shoulder and
+// elbow support the winch. The magnetic point used by the physics solver
+// comes from the same bone pose as the rendered end effector.
+priv fn winch_pose(s:Salvage) -> engine.Rig {
+    let rig=engine.empty_rig()
+    let tilt=engine.vec3_len(s.velocity).to_f64()
+    let _=engine.pose_bone(mut rig,engine.Bone { offset:s.at,yaw:s.heading,roll:s.turning*0.38,pitch: -tilt*0.007 })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:0,offset:engine.vec3(0.0,-0.18,0.43),pitch: -0.96+s.clamp_angle*0.54 })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:1,offset:engine.vec3(0.0,-0.85,0.0),pitch:1.70-s.clamp_angle*0.95 })
+    let _=engine.pose_bone(mut rig,engine.Bone { parent:2,offset:engine.vec3(0.0,-0.82,0.0) })
+    rig
+}
+
+priv fn hook_position(s:Salvage) -> engine.Vec3 {
+    let joint=engine.bone_frame(winch_pose(s),3) ?? return s.at
+    engine.vec3(joint[12],joint[13],joint[14])
+}
+
+priv fn tug_pose(s:Salvage) -> engine.Rig {
+    let rig=winch_pose(s)
+    let seconds=s.ticks.to_f64()/120.0
+    for i in 0u64..4u64 {
+        let x=if i%2==0 { -1.0f32 } else { 1.0f32 }
+        let z=if i<2 { -1.0f32 } else { 1.0f32 }
+        let _=engine.pose_bone(mut rig,engine.Bone { parent:0,offset:engine.vec3(1.39*x,0.17,z*1.03) })
+        let _=engine.pose_bone(mut rig,engine.Bone { parent:(4+i*2).to_i32(),offset:engine.vec3(0.0,0.29,0.0),
+                                                    yaw:seconds*24.0*(x*z).to_f64() })
+    }
+    rig
+}
+
+priv fn rigid_part(mut out:Vec<f32>,frame:[f32;16],x:f32,y:f32,z:f32,w:f32,h:f32,d:f32) {
+    let m=frame
+    for i in 0u64..3u64 {
+        m[i+12]+=x*m[i]+y*m[i+4]+z*m[i+8]
+        m[i]*=w
+        m[i+4]*=h
+        m[i+8]*=d
+    }
+    for v in m { out.push(v) }
+}
+
+priv fn tow_cable(mut out:Vec<f32>,a:engine.Vec3,b:engine.Vec3) {
+    let dir=engine.vec3(b.x-a.x,b.y-a.y,b.z-a.z)
+    let length=engine.vec3_len(dir)
+    if length<0.01 { return }
+    let up=engine.vec3_norm(dir)
+    let axis=if up.x.abs()<0.9 { engine.vec3(1.0,0.0,0.0) } else { engine.vec3(0.0,0.0,1.0) }
+    let right=engine.vec3_norm(engine.vec3_cross(up,axis))
+    let front=engine.vec3_cross(right,up)
+    let m=[right.x,right.y,right.z,0.0f32,up.x,up.y,up.z,0.0f32,front.x,front.y,front.z,0.0f32,a.x,a.y,a.z,1.0f32]
+    rigid_part(mut out,m,0.0,length*0.5,0.0,0.075,length,0.075)
+}
+
+priv fn tug_parts(mut out:Vec<f32>,layer:u64,rig:engine.Rig,s:Salvage) {
+    let root=engine.bone_frame(rig,0) ?? return
+    let shoulder=engine.bone_frame(rig,1) ?? return
+    let elbow=engine.bone_frame(rig,2) ?? return
+    let end=engine.bone_frame(rig,3) ?? return
+    if layer==1 {
+        rigid_part(mut out,root,0.0,0.22,-0.03,1.04,0.57,1.43)
+        rigid_part(mut out,root,0.0,0.04,-0.85,0.98,0.2,0.39)
+        rigid_part(mut out,elbow,0.0,-0.41,0.0,0.22,0.82,0.2)
+    } else if layer==2 {
+        rigid_part(mut out,root,0.0,0.17,0.54,1.15,0.64,0.80)
+        rigid_part(mut out,shoulder,0.0,-0.425,0.0,0.26,0.85,0.22)
+        rigid_part(mut out,end,0.0,-0.07,0.0,0.55,0.2,0.43)
+    } else if layer==3 {
+        rigid_part(mut out,root,0.0,0.38,-0.62,0.94,0.48,0.76)
+        rigid_part(mut out,root,0.0,-0.12,0.0,0.94,0.24,1.68)
+        rigid_part(mut out,elbow,0.0,0.0,0.0,0.38,0.31,0.34)
+        for side in [-1.0f32,1.0f32] {
+            rigid_part(mut out,root,0.0,0.08,side*0.76,2.84,0.19,0.28)
+            rigid_part(mut out,root,1.39*side,0.1,0.0,0.24,0.21,2.06)
+            rigid_part(mut out,root,side*0.32,0.52,0.45,0.17,0.1,0.53)
+        }
+    } else if layer==4 {
+        for side in [-1.0f32,1.0f32] {
+            rigid_part(mut out,root,0.29*side,0.05,-1.055,0.24,0.14,0.12)
+        }
+        rigid_part(mut out,root,0.0,0.49,0.93,0.72,0.13,0.10)
+        if s.carrying { tow_cable(mut out,hook_position(s),s.payload.position) }
+    }
+    for i in 0u64..4u64 {
+        let rotor=engine.bone_frame(rig,4+i*2) ?? return
+        let fan=engine.bone_frame(rig,5+i*2) ?? return
+        if layer==2 {
+            rigid_part(mut out,rotor,0.0,0.0,0.0,0.57,0.36,0.57)
+            rigid_part(mut out,fan,0.0,0.07,0.0,0.19,0.12,0.19)
+        } else if layer==3 {
+            rigid_part(mut out,fan,0.0,0.0,0.0,1.52,0.06,0.15)
+            rigid_part(mut out,fan,0.0,0.0,0.0,0.15,0.06,1.52)
+            rigid_part(mut out,rotor,0.0,0.16,0.0,0.42,0.24,0.42)
+        } else if layer==4 {
+            for side in [-1.0f32,1.0f32] { rigid_part(mut out,fan,0.70*side,0.01,0.0,0.13,0.08,0.17) }
+        }
+    }
+}
+
+priv fn salvage_ring(mut out:Vec<f32>,center:engine.Vec3,radius:f32,phase:f64,count:u64) {
+    for i in 0u64..count {
+        let angle=phase+i.to_f64()*std.f64.TAU/count.to_f64()
+        let ring=engine.trs_y(center.x,center.y,center.z,angle,1.0)
+        rigid_part(mut out,ring,0.0,0.0,radius,radius*4.2/count.to_f32(),0.105,0.19)
+    }
+}
+
+priv fn append_salvage(j:Journey,mut motion:Vec<f32>,mut groups:[i32;6]) {
+    salvage_motion(j.salvage,mut motion,mut groups)
+}
+
+priv fn salvage_motion(s:Salvage,mut motion:Vec<f32>,mut groups:[i32;6]) {
+    let rig=tug_pose(s)
+    let seconds=s.ticks.to_f64()/120.0
+    for layer in 1u64..6u64 {
+        let start=motion.len()
+        tug_parts(mut motion,layer,rig,s)
+        if layer==2 {
+            salvage_ring(mut motion,s.route.depot,4.2,0.0,20)
+        } else if layer==4 && s.carrying {
+            salvage_ring(mut motion,s.route.depot,3.98,seconds*0.43,18)
+        }
+        for i in s.delivered..s.route.count {
+            let first=i==s.delivered
+            let towed=first && s.carrying
+            let p=if towed { s.payload.position } else { s.route.pods[i] }
+            let frame=engine.trs_y(p.x,p.y,p.z,seconds*0.73,1.0)
+            if layer==5 { rigid_part(mut motion,frame,0.0,0.0,0.0,1.3,1.3,1.3) }
+            if layer==2 {
+                for side in [-1.0f32,1.0f32] { rigid_part(mut motion,frame,0.0,0.57*side,0.0,1.44,0.12,1.44) }
+            }
+            if layer==4 && first && !s.carrying { salvage_ring(mut motion,p,3.6,seconds*0.43,16) }
+        }
+        groups[layer]=((motion.len()-start)/16).to_i32()
+    }
+}

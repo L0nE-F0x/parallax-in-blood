@@ -1,0 +1,276 @@
+namespace engine
+
+// One level on the XZ plane. The square clearance used by the static
+// navigator conservatively encloses the discs used for agent pairs.
+pub const CROWD_LIMIT:u64 = 192
+pub const CROWD_WALLS:u64 = 12
+pub const CROWD_STOPS:u64 = 16
+priv const CROWD_FAR:f32 = 1000000.0
+
+@repr(C) @derive(Copy)
+pub struct CrowdPoint {
+    pub x:f32 = 0.0
+    pub z:f32 = 0.0
+}
+
+pub fn crowd_point(x:f32,z:f32) -> CrowdPoint { CrowdPoint { x,z } }
+
+@inline
+priv fn crowd_dot(p:CrowdPoint,q:CrowdPoint) -> f32 { p.x*q.x+p.z*q.z }
+
+@inline
+priv fn crowd_len(p:CrowdPoint) -> f32 { crowd_dot(p,p).sqrt() }
+
+@repr(C) @derive(Copy)
+pub struct CrowdSpace {
+    pub half_x:f32
+    pub half_z:f32
+    pub radius:f32 = 0.28
+    pub gate:bool = false
+}
+
+@repr(C) @derive(Copy)
+pub struct CrowdWall {
+    pub left:f32 = 0.0
+    pub back:f32 = 0.0
+    pub right:f32 = 0.0
+    pub front:f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct CrowdSpawn {
+    pub id:u32
+    pub position:CrowdPoint
+    pub speed:f32 = 2.0
+    pub goal:u32
+    pub next:u32
+}
+
+@repr(C) @derive(Copy)
+pub struct CrowdAgent {
+    pub id:u32 = 0
+    pub position:CrowdPoint = CrowdPoint {}
+    pub velocity:CrowdPoint = CrowdPoint {}
+    pub speed:f32 = 2.0
+    pub goal:u32 = 0
+    pub next:u32 = 0
+    pub arrivals:u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct CrowdReport {
+    pub tick:u32 = 0
+    pub open:bool = false
+    pub closing:bool = false
+    pub slowed:u32 = 0
+    pub near:u32 = 0
+    pub contacts:u32 = 0
+    pub unreachable:u32 = 0
+    pub steering:u32 = 0
+}
+
+pub struct CrowdError { pub why:str }
+
+@repr(C)
+priv struct CrowdPaths {
+    points:[CrowdPoint;48] = [CrowdPoint {};48]
+    count:u64 = 0
+    distance:[f32;768] = [CROWD_FAR;768]
+}
+
+@repr(C)
+pub struct Crowd {
+    priv space:CrowdSpace
+    priv layout:u32 = 0
+    priv walls:[CrowdWall;12] = [CrowdWall {};12]
+    priv wall_count:u64 = 0
+    priv stops:[CrowdPoint;16] = [CrowdPoint {};16]
+    priv stop_count:u64 = 0
+    priv agents:[CrowdAgent;192] = [CrowdAgent {};192]
+    priv count:u64 = 0
+    priv report:CrowdReport = CrowdReport {}
+    priv paths:CrowdPaths = CrowdPaths {}
+}
+
+pub fn crowd_count(c:Crowd) -> u64 { c.count }
+pub fn crowd_report(c:Crowd) -> CrowdReport { c.report }
+
+pub fn crowd_agent(c:Crowd,index:u64) -> Option<CrowdAgent> {
+    if index>=c.count { .None } else { .Some(c.agents[index]) }
+}
+
+pub fn crowd_goal(c:Crowd,index:u64) -> Option<CrowdPoint> {
+    if index>=c.count { .None } else { .Some(c.stops[c.agents[index].goal.to_u64()]) }
+}
+
+@inline
+priv fn crowd_delta(a:CrowdPoint,b:CrowdPoint) -> CrowdPoint { crowd_point(a.x-b.x,a.z-b.z) }
+
+@inline
+priv fn crowd_add(a:CrowdPoint,b:CrowdPoint,scale:f32) -> CrowdPoint { crowd_point(a.x+b.x*scale,a.z+b.z*scale) }
+
+@inline
+priv fn crowd_limit(v:CrowdPoint,top:f32) -> CrowdPoint {
+    let q=crowd_dot(v,v)
+    if q<=top*top { v } else { crowd_add(CrowdPoint {},v,top/q.sqrt()) }
+}
+
+@inline
+priv fn crowd_inside(p:CrowdPoint,w:CrowdWall,r:f32) -> bool {
+    p.x>w.left-r && p.x<w.right+r && p.z>w.back-r && p.z<w.front+r
+}
+
+priv fn crowd_clear(c:Crowd,p:CrowdPoint,first:u64) -> bool {
+    let r=c.space.radius
+    if !(p.x.abs()<=c.space.half_x-r && p.z.abs()<=c.space.half_z-r) { return false }
+    for i in first..c.wall_count { if crowd_inside(p,c.walls[i],r) { return false } }
+    true
+}
+
+priv fn crowd_first(c:Crowd) -> u64 {
+    if c.report.open && !c.report.closing { 1u64 } else { 0u64 }
+}
+
+// Intersect the open Minkowski box with the segment's X and Z slabs.
+// Touching the boundary is valid, including sliding along a face.
+priv fn crowd_visible(c:Crowd,p:CrowdPoint,q:CrowdPoint) -> bool {
+    let r=c.space.radius
+    for i in crowd_first(c)..c.wall_count {
+        if !crowd_wall_clear(c.walls[i],p,q,r) { return false }
+    }
+    true
+}
+
+// Build a visibility graph when the navigable geometry changes. One
+// Dijkstra field per destination, shared by every trip to that stop.
+priv fn crowd_paths(mut c:Crowd) {
+    let first=crowd_first(c)
+    let r=c.space.radius+0.12
+    let n=0u64
+    for i in first..c.wall_count {
+        let b=c.walls[i]
+        for x in [b.left-r,b.right+r] {
+            for z in [b.back-r,b.front+r] {
+                let p=crowd_point(x,z)
+                if crowd_clear(c,p,first) { c.paths.points[n]=p; n+=1 }
+            }
+        }
+    }
+    c.paths.count=n
+    let edges=[CROWD_FAR;2304]
+    for i in 0u64..n {
+        for j in 0u64..i {
+            let a=c.paths.points[i]
+            let b=c.paths.points[j]
+            if crowd_visible(c,a,b) {
+                let d=crowd_len(crowd_delta(a,b))
+                edges[48*i+j]=d
+                edges[48*j+i]=d
+            }
+        }
+    }
+    for k in 0u64..c.stop_count {
+        let done=[false;48]
+        let goal=c.stops[k]
+        let at=48*k
+        for i in 0u64..n {
+            let p=c.paths.points[i]
+            c.paths.distance[at+i]=if crowd_visible(c,p,goal) { crowd_len(crowd_delta(p,goal)) } else { CROWD_FAR }
+        }
+        for _ in 0u64..n {
+            let best=CROWD_FAR
+            let node=n
+            for i in 0u64..n {
+                let cost=c.paths.distance[at+i]
+                if !done[i] && cost<best { best=cost; node=i }
+            }
+            if node==n { break }
+            done[node]=true
+            for j in 0u64..n {
+                let cost=best+edges[node*48+j]
+                if cost<c.paths.distance[at+j] { c.paths.distance[at+j]=cost }
+            }
+        }
+    }
+}
+
+priv fn crowd_way(c:Crowd,a:CrowdAgent) -> Option<CrowdPoint> {
+    let p=a.position
+    let goal=c.stops[a.goal.to_u64()]
+    if c.report.closing && crowd_inside(p,c.walls[0],c.space.radius) {
+        // Keep exits clear while new arrivals already use the detour.
+        let b=c.walls[0]
+        let dx=b.right+b.left
+        let dz=b.front+b.back
+        if b.right-b.left<=b.front-b.back {
+            return .Some(crowd_point(if 2.0*goal.x<dx { b.left-1.0 } else { b.right+1.0 },p.z))
+        }
+        return .Some(crowd_point(p.x,if 2.0*goal.z<dz { b.back-1.0 } else { b.front+1.0 }))
+    }
+    if crowd_visible(c,p,goal) { return .Some(goal) }
+    let best=CROWD_FAR
+    let way:Option<CrowdPoint> = .None
+    for i in 0u64..c.paths.count {
+        let point=c.paths.points[i]
+        let d=crowd_len(crowd_delta(point,p))
+        let cost=d+c.paths.distance[a.goal.to_u64()*48+i]
+        if d>0.025 && cost<best && crowd_visible(c,p,point) {
+            best=cost
+            way=.Some(point)
+        }
+    }
+    way
+}
+
+/// Stops are zero-based. Set both destinations equal for a one-way trip.
+/// A gate, when present, is wall zero and starts open.
+pub fn crowd_start(space:CrowdSpace,walls:[CrowdWall],stops:[CrowdPoint],people:[CrowdSpawn]) -> Crowd fails { CrowdError } {
+    crowd_begin(space,walls,stops,people,false)?
+}
+
+// A connected destination can be empty initially or after its last
+// departure. Preserve the public single-floor spawn contract.
+priv fn crowd_begin(space:CrowdSpace,walls:[CrowdWall],stops:[CrowdPoint],
+                    people:[CrowdSpawn],allow_empty:bool) -> Crowd fails { CrowdError } {
+    if walls.len()>CROWD_WALLS || (space.gate && walls.is_empty()) || stops.is_empty() ||
+       stops.len()>CROWD_STOPS || (!allow_empty && people.is_empty()) || people.len()>CROWD_LIMIT {
+        fail CrowdError { why:"Use 1–192 agents, 1–16 stops and up to 12 walls including the optional gate." }
+    }
+    if !(space.radius>=0.12 && space.radius<=0.8 && space.half_x>=1.0 && space.half_x<=256.0 &&
+         space.half_z>=1.0 && space.half_z<=256.0) {
+        fail CrowdError { why:"Expected a 0.12–0.8 m radius and 1–256 m half extents." }
+    }
+    let c=Crowd { space,wall_count:walls.len(),stop_count:stops.len(),count:people.len() }
+    c.report.open=space.gate
+    for i in 0u64..walls.len() {
+        let b=walls[i]
+        if !(b.left>= -space.half_x && b.left<b.right && b.right<=space.half_x &&
+             b.back>= -space.half_z && b.back<b.front && b.front<=space.half_z) {
+            fail CrowdError { why:"Wall $i needs ordered bounds inside the floor." }
+        }
+        c.walls[i]=b
+    }
+    for i in 0u64..stops.len() {
+        if !crowd_clear(c,stops[i],0) { fail CrowdError { why:"Stop $i needs clearance with all gates closed on the floor." } }
+        c.stops[i]=stops[i]
+    }
+    for i in 0u64..people.len() {
+        let a=people[i]
+        if a.id==0 || a.goal.to_u64()>=stops.len() || a.next.to_u64()>=stops.len() ||
+           !(a.speed>=0.5 && a.speed<=5.0) || !crowd_clear(c,a.position,crowd_first(c)) {
+            fail CrowdError { why:"Agent $i needs a positive ID, valid stops, a clear position on the floor and speed 0.5–5 m/s." }
+        }
+        for j in 0u64..i {
+            let b=c.agents[j]
+            if a.id==b.id || crowd_len(crowd_delta(a.position,b.position))<2.0*space.radius {
+                fail CrowdError { why:"Agent $i overlaps another agent or repeats its ID." }
+            }
+        }
+        let j=i
+        while j>0 && c.agents[j-1].id>a.id { c.agents[j]=c.agents[j-1]; j-=1 }
+        c.agents[j]=CrowdAgent { id:a.id,position:a.position,goal:a.goal,next:a.next,speed:a.speed }
+    }
+    crowd_paths(mut c)
+    c.layout=crowd_layout(c)
+    move c
+}

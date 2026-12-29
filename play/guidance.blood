@@ -1,0 +1,52 @@
+namespace play
+
+// Presentation only. An explicit [A>=2?yes|no] at the start and end of a
+// short ASCII line chooses words from the current inventory. No formatting,
+// expression evaluation, recursion, save bytes or allocations in the parser.
+// Return the selected half-open byte interval (start << 8 | end). Zero
+// preserves literal text, including incomplete edits and old bracketed words.
+pub fn guidance_range(raw:[u8],inventory:[u32;4]) -> u32 {
+    let n=raw.len()
+    if n<10 || n>80 || raw[0]!=91 || raw[n-1]!=93 || raw[1]<65 || raw[1]>68 ||
+       raw[2]!=62 || raw[3]!=61 || raw[4]<49 || raw[4]>57 { return 0 }
+    let at=4u64
+    let threshold=0u32
+    while at<n && raw[at]>=48 && raw[at]<=57 {
+        if at>=8 { return 0 }
+        threshold=threshold*10+(raw[at]-48).to_u32()
+        at+=1
+    }
+    if at>=n || raw[at]!=63 { return 0 }
+    let start=at+1
+    let bar=0u64
+    for i in start..n-1 {
+        let c=raw[i]
+        if c<32 || c>125 || c==91 || c==93 { return 0 }
+        if c==124 {
+            if bar!=0 { return 0 }
+            bar=i
+        }
+    }
+    if bar<=start || bar+1>=n-1 || raw[start]==32 || raw[bar-1]==32 ||
+       raw[bar+1]==32 || raw[n-2]==32 { return 0 }
+    if inventory[(raw[1]-65).to_u64()]>=threshold {
+        (start.to_u32()<<8)|bar.to_u32()
+    } else {
+        ((bar+1).to_u32()<<8)|(n-1).to_u32()
+    }
+}
+
+pub fn guidance(text:str,inventory:[u32;4]) -> str {
+    let span=guidance_range(std.bytes.of_str(text),inventory)
+    if span==0 { return text.clone() }
+    text[(span>>8).to_u64()..(span&255).to_u64()].clone()
+}
+
+pub fn guidance_slot(index:u64) -> bool {
+    index==1 || (index>=6 && index<=31)
+}
+
+priv fn guidance_warning(text:str) -> bool {
+    text.len()>=4 && text.byte(0)==91 && text.byte(2)==62 && text.byte(3)==61 &&
+        guidance_range(std.bytes.of_str(text),[0u32;4])==0
+}

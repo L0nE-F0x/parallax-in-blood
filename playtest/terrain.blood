@@ -1,0 +1,585 @@
+namespace playtest
+
+// Where a player can stand and how far it is from there to what it wants.
+//
+// Half metre cells in layers. The ground is a layer and so is the top of each
+// solid. A cell of a layer is blocked, held (something is underfoot) or air:
+// the part around a layer that a jump or a drop from it crosses. The distance
+// runs backward from the targets through all layers. It is a guide, not a
+// promise: the simulation decides whether a jump works.
+priv const BLOCKED:u8 = 0
+priv const HELD:u8 = 1
+priv const AIR:u8 = 2
+priv const FAR:u32 = 4294967295
+priv const STEP:f64 = 0.35
+priv const MAX_CELLS:f64 = 400000.0
+// All layers together. Far jumps give every solid a layer as large as the
+// world, so 100 platforms once made 50 million cells and half a gigabyte.
+priv const MAX_NODES:f64 = 1200000.0
+
+@derive(Copy) priv struct Layer { x0:i32 = 0, z0:i32 = 0, w:i32 = 0, h:i32 = 0, low:f64 = 0.0, high:f64 = 0.0, start:u64 = 0, on:u32 = 0 }
+
+priv struct Terrain {
+    size:f64 = 0.5           // of a cell, in metres
+    rise:f64 = 0.35          // highest step or jump
+    layers:Vec<Layer> = []
+    kind:Vec<u8> = []        // per node: layers one after another, row by row
+    risk:Vec<u32> = []
+    dist:Vec<u32> = []       // 10 for one cell
+    who:Vec<u8> = []         // object index + 1 that this way leads to
+    crowd:Vec<u8> = []       // layers over a cell of the first layer
+    heap:Vec<u64> = []
+    runner:bool = false
+    cost:u64 = 0             // about the nanoseconds spent on it
+    most:u64 = 0             // it stops there, unfinished
+}
+
+/// Pay for the work ahead. False when the money is gone.
+priv fn pay(mut t:Terrain,cells:i32,each:u64) -> bool {
+    t.cost+=std.num.max(0,cells).to_u64()*each
+    t.cost<t.most
+}
+
+priv fn cell(t:Terrain,v:f64) -> i32 {
+    let n=v/t.size+0.5
+    let i=n.to_i32()
+    if n<i.to_f64() { i-1 } else { i }
+}
+
+priv fn node(l:Layer,x:i32,z:i32) -> Option<u64> {
+    if x<l.x0 || z<l.z0 || x>=l.x0+l.w || z>=l.z0+l.h { return .None }
+    .Some(l.start+((z-l.z0).to_u64()*l.w.to_u64()+(x-l.x0).to_u64()))
+}
+
+// `ahead` holds states of the near future, `ahead[0]` is now. `bold` ignores
+// danger, `hopeful` counts on a dash in the air and on doors being open.
+priv fn survey(ahead:Vec<play.State>,bold:bool,hopeful:bool,most:u64) -> Terrain {
+    let s=ahead[0]
+    let me=s.player.to_u64()
+    let r=s.reach[me]
+    let tall=s.tall[me]
+    let leap=s.settings[6].to_f64()/10.0
+    let t=Terrain { runner:s.settings[0]==2,most }
+    if leap>0.0 { t.rise=leap-0.05 }
+    // The width of a jump on level ground, or of a drop, and one cell more: a
+    // jump that only just works must not be missing from the map. The
+    // simulation rules out what is too far.
+    let far=if leap>0.0 { jump_length(s,0.0) } else { -1.0 }
+    let dash=if hopeful { s.settings[3].to_f64()/10.0*s.settings[4].to_f64()/120.0 } else { 0.0 }
+
+    // The region: everything placed, inside the play area.
+    let x0=s.objects[me].x
+    let x1=x0
+    let z0=s.objects[me].z
+    let z1=z0
+    for i in 0u64..s.count.to_u64() {
+        if !play.here(s,i) { continue }
+        let wide=s.reach[i]+s.range[i].to_f64()/10.0*(if s.motion[i]==play.PATROL || s.motion[i]==play.ORBIT { 1.0 } else { 0.0 })+3.0
+        x0=std.num.min(x0,s.objects[i].x-wide)
+        x1=std.num.max(x1,s.objects[i].x+wide)
+        z0=std.num.min(z0,s.objects[i].z-wide)
+        z1=std.num.max(z1,s.objects[i].z+wide)
+    }
+    if s.settings[21]>0 {
+        let half=s.settings[21].to_f64()/10.0-r
+        x0=std.num.max(x0,s.settings[23].to_f64()-half)
+        x1=std.num.min(x1,s.settings[23].to_f64()+half)
+    }
+    if s.settings[22]>0 {
+        let half=s.settings[22].to_f64()/10.0-r
+        z0=std.num.max(z0,s.settings[24].to_f64()-half)
+        z1=std.num.min(z1,s.settings[24].to_f64()+half)
+    }
+    if s.settings[0]==1 {
+        z0=s.objects[me].z
+        z1=z0
+    }
+    while (std.num.max(0.0,x1-x0)/t.size+1.0)*(std.num.max(0.0,z1-z0)/t.size+1.0)>MAX_CELLS { t.size*=1.5 }
+    let air=std.num.max(1.5,far+t.size)+dash
+    while nodes_needed(ahead,[x0,x1,z0,z1],t.size,air+r*1.55,hopeful)>MAX_NODES {
+        t.size*=1.5
+        air=std.num.max(1.5,far+t.size)+dash
+    }
+    let ground=Layer { x0:cell(t,x0),z0:cell(t,z0) }
+    ground.w=std.num.max(1,cell(t,x1)-ground.x0+1)
+    ground.h=std.num.max(1,cell(t,z1)-ground.z0+1)
+
+    // Solids that stand still block. All of them carry.
+    let walls:Vec<u64> = []
+    for i in 0u64..s.count.to_u64() {
+        if !play.solid(s,i) || (hopeful && s.role[i]==play.DOOR) || play.airy(s,i) || moving(s,i) || i==me { continue }
+        // What the player can break or push is a detour, not a wall.
+        if (s.role[i]==play.WALL && play.beatable(s,i)) || s.role[i]==play.CRATE { continue }
+        walls.push(i)
+    }
+    add_layer(mut t,ground)
+    for z in ground.z0..ground.z0+ground.h {
+        if !pay(mut t,ground.w,2) { return t }
+        for x in ground.x0..ground.x0+ground.w {
+            let k=node(ground,x,z) ?? continue
+            t.kind[k]=if s.no_ground==0 { HELD } else { BLOCKED }
+        }
+    }
+    if s.no_ground==0 {
+        for i in walls {
+            if s.objects[i].y+0.0>=tall || s.objects[i].y+s.tall[i]<=STEP { continue }
+            let over=s.objects[i].y+s.tall[i]<=t.rise
+            paint(mut t,s,0,i,r*0.95,if over { AIR } else { BLOCKED })
+        }
+    }
+
+    // Tops, as long as something lower leads up to them.
+    let reached=if s.no_ground==0 { 0.0 } else { s.objects[me].y+0.01 }
+    let used=[false;128]
+    let more=true
+    while more {
+        more=false
+        for i in 0u64..s.count.to_u64() {
+            if used[i] || i==me || !play.solid(s,i) || (hopeful && s.role[i]==play.DOOR) { continue }
+            let low=1000000.0f64
+            let high= -1000000.0f64
+            for a in ahead {
+                low=std.num.min(low,a.objects[i].y+a.tall[i])
+                high=std.num.max(high,a.objects[i].y+a.tall[i])
+            }
+            if low>reached+t.rise+0.05 && low>s.objects[me].y+STEP { continue }
+            used[i]=true
+            if !pay(mut t,1,2000) { return t }
+            more=true
+            reached=std.num.max(reached,high)
+            add_top(mut t,ahead,walls,i,low,high,air+r*0.55,r,tall)
+        }
+    }
+    for l in t.layers {
+        for z in l.z0..l.z0+l.h {
+            if !pay(mut t,l.w,2) { return t }
+            for x in l.x0..l.x0+l.w {
+                let k=node(ground,x,z) ?? continue
+                if t.crowd[k]<250 { t.crowd[k]+=1 }
+            }
+        }
+    }
+    if !bold { mark_danger(mut t,ahead,r,tall) }
+    t
+}
+
+/// How many cells all layers have with this cell size. A thing that moves is
+/// looked at again for each moment ahead, which counts as more cells.
+priv fn nodes_needed(ahead:Vec<play.State>,area:[f64;4],size:f64,wide:f64,hopeful:bool) -> f64 {
+    let s=ahead[0]
+    let sum=(std.num.max(0.0,area[1]-area[0])/size+1.0)*(std.num.max(0.0,area[3]-area[2])/size+1.0)
+    for i in 0u64..s.count.to_u64() {
+        if i==s.player.to_u64() || !play.solid(s,i) || (hopeful && s.role[i]==play.DOOR) { continue }
+        let rounds=if moving(s,i) { ahead.len() } else { 1u64 }
+        let far=s.reach[i]+wide
+        let x0=area[1]
+        let x1=area[0]
+        let z0=area[3]
+        let z1=area[2]
+        for n in 0u64..rounds {
+            let p=ahead[n].objects[i]
+            x0=std.num.min(x0,std.num.max(area[0],p.x-far))
+            x1=std.num.max(x1,std.num.min(area[1],p.x+far))
+            z0=std.num.min(z0,std.num.max(area[2],p.z-far))
+            z1=std.num.max(z1,std.num.min(area[3],p.z+far))
+        }
+        sum+=(std.num.max(0.0,x1-x0)/size+1.0)*(std.num.max(0.0,z1-z0)/size+1.0)*(1.0+(rounds-1).to_f64()*0.1)
+    }
+    sum
+}
+
+priv fn moving(s:play.State,i:u64) -> bool {
+    (s.motion[i]!=play.STILL && s.motion[i]!=play.SPIN && s.motion[i]!=play.TRACK) || play.is_following(s,i)
+}
+
+priv fn add_layer(mut t:Terrain,shape:Layer) {
+    let l=shape
+    l.start=t.kind.len()
+    let n=l.w.to_u64()*l.h.to_u64()
+    t.cost+=n*4
+    for _ in 0u64..n {
+        t.kind.push(BLOCKED)
+        t.risk.push(0)
+        t.dist.push(FAR)
+        t.who.push(0)
+        if t.layers.is_empty() { t.crowd.push(0) }
+    }
+    t.layers.push(l)
+}
+
+/// Set the cells of a layer where a body of radius r touches thing i.
+priv fn paint(mut t:Terrain,s:play.State,layer:u64,i:u64,r:f64,kind:u8) {
+    let l=t.layers[layer]
+    let far=s.reach[i]+r
+    let p=s.objects[i]
+    let x0=std.num.max(l.x0,cell(t,p.x-far))
+    let x1=std.num.min(l.x0+l.w,cell(t,p.x+far)+1)
+    for z in std.num.max(l.z0,cell(t,p.z-far))..std.num.min(l.z0+l.h,cell(t,p.z+far)+1) {
+        if !pay(mut t,x1-x0,6) { return }
+        for x in x0..x1 {
+            let k=node(l,x,z) ?? continue
+            if t.kind[k]==BLOCKED || !play.within_reach(s,i,x.to_f64()*t.size,z.to_f64()*t.size,r) { continue }
+            t.kind[k]=kind
+        }
+    }
+}
+
+priv fn add_top(mut t:Terrain,ahead:Vec<play.State>,walls:Vec<u64>,i:u64,low:f64,high:f64,air:f64,r:f64,tall:f64) {
+    let s=ahead[0]
+    let base=t.layers[0]
+    let far=s.reach[i]+air+r
+    let l=Layer { x0:base.x0+base.w,z0:base.z0+base.h,low,high,on:i.to_u32()+1 }
+    let x1=base.x0-1
+    let z1=base.z0-1
+    let rounds=if moving(s,i) { ahead.len() } else { 1u64 }
+    for n in 0u64..rounds {
+        let p=ahead[n].objects[i]
+        l.x0=std.num.min(l.x0,std.num.max(base.x0,cell(t,p.x-far)))
+        l.z0=std.num.min(l.z0,std.num.max(base.z0,cell(t,p.z-far)))
+        x1=std.num.max(x1,std.num.min(base.x0+base.w-1,cell(t,p.x+far)))
+        z1=std.num.max(z1,std.num.min(base.z0+base.h-1,cell(t,p.z+far)))
+    }
+    l.w=x1-l.x0+1
+    l.h=z1-l.z0+1
+    if l.w<=0 || l.h<=0 { return }
+    let layer=t.layers.len()
+    add_layer(mut t,l)
+    l=t.layers[layer]
+    let holds=false
+    for z in l.z0..l.z0+l.h { if !pay(mut t,l.w,5*rounds) { return } else { for x in l.x0..l.x0+l.w {
+        let k=node(l,x,z) ?? continue
+        let wx=x.to_f64()*t.size
+        let wz=z.to_f64()*t.size
+        let kind=BLOCKED
+        for n in 0u64..rounds {
+            if play.within_reach(ahead[n],i,wx,wz,r*0.55) {
+                kind=HELD
+                break
+            }
+            if kind==BLOCKED && play.within_reach(ahead[n],i,wx,wz,air) { kind=AIR }
+        }
+        t.kind[k]=kind
+        if kind==HELD { holds=true }
+    } } }
+    // Coarse cells can miss a small top. The one over its middle holds then.
+    if !holds {
+        let p=s.objects[i]
+        if node(l,cell(t,p.x),cell(t,p.z)) is .Some(k) { if t.size>0.5 { t.kind[k]=HELD } }
+    }
+    for k in walls {
+        if k==i { continue }
+        let bottom=s.objects[k].y
+        let top=bottom+s.tall[k]
+        if top<=low+STEP || bottom>=high+tall { continue }
+        if top<=high+t.rise { hollow(mut t,s,layer,k,r*0.95) } else { paint(mut t,s,layer,k,r*0.95,BLOCKED) }
+    }
+}
+
+/// Held cells inside a thing that can be jumped over only count as air.
+priv fn hollow(mut t:Terrain,s:play.State,layer:u64,i:u64,r:f64) { paint(mut t,s,layer,i,r,AIR) }
+
+// Find surfaces that feed a harmful counter. Alarm, heat and fatigue
+// are ordinary authored inventory rules. Positive rewards or sounds on
+// their own are not hazards. The shortlist only affects route cost.
+priv fn harmful_surfaces(s:play.State) -> [bool;128] {
+    let harmful=[false;4]
+    let marked=[false;128]
+    for n in 0u64..s.rule_count.to_u64() {
+        let event=column(s,n,0)
+        let action=column(s,n,3)
+        if play.inventory_event(event) && column(s,n,1)==0 && (action==10 || action==8) {
+            harmful[((event-play.HAS_A)%4).to_u64()]=true
+        }
+    }
+    for n in 0u64..s.rule_count.to_u64() {
+        if !play.surface_event(column(s,n,0)) { continue }
+        let at=column(s,n,1)
+        if at<1 || at.to_u32()>s.base { continue }
+        let action=column(s,n,3)
+        if action==10 || action==8 ||
+           (play.inventory_action(action) && column(s,n,5)>0 && harmful[(action-play.ADD_A).to_u64()]) {
+            marked[(at-1).to_u64()]=true
+        }
+    }
+    marked
+}
+
+/// Dangerous cells cost extra, so a way around is taken when there is one.
+priv fn mark_danger(mut t:Terrain,ahead:Vec<play.State>,r:f64,tall:f64) {
+    let s=ahead[0]
+    let surfaces=harmful_surfaces(s)
+    for i in 0u64..s.count.to_u64() {
+        if !play.here(s,i) { continue }
+        let hurts=surfaces[i] || s.role[i]==play.HAZARD || (s.role[i]==play.ENEMY && !play.beatable(s,i)) || fatal(s,i)
+        if !hurts { continue }
+        let moves=moving(s,i)
+        let cost=if moves { 25u32 } else if s.period[i]>0 { 60u32 } else { 400u32 }
+        for n in 0u64..(if moves { ahead.len() } else { 1u64 }) {
+            let p=ahead[n].objects[i]
+            for l in t.layers {
+                let body=if l.on==0 { 0.0 } else { l.low }
+                if p.y>=l.high+tall+(if s.period[i]>0 { s.tall[i] } else { 0.0 }) || p.y+s.tall[i]<=body { continue }
+                let far=s.reach[i]+r+0.5
+                let x0=std.num.max(l.x0,cell(t,p.x-far))
+                let x1=std.num.min(l.x0+l.w,cell(t,p.x+far)+1)
+                if !pay(mut t,1,20) { return }
+                for z in std.num.max(l.z0,cell(t,p.z-far))..std.num.min(l.z0+l.h,cell(t,p.z+far)+1) {
+                    if !pay(mut t,x1-x0,10) { return }
+                    for x in x0..x1 {
+                        let k=node(l,x,z) ?? continue
+                        if t.kind[k]==BLOCKED { continue }
+                        let wx=x.to_f64()*t.size
+                        let wz=z.to_f64()*t.size
+                        let low_enough=s.tall[i]<t.rise*0.8
+                        let toll=if play.within_reach(ahead[n],i,wx,wz,r*0.9) { if t.kind[k]==AIR || low_enough { cost/8 } else { cost } }
+                            else if play.within_reach(ahead[n],i,wx,wz,r+0.4) { cost/20 } else { 0u32 }
+                        t.risk[k]=std.num.max(t.risk[k],toll)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn push_node(mut t:Terrain,k:u64,d:u32,who:u8) {
+    if d>=t.dist[k] || t.kind[k]==BLOCKED { return }
+    t.dist[k]=d
+    t.who[k]=who
+    push_heap(mut t.heap,d.to_u64()*4294967296+k)
+}
+
+// A smallest-first heap of numbers: the cost above 32 bits, a position below.
+priv fn push_heap(mut heap:Vec<u64>,item:u64) {
+    let at=heap.len()
+    heap.push(item)
+    while at>0 {
+        let up=(at-1)/2
+        if heap[up]<=item { break }
+        heap[at]=heap[up]
+        at=up
+    }
+    heap[at]=item
+}
+
+priv fn pop_heap(mut heap:Vec<u64>) -> Option<u64> {
+    let n=heap.len()
+    if n==0 { return .None }
+    let top=heap[0]
+    let last=heap.pop() ?? return .None
+    n-=1
+    if n==0 { return .Some(top) }
+    let at=0u64
+    loop {
+        let kid=at*2+1
+        if kid>=n { break }
+        if kid+1<n && heap[kid+1]<heap[kid] { kid+=1 }
+        if heap[kid]>=last { break }
+        heap[at]=heap[kid]
+        at=kid
+    }
+    heap[at]=last
+    .Some(top)
+}
+
+/// Every place from which a body touches thing i, now or soon, is an end of the way.
+priv fn aim_for(mut t:Terrain,ahead:Vec<play.State>,i:u64,r:f64,sight:bool) {
+    let s=ahead[0]
+    let me=s.player.to_u64()
+    let tall=s.tall[me]
+    let leap=s.settings[6]>0
+    for n in 0u64..(if moving(s,i) { ahead.len() } else { 1u64 }) {
+        let a=ahead[n]
+        if !play.here(a,i) { continue }
+        let p=a.objects[i]
+        let falls=s.motion[i]==play.FALL
+        for l in t.layers {
+            // On top of a solid target is as good as beside it.
+            let on=(p.y<l.high+tall && p.y+s.tall[i]>l.low) || l.on.to_u64()==i+1
+            let hop=leap && p.y<l.high+t.rise+tall && p.y+s.tall[i]>l.low
+            if !on && !hop && !falls { continue }
+            let far=s.reach[i]+r
+            let x0=std.num.max(l.x0,cell(t,p.x-far))
+            let x1=std.num.min(l.x0+l.w,cell(t,p.x+far)+1)
+            if !pay(mut t,1,20) { return }
+            let some=false
+            for z in std.num.max(l.z0,cell(t,p.z-far))..std.num.min(l.z0+l.h,cell(t,p.z+far)+1) {
+                if !pay(mut t,x1-x0,if sight { 10+4*s.count.to_u64() } else { 10 }) { return }
+                for x in x0..x1 {
+                    let k=node(l,x,z) ?? continue
+                    let wx=x.to_f64()*t.size
+                    let wz=z.to_f64()*t.size
+                    if !play.within_reach(a,i,wx,wz,r) { continue }
+                    if sight && !play.sees(a,wx,l.low+tall*0.5,wz,i) { continue }
+                    some=true
+                    push_node(mut t,k,if on || falls { 0u32 } else { 8u32 },i.to_u8()+1)
+                }
+            }
+            // Coarse cells can miss a small thing. Those around its middle do then.
+            if !some && t.size>0.5 {
+                for dz in -1i32..2 { for dx in -1i32..2 {
+                    let k=node(l,cell(t,p.x)+dx,cell(t,p.z)+dz) ?? continue
+                    push_node(mut t,k,if on || falls { 0u32 } else { 8u32 },i.to_u8()+1)
+                } }
+            }
+        }
+    }
+}
+
+priv const NEXT_X:[i32;8] = [1,-1,0,0,1,1,-1,-1]
+priv const NEXT_Z:[i32;8] = [0,0,1,-1,1,-1,1,-1]
+
+/// Spread the distances from the ends over the whole terrain.
+priv fn solve(mut t:Terrain) {
+    let base=t.layers[0]
+    loop {
+        let item=pop_heap(mut t.heap) ?? break
+        let k=item%4294967296
+        let d=(item/4294967296).to_u32()
+        if !pay(mut t,1,60) { return }
+        if d>t.dist[k] { continue }
+        if !pay(mut t,1,120) { return }
+        let who=t.who[k]
+        // The last layer that starts at or before k.
+        let of=0u64
+        let end=t.layers.len()
+        while end-of>1 {
+            let mid=(of+end)/2
+            if t.layers[mid].start<=k { of=mid } else { end=mid }
+        }
+        let l=t.layers[of]
+        let x=l.x0+((k-l.start)%l.w.to_u64()).to_i32()
+        let z=l.z0+((k-l.start)/l.w.to_u64()).to_i32()
+        let toll=t.risk[k]
+        for n in 0u64..8 {
+            // A runner only ever comes from behind, which is +Z.
+            if t.runner && NEXT_Z[n]!=1 { continue }
+            let to=node(l,x+NEXT_X[n],z+NEXT_Z[n]) ?? continue
+            if t.kind[to]==BLOCKED { continue }
+            if n>3 {
+                let a=node(l,x+NEXT_X[n],z) ?? continue
+                let b=node(l,x,z+NEXT_Z[n]) ?? continue
+                if t.kind[a]==BLOCKED || t.kind[b]==BLOCKED { continue }
+            }
+            let pace=if n>3 { 14u32 } else { 10u32 }
+            push_node(mut t,to,d+pace+toll+(if t.kind[to]==AIR { pace/3 } else { 0 }),who)
+        }
+        // From another layer onto this one, where it holds.
+        if t.kind[k]!=HELD { continue }
+        let ground=node(base,x,z) ?? continue
+        if t.crowd[ground]<2 { continue }
+        t.cost+=t.layers.len()*3
+        for n in 0u64..t.layers.len() {
+            if n==of { continue }
+            let from=node(t.layers[n],x,z) ?? continue
+            if t.kind[from]==BLOCKED || l.low>t.layers[n].high+t.rise+0.05 { continue }
+            let up=std.num.max(0.0,l.low-t.layers[n].high)
+            push_node(mut t,from,d+3+toll+(up*4.0).to_u32(),who)
+        }
+    }
+}
+
+/// The layer that carries or last carried the player, and the best cell near them.
+priv fn stand(t:Terrain,s:play.State) -> Option<(u64,u64)> {
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    let gravity=s.settings[7].to_f64()/10.0
+    let up=if s.grounded==1 { STEP } else if s.vel_y>0.0 { s.vel_y*s.vel_y/(2.0*gravity)+0.1 } else { 0.1 }
+    let best=1000000000.0f64
+    let out:Option<(u64,u64)> = .None
+    let cx=cell(t,p.x)
+    let cz=cell(t,p.z)
+    for n in 0u64..t.layers.len() {
+        let l=t.layers[n]
+        if l.low>p.y+up || (s.grounded==1 && s.support!=l.on && !(l.on>0 && (l.low-p.y).abs()<STEP)) { continue }
+        for dz in -1i32..2 { for dx in -1i32..2 {
+            let k=node(l,cx+dx,cz+dz) ?? continue
+            if t.dist[k]==FAR { continue }
+            let gap=distance((cx+dx).to_f64()*t.size-p.x,(cz+dz).to_f64()*t.size-p.z)
+            // Falling past a layer loses height that has to be regained.
+            let cost=t.dist[k].to_f64()*0.1*t.size+gap*1.01+(if l.low>p.y+0.4 { (l.low-p.y)*0.5 } else { 0.0 })
+            if cost<best {
+                best=cost
+                out=Option.Some((n,k))
+            }
+        } }
+    }
+    out
+}
+
+priv fn distance(x:f64,z:f64) -> f64 { (x*x+z*z).sqrt() }
+
+/// Metres to go, 9999 when there is no way.
+priv fn to_go(t:Terrain,s:play.State) -> f64 {
+    let (n,k)=stand(t,s) ?? return 9999.0
+    let l=t.layers[n]
+    let p=s.objects[s.player.to_u64()]
+    let x=(l.x0+((k-l.start)%l.w.to_u64()).to_i32()).to_f64()*t.size
+    let z=(l.z0+((k-l.start)/l.w.to_u64()).to_i32()).to_f64()*t.size
+    t.dist[k].to_f64()*0.1*t.size+distance(x-p.x,z-p.z)*0.5
+}
+
+/// Where the way goes next: a direction, and whether to jump for it.
+priv fn lead(t:Terrain,s:play.State) -> Option<(f64,f64,bool)> {
+    let (of,start)=stand(t,s) ?? return .None
+    let p=s.objects[s.player.to_u64()]
+    let l=t.layers[of]
+    let k=start
+    let to_x=p.x
+    let to_z=p.z
+    let hop=false
+    let straight=true
+    for n in 0i32..10 {
+        let x=l.x0+((k-l.start)%l.w.to_u64()).to_i32()
+        let z=l.z0+((k-l.start)/l.w.to_u64()).to_i32()
+        let wx=x.to_f64()*t.size
+        let wz=z.to_f64()*t.size
+        if straight && (n<2 || open_way(t,l,p.x,p.z,wx,wz)) {
+            to_x=wx
+            to_z=wz
+        } else { straight=false }
+        if t.dist[k]<9 { break }
+        // The cheapest neighbour, here or on another layer.
+        let best=t.dist[k]
+        let next=k
+        for m in 0u64..8 {
+            if t.runner && NEXT_Z[m]!= -1 { continue }
+            let to=node(l,x+NEXT_X[m],z+NEXT_Z[m]) ?? continue
+            if t.dist[to]>=best || t.kind[to]==BLOCKED { continue }
+            if m>3 {
+                let a=node(l,x+NEXT_X[m],z) ?? continue
+                let b=node(l,x,z+NEXT_Z[m]) ?? continue
+                if t.kind[a]==BLOCKED || t.kind[b]==BLOCKED { continue }
+            }
+            best=t.dist[to]
+            next=to
+        }
+        let up=l
+        for other in t.layers {
+            if other.start==l.start { continue }
+            let to=node(other,x,z) ?? continue
+            if t.kind[to]!=HELD || t.dist[to]>=best || other.low>l.high+t.rise+0.05 { continue }
+            best=t.dist[to]
+            next=to
+            up=other
+        }
+        if next==k { break }
+        if n<4 && t.rise>STEP && ((up.start!=l.start && up.low>l.low+STEP) || (up.start==l.start && t.kind[k]==HELD && t.kind[next]==AIR && n<1)) { hop=true }
+        l=up
+        k=next
+    }
+    let d=distance(to_x-p.x,to_z-p.z)
+    if d<0.02 { return .Some((0.0,0.0,hop)) }
+    .Some(((to_x-p.x)/d,(to_z-p.z)/d,hop))
+}
+
+/// Can one walk straight there on this layer without danger?
+priv fn open_way(t:Terrain,l:Layer,x:f64,z:f64,to_x:f64,to_z:f64) -> bool {
+    let d=distance(to_x-x,to_z-z)
+    let n=(d/(t.size*0.5)).to_i32()+1
+    for i in 1i32..n+1 {
+        let part=i.to_f64()/n.to_f64()
+        let k=node(l,cell(t,x+(to_x-x)*part),cell(t,z+(to_z-z)*part)) ?? return false
+        if t.kind[k]!=HELD || t.risk[k]>5 { return false }
+    }
+    true
+}

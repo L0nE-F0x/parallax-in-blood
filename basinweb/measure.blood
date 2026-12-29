@@ -1,0 +1,41 @@
+namespace basinweb
+
+priv fn percentiles(mut samples:Vec<u64>) -> str {
+    samples.sort()
+    let n=samples.len()
+    "{\"median\":${samples[n/2]},\"p95\":${samples[n*95/100]},\"p99\":${samples[n*99/100]},\"worst\":${samples[n-1]}}"
+}
+
+// Time only the simulation call and grid conversion. No window, device,
+// rendering, body or checkpoint. Identical initial conditions in test.mjs.
+priv fn basin_cost(nx:u32,nz:u32) -> bool needs { std.sys.Clock,std.sys.Stdio } {
+    let b=play.Basin {}
+    if !play.basin_init(mut b,nx,nz,0.5) { return false }
+    for z in 0u32..nz {
+        for x in 0u32..nx {
+            if !play.basin_cell(mut b,x,z,0.0,if x<nx/2 { 2.0 } else { 1.0 },false) { return false }
+        }
+    }
+    let grid=Vec.filled(nx.to_u64()*nz.to_u64()*4,0.0f32)
+    let step_ns:Vec<u64> = Vec.with_capacity(1200)
+    let grid_ns:Vec<u64> = Vec.with_capacity(1200)
+    let slow=0u32
+    for tick in 0u64..1320 {
+        let start=std.perf.now_ns()
+        if !play.basin_step(mut b) { return false }
+        let middle=std.perf.now_ns()
+        if !play.basin_grid(b,mut grid.view_of_mut()) { return false }
+        let end=std.perf.now_ns()
+        let _=grid[(tick*4)%grid.len()].black_box()
+        if tick>=120 {
+            step_ns.push(middle-start)
+            grid_ns.push(end-middle)
+            if end-start>8333333 { slow+=1 }
+        }
+    }
+    let s=play.basin_stats(b)
+    let report="{\"host\":\"native\",\"nx\":$nx,\"nz\":$nz,\"ticks\":1200,\"step_ns\":${percentiles(mut step_ns)}"
+    report.push(",\"grid_ns\":${percentiles(mut grid_ns)},\"over_8_33_ms\":$slow,\"error_m3\":${s.error}}\n")
+    std.sys.Stdio.write_out(report) ?? return false
+    true
+}

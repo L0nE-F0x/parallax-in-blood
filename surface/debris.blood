@@ -1,0 +1,456 @@
+namespace surface
+
+// One throw owns eight adjacent slots, including the intact crate. Breaking
+// never allocates or steals a slot from a different throw.
+pub const MAX_BLOCKS: u64 = 128
+priv const STEP: f64 = 1.0/120.0
+priv const BREAK_SPEED: f64 = 3.5
+priv const REST_TICKS: u8 = 16
+
+@derive(Copy)
+priv struct Block {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    vz: f64 = 0.0
+    yaw: f32 = 0.0
+    roll: f32 = 0.0
+    spin: f32 = 0.0
+    rest: u8 = 0
+    piece: bool = false
+}
+
+pub struct Crates {
+    priv blocks: Vec<Block>
+    priv solids: Vec<Solid>
+    priv indices: Vec<u64>
+    priv order: Vec<u64>
+    priv impact: Vec<f64>
+    priv supported: Vec<bool>
+    priv min_x: Vec<f64>
+    priv max_blocks: u64 = MAX_BLOCKS
+    priv next: u64 = 0
+    priv used: u64 = 0
+    priv ticks: f64 = 0.0
+    priv broken: u64 = 0
+    priv contacts: u64 = 0
+    priv sleeping: bool = false
+}
+
+/// Create a rigid debris pool sized for `max_groups` throws (8 splinters each,
+/// clamped to 1..=256 groups = 8..=2,048 bodies) with zero per-tick allocations.
+pub fn crates_with_capacity(max_groups: u64) -> Crates {
+    let groups=std.num.clamp(max_groups,1u64,256u64)
+    let cap=groups*8
+    Crates {
+        blocks: Vec.filled(cap,Block {}),
+        solids: Vec.with_capacity(32),
+        indices: Vec.filled(cap,0u64),
+        order: Vec.filled(cap,0u64),
+        impact: Vec.filled(cap,0.0f64),
+        supported: Vec.filled(cap,false),
+        min_x: Vec.filled(cap,0.0f64),
+        max_blocks: cap,
+    }
+}
+
+pub fn crates() -> Crates {
+    crates_with_capacity(MAX_BLOCKS/8)
+}
+
+pub fn crate_breaks(pool: Crates) -> u64 { pool.broken }
+
+/// Count distinct closing impacts above 0.25 m/s, excluding resting pressure.
+pub fn crate_contacts(pool: Crates) -> u64 { pool.contacts }
+
+pub fn crate_count(pool: Crates) -> u64 {
+    let count=0u64
+    for group in 0u64..pool.used {
+        count+=if pool.blocks[group*8].piece { 8u64 } else { 1u64 }
+    }
+    count
+}
+
+/// Wake sleeping pieces when a roof is moved out from underneath them.
+pub fn sync_crates(mut pool: Crates, pilot: Pilot) {
+    if pool.solids.len()==pilot.solids.len() {
+        let changed=for i in 0u64..pool.solids.len() {
+            let a=pool.solids[i]
+            let b=pilot.solids[i]
+            if a.x!=b.x || a.z!=b.z || a.radius!=b.radius || a.top!=b.top ||
+                a.half_x!=b.half_x || a.half_z!=b.half_z || a.s!=b.s || a.c!=b.c { break true }
+        } else { false }
+        if !changed { return }
+    }
+    pool.sleeping=false
+    pool.solids.clear()
+    for wall in pilot.solids {
+        pool.solids.push(wall)
+    }
+    for i in 0u64..pool.used*8 { pool.blocks[i].rest=0 }
+}
+
+/// Launch along the camera ray. A longer throw in flight can reach the
+/// distant buildings that are framed by the elevated camera.
+pub fn throw_crate(mut pool: Crates, pilot: Pilot) {
+    sync_crates(mut pool,pilot)
+    pool.sleeping=false
+    let (s,c)=pilot.yaw.sin_cos()
+    let (v,h)=pilot.pitch.sin_cos()
+    let speed=if pilot.walking { 13.0f64 } else { 39.0f64 }
+    let index=pool.next
+    pool.blocks[index]=Block {
+        x: pilot.x+s*h*1.55, y: pilot.y+v*1.55-0.12, z: pilot.z-c*h*1.55,
+        vx: s*h*speed, vy: v*speed+2.75, vz: -c*h*speed,
+        yaw: (-pilot.yaw).to_f32(), spin: 3.5,
+    }
+    pool.next=(index+8)%pool.max_blocks
+    pool.used=std.num.min(pool.used+1,pool.max_blocks/8)
+}
+
+// Reflect the inward normal velocity. Friction uses the normal impulse to
+// remove tangential speed without ever pulling a resting block backwards.
+priv fn bounce(mut b: Block, nx: f64, ny: f64, nz: f64, water: bool) -> f64 {
+    let incoming=-(nx*b.vx+ny*b.vy+nz*b.vz)
+    if incoming<=0.0 { return 0.0 }
+    let rebound=if water || incoming<0.85 { 0.0 } else { incoming*0.38 }
+    let dx=b.vx+nx*incoming
+    let dy=b.vy+ny*incoming
+    let dz=b.vz+nz*incoming
+    let tangent=(dx*dx+dy*dy+dz*dz).sqrt()
+    let drag=if water { 0.8f64 } else { 1.0f64 }
+    let scale=drag*std.num.max(0.0,1.0-0.62*(incoming+rebound)/std.num.max(EPSILON,tangent))
+    b.vx=dx*scale+nx*rebound
+    b.vy=dy*scale+ny*rebound
+    b.vz=dz*scale+nz*rebound
+    b.spin*=0.62
+    incoming
+}
+
+// Use the same swept footprint as the player. Test the roof at the instant
+// of crossing, rather than at the end of a potentially fast throw.
+priv fn hit_wall(mut b: Block, before: Block, wall: Solid, radius: f64) -> f64 {
+    if b.y-radius>=wall.top && before.y-radius>=wall.top { return 0.0 }
+    let dx=b.x-before.x
+    let dz=b.z-before.z
+    if before.y-radius>=wall.top && b.y<before.y {
+        let t=(before.y-radius-wall.top)/(before.y-b.y)
+        if contains(wall,before.x+t*dx,before.z+t*dz,radius) {
+            b.y=wall.top+radius
+            return bounce(mut b,0.0,1.0,0.0,false)
+        }
+    }
+    let h=cast(wall,before.x,before.z,dx,dz,radius)
+    if h.time>1.0 || before.y+(b.y-before.y)*h.time-radius>=wall.top { return 0.0 }
+    b.x=before.x+dx*h.time+h.nx*(h.depth+EPSILON)
+    b.z=before.z+dz*h.time+h.nz*(h.depth+EPSILON)
+    bounce(mut b,h.nx,0.0,h.nz,false)
+}
+
+priv fn block_radius(b: Block) -> f64 {
+    if b.piece { 0.3 } else { 0.6 }
+}
+
+priv fn advance_block(mut b: Block, solids: Vec<Solid>, heights: Vec<f32>) -> f64 {
+    if b.rest==REST_TICKS { return 0.0 }
+    let old=b
+    let radius=block_radius(b)
+    b.x+=b.vx*STEP
+    b.z+=b.vz*STEP
+    b.y+=b.vy*STEP-0.5*GRAVITY*STEP*STEP
+    b.vy-=GRAVITY*STEP
+    b.roll+=b.spin*STEP.to_f32()
+    b.yaw+=b.spin*STEP.to_f32()*0.55
+    let impact=0.0f64
+    for wall in solids {
+        impact=std.num.max(impact,hit_wall(mut b,old,wall,radius))
+    }
+    let h=height(heights,b.x,b.z)
+    let floor=std.num.max(0.0,h)
+    if b.y-radius<=floor {
+        b.y=floor+radius
+        // Sample the nearby slope only at contacts. Sea level acts as a
+        // dissipative surface where the pieces float instead of rebounding.
+        let x=0.0f64
+        let z=0.0f64
+        if h>0.0 {
+            x=height(heights,b.x-0.1,b.z)-height(heights,b.x+0.1,b.z)
+            z=height(heights,b.x,b.z-0.1)-height(heights,b.x,b.z+0.1)
+        }
+        let k=1.0/(x*x+0.04+z*z).sqrt()
+        impact=std.num.max(impact,bounce(mut b,x*k,0.2*k,z*k,h<=0.0))
+    }
+    impact
+}
+
+priv fn settle(mut b: Block, supported: bool) {
+    if supported && b.vx*b.vx+b.vy*b.vy+b.vz*b.vz<0.015 {
+        if b.rest<REST_TICKS { b.rest+=1 }
+        b.roll*=0.65
+        if b.rest==REST_TICKS {
+            b.roll=0.0
+            b.spin=0.0
+            b.vx=0.0
+            b.vy=0.0
+            b.vz=0.0
+        }
+    } else { b.rest=0 }
+}
+
+priv fn fracture(mut blocks: Vec<Block>, base: u64, b: Block, impact: f64) {
+    let kick=std.num.min(impact*0.34,5.5)
+    for i in 0u64..8u64 {
+        let x=if i%2==0 { -1.0f64 } else { 1.0f64 }
+        let y=if i%4<2 { -1.0f64 } else { 1.0f64 }
+        let z=if i<4 { -1.0f64 } else { 1.0f64 }
+        let spread=kick*(0.65+0.24*y)
+        blocks[base+i]=Block {
+            x: b.x+0.3*x, y: b.y+0.3*y, z: b.z+0.3*z,
+            vx: b.vx*0.58+spread*x, vy: b.vy*0.58+kick*(0.55+0.35*y), vz: b.vz*0.58+spread*z,
+            yaw: b.yaw, spin: (x*z*(4.5+1.5*y)).to_f32(), piece: true,
+        }
+    }
+}
+
+priv fn on_ground(b: Block, solids: Vec<Solid>, heights: Vec<f32>) -> bool {
+    let radius=block_radius(b)
+    let bottom=b.y-radius
+    if bottom<=std.num.max(0.0,height(heights,b.x,b.z))+EPSILON { return true }
+    for wall in solids {
+        if (bottom-wall.top).abs()<EPSILON && contains(wall,b.x,b.z,radius) { return true }
+    }
+    false
+}
+
+// Keep a position correction from pushing a block through scenery.
+priv fn constrain(mut b: Block, old: Block, solids: Vec<Solid>, heights: Vec<f32>) -> f64 {
+    let radius=block_radius(b)
+    let hit=0.0f64
+    for wall in solids { hit=std.num.max(hit,hit_wall(mut b,old,wall,radius)) }
+    let floor=std.num.max(0.0,height(heights,b.x,b.z))
+    if b.y<floor+radius {
+        b.y=floor+radius
+        hit=std.num.max(hit,bounce(mut b,0.0,1.0,0.0,floor==0.0))
+    }
+    hit
+}
+
+// Spherical proxies. Each splinter carries one eighth of a crate's mass.
+// Return the closing speed for sound, statistics and fracture decisions.
+priv fn resolve(mut a: Block, mut b: Block, nx: f64, ny: f64, nz: f64, depth: f64, fixed_a: bool, fixed_b: bool) -> f64 {
+    let ma=if fixed_a { 0.0f64 } else if a.piece { 8.0f64 } else { 1.0f64 }
+    let mb=if fixed_b { 0.0f64 } else if b.piece { 8.0f64 } else { 1.0f64 }
+    let wa=ma/(ma+mb)
+    let wb=1.0-wa
+    a.x-=wa*depth*nx
+    a.y-=wa*depth*ny
+    a.z-=wa*depth*nz
+    b.x+=wb*depth*nx
+    b.y+=wb*depth*ny
+    b.z+=wb*depth*nz
+    let x=a.vx-b.vx
+    let y=a.vy-b.vy
+    let z=a.vz-b.vz
+    let approach=x*nx+y*ny+z*nz
+    if approach<=0.0 { return 0.0 }
+    let impulse=if approach<0.85 { approach } else { approach*1.28 }
+    let tx=x-approach*nx
+    let ty=y-approach*ny
+    let tz=z-approach*nz
+    let slip=(tx*tx+ty*ty+tz*tz).sqrt()
+    let grip=std.num.min(1.0,0.35*impulse/std.num.max(slip,EPSILON))
+    let ix=impulse*nx+grip*tx
+    let iy=impulse*ny+grip*ty
+    let iz=impulse*nz+grip*tz
+    a.vx-=wa*ix
+    a.vy-=wa*iy
+    a.vz-=wa*iz
+    b.vx+=wb*ix
+    b.vy+=wb*iy
+    b.vz+=wb*iz
+    approach
+}
+
+// 1D Sort-and-Sweep (Sweep-and-Prune) broadphase along X using insertion sort
+// on pool's pre-allocated scratch buffers (O(N) on nearly-sorted frames, zero
+// per-tick heap allocations). Overlapping pairs resolve in canonical slot order
+// (min(iu, iv), max(iu, iv)) so contact physics remain 100% deterministic.
+priv fn solve(mut pool: Crates, count: u64, heights: Vec<f32>, first: bool) -> bool {
+    if count < 2 { return false }
+    for k in 0u64..count {
+        let idx = pool.indices[k]
+        let b = pool.blocks[idx]
+        pool.min_x[idx] = b.x - block_radius(b)
+        pool.order[k] = idx
+    }
+    // Insertion sort ascending by (min_x, idx).
+    for k in 1u64..count {
+        let key_idx = pool.order[k]
+        let key_x = pool.min_x[key_idx]
+        let pos = k
+        while pos > 0 {
+            let prev_idx = pool.order[pos - 1]
+            let prev_x = pool.min_x[prev_idx]
+            if prev_x < key_x || (prev_x == key_x && prev_idx <= key_idx) { break }
+            pool.order[pos] = prev_idx
+            pos -= 1
+        }
+        pool.order[pos] = key_idx
+    }
+    let changed = false
+    for left in 0u64..count {
+        let iu = pool.order[left]
+        let au = pool.blocks[iu]
+        let rau = block_radius(au)
+        let reach = au.x + rau + EPSILON
+        for right in left + 1..count {
+            let iv = pool.order[right]
+            if pool.min_x[iv] > reach { break }
+            let i = if iu < iv { iu } else { iv }
+            let j = if iu < iv { iv } else { iu }
+            let a = pool.blocks[i]
+            let b = pool.blocks[j]
+            let span = block_radius(a) + block_radius(b)
+            let dx = b.x - a.x
+            if dx.abs() > span + EPSILON { continue }
+            let dy = b.y - a.y
+            let dz = b.z - a.z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > (span + EPSILON) * (span + EPSILON) { continue }
+            let distance = d2.sqrt()
+            let nx = if distance < EPSILON { 1.0f64 } else { dx / distance }
+            let ny = if distance < EPSILON { 0.0f64 } else { dy / distance }
+            let nz = if distance < EPSILON { 0.0f64 } else { dz / distance }
+            // Propagate support from the floor through nearly vertical stacks.
+            // The lower body transmits downward pressure to its support.
+            let fixed_a = ny > 0.95 && pool.supported[i] && a.vy.abs() < 0.12
+            let fixed_b = ny < -0.95 && pool.supported[j] && b.vy.abs() < 0.12
+            if fixed_a && !pool.supported[j] {
+                pool.supported[j] = true
+                changed = true
+            }
+            if fixed_b && !pool.supported[i] {
+                pool.supported[i] = true
+                changed = true
+            }
+            let old_a = a
+            let old_b = b
+            let depth = std.num.max(0.0, span - distance)
+            let hit = resolve(mut a, mut b, nx, ny, nz, depth, fixed_a, fixed_b)
+            if first && hit > 0.25 { pool.contacts += 1 }
+            // A small fragment alone should not shatter an intact crate.
+            let to_a = if b.piece && !a.piece { hit / 8.0 } else { hit }
+            let to_b = if a.piece && !b.piece { hit / 8.0 } else { hit }
+            pool.impact[i] = std.num.max(pool.impact[i], to_a)
+            pool.impact[j] = std.num.max(pool.impact[j], to_b)
+            if depth > 0.0 {
+                pool.impact[i] = std.num.max(pool.impact[i], constrain(mut a, old_a, pool.solids, heights))
+                pool.impact[j] = std.num.max(pool.impact[j], constrain(mut b, old_b, pool.solids, heights))
+            }
+            if depth > EPSILON || hit > EPSILON { changed = true }
+            pool.blocks[i] = a
+            pool.blocks[j] = b
+            let cur_u = pool.blocks[iu]
+            reach = std.num.max(reach, cur_u.x + rau + EPSILON)
+        }
+    }
+    changed
+}
+
+priv fn tick_crates(mut pool: Crates, heights: Vec<f32>) {
+    let count = 0u64
+    for group in 0u64..pool.used {
+        let base = group * 8
+        let n = if pool.blocks[base].piece { 8u64 } else { 1u64 }
+        for i in base..base + n {
+            let b = pool.blocks[i]
+            pool.indices[count] = i
+            count += 1
+            pool.impact[i] = advance_block(mut b, pool.solids, heights)
+            pool.supported[i] = on_ground(b, pool.solids, heights)
+            pool.blocks[i] = b
+        }
+    }
+    for pass in 0..5 {
+        if !solve(mut pool, count, heights, pass == 0) { break }
+    }
+    // Fracture only after solving, so no splinter is integrated twice.
+    pool.sleeping = true
+    for n in 0u64..count {
+        let i = pool.indices[n]
+        let b = pool.blocks[i]
+        if !b.piece && pool.impact[i] >= BREAK_SPEED {
+            fracture(mut pool.blocks, i, b, pool.impact[i])
+            pool.broken += 1
+            pool.sleeping = false
+        } else {
+            settle(mut b, pool.supported[i])
+            if b.rest != REST_TICKS { pool.sleeping = false }
+            pool.blocks[i] = b
+        }
+    }
+}
+
+/// Fixed substeps make both impacts and the break frame independent of
+/// presentation rate. Bound catch-up work after a window focus change.
+pub fn step_crates(mut pool: Crates, heights: Vec<f32>, dt: f64) {
+    if pool.used==0 || pool.sleeping || !(dt>0.0) { return }
+    pool.ticks+=std.num.min(dt,0.25)*120.0
+    while pool.ticks>=1.0-1e-9 {
+        pool.ticks=std.num.max(0.0,pool.ticks-1.0)
+        tick_crates(mut pool,heights)
+        if pool.sleeping {
+            pool.ticks=0.0
+            break
+        }
+    }
+}
+
+/// Column-major transforms for a centered unit cube. Yaw about Y followed
+/// by a local tumble about X. Splintered boards keep their contact height
+/// while the narrow axis exposes the end grain in the material shader.
+pub fn crate_frame(pool: Crates) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(crate_count(pool)*16)
+    for group in 0u64..pool.used {
+        let base=group*8
+        let count=if pool.blocks[base].piece { 8u64 } else { 1u64 }
+        for i in base..base+count {
+            let b=pool.blocks[i]
+            let size=if b.piece { 0.6f32 } else { 1.2f32 }
+            let width=if !b.piece { size } else if i%3==0 { 0.18f32 } else { 0.11f32 }
+            let (s,c)=b.yaw.sin_cos()
+            let (p,q)=b.roll.sin_cos()
+            for v in [
+                width*c,0.0f32,-width*s,0.0f32,
+                size*s*p,size*q,size*c*p,0.0f32,
+                size*s*q,-size*p,size*c*q,0.0f32,
+                b.x.to_f32(),b.y.to_f32(),b.z.to_f32(),1.0f32
+            ] { out.push(v) }
+        }
+    }
+    out
+}
+
+/// Flattened [x, z, radius, ...] footprints for ground-level crates and
+/// settled splinters so navigation can detect and route around debris.
+pub fn crate_footprints(pool: Crates, heights: Vec<f32>) -> Vec<f64> {
+    if pool.used==0 || heights.len()!=SIDE*SIDE { return [] }
+    let out: Vec<f64> = Vec.with_capacity(crate_count(pool)*3)
+    for group in 0u64..pool.used {
+        let base=group*8
+        let count=if pool.blocks[base].piece { 8u64 } else { 1u64 }
+        for i in base..base+count {
+            let b=pool.blocks[i]
+            let r=block_radius(b)
+            let floor=std.num.max(0.0,height(heights,b.x,b.z))
+            if b.y-r<=floor+1.8 {
+                out.push(b.x)
+                out.push(b.z)
+                out.push(r)
+            }
+        }
+    }
+    out
+}

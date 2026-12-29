@@ -1,0 +1,392 @@
+namespace play
+
+test "rules wait for a phase, each time it is set and for a time after" {
+    let d=world_of(0)
+    // The listeners stand before the rules they wait for. Order is no matter.
+    when(mut d,ON_PHASE,1,0,6,0,1,0)
+    when(mut d,ON_PHASE,1,20,14,0,2,0)
+    when(mut d,ON_PHASE,2,10,14,0,1,0)
+    when(mut d,ON_PHASE,2,0,6,0,100,0)
+    when(mut d,ON_PHASE,0,0,6,0,1000,0)
+    when(mut d,1,0,0,14,0,1,0)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert s.phase==1 && s.score==0
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==1001
+    // Phase 1 lasts 2 s and phase 2 one second, over and over.
+    let _=hold(mut s,239,0,0,0)
+    assert s.tick==241 && s.phase==2 && s.score==1001
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==2101
+    let _=hold(mut s,120,0,0,0)
+    assert s.phase==1 && s.score==3102
+    let _=hold(mut s,1080,0,0,0)
+    assert s.score==9405
+}
+
+test "two rules of one tick see the same phase, and a phase cut short does not ring" {
+    let d=world_of(0)
+    when(mut d,1,0,0,14,0,1,0)
+    when(mut d,ON_PHASE,1,0,14,0,2,0)
+    when(mut d,ON_PHASE,1,0,6,0,1,0)
+    when(mut d,ON_PHASE,1,5,6,0,10,0)
+    when(mut d,ON_PHASE,2,5,6,0,100,0)
+    let s=begin(d)
+    let _=hold(mut s,200,0,0,0)
+    assert s.score==101 && s.phase==2 && s.phases==2 && s.phase_from==2
+    // Without a listener nothing is written, so older games keep their digests.
+    d.rules.truncate(1)
+    let plain=begin(d)
+    let _=hold(mut plain,5,0,0,0)
+    assert plain.phase==1 && plain.phases==0 && plain.phase_from==0
+}
+
+test "a rule watches the health of one enemy, and the player's as before" {
+    let d=world_of(0)
+    d.settings[8]=BY_MELEE
+    d.settings[12]=60
+    let boss=add(mut d,ENEMY,2,0,1,2)
+    put(mut d,boss,10,7)
+    let far=add(mut d,ENEMY,30,0,1,2)
+    put(mut d,far,10,7)
+    // Half of its health, the last bit of it, and the end of another one.
+    when(mut d,8,boss,4,6,0,1,0)
+    when(mut d,8,boss,1,9,0,0,0)
+    when(mut d,8,far,6,6,0,100,0)
+    when(mut d,8,1,2,6,0,1000,0)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==0
+    for want in [6i32,5,4,3,2] {
+        let _=hold(mut s,1,0,0,ACTION)
+        assert s.life[1]==want && s.score==(if want<=4 { 1 } else { 0 }) && s.status==PLAYING
+        let _=hold(mut s,70,0,0,0)
+    }
+    // One hit may take it past the number.
+    s.settings[13]=9
+    let _=hold(mut s,1,0,0,ACTION)
+    assert s.life[1]==0 && s.status==WON
+    let own=begin(d)
+    own.health=2
+    let _=hold(mut own,1,0,0,0)
+    assert own.score==1000
+}
+
+test "a lift waits, goes up once and stops at the top" {
+    let d=world_of(WIN_GOAL)
+    let lift=add(mut d,PLATFORM,0,0,2,1)
+    put(mut d,lift,2,BOB)
+    put(mut d,lift,6,30)
+    let ledge=add(mut d,PLATFORM,4,0,2,1)
+    put(mut d,ledge,13,30)
+    let top=add(mut d,GOAL,5,0,3,1)
+    put(mut d,top,13,40)
+    // From the bottom to the top in 1.5 * 3 m / 2 m/s.
+    when(mut d,1,0,0,11,lift,0,0)
+    when(mut d,9,0,20,11,lift,20,0)
+    when(mut d,9,0,20,14,0,1,0)
+    when(mut d,ON_PHASE,1,23,11,lift,0,0)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    let low=s.objects[1].y
+    let _=hold(mut s,230,0,0,0)
+    assert low<0.001 && s.objects[1].y==low && is_stopped(s,1) && !is_stopped(s,2)
+    let _=hold(mut s,300,0,0,0)
+    let high=s.objects[1].y
+    assert high>2.99 && is_stopped(s,1)
+    let _=hold(mut s,300,0,0,0)
+    assert s.objects[1].y==high
+    let back=State {}
+    assert load(mut back,dump(s),encode(d,SHAPES) ?? [])
+    let _=hold(mut back,100,100,0,0)
+    assert back.status==WON
+    // Without the first rule a speed of 0 is the usual one.
+    let _=d.rules.remove(0)?
+    let free=begin(d)
+    let _=hold(mut free,100,0,0,0)
+    assert free.objects[1].y>1.0
+}
+
+test "copies of a lift that was stopped stand still too" {
+    let d=world_of(0)
+    let puff=add(mut d,HAZARD,6,6,3,1)
+    put(mut d,puff,11,TEMPLATE)
+    put(mut d,puff,2,BOB)
+    put(mut d,puff,6,30)
+    let maker=add(mut d,SPAWNER,9,9,0,1)
+    put(mut d,maker,3,puff)
+    when(mut d,1,0,0,11,puff,0,0)
+    let s=begin(d)
+    let _=hold(mut s,600,0,0,0)
+    assert s.count>s.base && s.objects[s.base.to_u64()].y==s.home_y[s.base.to_u64()]
+}
+
+/// A boss that opens up for three seconds, twice. Then its cage opens.
+test "a level is won through its phases" {
+    let d=world_of(WIN_GOAL)
+    let _=add(mut d,GOAL,6,0,3,1)
+    let gate=add(mut d,DOOR,4,0,2,2)
+    let plate=add(mut d,SWITCH,1,0,0,1)
+    put(mut d,gate,4,20)
+    when(mut d,4,plate,1,14,0,1,0)
+    when(mut d,ON_PHASE,1,30,14,0,2,0)
+    when(mut d,ON_PHASE,2,0,1,gate,0,0)
+    let s=begin(d)
+    let _=hold(mut s,300,100,0,0)
+    assert s.status==PLAYING && s.phase==1
+    let _=hold(mut s,300,100,0,0)
+    assert s.status==WON && s.phase==2
+}
+
+priv fn when(mut d:Doc,event:i32,subject:i32,count:i32,action:i32,object:i32,value:i32,text:i32) {
+    d.rules.push([event,subject,count,action,object,value,text])
+}
+
+test "every event fires once at its moment" {
+    let d=world_of(0)
+    d.settings[8]=BY_DASH
+    let gem=add(mut d,PICKUP,2,0,3,1)
+    put(mut d,gem,9,50)
+    let door=add(mut d,DOOR,0,9,0,1)
+    let plate=add(mut d,SWITCH,4,0,2,1)
+    put(mut d,plate,12,20)
+    put(mut d,plate,3,door)
+    let hall=add(mut d,ZONE,6,0,0,1)
+    let foe=add(mut d,ENEMY,9,0,1,2)
+    // Each rule adds its own power of two, so the phase of play reads back as a sum.
+    let rows=[[1i32,0,0],[2,gem,0],[3,door,0],[4,plate,0],[5,foe,0],[6,hall,0],[7,0,3000],[9,0,5],[10,0,0],[11,0,0]]
+    let worth=100i32
+    for row in rows {
+        when(mut d,row[0],row[1],row[2],6,0,worth,0)
+        worth*=2
+        if worth>9999 { worth=1 }
+    }
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==100
+    let _=hold(mut s,130,100,0,0)
+    assert (s.objects[4].flags&1)==1 // a zone is never drawn
+    let events=hold(mut s,40,100,0,DASH)
+    assert first_id(events,E_DEFEAT)==foe.to_i64()
+    // 100+200+400+800+1600+3200+6400, then 1+2+4, and 50 for the gem.
+    assert s.score==12700+7+50
+    let before=s.score
+    let _=hold(mut s,200,-100,0,0)
+    assert s.score==before
+}
+
+test "health and died events, heal, damage, lose" {
+    let d=world_of(0)
+    d.settings[16]=2
+    when(mut d,9,0,1,8,0,2,0)    // after 0.1 s: damage 2
+    when(mut d,8,0,1,7,0,1,0)    // at health 1: heal 1
+    when(mut d,9,0,30,8,0,99,0)  // after 3 s: a life
+    when(mut d,12,0,0,6,0,7,0)   // each death: 7 points
+    when(mut d,12,0,2,10,0,0,0)
+    let s=begin(d)
+    let events=hold(mut s,20,0,0,0)
+    assert s.health==2 && first_id(events,E_HIT)==0
+    let _=hold(mut s,345,0,0,0)
+    assert s.lives==1 && s.score==7 && s.health==0 && s.objects[0].flags/256%16==7
+    let back=hold(mut s,100,0,0,0)
+    assert count_of(back,E_RESPAWN)==1 && s.health==3
+}
+
+test "actions change the world" {
+    let d=world_of(0)
+    let door=add(mut d,DOOR,0,-9,0,1)
+    let hidden=add(mut d,PICKUP,9,9,3,1)
+    put(mut d,hidden,11,INACTIVE)
+    let shown=add(mut d,HAZARD,-9,9,0,1)
+    let imp=add(mut d,ENEMY,12,12,1,1)
+    put(mut d,imp,11,TEMPLATE)
+    let nest=add(mut d,SPAWNER,9,0,3,1)
+    put(mut d,nest,3,imp)
+    put(mut d,nest,8,6000)
+    let cart=add(mut d,PLATFORM,-9,0,0,1)
+    put(mut d,cart,2,PATROL)
+    put(mut d,cart,5,10)
+    d.settings[17]=100
+    when(mut d,9,0,1,1,door,0,0)
+    when(mut d,9,0,20,2,door,0,0)
+    when(mut d,9,0,1,3,hidden,0,0)
+    when(mut d,9,0,1,4,shown,0,0)
+    when(mut d,9,0,1,5,0,0,7)
+    when(mut d,9,0,1,11,cart,50,0)
+    when(mut d,9,0,1,13,cart,0,0)
+    when(mut d,9,0,1,14,0,3,0)
+    when(mut d,9,0,1,15,0,50,0)
+    when(mut d,9,0,10,12,nest,0,0)
+    let s=begin(d)
+    assert (s.objects[2].flags&1)==1 && (s.objects[3].flags&1)==0 && s.time_left==1200
+    let events=hold(mut s,13,0,0,0)
+    assert (s.objects[1].flags&2)==2 && (s.objects[2].flags&1)==0 && (s.objects[3].flags&1)==1
+    assert s.message==7 && s.message_tick==12 && first_id(events,E_MESSAGE)==7
+    assert s.speed[6]==50 && near_to(s.objects[0].x,-9.0,0.2) && s.phase==3 && s.time_left==1800-13
+    // One spawn by the clock after a second, one more by the rule.
+    let more=hold(mut s,130,0,0,0)
+    assert count_of(more,E_SPAWN)==2
+    let _=hold(mut s,150,0,0,0)
+    assert (s.objects[1].flags&3)==0 && s.objects[1].y==0.0
+}
+
+test "later rows see earlier ones in the same tick, earlier rows wait a tick" {
+    let d=world_of(0)
+    when(mut d,7,0,10,14,0,1,0)  // score 10: phase 1. Row 0 comes before the cause.
+    when(mut d,9,0,1,6,0,10,0)   // the cause
+    when(mut d,7,0,10,7,0,1,0)   // score 10: heal. Comes after it.
+    let s=begin(d)
+    s.health=1
+    let _=hold(mut s,12,0,0,0)
+    assert s.score==10 && s.health==2 && s.phase==0
+    let _=hold(mut s,1,0,0,0)
+    assert s.phase==1
+}
+
+test "any subject without a count fires each time, and so does a portal that respawns" {
+    let d=world_of(0)
+    for x in [2i32,4,6] { let _=add(mut d,PICKUP,x,0,3,1) }
+    let gate=add(mut d,ZONE,12,0,0,1)
+    put(mut d,gate,11,RESPAWNS)
+    let spot=add(mut d,SCENERY,0,0,0,1)
+    when(mut d,2,0,0,6,0,1,0)
+    when(mut d,2,0,2,6,0,100,0)
+    when(mut d,6,gate,0,13,spot,0,0)
+    let s=begin(d)
+    let _=hold(mut s,160,100,0,0)
+    assert s.score==103 && s.objects[0].x>6.0
+    let trips=0i32
+    for _ in 0i32..1200 {
+        let was=s.objects[0].x
+        let _=hold(mut s,1,100,0,0)
+        if s.objects[0].x<was-5.0 { trips+=1 }
+    }
+    assert trips>=3
+}
+
+test "win modes: score, defeat, time survived" {
+    let d=world_of(WIN_SCORE)
+    d.settings[20]=20
+    for x in [2i32,4] {
+        let p=add(mut d,PICKUP,x,0,3,1)
+        put(mut d,p,9,10)
+    }
+    let s=begin(d)
+    let _=hold(mut s,200,100,0,0)
+    assert s.status==WON && s.score==20
+    let calm=world_of(0)
+    calm.settings[17]=10
+    calm.settings[18]=1
+    let c=begin(calm)
+    let events=hold(mut c,130,0,0,0)
+    assert c.status==WON && c.tick==120 && count_of(events,E_HIT)==0
+}
+
+test "runner moves by itself, slide keeps its line" {
+    let d=world_of(0)
+    d.settings[0]=2
+    d.settings[21]=30
+    let s=begin(d)
+    let _=hold(mut s,120,100,100,0)
+    // Steering uses up a little of the first ticks.
+    assert near_to(s.objects[0].z,-5.5,0.02) && near_to(s.objects[0].x,3.0-s.reach[0],0.0001)
+    let line=world_of(0)
+    line.settings[0]=1
+    let l=begin(line)
+    let _=hold(mut l,60,100,-100,DASH)
+    assert l.objects[0].z==0.0 && l.objects[0].x>5.0
+}
+
+test "a rule about anything collected counts pickups, keys, powers and allies" {
+    let d=world_of(0)
+    for role in [PICKUP,KEY,POWER,ALLY] {
+        let _=add(mut d,role,0,-2,3,1)
+    }
+    let _=add(mut d,GOAL,0,-3,0,1)
+    when(mut d,2,0,3,6,0,1,0)
+    when(mut d,2,0,4,6,0,10,0)
+    when(mut d,2,0,0,6,0,100,0)
+    when(mut d,10,0,0,6,0,1000,0)
+    let s=begin(d)
+    let _=hold(mut s,120,0,-100,0)
+    assert s.gathered==4 && s.score==1411
+    // The counter on the screen is about what the win needs.
+    assert s.total==2 && s.collected==2 && s.keys==1
+}
+
+test "breaking a wall is an event of that wall, not a defeat" {
+    let d=world_of(0)
+    let wall=add(mut d,WALL,0,-2,0,1)
+    put(mut d,wall,10,1)
+    when(mut d,5,wall,0,6,0,1,0)
+    when(mut d,5,0,0,6,0,10,0)
+    let s=begin(d)
+    strike(mut s,1,1,0.0,-1.0)
+    let _=hold(mut s,2,0,0,0)
+    assert s.score==1 && check(d).len()<3
+}
+
+test "a slider returns to a checkpoint without leaving the line" {
+    for lane in [0i32,8] {
+        let d=world_of(0)
+        d.settings[0]=1
+        d.settings[14]=1
+        d.settings[16]=3
+        let gate=add(mut d,ZONE,-4,0,0,1)
+        let _=add(mut d,CHECKPOINT,3,lane+2,2,1)
+        // The second round starts on another line.
+        if lane>0 {
+            let there=add(mut d,SCENERY,0,lane,3,1)
+            when(mut d,1,0,0,13,there,0,0)
+        }
+        when(mut d,6,gate,0,8,0,9,0)
+        let s=begin(d)
+        let _=hold(mut s,60,100,0,0)
+        assert s.checkpoint==3 && s.objects[0].z==lane.to_f64()
+        let log=HitLog {}
+        wound(mut s,9,0,HitDetail {},mut log)
+        let back=hold(mut s,100,0,0,0)
+        assert count_of(back,E_RESPAWN)==1 && s.objects[0].x==3.0
+        std.r#test.assert_eq("line $lane",s.objects[0].z,lane.to_f64())
+        // Dead on another line, the player returns to the line of the checkpoint.
+        s.objects[0].z= -9.0
+        wound(mut s,9,0,HitDetail {},mut log)
+        let _=hold(mut s,100,0,0,0)
+        std.r#test.assert_eq("back to line $lane",s.objects[0].z,if lane==0 { 0.0 } else { 10.0 })
+    }
+}
+
+test "a rule without a count fires for every event, also for many in one tick" {
+    let d=world_of(0)
+    for _ in 0i32..10 { let _=add(mut d,PICKUP,0,-3,3,1) }
+    when(mut d,2,0,0,6,0,1,0)      // each
+    when(mut d,2,0,4,6,0,100,0)    // the fourth
+    when(mut d,2,2,0,6,0,1000,0)   // one that does not come back
+    let s=begin(d)
+    while s.gathered==0 { let _=hold(mut s,1,0,-100,0) }
+    assert s.gathered==10 && s.score==1108
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==1110
+    let _=hold(mut s,60,0,0,0)
+    assert s.score==1110
+}
+
+test "a combo grows to nine and ends with its window" {
+    let d=world_of(0)
+    d.settings[25]=60
+    let s=begin(d)
+    let want=0u32
+    for n in 1u32..13 {
+        award(mut s,10)
+        want+=10*std.num.min(n,9u32)
+        assert s.score==want
+        let _=hold(mut s,60,0,0,0)
+    }
+    let _=hold(mut s,1,0,0,0)
+    award(mut s,10)
+    assert s.score==want+10
+    // Losing points is never multiplied.
+    award(mut s,-5)
+    assert s.score==want+5
+}

@@ -1,0 +1,104 @@
+namespace parallax
+
+// Offline capture and the stereo effects pass run the same route at 30 Hz.
+priv const TOUR_LENGTH: u64 = 1260
+
+priv fn direct_tour(mut j: Journey, i: u64) {
+    let delta=Vec.filled(8,0.0f32)
+    if i==75 { enter(mut j,SYSTEM) }
+    if i==150 { enter(mut j,RINGS) }
+    if i==225 { enter(mut j,SCOUT) }
+    if i==300 { enter(mut j,NERIS) }
+    if i==375 { descend(mut j) }
+    if i<75 { j.viewer.camera=shot(i) }
+    if i>=75 && i<375 { move_camera(mut j,0.0023,0.00045,0.006) }
+    if i>=585 && i<660 {
+        delta[3]=0.92
+        delta[5]= -0.42
+        delta[0]=0.14
+    }
+    if i==660 { j.pilot=surface.start(j.heights); attach_props(mut j) }
+    if i>=660 && i<775 {
+        let u=(i-660).to_f64()/115.0
+        let p=j.editor.scene.items[0]
+        let target=base(p,j.heights)+p.height.to_f64()*0.46
+        let distance=(2.32-0.78*ease(u))*p.height.to_f64()
+        j.pilot.yaw= -2.45+0.91*u
+        j.pilot.x=p.x.to_f64()-j.pilot.yaw.sin()*distance
+        j.pilot.z=p.z.to_f64()+j.pilot.yaw.cos()*distance
+        j.pilot.y=target+p.height.to_f64()*(0.32-0.43*u)
+        j.pilot.pitch=std.f64.atan2(target-j.pilot.y,distance)
+    }
+    if i==775 {
+        j.pilot=surface.start(j.heights)
+        attach_props(mut j)
+        surface.land(mut j.pilot,j.heights)
+        j.pilot.yaw= -0.95
+        j.pilot.pitch=0.075
+    }
+    if i>=775 && i<846 { delta[3]=0.74 }
+    if i==846 { watch_walker(mut j) }
+    if i>=846 && i<945 {
+        let (x,z)=surface.walker_position(-183.0,1247.0,engine.seconds(j.viewer.clock))
+        let dx=x-j.pilot.x
+        let dz=z-j.pilot.z
+        j.pilot.yaw=std.f64.atan2(dx,-dz)
+        j.pilot.pitch=std.f64.atan2(surface.height(j.heights,x,z)+0.92-j.pilot.y,(dx*dx+dz*dz).sqrt())
+    }
+    if i==945 {
+        j.pilot=surface.start(j.heights)
+        attach_props(mut j)
+        surface.land(mut j.pilot,j.heights)
+        j.pilot.yaw= -1.32
+        j.pilot.pitch= -0.12
+    }
+    if i==949 || i==977 { surface.throw_crate(mut j.debris,j.pilot) }
+    if i==1020 { let _=command(mut j,'p') }
+    update(mut j,((i+1)*1000000000/30)-(i*1000000000/30),delta)
+}
+
+// One 30 Hz frame contains exactly 800 pairs at 24 kHz.
+priv fn write_effects(mut sound:Sound,j:Journey,audible:bool,mut stereo:Vec<f32>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let target=listen(mut sound,j,true)
+    synth(mut sound,target,audible,mut stereo.view_of_mut())
+    let samples=std.bytes.Bytes.with_capacity(3200)
+    for v in stereo {
+        let quantized=(std.num.clamp(v,-1.0f32,1.0f32)*32767.0).to_i32()
+        samples.push_u16_le(((quantized+65536)%65536).to_u16())
+    }
+    std.sys.Stdio.write_out(samples.view_of())?
+}
+
+priv fn export_tour(mut j: Journey, net: Network, audio: bool,islands: bool) -> u8 needs { Desktop, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Use make tour to send raw frames to FFmpeg.")
+        return 2
+    }
+    let pixels=Vec.filled(1600*900*4,0u8)
+    let sound=Sound {}
+    let stereo=Vec.filled(1600,0.0f32)
+    let count=if j.rescue.active { mission_frames(j.rescue) } else if j.islands.crossing { CROSSING_FRAMES } else { TOUR_LENGTH }
+    for i in 0u64..count {
+        if j.islands.crossing {
+            if !prefetch(mut j) { return 1 }
+            fly_strait(mut j,i)
+            if !cross_edge(mut j) { return 1 }
+        } else if islands {
+            if !island_step(mut j,i) { std.sys.Stdio.eprintln("Island transfer failed at frame $i"); return 1 }
+        } else if j.rescue.active {
+            if !rescue_demo(mut j,i) { std.sys.Stdio.eprintln("Rescue did not finish"); return 1 }
+            if j.rescue.cue!=0 {
+                if audio { cue(mut sound,j.rescue.cue) }
+                j.rescue.cue=0
+            }
+        } else { direct_tour(mut j,i) }
+        if audio {
+            write_effects(mut sound,j,i<count-3,mut stereo)?
+        } else {
+            if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+            std.sys.Stdio.write_out(pixels.view_of())?
+        }
+    }
+    if j.islands.crossing && !crossing_complete(j) { return 1 }
+    0
+}

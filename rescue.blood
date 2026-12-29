@@ -1,0 +1,335 @@
+namespace parallax
+
+// Beacon Rescue uses the same controls, surface and pose batches as the editor.
+// Stage 0 gathers cells, 1 meets Pip, 2 escorts, 3 powers up and 4 celebrates.
+@derive(Copy)
+pub struct Rescue {
+    active: bool = false
+    storm: bool = false
+    icebound: bool = false
+    relayed: bool = false
+    autoplay: bool = false
+    notice: i32 = 0
+    notice_until: f64 = 0.0
+    stage: i32 = 0
+    collected: [bool;3] = [false;3]
+    count: i32 = 0
+    escort: f64 = 0.0
+    elapsed: f64 = 0.0
+    arrival: f64 = 0.0
+    replan_timer: f32 = 0.0
+    cue: i32 = 0
+    waiting: bool = false
+    map_dirty: bool = false
+}
+
+priv fn cell_site(r: Rescue,i: u64) -> (f64,f64) {
+    if r.icebound { return ([-191.0f64,-181.0,-173.0][i],[1256.0f64,1259.0,1251.0][i]) }
+    if r.storm { return ([-193.0f64,-182.0,-170.0][i],[1230.0f64,1236.0,1246.0][i]) }
+    ([-173.0f64,-185.0,-193.0][i],[1248.0f64,1237.0,1253.0][i])
+}
+
+priv fn route_home() -> surface.Patrol { surface.patrol(-183.0,1247.0,-213.0,1217.0) }
+
+// Each leg ends with both feet planted. The distress call at the boat is
+// an interaction, so Pip waits there and turns toward the player.
+priv fn to_boat(r: Rescue) -> bool { r.storm && !r.relayed }
+
+priv fn leg(r: Rescue) -> surface.Patrol {
+    if !r.storm { return route_home() }
+    if to_boat(r) { return surface.patrol(-177.0,1243.0,-197.0,1229.0) }
+    surface.patrol(-197.0,1229.0,-213.0,1217.0)
+}
+
+priv fn depart(mut r: Rescue, event: i32) {
+    r.stage=2
+    r.waiting=false
+    r.escort= -surface.GREETING
+    r.cue=event
+}
+
+pub fn robot_position(j: Journey) -> (f64,f64) {
+    if j.rescue.icebound { return surface.trail_position(j.path,j.rescue.escort) }
+    if j.rescue.active { return surface.patrol_position(leg(j.rescue),std.num.max(0.0,j.rescue.escort)) }
+    surface.walker_position(-183.0,1247.0,engine.seconds(j.viewer.clock))
+}
+
+priv fn robot_frame(j: Journey, p: surface.Pilot, time: f64, material: i32) -> Vec<f32> {
+    if !j.rescue.active { return surface.walker_frame(j.heights,p,-183.0,1247.0,time,material) }
+    if j.rescue.icebound {
+        if j.path.is_empty() { return [] }
+        if j.rescue.stage==2 { return surface.trail_frame(j.heights,p,j.path,j.rescue.escort,material) }
+        let done=j.rescue.stage>=3
+        let i=if done { j.path.len()-1 } else { 0u64 }
+        return surface.patrol_idle_frame(j.heights,p,j.path[i],done,time-j.rescue.arrival,material)
+    }
+    if j.rescue.stage==2 {
+        if j.rescue.escort<0.0 {
+            return surface.patrol_departure_frame(j.heights,p,leg(j.rescue),j.rescue.escort+surface.GREETING,material)
+        }
+        return surface.patrol_frame(j.heights,p,leg(j.rescue),j.rescue.escort,material)
+    }
+    surface.patrol_idle_frame(j.heights,p,leg(j.rescue),j.rescue.stage>=3,time-j.rescue.arrival,material)
+}
+
+priv fn range_to(p: surface.Pilot,x: f64,z: f64) -> f64 {
+    let a=p.x-x
+    let b=p.z-z
+    (a*a+b*b).sqrt()
+}
+
+priv fn target(j: Journey) -> (f64,f64) {
+    if j.rescue.stage!=0 { return robot_position(j) }
+    let best=1e9
+    let tx=0.0
+    let tz=0.0
+    for i in 0u64..3u64 {
+        let (x,z)=cell_site(j.rescue,i)
+        let d=range_to(j.pilot,x,z)
+        if !j.rescue.collected[i] && d<best { best=d; tx=x; tz=z }
+    }
+    (tx,tz)
+}
+
+priv fn face_target(mut j: Journey) {
+    let (x,z)=target(j)
+    let d=range_to(j.pilot,x,z)
+    j.pilot.yaw=std.f64.atan2(x-j.pilot.x,j.pilot.z-z)
+    j.pilot.pitch=std.num.clamp(std.f64.atan2(surface.height(j.heights,x,z)+0.96-j.pilot.y,d),-0.32,0.24)
+}
+
+pub fn start_rescue(mut j: Journey) {
+    j.rescue=Rescue { active: true, storm: j.rescue.storm,icebound: j.rescue.icebound }
+    j.viewer.clock=engine.Clock {}
+    j.viewer.hud=true
+    j.settings=Settings { sun: 2, cover: 5 }
+    j.pilot=surface.start(j.heights)
+    j.pilot.x= -166.0
+    j.pilot.z=1252.0
+    j.editor.scene=Layout { count: 2 }
+    j.editor.scene.items[1]=Placement { x: -200,z: 1250,height: 13,yaw: 110,slot: 1 }
+    if j.rescue.storm {
+        j.settings=Settings { sun: 1, cover: 10 }
+        j.pilot.x= -188.0
+        j.pilot.z=1233.0
+        j.editor.scene.items[1]=Placement { x: -195,z: 1226,height: 1,yaw: 200,slot: 1 }
+    }
+    if j.rescue.icebound {
+        j.settings=island_settings(surface.RIME)
+        j.pilot.x= -191.0
+        j.pilot.z=1265.0
+        j.editor.scene.items[1]=Placement { x: -204,z: 1248,height: 10,yaw: 28,slot: 1 }
+    }
+    j.editor.undo.clear()
+    j.debris=surface.crates()
+    attach_props(mut j)
+    surface.land(mut j.pilot,j.heights)
+    if j.rescue.icebound {
+        j.path=surface.trail(j.heights,j.pilot,-182,1248,-208,1218)
+    }
+    face_target(mut j)
+}
+
+priv fn finish_rescue(mut j: Journey) {
+    j.settings.sun=0
+    focus_prop(mut j)
+    if j.rescue.icebound {
+        j.pilot.x= -264.0
+        j.pilot.y=13.5
+        j.pilot.z=1246.0
+        j.pilot.yaw=1.04
+        j.pilot.pitch=0.15
+    }
+}
+
+priv fn rescue_key(mut j: Journey,key: i32) -> bool {
+    if key=='q' || key==27 { return false }
+    if key=='r' { start_rescue(mut j); return true }
+    if key==' ' { j.viewer.clock.paused=!j.viewer.clock.paused; return true }
+    if j.viewer.clock.paused { return true }
+    if j.rescue.stage==4 {
+        if key==13 || key==127 { start_rescue(mut j) }
+        return true
+    }
+    if key=='j' { surface.jump(mut j.pilot) }
+    if key==13 || key==127 {
+        let (x,z)=robot_position(j)
+        let near=range_to(j.pilot,x,z)<=3.4
+        if near && j.rescue.stage==1 {
+            depart(mut j.rescue,2)
+        } else if near && j.rescue.stage==3 && to_boat(j.rescue) {
+            j.rescue.relayed=true
+            depart(mut j.rescue,4)
+        } else if near && j.rescue.stage==3 {
+            j.rescue.stage=4
+            j.rescue.cue=3
+            finish_rescue(mut j)
+        } else { face_target(mut j) }
+    }
+    true
+}
+
+priv fn advance_rescue(mut j: Journey, dt: f64) {
+    j.rescue.elapsed+=dt
+    if j.rescue.stage==0 {
+        for i in 0u64..3u64 {
+            let (x,z)=cell_site(j.rescue,i)
+            if !j.rescue.collected[i] && range_to(j.pilot,x,z)<1.65 {
+                j.rescue.collected[i]=true
+                j.rescue.count+=1
+                j.rescue.cue=1
+            }
+        }
+        if j.rescue.count==3 { j.rescue.stage=1 }
+    } else if j.rescue.stage==2 {
+        let (x,z)=robot_position(j)
+        let d=range_to(j.pilot,x,z)
+        if d>8.0 { j.rescue.waiting=true }
+        if d<5.0 { j.rescue.waiting=false }
+        if !j.rescue.waiting { j.rescue.escort+=dt }
+        if j.rescue.icebound && !j.path.is_empty() {
+            j.rescue.replan_timer+=dt.to_f32()
+            if j.rescue.replan_timer>=0.5f32 {
+                j.rescue.replan_timer=0.0f32
+                let dyn=surface.crate_footprints(j.debris,j.heights)
+                if !dyn.is_empty() && surface.trail_obstructed(j.heights,j.pilot,dyn.view_of(),j.path,j.rescue.escort) {
+                    if surface.replan_trail(j.heights,j.pilot,dyn.view_of(),j.path,j.rescue.escort,96) is .Some(next) {
+                        j.path=move next
+                        j.rescue.escort=0.0
+                        j.rescue.map_dirty=true
+                    }
+                }
+            }
+        }
+        let duration=if j.rescue.icebound { surface.trail_duration(j.path) } else { surface.patrol_duration(leg(j.rescue)) }
+        if j.rescue.escort>=duration {
+            j.rescue.escort=duration
+            j.rescue.stage=3
+            j.rescue.arrival=j.rescue.elapsed
+        }
+    }
+}
+
+// A rotating battery with two graphite end caps and a luminous core.
+priv fn cells(j: Journey, material: u64, mut out: Vec<f32>) {
+    if j.rescue.stage!=0 || material<3 { return }
+    for i in 0u64..3u64 {
+        if j.rescue.collected[i] { continue }
+        let (x,z)=cell_site(j.rescue,i)
+        let t=engine.seconds(j.viewer.clock)*1.85+i.to_f64()*2.0
+        let y=surface.height(j.heights,x,z)+1.08+0.13*t.sin()
+        let (s,c)=t.sin_cos()
+        let width=if material==4 { 0.43 } else { 0.49 }
+        let h=if material==4 { 0.56 } else { 0.13 }
+        let parts=if material==4 { 1u64 } else { 2u64 }
+        for k in 0u64..parts {
+            let lift=if material==4 { 0.0 } else if k==0 { 0.34 } else { -0.34 }
+            for v in [c*width,0.0,-s*width,0.0,0.0,h,0.0,0.0,s*width,0.0,c*width,0.0,x,y+lift,z,1.0] {
+                out.push(v.to_f32())
+            }
+        }
+    }
+}
+
+// Whole metres and degrees bound the rate of HUD texture updates.
+priv fn rescue_hud(j: Journey) -> Vec<i32> {
+    if !j.rescue.active { return [] }
+    let (x,z)=target(j)
+    let bearing=std.f64.atan2(x-j.pilot.x,j.pilot.z-z)-j.pilot.yaw
+    let angle=std.f64.atan2(bearing.sin(),bearing.cos())*180.0/std.f64.PI
+    let d=range_to(j.pilot,x,z)
+    let hint=if j.rescue.waiting { 2i32 } else if d<=3.4 { 1i32 } else { 0i32 }
+    let route=if j.rescue.icebound { 3i32 } else if !j.rescue.storm { 0i32 } else if to_boat(j.rescue) { 1i32 } else { 2i32 }
+    let notice=if engine.seconds(j.viewer.clock)<j.rescue.notice_until { j.rescue.notice }
+        else if j.rescue.autoplay { 4i32 } else { 0i32 }
+    let hud: Vec<i32> = [j.rescue.stage,j.rescue.count,d.round().to_i32(),angle.round().to_i32(),hint,j.rescue.elapsed.to_i32(),route,notice,0,0,0,0,0]
+    if j.rescue.icebound && j.rescue.stage>0 && j.rescue.stage<4 {
+        hud[8]=(4.0*j.pilot.x).round().to_i32()
+        hud[9]=(4.0*j.pilot.z).round().to_i32()
+        hud[10]=(4.0*x).round().to_i32()
+        hud[11]=(4.0*z).round().to_i32()
+        hud[12]=(std.f64.atan2(j.pilot.yaw.sin(),j.pilot.yaw.cos())*180.0/std.f64.PI).round().to_i32()
+    }
+    hud
+}
+
+// Play the mission using the same mouse, walking and interaction controls as
+// the desktop. Never set positions or mark a pickup on the player's behalf.
+priv const GAME_FRAMES: u64 = 1560
+priv fn mission_frames(r: Rescue) -> u64 { if r.icebound { 2100 } else if r.storm { 1800 } else { GAME_FRAMES } }
+
+@derive(Copy)
+priv struct AutoPlay {
+    active: bool
+    frame: u64 = 0
+    pending: u64 = 0
+}
+
+// Reuse the film controller with its exact simulation cadence on a live
+// monitor. The first input gesture yields the controls without restarting.
+priv fn drive(mut demo: AutoPlay, mut j: Journey, ns: u64, input: Vec<f32>) -> bool {
+    if demo.active {
+        for axis in input { if axis!=0.0 { demo.active=false; break } }
+    }
+    if !demo.active { update(mut j,ns,input); return true }
+    if j.viewer.clock.paused { return true }
+    demo.pending+=std.num.min(250000000u64,ns)*30
+    while demo.pending>=1000000000 {
+        if j.islands.crossing { fly_strait(mut j,demo.frame) }
+        else if !rescue_demo(mut j,demo.frame) { return false }
+        demo.frame+=1
+        demo.pending-=1000000000
+        if j.rescue.stage==4 { demo.active=false; break }
+        if j.islands.crossing && demo.frame==CROSSING_FRAMES { demo.active=false; break }
+    }
+    true
+}
+
+priv fn rescue_demo(mut j: Journey, frame: u64) -> bool {
+    let input=Vec.filled(8,0.0f32)
+    if j.rescue.stage<4 && frame>=45 {
+        let (x,z)=target(j)
+        let d=range_to(j.pilot,x,z)
+        let a=std.f64.atan2(x-j.pilot.x,j.pilot.z-z)-j.pilot.yaw
+        let turn=std.f64.atan2(a.sin(),a.cos())
+        let height=surface.height(j.heights,x,z)+1.05-j.pilot.y
+        let pitch=std.num.clamp(std.f64.atan2(height,d),-0.31,0.35)
+        input[0]=std.num.clamp(turn*38.0,-16.0,16.0).to_f32()
+        input[1]=std.num.clamp((j.pilot.pitch-pitch)*27.0,-5.0,5.0).to_f32()
+        let escort=j.rescue.stage==2
+        let speed=if escort { std.num.clamp((d-3.0)*0.55,0.0,1.0) } else { 1.0 }
+        if turn.abs()<0.53 && (j.rescue.stage!=3 || d>2.8) { input[3]=speed.to_f32() }
+        if (j.rescue.stage==1 || (j.rescue.stage==3 && j.rescue.elapsed-j.rescue.arrival>1.65)) && d<3.0 {
+            input[3]=0.0
+            if !command(mut j,13) { return false }
+        }
+    }
+    update(mut j,(frame+1)*1000000000/30-frame*1000000000/30,input)
+    frame<mission_frames(j.rescue)-120 || j.rescue.stage==4
+}
+
+// Local emitters are compact position/intensity records. The first emitter
+// is the lamp of models/lighthouse.glb: 80% up and 8.6% of the height left of
+// the middle. forge/lighthouse.blood builds its lens at the same place.
+priv fn light_frame(j: Journey) -> Vec<f32> {
+    let lights: Vec<f32> = []
+    if j.view!=COAST || j.passage.direction!=0 { return lights }
+    if j.rescue.active && j.rescue.stage==0 {
+        for i in 0u64..3u64 {
+            if j.rescue.collected[i] { continue }
+            let (x,z)=cell_site(j.rescue,i)
+            let y=surface.height(j.heights,x,z)+1.08+0.13*(engine.seconds(j.viewer.clock)*1.85+i.to_f64()*2.0).sin()
+            for v in [x,y,z,1.0] { lights.push(v.to_f32()) }
+        }
+    }
+    if j.editor.scene.count>0 && (j.lantern || j.rescue.stage==4) {
+        let p=j.editor.scene.items[if j.tempest.active { j.tempest.route.indices[4] } else { 0u64 }]
+        let angle=p.yaw.to_f64()*std.f64.PI/180.0
+        let dx=if j.tempest.active { 0.0 } else { -0.086*p.height.to_f64() }
+        let y=base(p,j.heights)+0.80*p.height.to_f64()
+        for v in [p.x.to_f64()+dx*angle.cos(),y,p.z.to_f64()-dx*angle.sin(),p.height.to_f64()] {
+            lights.push(v.to_f32())
+        }
+    }
+    lights
+}

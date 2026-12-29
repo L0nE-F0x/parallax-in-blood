@@ -1,0 +1,190 @@
+namespace play
+
+// Slot 0 is a unit cube, slot 1 a slim body.
+priv const TWO:[i32;4] = [5000,5000,2500,2000]
+
+/// A level that is won after `tenths` of a second by a rule. The player scores
+/// 7 points at the start and has the given lives and health.
+priv fn short_level(tenths:i32,lives:i32,health:i32) -> Doc {
+    let d=Doc {}
+    d.items.push(Item { x:0,z:0,height:2,slot:1,id:1 })
+    d.components.push(component(1,PLAYER))
+    d.settings[14]=health
+    d.settings[16]=lives
+    d.rules.push([1,0,0,6,0,7,0])
+    d.rules.push([9,0,tenths,9,0,0,0])
+    d
+}
+
+/// The same with a hazard on the player, which takes one health at once.
+priv fn sore_level(tenths:i32,lives:i32,health:i32) -> Doc {
+    let d=short_level(tenths,lives,health)
+    d.items.push(Item { x:0,z:0,height:1,slot:0,id:2 })
+    d.components.push(component(2,HAZARD))
+    d
+}
+
+priv fn packed(d:Doc) -> Vec<u8> { encode(d,TWO) ?? { assert false; [] } }
+
+priv fn book(docs:Vec<Doc>) -> Vec<u8> { join_levels([packed(d) for d in docs]) ?? { assert false; [] } }
+
+priv fn wait(mut s:State,ticks:u32) { for _ in 0u32..ticks { assert step(mut s,0,0,0) } }
+
+test "one level stays the plain payload and a book holds every payload unchanged" {
+    let a=packed(short_level(5,1,3))
+    let b=packed(sore_level(9,1,3))
+    assert join_levels([a.clone()])==.Some(a.clone())
+    assert level_spans(a)==[(0u64,a.len())] && levels_error(a).is_empty()
+    let file=join_levels([a.clone(),b.clone(),a.clone()]) ?? { assert false; [] }
+    let spans=level_spans(file)
+    assert spans.len()==3 && file.len()==24+2*a.len()+b.len() && levels_error(file).is_empty()
+    assert file[spans[0].0..spans[0].1]==a.view_of() && file[spans[1].0..spans[1].1]==b.view_of() && file[spans[2].0..spans[2].1]==a.view_of()
+    assert join_levels([]).is_none() && join_levels([a.clone() for _ in 0i32..13]).is_none()
+    assert join_levels([a.clone() for _ in 0i32..12]).is_some()
+}
+
+test "a book with a wrong length, order, version or model size is refused" {
+    let a=packed(short_level(5,1,3))
+    let file=book([short_level(5,1,3),short_level(6,1,3)])
+    for n in [0u64,4,8,12,16,20,file.len()-4] { assert level_spans(file[0..n]).is_empty() }
+    let longer=file.clone()
+    for _ in 0i32..4 { longer.push(0) }
+    assert level_spans(longer).is_empty()
+    for at in [0u64,4,8,12,13,14,15,16] {
+        let bad=file.clone()
+        bad[at]=bad[at]^1
+        assert !levels_error(bad).is_empty()
+    }
+    // A fault inside level 2 names it.
+    let bad=file.clone()
+    bad[level_spans(file)[1].0]=0
+    assert levels_error(bad).contains("Level 2")
+    let other=encode(short_level(5,1,3),[5000,5000,2500,2001]) ?? { assert false; [] }
+    assert join_levels([a.clone(),other.clone()]).is_none()
+}
+
+test "lives, health and sums go on, the score of a level starts at 0" {
+    let file=book([sore_level(5,3,4),short_level(5,1,2),short_level(5,9,9)])
+    let s=State {}
+    let at=Place {}
+    assert enter_level(mut s,file,at,5)
+    // Level 1 is entered as if there were no others.
+    let alone=State {}
+    assert start(mut alone,packed(sore_level(5,3,4)),5) && digest(s)==digest(alone)
+    wait(mut s,60)
+    assert s.status==WON && s.health==3 && s.lives==3 && s.score==7
+    at=onward(at,s)
+    assert at.level==2 && at.ticks==60 && at.score==7
+    assert enter_level(mut s,file,at,5)
+    // Three health do not fit into a level with two. More lives than its setting do.
+    assert s.tick==0 && s.score==0 && s.health==2 && s.lives==3 && s.seed==5 && run_score(at,s)==7
+    wait(mut s,60)
+    at=onward(at,s)
+    assert enter_level(mut s,file,at,5) && s.health==2 && s.lives==3 && s.settings[14]==9
+    wait(mut s,60)
+    assert run_score(at,s)==21 && run_ticks(at,s)==180
+    // There is no level 4.
+    assert !enter_level(mut s,file,onward(at,s),5) && s.status==WON
+}
+
+test "a level that is not won carries nothing" {
+    let s=State {}
+    assert start(mut s,packed(short_level(5,3,3)),1) && carry(s)==[0u8;128]
+    s.status=LOST
+    assert carry(s)==[0u8;128]
+}
+
+test "a run is saved and goes on in the right level with the same digests" {
+    let file=book([sore_level(5,3,4),sore_level(20,1,4),short_level(5,1,4)])
+    let s=State {}
+    let at=Place {}
+    assert enter_level(mut s,file,at,9)
+    wait(mut s,60)
+    at=onward(at,s)
+    assert enter_level(mut s,file,at,9)
+    for stop in [0u32,1,77] {
+        let now=State {}
+        assert enter_level(mut now,file,at,9)
+        wait(mut now,stop)
+        let save=write_run(now,at,file)
+        assert save.len()==41696 && run_error(save,file).is_empty()
+        let back=State {}
+        let place=Place {}
+        assert read_run(mut back,mut place,save,file)
+        assert place.level==2 && place.ticks==60 && place.score==7 && place.carried==at.carried && digest(back)==digest(now)
+        wait(mut now,240-stop)
+        wait(mut back,240-stop)
+        assert back.status==WON && digest(back)==digest(now)
+        // The save of a run and that of a single level are never mixed up.
+        let (from,to)=level_spans(file)[1]
+        assert !save_error(save,file[from..to]).is_empty()
+        assert !run_error(write_save(now,file[from..to]),file).is_empty()
+    }
+}
+
+test "one changed bit, another book or a false place is refused" {
+    let file=book([sore_level(5,3,4),sore_level(20,1,4)])
+    let s=State {}
+    assert enter_level(mut s,file,Place {},9)
+    wait(mut s,60)
+    let at=onward(Place {},s)
+    assert enter_level(mut s,file,at,9)
+    let save=write_run(s,at,file)
+    for i in [0u64,7,8,39,40,44,48,52,56,60,64,100,183,184,300,41695] {
+        let bad=save.clone()
+        bad[i]=bad[i]^1
+        let back=State {}
+        let place=Place {}
+        assert !read_run(mut back,mut place,bad,file) && back.count==0 && place.level==1
+    }
+    assert !run_error(save,book([sore_level(5,3,4),sore_level(21,1,4)])).is_empty()
+    assert !run_error(save[0..save.len()-1],file).is_empty()
+    // A right hash does not make up for a place that cannot be.
+    let wrongs=[Place { level:0,..at },Place { level:3,..at },Place { level:1,..at },Place { ticks:4000000001,..at },
+        Place { score:4000000001,..at },Place { carried:[0;128],..at },Place { level:1,carried:[0;128],..at }]
+    for w in wrongs { assert !run_error(write_run(s,w,file),file).is_empty() }
+    // Saves that fit their level in every number, but not the order: level 2
+    // without anything carried in, and level 1 with it.
+    let own=State {}
+    let (from,to)=level_spans(file)[1]
+    assert start(mut own,file[from..to],9) && !run_error(write_run(own,Place { level:2 },file),file).is_empty()
+    let (from,to)=level_spans(file)[0]
+    assert enter(mut own,file[from..to],9,at.carried) && !run_error(write_run(own,Place { level:1,carried:at.carried },file),file).is_empty()
+    // More health than was carried in cannot have come from play.
+    s.health=5
+    assert !run_error(write_run(s,at,file),file).is_empty()
+}
+
+test "sums stop at their limit" {
+    let s=State { score:4000000000,tick:4000000000 }
+    let at=onward(Place { ticks:10,score:10 },s)
+    assert at.ticks==4000000000 && at.score==4000000000
+}
+
+test "other lives and a rough start are found, a healing rule helps" {
+    let calm=short_level(50,1,3)
+    let sore=sore_level(50,1,3)
+    assert order_warnings(book([calm.clone(),calm.clone()])).is_empty()
+    // The same danger in level 1 is met with full health.
+    assert order_warnings(book([sore.clone(),calm.clone()])).is_empty()
+    let found=order_warnings(book([calm.clone(),sore.clone()]))
+    assert found.len()==1 && found[0].code=="rough_start" && found[0].id==2
+    assert !found[0].message.contains("heals")
+    // Healing at the start is too late for what already touches the player.
+    let heal=[1i32,0,0,7,0,3,0]
+    sore.rules[0]=heal
+    assert order_warnings(book([calm.clone(),sore.clone()])).len()==1
+    // It helps against an enemy that needs a moment to arrive.
+    let hunted=short_level(50,1,3)
+    hunted.items.push(Item { x:3,z:0,height:2,slot:1,id:2 })
+    hunted.components.push(component(2,ENEMY))
+    hunted.components[1][2]=CHASE
+    hunted.components[1][5]=60
+    hunted.components[1][6]=100
+    let near=order_warnings(book([calm.clone(),hunted.clone()]))
+    assert near.len()==1 && near[0].code=="rough_start" && near[0].message.contains("heals")
+    hunted.rules[0]=heal
+    assert order_warnings(book([calm.clone(),hunted.clone()])).is_empty()
+    let more=order_warnings(book([calm.clone(),calm.clone(),short_level(50,5,3)]))
+    assert more.len()==1 && more[0].code=="lives_ignored" && more[0].id==3
+}

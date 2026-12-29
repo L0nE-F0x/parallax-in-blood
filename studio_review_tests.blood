@@ -1,0 +1,202 @@
+namespace parallax
+
+test "Studio replay inspector accepts a steps recording or a replay result with its seed and digest" {
+    let a=StudioReview {}
+    assert review_plan(mut a,"{\"steps\":[{\"ticks\":9,\"x\":25}]}",.None).is_empty()
+    assert a.seed==1 && a.steps[0].until==9 && a.steps[0].x==25
+    let b=StudioReview {}
+    let report="{\"seed\":7,\"digest\":\"0123456789abcdef\",\"plan\":{\"steps\":[{\"ticks\":9,\"dash\":true}]}}"
+    assert review_plan(mut b,report,.None).is_empty()
+    assert b.seed==7 && b.expected=="0123456789abcdef" && b.steps[0].buttons==play.DASH
+    let overridden=StudioReview {}
+    assert review_plan(mut overridden,report,.Some(0)).is_empty() && overridden.seed==0
+    for bad in ["{","[]","{}","{\"levels\":[],\"steps\":[{\"ticks\":1}]}","{\"steps\":[]}","{\"plan\":{}}","{\"steps\":[{\"ticks\":72001}]}",
+                "{\"steps\":[{\"ticks\":1}],\"seed\":-1}","{\"steps\":[{\"ticks\":1}],\"digest\":\"short\"}"] {
+        let r=StudioReview {}
+        assert !review_plan(mut r,bad,.None).is_empty()
+    }
+    let .Some(o)=options(["--project","game","--plan","run.json","--seed","0","--review-hit","2","--capture","image.png"]) else { assert false; return }
+    assert o.seed_given && o.seed==0 && o.review_hit==2 && o.mode is .Capture
+    for bad in ["--project dir --review-hit 1","--project dir --plan plan --review-hit 0",
+                "--project dir --plan plan --review-hit 65","--plan plan --editor",
+                "--play-project dir --plan plan","--project dir --plan plan --follow",
+                "--game-replay x --plan plan --out out --frames end --review-hit 1"] {
+        assert options(bad.split(" ")) is .None
+    }
+}
+
+priv fn review_finish(mut r:StudioReview,mut h:PlayHost) {
+    for _ in 0u32..200 {
+        if r.stage==REVIEW_READY || r.stage==REVIEW_BLOCKED { return }
+        review_advance(mut r,mut h)
+    }
+    assert false
+}
+
+test "the inspector seeks exact host ticks and discards sound between jumps" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        for n in [1i32,2,3] { h.doc.rules.push([9,0,n,8,0,1,0]) }
+        h.payload=play.encode(h.doc,[5000,5000,2500,2000,20000,20000,3500,3500]) ?? { assert false; return }
+        assert host_restart(mut h,7)
+        let r=StudioReview { probe:h.state.clone(),requested:2 }
+        assert review_plan(mut r,"{\"steps\":[{\"ticks\":12},{\"ticks\":13,\"x\":30},{\"ticks\":35}]}",.Some(7)).is_empty()
+        review_finish(mut r,mut h)
+        assert r.stage==REVIEW_READY && r.hits.len()==3 && r.index==1 && h.state.tick==24 && h.state.health==1
+        assert review_source(r.hits[1],Layout {})=="Damage rule 1"
+        let anchor=play.digest(h.state)
+        for (action,tick) in [(REVIEW_BEFORE,23u32),(REVIEW_AFTER,25u32),(REVIEW_SHOW,24u32),
+                              (REVIEW_NEXT,36u32),(REVIEW_AFTER,36u32),(REVIEW_PREV,24u32)] {
+            review_action(mut r,action)
+            review_finish(mut r,mut h)
+            assert r.stage==REVIEW_READY && h.state.tick==tick && h.cues.is_empty() && h.told.is_empty()
+            if tick==24 { assert play.digest(h.state)==anchor }
+            if tick==36 { assert review_hint(r)=="Up   Previous hit      Left   Before      Enter   Show hit      Space   Play clip      Esc   Stop review" }
+        }
+        review_advance(mut r,mut h)
+        assert play.digest(h.state)==anchor
+        review_block(mut r,REVIEW_CHANGED)
+        review_action(mut r,REVIEW_PREV)
+        assert r.stage==REVIEW_BLOCKED && r.index==1
+    }
+}
+
+test "the inspector keeps the latest event on overflow and can rewind to tick zero" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.doc.settings[14]=99
+        h.doc.settings[15]=1
+        h.doc.items[2].x=h.doc.items[0].x
+        h.doc.items[2].z=h.doc.items[0].z
+        h.doc.components[2]=[3,play.HAZARD,0,0,0,0,0,0,0,1,0,0,100,0,-1]
+        h.payload=play.encode(h.doc,[5000,5000,2500,2000,20000,20000,3500,3500]) ?? { assert false; return }
+        assert host_restart(mut h,0)
+        let r=StudioReview { probe:h.state.clone() }
+        assert review_plan(mut r,"{\"steps\":[{\"ticks\":70}]}",.Some(0)).is_empty()
+        review_finish(mut r,mut h)
+        assert r.stage==REVIEW_READY && r.hits.len()==64 && r.missed==6 && h.state.tick==1
+        assert r.hits[62].tick==63 && r.hits[63].tick==70
+        review_action(mut r,REVIEW_BEFORE)
+        review_finish(mut r,mut h)
+        assert h.state.tick==0 && h.state.health==99
+        r.index=63
+        review_action(mut r,REVIEW_SHOW)
+        review_finish(mut r,mut h)
+        assert h.state.tick==70 && h.state.health==29 && play.digest(h.state)==play.digest(r.probe)
+
+        // An invited impact beyond the normal first 63 must survive later hits.
+        assert host_restart(mut h,0)
+        let pinned=StudioReview { probe:h.state.clone() }
+        assert review_plan(mut pinned,"{\"steps\":[{\"ticks\":70}]}",.Some(0)).is_empty()
+        let frame=h.state.clone()
+        let land=play.Land {}
+        let log=play.HitLog {}
+        for _ in 0u32..67 { assert play.step_observed(mut frame,0,0,0,mut land,mut log)==1 }
+        pinned.share=Invitation { token:"pinned",frame:std.text.fmt_hex_u64(play.digest(frame),16),
+            kind:"hit",subject:3,tick:67,before:33,after:32 }
+        review_finish(mut pinned,mut h)
+        assert pinned.stage==REVIEW_READY && pinned.index==62 && pinned.missed==6
+        assert pinned.hits[63].tick==70 && pinned.hits[62].tick==67 && h.state.tick==67
+    }
+}
+
+test "the inspector leaves no live buttons on a stale recording or a clean run" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let d=Docks {}
+        dock_layout(mut d,1280.0,760.0,0,0)
+        for stale in [false,true] {
+            assert host_restart(mut h,1)
+            let r=StudioReview { probe:h.state.clone(),expected:if stale { "0000000000000000" } else { "" } }
+            assert review_plan(mut r,"{\"steps\":[{\"ticks\":12}]}",.None).is_empty()
+            review_finish(mut r,mut h)
+            assert r.stage==(if stale { REVIEW_BLOCKED } else { REVIEW_READY }) && r.hits.is_empty()
+            let meta=[0i32;12]
+            let text=[0u8;1536]
+            review_page(r,h,Layout {},mut meta,mut text)
+            let p=Painting {}
+            dock_review(d,meta,text,mut p)
+            assert p.count>0 && review_hint(r)=="Esc   Stop review"
+            for i in 0u64..p.count.to_u64() { assert p.list[i].action==0 }
+        }
+    }
+}
+
+test "the inspector does not invent a missing placement name or round time down" {
+    let hit=ReviewHit { tick:91,id:12,detail:play.HitDetail { kind:play.HIT_HAZARD },digest:0 }
+    let layout=Layout {}
+    assert review_source(hit,layout)=="#12"
+    layout.items[0].id=12
+    assert review_source(hit,layout)=="#12"
+    node_set(mut layout.items[0].name,"East mine")
+    assert review_source(hit,layout)=="East mine #12"
+    assert review_seconds(91)=="0.76 s" && review_seconds(120)=="1.00 s" && review_seconds(124)=="1.03 s"
+}
+
+test "review clip crosses the anchor at half speed, pauses and lands on the same frame" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.doc.rules.push([9,0,6,8,0,1,0])
+        h.payload=play.encode(h.doc,[5000,5000,2500,2000,20000,20000,3500,3500]) ?? { assert false; return }
+        for fps in [30u64,60,144] {
+            assert host_restart(mut h,1)
+            let r=StudioReview { probe:h.state.clone() }
+            assert review_plan(mut r,"{\"steps\":[{\"ticks\":115,\"x\":15}]}",.None).is_empty()
+            review_finish(mut r,mut h)
+            assert r.hits.len()==1 && h.state.tick==72
+            let anchor=play.digest(h.state)
+            review_action(mut r,REVIEW_CLIP)
+            review_finish(mut r,mut h)
+            assert h.state.tick==0 && r.finish==115
+            for i in 0u64..fps {
+                review_clock(mut r,(i+1)*1000000000/fps-i*1000000000/fps)
+                review_finish(mut r,mut h)
+            }
+            assert r.clip==CLIP_PLAY && h.state.tick==60
+            review_action(mut r,REVIEW_CLIP)
+            review_clock(mut r,5000000000)
+            assert r.clip==CLIP_PAUSE && r.goal==60
+            review_action(mut r,REVIEW_CLIP)
+            review_clock(mut r,5000000000)
+            review_finish(mut r,mut h)
+            assert h.state.tick==68
+            for _ in 0..10 {
+                review_clock(mut r,150000000)
+                review_finish(mut r,mut h)
+            }
+            assert r.clip==0 && h.state.tick==115 && play.digest(h.state)==play.digest(r.probe)
+            assert h.cues.is_empty() && h.told.is_empty()
+            review_action(mut r,REVIEW_SHOW)
+            review_finish(mut r,mut h)
+            assert play.digest(h.state)==anchor
+            review_action(mut r,REVIEW_CLIP)
+            review_finish(mut r,mut h)
+            review_action(mut r,REVIEW_BEFORE)
+            review_finish(mut r,mut h)
+            assert h.state.tick==71 && r.clip==0
+        }
+    }
+}
+
+test "review clip checks a hit even when one display frame spans several ticks" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.doc.rules.push([9,0,1,8,0,1,0])
+        h.payload=play.encode(h.doc,[5000,5000,2500,2000,20000,20000,3500,3500]) ?? { assert false; return }
+        assert host_restart(mut h,1)
+        let r=StudioReview { probe:h.state.clone() }
+        assert review_plan(mut r,"{\"steps\":[{\"ticks\":40}]}",.None).is_empty()
+        review_finish(mut r,mut h)
+        assert h.state.tick==12
+        r.hits[0].digest=0
+        review_action(mut r,REVIEW_CLIP)
+        review_finish(mut r,mut h)
+        for _ in 0..2 {
+            review_clock(mut r,250000000)
+            review_finish(mut r,mut h)
+        }
+        assert h.state.tick==12 && r.stage==REVIEW_BLOCKED && r.clip==0
+        review_action(mut r,REVIEW_CLIP)
+        assert r.clip==0
+    }
+}

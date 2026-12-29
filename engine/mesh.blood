@@ -1,0 +1,253 @@
+namespace engine
+
+/// Interleaved local xyz, unit normal xyz, uv. Indices address complete
+/// eight-float vertices and run counter-clockwise on the visible face.
+pub struct Mesh {
+    pub vertices: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+priv fn reserve_mesh(vertices: u64, indices: u64) -> Mesh {
+    Mesh { vertices: Vec.with_capacity(vertices*8), indices: Vec.with_capacity(indices) }
+}
+
+priv fn vertex(mut m: Mesh, p: [f64; 3], n: [f64; 3], u: f64, v: f64) {
+    for a in p { m.vertices.push(a.to_f32()) }
+    for a in n { m.vertices.push(a.to_f32()) }
+    m.vertices.push(u.to_f32())
+    m.vertices.push(v.to_f32())
+}
+
+priv fn triangle(mut m: Mesh, a: u64, b: u64, c: u64) {
+    m.indices.push(a.to_u32())
+    m.indices.push(b.to_u32())
+    m.indices.push(c.to_u32())
+}
+
+// Use the first meridian's exact coordinates at the final UV seam.
+priv fn longitude(i: u64, sectors: u64) -> f64 {
+    if i == sectors { 0.0 } else { std.f64.TAU * i.to_f64() / sectors.to_f64() }
+}
+
+/// Y-up unit sphere. U goes from +X toward +Z, V from south to north.
+/// Rings count pole-to-pole subdivisions. Invalid or excessive tessellation
+/// yields an empty mesh. Each pole uses one vertex per wedge at its midpoint U.
+pub fn sphere(rings: u64, sectors: u64) -> Mesh {
+    if rings < 2 || rings > 2048 || sectors < 3 || sectors > 4096 {
+        return reserve_mesh(0,0)
+    }
+    let stride = sectors + 1
+    let north = sectors + (rings-1)*stride
+    let m = reserve_mesh(north + sectors, 6*(rings-1)*sectors)
+    for i in 0u64..sectors {
+        let u = (i.to_f64()+0.5) / sectors.to_f64()
+        vertex(mut m, [0.0,-1.0,0.0], [0.0,-1.0,0.0], u, 0.0)
+    }
+    for j in 1u64..rings {
+        let v = j.to_f64() / rings.to_f64()
+        let lat = (v - 0.5) * std.f64.PI
+        let r = lat.cos()
+        let y = lat.sin()
+        for i in 0u64..=sectors {
+            let a = longitude(i,sectors)
+            let p = [r*a.cos(), y, r*a.sin()]
+            vertex(mut m, p, p, i.to_f64()/sectors.to_f64(), v)
+        }
+    }
+    for i in 0u64..sectors {
+        let u = (i.to_f64()+0.5) / sectors.to_f64()
+        vertex(mut m, [0.0,1.0,0.0], [0.0,1.0,0.0], u, 1.0)
+        triangle(mut m, i, sectors+i, sectors+i+1)
+        triangle(mut m, north-stride+i, north+i, north-stride+i+1)
+    }
+    for j in 0u64..(rings-2) {
+        for i in 0u64..sectors {
+            let a = sectors + j*stride + i
+            triangle(mut m, a, a+stride, a+1)
+            triangle(mut m, a+1, a+stride, a+stride+1)
+        }
+    }
+    m
+}
+
+/// XZ annulus facing +Y. U is radial and V follows the sphere's longitude.
+pub fn ring(inner: f64, outer: f64, sectors: u64) -> Mesh {
+    if sectors < 3 || sectors > 65536 || !(inner > 0.0 && outer > inner)
+        || outer > std.f32.MAX.to_f64() || inner.to_f32() == 0.0f32
+        || outer.to_f32() == inner.to_f32() { return reserve_mesh(0,0) }
+    let m = reserve_mesh(2*(sectors+1), 6*sectors)
+    for i in 0u64..=sectors {
+        let v = i.to_f64() / sectors.to_f64()
+        let a = longitude(i,sectors)
+        let x = a.cos()
+        let z = a.sin()
+        vertex(mut m, [inner*x,0.0,inner*z], [0.0,1.0,0.0], 0.0,v)
+        vertex(mut m, [outer*x,0.0,outer*z], [0.0,1.0,0.0], 1.0,v)
+        if i < sectors {
+            let b = 2*i
+            triangle(mut m, b,b+2,b+1)
+            triangle(mut m, b+1,b+2,b+3)
+        }
+    }
+    m
+}
+
+// Survey craft. Separate vertices at hard edges keep normals and material
+// changes sharp, including the inside of the flared propulsion bells.
+priv const WHITE: f64 = 0.0
+priv const GRAPHITE: f64 = 1.0
+priv const SOLAR: f64 = 2.0
+priv const GOLD: f64 = 3.0
+priv const CYAN: f64 = 4.0
+
+priv fn face(mut m: Mesh, a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], material: f64) {
+    let u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]]
+    let v = [c[0]-a[0], c[1]-a[1], c[2]-a[2]]
+    let x = u[1]*v[2]-u[2]*v[1]
+    let y = u[2]*v[0]-u[0]*v[2]
+    let z = u[0]*v[1]-u[1]*v[0]
+    let length = (x*x+y*y+z*z).sqrt()
+    let n = [x/length, y/length, z/length]
+    let first = m.vertices.len()/8
+    for p in [a,b,c,d] { vertex(mut m,p,n,material,0.0) }
+    triangle(mut m,first,first+1,first+2)
+    triangle(mut m,first,first+2,first+3)
+}
+
+// A profile along the thrust axis. Width and height are half extents.
+// A section's material covers its wall up to the next cross section.
+@derive(Copy)
+priv struct Band { z: f64, w: f64, h: f64, material: f64 }
+
+priv fn band(z: f64, w: f64, h: f64, material: f64) -> Band {
+    Band { z,w,h,material }
+}
+
+priv fn rim(x: f64, y: f64, b: Band, i: u64, sides: u64) -> [f64; 3] {
+    let a = longitude(i,sides) + std.f64.PI/sides.to_f64()
+    [x + b.w*a.cos(), y + b.h*a.sin(), b.z]
+}
+
+priv fn lathe(mut m: Mesh, x: f64, y: f64, sides: u64, profile: Vec<Band>) {
+    let last = profile.len()-1
+    for j in 0u64..last {
+        let a = profile[j]
+        let b = profile[j+1]
+        for i in 0u64..sides {
+            face(mut m,rim(x,y,a,i,sides),rim(x,y,a,i+1,sides),
+                rim(x,y,b,i+1,sides),rim(x,y,b,i,sides),a.material)
+        }
+    }
+    for end in [0u64,last] {
+        let b = profile[end]
+        let n: [f64; 3] = [0.0,0.0,if end == 0 { -1.0 } else { 1.0 }]
+        let center = m.vertices.len()/8
+        vertex(mut m,[x,y,b.z],n,b.material,0.0)
+        for i in 0u64..sides {
+            vertex(mut m,rim(x,y,b,i,sides),n,b.material,0.0)
+            let a = center+1+i
+            let next = center+1+((i+1)%sides)
+            if end == 0 { triangle(mut m,center,next,a) }
+            else { triangle(mut m,center,a,next) }
+        }
+    }
+}
+
+priv fn box(mut m: Mesh, x: f64, y: f64, z: f64, width: f64, height: f64, depth: f64,
+    slope: f64, material: f64) {
+    let l = x - width*0.5
+    let r = x + width*0.5
+    let yl = y - slope*width*0.5
+    let yr = y + slope*width*0.5
+    let h = height*0.5
+    let f = z - depth*0.5
+    let t = z + depth*0.5
+    let a = [l,yl-h,f]
+    let b = [r,yr-h,f]
+    let c = [r,yr+h,f]
+    let d = [l,yl+h,f]
+    let e = [l,yl-h,t]
+    let g = [r,yr-h,t]
+    let j = [r,yr+h,t]
+    let k = [l,yl+h,t]
+    face(mut m,a,d,c,b,material)
+    face(mut m,e,g,j,k,material)
+    face(mut m,a,e,k,d,material)
+    face(mut m,b,c,j,g,material)
+    face(mut m,d,k,j,c,material)
+    face(mut m,a,b,g,e,material)
+}
+
+// Each gold wing carries two banks of photovoltaic tiles on both surfaces.
+priv fn panel(mut m: Mesh, side: f64, x: f64, y: f64, rise: f64) {
+    let slope = rise*side
+    box(mut m, x*side,y,0.02, 0.69,0.034,0.78, slope,GOLD)
+    for i in 0u64..3u64 {
+        let dx = (i.to_f64()-1.0)*0.218
+        for z in [-0.16f64,0.20] {
+            box(mut m,(x+dx)*side,y+dx*rise,z, 0.205,0.044,0.344, slope,SOLAR)
+        }
+    }
+}
+
+/// Original orbital survey drone. Forward is -Z and up is +Y. UV.x stores
+/// 0 ceramic, 1 graphite, 2 photovoltaic glass, 3 foil, 4 cyan emitters.
+pub fn scout() -> Mesh {
+    let m = reserve_mesh(2400,3600)
+    // Recessed forward telescope, optical baffle and bevelled pressure hull.
+    lathe(mut m,0.0,0.0,8,[
+        band(-0.950,0.112,0.112,CYAN),
+        band(-0.974,0.116,0.116,GRAPHITE),
+        band(-1.000,0.157,0.157,GOLD),
+        band(-0.977,0.183,0.183,GRAPHITE),
+        band(-0.740,0.191,0.191,WHITE),
+        band(-0.604,0.318,0.246,GOLD),
+        band(-0.525,0.333,0.260,WHITE),
+        band( 0.258,0.372,0.278,GRAPHITE),
+        band( 0.318,0.372,0.278,WHITE),
+        band( 0.505,0.389,0.287,GOLD),
+        band( 0.596,0.389,0.287,GRAPHITE),
+        band( 0.695,0.325,0.236,GRAPHITE)
+    ])
+    for side in [-1.0f64,1.0] {
+        lathe(mut m,side*0.167,0.0,10,[
+            band(0.642,0.130,0.130,GOLD),
+            band(0.746,0.141,0.141,GRAPHITE),
+            band(0.793,0.113,0.113,WHITE),
+            band(0.966,0.153,0.153,GOLD),
+            band(1.000,0.153,0.153,GRAPHITE),
+            band(1.000,0.124,0.124,GRAPHITE),
+            band(0.916,0.081,0.081,CYAN)
+        ])
+        // Pivots support oppositely pitched panels with an exposed elbow.
+        box(mut m,side*0.385,0.0,0.02, 0.216,0.092,0.158, 0.0,GRAPHITE)
+        box(mut m,side*0.462,0.0,0.02, 0.060,0.126,0.235, 0.0,GOLD)
+        panel(mut m,side,0.840,0.096,0.28)
+        box(mut m,side*1.211,0.194,0.02, 0.064,0.070,0.474, 0.0,GRAPHITE)
+        panel(mut m,side,1.582,0.127,-0.19)
+        box(mut m,side*1.934,0.061,0.02, 0.028,0.064,0.808, 0.0,WHITE)
+        box(mut m,side*1.934,0.061,0.435, 0.034,0.073,0.036, 0.0,CYAN)
+        // Paired thermal radiators straddle the dorsal equipment bay.
+        box(mut m,side*0.160,0.216,0.014, 0.132,0.084,0.402, 0.0,GRAPHITE)
+        for j in 0u64..5u64 {
+            box(mut m,side*0.160,0.265,0.014+(j.to_f64()-2.0)*0.073,
+                0.119,0.029,0.023, 0.0,WHITE)
+        }
+    }
+    box(mut m,0.0,0.296,-0.355, 0.155,0.169,0.131, 0.0,GOLD)
+    lathe(mut m,0.0,0.411,8,[
+        band(-0.536,0.051,0.051,CYAN),
+        band(-0.548,0.076,0.076,GRAPHITE),
+        band(-0.482,0.088,0.088,WHITE),
+        band(-0.231,0.087,0.087,GOLD),
+        band(-0.184,0.060,0.060,GRAPHITE)
+    ])
+    m
+}
+
+/// Centred one-metre cube for instanced, articulated and breakable objects.
+pub fn cube() -> Mesh {
+    let m=reserve_mesh(24,36)
+    box(mut m,0.0,0.0,0.0,1.0,1.0,1.0,0.0,WHITE)
+    m
+}

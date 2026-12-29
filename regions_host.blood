@@ -1,0 +1,484 @@
+namespace parallax
+
+// The desktop side of a large world. Two workers read, check and decode. The
+// main thread asks regions.step what to do, uploads within the frame's budget
+// and hands the visible instances to graphics/regions.c.
+extern service WorldView {
+    fn open(quality:i32) -> i32 = "px_region_open"
+    fn ground(pixels:[u8],side:i32,place:[f32]) -> i32 = "px_region_ground"
+    fn mesh(slot:i32,lod:i32,vertices:[f32],indices:[u32]) -> i32 = "px_region_mesh"
+    fn texture(slot:i32,which:i32,width:i32,height:i32) -> i32 = "px_region_texture"
+    fn rows(slot:i32,which:i32,first:i32,rows:i32,pixels:[u8]) -> i32 = "px_region_rows"
+    fn ready(slot:i32,factors:[f32]) -> i32 = "px_region_ready"
+    fn drop(slot:i32) -> i32 = "px_region_drop"
+    fn frame(shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> i32 = "px_region_frame"
+    fn stats(mut out:[u32]) = "px_region_stats"
+    fn close() = "px_region_close"
+}
+
+// The only call a worker makes into C. It touches no GL and no shared state.
+pub shareable extern service Pictures {
+    fn decode(data:[u8],shrink:i32,mut out:[u8],mut size:[i32]) -> i32 = "px_region_decode"
+}
+
+priv const MAP_BYTES:u64 = 4194304      // one 1024 by 1024 image
+priv const BAND_BYTES:u64 = 262144      // pixels sent to the driver at a time
+pub const STREAM_CELLS:u32 = 256        // room for 704 m in every direction
+
+/// A job carries all that its worker needs, because the workers outlive a world:
+/// a game with levels has several, and Studio opens and closes projects.
+pub struct RegionJob {
+    path:str
+    row:u32
+    ticket:u32
+    place:regions.Row
+    next_id:i32
+    models:Vec<regions.Model>
+}
+pub struct ModelJob {
+    path:str
+    name:str
+    slot:u32
+    ticket:u32
+    shrink:u32
+    model:regions.Model
+}
+pub struct ScenePart {
+    row:u32
+    ticket:u32
+    code:i32
+    items:Vec<regions.Item>
+}
+pub struct Picture {
+    width:i32 = 0
+    height:i32 = 0
+    pixels:Vec<u8> = []
+}
+pub struct ModelPart {
+    slot:u32
+    ticket:u32
+    problem:str
+    meshes:Vec<regions.Mesh>
+    maps:Vec<Picture>
+    factors:Vec<f32>
+}
+
+/// What a worker sends back. The frame loop owns three channels: reads,
+/// builds and this one. They are separate values because a fork may only
+/// borrow a channel, not a structure that holds one.
+pub enum RegionParcel { Scene(ScenePart), Model(ModelPart) }
+
+// A square that only the rules need, far from what is drawn.
+priv struct Errand {
+    row:u32
+    ticket:u32
+    again:u64 = 0               // when to try once more after a failed read
+    here:bool = false
+    items:Vec<regions.Item> = []
+}
+
+// The worker channels outlive each world. Keep waiting work here as indices
+// until a reader is free. A cancellation forgets its ticket immediately but
+// a job already in a worker occupies that worker until its answer arrives.
+priv struct RegionJobs {
+    tickets:Vec<u32>
+    pending:Vec<u32> = []
+    active:Vec<u32> = []
+}
+
+priv fn region_job_cancel(mut q:RegionJobs,index:u32) {
+    q.tickets[index.to_u64()]=0
+    q.pending.retain { i => i!=index }
+}
+
+priv fn region_job_start(mut q:RegionJobs,limit:u64,ticket:u32) -> Option<u32> {
+    if q.active.len()>=limit { return .None }
+    let index=q.pending.remove(0) ?? return .None
+    q.active.push(ticket)
+    q.tickets[index.to_u64()]=ticket
+    .Some(index)
+}
+
+priv fn region_job_accept(mut q:RegionJobs,index:u32,ticket:u32) -> bool {
+    q.active.retain { id => id!=ticket }
+    let at=index.to_u64()
+    if at>=q.tickets.len() || ticket==0 || q.tickets[at]!=ticket { return false }
+    q.tickets[at]=0
+    true
+}
+
+pub struct RegionHost {
+    world:regions.World
+    stream:regions.Stream
+    root:str
+    folder:str                  // scene.world, beside the scene
+    models:Vec<str>
+    items:Vec<regions.Item>
+    waiting:Vec<Vec<regions.Item>>
+    codes:Vec<i32>
+    read_jobs:RegionJobs
+    build_jobs:RegionJobs
+    next_ticket:u32 = 1
+    errands:Vec<Errand> = []
+    uploads:Vec<ModelPart> = []
+    part:u64 = 0                // progress inside uploads[0]
+    band:i32 = 0
+    scratch:Vec<u32>
+    shown:Vec<f32>
+    cast:Vec<f32>
+    lights:[f32;32] = [0.0f32;32]
+    settled:u32 = 0             // loads, drops and models behind the shadow map
+    cast_revision:u64 = 0       // placement changes also dirty a stationary map
+    ground:f64 = 1.0            // surface.GRID_Y
+    sight:f64 = 0.0             // metres drawn, less while something is missing
+    drawn:bool = false
+    last:u64 = 0
+    quality:i32 = 2
+    visible:u32 = 0
+    problem:str = ""
+    stream_ns:u64 = 0
+    upload_ns:u64 = 0
+    cull_ns:u64 = 0
+}
+
+/// The folder of the squares that belong to a scene.
+pub fn world_folder(scene:str) -> str { "${scene.strip_suffix(".pxs") ?? scene}.world" }
+
+/// Read the index in the world folder. memory is the budget in KiB. The error is
+/// a sentence for the user.
+pub fn region_open(root:str,folder:str,models:Vec<str>,cells:u32,quality:i32,sight:f64,memory:u32) -> Result<RegionHost,str> needs { std.sys.Fs,WorldView,Pictures } {
+    let w=match world_index(root,folder) { .Ok(index) => index, .Err(problem) => return .Err(move problem) }
+    if w.slots.to_u64()!=models.len() { return .Err("The world index lists ${w.slots} models and the project has ${models.len()}. Run tools/regions.py index PROJECT.") }
+    let room=std.num.min(cells.to_u64(),regions.MAX_REGIONS)
+    let s=regions.Stream {}
+    let shrink=regions.shrink_for(w,sight,memory,if quality==0 { 1 } else { 0 })
+    if !regions.begin(mut s,room.to_u32(),shrink) { return .Err("The world needs room for at least one region.") }
+    if WorldView.open(quality)!=0 { return .Err("The world renderer could not start.") }
+    let n=w.regions.to_u64()
+    // Visible instances are bounded by what is resident, not by the world.
+    let most=std.num.min(room*regions.CELL_ITEMS,65536u64)
+    let h=RegionHost { world:move w,stream:move s,root:root.clone(),folder:folder.clone(),models:models.clone(),quality,
+        items:Vec.filled(room*regions.CELL_ITEMS,regions.Item {}),waiting:Vec.with_capacity(n),
+        codes:Vec.filled(n,0i32),read_jobs:RegionJobs { tickets:Vec.filled(n,0u32) },
+        build_jobs:RegionJobs { tickets:Vec.filled(regions.MAX_SLOTS,0u32) },
+        scratch:Vec.filled(most*2,0u32),shown:Vec.filled(most*regions.STRIDE,0.0f32),cast:Vec.filled(most*regions.STRIDE,0.0f32) }
+    for _ in 0u64..n { h.waiting.push([]) }
+    if region_ground(h) is .Some(problem) { WorldView.close(); return .Err(move problem) }
+    .Ok(move h)
+}
+
+pub fn world_index(root:str,folder:str) -> Result<regions.World,str> needs { std.sys.Fs } {
+    let w=regions.World {}
+    let path="$root/$folder/index.pxr"
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,regions.INDEX_BYTES) ?? return .Err("Cannot read $path.")
+    let code=regions.read_index(mut w,bytes.view_of())
+    if code==regions.OK { return .Ok(move w) }
+    .Err("$folder/index.pxr line ${w.line}: ${regions.reason(code)}${if code==regions.E_OLD { "" } else { " Run tools/regions.py index PROJECT." }}")
+}
+
+// The optional ground map covers the bounds of the index. It is one small
+// image for the whole world, so distant roads and lakes are always there.
+priv fn region_ground(h:RegionHost) -> Option<str> needs { std.sys.Fs,WorldView,Pictures } {
+    let path="${h.root}/${h.folder}/ground.png"
+    if (try std.sys.Fs.lstat(path)) is .Err(_) { return .None }
+    let png=std.sys.Fs.read_regular_bounded_nofollow(path,8388608) ?? return .Some("Cannot read $path.")
+    let p=picture(png.view_of(),0) ?? return .Some("$path is not a PNG image.")
+    if p.width!=p.height { return .Some("$path must be square.") }
+    let w=h.world
+    let wide=((w.max_rx-w.min_rx+1)*regions.SIZE).to_f32()
+    let place=[(w.min_rx*regions.SIZE-regions.HALF).to_f32(),(w.min_rz*regions.SIZE-regions.HALF).to_f32(),wide,h.ground.to_f32()]
+    if WorldView.ground(p.pixels.view_of(),p.width,place)!=0 { return .Some("Cannot use $path.") }
+    .None
+}
+
+priv fn picture(data:[u8],shrink:i32) -> Option<Picture> needs { Pictures } {
+    let out=Vec.filled(MAP_BYTES,0u8)
+    let size=[0i32;2]
+    if Pictures.decode(data,shrink,mut out.view_of_mut(),mut size)!=0 { return .None }
+    out.truncate((size[0]*size[1]*4).to_u64())
+    .Some(Picture { width:size[0],height:size[1],pixels:move out })
+}
+
+// One reader for each read the rules allow in flight, so a slow disk delays
+// a region and never the ones behind it. They sleep when there is no work.
+priv const READERS:u64 = 24
+priv const MODELERS:u64 = 4
+
+/// Fork this once inside the scope that holds the frame loop. It reads and
+/// validates regions, so a bad file never reaches the simulation. slow adds a
+/// pause in milliseconds before each read, for tests.
+pub fn region_reader(jobs:std.sync.Channel<RegionJob>,parcels:std.sync.Channel<RegionParcel>,slow:u64) needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks } {
+    std.tasks.for_n_unordered(READERS,READERS) { _ => region_reads(jobs,parcels,slow) }
+}
+
+priv fn region_reads(jobs:std.sync.Channel<RegionJob>,parcels:std.sync.Channel<RegionParcel>,slow:u64) needs { std.sys.Fs,std.sys.Clock } {
+    loop {
+        let .Ok(job)=(try jobs.recv()) else { return }
+        if slow>0 { std.sys.Clock.sleep(std.time.millis(slow.to_i64())) }
+        let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+        let code=if (try std.sys.Fs.read_regular_bounded_nofollow(job.path,regions.SCENE_BYTES)) is .Ok(bytes) {
+            regions.read_square(job.models.view_of(),job.next_id,job.place,bytes.view_of(),mut items.view_of_mut())
+        } else { -1i32 }
+        items.truncate(if code==regions.OK { job.place.count.to_u64() } else { 0u64 })
+        if parcels.try_send(.Scene(ScenePart { row:job.row,ticket:job.ticket,code,items:move items })) is .Err(_) { return }
+    }
+}
+
+/// Fork this next to region_reader. Models take much longer than regions, so
+/// they never stand in front of solids.
+pub fn region_modeler(jobs:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,slow:u64) needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks,Pictures } {
+    std.tasks.for_n_unordered(MODELERS,MODELERS) { _ => region_builds(jobs,parcels,slow) }
+}
+
+priv fn region_builds(jobs:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,slow:u64) needs { std.sys.Fs,std.sys.Clock,Pictures } {
+    loop {
+        let .Ok(job)=(try jobs.recv()) else { return }
+        if slow>0 { std.sys.Clock.sleep(std.time.millis(slow.to_i64())) }
+        let parcel=region_model(job)
+        if parcels.try_send(.Model(move parcel)) is .Err(_) { return }
+    }
+}
+
+priv fn region_model(job:ModelJob) -> ModelPart needs { std.sys.Fs,Pictures } {
+    let out=ModelPart { slot:job.slot,ticket:job.ticket,problem:"",meshes:[],maps:[],factors:[] }
+    let name=job.name
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(job.path,134217728) ?? { out.problem="Cannot read $name."; return out }
+    let m=assets.decode(bytes.view_of()) ?? { out.problem="$name is not a supported GLB."; return out }
+    if !regions.fits(job.model,m.vertices.view_of()) {
+        out.problem="$name changed. Run tools/regions.py index PROJECT."
+        return out
+    }
+    out.meshes=regions.levels(m.vertices.view_of(),m.indices.view_of())
+    for data in [m.albedo.view_of(),m.orm.view_of()] {
+        if data.is_empty() { out.maps.push(Picture {}); continue }
+        out.maps.push(picture(data,job.shrink.to_i32()) ?? { out.problem="$name has an unsupported image."; return out })
+    }
+    out.factors=m.factors.clone()
+    regions.look(job.model,mut out.factors.view_of_mut())
+    out
+}
+
+/// One frame of streaming. Call it before drawing, with the player's position
+/// and velocity. False means the world cannot continue; h.problem says why.
+pub fn region_step(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,v:regions.View) -> bool needs { WorldView } {
+    let problem=regions.check_view(v)
+    if problem!=regions.OK { h.problem=regions.reason(problem); return false }
+    let start=std.perf.now_ns()
+    loop {
+        let .Ok(parcel)=parcels.try_recv() else { break }
+        // A cancelled job still answers. Its ticket is out of date.
+        match move parcel {
+            .Scene(p) => {
+                let row=p.row.to_u64()
+                // It may also come from the world before this one, which had more squares.
+                if !region_job_accept(mut h.read_jobs,p.row,p.ticket) { errand_done(mut h,p); continue }
+                if p.code==regions.OK {
+                    if regions.arrive(mut h.stream,p.row) { h.waiting[row]=p.items; h.codes[row]=p.code }
+                    continue
+                }
+                h.problem=square_problem(h,row,p.code)
+                let _=regions.lost(mut h.stream,p.row)
+            }
+            .Model(p) => {
+                if !region_job_accept(mut h.build_jobs,p.slot,p.ticket) { continue }
+                if p.problem.is_empty() { h.uploads.push(p); continue }
+                h.problem=p.problem.clone()
+                let _=regions.model_lost(mut h.stream,h.world,p.slot)
+            }
+        }
+    }
+    if !regions.step(mut h.stream,h.world,v) { h.problem="Open a world with at least one region first."; return false }
+    h.sight=regions.haze(if h.drawn { h.sight } else { 0.0 },h.stream,v.sight,(start-h.last).to_f64()*1e-9)
+    h.last=start
+    for i in 0u64..h.stream.count.to_u64() {
+        let c=h.stream.commands[i]
+        let at=c.index.to_u64()
+        match c.kind {
+            regions.LOAD => { h.read_jobs.pending.push(c.index) }
+            regions.CANCEL | regions.DROP => { region_job_cancel(mut h.read_jobs,c.index); h.waiting[at]=[] }
+            regions.PLACE => {
+                let first=c.cell.to_u64()*regions.CELL_ITEMS
+                for k in 0u64..h.waiting[at].len() { h.items[first+k]=h.waiting[at][k] }
+                h.waiting[at]=[]
+                let _=regions.placed(mut h.stream,h.world,c.index,h.codes[at])
+            }
+            regions.MODEL_LOAD => { h.build_jobs.pending.push(c.index) }
+            regions.MODEL_DROP => {
+                region_job_cancel(mut h.build_jobs,c.index)
+                if !h.uploads.is_empty() && h.uploads[0].slot==c.index { h.part=0; h.band=0 }
+                h.uploads.retain { p => p.slot!=c.index }
+                if WorldView.drop(c.index.to_i32())!=0 { return false }
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let row=region_job_start(mut h.read_jobs,READERS,h.next_ticket) ?? break
+        send_square(mut h,reads,row)
+    }
+    loop {
+        let slot=region_job_start(mut h.build_jobs,MODELERS,h.next_ticket) ?? break
+        let at=slot.to_u64()
+        if builds.try_send(ModelJob { path:"${h.root}/${h.models[at]}",name:h.models[at].clone(),slot,ticket:h.next_ticket,
+                                     shrink:h.stream.shrink,model:h.world.models[at] }) is .Err(_) {
+            h.problem="The world model worker is unavailable."
+            return false
+        }
+        h.next_ticket+=1
+    }
+    let placed=std.perf.now_ns()
+    h.stream_ns=placed-start
+    // At least one piece a frame, so a small budget is slow and not stuck.
+    loop {
+        if h.uploads.is_empty() { break }
+        if !upload_piece(mut h) { h.problem="The graphics driver refused a world model."; return false }
+        if std.perf.now_ns()-placed>=h.stream.spare.to_u64()*1000 { break }
+    }
+    h.upload_ns=std.perf.now_ns()-placed
+    true
+}
+
+priv fn square_problem(h:RegionHost,row:u64,code:i32) -> str {
+    let r=h.world.rows[row]
+    if code<0 { "Cannot read ${h.folder}/${r.rx}_${r.rz}.pxs." } else { "${h.folder}/${r.rx}_${r.rz}.pxs: ${regions.reason(code)}" }
+}
+
+priv fn send_square(mut h:RegionHost,reads:std.sync.Channel<RegionJob>,row:u32) {
+    let r=h.world.rows[row.to_u64()]
+    let models:Vec<regions.Model> = [h.world.models[i] for i in 0u64..h.world.slots.to_u64()]
+    let _=reads.try_send(RegionJob { path:"${h.root}/${h.folder}/${r.rx}_${r.rz}.pxs",row,ticket:h.next_ticket,place:r,next_id:h.world.next_id,models:move models })
+    h.next_ticket+=1
+}
+
+priv fn errand_done(mut h:RegionHost,p:ScenePart) {
+    for i in 0u64..h.errands.len() {
+        if h.errands[i].ticket!=p.ticket { continue }
+        if p.code==regions.OK { h.errands[i].items=p.items.clone(); h.errands[i].here=true; return }
+        h.problem=square_problem(h,p.row.to_u64(),p.code)
+        h.errands[i].ticket=0
+        h.errands[i].again=std.perf.now_ns()+1000000000
+        return
+    }
+}
+
+/// Give the rules the squares they asked for. Most are on screen already, and the
+/// others are fetched for them alone. False: at least one is still on its way.
+pub fn region_feed(mut h:RegionHost,mut land:play.Land,reads:std.sync.Channel<RegionJob>) -> bool {
+    let list=land.wanted()
+    let all= !list.is_empty()
+    for n in list {
+        let state=h.stream.state[n]
+        if state==regions.LIVE {
+            let first=(h.stream.cell[n].to_u64()-1)*regions.CELL_ITEMS
+            land.put(n,squares.blocks_of(h.world,h.items.view_of()[first..first+h.world.rows[n].count.to_u64()]))
+            continue
+        }
+        let at:Option<u64> = for i in 0u64..h.errands.len() { if h.errands[i].row.to_u64()==n { break .Some(i) } } else { .None }
+        if at is .Some(i) {
+            if h.errands[i].here {
+                land.put(n,squares.blocks_of(h.world,h.errands[i].items.view_of()))
+                h.errands.retain { e => e.row.to_u64()!=n }
+                continue
+            }
+            if h.errands[i].ticket==0 && h.read_jobs.active.len()<READERS && std.perf.now_ns()>=h.errands[i].again {
+                h.errands[i].ticket=h.next_ticket
+                h.read_jobs.active.push(h.next_ticket)
+                send_square(mut h,reads,n.to_u32())
+            }
+        } else if state!=regions.LOADING && state!=regions.ARRIVED && h.read_jobs.active.len()<READERS {
+            h.errands.push(Errand { row:n.to_u32(),ticket:h.next_ticket })
+            h.read_jobs.active.push(h.next_ticket)
+            send_square(mut h,reads,n.to_u32())
+        }
+        all=false
+    }
+    all
+}
+
+// Pieces of a model: three meshes, then two images in bands, then mipmaps.
+priv fn upload_piece(mut h:RegionHost) -> bool needs { WorldView } {
+    let slot=h.uploads[0].slot.to_i32()
+    if h.part<3 {
+        let m=h.uploads[0].meshes[h.part]
+        if WorldView.mesh(slot,h.part.to_i32(),m.vertices.view_of(),m.indices.view_of())!=0 { return false }
+        h.part+=1
+        return true
+    }
+    if h.part<5 {
+        let which=h.part-3
+        let p=h.uploads[0].maps[which]
+        if p.width==0 { h.part+=1; return true }
+        if h.band==0 && WorldView.texture(slot,which.to_i32(),p.width,p.height)!=0 { return false }
+        let line=(p.width*4).to_u64()
+        let rows=std.num.min(std.num.max(1u64,BAND_BYTES/line).to_i32(),p.height-h.band)
+        let first=h.band.to_u64()*line
+        if WorldView.rows(slot,which.to_i32(),h.band,rows,p.pixels.view_of()[first..first+rows.to_u64()*line])!=0 { return false }
+        h.band+=rows
+        if h.band==p.height { h.band=0; h.part+=1 }
+        return true
+    }
+    if WorldView.ready(slot,h.uploads[0].factors.view_of())!=0 { return false }
+    h.part=0
+    let done=slot.to_u32()
+    h.uploads.retain { p => p.slot!=done }
+    let _=regions.model_ready(mut h.stream,slot.to_u32())
+    true
+}
+
+/// True when the first picture can be shown: the player can move and the next
+/// 256 m are complete. The haze hides the rest until it arrives.
+pub fn region_near(h:RegionHost,v:regions.View) -> bool {
+    h.stream.tick>0 && h.stream.blocked==0 && h.stream.clear.to_f64()>=std.num.min(v.sight,256.0)
+}
+
+/// Move the player's upright cylinder by (dx, dz). low and top are metres above
+/// the ground. None means that something near is
+/// not loaded: then skip this simulation step for everybody and try again.
+pub fn region_walk(h:RegionHost,x:f64,z:f64,dx:f64,dz:f64,radius:f64,low:f64,top:f64) -> Option<(f64,f64)> {
+    let near=[regions.Solid {};256]
+    let (nx,nz,code)=regions.walk(h.stream,h.world,h.items.view_of(),x,z,dx,dz,radius,low,top,mut near)
+    if code<0 { .None } else { .Some((nx,nz)) }
+}
+
+/// Choose what the next Desktop.draw shows. sun points to the light, as in the
+/// look of the game. away is how far the camera stands from the middle of what is loaded.
+pub fn region_show(mut h:RegionHost,camera:regions.Camera,sun:[f64;3],away:f64) -> bool needs { WorldView } {
+    let start=std.perf.now_ns()
+    let c=camera
+    c.sight=std.num.min(c.sight,h.sight)+away
+    h.drawn=true
+    let runs=[regions.Run {};1536]
+    let n=regions.cull(h.stream,h.world,h.items.view_of(),c,mut h.scratch.view_of_mut(),mut h.shown.view_of_mut(),mut runs)
+    h.visible=n
+    let words=[0u32;3072]
+    for i in 0u64..regions.BATCHES { words[i*2]=runs[i].first; words[i*2+1]=runs[i].count }
+    let light=regions.cascades(c,sun,if h.quality==0 { 1024.0 } else { 2048.0 })
+    let settled=h.stream.loads*64+h.stream.drops*8+h.stream.live+h.stream.models_live
+    let cast=0u64
+    let cast_words:[u32] = []
+    let shade=[0u32;3072]
+    if settled!=h.settled || light!=h.lights || h.cast_revision!=regions.change_revision(h.stream) {
+        // Haze can still be opening when the last region arrives. Use the
+        // requested sight for the cached map so later frames have all casters.
+        let around=regions.Camera { eye:c.eye,sight:std.num.min(camera.sight,420.0),detail:c.detail*0.5,ground:c.ground,disc:1,coarse:1 }
+        cast=regions.cull(h.stream,h.world,h.items.view_of(),around,mut h.scratch.view_of_mut(),mut h.cast.view_of_mut(),mut runs).to_u64()
+        for i in 0u64..regions.BATCHES { shade[i*2]=runs[i].first; shade[i*2+1]=runs[i].count }
+        cast_words=shade
+        h.lights=light
+        h.settled=settled
+        h.cast_revision=regions.change_revision(h.stream)
+    }
+    let ok=WorldView.frame(h.shown.view_of()[0..n.to_u64()*regions.STRIDE],words,h.cast.view_of()[0..cast*regions.STRIDE],
+                           cast_words,light)==0
+    h.cull_ns=std.perf.now_ns()-start
+    ok
+}
+
+/// The camera of a pose in this engine: yaw 0 looks along -Z. lens is the
+/// tangent of half the view's height.
+pub fn region_camera(x:f64,y:f64,z:f64,yaw:f64,pitch:f64,aspect:f64,lens:f64,sight:f64) -> regions.Camera {
+    let (s,c)=yaw.sin_cos()
+    let (p,q)=pitch.sin_cos()
+    regions.Camera { eye:[x,y,z],right:[c,0.0,s],up:[-p*s,q,p*c],forward:[s*q,p,-c*q],
+                     tan_x:lens*aspect,tan_y:lens,sight,ground:surface.GRID_Y,detail:220.0*0.59/lens }
+}

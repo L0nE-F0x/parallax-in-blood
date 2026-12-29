@@ -1,0 +1,97 @@
+namespace assets
+
+// Studio and the browser share a bind mesh and joint animation. PXP1
+// stores sampled affine and inverse-transpose rows, never posed vertices.
+@derive(Copy)
+priv struct Take {
+    ticks: u64 = 0
+    steps: u64 = 0
+    offset: u64 = 0
+}
+
+pub struct Pose {
+    pub vertices: Vec<f32> = []
+    data: Vec<f32> = []
+    palette: Vec<f32> = []
+    clips: [Take;5] = [Take {};5]
+}
+
+priv fn read_pose(raw: [u8], vertices: [f32]) -> Pose fails { Invalid } {
+    if raw.len()<56 || raw.len()>8388608 || std.bytes.load_u32_le(raw,0)!=0x31505850 { fail Invalid {} }
+    let count=std.bytes.load_u32_le(raw,4).to_u64()
+    let joints=std.bytes.load_u32_le(raw,8).to_u64()
+    if count<1 || count>65536 || count*8!=vertices.len() || joints<1 || joints>96 ||
+       std.bytes.load_u32_le(raw,12)!=5 { fail Invalid {} }
+    let clips=[Take {};5]
+    let size=count*14
+    for i in 0u64..5 {
+        let ticks=std.bytes.load_u32_le(raw,16+8*i).to_u64()
+        let steps=std.bytes.load_u32_le(raw,20+8*i).to_u64()
+        if ticks==0 || ticks>7200 || steps==0 || steps>480 { fail Invalid {} }
+        clips[i]=Take { ticks, steps, offset:size }
+        size+=(steps+1)*joints*21
+    }
+    if raw.len()!=56+size*4 { fail Invalid {} }
+    let data: Vec<f32> = Vec.with_capacity(size)
+    for i in 0u64..size {
+        let f=std.f32.from_bits(std.bytes.load_u32_le(raw,56+i*4))
+        if !f.is_finite() || f.abs()>4096.0f32 { fail Invalid {} }
+        data.push(f)
+    }
+    for i in 0u64..count {
+        let sum=0.0f32
+        for j in 0u64..4 {
+            let id=data[i*14+6+j]
+            let weight=data[i*14+10+j]
+            if id<0.0 || id>=joints.to_f32() || id.to_u64().to_f32()!=id ||
+                weight<0.0 || weight>1.0 { fail Invalid {} }
+            sum+=weight
+        }
+        if (sum-1.0f32).abs()>0.0001 { fail Invalid {} }
+    }
+    let output: Vec<f32> = Vec.with_capacity(vertices.len())
+    for f in vertices { output.push(f) }
+    let palette: Vec<f32> = Vec.with_capacity(joints*21)
+    for _ in 0u64..joints*21 { palette.push(0.0f32) }
+    Pose { vertices:move output, data:move data, palette:move palette, clips }
+}
+
+// Interpolate matrices once per joint, then skin in place. Shared by all
+// instances of this asset. Picking and gameplay keep the authored bounds.
+pub fn sample_pose(mut pose: Pose, clip: u64, tick: u64) -> bool {
+    if clip>=5 || pose.palette.is_empty() { return false }
+    let take=pose.clips[clip]
+    let t=(tick%take.ticks)*take.steps
+    let a=take.offset+(t/take.ticks)*pose.palette.len()
+    let b=a+pose.palette.len()
+    let blend=(t%take.ticks).to_f32()/take.ticks.to_f32()
+    for j in 0u64..pose.palette.len() {
+        pose.palette[j]=pose.data[a+j]+blend*(pose.data[b+j]-pose.data[a+j])
+    }
+    for i in 0u64..pose.vertices.len()/8 {
+        let k=14*i
+        let x=pose.data[k]
+        let y=pose.data[k+1]
+        let z=pose.data[k+2]
+        let nx=pose.data[k+3]
+        let ny=pose.data[k+4]
+        let nz=pose.data[k+5]
+        let v=[0.0f32;6]
+        for influence in 0u64..4 {
+            let w=pose.data[k+10+influence]
+            if w==0.0 { continue }
+            let start=pose.data[k+6+influence].to_u64()*21
+            for row in 0u64..3 {
+                let p=start+row*4
+                let n=start+12+row*3
+                v[row]+=w*(x*pose.palette[p]+y*pose.palette[p+1]+z*pose.palette[p+2]+pose.palette[p+3])
+                v[row+3]+=w*(nx*pose.palette[n]+ny*pose.palette[n+1]+nz*pose.palette[n+2])
+            }
+        }
+        let len=(v[3]*v[3]+v[4]*v[4]+v[5]*v[5]).sqrt()
+        if len<1e-12f32 { v[3]=0.0; v[4]=1.0; v[5]=0.0 }
+        else { for j in 3u64..6 { v[j]/=len } }
+        for j in 0u64..6 { pose.vertices[8*i+j]=v[j] }
+    }
+    true
+}

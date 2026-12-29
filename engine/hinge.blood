@@ -1,0 +1,212 @@
+namespace engine
+
+/// World-space bearing on a fixed support. The unit axis and pivot remain
+/// fixed until the child shears the pin. limit is the linear reaction at the
+/// bearing in N·s, measured cumulatively during one 1/120 second tick.
+@derive(Copy)
+@repr(C)
+pub struct Hinge {
+    pub id:u32 = 0
+    pub support:u32 = 0
+    pub child:u32 = 0
+    pub pivot:[f64;3] = [0.0;3]
+    pub axis:[f64;3] = [0.0,1.0,0.0]
+    pub limit:f64 = 1.0
+}
+
+@derive(Copy)
+pub struct BoxKick {
+    pub id:u32
+    pub at:[f64;3]
+    pub impulse:[f64;3]
+}
+
+@derive(Copy)
+pub struct HingeReading {
+    pub pin:Hinge
+    pub broke:u32          // 0 while attached, otherwise first failed tick
+    pub substep:u32        // one-based failure substep, 0 while attached
+    pub reaction:[f64;3]   // N·s, retained at failure
+    pub load:f64           // magnitude of reaction
+    pub error_m:f64        // separation of original pin anchors
+    pub speed:f64          // signed angular velocity along the pin axis
+    pub kinetic_j:f64      // child's translational plus rotational energy
+}
+
+@derive(Copy)
+@repr(C)
+priv struct Bearing {
+    pin:Hinge = Hinge {}
+    slot:u64 = 0
+    arm:[f64;3] = [0.0;3]  // local pivot-to-centre offset
+    axis:[f64;3] = [0.0;3] // local spin axis
+    broke:u32 = 0
+    substep:u32 = 0
+    reaction:[f64;3] = [0.0;3]
+}
+
+@repr(C)
+pub struct HingeWorld {
+    priv live:BoxWorld
+    priv pins:[Bearing;8] = [Bearing {};8]
+    priv count:u64 = 0
+    priv source:[u8;32] = [0u8;32]
+}
+
+priv fn pin_local(f:BodyFrame,v:[f64;3]) -> [f64;3] {
+    [bd(f.axes[0],v),bd(f.axes[1],v),bd(f.axes[2],v)]
+}
+
+priv fn pin_world(f:BodyFrame,v:[f64;3]) -> [f64;3] {
+    let x=scale3(f.axes[0],v[0])
+    plus3(plus3(x,f.axes[1],v[1]),f.axes[2],v[2])
+}
+
+priv fn pin_momentum(f:BodyFrame,spin:[f64;3]) -> [f64;3] {
+    let local=pin_local(f,spin)
+    for i in 0u64..3 { local[i]/=f.inverse[i] }
+    pin_world(f,local)
+}
+
+priv fn pin_matches(j:Bearing,b:BoxBody) fails { BodyError } {
+    let f=body_frame(b)
+    let arm=pin_world(f,j.arm)
+    let d=sub3(sub3(b.center,j.pin.pivot),arm)
+    let u=sub3(j.pin.axis,pin_world(f,j.axis))
+    let v=sub3(b.velocity,bx(b.spin,arm))
+    let a=bx(b.spin,j.pin.axis)
+    if !(bd(d,d)<=1e-12 && bd(u,u)<=1e-14 && bd(v,v)<=1e-12 && bd(a,a)<=1e-14) {
+        fail BodyError { why:"Hinge ${j.pin.id} needs box ${b.id} on the pin, with only spin about its axis. Start at rest." }
+    }
+}
+
+priv fn pin_make(w:BoxWorld,p:Hinge) -> Bearing fails { BodyError } {
+    if p.id==0 || !((bd(p.axis,p.axis)-1.0).abs()<=1e-12 && p.limit>=0.0001 && p.limit<=100000.0) {
+        fail BodyError { why:"Use a positive hinge ID, a unit axis and a shear limit of 0.0001–100000 N·s per tick." }
+    }
+    let support=box_by_id(w,p.support) ?? {
+        fail BodyError { why:"Missing fixed support ${p.support} for hinge ${p.id}." }
+    }
+    if support.kg!=0.0 {
+        fail BodyError { why:"Hinge ${p.id} requires a fixed support. Set box ${p.support} to 0 kg." }
+    }
+    let r=sub3(p.pivot,support.center)
+    for i in 0u64..w.used {
+        let b=w.boxes[i]
+        if b.id!=p.child { continue }
+        let d=sub3(b.center,p.pivot)
+        if b.kg==0.0 || !(bd(r,r)<=4096.0 && bd(d,d)<=4096.0) {
+            fail BodyError { why:"Hinge ${p.id} needs a dynamic child and a pivot within 64 m of both centres." }
+        }
+        let f=body_frame(b)
+        let j=Bearing { pin:p,slot:i,arm:pin_local(f,d),axis:pin_local(f,p.axis) }
+        pin_matches(j,b)?
+        return j
+    }
+    fail BodyError { why:"Missing dynamic child ${p.child} for hinge ${p.id}." }
+}
+
+/// Stable ID order for bodies and bearings. One revolute constraint per
+/// child. Several children can share one static support. No moving parents.
+pub fn hinge_world(boxes:[BoxBody],pins:[Hinge]) -> HingeWorld fails { BodyError } {
+    if boxes.len()<2 || boxes.len()>16 || pins.is_empty() || pins.len()>8 {
+        fail BodyError { why:"A hinged world needs 2–16 boxes and 1–8 hinges." }
+    }
+    let h=HingeWorld { live:box_world() }
+    for b in boxes { box_add(mut h.live,b)? }
+    for p in pins {
+        let j=pin_make(h.live,p)?
+        let index=h.count
+        for i in 0u64..h.count {
+            let prev=h.pins[i].pin
+            if prev.id==p.id || prev.child==p.child {
+                fail BodyError { why:"Duplicate hinge ${p.id} or two pins on box ${p.child}. Use one axis per child." }
+            }
+            if prev.id>p.id && index==h.count { index=i }
+        }
+        let k=h.count
+        while k>index { h.pins[k]=h.pins[k-1]; k-=1 }
+        h.pins[index]=j
+        h.count+=1
+    }
+    let source=hinge_origin(h)?
+    h.source=source
+    move h
+}
+
+pub fn hinge_stats(h:HingeWorld) -> BoxStats { box_stats(h.live) }
+pub fn hinge_at(h:HingeWorld,index:u64) -> Option<BoxBody> { box_at(h.live,index) }
+pub fn hinge_body(h:HingeWorld,id:u32) -> Option<BoxBody> { box_by_id(h.live,id) }
+
+pub fn hinge_read(h:HingeWorld,id:u32) -> Option<HingeReading> {
+    for i in 0u64..h.count {
+        let j=h.pins[i]
+        if j.pin.id!=id { continue }
+        let b=h.live.boxes[j.slot]
+        let f=body_frame(b)
+        let d=sub3(sub3(b.center,j.pin.pivot),pin_world(f,j.arm))
+        let energy=0.5*(b.kg*bd(b.velocity,b.velocity)+bd(b.spin,pin_momentum(f,b.spin)))
+        return .Some(HingeReading { pin:j.pin,broke:j.broke,substep:j.substep,
+                reaction:j.reaction,load:bd(j.reaction,j.reaction).sqrt(),error_m:bd(d,d).sqrt(),
+                speed:bd(j.pin.axis,b.spin),kinetic_j:energy })
+    }
+    .None
+}
+
+/// Commit all kicks in caller order and one tick, or nothing. A kick on
+/// a pinned body first applies to the free body. The solve includes its
+/// off-axis load in the reaction and can shear the pin on this very tick.
+pub fn hinge_step(mut h:HingeWorld,gravity:[f64;3],kicks:[BoxKick]) -> BoxContact fails { BodyError } {
+    let first=BoxContact {}
+    let none=[BoxSweep {};1]
+    let next=hinge_propose(h,HingeQuery { gravity },kicks,mut first,mut none[0..0])?
+    h=move next
+    first
+}
+
+/// Observe the first carrying contact between a specific pair even when
+/// an earlier substep already reported a floor contact. The solver and
+/// all resulting motion stay identical to hinge_step.
+pub fn hinge_step_pair(mut h:HingeWorld,gravity:[f64;3],kicks:[BoxKick],a:u32,b:u32) -> BoxContact fails { BodyError } {
+    if a==b { fail BodyError { why:"Choose two distinct body IDs for the contact query." } }
+    let first=BoxContact {}
+    let none=[BoxSweep {};1]
+    let next=hinge_propose(h,HingeQuery { gravity,pair:[a,b] },kicks,mut first,mut none[0..0])?
+    h=move next
+    first
+}
+
+/// A pair of zeroes selects the first carrying contact in solver order.
+/// Otherwise specify two distinct box IDs in either order.
+@derive(Copy)
+pub struct HingeQuery {
+    pub gravity:[f64;3] = [0.0,-9.81,0.0]
+    pub pair:[u32;2] = [0u32;2]
+}
+
+priv fn hinge_propose(h:HingeWorld,query:HingeQuery,kicks:[BoxKick],mut first:BoxContact,mut paths:[BoxSweep]) -> HingeWorld fails { BodyError } {
+    if kicks.len()>16 { fail BodyError { why:"Limit the tick to 16 external impulses." } }
+    let a=query.pair[0]
+    let b=query.pair[1]
+    if (a!=0 || b!=0) && (a==b || hinge_body(h,a) is .None || hinge_body(h,b) is .None) {
+        fail BodyError { why:"For a contact query supply two distinct body IDs in this hinge world." }
+    }
+    let pair=[std.num.min(a,b),std.num.max(a,b)]
+    let w=copy_boxes(h.live)
+    let pins=h.pins
+    for k in kicks { box_impulse(mut w,k.id,k.at,k.impulse)? }
+    box_run_pins(mut w,query.gravity,mut first,mut paths,mut pins[0..h.count],pair)?
+    HingeWorld { live:move w,pins,count:h.count,source:h.source }
+}
+
+/// Full-tick conservative XYZ extents in body ID order, including
+/// off-centre bearing arcs and free motion after a release.
+pub fn hinge_step_swept(mut h:HingeWorld,query:HingeQuery,kicks:[BoxKick],mut bounds:[BoxSweep]) -> BoxContact fails { BodyError } {
+    if bounds.len()<h.live.used { fail BodyError { why:"Reserve one hinge sweep slot per active body." } }
+    let first=BoxContact {}
+    let paths=[BoxSweep {};16]
+    let next=hinge_propose(h,query,kicks,mut first,mut paths)?
+    for i in 0u64..h.live.used { bounds[i]=paths[i] }
+    h=move next
+    first
+}

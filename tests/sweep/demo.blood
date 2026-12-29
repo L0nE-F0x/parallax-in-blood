@@ -1,0 +1,70 @@
+namespace lift
+
+priv fn box(id:u32,min:engine.Vec3,max:engine.Vec3) -> engine.SweepBox {
+    engine.SweepBox { id,bounds:engine.Aabb3 { min,max } }
+}
+
+// A turn-based move through an open or closed gate. The wall also stops
+// the piece, even if its destination lies completely beyond the wall.
+priv fn turn(open:bool) -> u32 fails { engine.SweepError } {
+    let piece=box(1,engine.vec3(-0.25,0.0,0.0),engine.vec3(0.25,0.5,0.5))
+    piece.delta.z=9.0
+    let gate=box(12,engine.vec3(-1.0,0.0,2.0),engine.vec3(1.0,1.0,2.01))
+    let wall=box(5,engine.vec3(-1.0,0.0,5.0),engine.vec3(1.0,1.0,5.01))
+    if open { gate.mask=0 }
+    let hit=engine.sweep_boxes(piece,[wall,gate])? ?? return 0
+    hit.id
+}
+
+@export("px_sweep_turn")
+pub fn puzzle(unlocked:u32) -> u32 {
+    turn(unlocked!=0) catch { engine.SweepError { .. } => 0 }
+}
+
+priv fn lift_height(tick:u32) -> f32 {
+    if tick<=7200 { return 1.5 }
+    1.5+std.num.min(tick-7200,128u32).to_f32()/128.0
+}
+
+// One vertical degree of freedom. Query both surfaces, transfer the
+// platform's remaining normal travel, then remove the support at 7441.
+// The only state to save in this example is the tick, foot y and speed.
+priv fn simulate(start:u32,foot:f32,speed:f32,mut out:[f32]) fails { engine.SweepError } {
+    let floor=box(7,engine.vec3(-1.0,-0.1,-1.0),engine.vec3(1.0,0.0,1.0))
+    let y=foot
+    let v=speed
+    for step in 0u64..out.len()/6 {
+        let tick=start+step.to_u32()+1
+        let top=lift_height(tick-1)
+        let platform=box(18,engine.vec3(-1.0,top-0.001,-1.0),engine.vec3(1.0,top,1.0))
+        platform.delta.y=lift_height(tick)-top
+        let objects=[floor,platform]
+        let count=if tick<=7440 { 2u64 } else { 1u64 }
+        let body=box(1,engine.vec3(-0.25,y,-0.25),engine.vec3(0.25,y+0.5,0.25))
+        v-=9.81/120.0
+        body.delta.y=v/120.0
+        let id=0u32
+        let impulse=0.0f32
+        let fraction=1.0f32
+        if engine.sweep_boxes(body,objects[0..count])? is .Some(hit) {
+            id=hit.id
+            fraction=hit.fraction.to_f32()
+            let dy=if id==18 { platform.delta.y } else { 0.0f32 }
+            let response=engine.sweep_response(hit,engine.vec3(0.0,v,0.0),engine.vec3(0.0,dy*120.0,0.0),2.0,0.0,0.4)?
+            y=hit.point.y+dy*(1.0-fraction)
+            v=response.velocity.y
+            impulse=response.impulse_ns.y
+        } else { y+=body.delta.y }
+        let row=[tick.to_f32(),y,v,id.to_f32(),fraction,impulse]
+        for i in 0u64..row.len() { out[step*6+i]=row[i] }
+    }
+}
+
+@export("px_sweep_trace")
+pub fn trace(start:u32,foot:f32,speed:f32,mut out:[f32]) -> u32 {
+    if start>=7680 || out.len()!=(7680-start).to_u64()*6 || !(foot>=0.0 && foot<=8.0 && speed.abs()<=600.0) {
+        return 0
+    }
+    simulate(start,foot,speed,mut out) catch { engine.SweepError { .. } => return 0 }
+    7680-start
+}

@@ -1,0 +1,26 @@
+namespace play
+
+// Questions the test player asks about a state. They read, never change.
+
+pub fn solid(s:State,i:u64) -> bool { is_solid(s,i) }
+/// A platform in the air: it holds from above and stops nothing else.
+pub fn airy(s:State,i:u64) -> bool { one_way(s,i) }
+pub fn here(s:State,i:u64) -> bool { present(s,i) }
+pub fn within_reach(s:State,i:u64,x:f64,z:f64,r:f64) -> bool { touches(s,i,x,z,r) }
+/// Can the player's attack hurt it?
+pub fn beatable(s:State,i:u64) -> bool { s.settings[8]>0 && damageable(s,i) }
+pub fn has_counted(s:State,i:u64) -> bool { is(s.live[i],COUNTED) }
+pub fn is_open(s:State,i:u64) -> bool { is(s.live[i],OPEN) }
+/// A bobbing thing that a rule has stopped. A plain speed of 0 is the usual one.
+pub fn is_stopped(s:State,i:u64) -> bool { is(s.live[i],STOPPED) }
+pub fn is_following(s:State,i:u64) -> bool { is(s.live[i],FOLLOWING) }
+pub fn is_dangerous(s:State,i:u64) -> bool { s.role[i]==HAZARD && dangerous(s,i) }
+/// A limited spawner of required enemies that still has some to send or standing.
+pub fn still_owes(s:State,i:u64) -> bool { promises(s,i) && !is(s.live[i],COUNTED) && owes(s,i) }
+
+/// Is the straight line at height y from a point to thing i free of solids?
+pub fn sees(s:State,x:f64,y:f64,z:f64,i:u64) -> bool {
+    let near=Solids {}
+    gather(s,mut near)
+    clear_shot(s,near,x,y,z,s.objects[i].x-x,s.objects[i].z-z,i)
+}

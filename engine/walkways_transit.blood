@@ -1,0 +1,246 @@
+namespace engine
+
+// Directed, one-place passages between deck stops. The route owns a
+// passenger during travel and can hold them outside a blocked landing.
+// The floor solvers never simulate two copies of the same person.
+@repr(C) @derive(Copy)
+pub struct WalkLink {
+    pub id:u32 = 0
+    pub from:u32 = 0
+    pub board:u32 = 0
+    pub to:u32 = 0
+    pub landing:u32 = 0
+    pub goal:u32 = 0
+    pub ticks:u32 = 0
+}
+
+@repr(C) @derive(Copy)
+priv struct WalkCab {
+    actor:u32 = 0
+    departed:u32 = 0
+    speed:f32 = 0.0
+    boarded:CrowdPoint = CrowdPoint {}
+}
+
+@repr(C) @derive(Copy)
+priv struct WalkTicket {
+    actor:u32 = 0
+    home:u32 = 0
+    goal:u32 = 0
+    next:u32 = 0
+    speed:f32 = 0.0
+}
+
+@repr(C)
+pub struct WalkTransit {
+    priv world:Walkways
+    priv links:[WalkLink;16] = [WalkLink {};16]
+    priv rides:[WalkCab;16] = [WalkCab {};16]
+    priv roster:[WalkTicket;768] = [WalkTicket {};768]
+    priv count:u64 = 0
+    priv population:u64 = 0
+    priv layout:u32 = 0
+}
+
+@derive(Copy)
+pub struct WalkOwner {
+    pub deck:u32 = 0
+    pub link:u32 = 0
+}
+
+@derive(Copy)
+pub struct WalkRide {
+    pub link:WalkLink
+    pub actor:u32
+    pub departed:u32
+    pub due:u32
+    pub source:[f64;3]
+    pub boarded:[f64;3]
+    pub destination:[f64;3]
+    pub held:bool
+    pub full:bool
+    pub blocker:u32
+}
+
+priv fn transit_ticket(t:WalkTransit,id:u32) -> Option<u64> {
+    let lo=0u64
+    let hi=t.population
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let found=t.roster[mid].actor
+        if found==id { return .Some(mid) }
+        if id<found { hi=mid } else { lo=mid+1 }
+    }
+    .None
+}
+
+priv fn transit_link(t:WalkTransit,deck:u32,stop:u32) -> Option<u64> {
+    for i in 0u64..t.count {
+        let l=t.links[i]
+        if l.from==deck && l.board==stop { return .Some(i) }
+    }
+    .None
+}
+
+/// Connect a fresh set of decks. Initial IDs must be unique across all
+/// decks. Each (deck, boarding stop) can have one outgoing link. Patrols
+/// stay local. A one-way arrival automatically joins the corresponding trip.
+pub fn transit_start(w:Walkways,links:[WalkLink]) -> WalkTransit fails { CrowdError } {
+    if w.tick!=0 || w.count<2 || links.is_empty() || links.len()>16 {
+        fail CrowdError { why:"Connect 2–4 decks at tick zero using 1–16 links." }
+    }
+    let t=WalkTransit { world:walkways() }
+    t.world.decks=w.decks
+    t.world.count=w.count
+    let stamp=crowd_mix(2166136261,[w.count.to_u32(),links.len().to_u32()])
+    for i in 0u64..w.count {
+        let f=walk_copy(w.floors[i])
+        let d=w.decks[i]
+        let header=walk_header(d,crowd_save_size(f))
+        stamp=crowd_mix(stamp,[crowd_checksum(header),f.layout])
+        for j in 0u64..f.count {
+            let a=f.agents[j]
+            if transit_ticket(t,a.id) is .Some(_) {
+                let duplicate=a.id
+                fail CrowdError { why:"Use a unique pedestrian ID across connected decks. Duplicate ID $duplicate." }
+            }
+            let k=t.population
+            while k>0 && t.roster[k-1].actor>a.id { t.roster[k]=t.roster[k-1]; k-=1 }
+            t.roster[k]=WalkTicket { actor:a.id,home:d.id,goal:a.goal,next:a.next,speed:a.speed }
+            t.population+=1
+        }
+        t.world.floors[i]=move f
+    }
+    if t.population==0 { fail CrowdError { why:"Spawn at least one walker on a connected deck." } }
+    for link in links {
+        let a=walk_slot(w,link.from) ?? { fail CrowdError { why:"Choose a loaded departure deck." } }
+        let b=walk_slot(w,link.to) ?? { fail CrowdError { why:"Choose a loaded destination deck." } }
+        if a==b || link.id==0 || link.board.to_u64()>=w.floors[a].stop_count ||
+           link.landing.to_u64()>=w.floors[b].stop_count || link.goal.to_u64()>=w.floors[b].stop_count ||
+           link.ticks==0 || link.ticks>72000 {
+            fail CrowdError { why:"Use a positive link ID, two different decks, valid stops and 1–72000 travel ticks." }
+        }
+        if transit_link(t,link.from,link.board) is .Some(_) {
+            fail CrowdError { why:"Use one outgoing link per boarding stop." }
+        }
+        let k=t.count
+        while k>0 && t.links[k-1].id>link.id { t.links[k]=t.links[k-1]; k-=1 }
+        if k>0 && t.links[k-1].id==link.id { fail CrowdError { why:"Use unique link IDs." } }
+        t.links[k]=link
+        t.count+=1
+    }
+    for i in 0u64..t.count {
+        let l=t.links[i]
+        stamp=crowd_mix(stamp,[l.id,l.from,l.board,l.to,l.landing,l.goal,l.ticks])
+    }
+    t.layout=stamp
+    move t
+}
+
+pub fn transit_tick(t:WalkTransit) -> u32 { t.world.tick }
+pub fn transit_population(t:WalkTransit) -> u64 { t.population }
+pub fn transit_people(t:WalkTransit,deck:u32) -> u64 { walkways_people(t.world,deck) }
+pub fn transit_report(t:WalkTransit,deck:u32) -> Option<CrowdReport> { walkways_report(t.world,deck) }
+
+pub fn transit_at(t:WalkTransit,deck:u32,index:u64) -> Option<WalkAgent> {
+    walkways_agent(t.world,deck,index)
+}
+
+pub fn transit_find(t:WalkTransit,actor:u32) -> Option<WalkAgent> {
+    for i in 0u64..t.world.count {
+        if walkways_find(t.world,t.world.decks[i].id,actor) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+pub fn transit_owner(t:WalkTransit,actor:u32) -> Option<WalkOwner> {
+    if actor==0 { return .None }
+    for i in 0u64..t.count {
+        if t.rides[i].actor==actor { return .Some(WalkOwner { link:t.links[i].id }) }
+    }
+    let a=transit_find(t,actor) ?? return .None
+    .Some(WalkOwner { deck:a.ground.deck })
+}
+
+/// Only pedestrians currently on a deck can be picked.
+pub fn transit_pick(t:WalkTransit,ray:WalkRay) -> WalkPicks fails { CrowdError } {
+    walkways_pick(t.world,ray)?
+}
+
+priv fn transit_blocker(f:Crowd,p:CrowdPoint) -> u32 {
+    for i in 0u64..f.count {
+        let gap=crowd_delta(f.agents[i].position,p)
+        if crowd_len(gap)<2.0*f.space.radius { return f.agents[i].id }
+    }
+    0
+}
+
+pub fn transit_ride(t:WalkTransit,link:u32) -> Option<WalkRide> {
+    for i in 0u64..t.count {
+        let l=t.links[i]
+        if l.id!=link { continue }
+        let a=walk_slot(t.world,l.from) ?? return .None
+        let b=walk_slot(t.world,l.to) ?? return .None
+        let p=t.world.floors[a].stops[l.board.to_u64()]
+        let q=t.world.floors[b].stops[l.landing.to_u64()]
+        let r=t.rides[i]
+        let from=if r.actor==0 { p } else { r.boarded }
+        let due=if r.actor==0 { 0u32 } else { r.departed+l.ticks }
+        return .Some(WalkRide { link:l,actor:r.actor,departed:r.departed,due,
+            source:walk_sample(t.world.decks[a],p.x.to_f64(),p.z.to_f64()).position,
+            boarded:walk_sample(t.world.decks[a],from.x.to_f64(),from.z.to_f64()).position,
+            destination:walk_sample(t.world.decks[b],q.x.to_f64(),q.z.to_f64()).position,
+            held:due!=0 && t.world.tick>=due,full:t.world.floors[b].count==CROWD_LIMIT,
+            blocker:transit_blocker(t.world.floors[b],q) })
+    }
+    .None
+}
+
+// Boarding is decided before the next steering pass. Clear a terminal
+// passenger once, in ID order, and leave the other queue members in place.
+priv fn transit_board(mut f:Crowd,l:WalkLink,tick:u32) -> WalkCab {
+    let stop=f.stops[l.board.to_u64()]
+    for i in 0u64..f.count {
+        let a=f.agents[i]
+        if a.goal!=l.board || a.next!=l.board || a.arrivals!=1 ||
+           crowd_len(crowd_delta(a.position,stop))>f.space.radius+0.26 ||
+           !crowd_clear(f,a.position,0) || !crowd_visible(f,a.position,stop) { continue }
+        for j in i+1..f.count { f.agents[j-1]=f.agents[j] }
+        f.count-=1
+        f.agents[f.count]=CrowdAgent {}
+        return WalkCab { actor:a.id,departed:tick,speed:a.speed,boarded:a.position }
+    }
+    WalkCab {}
+}
+
+priv fn transit_land(mut f:Crowd,l:WalkLink,r:WalkCab) -> bool {
+    let p=f.stops[l.landing.to_u64()]
+    if f.count>=CROWD_LIMIT || transit_blocker(f,p)!=0 { return false }
+    let k=f.count
+    while k>0 && f.agents[k-1].id>r.actor { f.agents[k]=f.agents[k-1]; k-=1 }
+    f.agents[k]=CrowdAgent { id:r.actor,position:p,speed:r.speed,goal:l.goal,next:l.goal }
+    f.count+=1
+    true
+}
+
+/// At a tick boundary try arrivals in ascending link ID order, then new
+/// departures, then steer the resulting populations. All requests are
+/// validated before the first membership change.
+pub fn transit_step(mut t:WalkTransit,open:[u32]) fails { CrowdError } {
+    let requested=walk_requests(t.world,open)?
+    let next=t.world.tick+1
+    for i in 0u64..t.count {
+        let r=t.rides[i]
+        let l=t.links[i]
+        if r.actor==0 || next<r.departed+l.ticks { continue }
+        let b=walk_slot(t.world,l.to) ?? continue
+        if transit_land(mut t.world.floors[b],l,r) { t.rides[i]=WalkCab {} }
+    }
+    for i in 0u64..t.count {
+        if t.rides[i].actor!=0 { continue }
+        let l=t.links[i]
+        let a=walk_slot(t.world,l.from) ?? continue
+        t.rides[i]=transit_board(mut t.world.floors[a],l,next)
+    }
+    walk_advance(mut t.world,requested)?
+}

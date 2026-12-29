@@ -1,0 +1,218 @@
+namespace play
+
+// Reader for scene v6. It accepts the exact format in PLAY.md and nothing
+// else. Meaning (links, players, winning) is check's job.
+priv const SCENE_BYTES:u64 = 65536
+
+pub fn parse(text:str) -> Option<Doc> {
+    let why=""
+    read_scene(text,mut why)
+}
+
+/// Why parse refused a scene, with its line number. Empty when it is valid.
+pub fn parse_error(text:str) -> str {
+    let why=""
+    let _=read_scene(text,mut why)
+    why
+}
+
+priv fn refuse(mut why:str,line:u64,message:str) -> Option<Doc> {
+    why="Line ${line+1}: $message"
+    .None
+}
+
+// One row of whole numbers, separated by single spaces.
+priv fn numbers(row:str) -> Option<Vec<i32>> {
+    let out:Vec<i32> = []
+    for part in row.split(" ") {
+        let n=std.num.parse_i64(part) ?? return .None
+        if n< -2147483648 || n>2147483647 { return .None }
+        out.push(n.to_i32())
+    }
+    .Some(move out)
+}
+
+priv fn within(n:i32,low:i32,high:i32) -> bool { n>=low && n<=high }
+
+// Same vocabulary as engine.decode_node_token. This package has no
+// dependencies, so the rule is repeated here and compared in a test.
+priv fn valid_name(token:str,path:bool) -> bool {
+    if token=="-" { return true }
+    if token.is_empty() || token.len()>if path { 39u64 } else { 24u64 } { return false }
+    let start=true
+    let space=false
+    let depth=1i32
+    for i in 0u64..token.len() {
+        let c=token.byte(i)
+        if path && c==47 {
+            if start || space || depth==3 { return false }
+            depth+=1
+            start=true
+            continue
+        }
+        let alnum=(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)
+        if !alnum && (start || (c!=126 && c!=45 && c!=95)) { return false }
+        start=false
+        space=c==126
+    }
+    !start && !space
+}
+
+/// Printable ASCII without `~`, which stands for a space in the file.
+pub fn valid_text(text:str,index:u64) -> bool {
+    if text.len()>text_limit(index) { return false }
+    for i in 0u64..text.len() {
+        let c=text.byte(i)
+        if c<32 || c>125 { return false }
+    }
+    true
+}
+
+priv fn read_scene(text:str,mut why:str) -> Option<Doc> {
+    if text.len()>SCENE_BYTES {
+        why="The scene is larger than 65536 bytes."
+        return .None
+    }
+    let rows=text.trim().lines()
+    if rows.len()==0 || rows[0]!="PARALLAX 6" { return refuse(mut why,0,"expected PARALLAX 6.") }
+    if rows.len()<4 { return refuse(mut why,rows.len(),"the scene is cut short.") }
+
+    let look=numbers(rows[1]) ?? return refuse(mut why,1,"expected whole numbers.")
+    if look.len()!=52 { return refuse(mut why,1,"expected exposure, sun, cover, next ID and 24 material pairs.") }
+    if !within(look[0],-20,20) || !within(look[1],0,10) || !within(look[2],0,10) || look[3]<1 {
+        return refuse(mut why,1,"exposure, sun, cover or next ID is out of range.")
+    }
+    for i in 4u64..52 {
+        if !within(look[i],-1,10) { return refuse(mut why,1,"a material value is outside -1..10.") }
+    }
+
+    let counts=numbers(rows[2]) ?? return refuse(mut why,2,"expected whole numbers.")
+    // Earlier files have four counts, or five with lights. Non-sequential
+    // rule IDs extend that row with a high water mark and the ID of each row.
+    let lit=if counts.len()>=5 { counts[4] } else { 0i32 }
+    if counts.len()<4 || !within(counts[0],0,128) || !within(lit,0,counts[0]) || (counts.len()==5 && lit==0) || !within(counts[1],0,counts[0]) ||
+        !within(counts[2],0,MAX_RULES.to_i32()) || !within(counts[3],0,MAX_TEXTS.to_i32()) {
+        return refuse(mut why,2,"expected counts of placements (0..128), components, rules (0..64), texts (0..$MAX_TEXTS) and lights, if any.")
+    }
+    let total=(counts[0]+counts[1]+counts[2]+counts[3]+lit).to_u64()+4
+    if rows.len()!=total { return refuse(mut why,2,"the counts promise $total lines but the scene has ${rows.len()}.") }
+
+    let doc=Doc { texts:Vec.filled(MAX_TEXTS,""),next_rule_id:counts[2]+1 }
+    if counts.len()>5 {
+        if counts.len()!=6+counts[2].to_u64() || counts[5]<doc.next_rule_id {
+            return refuse(mut why,2,"expected the next rule ID and one ID per rule.")
+        }
+        doc.next_rule_id=counts[5]
+        let used:Set<i32> = []
+        let sequential=doc.next_rule_id==counts[2]+1
+        for i in 0u64..counts[2].to_u64() {
+            let id=counts[6+i]
+            if !within(id,1,doc.next_rule_id-1) || used.contains(id) {
+                return refuse(mut why,2,"rule ID $id must be unique, positive and below the next rule ID.")
+            }
+            used.insert(id)
+            if id!=i.to_i32()+1 { sequential=false }
+            doc.rule_ids.push(id)
+        }
+        if sequential { return refuse(mut why,2,"omit redundant sequential rule IDs.") }
+    } else {
+        for i in 0i32..counts[2] { doc.rule_ids.push(i+1) }
+    }
+    let settings=numbers(rows[3]) ?? return refuse(mut why,3,"expected whole numbers.")
+    if settings.len()!=SETTINGS { return refuse(mut why,3,"expected 48 settings.") }
+    for i in 0u64..SETTINGS {
+        if !within(settings[i],SETTING_LOW[i],SETTING_HIGH[i]) { return refuse(mut why,3,setting_range(i,settings[i])) }
+        doc.settings[i]=settings[i]
+    }
+
+    let at=4u64
+    let ids:Set<i32> = []
+    for _ in 0i32..counts[0] {
+        let parts=rows[at].split(" ")
+        if parts.len()!=8 || !valid_name(parts[6],false) || !valid_name(parts[7],true) {
+            return refuse(mut why,at,"expected x z height yaw slot id name group.")
+        }
+        let n=numbers(std.text.join(parts.slice(0,6)," ")) ?? return refuse(mut why,at,"expected whole numbers.")
+        if !within(n[0],-1850,1850) || !within(n[1],-1850,1850) || !within(n[2],1,100) || !within(n[3],0,359) ||
+            !within(n[4],0,23) || !within(n[5],1,look[3]-1) {
+            return refuse(mut why,at,"a placement value is out of range.")
+        }
+        if ids.contains(n[5]) { return refuse(mut why,at,"placement ID ${n[5]} is used twice.") }
+        ids.insert(n[5])
+        doc.items.push(Item { x:n[0],z:n[1],height:n[2],yaw:n[3],slot:n[4],id:n[5] })
+        at+=1
+    }
+
+    let last=0i32
+    for _ in 0i32..counts[1] {
+        let n=numbers(rows[at]) ?? return refuse(mut why,at,"expected whole numbers.")
+        if n.len()!=COLUMNS { return refuse(mut why,at,"expected 15 component columns.") }
+        let row=[0i32;15]
+        for i in 0u64..COLUMNS {
+            if !within(n[i],COLUMN_LOW[i],COLUMN_HIGH[i]) { return refuse(mut why,at,column_range(i,n[i])) }
+            row[i]=n[i]
+        }
+        if row[0]<=last { return refuse(mut why,at,"components must be in ascending ID order without repeats.") }
+        if !ids.contains(row[0]) { return refuse(mut why,at,"component ${row[0]} has no placement.") }
+        last=row[0]
+        doc.components.push(row)
+        at+=1
+    }
+
+    for _ in 0i32..counts[2] {
+        let n=numbers(rows[at]) ?? return refuse(mut why,at,"expected whole numbers.")
+        if n.len()!=RULE_COLUMNS { return refuse(mut why,at,"expected 7 rule columns.") }
+        let row=[0i32;7]
+        for i in 0u64..RULE_COLUMNS {
+            if !within(n[i],RULE_LOW[i],RULE_HIGH[i]) { return refuse(mut why,at,rule_range(i,n[i])) }
+            row[i]=n[i]
+        }
+        doc.rules.push(row)
+        at+=1
+    }
+
+    let next=0u64
+    for _ in 0i32..counts[3] {
+        let parts=rows[at].split(" ")
+        if parts.len()!=2 || parts[1].is_empty() { return refuse(mut why,at,"expected a text index and one token.") }
+        let index=std.num.parse_u64(parts[0]) ?? return refuse(mut why,at,"expected a text index.")
+        if index<next || index>=MAX_TEXTS { return refuse(mut why,at,"text indexes must be 0..${MAX_TEXTS-1}, in ascending order.") }
+        let value=parts[1].replace("~"," ")
+        if !valid_text(value,index) {
+            return refuse(mut why,at,"text $index must be printable ASCII, at most ${text_limit(index)} characters.")
+        }
+        doc.texts[index]=move value
+        next=index+1
+        at+=1
+    }
+
+    last=0
+    for _ in 0i32..lit {
+        let n=numbers(rows[at]) ?? return refuse(mut why,at,"expected whole numbers.")
+        if n.len()!=LAMP_COLUMNS { return refuse(mut why,at,"expected 11 light columns.") }
+        let row=[0i32;11]
+        for i in 0u64..LAMP_COLUMNS {
+            if !within(n[i],LAMP_LOW[i],LAMP_HIGH[i]) { return refuse(mut why,at,"light ${LAMP_NAMES[i]} is ${n[i]}. Use ${LAMP_LOW[i]}..${LAMP_HIGH[i]}.") }
+            row[i]=n[i]
+        }
+        if row[0]<=last { return refuse(mut why,at,"lights must be in ascending ID order without repeats.") }
+        if !ids.contains(row[0]) { return refuse(mut why,at,"light ${row[0]} has no placement.") }
+        last=row[0]
+        doc.lamps.push(row)
+        at+=1
+    }
+    .Some(move doc)
+}
+
+priv fn setting_range(i:u64,n:i32) -> str {
+    if i>=RESERVED { return "setting $i is reserved and must be 0." }
+    "${SETTING_NAMES[i]} is $n. Use ${SETTING_LOW[i]}..${SETTING_HIGH[i]}."
+}
+
+priv fn column_range(i:u64,n:i32) -> str {
+    "${COLUMN_NAMES[i]} is $n. Use ${COLUMN_LOW[i]}..${COLUMN_HIGH[i]}."
+}
+
+priv fn rule_range(i:u64,n:i32) -> str {
+    "rule ${RULE_NAMES[i]} is $n. Use ${RULE_LOW[i]}..${RULE_HIGH[i]}."
+}

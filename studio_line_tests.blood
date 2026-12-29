@@ -1,0 +1,61 @@
+namespace parallax
+
+test "Inspector line fits the C adapter and holds both ends of long tips" {
+    assert std.mem.size_of<FieldLine>()==224
+    let f=FieldLine {}
+    line_begin(mut f,56,b"")
+    let long=[87u8;210]
+    line_edit(mut f,LINE_TYPE,0,0,long)
+    assert f.length==56 && f.cursor==56 && f.text[55]==87 && f.text[56]==0
+    let w=[10.0f32;200]
+    assert line_window(mut f,w,215.0)==56 && f.first==35
+    line_edit(mut f,LINE_HOME,0,0,b"")
+    assert line_window(mut f,w,215.0)==21 && f.first==0
+    line_edit(mut f,LINE_END,0,1,b"")
+    assert line_window(mut f,w,215.0)==56 && f.first==35 && f.anchor==0
+    line_edit(mut f,LINE_TYPE,0,0,b"~\n")
+    assert f.cursor==56 && f.anchor==0 && f.text[55]==87
+    line_edit(mut f,LINE_TYPE,0,0,b"Now")
+    assert line_window(mut f,w,215.0)==3 && f.first==0 && f.text[3]==0
+    line_begin(mut f,999,long)
+    assert f.length==200 && f.text[200]==0
+    assert line_window(mut f,[1.0f32;1],215.0)==-1
+}
+
+test "Inspector line replaces in either direction and skips words" {
+    let f=FieldLine {}
+    line_begin(mut f,12,b"One two four")
+    line_edit(mut f,LINE_END,0,0,b"")
+    line_edit(mut f,LINE_LEFT,1,0,b"")
+    line_edit(mut f,LINE_LEFT,1,1,b"")
+    assert f.cursor==4 && f.anchor==8
+    line_edit(mut f,LINE_TYPE,0,0,b"XX~X 234")
+    assert f.length==12 && f.cursor==8 && f.text[7]==32 && f.text[8]==102
+    line_edit(mut f,LINE_BACK,1,0,b"")
+    assert f.length==8 && f.text[4]==102 && f.cursor==4 && f.anchor==4
+    line_edit(mut f,LINE_RIGHT,0,1,b"")
+    line_edit(mut f,LINE_DELETE,0,0,b"")
+    assert f.length==7 && f.text[4]==111
+    line_edit(mut f,LINE_TYPE,0,0,b"F")
+    assert f.length==8 && f.text[4]==70 && f.text[5]==111
+    line_edit(mut f,LINE_ALL,1,0,b"")
+    line_edit(mut f,LINE_BACK,0,0,b"")
+    assert f.length==0 && f.text[0]==0 && f.cursor==0
+}
+
+test "Inspector line measures proportional glyphs and locates a click after scrolling" {
+    let f=FieldLine {}
+    line_begin(mut f,10,b"WWWii")
+    let w=[10.0f32,10.0,10.0,3.0,3.0]
+    assert line_window(mut f,w,17.0)==5 && f.first==2
+    line_at(mut f,w,4.0,0)
+    assert f.cursor==2 && f.anchor==2
+    line_at(mut f,w,12.0,1)
+    assert f.cursor==4 && f.anchor==2
+    line_edit(mut f,LINE_LEFT,0,0,b"")
+    assert f.cursor==2 && f.anchor==2
+    assert line_window(mut f,w,40.0)==5 && f.first==0
+    line_edit(mut f,LINE_HOME,0,0,b"")
+    line_edit(mut f,LINE_DELETE,0,0,b"")
+    assert f.length==4 && f.cursor==0 && f.text[2]==105 && f.text[4]==0
+}

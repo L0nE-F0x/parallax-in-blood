@@ -1,0 +1,31 @@
+namespace squares
+
+// Where a game meets its large world. regions/ knows what stands in a square,
+// play/ knows what a body bumps into. The desktop, the browser and bin/play
+// all go through here, so the same game runs the same on each of them.
+
+/// The land of a world, with every square announced and none here yet. A
+/// square has the number of its row in the index.
+pub fn land_of(w:regions.World) -> play.Land {
+    let land=play.Land {}
+    for i in 0u64..w.regions.to_u64() {
+        let r=w.rows[i]
+        let x=r.rx.to_f64()*play.SQUARE
+        let z=r.rz.to_f64()*play.SQUARE
+        let _=land.announce(r.rx,r.rz,x+r.min_x.to_f64(),z+r.min_z.to_f64(),x+r.max_x.to_f64(),z+r.max_z.to_f64())
+    }
+    land
+}
+
+/// Everything solid among the things of one square, for Land.put.
+pub fn blocks_of(w:regions.World,items:[regions.Item]) -> Vec<play.Block> {
+    let out:Vec<play.Block> = []
+    for p in items {
+        for k in 0u64..regions.bodies(w,p) {
+            let b=regions.body(w,p,k)
+            out.push(play.Block { x:b.x,y:b.low,z:b.z,half_x:b.half_x,half_z:b.half_z,reach:regions.reach_of(b),
+                                  tall:b.top-b.low,sin:b.sin,cos:b.cos,id:p.id.to_u32(),round:b.round==1 })
+        }
+    }
+    out
+}

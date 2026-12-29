@@ -1,0 +1,25 @@
+namespace parallax
+
+test "region workers ignore stale tickets even after returning to the same district" {
+    let jobs=RegionJobs { tickets:Vec.filled(8,0u32) }
+    jobs.pending.push(3)
+    assert region_job_start(mut jobs,2,100)==.Some(3)
+    region_job_cancel(mut jobs,3)
+    jobs.pending.push(5)
+    assert region_job_start(mut jobs,2,101)==.Some(5)
+    region_job_cancel(mut jobs,5)
+    // Neither worker has answered. Reversals can only queue small indices.
+    for _ in 0u64..20 {
+        jobs.pending.push(3)
+        assert region_job_start(mut jobs,2,102)==.None
+        region_job_cancel(mut jobs,3)
+        assert jobs.pending.is_empty() && jobs.active.len()==2
+    }
+    jobs.pending.push(3)
+    assert !region_job_accept(mut jobs,5,101)
+    assert region_job_start(mut jobs,2,102)==.Some(3)
+    assert !region_job_accept(mut jobs,3,100)
+    assert !region_job_accept(mut jobs,85,1)
+    assert jobs.active.len()==1 && region_job_accept(mut jobs,3,102)
+    assert !region_job_accept(mut jobs,3,102) && jobs.active.is_empty()
+}

@@ -1,0 +1,522 @@
+namespace parallax
+
+priv fn labels(t:Sheet) -> Vec<str> { [part.clone() for part in t.text.split("\n")] }
+
+// Every row must be complete, name real controls and stay under the limits
+// of graphics/studio_sheet.h.
+priv fn sound_rows(t:Sheet) -> bool {
+    if t.rows.len()%6!=0 || t.rows.len()/6>400 || t.text.len()>=40000 || labels(t).len()!=t.rows.len()/3+1 { return false }
+    for r in 0u64..t.rows.len()/6 {
+        let kind=t.rows[r*6]
+        if kind<ROW_HEAD || kind>ROW_CARD { return false }
+        for k in 1u64..5u64 {
+            // Columns, limits and states share these places with codes.
+            let code=t.rows[r*6+k]
+            if code>=SHEET_KEY && (code-SHEET_KEY).to_u64()>=t.acts.len() { return false }
+        }
+    }
+    true
+}
+
+// Press the control with this name, as a click would.
+priv fn press_row(mut t:Sheet,mut j:Journey,name:str,part:u64,typed:str) -> bool {
+    sheet_build(mut t,j)
+    let names=labels(t)
+    for r in 0u64..t.rows.len()/6 {
+        if names[r*2]!=name && names[r*2+1]!=name { continue }
+        let code=t.rows[r*6+part]
+        if code<SHEET_KEY { continue }
+        let a=t.acts[(code-SHEET_KEY).to_u64()]
+        return sheet_do(mut t,mut j,a,typed).is_empty()
+    }
+    false
+}
+
+test "every setting has one place in the Game tab and every role and motion explains itself" {
+    let seen:Vec<i32> = Vec.filled(play.RESERVED,0i32)
+    for section in 0i32..SECTIONS.len().to_i32() {
+        for i in section_fields(section) { seen[i.to_u64()]+=1 }
+    }
+    for i in 0u64..play.RESERVED { assert seen[i]==1; assert !setting_label(i.to_i32()).is_empty() }
+    let told:Set<str> = []
+    for role in 0i32..play.ROLES.len().to_i32() { told.insert(role_help(role)) }
+    assert told.len()==play.ROLES.len()
+    let moves:Set<str> = []
+    for motion in 0i32..play.MOTIONS.len().to_i32() { moves.insert(motion_help(motion)) }
+    assert moves.len()==play.MOTIONS.len()
+}
+
+test "each role, motion, section and open picker builds rows the host accepts" {
+    let j=game_fixture()
+    let t=Sheet { tab:1 }
+    sheet_build(mut t,j)
+    assert sound_rows(t)
+    for role in 0i32..play.ROLES.len().to_i32() {
+        assert game_component(mut j,1,role)
+        for motion in 0i32..play.MOTIONS.len().to_i32() {
+            assert game_component(mut j,2,motion)
+            t.more=motion%2==1
+            sheet_build(mut t,j)
+            assert sound_rows(t)
+        }
+    }
+    for k in 1i32..15i32 {
+        t.open=field_key(Field { index:k })
+        sheet_build(mut t,j)
+        assert sound_rows(t)
+    }
+    // Exercise a full rule list while leaving room for Say in every event.
+    // Unreferenced authored messages are deliberately never overwritten.
+    for _ in 0u64..play.MAX_RULES { assert game_rule_begin(mut j,6) }
+    assert !game_rule_add(mut j)
+    for section in 0i32..SECTIONS.len().to_i32() {
+        sheet_open(mut t,2,section)
+        sheet_build(mut t,j)
+        assert sound_rows(t)
+        for i in section_fields(section) {
+            t.open=field_key(Field { group:OF_SETTING,index:i })
+            sheet_build(mut t,j)
+            assert sound_rows(t)
+        }
+    }
+    sheet_open(mut t,2,S_RULES)
+    for event in 1i32..play.EVENTS.len().to_i32() {
+        for action in 1i32..play.ACTIONS.len().to_i32() {
+            assert game_rule(mut j,5,0,event)
+            if action==play.REMOVE_SCENERY {
+                let id=rule_id(j.editor.scene.game,5)
+                assert bind_scenery(mut j,5,SceneryChoice { rule:id,square:2080,id:91,hash:[1u8;32] })
+            } else { assert game_rule(mut j,5,3,action) }
+            t.rule=5
+            t.open=field_key(Field { group:OF_RULE,index:4,row:5 })
+            sheet_build(mut t,j)
+            assert sound_rows(t)
+        }
+    }
+}
+
+test "a rule sets a number of the player in its own units and limits" {
+    let j=game_fixture()
+    let t=Sheet { tab:2 }
+    assert game_rule_add(mut j) && game_rule(mut j,0,3,play.FIRST_SET+5)
+    let to=Field { group:OF_RULE,index:5,row:0 }
+    let words=rule_words(j,j.editor.scene.game.rules[0])
+    assert words.ends_with("set the player's jump height to 2.5 m.")
+    assert limits(j,to)==(0,200) && field_unit(j,to)=="0.1 m" && stepped(j,to,1)==30 && zero_word(j,to)=="Off"
+    assert game_rule(mut j,0,5,200) && !game_rule(mut j,0,5,201) && stepped(j,to,1)==200
+    assert game_rule(mut j,0,3,play.FIRST_SET+7) && !game_rule(mut j,0,5,5)
+    assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("let the player attack by melee.")
+    sheet_open(mut t,2,S_RULES)
+    t.rule=0
+    assert press_row(mut t,mut j,"To",1,"") && press_row(mut t,mut j,"Stomp",1,"") && field_value(j,to)==play.BY_STOMP
+    // Every new action starts with a number that the game accepts.
+    for action in 1i32..play.ACTIONS.len().to_i32() {
+        if action==play.REMOVE_SCENERY {
+            assert !game_rule(mut j,0,3,action)
+            let id=rule_id(j.editor.scene.game,0)
+            assert bind_scenery(mut j,0,SceneryChoice { rule:id,square:2080,id:91,hash:[1u8;32] })
+        } else { assert game_rule(mut j,0,3,action) }
+        let (low,high)=limits(j,to)
+        assert field_value(j,to)>=low && field_value(j,to)<=high
+    }
+}
+
+test "a rule about a phase keeps its number when an object with that ID goes" {
+    let j=game_fixture()
+    let t=Sheet { tab:2 }
+    let id=j.editor.scene.items[1].id
+    assert game_rule_add(mut j) && game_rule(mut j,0,0,play.ON_PHASE) && game_rule(mut j,0,1,id) && game_rule(mut j,0,2,25)
+    assert rule_words(j,j.editor.scene.game.rules[0]).starts_with("2.5 s after phase $id began, ")
+    assert !game_rule(mut j,0,1,10000) && game_rule(mut j,0,1,9999) && game_rule(mut j,0,1,id)
+    let which=Field { group:OF_RULE,index:1,row:0 }
+    assert stepped(j,which,1)==id+1 && zero_word(j,which)=="Any"
+    sheet_open(mut t,2,S_RULES)
+    t.rule=0
+    sheet_build(mut t,j)
+    assert sound_rows(t) && t.text.contains("Seconds after it began")
+    let g=j.editor.scene.game.clone()
+    game_forget(mut g,id)
+    assert g.rules[0][1]==id
+}
+
+test "numbers show units, read back and step to round values" {
+    assert with_unit(15,"0.1 m")=="1.5 m" && with_unit(120,"ticks")=="1 s" && with_unit(-5,"0.1 m")=="-0.5 m"
+    assert with_unit(90,"degrees")=="90°" && with_unit(100,"percent")=="100%" && with_unit(3,"")=="3"
+    assert decimal(1199,120)=="9.99" && decimal(5,100)=="0.05" && decimal(119999,120)=="999.99"
+    assert raw_number("1.5","0.1 m")==.Some(15) && raw_number(" 2 ","ticks")==.Some(240) && raw_number("-0.5","0.1 m")==.Some(-5)
+    for bad in ["","abc","1e99","nan","--1"] { assert raw_number(bad,"0.1 m") is .None }
+    assert colour_of("#F2C14E")==.Some(0xf2c14e) && colour_of("f2c14e")==.Some(0xf2c14e)
+    for bad in ["","#12345","#1234567","#12345g"] { assert colour_of(bad) is .None }
+    assert hex_colour(0xf2c14e)=="#F2C14E" && hex_colour(1)=="#000001"
+    // Typing back what is shown keeps every value of every setting.
+    for i in 0u64..play.RESERVED {
+        if play.SETTING_KINDS[i]!="int" { continue }
+        for v in [play.SETTING_LOW[i],play.SETTING_DEFAULT[i],play.SETTING_HIGH[i]] {
+            let (scale,_)=unit_scale(play.SETTING_UNITS[i])
+            let .Some(back)=raw_number(decimal(v,scale),play.SETTING_UNITS[i]) else { assert false; return }
+            assert (back-v).abs()<=1
+        }
+    }
+    let j=game_fixture()
+    assert game_component(mut j,1,1) && game_component(mut j,12,103)
+    let size=Field { index:12 }
+    assert stepped(j,size,1)==110 && stepped(j,size,-1)==100
+    let radius=Field { index:4 }
+    assert zero_word(j,radius)=="Auto" && stepped(j,radius,1)==5 && stepped(j,radius,-1)==0
+}
+
+test "a person can build a small game from the sheet, and each press is one undo step" {
+    let j=game_fixture()
+    let t=Sheet { tab:1 }
+    assert project_select(mut j,0) && press_row(mut t,mut j,"Player",1,"") && j.editor.undo.len()==1
+    assert project_select(mut j,1) && press_row(mut t,mut j,"Door",1,"")
+    assert project_select(mut j,2) && press_row(mut t,mut j,"Key",1,"")
+    // Only the door is offered. The player is not something a key opens.
+    assert press_row(mut t,mut j,"Opens",1,"")
+    let door=j.editor.scene.items[1].id
+    let me=j.editor.scene.items[0].id
+    let link=Field { index:3 }
+    assert fits(j,link,door) && !fits(j,link,me) && !fits(j,link,selected_id(j))
+    assert press_row(mut t,mut j,"Click it in the scene",1,"") && t.picking
+    let steps=j.editor.undo.len()
+    assert !sheet_take(mut t,mut j,me).is_empty() && !t.picking && field_value(j,link)==0 && j.editor.undo.len()==steps
+    assert press_row(mut t,mut j,"Click it in the scene",1,"")
+    assert sheet_take(mut t,mut j,door).is_empty() && field_value(j,link)==door && j.editor.undo.len()==steps+1
+    assert selected_id(j)==j.editor.scene.items[2].id
+    // Typed numbers outside the range are refused in words.
+    assert press_row(mut t,mut j,"Size",4,"150") && field_value(j,Field { index:12 })==150
+    assert !press_row(mut t,mut j,"Size",4,"9000") && !press_row(mut t,mut j,"Size",4,"big") && field_value(j,Field { index:12 })==150
+    sheet_open(mut t,2,S_WORDS)
+    assert press_row(mut t,mut j,"Title",1,"Moon Garden") && text_at(j.editor.scene.game,0)=="Moon Garden"
+    assert !press_row(mut t,mut j,"Title",1,"tilde ~") && command(mut j,'z') && text_at(j.editor.scene.game,0).is_empty()
+}
+
+priv fn rule_in(message:str) -> i32 { issue_rule(play.Issue { code:"x",id:0,message:message.clone() }) }
+
+test "a spawner's choice becomes its template in one undo step, and only sensible objects are offered" {
+    let j=game_fixture()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert project_select(mut j,1) && game_component(mut j,1,play.ENEMY)
+    let enemy=selected_id(j)
+    assert project_select(mut j,2) && game_component(mut j,1,play.SPAWNER)
+    let link=Field { index:3 }
+    assert fits(j,link,enemy) && !fits(j,link,j.editor.scene.items[0].id)
+    let steps=j.editor.undo.len()
+    assert field_set(mut j,link,enemy) && j.editor.undo.len()==steps+1
+    let .Some(at)=component_of(j.editor.scene.game,enemy) else { assert false; return }
+    assert play.has(j.editor.scene.game.components[at][11],play.TEMPLATE)
+    for i in play.check(game_doc(j.editor.scene)) { assert i.code!="no_template" && i.code!="wrong_link" }
+    assert command(mut j,'z') && !play.has(j.editor.scene.game.components[at][11],play.TEMPLATE) && field_value(j,link)==0
+}
+
+// Whatever the picker offers must pass the checker.
+test "every object a rule offers is one the checker accepts" {
+    let j=game_fixture()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert project_select(mut j,1) && game_rule_add(mut j)
+    let id=selected_id(j)
+    for role in 0i32..play.ROLES.len().to_i32() {
+        if role==play.PLAYER { continue }
+        assert game_component(mut j,1,role) && game_component(mut j,11,0)
+        for event in [2i32,3,4,5,6,8] {
+            assert game_rule(mut j,0,3,9) && game_rule(mut j,0,0,event)
+            if !fits(j,Field { group:OF_RULE,index:1,row:0 },id) { continue }
+            assert game_rule(mut j,0,1,id)
+            for i in play.check(game_doc(j.editor.scene)) { assert i.code!="rule_target" }
+        }
+        assert game_rule(mut j,0,0,1)
+        for action in [1i32,2,3,4,11,12,13,play.PARTICLE_BURST] {
+            assert game_rule(mut j,0,3,action)
+            if !fits(j,Field { group:OF_RULE,index:4,row:0 },id) { continue }
+            assert game_rule(mut j,0,4,id)
+            for i in play.check(game_doc(j.editor.scene)) { assert i.code!="rule_target" }
+        }
+    }
+}
+
+test "a message about a rule opens that rule and one about an object selects it" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:S_CHECK }
+    assert rule_in("Rule 3 waits for collected on 9.")==3 && rule_in("In rule 12, value must be 0..9.")==12
+    assert rule_in("Rule x")== -1 && rule_in("Rule 64 is too far")== -1 && rule_in("9 is a turret")== -1 && rule_in("Rule 3")== -1
+    assert game_component(mut j,1,play.PLAYER) && game_rule_add(mut j) && game_rule(mut j,0,3,1)
+    sheet_build(mut t,j)
+    let found:Option<play.Issue> = .None
+    for i in t.issues { if issue_rule(i)==0 { found=.Some(i.clone()) } }
+    let .Some(issue)=found else { assert false; return }
+    assert press_row(mut t,mut j,issue_words(j,issue).0,1,"") && t.section==S_RULES && t.rule==0
+    // The checker names the next problem once this one is gone.
+    assert game_rule_remove(mut j,0) && project_select(mut j,1) && game_component(mut j,1,play.KEY)
+    sheet_open(mut t,2,S_CHECK)
+    sheet_build(mut t,j)
+    let id=selected_id(j)
+    let about:Option<play.Issue> = .None
+    for i in t.issues { if i.id==id { about=.Some(i.clone()) } }
+    let .Some(key)=about else { assert false; return }
+    assert project_select(mut j,0) && press_row(mut t,mut j,issue_words(j,key).0,1,"") && selected_id(j)==id && t.tab==1
+}
+
+test "a grid project becomes a game without touching the scene, and other projects are refused" {
+    provide { std.sys.Host } {
+        let root="bin/make-game-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let plain=GAME_PROJECT.replace(",\"play\":\"game\"","").replace("\"world\"","\"note\":[1, 2.50],\"world\"")
+        let scene="PARALLAX 4\n0 3 8 4 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1\n0 0 2 0 0 1\n4 0 1 0 1 2\n8 0 1 0 1 3\n"
+        std.sys.write_text("$root/parallax.json",plain)?
+        std.sys.write_text("$root/scene.pxs",scene)?
+        let .Some(p)=parse_project(plain) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        p.original=scene.clone()
+        p.manifest=plain.clone()
+        // Someone else changed the scene since it was opened.
+        std.sys.write_text("$root/scene.pxs",scene.replace("8 0 1","9 0 1"))?
+        assert !project_make_game(mut p) && std.sys.Fs.read_text("$root/parallax.json")?==plain
+        std.sys.write_text("$root/scene.pxs",scene)?
+        assert project_current(p)
+        assert project_make_game(mut p)
+        let made=std.sys.Fs.read_text("$root/parallax.json")?
+        assert made==p.manifest
+        assert made.contains("\"play\": \"game\"")
+        assert made.contains("\"note\": [1, 2.50]")
+        assert environment_fields(made)==.Some((surface.GRID,0i32,GAME)) && std.sys.Fs.read_text("$root/scene.pxs")?==scene
+        // Twice is one time too many, and only a grid can hold a game.
+        assert !project_make_game(mut p)
+        let coast=plain.replace("\"world\":\"grid\"","\"world\":\"aster\"")
+        std.sys.write_text("$root/parallax.json",coast)?
+        p.manifest=coast.clone()
+        assert !project_make_game(mut p) && std.sys.Fs.read_text("$root/parallax.json")?==coast
+    }
+}
+
+test "several selected objects get a role and a number together, in one undo step" {
+    let j=game_fixture()
+    let t=Sheet { tab:1 }
+    assert project_select(mut j,1) && project_toggle(mut j,2)
+    let ids=selected_ids(j.editor.scene)
+    assert ids.len()==2
+    let undo=j.editor.undo.len()
+    let before=j.editor.scene.game.clone()
+    // One player is enough, so a group cannot become one.
+    sheet_build(mut t,j)
+    assert sound_rows(t) && !labels(t).contains("Player")
+    assert !game_component(mut j,1,play.PLAYER) && game_equal(before,j.editor.scene.game)
+    assert press_row(mut t,mut j,"Pickup",1,"")
+    assert j.editor.undo.len()==undo+1
+    for id in ids { assert duty_of(j,id)==play.PICKUP }
+    // The same page as for one object, and a number reaches both.
+    assert game_component(mut j,9,25) && j.editor.undo.len()==undo+2
+    for id in ids { assert j.editor.scene.game.components[component_of(j.editor.scene.game,id) ?? 99][9]==25 }
+    sheet_build(mut t,j)
+    assert sound_rows(t) && t.text.contains("2 objects")
+    // Different roles leave the choice of one for all. An object cannot link to itself.
+    assert project_select(mut j,1) && game_component(mut j,1,play.WALL) && project_toggle(mut j,2)
+    sheet_build(mut t,j)
+    assert sound_rows(t) && t.text.contains("different roles")
+    assert !game_component(mut j,3,ids[0]) && !game_component(mut j,3,ids[1])
+    assert press_row(mut t,mut j,"Remove behavior from all",1,"")
+    for id in ids { assert duty_of(j,id)== -1 }
+    assert command(mut j,'z') && duty_of(j,ids[0])==play.WALL && duty_of(j,ids[1])==play.PICKUP
+}
+
+test "a problem names the object and says what to do in the words of the window" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:S_CHECK }
+    let id=j.editor.scene.items[1].id
+    assert project_select(mut j,1) && project_rename(mut j,"Gate")
+    let door=play.Issue { code:"door_never_opens",id,message:"Nothing opens door $id. Link a key, switch or zone to it, add an open rule, or make it a wall." }
+    let (what,how)=issue_words(j,door)
+    assert what=="Nothing opens door #$id Gate." && how.contains("choose this door under Opens")
+    // A new code keeps the rest of the checker's own words.
+    let (first,rest)=issue_words(j,play.Issue { code:"new",id:0,message:"It is odd. Do this. Or that." })
+    assert first=="It is odd." && rest=="Do this. Or that."
+    assert issue_words(j,play.Issue { code:"x",id:0,message:"One line" }).0=="One line"
+    // A problem without an object opens the page where it is solved.
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    sheet_build(mut t,j)
+    assert sound_rows(t) && t.text.contains("There is no way to win.")
+    assert press_row(mut t,mut j,"There is no way to win.",1,"") && t.tab==2 && t.section==0
+}
+
+test "water controls hide unsafe surfaces, scale from Natural and round trip through undo" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:4 }
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER) && game_component(mut j,4,2)
+    assert !press_row(mut t,mut j,"Wake strength",4,"90")
+    assert game_setting(mut j,33,4)
+    let wake=Field { group:OF_SETTING,index:45 }
+    let spray=Field { group:OF_SETTING,index:46 }
+    assert water_label(field_value(j,wake))=="Natural" && water_percent(j)==63
+    assert press_row(mut t,mut j,"Wake strength",3,"") && field_value(j,wake)==73
+    assert press_row(mut t,mut j,"Impact spray",2,"") && field_value(j,spray)==53
+    assert press_row(mut t,mut j,"Wake strength",4,"1%") && field_value(j,wake)==1
+    assert press_row(mut t,mut j,"Wake strength",2,"") && water_label(field_value(j,wake))=="Off"
+    assert press_row(mut t,mut j,"Wake strength",3,"") && field_value(j,wake)==1
+    assert press_row(mut t,mut j,"Wake strength",4,"0%") && field_value(j,wake)== -1
+    assert press_row(mut t,mut j,"Impact spray",4,"200") && field_value(j,spray)==200
+    for bad in ["-1","0.5","210","1e9","%","NaN"] {
+        assert !press_row(mut t,mut j,"Impact spray",4,bad) && field_value(j,spray)==200
+    }
+    assert press_row(mut t,mut j,"Reset spray to Natural",1,"") && field_value(j,spray)==0
+    assert command(mut j,'z') && field_value(j,spray)==200
+    assert press_row(mut t,mut j,"Reset wake to Natural",1,"") && field_value(j,wake)==0
+    assert press_row(mut t,mut j,"Simulate ripples",1,"") && water_label(field_value(j,wake))=="Ripples"
+    assert command(mut j,'z') && field_value(j,wake)==0
+    assert press_row(mut t,mut j,"Wake strength",4,"ripples") && field_value(j,wake)==play.RIPPLE_WAKE
+    assert !press_row(mut t,mut j,"Impact spray",4,"Ripples") && field_value(j,spray)==200
+    assert press_row(mut t,mut j,"Reset wake to Natural",1,"") && field_value(j,wake)==0
+    assert game_setting(mut j,41,1) && !press_row(mut t,mut j,"Wake strength",4,"99")
+    assert game_setting(mut j,41,0)
+    t.terrain=true
+    assert !press_row(mut t,mut j,"Impact spray",4,"0") && field_value(j,spray)==200
+}
+
+test "Rain starts off and steps by tens around typed values with reversible reset" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:4 }
+    let rain=Field { group:OF_SETTING,index:47 }
+    assert field_value(j,rain)==0 && zero_word(j,rain)=="Off"
+    assert !press_row(mut t,mut j,"Reset rain to Off",1,"")
+    assert press_row(mut t,mut j,"Rain",3,"") && field_value(j,rain)==10
+    assert press_row(mut t,mut j,"Rain",4,"43%") && field_value(j,rain)==43
+    assert press_row(mut t,mut j,"Rain",2,"") && field_value(j,rain)==40
+    assert !press_row(mut t,mut j,"Rain",4,"101") && field_value(j,rain)==40
+    assert press_row(mut t,mut j,"Rain",4,"100%") && field_value(j,rain)==100
+    assert press_row(mut t,mut j,"Reset rain to Off",1,"") && field_value(j,rain)==0
+    assert command(mut j,'z') && field_value(j,rain)==100
+    assert press_row(mut t,mut j,"Rain",4,"0") && field_value(j,rain)==0
+}
+
+test "particle burst styles and sizes preserve each other and never retarget a deleted item" {
+    let j=game_fixture()
+    let t=Sheet { tab:2 }
+    sheet_open(mut t,2,S_RULES)
+    assert game_rule_add(mut j)
+    t.rule=0
+    assert press_row(mut t,mut j,"Then",1,"") && press_row(mut t,mut j,"Particle burst",1,"")
+    assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("Sparks at Player · Medium.")
+    assert press_row(mut t,mut j,"Large",1,"") && press_row(mut t,mut j,"Water splash",1,"")
+    assert j.editor.scene.game.rules[0][5]==8 && !game_rule(mut j,0,5,9)
+    assert press_row(mut t,mut j,"Small",1,"") && press_row(mut t,mut j,"Dust",1,"")
+    assert j.editor.scene.game.rules[0][5]==4 && !game_rule(mut j,0,5,-1)
+    let id=j.editor.scene.items[1].id
+    assert game_rule(mut j,0,4,id)
+    game_forget(mut j.editor.scene.game,id)
+    assert j.editor.scene.game.rules[0][4]==id
+    assert burst_name(j,12345)=="Missing #12345"
+}
+
+test "rule picker is cancellable, full copy blocks only Say and the new action is one change" {
+    let j=game_fixture()
+    let t=Sheet { tab:2 }
+    sheet_open(mut t,2,S_RULES)
+    for i in 6i32..play.MESSAGES_END.to_i32() { assert game_text(mut j,i,"Keep me") }
+    let n=j.editor.undo.len()
+    assert press_row(mut t,mut j,"+ Add a rule",1,"") && t.choosing
+    assert !press_row(mut t,mut j,"Say",1,"") && t.text.contains("Message limit reached")
+    assert press_row(mut t,mut j,"Cancel   Esc",1,"") && !t.choosing
+    assert j.editor.undo.len()==n && j.editor.scene.game.rules.is_empty()
+    assert press_row(mut t,mut j,"+ Add a rule",1,"") && press_row(mut t,mut j,"Particle burst",1,"")
+    assert !t.choosing && t.rule==0 && j.editor.scene.game.rules[0][3]==play.PARTICLE_BURST
+    assert j.editor.undo.len()==n+1 && press_row(mut t,mut j,"Then",1,"")
+    assert !press_row(mut t,mut j,"Say",1,"") && t.text.contains("Message limit reached")
+    assert !game_rule(mut j,0,3,5)
+    for i in 6u64..play.MESSAGES_END { assert text_at(j.editor.scene.game,i)=="Keep me" }
+    assert command(mut j,'z') && j.editor.scene.game.rules.is_empty()
+}
+
+test "inventory trade controls edit a zone threshold and a signed amount using level labels" {
+    let j=game_fixture()
+    let t=Sheet {}
+    sheet_open(mut t,2,S_WORDS)
+    assert press_row(mut t,mut j,"Item A",1,"Bolts")
+    assert press_row(mut t,mut j,"Item D",1,"Blue glass")
+    assert !press_row(mut t,mut j,"Item A",1,"Eleven chars")
+    assert text_at(j.editor.scene.game,play.ITEM_TEXT)=="Bolts"
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert project_select(mut j,1) && game_component(mut j,1,play.ZONE)
+    assert project_select(mut j,2) && game_component(mut j,1,play.GOAL)
+    sheet_open(mut t,2,S_RULES)
+    assert press_row(mut t,mut j,"+ Add a rule",1,"")
+    assert press_row(mut t,mut j,"Add D   Blue glass",1,"")
+    assert press_row(mut t,mut j,"When",1,"") && press_row(mut t,mut j,"Spend A   Bolts",1,"")
+    let count=Field { group:OF_RULE,row:0,index:2 }
+    let zone=Field { group:OF_RULE,row:0,index:1 }
+    assert limits(j,count)==(1i32,9999i32) && field_value(j,count)==1
+    assert !fits(j,zone,1) && fits(j,zone,2) && !fits(j,zone,3)
+    assert press_row(mut t,mut j,"Cost",4,"2") && press_row(mut t,mut j,"In zone",1,"")
+    assert press_row(mut t,mut j,thing(j,2),1,"") && press_row(mut t,mut j,"Amount",4,"-2")
+    let r=j.editor.scene.game.rules[0]
+    assert r[0]==play.SPEND_A && r[1]==2 && r[2]==2 && r[3]==play.ADD_A+3 && r[5]== -2
+    assert rule_words(j,r).contains("Spend 2 Bolts") && rule_words(j,r).contains("take 2 Blue glass")
+    assert rule_refs(r,1).1==2
+    let log=ChangeLog { history:true }
+    change_rules(mut log,Layout {},j.editor.scene)
+    assert log.rows.len()==1 && log.rows[0].id==2 && log.rows[0].title=="Rule R1   Add D"
+    assert log.rows[0].detail=="Added   /   Spend 2 A in #2   /   Amount -2"
+    assert press_row(mut t,mut j,"When",1,"") && press_row(mut t,mut j,"Has B",1,"")
+    assert press_row(mut t,mut j,"At least",4,"9999")
+    assert !press_row(mut t,mut j,"At least",4,"0")
+    assert field_value(j,count)==9999 && field_value(j,zone)==0
+    assert sound_rows(t)
+}
+
+test "streamed scenery selection is atomic and independent of scene IDs" {
+    let j=game_fixture()
+    let t=Sheet {tab:2,section:S_RULES}
+    assert !scenery_open(mut t,j,-1).is_empty()
+    assert !t.scenery.active
+    assert j.editor.scene.game.rules.is_empty()
+    assert square_label(0)=="(-32, -32)"
+    assert square_label(4095)=="(31, 31)"
+    assert !scenery_find(mut t,"-33,31").is_empty()
+    assert !scenery_find(mut t,"0,32").is_empty()
+    assert !scenery_find(mut t,"1, 2, 3").is_empty()
+    assert scenery_find(mut t,"-32, 31").is_empty()
+    assert t.scenery.square==4032
+    t.terrain=true
+    let n=next_rule(j.editor.scene.game)
+    assert press_row(mut t,mut j,"+ Add a rule",1,"") && press_row(mut t,mut j,"Remove scenery",1,"")
+    assert t.scenery.active && press_row(mut t,mut j,"Cancel   Esc",1,"")
+    assert !t.scenery.active && j.editor.undo.is_empty() && next_rule(j.editor.scene.game)==n
+    assert scenery_open(mut t,j,-1).is_empty()
+    let id=t.scenery.expected
+    let choice=SceneryChoice {rule:id,id:3,square:4032,hash:[1u8;32]}
+    assert bind_scenery(mut j,-1,choice)
+    assert !scenery_current(t.scenery,j.editor.scene.game)
+    assert !bind_scenery(mut j,-1,choice)
+    assert j.editor.scene.game.rules.len()==1
+    let row=j.editor.scene.game.rules[0]
+    assert row[3]==play.REMOVE_SCENERY && row[4]==3 && row[5]==4032
+    assert !game_rule(mut j,0,4,22) && !game_rule(mut j,0,5,0)
+    assert j.editor.undo.len()==1
+    game_forget(mut j.editor.scene.game,3)
+    assert j.editor.scene.game.rules[0]==row
+    let log=ChangeLog { history:true }
+    change_rules(mut log,Layout {},j.editor.scene)
+    assert log.rows.len()==1 && log.rows[0].id==0 && log.rows[0].title=="Rule R1   Remove scenery #3"
+    assert log.rows[0].detail.contains("Square (-32, 31)")
+    assert command(mut j,'z') && j.editor.scene.game.rules.is_empty()
+    assert next_rule(j.editor.scene.game)>id
+    assert command(mut j,142) && j.editor.scene.game.scenery[0].id==3
+    let changed=choice
+    changed.hash=[2u8;32]
+    assert bind_scenery(mut j,0,changed)
+    assert j.editor.undo.len()==1 && j.editor.scene.game.scenery[0].hash==changed.hash
+    changed.id=play.ID_LIMIT
+    changed.square=4095
+    assert bind_scenery(mut j,0,changed)
+    assert j.editor.undo.len()==2 && rule_id(j.editor.scene.game,0)==id
+    changed.square=4096
+    assert !bind_scenery(mut j,0,changed)
+    changed.square=4095
+    changed.id=0
+    assert !bind_scenery(mut j,0,changed)
+    assert command(mut j,'z') && j.editor.scene.game.rules[0]==row
+    assert game_rule(mut j,0,0,play.SPEND_A)
+    assert game_rule(mut j,0,2,7)
+    assert !scenery_current(t.scenery,j.editor.scene.game)
+    assert bind_scenery(mut j,0,choice)
+    let paid=j.editor.scene.game.rules[0]
+    assert paid[0]==play.SPEND_A && paid[2]==7 && rule_id(j.editor.scene.game,0)==id
+}

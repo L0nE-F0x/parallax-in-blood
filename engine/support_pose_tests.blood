@@ -1,0 +1,111 @@
+namespace engine
+
+priv fn support_test_deck() -> BoxBody {
+    let d=1.0f64/(1.0f64+0.0125).sqrt()
+    BoxBody { id:801,center:[0.75,1.2,-0.36],size:[2.6,0.18,0.88],kg:0.0,rotation:[0.1*d,0.0,-0.05*d,d] }
+}
+
+test "oriented support follows pitch roll and yaw in the local top face" {
+    let deck=support_test_deck()
+    let pin=FootPin { support:801,local:[0.6,-0.1],forward:[0.6,0.8] }
+    assert (try foot_target(pin,[deck])) is .Err
+    let f=support_place(31,0,pin,[deck])?
+    for i in 0u32..81 {
+        let t=i.to_f64()*0.01
+        let d=1.0/(1.0+0.0125+t*t).sqrt()
+        deck.rotation=[0.1*d,t*d,-0.05*d,d]
+        deck.center[0]+=0.002
+        let event=support_step(mut f,[deck])?
+        let pose=support_pose(f)
+        assert event.released==0 && event.landed==0 && event.tick==i+1 && pose.owner==801
+        let axes=body_frame(deck).axes
+        let p=sub3(pose.point,deck.center)
+        assert (bd(p,axes[0])-0.6).abs()<1e-12
+        assert (bd(p,axes[1])-0.09).abs()<1e-12
+        assert (bd(p,axes[2])+0.1).abs()<1e-12
+        assert (bd(pose.forward,axes[0])-0.6).abs()<1e-12
+        assert (bd(pose.forward,axes[2])-0.8).abs()<1e-12
+        assert bd(pose.up,axes[1])>0.999999999
+        let flipped=deck
+        for k in 0u64..4 { flipped.rotation[k]= -flipped.rotation[k] }
+        let same=support_pose(support_resume(support_record(f),[flipped])?)
+        assert same.point==pose.point && same.rotation==pose.rotation
+    }
+}
+
+test "oriented support releases once, recovers mid-swing and resists missing supports" {
+    let high=support_test_deck()
+    let low=BoxBody { id:802,center:[0.0,0.8,-1.0],size:[2.0,0.24,0.8],rotation:[0.0,1.0,0.0,0.0],kg:0.0 }
+    let f=support_place(9,12,FootPin { support:801,local:[0.15,0.10] },[high])?
+    let start=support_pose(f)
+    support_transfer(mut f,FootPin { support:802 },24,0.20,0.03,[low])?
+    assert support_pose(f).rotation==start.rotation && support_pose(f).owner==801
+    let events=0u32
+    for i in 1u32..25 {
+        low.center[2]+=0.003
+        let before=support_pose(f)
+        assert (try support_step(mut f,[high])) is .Err
+        assert support_pose(f).point==before.point && support_pose(f).rotation==before.rotation
+        let e=support_step(mut f,[low])?
+        if e.released>0 { assert i==1 && e.released==801; events+=1 }
+        if e.landed>0 { assert i==24 && e.landed==802; events+=1 }
+        let pose=support_pose(f)
+        assert e.tick==12+i && e.id==9
+        let saved=support_record(f)
+        let g=support_resume(saved,[low])?
+        let again=support_pose(g)
+        assert again.rotation==pose.rotation && again.point==pose.point
+        assert (bd(pose.up,pose.forward)).abs()<1e-10
+        if i<24 {
+            assert pose.owner==0
+            saved.launch=[0.0,1.0,0.0,0.0]
+            assert (try support_resume(saved,[low])) is .Err
+        }
+        f=g
+    }
+    let end=support_pose(f)
+    assert end.owner==802 && end.forward[2]< -0.999 && events==2
+}
+
+test "oriented support refuses invalid tilt, duplicate IDs, bad records and overhanging footprints" {
+    let b=support_test_deck()
+    let p=FootPin { support:801 }
+    let f=support_place(7,0,p,[b])?
+    let saved=support_record(f)
+    saved.launch=[0.0,1.0,0.0,0.0]
+    assert (try support_resume(saved,[b])) is .Err
+    assert (try support_step(mut f,[b,b])) is .Err
+    p.local[1]=0.4
+    assert (try support_transfer(mut f,p,32,0.1,0.0,[b])) is .Err
+    assert support_record(f).foot.tick==0 && support_record(f).foot.duration==0
+    b.rotation=[1.0,0.0,0.0,0.0]
+    assert (try support_step(mut f,[b])) is .Err
+    b.rotation=[0.0,0.0,0.0,0.0]
+    assert (try support_step(mut f,[b])) is .Err
+    assert support_record(f).foot.tick==0
+}
+
+test "oriented support keeps the entire departing sole above a rising deck" {
+    let a=BoxBody { id:14,center:[0.0,0.0,0.0],size:[1.0,0.14,0.6],kg:0.0 }
+    let b=BoxBody { id:21,center:[0.0,0.0,1.0],size:[1.0,0.14,0.6],kg:0.0 }
+    let f=support_place(4,0,FootPin { support:14 },[a,b])?
+    support_transfer(mut f,FootPin { support:21 },52,0.09,0.0,[a,b])?
+    a.center[1]=0.20
+    assert (try support_step(mut f,[a,b])) is .Err
+    assert support_record(f).foot.tick==0 && support_pose(f).owner==14
+    a.center[1]=0.015
+    a.rotation=[0.0,0.0,0.12,(1.0f64-0.12*0.12).sqrt()]
+    let event=support_step(mut f,[b,a])?
+    assert event.released==14 && support_clearance(f)>0.02
+    let local=body_frame(a).axes
+    for x in [-0.08f64,0.08] {
+        for z in [-0.14f64,0.14] {
+            let point=plus3(support_pose(f).point,[x,0.0,z],1.0)
+            assert bd(sub3(point,a.center),local[1])>0.0702
+        }
+    }
+    let g=support_resume(support_record(f),[a,b])?
+    assert support_pose(g).point==support_pose(f).point && support_clearance(g)==support_clearance(f)
+    let _=support_step(mut f,[b])?
+    assert support_clearance(f)==0.0 && support_pose(f).owner==0
+}

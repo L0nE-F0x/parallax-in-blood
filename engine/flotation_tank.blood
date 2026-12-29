@@ -1,0 +1,191 @@
+namespace engine
+
+/// Uniform cross-section open tank. Only enrolled dynamic boxes displace
+/// fluid. The bed, walls and dry supports must be authored separately.
+@derive(Copy) @repr(C)
+pub struct FloatTank {
+    pub bed:f64 = 0.0
+    pub rim:f64 = 2.0
+    pub area_m2:f64 = 4.0
+    pub initial_m3:f64 = 2.0
+    pub density:f64 = 1000.0
+    pub drag:f64 = 12.0
+}
+
+@derive(Copy) @repr(C)
+pub struct FloatState {
+    pub level:f64 = 0.0
+    pub volume_m3:f64 = 0.0
+    pub added_m3:f64 = 0.0
+    pub drained_m3:f64 = 0.0
+    pub spilled_m3:f64 = 0.0
+    pub occupied_m3:f64 = 0.0
+}
+
+@repr(C)
+pub struct FloatWorld {
+    priv live:ChainWorld
+    priv tank:FloatTank
+    priv state:FloatState
+    priv slots:[u64;8] = [0u64;8]
+    priv count:u64 = 0
+    priv source:[u8;32] = [0u8;32]
+}
+
+@derive(Copy)
+pub struct FloatDrive {
+    pub flow_m3_s:f64 = 0.0     // positive fills, negative drains
+    pub current:[f64;2] = [0.0;2]
+    pub release:u32 = 0
+    pub pair:[u32;2] = [0u32;2]
+}
+
+@derive(Copy)
+pub struct FloatReport {
+    pub chain:ChainReport
+    pub loaded_level:f64
+    pub total_lift_n:f64
+    pub spilled_m3:f64
+}
+
+pub fn float_state(t:FloatWorld) -> FloatState { t.state }
+pub fn float_stats(t:FloatWorld) -> BoxStats { chain_stats(t.live) }
+pub fn float_body(t:FloatWorld,id:u32) -> Option<BoxBody> { chain_body(t.live,id) }
+pub fn float_at(t:FloatWorld,index:u64) -> Option<BoxBody> { chain_at(t.live,index) }
+pub fn float_joint(t:FloatWorld,id:u32) -> Option<ChainReading> { chain_read(t.live,id) }
+
+priv fn wet_layer(b:BoxBody,f:BodyFrame,bed:f64,level:f64) -> Immersion {
+    let above=wet_part(b,f,level)
+    let below=wet_part(b,f,bed)
+    if below.fraction==0.0 { return above }
+    let delta=above.displaced_m3-below.displaced_m3
+    if delta<=1e-12*solid_volume(b) { return Immersion { centre:b.center } }
+    let centre=plus3(above.centre,sub3(above.centre,below.centre),below.displaced_m3/delta)
+    Immersion { centre,displaced_m3:delta,fraction:delta/solid_volume(b) }
+}
+
+priv fn float_plane(t:FloatWorld,current:[f64;2],level:f64) -> WaterPlane {
+    WaterPlane { density:t.tank.density,drag:t.tank.drag,level,current }
+}
+
+priv fn tank_load(t:FloatWorld,w:WaterPlane,i:u64) -> FloatLoad {
+    let b=t.live.live.boxes[t.slots[i]]
+    let f=body_frame(b)
+    water_load(b,w,f,wet_layer(b,f,t.tank.bed,w.level))
+}
+
+/// A fresh sample at the current pose. Pass the planned XZ current.
+pub fn float_read(t:FloatWorld,id:u32,current:[f64;2]) -> FloatLoad fails { BodyError } {
+    let w=float_plane(t,current,t.state.level)
+    water_check(w)?
+    for i in 0u64..t.count {
+        if t.live.live.boxes[t.slots[i]].id==id { return tank_load(t,w,i) }
+    }
+    fail BodyError { why:"Box $id is not enrolled in this tank." }
+}
+
+priv fn tank_space(t:FloatWorld,level:f64) -> f64 {
+    let space=(level-t.tank.bed)*t.tank.area_m2
+    for i in 0u64..t.count {
+        let b=t.live.live.boxes[t.slots[i]]
+        let f=body_frame(b)
+        space-=wet_layer(b,f,t.tank.bed,level).displaced_m3
+    }
+    space
+}
+
+// The maximum projected area bound in float_world keeps free volume
+// strictly increasing. A fresh bracket makes restored and uninterrupted
+// motion use exactly the same surface even with many partial immersions.
+priv fn balance_tank(t:FloatWorld,s:FloatState) -> FloatState {
+    let next=s
+    let cap=tank_space(t,t.tank.rim)
+    if next.volume_m3>=cap {
+        next.spilled_m3+=next.volume_m3-cap
+        next.volume_m3=cap
+        next.level=t.tank.rim
+    } else if next.volume_m3<=0.0 {
+        next.level=t.tank.bed
+    } else {
+        let lo=t.tank.bed
+        let hi=t.tank.rim
+        for _ in 0u64..44 {
+            let mid=(lo+hi)*0.5
+            if tank_space(t,mid)<next.volume_m3 { lo=mid } else { hi=mid }
+        }
+        next.level=(lo+hi)*0.5
+    }
+    next.occupied_m3=std.num.max(0.0,(next.level-t.tank.bed)*t.tank.area_m2-next.volume_m3)
+    next
+}
+
+pub fn float_world(boxes:[BoxBody],joints:[ChainJoint],tank:FloatTank,ids:[u32]) -> FloatWorld fails { BodyError } {
+    if ids.is_empty() || ids.len()>8 || !(tank.area_m2>=0.1 && tank.area_m2<=4096.0 &&
+       tank.bed.abs()<=8192.0 && tank.rim.abs()<=8192.0 && tank.rim-tank.bed>=0.125 &&
+       tank.rim-tank.bed<=64.0 && tank.initial_m3>=0.0) {
+        fail BodyError { why:"Use 1–8 floats, 0.1–4096 m² area, 0.125–64 m depth within ±8192 m and nonnegative volume." }
+    }
+    water_check(WaterPlane { density:tank.density,drag:tank.drag })?
+    let w=chain_world(boxes,joints)?
+    let t=FloatWorld { live:move w,tank,state:FloatState { volume_m3:tank.initial_m3 } }
+    for id in ids {
+        let slot=chain_slot(t.live.live,id)?
+        float_check(t.live.live.boxes[slot],tank.density)?
+        let k=t.count
+        while k>0 && t.slots[k-1]>slot { t.slots[k]=t.slots[k-1]; k-=1 }
+        if k>0 && t.slots[k-1]==slot { fail BodyError { why:"Float $id is enrolled twice." } }
+        t.slots[k]=slot
+        t.count+=1
+    }
+    // Cauchy–Schwarz upper bound on each box's horizontal projection.
+    let occupied=0.0f64
+    for i in 0u64..t.count {
+        let s=t.live.live.boxes[t.slots[i]].size
+        let areas=[s[0]*s[1],s[0]*s[2],s[1]*s[2]]
+        occupied+=bd(areas,areas).sqrt()
+    }
+    if tank.area_m2<1.1*occupied {
+        fail BodyError { why:"Increase tank area to at least 110% of the sum of maximum projected areas." }
+    }
+    if tank.initial_m3>tank_space(t,tank.rim) {
+        fail BodyError { why:"Reduce starting water volume. Displaced water already exceeds the rim." }
+    }
+    t.state=balance_tank(t,t.state)
+    t.source=float_origin(t)?
+    move t
+}
+
+/// One atomic tick. Meter first, apply hydrostatic loads to the
+/// original poses, solve the chain, then account for displaced overflow.
+/// State changes only once all input and motion checks have passed.
+pub fn float_step(mut t:FloatWorld,d:FloatDrive,kicks:[BoxKick]) -> FloatReport fails { BodyError } {
+    if !(d.flow_m3_s.abs()<=t.tank.area_m2*4.0) || kicks.len()>16-t.count {
+        fail BodyError { why:"Use up to ±4 m/s equivalent flow and at most 16 inputs including one load per float." }
+    }
+    let state=t.state
+    let delta=d.flow_m3_s/120.0
+    if delta>0.0 {
+        state.added_m3+=delta
+        state.volume_m3+=delta
+    } else {
+        let drained=std.num.min(state.volume_m3,-delta)
+        state.drained_m3+=drained
+        state.volume_m3-=drained
+    }
+    if delta!=0.0 { state=balance_tank(t,state) }
+    let water=float_plane(t,d.current,state.level)
+    water_check(water)?
+    let lift=0.0f64
+    let loads=[BoxLoad {};8]
+    for i in 0u64..t.count {
+        let load=tank_load(t,water,i)
+        loads[i]=load.applied
+        lift+=load.lift_n
+    }
+    let drive=ChainDrive { release:d.release,pair:d.pair }
+    let chain=chain_load_step(mut t.live,drive,kicks,loads[0..t.count])?
+    let next=balance_tank(t,state)
+    let spill=next.spilled_m3-t.state.spilled_m3
+    t.state=next
+    FloatReport { chain,loaded_level:state.level,total_lift_n:lift,spilled_m3:spill }
+}

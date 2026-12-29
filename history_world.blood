@@ -1,0 +1,130 @@
+namespace parallax
+
+// .pxw stores a previous scene and *only* the squares touched by one save.
+// Compare that precise footprint against today's files. Never guess that an
+// ID which left one such square has disappeared from the whole project.
+priv const WORLD_HISTORY_BYTES:u64 = 4194304
+priv const WORLD_HISTORY_SQUARES:u64 = 32
+priv struct SquareStamp { path:str, stamp:str }
+priv struct PriorSquare { path:str, rx:i32, rz:i32, raw:str }
+priv struct WorldSave { scene:str, cells:Vec<PriorSquare> = [] }
+
+priv fn square_key(folder:str,name:str) -> Option<[i32;2]> {
+    if !name.ends_with(".pxs") || name.len()>folder.len()+12 { return .None }
+    let rel=name.strip_prefix("$folder/") ?? return .None
+    let pair=rel.strip_suffix(".pxs") ?? return .None
+    let parts=pair.split("_")
+    if parts.len()!=2 { return .None }
+    let xy=[0i32;2]
+    for i in 0u64..2 {
+        let v=std.num.parse_i64(parts[i]) ?? return .None
+        if v< -32 || v>31 || "$v"!=parts[i] { return .None }
+        xy[i]=v.to_i32()
+    }
+    .Some(xy)
+}
+
+priv fn world_save(text:str,folder:str) -> Option<WorldSave> {
+    if text.is_empty() || text.len()>WORLD_HISTORY_BYTES { return .None }
+    try {
+        let source=std.json.Cursor.new(text)
+        let doc=source.next_doc()? ?? return .None
+        if source.next_doc()? is .Some(_) { return .None }
+        let keys=doc
+        let seen:Set<str> = []
+        while keys.next_field()? is .Some(field) {
+            let key=field.key_str()?
+            if (key!="scene" && key!="schema" && key!="files") || seen.contains(key) { return .None }
+            seen.insert(move key)
+        }
+        if doc.field("schema")?.as_u64()?!=1 { return .None }
+        let save=WorldSave { scene:doc.field("scene")?.as_str()? }
+        if save.scene.len()>PROJECT_SCENE_BYTES { return .None }
+        let files=doc.field("files")?
+        while files.next_field()? is .Some(entry) {
+            if save.cells.len()>=WORLD_HISTORY_SQUARES { return .None }
+            let path=entry.key_str()?
+            let xy=square_key(folder,path) ?? return .None
+            for old in save.cells { if old.path==path { return .None } }
+            let raw=""
+            if !(entry.value.kind()? is .Null) {
+                raw=entry.value.as_str()?
+                if raw.is_empty() || raw.len()>regions.SCENE_BYTES { return .None }
+            }
+            save.cells.push(PriorSquare { path:move path,rx:xy[0],rz:xy[1],raw:move raw })
+        }
+        if save.cells.is_empty() { return .None }
+        .Some(move save)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+// Distinguish confirmed absence from an inaccessible file, redirect or
+// broken index. The caller has checked the canonical scene and its parents.
+priv fn square_stamp(root:str,path:str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat("$root/$path")) is .Err(e) {
+        if e.kind is .NotFound { return .Some("") }
+        return .None
+    }
+    invite_stamp(root,path)
+}
+
+priv fn squares_current(root:str,files:Vec<SquareStamp>) -> bool needs { std.sys.Fs } {
+    for entry in files {
+        if square_stamp(root,entry.path)!=.Some(entry.stamp.clone()) { return false }
+    }
+    true
+}
+
+priv fn history_world(root:str,file:str,token:str,saved:str,mut stamps:Vec<SquareStamp>) -> Option<ChangeLog> needs { std.sys.Fs } {
+    if !relative_file(file,".pxs") || !token.ends_with(".pxw") || !history_for(token,history_mark(file),false) { return .None }
+    let text=project_text(root,"$HISTORY_DIR/$token",WORLD_HISTORY_BYTES) ?? return .None
+    let folder=world_folder(file)
+    let prior=world_save(text,folder) ?? return .None
+    let log=history_compare(prior.scene,saved,file) ?? return .None
+    let index="$folder/index.pxr"
+    let world=regions.World {}
+    let missing=if (try std.sys.Fs.lstat("$root/$folder")) is .Err(e) {
+        if !(e.kind is .NotFound) { return .None }
+        true
+    } else { false }
+    if missing {
+        stamps.push(SquareStamp { path:folder.clone(),stamp:"" })
+    } else {
+        let stamp=invite_stamp(root,index) ?? return .None
+        let data=project_text(root,index,regions.INDEX_BYTES) ?? return .None
+        if regions.read_index(mut world,std.bytes.of_str(data))!=regions.OK { return .None }
+        stamps.push(SquareStamp { path:index.clone(),stamp:move stamp })
+    }
+    for cell in prior.cells {
+        let after=""
+        let row=regions.row_at(world,cell.rx,cell.rz)
+        if !missing {
+            let stamp=square_stamp(root,cell.path) ?? return .None
+            if (row<0)!=stamp.is_empty() { return .None }
+            stamps.push(SquareStamp { path:cell.path.clone(),stamp:move stamp })
+        }
+        if row>=0 {
+            after=project_text(root,cell.path,regions.SCENE_BYTES) ?? return .None
+            let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+            if regions.read_region(world,row.to_u64(),std.bytes.of_str(after),mut items.view_of_mut())!=regions.OK { return .None }
+        }
+        if !history_square(mut log,cell.rx,cell.rz,cell.raw,after) { return .None }
+    }
+    if !squares_current(root,stamps) { return .None }
+    .Some(move log)
+}
+
+// Project MCP holds the directory lock for the lifetime of this reader.
+// No paths from the history JSON are used without exact square validation.
+priv fn world_history_cli(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if words.len()!=6 { return 2 }
+    let first=std.num.parse_u64(words[4]) ?? return 2
+    let only=std.num.parse_u64(words[5]) ?? return 2
+    if only>2147483646 { return 2 }
+    let saved=project_text(words[1],words[2],PROJECT_SCENE_BYTES) ?? return 2
+    let stamps:Vec<SquareStamp> = []
+    let log=history_world(words[1],words[2],words[3],saved,mut stamps) ?? return 2
+    history_output(mut log,only,first)
+}

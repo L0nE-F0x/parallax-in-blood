@@ -1,0 +1,226 @@
+namespace play
+
+priv fn street(n:u64,strength:i32) -> Vec<Bearer> {
+    let out:Vec<Bearer> = []
+    for i in 0u64..n {
+        let lamp=LAMP_DEFAULT
+        lamp[0]=i.to_i32()+1
+        lamp[3]=strength
+        out.push(Bearer { lamp,x:i.to_f64()*4.0,tall:3.0 })
+    }
+    out
+}
+
+/// How bright the light at x is in a picture, 0 when it has no place.
+priv fn red_at(rows:[f32],x:f64) -> f64 {
+    for i in 0u64..rows.len()/12 { if (rows[i*12].to_f64()-x).abs()<0.01 { return rows[i*12+4].to_f64() } }
+    0.0
+}
+
+test "sixteen lights shine and none of them jumps while the view moves along forty" {
+    let all=street(40,100)
+    assert shine(all,[0.0;3],0.0,false).len()==SHINING*12
+    assert shine(street(16,100),[80.0,0.0,0.0],0.0,false).len()==SHINING*12
+    let full=red_at(shine(street(1,100),[0.0;3],0.0,false),0.0)
+    let was=shine(all,[0.0;3],0.0,false)
+    let seen=0u64
+    for step in 1i32..3100 {
+        let x=step.to_f64()*0.05
+        let now=shine(all,[x,0.0,0.0],0.0,false)
+        assert now.len()<=SHINING*12
+        for i in 0u64..40 {
+            let at=i.to_f64()*4.0
+            // Five centimetres change no light by more than a few percent.
+            assert (red_at(now,at)-red_at(was,at)).abs()<full*0.08
+        }
+        // What stands beside the focus always shines in full.
+        assert red_at(now,((x/4.0+0.5).to_i64()*4).to_f64())>full*0.99
+        if red_at(now,0.0)==0.0 { seen+=1 }
+        was=move now
+    }
+    assert seen>100
+}
+
+priv fn ring_red(rows:[f32],lamp:Bearer) -> f64 {
+    for j in 0u64..rows.len()/12 {
+        if lamp.x.to_f32()==rows[j*12] && lamp.z.to_f32()==rows[j*12+2] { return rows[j*12+4].to_f64() }
+    }
+    0.0
+}
+
+test "equidistant posts on a grid stay bright and give way to a stronger light" {
+    let posts=street(24,100)
+    let i=0u64
+    for x in -18i32..19 {
+        for z in -18i32..19 {
+            if x*x+z*z!=325 { continue }
+            posts[i].x=x.to_f64()
+            posts[i].z=z.to_f64()
+            posts[i].lamp[2]=245
+            i+=1
+        }
+    }
+    assert i==24 && shine(posts,[0.0;3],0.0,false).len()==SHINING*12
+    posts[0].lamp[3]=400
+    posts[1].lamp[3]=0
+    let now=shine(posts,[0.0;3],0.0,false)
+    assert ring_red(now,posts[0])>6.39
+    assert ring_red(now,posts[1])==0.0
+}
+
+test "a full ring of equal lamps stays lit at the centre and follows a moving camera" {
+    for n in [17u64,24,128] {
+        let ring=street(n,100)
+        for i in 0u64..n {
+            let (x,z)=sin_cos(i.to_f64()/n.to_f64())
+            ring[i].x=18.0*x
+            ring[i].z=18.0*z
+            ring[i].lamp[2]=245
+        }
+        let centre=shine(ring,[0.0;3],0.0,false)
+        assert centre.len()==SHINING*12
+        let total=0.0f64
+        for i in 0u64..SHINING { total+=centre[i*12+4].to_f64() }
+        assert total>16.0
+        for i in 0u64..n/2 { ring.swap(i,n-1-i) }
+        assert shine(ring,[0.0;3],0.0,false)==centre
+        let was=shine(ring,[-4.0,0.0,0.0],0.0,false)
+        for step in 1i32..161 {
+            let x=step.to_f64()*0.05-4.0
+            let now=shine(ring,[x,0.0,0.0],0.0,false)
+            assert now.len()<=SHINING*12 && !now.is_empty()
+            for lamp in ring {
+                assert (ring_red(now,lamp)-ring_red(was,lamp)).abs()<1.6*0.08
+            }
+            was=move now
+        }
+    }
+}
+
+test "a light turns with its bearer, and a beam points where it should" {
+    let b=street(1,100)
+    b[0].lamp[6]=50
+    b[0].lamp[8]=60
+    b[0].lamp[9]=0
+    b[0].turns=0.25
+    let r=shine(b,[0.0;3],0.0,false)
+    // Half its height of 3 m in front of it, which is +X after a quarter turn.
+    assert (r[0].to_f64()-1.5).abs()<0.0001 && (r[1].to_f64()-2.4).abs()<0.0001 && r[2].to_f64().abs()<0.0001
+    assert (r[8].to_f64()-1.0).abs()<0.0001 && r[9].to_f64().abs()<0.0001 && r[10].to_f64().abs()<0.0001
+    assert (r[7].to_f64()-0.8660254).abs()<0.0001 && r[11]>r[7]
+    b[0].lamp[9]=90
+    assert (shine(b,[0.0;3],0.0,false)[9].to_f64()+1.0).abs()<0.0001
+    b[0].lamp[8]=0
+    assert shine(b,[0.0;3],0.0,false)[7]< -1.5f32
+    b[0].lamp[3]=0
+    assert shine(b,[0.0;3],0.0,false).is_empty()
+}
+
+test "a flame wavers smoothly and the same way every time" {
+    let b=street(1,100)
+    let steady=shine(b,[0.0;3],3.0,false)[4].to_f64()
+    b[0].lamp[7]=60
+    let least=steady
+    let most=0.0f64
+    let was=shine(b,[0.0;3],0.0,false)[4].to_f64()
+    for i in 1i32..1200 {
+        let v=shine(b,[0.0;3],i.to_f64()/120.0,false)[4].to_f64()
+        assert (v-was).abs()<steady*0.08 && v==shine(b,[0.0;3],i.to_f64()/120.0,false)[4].to_f64()
+        least=if v<least { v } else { least }
+        most=if v>most { v } else { most }
+        was=v
+    }
+    assert least>steady*0.4 && least<steady*0.7 && most>steady*0.85 && most<=steady
+    let _=was
+    assert shine(b,[0.0;3],1.0,true)[4].to_f64()>steady*0.87
+}
+
+test "a scene keeps its lights and one without them its old bytes" {
+    let plain="PARALLAX 6\n0 6 0 9 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1\n"
+    let words=""
+    for i in 0u64..48 { words.push(if i>0 { " ${SETTING_DEFAULT[i]}" } else { "${SETTING_DEFAULT[i]}" }) }
+    let body="$words\n0 0 2 0 0 1 - -\n4 0 2 0 0 2 - -\n1 1 0 0 0 0 0 0 0 0 0 0 100 0 -1\n"
+    let lit="2 16744448 70 100 95 0 0 40 0 90 0"
+    let doc=parse("${plain}2 1 0 0 1\n$body$lit\n") ?? { assert false; return }
+    assert doc.lamps.len()==1 && doc.lamps[0][2]==70 && doc.lamps[0][7]==40
+    assert parse("${plain}2 1 0 0\n$body") is .Some
+    // The game itself knows nothing of lights.
+    let old=parse("${plain}2 1 0 0\n$body") ?? { assert false; return }
+    assert encode(doc,[5000,5000])==encode(old,[5000,5000]) && encode(doc,[5000,5000]) is .Some
+    for bad in ["2 1 0 0 0\n$body","2 1 0 0 1\n$body","2 1 0 0 1\n${body}3 1 70 100 95 0 0 40 0 90 0\n","2 1 0 0 1\n${body}2 1 0 100 95 0 0 40 0 90 0\n",
+                "2 1 0 0 2\n$body$lit\n$lit\n","2 1 0 0 1 1\n$body$lit\n"] {
+        assert parse("$plain$bad") is .None
+    }
+}
+
+test "dark takes light away from the sky and nothing when it is 0" {
+    let s=SETTING_DEFAULT
+    let plain=looks(s,0,6,0)
+    s[43]=100
+    let night=looks(s,0,6,0)
+    for i in [8u64,9,10,12,13,14,16,17,18] { assert night[i]<plain[i]*0.07f32 && night[i]>0.0f32 }
+    for i in [4u64,5,6,7,11,15,56] { assert night[i]==plain[i] }
+}
+
+priv fn spotlight_clip(m:[f32;16],point:[f64;3]) -> [f64;4] {
+    let q=[0.0f64;4]
+    for i in 0u64..4 {
+        q[i]=m[12+i].to_f64()
+        for j in 0u64..3 { q[i]+=m[4*j+i].to_f64()*point[j] }
+    }
+    q
+}
+
+test "a cone shadow follows pitch and yaw, including vertical and very narrow beams" {
+    let all=street(2,100)
+    all[1].lamp[0]=16777217
+    all[1].turns=0.25
+    for tilt in [-90i32,-89,0,28,89,90] {
+        for cone in [1i32,60,170] {
+            all[1].lamp[8]=cone
+            all[1].lamp[9]=tilt
+            let (r,k,m)=shine_for(all,[0.0;3],2.0,false,16777217)
+            assert k==2 && r.len()==24
+            let p=[0.0f64;3]
+            for i in 0u64..3 { p[i]=r[12+i].to_f64()+r[20+i].to_f64()*6.0 }
+            let tip=spotlight_clip(m,p)
+            assert tip[0].abs()<0.001 && tip[1].abs()<0.001 && (tip[2]-6.0).abs()<0.001 && (tip[3]-6.0).abs()<0.001
+            for i in 0u64..3 { p[i]=r[12+i].to_f64()-r[20+i].to_f64() }
+            assert spotlight_clip(m,p)[3]<0.0
+            if tilt==0 && cone==60 {
+                let edge=spotlight_clip(m,[7.0,2.4,3.0f64.sqrt()])
+                assert (edge[0].abs()-edge[3]).abs()<0.0001
+                let close=spotlight_clip(m,[4.002,2.4,0.0])
+                assert close[2]< -close[3]
+            }
+        }
+    }
+}
+
+test "spotlight requests preserve the light budget and stable ID under reordering" {
+    let all=street(40,100)
+    for i in 0u64..40 { all[i].lamp[8]=70 }
+    let focus=[42.0f64,0.0,0.0]
+    let expected=shine(all,focus,0.0,false)
+    let found=0u32
+    for i in 0u64..40 {
+        let (lights,k,_)=shine_for(all,focus,0.0,false,all[i].lamp[0])
+        assert lights.len()==expected.len()
+        for j in 0u64..lights.len() { assert lights[j]==expected[j] }
+        if k>0 {
+            assert lights[(k.to_u64()-1)*12]==all[i].x.to_f32()
+            found+=1
+        }
+    }
+    assert found==16
+    let b=street(2,100)
+    b[0].lamp[8]=80
+    let (_,missing,_)=shine_for(b,focus,0.0,false,99)
+    let (_,omni,_)=shine_for(b,focus,0.0,false,2)
+    b[1].lamp=b[0].lamp
+    let (_,duplicate,_)=shine_for(b,focus,0.0,false,1)
+    b[0].lamp[3]=0
+    b[1].lamp[3]=0
+    let (_,dark,_)=shine_for(b,focus,0.0,false,1)
+    assert missing==0 && omni==0 && duplicate==0 && dark==0
+}

@@ -1,0 +1,24 @@
+namespace parallax
+
+test "the last words of own code become a sentence with a place" {
+    let trap="blood trap: bounds_check at game/hunt_2.blood:14:9 (index 999 out of bounds for len 1)"
+    assert code_reason(trap,true)=="game/hunt_2.blood:14: The code asked for a part of a list or text that is not there."
+    assert code_reason("blood trap: budget at gamerun/run.blood:96",true).starts_with("A tick took too long")
+    assert code_reason("game/",false)=="The game stopped without a reason." && code_reason("",true).contains("more memory")
+    assert code_reason("game/x.blood:",false)=="The game stopped without a reason."
+}
+
+test "without its process a game with own code stays where it is" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let code=Code.new()
+        defer Code.close(move code)
+        // Our own rules need no process.
+        assert own_tick(mut h,mut code,0,-100,0) && own_restart(mut h,mut code,2) && h.seed==2 && code.problem.is_empty()
+        h.own=true
+        assert !own_tick(mut h,mut code,0,-100,0) && h.state.tick==0 && !code.problem.is_empty()
+        assert !own_restart(mut h,mut code,3) && h.seed==2 && own_save(h,mut code) is .None && code_gone(h,code)
+        h.own=false
+        assert !code_join(mut h,mut code,"/nonexistent/program").is_empty() && !h.own
+    }
+}

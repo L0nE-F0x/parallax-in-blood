@@ -1,0 +1,45 @@
+namespace engine
+
+@derive(Copy)
+pub struct FloatSample {
+    pub tick:u32 = 0
+    pub center:[f64;3] = [0.0;3]
+    pub rotation:[f64;4] = [0.0,0.0,0.0,1.0]
+    pub level:f64 = 0.0
+    pub spilled_m3:f64 = 0.0
+    pub load:f64 = 0.0
+    pub broke:u32 = 0
+    pub ruptures:u32 = 0
+}
+
+/// Predict a valve setting for up to two seconds, watching one enrolled
+/// body and one joint. The deliberate release and kicks apply once.
+/// Motion, displacement and overflow use the real step on a scratch world.
+/// A rejected prediction changes neither the output nor the source state.
+pub fn float_predict(t:FloatWorld,drive:FloatDrive,kicks:[BoxKick],id:u32,joint:u32,
+                     ticks:u32,mut out:[FloatSample]) -> u64 fails { BodyError } {
+    if ticks==0 || ticks>240 || ticks.to_u64()>out.len() || kicks.len()>16-t.count {
+        fail BodyError { why:"Use 1–240 prediction slots and up to 16 total kicks and float loads." }
+    }
+    let _=float_read(t,id,drive.current)?
+    let index=chain_slot(t.live.live,id)?
+    let c=ChainWorld { live:copy_boxes(t.live.live),links:t.live.links,count:t.live.count,source:t.live.source }
+    let next=FloatWorld { live:move c,tank:t.tank,state:t.state,slots:t.slots,count:t.count,source:t.source }
+    let mut_drive=drive
+    let solves=0u32
+    let frames:Vec<FloatSample> = Vec.with_capacity(ticks.to_u64())
+    for i in 0u32..ticks {
+        let n=if i==0 { kicks.len() } else { 0u64 }
+        let report=float_step(mut next,mut_drive,kicks[0..n])?
+        solves+=report.chain.solves
+        if solves>2048 { fail BodyError { why:"Prediction exceeded 2048 solves. Use a shorter horizon." } }
+        let b=next.live.live.boxes[index]
+        let reading=float_joint(next,joint) ?? { fail BodyError { why:"Missing prediction joint $joint." } }
+        frames.push(FloatSample { tick:next.live.live.tick,center:b.center,rotation:b.rotation,
+            level:next.state.level,spilled_m3:next.state.spilled_m3,load:reading.load,
+            broke:reading.broke,ruptures:report.chain.ruptures })
+        mut_drive.release=0
+    }
+    for i in 0u64..frames.len() { out[i]=frames[i] }
+    frames.len()
+}

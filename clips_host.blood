@@ -1,0 +1,218 @@
+namespace parallax
+
+// Where the sound files come from: the list in parallax.json, and one worker
+// that reads. The frame loop asks for the next seconds of what plays and takes
+// what has arrived. It never opens a file itself.
+priv const AHEAD:u64 = 3               // seconds of a voice or music kept ready
+
+pub struct ClipJob {
+    root:str
+    path:str
+    file:u64
+    ticket:u32
+    kind:i32
+    at:u64                             // first frame in the file
+    from:u64                           // the same, counted on after each round
+    frames:u64                         // 0 for the head
+}
+
+pub struct ClipPiece {
+    file:u64
+    ticket:u32
+    from:u64
+    form:soundfile.Wav
+    bytes:Vec<u8>
+    good:bool
+}
+
+// By event code. Sparks and messages keep their own sound.
+priv const CUE_NAMES:[str;20] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open","checkpoint","key","power","spawn","","","push","respawn"]
+
+// sounds/<1 to 40 of a-z 0-9 _>_<16 hex digits>.wav
+priv fn sound_path(path:str,ending:str) -> bool {
+    let name=(path.strip_prefix("sounds/") ?? return false).strip_suffix(ending) ?? return false
+    let n=name.len()
+    if n<18 || n>57 || name.byte(n-17)!='_' { return false }
+    for i in 0u64..n {
+        let c=name.byte(i)
+        if !((c>='0' && c<='9') || (c>='a' && c<=(if i>n-17 { 102u8 } else { 122u8 })) || (c=='_' && i<=n-17)) { return false }
+    }
+    true
+}
+
+priv fn plain_name(name:str) -> bool {
+    if name.is_empty() || name.len()>40 { return false }
+    for i in 0u64..name.len() { if name.byte(i)<32 || name.byte(i)>126 { return false } }
+    true
+}
+
+/// `sounds` and `cues` of a manifest. .None when they do not follow PLAY.md.
+pub fn clips_list(manifest:str) -> Option<Clips> {
+    let c=Clips {}
+    let doc=std.json.Value.parse(manifest) ?? return .None
+    if doc.get_view("sounds") is .Some(rows) {
+        if !rows.is_array() || rows.len()==0 || rows.len()>64 { return .None }
+        let last=0i64
+        for i in 0u64..rows.len() {
+            let row=rows.at_view(i) ?? return .None
+            if !row.is_object() { return .None }
+            let fields=5u64
+            if row.get_view("original") is .Some(first) {
+                let path=first.as_str() ?? return .None
+                if !sound_path(path,".wav") && !sound_path(path,".mp3") && !sound_path(path,".ogg") { return .None }
+                fields=6
+            }
+            if row.len()!=fields || !plain_name((row.get_view("name") ?? return .None).as_str() ?? return .None) { return .None }
+            let id=whole(row,"id",last+1,64,.None) ?? return .None
+            let volume=whole(row,"volume",0,100,.None) ?? return .None
+            let kind=match (row.get_view("kind") ?? return .None).as_str() ?? return .None {
+                "effect" => EFFECT, "voice" => VOICE, "music" => MUSIC, _ => return .None
+            }
+            let path=(row.get_view("file") ?? return .None).as_str() ?? return .None
+            if !sound_path(path,".wav") { return .None }
+            c.files.push(ClipFile { id:id.to_i32(),path:path.clone(),kind,volume:volume.to_f32()/100.0 })
+            last=id
+        }
+    }
+    if doc.get_view("cues") is .Some(cues) {
+        if !cues.is_object() { return .None }
+        let known=0u64
+        for code in 0u64..20u64 {
+            let name=CUE_NAMES[code]
+            if name.is_empty() || cues.get_view(name) is .None { continue }
+            c.cues[code]=(whole(cues,name,0,64,.None) ?? return .None).to_i32()
+            known+=1
+        }
+        if known!=cues.len() { return .None }
+    }
+    .Some(move c)
+}
+
+// Only what this game can play is read.
+priv fn clips_keep(mut c:Clips,named:Vec<i32>) {
+    let kept:Vec<ClipFile> = []
+    for f in c.files {
+        let used=false
+        for id in named { used=used || id==f.id }
+        for id in c.cues { used=used || id==f.id }
+        if used { kept.push(f.clone()) }
+    }
+    c.files=move kept
+}
+
+/// The sounds of the game that starts now. `named` are the numbers its scenes use
+/// beside the cues. Parts still on their way for an
+/// earlier game are dropped by their ticket.
+pub fn clips_open(mut c:Clips,root:str,manifest:str,named:Vec<i32>) -> bool {
+    let tickets=c.tickets+1
+    let waiting=c.waiting
+    let wait=c.wait
+    let next=clips_list(manifest)
+    let good=next is .Some
+    c=if next is .Some(list) { list } else { Clips {} }
+    c.tickets=tickets
+    c.first=tickets
+    c.waiting=waiting
+    c.wait=wait
+    c.root=root.clone()
+    clips_keep(mut c,named)
+    good
+}
+
+priv fn read_piece(job:ClipJob) -> Option<(soundfile.Wav,Vec<u8>)> needs { std.sys.Fs } {
+    let path=project_file(job.root,job.path) ?? return .None
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    let out=read_open(fd,job)
+    let _=try std.sys.Fs.close(move fd)
+    move out
+}
+
+priv fn read_open(fd:std.os.Fd,job:ClipJob) -> Option<(soundfile.Wav,Vec<u8>)> needs { std.sys.Fs } {
+    let st=std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) { return .None }
+    let head=std.bytes.Bytes.new()
+    let _=std.sys.Fs.read_at(fd,0,soundfile.HEADER,mut head) ?? return .None
+    let size=std.sys.Fs.size(fd) ?? return .None
+    let form=soundfile.wav(head.view_of(),size) ?? return .None
+    let rate=form.rate.to_u64()
+    if form.frames>rate*(if job.kind==EFFECT { 30u64 } else if job.kind==VOICE { 120u64 } else { 600u64 }) { return .None }
+    // Nobody knows the rate before the head: an effect whole, else a second.
+    let frames=if job.frames==0 { if job.kind==EFFECT { form.frames } else { rate } } else { job.frames }
+    let at=std.num.min(job.at,form.frames)
+    let w=(form.channels*2).to_u64()
+    let want=std.num.min(frames,form.frames-at)*w
+    let bytes=std.bytes.Bytes.new()
+    let got=std.sys.Fs.read_at(fd,soundfile.HEADER+at*w,want,mut bytes) ?? return .None
+    if got!=want || want==0 { return .None }
+    .Some((form,std.bytes.Bytes.into_vec(move bytes)))
+}
+
+/// Fork this once beside the frame loop. It ends when `jobs` is closed.
+pub fn clip_reader(jobs:std.sync.Channel<ClipJob>,pieces:std.sync.Channel<ClipPiece>) needs { std.sys.Fs } {
+    loop {
+        let .Ok(job)=(try jobs.recv()) else { return }
+        let p=ClipPiece { file:job.file,ticket:job.ticket,from:job.from,form:soundfile.Wav {},bytes:[],good:false }
+        if read_piece(job) is .Some(r) { p.form=r.0; p.bytes=r.1.clone(); p.good=true }
+        if pieces.try_send(move p) is .Err(_) { return }
+    }
+}
+
+priv fn clips_take(mut c:Clips,move p:ClipPiece) needs { std.sys.Stdio } {
+    c.waiting-=1
+    if p.ticket==c.first {
+        // Tools draw from copies without the files, so one line is enough.
+        if !p.good && !c.told { c.told=true; std.sys.Stdio.eprintln("Cannot use ${c.files[p.file].path}. It stays silent. Run project_check.") }
+        c.files[p.file].form=p.form
+        c.files[p.file].state=if p.good { 1i32 } else { -1i32 }
+        c.files[p.file].head=p.bytes
+        return
+    }
+    for k in 0u64..c.shots.len() { if c.shots[k].ticket==p.ticket { part_in(mut c.files,mut c.shots[k],move p); return } }
+    for k in 0u64..c.tracks.len() { if c.tracks[k].ticket==p.ticket { part_in(mut c.files,mut c.tracks[k],move p); return } }
+}
+
+priv fn part_in(mut files:Vec<ClipFile>,mut clip:Clip,move p:ClipPiece) {
+    if p.good { clip.parts.push(ClipPart { from:p.from,bytes:p.bytes }) } else { files[p.file].state= -1 }
+}
+
+// The next seconds of one voice or piece of music.
+priv fn clip_ask(f:ClipFile,mut p:Clip,root:str,mut waiting:u64,jobs:std.sync.Channel<ClipJob>) {
+    if f.state!=1 || whole_file(f) || p.to==0.0 { return }
+    let rate=f.form.rate.to_u64()
+    let end=f.form.frames
+    if p.asked==0 { p.asked=head_frames(f) }
+    while p.asked<p.at.to_u64()+AHEAD*rate && (p.around || p.asked<end) {
+        let at=p.asked%end
+        let frames=std.num.min(rate,end-at)
+        if jobs.try_send(ClipJob { root:root.clone(),path:f.path.clone(),file:p.file,ticket:p.ticket,kind:f.kind,at,from:p.asked,frames }) is .Err(_) { return }
+        p.asked+=frames
+        waiting+=1
+    }
+}
+
+/// Once per frame: take what the worker has read and ask for what comes next.
+pub fn clips_feed(mut c:Clips,jobs:std.sync.Channel<ClipJob>,pieces:std.sync.Channel<ClipPiece>) needs { std.sys.Stdio } {
+    loop {
+        // Recorded games must sound the same each time, so there the frame waits.
+        if c.wait && c.waiting>0 {
+            let .Ok(p)=(try pieces.recv()) else { break }
+            clips_take(mut c,move p)
+            continue
+        }
+        let .Ok(p)=pieces.try_recv() else { break }
+        clips_take(mut c,move p)
+    }
+    if !c.asked {
+        c.asked=true
+        // Music first, since the title already plays it.
+        for kind in [MUSIC,EFFECT,VOICE] {
+            for i in 0u64..c.files.len() {
+                if c.files[i].kind!=kind { continue }
+                let job=ClipJob { root:c.root.clone(),path:c.files[i].path.clone(),file:i,ticket:c.first,kind,at:0,from:0,frames:0 }
+                if jobs.try_send(move job) is .Ok { c.waiting+=1 }
+            }
+        }
+    }
+    for k in 0u64..c.shots.len() { clip_ask(c.files[c.shots[k].file],mut c.shots[k],c.root,mut c.waiting,jobs) }
+    for k in 0u64..c.tracks.len() { clip_ask(c.files[c.tracks[k].file],mut c.tracks[k],c.root,mut c.waiting,jobs) }
+}

@@ -1,0 +1,88 @@
+namespace assets
+
+test "live aim follows a rotated parent and reports weighted travel and angular error" {
+    let r=live_rig(banner(banner_chain()).view_of(),2)?
+    let q=[0.0f64,0.0,0.0,1.0]
+    assert live_root(mut r,0,[0.0;3],q)
+    let a=Aim { node:0,target:[2.0,0.0,0.0],weight:0.5,yaw:[-40.0,60.0] }
+    let first=live_aim(mut r,a) ?? { assert false; return }
+    assert first.limited && near(first.desired[0],90.0) && near(first.applied[0],30.0)
+    assert near(first.residual,60.0) && near(first.direction[0],0.5)
+    assert live_blend(mut r,1,q,q,1.0)
+    let child=live_aim(mut r,Aim { node:1,target:[2.0,1.0,0.0],yaw:[-85.0,85.0] }) ?? { assert false; return }
+    assert near(child.desired[0],60.0) && near(child.direction[0],1.0) && near(child.residual,0.0)
+    assert live_root(mut r,0,[0.0;3],q)
+    a.target=[0.0,3.0,0.0]
+    a.weight=1.0
+    a.offset=[0.0,13.0]
+    let up=live_aim(mut r,a) ?? { assert false; return }
+    assert up.limited && near(up.desired[0],0.0) && near(up.applied[1],35.0) && near(up.residual,55.0)
+    assert live_root(mut r,0,[0.0;3],q)
+    let behind=live_aim(mut r,Aim { node:0,target:[0.0,0.0,-2.0] }) ?? { assert false; return }
+    assert behind.limited && near(behind.desired[0],180.0) && near(behind.applied[0],60.0)
+    assert live_root(mut r,0,[0.0;3],q)
+    let rotated=live_aim(mut r,Aim { node:0,forward:[1.0,0.0,0.0],target:[1.0,1.0,1.0],pitch:[-60.0,60.0] }) ?? { assert false; return }
+    assert near(rotated.desired[0],-45.0) && near(rotated.residual,0.0)
+}
+
+test "an offset aiming point travels with its pivot and avoids parallax error" {
+    let r=live_rig(banner(banner_chain()).view_of(),2)?
+    let q=[0.0f64,0.0,0.0,1.0]
+    for side in [-0.15f64,0.0,0.15] {
+        assert live_root(mut r,0,[0.0;3],q)
+        let anchor=[side,0.12f64,0.04]
+        let hit=live_aim(mut r,Aim { node:0,anchor,target:[0.4,0.55,1.4] }) ?? { assert false; return }
+        assert !hit.limited && near(hit.residual,0.0)
+        let actual=point(r.world[0],anchor)
+        assert rig_norm(rig_delta(actual,hit.origin))<1e-8
+        assert rig_norm(rig_delta(actual,anchor))>0.005
+    }
+    assert live_root(mut r,0,[0.0;3],q)
+    let before=r.world.clone()
+    assert live_aim(mut r,Aim { node:0,anchor:[0.0,0.2,0.0],target:[0.0,0.1,0.0] }) is .None
+    assert live_aim(mut r,Aim { node:0,anchor:[0.2,0.0,0.0],target:[0.0,2.0,0.0] }) is .None
+    assert r.world==before
+}
+
+test "invalid steering leaves root, children and meshes in place" {
+    let r=live_rig(banner(banner_chain()).view_of(),0)?
+    let before=r.world.clone()
+    let goal=[1.0f64;3]
+    for bad in [Aim { node:0,target:[0.0;3] },Aim { node:90,target:goal },
+        Aim { node:0,target:goal,up:[0.0,0.0,1.0] },Aim { node:0,target:goal,forward:[1.0;3] },
+        Aim { node:0,target:goal,weight:1.01 },Aim { node:0,target:goal,offset:[181.0,0.0] },
+        Aim { node:0,target:goal,pitch:[-100.0,12.0] },Aim { node:0,target:goal,yaw:[5.0,8.0] }] {
+        assert live_aim(mut r,bad) is .None && r.world==before
+    }
+    let off=live_aim(mut r,Aim { node:0,target:goal,weight:0.0 }) ?? { assert false; return }
+    assert r.world==before && off.applied==[0.0,0.0]
+    let bytes=banner(banner_chain().replace("{\"children\":[1]}","{\"scale\":[1,2,1],\"children\":[1]}"))
+    let scaled=live_rig(bytes.view_of(),2)?
+    assert live_aim(mut scaled,Aim { node:0,target:goal }) is .None
+    let compensated=banner(banner_chain().replace("{\"children\":[1]}","{\"scale\":[2,1,1],\"children\":[1]}")
+        .replace("{\"translation\":[0,1,0],\"children\":[3]}","{\"scale\":[0.5,1,1],\"translation\":[0,1,0],\"children\":[3]}"))
+    let nested=live_rig(compensated.view_of(),0)?
+    let original=nested.world.clone()
+    assert live_rotation(nested,1) is .Some(_)
+    assert live_aim(mut nested,Aim { node:1,target:goal }) is .None && nested.world==original
+}
+
+test "angular recoil brakes, restarts, clamps repeated kicks and settles exactly" {
+    let s=Recoil {}
+    let zero=[0.0f64;2]
+    assert recoil_step(mut s,[150.0,-480.0],false)
+    assert s.angle[0]>0.0 && s.angle[1]< -1.0
+    let at=s.angle
+    assert !recoil_step(mut s,[35.0,0.0],true) && !recoil_step(mut s,[0.0,901.0],false)
+    assert s.angle==at
+    assert recoil_step(mut s,zero,true) && s.recovering
+    assert s.angle[0]<at[0] && s.angle[1]<0.0 && s.angle[1]>at[1]
+    assert recoil_step(mut s,[-480.0,700.0],false) && !s.recovering
+    for _ in 0u64..90 {
+        assert recoil_step(mut s,[900.0,-900.0],false)
+        assert s.angle[0].abs()<=45.0 && s.angle[1].abs()<=45.0
+    }
+    for _ in 0u64..160 { assert recoil_step(mut s,zero,false) }
+    assert s.angle==zero && s.velocity==zero && !s.recovering
+    assert recoil_step(mut s,zero,true) && !s.recovering
+}

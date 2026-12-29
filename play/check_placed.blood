@@ -1,0 +1,170 @@
+namespace play
+
+// Checks that need the real sizes of the models: what stands inside what.
+
+/// What surely cannot work in a scene that already passed `faults`.
+pub fn check_placed(doc:Doc,extents:[i32]) -> Vec<Issue> { survey_placed(doc,extents).sure }
+
+priv fn survey_placed(doc:Doc,extents:[i32]) -> Notes {
+    let out=Notes {}
+    // Placement checks also run before a streamed world has been bound.
+    if !fits_models(doc,extents) { return out }
+    let s=State { seed:1 }
+    build(mut s,doc,extents)
+    let f=facts_of(doc)
+    let near=Solids {}
+    gather(s,mut near)
+    if s.no_ground>0 { check_footing(s,f,near,mut out) }
+    let fixed=Solids {}
+    let walls=Solids {}
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        // Things that move, open or break can clear the way.
+        if one_way(s,k) || s.motion[k]!=STILL || s.role[k]==CRATE || s.role[k]==DOOR || (damageable(s,k) && f.most[8]>0) { continue }
+        walls.list[walls.count]=k.to_u32()
+        walls.count+=1
+        if f.hidden.contains(s.objects[k].id.to_i32()) { continue }
+        fixed.list[fixed.count]=k.to_u32()
+        fixed.count+=1
+    }
+    for i in 0u64..s.base.to_u64() {
+        let role=s.role[i]
+        if has(s.flags[i],TEMPLATE) { continue }
+        let wanted=(role==PICKUP || role==ALLY) && !has(s.flags[i],OPTIONAL)
+        let goal=role==GOAL && has(s.settings[19],WIN_GOAL)
+        if i==s.player.to_u64() || wanted || goal || role==KEY || role==SWITCH { check_area(s,f,i,mut out) }
+        let needed=role==KEY || goal || (wanted && has(s.settings[19],WIN_COLLECT))
+        let stays=s.motion[i]==STILL || s.motion[i]==SPIN || s.motion[i]==BOB
+        if needed && stays { check_shut_in(s,f,fixed,walls,i,mut out) }
+    }
+    out
+}
+
+priv fn number_of(s:State,i:u64) -> i32 { s.objects[i].id.to_i32() }
+priv fn role_name(s:State,i:u64) -> str { ROLES[s.role[i].to_u64()].clone() }
+
+priv fn check_footing(s:State,f:Facts,near:Solids,mut out:Notes) {
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    if !held(s,near,p.x,p.y,p.z) {
+        let hope=may_land(s,f,p)
+        let why=if hope { "They may still land on something nearby or something that moves." } else { "Nothing is near enough to land on." }
+        note(mut out,!hope,"no_footing",number_of(s,me),"The player starts where nothing holds them. $why Put a wide enough platform or wall under the player.")
+    }
+    for i in 0u64..s.base.to_u64() {
+        if s.role[i]!=CHECKPOINT || has(s.flags[i],TEMPLATE) || held_at(s,near,i) { continue }
+        let hope=may_land(s,f,s.objects[i])
+        let why=if hope { "may fall again, unless something nearby or something that moves catches them" } else { "falls again" }
+        note(mut out,!hope,"no_footing",number_of(s,i),"Checkpoint ${number_of(s,i)} has nothing under it, so a player who returns there $why. Put it on a platform or wall.")
+    }
+}
+
+/// Falling 8 m below the ground takes a while. Is there anything to steer to,
+/// or that could come by?
+priv fn may_land(s:State,f:Facts,p:Object) -> bool {
+    let me=s.player.to_u64()
+    let time=(2.0*(p.y+8.0)/tenths(f.least[7])).sqrt()
+    let far=tenths(std.num.max(f.most[1],if f.most[4]>0 { f.most[3] } else { 0 }))*time
+    for k in 0u64..s.base.to_u64() {
+        let role=s.role[k]
+        if k==me || has(s.flags[k],TEMPLATE) || !(role==PLATFORM || role==WALL || role==CRATE || role==DOOR || has(s.flags[k],SOLID)) { continue }
+        if s.motion[k]!=STILL || !present(s,k) { return true }
+        if s.objects[k].y+s.tall[k]<=p.y+STEP_UP && distance(s.objects[k].x-p.x,s.objects[k].z-p.z)<=far+s.reach[k] { return true }
+    }
+    false
+}
+
+/// Things to touch that lie outside the play area, or off the line or behind
+/// the start of a player who cannot turn there.
+priv fn check_area(s:State,f:Facts,i:u64,mut out:Notes) {
+    let me=s.player.to_u64()
+    let p=s.objects[i]
+    let id=number_of(s,i)
+    let role=role_name(s,i)
+    // How close the player's middle must come, and how far the thing itself goes.
+    let touch=if i==me { 0.0 } else { s.reach[i]+s.reach[me]+SOLID_REACH }
+    let walks=s.motion[i]>=CHASE && s.motion[i]<=WANDER || s.motion[i]==FOLLOW
+    let path=if s.motion[i]==PATROL || s.motion[i]==ORBIT || s.motion[i]==SCROLL { tenths(s.range[i]) } else { 0.0 }
+    let pulled=f.magnet && s.role[i]==PICKUP
+    let wide=tenths(s.settings[21])
+    let deep=tenths(s.settings[22])
+    let dx=if wide>0.0 { (p.x-s.settings[23].to_f64()).abs()-larger(0.0,wide-s.reach[me]) } else { 0.0 }
+    let dz=if deep>0.0 { (p.z-s.settings[24].to_f64()).abs()-larger(0.0,deep-s.reach[me]) } else { 0.0 }
+    let gap=larger(dx,dz)
+    if i==me && gap>s.reach[me] {
+        note(mut out,false,"outside_bounds",id,"The player starts outside the play area and is moved to its edge. Move it inside bound_x and bound_z, or enlarge them.")
+    } else if gap>touch {
+        let sure=!walks && !pulled && gap>touch+path
+        let hope=if sure { "" } else if pulled { " Only a magnet could pull it in." } else { " It may move into reach." }
+        note(mut out,sure,"outside_bounds",id,"$id is a $role outside the play area.$hope Move it inside bound_x and bound_z, or enlarge them.")
+    }
+    if i==me || walks || path>0.0 { return }
+    let sure=!f.teleports && !pulled
+    let hope=if sure { "" } else if pulled { " Only a magnet could pull it over." } else { " Only a teleport could take them there." }
+    if s.settings[0]==1 && (p.z-s.objects[me].z).abs()>touch {
+        note(mut out,sure,"off_track",id,"$id is a $role beside the line the player slides on, out of touch.$hope Give it z ${s.objects[me].z.to_i32()}.")
+    }
+    if s.settings[0]==2 && p.z-s.objects[me].z>touch {
+        note(mut out,sure,"off_track",id,"$id is a $role behind the runner, who only moves toward -Z.$hope Give it a z below ${s.objects[me].z.to_i32()}.")
+    }
+}
+
+priv fn check_shut_in(s:State,f:Facts,fixed:Solids,walls:Solids,i:u64,mut out:Notes) {
+    let lasting=shut_in(s,fixed,i)
+    let wall=lasting ?? (shut_in(s,walls,i) ?? return)
+    let pulled=f.magnet && s.role[i]==PICKUP
+    let sure=lasting.is_some() && !f.teleports && !pulled
+    let top=((s.objects[wall].y+s.tall[wall])*10.0+0.999).to_i32()
+    let reason=if sure { "where nobody can reach it" } else if lasting.is_none() { "until a rule hides that" } else if pulled { "where only a magnet could free it" } else { "where only a teleport could reach it" }
+    note(mut out,sure,"inside_solid",number_of(s,i),"${number_of(s,i)} is a ${role_name(s,i)} inside ${number_of(s,wall)}, a solid ${role_name(s,wall)}, $reason. Move it, or set its lift to $top to put it on top.")
+}
+
+priv fn held(s:State,near:Solids,x:f64,y:f64,z:f64) -> bool {
+    let (_,on)=floor_under(s,near,x,z,s.reach[s.player.to_u64()]*0.6,y,s.player.to_u64())
+    on>0
+}
+
+/// As `place_player` would do it.
+priv fn held_at(s:State,near:Solids,i:u64) -> bool {
+    let there=s.clone()
+    let me=s.player.to_u64()
+    there.objects[me].x=s.objects[i].x
+    there.objects[me].y=s.objects[i].y
+    there.objects[me].z=s.objects[i].z
+    stand_clear(mut there,near.land)
+    held(there,near,there.objects[me].x,there.objects[me].y,there.objects[me].z)
+}
+
+/// The solid around thing i when no place next to it is free for the player.
+priv fn shut_in(s:State,fixed:Solids,i:u64) -> Option<u64> {
+    let me=s.player.to_u64()
+    let r=s.reach[me]
+    let p=s.objects[i]
+    let around=for n in 0u64..fixed.count {
+        let k=fixed.list[n].to_u64()
+        if k!=i && overlaps(p.y,s.tall[i],s.objects[k].y,s.tall[k]) && touches(s,k,p.x,p.z,0.01) { break Option.Some(k) }
+    } else { Option.None }
+    let _=around ?? return .None
+    // Beside it, on top of what surrounds it, and jumping from below.
+    for y in [p.y,p.y+s.tall[i]-0.05,p.y-s.tall[me]+0.05] {
+        if y< -0.001 { continue }
+        for ring in 0i32..3 {
+            let d=(r+s.reach[i])*(if ring==0 { 0.97 } else if ring==1 { 0.6 } else { 0.0 })
+            for step in 0i32..(if ring==2 { 1i32 } else { 24i32 }) {
+                let (sin,cos)=sin_cos(step.to_f64()/24.0)
+                if free_spot(s,fixed,p.x+sin*d,y,p.z+cos*d,i) { return .None }
+            }
+        }
+    }
+    around
+}
+
+priv fn free_spot(s:State,fixed:Solids,x:f64,y:f64,z:f64,skip:u64) -> bool {
+    let me=s.player.to_u64()
+    for n in 0u64..fixed.count {
+        let k=fixed.list[n].to_u64()
+        if k==skip || !overlaps(y+STEP_UP,larger(0.05,s.tall[me]-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+        if touches(s,k,x,z,s.reach[me]*0.95) { return false }
+    }
+    true
+}

@@ -1,0 +1,193 @@
+namespace play
+
+/// Won by walking three metres to the right.
+priv fn stage() -> Doc {
+    let d=world_of(WIN_GOAL)
+    let _=add(mut d,GOAL,3,0,3,1)
+    d
+}
+
+priv fn bytes_of(d:Doc) -> Vec<u8> { encode(d,SHAPES) ?? [] }
+
+/// Enter a level, walk to the goal and carry on.
+priv fn through(d:Doc,carried:[u8]) -> (State,[u8;128]) {
+    let s=State {}
+    let _=enter(mut s,bytes_of(d),3,carried)
+    let at_start=s.clone()
+    let _=hold(mut s,200,100,0,0)
+    (move at_start,carry(s))
+}
+
+test "lives, health and what a rule set go into the next level" {
+    let s=begin(stage())
+    assert carry(s)==[0u8;128]
+    set_number(mut s,6,35)
+    set_number(mut s,14,9)
+    s.lives=4
+    s.health=7
+    s.keys=2
+    s.shield=500
+    s.phase=3
+    s.score=120
+    let _=hold(mut s,200,100,0,0)
+    assert s.status==WON
+    let kept=carry(s)
+    assert kept[0]==1
+
+    let (next,_)=through(stage(),kept)
+    assert next.lives==4 && next.health==7 && next.settings[6]==35 && next.settings[14]==9 && next.settings[1]==55
+    // Fresh in every other way.
+    assert next.tick==0 && next.status==PLAYING && next.score==0 && next.keys==0 && next.shield==0 && next.phase==0 && next.seed==3
+    let _=hold(mut next,1,0,0,JUMP)
+    assert next.vel_y>0.0
+    s.status=LOST
+    assert carry(s)==[0u8;128]
+}
+
+test "an ability stays, also through a level that has the same number itself" {
+    let first=begin(stage())
+    set_number(mut first,6,25)
+    let _=hold(mut first,200,100,0,0)
+    let same=stage()
+    same.settings[6]=25
+    let (_,kept)=through(same,carry(first))
+    let none=stage()
+    none.settings[6]=0
+    let (third,_)=through(none,kept)
+    assert third.settings[6]==25
+}
+
+test "health fits the new level, and who wins while down starts whole" {
+    let s=begin(stage())
+    set_number(mut s,14,9)
+    s.health=9
+    s.status=WON
+    s.changed=0
+    let small=stage()
+    small.settings[14]=2
+    let (next,_)=through(small,carry(s))
+    assert next.health==2
+    s.health=0
+    let (up,_)=through(small,carry(s))
+    assert up.health==2 && up.lives==s.lives
+}
+
+/// A gem, and a goal on a block two metres high.
+priv fn ledge() -> Doc {
+    let d=world_of(WIN_GOAL)
+    let gem=add(mut d,PICKUP,2,0,3,1)
+    let _=add(mut d,WALL,8,0,2,2)
+    let top=add(mut d,GOAL,8,0,3,1)
+    put(mut d,top,13,20)
+    when(mut d,2,gem,1,FIRST_SET+5,0,25,0)
+    d
+}
+
+/// Walk up to the block, then jump against it.
+priv fn climb(mut s:State) {
+    let _=hold(mut s,200,100,0,0)
+    let _=hold(mut s,200,100,0,JUMP)
+}
+
+test "a gem gives the jump that the goal needs, here and in the next level" {
+    let d=ledge()
+    let s=begin(d)
+    assert setting(s,6)==0
+    climb(mut s)
+    assert setting(s,6)==25 && s.status==WON
+    let kept=carry(s)
+    // The same without the rule: only the jump that was carried in gets there.
+    d.rules.clear()
+    for (bytes,want) in [(kept,WON),([0u8;128],PLAYING)] {
+        assert enter(mut s,bytes_of(d),1,bytes)
+        climb(mut s)
+        assert s.status==want
+    }
+}
+
+test "every number of the player can be set to both ends of its range, saved and loaded" {
+    for n in 0u64..PLAYER_NUMBERS.len() {
+        let k=PLAYER_NUMBERS[n]
+        for value in [SETTING_LOW[k],SETTING_HIGH[k]] {
+            let d=world_of(WIN_GOAL)
+            let _=add(mut d,GOAL,90,0,3,1)
+            when(mut d,1,0,0,FIRST_SET+n.to_i32(),0,value,0)
+            let s=begin(d)
+            let _=hold(mut s,1,0,0,0)
+            std.r#test.assert_eq("setting $k",setting(s,k),value)
+            assert s.changed==bit(k)
+            let _=hold(mut s,90,50,50,7)
+            let back=State {}
+            assert load(mut back,dump(s),bytes_of(d)) && digest(back)==digest(s)
+        }
+    }
+}
+
+test "more hearts start empty, fewer cut the health" {
+    let d=stage()
+    when(mut d,1,0,0,FIRST_SET+12,0,5,0)
+    when(mut d,9,0,1,7,0,9,0)
+    when(mut d,9,0,2,FIRST_SET+12,0,2,0)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert s.health==3
+    let _=hold(mut s,12,0,0,0)
+    assert s.health==5
+    let back=State {}
+    assert load(mut back,dump(s),bytes_of(d)) && back.health==5
+    let _=hold(mut s,12,0,0,0)
+    assert s.health==2
+}
+
+test "nothing carried is a plain start and a plain load" {
+    let payload=bytes_of(stage())
+    let plain=State {}
+    let same=State {}
+    assert start(mut plain,payload,5) && enter(mut same,payload,5,[0u8;128]) && digest(plain)==digest(same)
+    let _=hold(mut plain,20,100,0,0)
+    assert resume(mut same,dump(plain),payload,[0u8;128]) && digest(plain)==digest(same)
+}
+
+test "a save of a later level loads with what was carried into it, and only with that" {
+    let s=begin(stage())
+    set_number(mut s,6,35)
+    s.lives=9
+    let _=hold(mut s,200,100,0,0)
+    let kept=carry(s)
+    let payload=bytes_of(stage())
+    assert enter(mut s,payload,3,kept)
+    let _=hold(mut s,20,100,0,JUMP)
+    let saved=dump(s)
+    let back=State {}
+    assert resume(mut back,saved,payload,kept) && digest(back)==digest(s)
+    let was=digest(back)
+    assert !load(mut back,saved,payload) && !resume(mut back,saved,payload,[0u8;128]) && digest(back)==was
+}
+
+test "bytes that no won level gives are refused and change nothing" {
+    let s=begin(stage())
+    set_number(mut s,6,35)
+    set_number(mut s,14,5)
+    s.status=WON
+    let good=carry(s)
+    let payload=bytes_of(stage())
+    let was=digest(s)
+    // Version, lives, health, marks, settings, the end.
+    for (at,value) in [(0u64,2u8),(0u64,0u8),(1u64,1u8),(4u64,0u8),(4u64,100u8),(8u64,6u8),(12u64,1u8),(15u64,128u8),(20u64,1u8),(40u64,201u8),(43u64,255u8),(72u64,0u8),(120u64,1u8),(127u64,1u8)] {
+        let bad=good
+        bad[at]=value
+        std.r#test.assert_eq("byte $at",enter(mut s,payload,1,bad),false)
+        assert !resume(mut s,dump(s),payload,bad)
+    }
+    s.changed=bit(6)
+    let much=carry(s)
+    much[8]=100
+    assert !enter(mut s,payload,1,much)
+    much[8]=99
+    let next=State {}
+    assert enter(mut next,payload,1,much) && next.health==3
+    s.changed=bit(6)|bit(14)
+    assert !enter(mut s,payload,1,good[0..127]) && !enter(mut s,payload,1,[]) && !enter(mut s,[],1,good)
+    assert digest(s)==was
+    assert enter(mut s,payload,1,good) && s.health==3
+}

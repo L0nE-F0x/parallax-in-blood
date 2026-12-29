@@ -1,0 +1,92 @@
+namespace swarm
+
+test "seeded points preserve every lane across pool chunk boundaries and levels of detail" {
+    provide { std.tasks.PoolTasks } {
+        let count = 2 * CHUNK + 1
+        let serial = stars(count, TIDAL, false)
+        let pool = stars(count, TIDAL, true)
+        let prefix = stars(GROUP + 3, TIDAL, false)
+        let other = stars(1, TIDAL + 1, false)
+        assert serial.len() == 4 * count
+        assert pool.len() == serial.len()
+        assert serial[0] != other[0]
+        for i in 0u64..serial.len() {
+            assert serial[i].to_bits() == pool[i].to_bits()
+            if i < prefix.len() { assert serial[i].to_bits() == prefix[i].to_bits() }
+        }
+    }
+}
+
+test "the generated field has a dense core and two arms aligned with TIDAL" {
+    provide { std.tasks.PoolTasks } {
+        let count = 8192u64
+        let cloud = stars(count, TIDAL, true)
+        let core = 0u64
+        let outer = 0u64
+        let aligned = 0u64
+        for i in 0u64..count {
+            let x = cloud[4 * i].to_f64()
+            let y = cloud[4 * i + 1]
+            let z = cloud[4 * i + 2].to_f64()
+            let attribute = cloud[4 * i + 3]
+            let radius = (x * x + z * z).sqrt()
+            assert radius.is_finite() && radius < 140.0
+            assert y.abs() < 9.0
+            assert attribute >= 0.0 && attribute < 1.0
+            if radius < 3.0 { core += 1 }
+            if radius > 14.0 {
+                outer += 1
+                let angle = std.f64.atan2(z, x) - 2.0157594606280327 * (radius / 100.0).ln()
+                if (2.0 * angle).cos() > 0.5 { aligned += 1 }
+            }
+        }
+        assert core > count / 30
+        assert outer > count / 2
+        assert aligned > outer * 8 / 10
+    }
+}
+
+test "parallel leapfrog agrees with serial integration including a partial final chunk" {
+    provide { std.tasks.PoolTasks } {
+        let count = 2 * CHUNK + 31
+        let points = stars(count, TIDAL, false)
+        let serial = orbits(points)
+        let pool = orbits(points)
+        let initial = checksum(serial, count)
+        for _ in 0..12 {
+            step(mut serial.view_of_mut(), false)
+            step(mut pool.view_of_mut(), true)
+        }
+        assert checksum(serial, count) != initial
+        assert checksum(serial, count) == checksum(pool, count)
+    }
+}
+
+test "one second of fixed steps follows the analytic shader orbits including the core" {
+    let points: Vec<f32> = [
+        0.0, 2.0, 0.0, 0.3,
+        3.0, -1.0, 4.0, 0.7,
+        60.0, 0.5, -80.0, 0.2,
+    ]
+    let bodies = orbits(points)
+    for _ in 0..120 { integrate(mut bodies.view_of_mut()) }
+    for i in 0u64..3u64 {
+        let x = points[4 * i]
+        let y = points[4 * i + 1]
+        let z = points[4 * i + 2]
+        let omega = 20.0 / (25.0 + x * x + z * z).sqrt()
+        let sc = omega.sin_cos()
+        assert (bodies[0].x[i] - (x * sc.1 - z * sc.0)).abs() < 0.004
+        assert (bodies[0].y[i] - y * sc.1).abs() < 0.004
+        assert (bodies[0].z[i] - (x * sc.0 + z * sc.1)).abs() < 0.004
+    }
+}
+
+test "unsupported counts and zero steps return before allocation or timing" {
+    provide { std.tasks.PoolTasks } {
+        assert stars(0, 0, true).is_empty()
+        assert stars(std.u64.MAX, 0, false).is_empty()
+        assert benchmark(MAX_STARS + 1, 1, false).contains("expected")
+        assert benchmark(1, 0, true).contains("expected")
+    }
+}

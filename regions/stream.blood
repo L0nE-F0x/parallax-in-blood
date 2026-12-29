@@ -1,0 +1,656 @@
+namespace regions
+
+// What to load, keep and drop. The host reports what arrived and carries out
+// the commands. All of the state is in flat arrays, so the browser can hold it
+// in Wasm memory and a test can compare both hosts byte for byte.
+pub const ABSENT:u8 = 0
+pub const LOADING:u8 = 1        // the host is reading it. It owns a cell.
+pub const ARRIVED:u8 = 2        // bytes are waiting for a PLACE command
+pub const LIVE:u8 = 3           // placements and solids are usable
+pub const FAILED:u8 = 4         // waiting to try again, or given up
+
+pub const LOAD:u32 = 1          // start reading row
+pub const CANCEL:u32 = 2        // stop reading row and ignore a late answer
+pub const PLACE:u32 = 3         // decode row into its cell, then call placed
+pub const DROP:u32 = 4          // the cell is free again
+pub const MODEL_LOAD:u32 = 5    // start reading the slot's model
+pub const MODEL_DROP:u32 = 6    // delete its GPU copy, or stop reading it
+
+pub const MAX_COMMANDS:u64 = 64
+pub const MAX_LOADS:u32 = 32
+pub const CELL_KIB:u32 = 24     // things of one square
+pub const MAX_BUILDS:u32 = 12   // models on their way at once, so a turn of the player changes the order soon
+pub const TROUBLE:u8 = 4        // failed attempts before the player is told
+priv const PICKS:u64 = 32
+priv const IDLE:u32 = 240       // steps an unused model is kept
+priv const MARGIN:u32 = 128     // metres that a model must be nearer to take the place of another one
+priv const NOWHERE:u32 = 4294967295
+
+@repr(C) @derive(Copy)
+pub struct Command {
+    pub kind:u32 = 0
+    pub index:u32 = 0           // row, or model slot
+    pub cell:u32 = 0
+    pub score:u32 = 0           // lower is more urgent
+}
+
+@repr(C)
+pub struct View {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub vx:f64 = 0.0            // metres per second
+    pub vz:f64 = 0.0
+    pub sight:f64 = 640.0       // everything nearer than this must be there
+    pub reach:f64 = 32.0        // solids within this distance come first
+    pub lead:f64 = 2.0          // seconds of travel to prepare for
+    pub memory:u32 = 262144     // KiB for placements and models
+    pub time:u32 = 1000         // microseconds a frame may spend on arrivals
+    pub loads:u32 = 24          // reads in flight, a quarter kept for urgent ones
+    pub all:u32 = 0             // 1 loads the whole world and drops nothing
+}
+
+@repr(C)
+pub struct Stream {
+    pub changes:Changes = Changes {}
+    pub gameplay:Changes = Changes {}  // derived from a play save, never part of PXRMOV01
+    pub tick:u32 = 0
+    pub cells:u32 = 0
+    pub count:u32 = 0           // commands from the last step
+    pub loading:u32 = 0
+    pub arrived:u32 = 0
+    pub live:u32 = 0
+    pub placements:u32 = 0
+    pub used:u32 = 0            // KiB reserved, including reads in flight
+    pub peak:u32 = 0
+    pub holes:u32 = 0           // regions in sight that cannot be drawn yet
+    pub blocked:u32 = 0         // regions in reach without solids
+    pub starved:u32 = 0         // wanted, but the memory budget is spent
+    pub spare:u32 = 0           // microseconds left for model uploads
+    pub loads:u32 = 0
+    pub drops:u32 = 0
+    pub cancels:u32 = 0
+    pub failures:u32 = 0
+    pub dead:u32 = 0            // wanted regions and models that keep failing
+    pub models_live:u32 = 0
+    pub models_busy:u32 = 0
+    pub shrink:u32 = 0          // how often the images of the models are halved
+    pub clear:u32 = 0           // metres that can be drawn without a hole
+    pub commands:[Command;64] = [Command {};64]
+    pub live_set:Slots = Slots {}
+    pub model:[u8;512] = [0u8;512]
+    pub model_tries:[u8;512] = [0u8;512]
+    pub model_wait:[u32;512] = [0u32;512]
+    pub model_idle:[u32;512] = [0u32;512]
+    pub model_near:[u32;512] = [0u32;512]   // metres to the nearest square that wants it now
+    pub state:[u8;4096] = [0u8;4096]
+    pub tries:[u8;4096] = [0u8;4096]
+    pub cell:[u16;4096] = [0u16;4096]   // cell + 1 for each row
+    pub owner:[u16;4096] = [0u16;4096]  // row + 1 for each cell
+    pub wait:[u32;4096] = [0u32;4096]
+    pub saved:u32 = 0           // unused time toward one indivisible PLACE
+    pub motion:[f64;2] = [0.0;2] // previous velocity, for a sudden reversal
+}
+
+/// Start with an empty set. cells is the number of regions the host has room
+/// for: its array holds cells * CELL_ITEMS things. shrink 1 loads the images of
+/// the models at half their size, 2 at a quarter.
+pub fn begin(mut s:Stream,cells:u32,shrink:u32) -> bool {
+    if cells==0 || cells.to_u64()>MAX_REGIONS || shrink>4 { return false }
+    s=Stream { cells,shrink }
+    true
+}
+
+/// How often to halve the images of all models so that the busiest place of the
+/// world fits into the memory in KiB. least is the wish of the quality setting.
+pub fn shrink_for(w:World,sight:f64,memory:u32,least:u32) -> u32 {
+    let far=(sight+OVERHANG.to_f64()).ceil().to_i32()
+    let ring=far/SIZE+1
+    let need=[0u64;5]
+    for row in 0u64..w.regions.to_u64() {
+        let r=w.rows[row]
+        let used=Slots {}
+        let cells=0u64
+        for rz in std.num.max(FIRST,r.rz-ring)..=std.num.min(LAST,r.rz+ring) {
+            for rx in std.num.max(FIRST,r.rx-ring)..=std.num.min(LAST,r.rx+ring) {
+                let at=w.at[square(rx,rz)]
+                let dx=std.num.max(0,(rx-r.rx).abs()-1)*SIZE
+                let dz=std.num.max(0,(rz-r.rz).abs()-1)*SIZE
+                if at==0 || dx*dx+dz*dz>far*far { continue }
+                join(mut used,w.rows[at.to_u64()-1].used)
+                cells+=1
+            }
+        }
+        let shapes=cells*CELL_KIB.to_u64()
+        let maps=0u64
+        for i in 0u64..w.slots.to_u64() {
+            if holds(used,i) { shapes+=w.models[i].kib.to_u64(); maps+=w.models[i].maps.to_u64() }
+        }
+        for k in 0u64..5 { need[k]=std.num.max(need[k],shapes+(maps>>(2*k.to_u32()))) }
+    }
+    let k=std.num.min(least,4u32)
+    // Some room stays for what reading ahead brings in.
+    while k<4 && need[k.to_u64()]*9/8>memory.to_u64() { k+=1 }
+    k
+}
+
+/// Graphics memory of a model in KiB.
+pub fn weight(s:Stream,m:Model) -> u32 { m.kib+(m.maps>>(s.shrink*2)) }
+
+pub const SPEED_LIMIT:f64 = 1000.0
+
+/// Check before reading any parcels. A rejected view can be corrected in place.
+pub fn check_view(v:View) -> i32 {
+    if !(v.x.abs()<=100000.0 && v.z.abs()<=100000.0) { return E_POSITION }
+    if !(v.vx.abs()<=SPEED_LIMIT && v.vz.abs()<=SPEED_LIMIT) { return E_VELOCITY }
+    if !(v.sight>=64.0 && v.sight<=704.0 && v.reach>=0.0 && v.reach<=256.0 &&
+         v.lead>=0.0 && v.lead<=10.0) { return E_RANGE }
+    if v.loads<1 || v.loads>MAX_LOADS || v.all>1 { return E_LIMITS }
+    OK
+}
+
+priv fn gap(p:f64,low:f64,high:f64) -> f64 { std.num.max(0.0,std.num.max(low-p,p-high)) }
+
+// Distance from a point to the region's square.
+priv fn away(r:Row,x:f64,z:f64) -> f64 {
+    let cx=(r.rx*SIZE).to_f64()
+    let cz=(r.rz*SIZE).to_f64()
+    let dx=gap(x,cx-64.0,cx+64.0)
+    let dz=gap(z,cz-64.0,cz+64.0)
+    (dx*dx+dz*dz).sqrt()
+}
+
+// Distance to anything solid in it, which may reach past the square.
+priv fn touch(r:Row,x:f64,z:f64) -> f64 {
+    let cx=(r.rx*SIZE).to_f64()
+    let cz=(r.rz*SIZE).to_f64()
+    let dx=gap(x,cx+r.min_x.to_f64(),cx+r.max_x.to_f64())
+    let dz=gap(z,cz+r.min_z.to_f64(),cz+r.max_z.to_f64())
+    (dx*dx+dz*dz).sqrt()
+}
+
+@derive(Copy)
+priv struct Need {
+    near:f64
+    ahead:f64
+    hard:bool
+    wanted:bool
+    score:u32
+}
+
+// The square under the player comes first, then the path ahead in the order of
+// travel, then what is in sight from near to far, then the rest. Whole eighths
+// of a metre and the row number break every tie, so the order never depends on
+// timing or on the order the host reported arrivals.
+priv fn need(v:View,r:Row,row:u64) -> Need {
+    let near=away(r,v.x,v.z)
+    let ahead=near
+    let path=0i32
+    for i in 1i32..=8 {
+        let t=v.lead*i.to_f64()*0.125
+        let x=v.x+v.vx*t
+        let z=v.z+v.vz*t
+        ahead=std.num.min(ahead,away(r,x,z))
+        if path==0 && touch(r,x,z)<=v.reach { path=i }
+    }
+    let hard=touch(r,v.x,v.z)<=v.reach
+    let class=if hard { 0u32 } else if near<=v.sight || path>0 { 1u32 } else { 2u32 }
+    let rank=if path>0 && !hard { path.to_u32() } else {
+        8+std.num.min(65000.0,(if class==2 { ahead } else { near })*8.0).to_u32()
+    }
+    Need { near,ahead,hard,score:class*268435456+rank*4096+row.to_u32(),
+           wanted:v.all==1 || hard || path>0 || near<=v.sight+128.0 || ahead<=v.sight+32.0 }
+}
+
+priv fn send(mut s:Stream,kind:u32,index:u64,cell:u64,score:u32) {
+    s.commands[s.count.to_u64()]=Command { kind,index:index.to_u32(),cell:cell.to_u32(),score }
+    s.count+=1
+}
+
+priv fn room(s:Stream) -> bool { s.count.to_u64()<MAX_COMMANDS }
+
+// Give the cell back. Late bytes for a cancelled row are refused by arrive().
+priv fn release(mut s:Stream,w:World,row:u64) {
+    let cell=s.cell[row].to_u64()-1
+    let state=s.state[row]
+    if state==LOADING { s.loading-=1; s.cancels+=1 }
+    if state==ARRIVED {
+        // A more urgent read may need this cell on the very frame its bytes
+        // were chosen for decoding. Do not publish a stale PLACE to the host.
+        for i in 0u64..s.count.to_u64() {
+            if s.commands[i].kind!=PLACE || s.commands[i].index.to_u64()!=row { continue }
+            s.count-=1
+            for j in i..s.count.to_u64() { s.commands[j]=s.commands[j+1] }
+            break
+        }
+        s.arrived-=1
+        s.drops+=1
+    }
+    if state==LIVE { s.live-=1; s.placements-=w.rows[row].count; s.drops+=1 }
+    s.state[row]=ABSENT
+    s.cell[row]=0u16
+    s.owner[cell]=0u16
+    s.used-=CELL_KIB
+    send(mut s,if state==LOADING { CANCEL } else { DROP },row,cell,0)
+}
+
+@derive(Copy)
+priv struct Pick {
+    score:u32 = 4294967295
+    row:u64 = 0
+}
+
+// Keep the most urgent few in order. A step never starts more than that.
+priv fn keep(mut list:[Pick;32],mut n:u64,p:Pick) {
+    if n==PICKS && list[n-1].score<=p.score { return }
+    if n<PICKS { n+=1 }
+    let i=n-1
+    while i>0 && list[i-1].score>p.score { list[i]=list[i-1]; i-=1 }
+    list[i]=p
+}
+
+// The least urgent cell, optionally only among reads that are in flight.
+priv fn worst(s:Stream,w:World,v:View,flying:bool) -> Pick {
+    let found=Pick { score:0 }
+    for c in 0u64..s.cells.to_u64() {
+        if s.owner[c]==0 { continue }
+        let row=s.owner[c].to_u64()-1
+        if flying && s.state[row]!=LOADING { continue }
+        let n=need(v,w.rows[row],row)
+        // Regions kept only by hysteresis go before any wanted one.
+        let score=if n.wanted { n.score } else { 1073741824+n.score%268435456 }
+        if score>found.score { found=Pick { score,row } }
+    }
+    found
+}
+
+/// One decision per frame. Read s.commands[0..s.count] and carry them out in
+/// order. Returns false, with no commands, for a view outside the limits.
+pub fn step(mut s:Stream,w:World,view:View) -> bool {
+    s.count=0
+    if check_view(view)!=OK || s.cells==0 || w.regions==0 { return false }
+    // Just after reversing, keep the forecast inside the ordinary preload
+    // margin (128 m minus the 32 m ahead allowance). Still prioritize the
+    // path and every nearby solid. A second consistent frame gets full lead.
+    let v=view
+    if v.vx*s.motion[0]+v.vz*s.motion[1]<0.0 {
+        let speed=(v.vx*v.vx+v.vz*v.vz).sqrt()
+        if speed*v.lead>96.0 { v.lead=96.0/speed }
+    }
+    s.motion=[v.vx,v.vz]
+    s.tick+=1
+    s.holes=0
+    s.blocked=0
+    s.starved=0
+    s.dead=0
+    // A region stays for one more square than it needed to arrive, so walking
+    // along an edge never loads and drops the same region.
+    let limit=v.sight+256.0
+    let held=Slots {}
+    let old=[0u16;64]
+    let old_n=0u64
+    for c in 0u64..s.cells.to_u64() {
+        if s.owner[c]==0 { continue }
+        let row=s.owner[c].to_u64()-1
+        let n=need(v,w.rows[row],row)
+        if !n.wanted && n.near>limit {
+            // Give back readers immediately. After a jump, a whole horizon
+            // of old cells can wait for the destination to get its first read.
+            if s.state[row]==LOADING { release(mut s,w,row) }
+            else if old_n<MAX_COMMANDS { old[old_n]=row.to_u16(); old_n+=1 }
+        } else { join(mut held,w.rows[row].used) }
+    }
+    let retired=0u64
+    while retired<old_n && s.count.to_u64()+(MAX_LOADS+MAX_BUILDS).to_u64()<MAX_COMMANDS {
+        release(mut s,w,old[retired].to_u64())
+        retired+=1
+    }
+    let fresh=[Pick {};32]
+    let waiting=[Pick {};32]
+    let fresh_n=0u64
+    let waiting_n=0u64
+    let clear=v.sight
+    for i in 0u64..w.slots.to_u64() { s.model_near[i]=NOWHERE }
+    let x0=FIRST
+    let x1=LAST
+    let z0=FIRST
+    let z1=LAST
+    if v.all==0 {
+        let span=v.sight+128.0
+        let ax=v.vx*v.lead
+        let az=v.vz*v.lead
+        x0=grid(v.x+std.num.min(0.0,ax)-span)
+        x1=grid(v.x+std.num.max(0.0,ax)+span)
+        z0=grid(v.z+std.num.min(0.0,az)-span)
+        z1=grid(v.z+std.num.max(0.0,az)+span)
+    }
+    for rz in z0..=z1 {
+        for rx in x0..=x1 {
+            let at=w.at[square(rx,rz)]
+            if at==0 { continue }
+            let row=at.to_u64()-1
+            let r=w.rows[row]
+            let n=need(v,r,row)
+            if !n.wanted { continue }
+            let away=n.near.to_u32()
+            for part in 0u64..8 {
+                let left=r.used.bits[part]
+                while left!=0 {
+                    let slot=part*64+left.trailing_zeros()
+                    s.model_near[slot]=std.num.min(s.model_near[slot],away)
+                    left=left&(left-1)
+                }
+            }
+            let state=s.state[row]
+            if s.tries[row]>=TROUBLE { s.dead+=1 }
+            if n.near<=v.sight && (state!=LIVE || !inside(r.used,s.live_set)) {
+                s.holes+=1
+                clear=std.num.min(clear,n.near)
+            }
+            if n.hard && state!=LIVE { s.blocked+=1 }
+            if state==ARRIVED { keep(mut waiting,mut waiting_n,Pick { score:n.score,row }) }
+            if state==ABSENT || (state==FAILED && s.tick>=s.wait[row]) {
+                keep(mut fresh,mut fresh_n,Pick { score:n.score,row })
+            }
+        }
+    }
+    s.clear=clear.to_u32()
+    for slot in 0u64..w.slots.to_u64() {
+        if s.model_near[slot]!=NOWHERE && s.model_tries[slot]>=TROUBLE { s.dead+=1 }
+    }
+    // Decode in order of urgency within the time budget. Solids that the
+    // player could touch are exempt, since the simulation waits for them.
+    s.spare=v.time
+    let saved=s.saved
+    s.saved=0
+    for i in 0u64..waiting_n {
+        if !room(s) { break }
+        let row=waiting[i].row
+        let cost=10+w.rows[row].count/2
+        if cost>s.spare && waiting[i].score>=268435456 {
+            // A whole square must be placed at once. A tiny positive budget
+            // can save up for the first one. Zero requests only urgent solids.
+            if i>0 || s.spare==0 { break }
+            if saved<cost-s.spare {
+                s.saved=saved+s.spare
+                s.spare=0
+                break
+            }
+        }
+        s.spare-=std.num.min(cost,s.spare)
+        send(mut s,PLACE,row,s.cell[row].to_u64()-1,waiting[i].score)
+    }
+    for i in 0u64..fresh_n {
+        let p=fresh[i]
+        // Leave room for the two commands an eviction and a load can take.
+        if s.count.to_u64()+3>MAX_COMMANDS { break }
+        // Some readers stay free, so solids next to the player never queue
+        // behind scenery.
+        if p.score>=268435456 && s.loading>=v.loads-v.loads/4 { break }
+        if s.loading>=v.loads {
+            let slowest=worst(s,w,v,true)
+            if slowest.score<268435456 { break }
+            release(mut s,w,slowest.row)
+        }
+        let cell=free_cell(s)
+        if cell<0 || s.used+CELL_KIB>v.memory {
+            // Replace something only when it matters less by a clear margin.
+            let other=worst(s,w,v,false)
+            if other.score<p.score || other.score-p.score<128*8*4096 { s.starved+=1; break }
+            release(mut s,w,other.row)
+            cell=free_cell(s)
+            if cell<0 || s.used+CELL_KIB>v.memory { s.starved+=1; break }
+        }
+        s.state[p.row]=LOADING
+        s.cell[p.row]=(cell+1).to_u16()
+        s.owner[cell.to_u64()]=(p.row+1).to_u16()
+        s.loading+=1
+        s.loads+=1
+        s.used+=CELL_KIB
+        send(mut s,LOAD,p.row,cell.to_u64(),p.score)
+    }
+    idle(mut s,w,v,held)
+    models(mut s,w,v)
+    // Spend spare commands on cleanup. A new read may already have replaced
+    // one of these rows in a tight memory budget.
+    for i in retired..old_n {
+        if !room(s) { break }
+        let row=old[i].to_u64()
+        if s.cell[row]!=0 { release(mut s,w,row) }
+    }
+    s.peak=std.num.max(s.peak,s.used)
+    true
+}
+
+priv fn grid(metres:f64) -> i32 {
+    std.num.clamp(region_of(std.num.clamp(metres,-5000.0,5000.0).floor().to_i32()),FIRST,LAST)
+}
+
+priv fn free_cell(s:Stream) -> i32 {
+    for c in 0u64..s.cells.to_u64() { if s.owner[c]==0 { return c.to_i32() } }
+    -1
+}
+
+priv fn drop_model(mut s:Stream,w:World,slot:u64) {
+    s.used-=weight(s,w.models[slot])
+    if s.model[slot]==LIVE { s.models_live-=1 } else { s.models_busy-=1 }
+    take(mut s.live_set,slot)
+    s.model[slot]=ABSENT
+    s.model_idle[slot]=0
+    send(mut s,MODEL_DROP,slot,0,0)
+}
+
+// Models are shared by many squares, so they are counted once. An unused one
+// is kept for a while and goes early only when the budget needs its room.
+priv fn idle(mut s:Stream,w:World,v:View,held:Slots) {
+    for slot in 0u64..w.slots.to_u64() {
+        if s.model[slot]!=LIVE && s.model[slot]!=LOADING { continue }
+        if s.model_near[slot]!=NOWHERE || holds(held,slot) || v.all==1 { s.model_idle[slot]=0; continue }
+        // Keep warm models for the return trip, but release unfinished
+        // requests so a slow district cannot occupy every build slot.
+        if s.model[slot]==LOADING {
+            if room(s) { drop_model(mut s,w,slot) }
+            continue
+        }
+        s.model_idle[slot]+=1
+        if s.model_idle[slot]>IDLE && room(s) { drop_model(mut s,w,slot) }
+    }
+}
+
+// The nearest ones come first. When the memory is full, one takes the place of
+// models that nobody needs, then of one that is needed much farther away. What
+// has no room then lies behind the haze, and never in front of the player.
+priv fn models(mut s:Stream,w:World,v:View) {
+    let next=[Pick {};32]
+    let n=0u64
+    for slot in 0u64..w.slots.to_u64() {
+        if s.model_near[slot]==NOWHERE || s.model[slot]==LIVE || s.model[slot]==LOADING { continue }
+        if s.model[slot]==FAILED && s.tick<s.model_wait[slot] { continue }
+        keep(mut next,mut n,Pick { score:s.model_near[slot]*512+slot.to_u32(),row:slot })
+    }
+    for i in 0u64..n {
+        let slot=next[i].row
+        let kib=weight(s,w.models[slot])
+        while s.used+kib>v.memory && s.count.to_u64()+2<=MAX_COMMANDS {
+            let other=farthest(s,w)
+            if other.score!=NOWHERE && other.score<s.model_near[slot]+MARGIN { break }
+            drop_model(mut s,w,other.row)
+        }
+        if s.used+kib>v.memory { s.starved+=1; return }
+        if !room(s) || s.models_busy>=MAX_BUILDS && v.all==0 { return }
+        s.used+=kib
+        s.model[slot]=LOADING
+        s.models_busy+=1
+        send(mut s,MODEL_LOAD,slot,0,0)
+    }
+}
+
+// The loaded model that matters least. Its score is the distance, and 0 with
+// the first slot when nothing is loaded.
+priv fn farthest(s:Stream,w:World) -> Pick {
+    let found=Pick { score:0 }
+    for slot in 0u64..w.slots.to_u64() {
+        if s.model[slot]!=LIVE && s.model[slot]!=LOADING { continue }
+        if s.model_near[slot]>found.score { found=Pick { score:s.model_near[slot],row:slot } }
+    }
+    found
+}
+
+/// How far to draw this frame. The haze closes in at once where something is
+/// missing and opens again slowly, so late data is mist and never a hole.
+pub fn haze(shown:f64,s:Stream,sight:f64,elapsed:f64) -> f64 {
+    let far=std.num.clamp(s.clear.to_f64(),64.0,std.num.max(64.0,sight))
+    if shown<=0.0 || far<=shown { return far }
+    std.num.min(far,shown+std.num.clamp(elapsed,0.0,0.1)*160.0)
+}
+
+/// The bytes for a row are in memory. False means the read was cancelled and
+/// the host should forget them.
+pub fn arrive(mut s:Stream,row:u32) -> bool {
+    let i=row.to_u64()
+    if i>=MAX_REGIONS || s.state[i]!=LOADING { return false }
+    s.state[i]=ARRIVED
+    s.loading-=1
+    s.arrived+=1
+    true
+}
+
+/// Finish a PLACE command with the result of read_region.
+pub fn placed(mut s:Stream,w:World,row:u32,code:i32) -> bool {
+    let i=row.to_u64()
+    if i>=w.regions.to_u64() || s.state[i]!=ARRIVED { return false }
+    s.arrived-=1
+    if code!=OK { fail_row(mut s,i); return true }
+    s.state[i]=LIVE
+    s.tries[i]=0
+    s.live+=1
+    s.placements+=w.rows[i].count
+    true
+}
+
+/// A read failed. It is tried again after a pause of 1, 2 and then 4 seconds
+/// for as long as it is wanted, since a network can come back.
+pub fn lost(mut s:Stream,row:u32) -> bool {
+    let i=row.to_u64()
+    if i>=MAX_REGIONS || s.state[i]!=LOADING { return false }
+    s.loading-=1
+    fail_row(mut s,i)
+    true
+}
+
+priv fn fail_row(mut s:Stream,i:u64) {
+    let cell=s.cell[i].to_u64()-1
+    s.owner[cell]=0u16
+    s.cell[i]=0u16
+    s.used-=CELL_KIB
+    s.failures+=1
+    s.tries[i]=std.num.min(s.tries[i]+1,TROUBLE)
+    s.state[i]=FAILED
+    s.wait[i]=s.tick+pause(s.tries[i])
+}
+
+priv fn pause(tries:u8) -> u32 { 30*(1u32<<std.num.min(tries,3u8).to_u32()) }
+
+pub fn model_ready(mut s:Stream,slot:u32) -> bool {
+    if slot.to_u64()>=MAX_SLOTS || s.model[slot.to_u64()]!=LOADING { return false }
+    s.model[slot.to_u64()]=LIVE
+    s.model_tries[slot.to_u64()]=0
+    s.models_live+=1
+    s.models_busy-=1
+    put(mut s.live_set,slot.to_u64())
+    true
+}
+
+pub fn model_lost(mut s:Stream,w:World,slot:u32) -> bool {
+    let i=slot.to_u64()
+    if i>=MAX_SLOTS || s.model[i]!=LOADING { return false }
+    s.model[i]=FAILED
+    s.used-=weight(s,w.models[i])
+    s.models_busy-=1
+    s.failures+=1
+    s.model_tries[i]=std.num.min(s.model_tries[i]+1,TROUBLE)
+    s.model_wait[i]=s.tick+pause(s.model_tries[i])
+    true
+}
+
+/// One number for the whole decision state. Both hosts must agree on it.
+pub fn digest(s:Stream) -> u64 {
+    let h=14695981039346656037u64
+    for i in 0u64..s.changes.count {
+        let key=s.changes.keys[i]
+        mix(mut h,(key>>32).to_u32())
+        mix(mut h,(key&4294967295).to_u32())
+    }
+    if s.gameplay.count!=0 {
+        mix(mut h,4294967295)
+        for i in 0u64..s.gameplay.count {
+            let key=s.gameplay.keys[i]
+            mix(mut h,(key>>32).to_u32())
+            mix(mut h,(key&4294967295).to_u32())
+        }
+    }
+    if s.saved!=0 { mix(mut h,s.saved) }
+    for n in [s.tick,s.cells,s.count,s.loading,s.arrived,s.live,s.placements,s.used,s.peak,s.holes,s.blocked,
+              s.starved,s.spare,s.loads,s.drops,s.cancels,s.failures,s.dead,s.models_live,s.models_busy] { mix(mut h,n) }
+    for i in 0u64..s.count.to_u64() {
+        let c=s.commands[i]
+        for n in [c.kind,c.index,c.cell,c.score] { mix(mut h,n) }
+    }
+    for i in 0u64..MAX_SLOTS { mix(mut h,s.model[i].to_u32()) }
+    for i in 0u64..MAX_REGIONS { mix(mut h,s.state[i].to_u32()+s.cell[i].to_u32()*8) }
+    h
+}
+
+@overflow(wrap)
+pub fn mix(mut h:u64,n:u32) { h=(h^n.to_u64())*1099511628211 }
+
+/// Run the fixed flight against reads that always take delay steps, and fold
+/// every decision into one number. Native code and Wasm must return the same.
+pub fn rehearse(w:World,ticks:u64,delay:u32) -> u64 {
+    let s=Stream {}
+    if !begin(mut s,256,0) { return 0 }
+    let due=Vec.filled(MAX_REGIONS,0u32)
+    let model_due=[0u32;512]
+    let h=0u64
+    for t in 0u64..ticks {
+        let now=t.to_u32()+1
+        for row in 0u64..w.regions.to_u64() { if due[row]==now { due[row]=0; let _=arrive(mut s,row.to_u32()) } }
+        for i in 0u64..MAX_SLOTS { if model_due[i]==now { model_due[i]=0; let _=model_ready(mut s,i.to_u32()) } }
+        let (p,v,_)=tour(w,t,ticks)
+        if !step(mut s,w,View { x:p[0],z:p[2],vx:v[0],vz:v[1],memory:65536 }) { return 0 }
+        for i in 0u64..s.count.to_u64() {
+            let c=s.commands[i]
+            if c.kind==LOAD { due[c.index.to_u64()]=now+delay+1 }
+            if c.kind==CANCEL { due[c.index.to_u64()]=0 }
+            if c.kind==MODEL_LOAD { model_due[c.index.to_u64()]=now+delay+1 }
+            if c.kind==PLACE { let _=placed(mut s,w,c.index,OK) }
+        }
+        let d=digest(s)
+        mix(mut h,(d%4294967296).to_u32())
+        mix(mut h,(d/4294967296).to_u32())
+    }
+    h
+}
+
+/// The same check for pictures and collisions, at one point of the flight.
+/// Everything must be loaded into items already.
+pub fn survey(s:Stream,w:World,items:[Item],tick:u64,ticks:u64,mut scratch:[u32],mut out:[f32]) -> u64 {
+    let (p,_,d)=tour(w,tick,ticks)
+    let flat=std.num.max(1e-9,(d[0]*d[0]+d[2]*d[2]).sqrt())
+    let right=[-d[2]/flat,0.0,d[0]/flat]
+    let up=[right[1]*d[2]-right[2]*d[1],right[2]*d[0]-right[0]*d[2],right[0]*d[1]-right[1]*d[0]]
+    let runs=[Run {};1536]
+    let c=Camera { eye:p,right,up,forward:d }
+    let n=cull(s,w,items,c,mut scratch,mut out,mut runs)
+    let h=n.to_u64()
+    for i in 0u64..n.to_u64()*STRIDE { mix(mut h,out[i].to_bits()) }
+    for r in runs { mix(mut h,r.first); mix(mut h,r.count) }
+    for f in cascades(c,[0.216,0.443,-0.870],2048.0) { mix(mut h,f.to_bits()) }
+    let near=[Solid {};256]
+    let count=solids(s,w,items,p[0],p[2],48.0,0.0,2.0,mut near)
+    mix(mut h,count.to_u32())
+    let x=p[0]
+    let z=p[2]
+    for i in 0u64..std.num.max(0,count).to_u64() { let q=push_out(near[i],x,z,30.0); x=q.0; z=q.1 }
+    for v in [x,z] { mix(mut h,(v.to_bits()%4294967296).to_u32()); mix(mut h,(v.to_bits()/4294967296).to_u32()) }
+    h
+}

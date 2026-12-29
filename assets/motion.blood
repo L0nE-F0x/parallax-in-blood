@@ -1,0 +1,361 @@
+namespace assets
+
+// Turn clips into evenly spaced joint matrices, and make motions for the
+// states a file has no clip for. Mirrored in browser/skin/motion.js.
+
+// Whole-body gesture around the feet: lift, forward shift, turns and stretch.
+@derive(Copy)
+priv struct Gesture {
+    y: f64 = 0.0
+    z: f64 = 0.0
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0   // Positive leans forward
+    roll: f64 = 0.0
+    tall: f64 = 1.0    // Stretch keeps the volume
+}
+
+priv fn gesture_matrix(g: Gesture) -> [f64;16] {
+    let (a,b)=(g.yaw.sin(),g.yaw.cos())
+    let (c,d)=(g.pitch.sin(),g.pitch.cos())
+    let (e,f)=(g.roll.sin(),g.roll.cos())
+    let w=1.0/g.tall.sqrt()
+    [
+        (b*f+a*c*e)*w,d*e*w,(b*c*e-a*f)*w,0.0,
+        (a*c*f-b*e)*g.tall,d*f*g.tall,(a*e+b*c*f)*g.tall,0.0,
+        a*d*w,-c*w,b*d*w,0.0,
+        0.0,g.y,g.z,1.0
+    ]
+}
+
+priv fn ease(x: f64) -> f64 { let t=std.num.clamp(x,0.0,1.0); t*t*(3.0-2.0*t) }
+
+priv fn between(keys: [(f64,Gesture);4], u: f64) -> Gesture {
+    let i=if u<keys[1].0 { 0u64 } else if u<keys[2].0 { 1u64 } else { 2u64 }
+    let a=keys[i].1
+    let b=keys[i+1].1
+    let t=ease((u-keys[i].0)/(keys[i+1].0-keys[i].0))
+    Gesture {
+        y:a.y+(b.y-a.y)*t,z:a.z+(b.z-a.z)*t,yaw:a.yaw+(b.yaw-a.yaw)*t,
+        pitch:a.pitch+(b.pitch-a.pitch)*t,roll:a.roll+(b.roll-a.roll)*t,tall:a.tall+(b.tall-a.tall)*t
+    }
+}
+
+priv fn gesture(state: u64, u: f64, side: f64) -> Gesture {
+    let wave=(u*2.0*std.f64.PI).sin()
+    let still=Gesture {}
+    match state {
+        0 => Gesture { tall:1.0+0.012*wave }
+        1 => Gesture { y:0.05*wave.abs(),roll:0.09*wave,yaw:0.10*(u*2.0*std.f64.PI).cos(),pitch:0.05 }
+        2 => Gesture { pitch:0.30*ease(u/0.6),tall:1.0-0.04*ease(u/0.6) }
+        3 => between([(0.0,still),(0.25,Gesture { pitch: -0.38,z: -0.10,tall:0.84 }),(0.6,Gesture { pitch:0.08,tall:1.05 }),(1.0,still)],u)
+        4 => Gesture { y:0.16*wave.abs(),roll:0.12*wave,yaw:0.25*wave,tall:0.92+0.14*wave.abs() }
+        5 => between([(0.0,still),(0.28,Gesture { pitch: -0.20,z: -0.07,tall:0.93 }),(0.5,Gesture { pitch:0.42,z:0.22,tall:1.08 }),(1.0,still)],u)
+        6 => between([(0.0,Gesture { tall:0.86 }),(0.35,Gesture { pitch: -0.05,tall:1.16 }),(0.7,Gesture { pitch:0.08,tall:1.06 }),(1.0,Gesture { pitch:0.08,tall:1.06 })],u)
+        _ => {
+            // Topple onto one side, bounce once and lie still.
+            let fall=std.num.min(1.0,u/0.75)
+            let angle= -1.5*fall*fall+0.10*(std.f64.PI*std.num.clamp((u-0.75)/0.25,0.0,1.0)).sin()
+            Gesture { roll:angle,y:side*angle.sin().abs()+0.06*(std.f64.PI*std.num.min(1.0,u/0.5)).sin() }
+        }
+    }
+}
+
+priv fn gesture_ticks(state: u64) -> u64 {
+    match state { 0 => 288, 1 => 72, 2 => 12, 3 => 42, 4 => 96, 5 => 44, 6 => 36, 7 => 84, _ => 72 }
+}
+
+priv fn state_mode(state: u64) -> i32 {
+    match state { 0 | 4 => LOOP, 1 | 8 => STRIDE, 3 | 5 => ONCE, _ => HOLD }
+}
+
+priv fn push_rows(mut out: Vec<f32>, m: [f64;16]) {
+    for r in 0u64..3 { for c in 0u64..4 { out.push(m[c*4+r].to_f32()) } }
+}
+
+// Apply a gesture to one stored sample and append the result.
+priv fn push_gesture(mut skin: Skin, sample: u64, g: [f64;16]) {
+    for j in 0u64..skin.joints {
+        let at=(sample*skin.joints+j)*12
+        let p=[0.0f64;12]
+        for k in 0u64..12 { p[k]=skin.frames[at+k].to_f64() }
+        for r in 0u64..3 { for c in 0u64..4 {
+            let v=g[r]*p[c]+g[4+r]*p[4+c]+g[8+r]*p[8+c]+(if c==3 { g[12+r] } else { 0.0 })
+            skin.frames.push(v.to_f32())
+        } }
+    }
+}
+
+// Every state gets a motion. Sample `stand` is the pose a gesture bends.
+priv fn fill_motions(mut skin: Skin, have: [bool;9], stand: u64, side: f64) {
+    for state in 0u64..8 {
+        if have[state] { continue }
+        if state==2 && have[1] {
+            // Lean into the character's own fastest gait.
+            let gait=if have[8] { 8u64 } else { 1u64 }
+            let first=skin.frames.len()/(skin.joints*12)
+            let (from,steps,ticks,stride)=(skin.motions[gait].first,skin.motions[gait].steps,skin.motions[gait].ticks,skin.motions[gait].stride)
+            let lean=gesture_matrix(gesture(2,1.0,side))
+            for f in 0u64..=steps { push_gesture(mut skin,from+f,lean) }
+            skin.motions[2]=Motion { first,steps,ticks,mode:STRIDE,stride }
+            continue
+        }
+        let ticks=gesture_ticks(state)
+        let steps=ticks/2
+        let first=skin.frames.len()/(skin.joints*12)
+        for f in 0u64..=steps { push_gesture(mut skin,stand,gesture_matrix(gesture(state,f.to_f64()/steps.to_f64(),side))) }
+        skin.motions[state]=Motion { first,steps,ticks,mode:state_mode(state),stride:if state==1 { 0.9f32 } else { 0.0f32 } }
+    }
+    // Without a run cycle the walk speeds up instead.
+    if !have[8] { skin.motions[8]=skin.motions[1].clone() }
+}
+
+priv fn point(m: [f64;16], p: [f64;3]) -> [f64;3] {
+    [m[0]*p[0]+m[4]*p[1]+m[8]*p[2]+m[12],m[1]*p[0]+m[5]*p[1]+m[9]*p[2]+m[13],m[2]*p[0]+m[6]*p[1]+m[10]*p[2]+m[14]]
+}
+
+priv fn basis(m: [f64;16]) -> [f64;9] { [m[0],m[1],m[2],m[4],m[5],m[6],m[8],m[9],m[10]] }
+
+// Distance per loop, from how fast the feet slide side while they carry weight.
+priv fn measure_stride(origins: Vec<f64>, joints: u64, steps: u64) -> f64 {
+    let floor=1e20
+    let low: Vec<f64> = Vec.filled(joints,1e20)
+    let high: Vec<f64> = Vec.filled(joints,-1e20)
+    for f in 0u64..=steps { for j in 0u64..joints {
+        let y=origins[(f*joints+j)*3+1]
+        low[j]=std.num.min(low[j],y)
+        high[j]=std.num.max(high[j],y)
+        floor=std.num.min(floor,y)
+    } }
+    let sum=0.0
+    let n=0u64
+    for j in 0u64..joints {
+        if low[j]>floor+0.10 || high[j]-low[j]<0.02 { continue }
+        for f in 0u64..steps {
+            let a=(f*joints+j)*3
+            let b=a+joints*3
+            if (origins[a+1]+origins[b+1])*0.5>low[j]+0.25*(high[j]-low[j]) { continue }
+            let dx=origins[b]-origins[a]
+            let dz=origins[b+2]-origins[a+2]
+            sum+=(dx*dx+dz*dz).sqrt()
+            n+=1
+        }
+    }
+    let stride=if n==0 { 0.0 } else { sum/n.to_f64()*steps.to_f64() }
+    if stride<0.2 { 0.9 } else { std.num.min(stride,4.0) }
+}
+
+priv fn bake_motion(book: Book, joints: Vec<Joint>, clip: Clip, state: u64, frame: [f64;16], wish: f64, mut world: Vec<[f64;16]>, mut pose: Vec<[f64;16]>, mut skin: Skin) -> Motion fails { Invalid, Unfit } {
+    let n=joints.len()
+    let ticks=clip_ticks(clip)
+    let room=std.num.max(8u64,MAX_FLOATS/(TAKES*12*n))-1
+    let steps=std.num.clamp((ticks+1)/2,1u64,std.num.min(600u64,room))
+    let first=skin.frames.len()/(n*12)
+    let origins: Vec<f64> = Vec.with_capacity((steps+1)*n*3)
+    let start=skin.frames.len()
+    for f in 0u64..=steps {
+        pose_joints(book,joints,.Some(clip),clip.begin+(clip.end-clip.begin)*f.to_f64()/steps.to_f64(),mut world,mut pose)?
+        for j in 0u64..n {
+            let m=mul4(frame,pose[j])?
+            for v in m { if v.abs()>1e6 { fail Unfit { why:"A clip moves a joint too far." } } }
+            push_rows(mut skin.frames,m)
+            let o=world[joints[j].limb]
+            for v in point(frame,[o[12],o[13],o[14]]) { origins.push(v) }
+        }
+    }
+    // The game moves the character. Keep a clip's travel out of it.
+    let drift=[0.0f64;2]
+    for j in 0u64..n { for k in 0u64..2 { drift[k]+=(origins[(steps*n+j)*3+k*2]-origins[j*3+k*2])/n.to_f64() } }
+    let travel=(drift[0]*drift[0]+drift[1]*drift[1]).sqrt()
+    if travel>0.08 && state!=7 {
+        for f in 0u64..=steps { for j in 0u64..n {
+            let part=f.to_f64()/steps.to_f64()
+            let at=start+(f*n+j)*12
+            skin.frames[at+3]-=(drift[0]*part).to_f32()
+            skin.frames[at+11]-=(drift[1]*part).to_f32()
+            origins[(f*n+j)*3]-=drift[0]*part
+            origins[(f*n+j)*3+2]-=drift[1]*part
+        } }
+    }
+    if state==6 {
+        // Height comes from the game too, so the lowest joint stays down.
+        let ground=0.0
+        for f in 0u64..=steps {
+            let low=1e20
+            for j in 0u64..n { low=std.num.min(low,origins[(f*n+j)*3+1]) }
+            if f==0 { ground=low }
+            if low>ground { for j in 0u64..n { skin.frames[start+(f*n+j)*12+7]-=(low-ground).to_f32() } }
+        }
+    }
+    let stride=if state!=1 && state!=8 && state!=2 { 0.0 }
+        else if wish>0.0 { wish } else if travel>0.25 { travel } else { measure_stride(origins,n,steps) }
+    Motion { first,steps,ticks,mode:state_mode(state),stride:stride.to_f32() }
+}
+
+// A walk has no standing moment, but its mean is one: feet together, arms down.
+priv fn mean_pose(clip: Clip) -> Clip {
+    let out=Clip {}
+    for track in clip.tracks {
+        let lanes=if track.path==1 { 4u64 } else { 3u64 }
+        let at=if track.path==0 { 0u64 } else if track.path==1 { 3u64 } else { 7u64 }
+        let sum=[0.0f64;4]
+        for i in 0u64..16 {
+            let now=[0.0f64;10]
+            sample_track(track,clip.begin+(clip.end-clip.begin)*i.to_f64()/16.0,mut now)
+            // Both signs of a quaternion are the same turn.
+            let dot=0.0
+            for k in 0u64..lanes { dot+=sum[k]*now[at+k] }
+            let sign=if lanes==4 && dot<0.0 { -1.0f64 } else { 1.0f64 }
+            for k in 0u64..lanes { sum[k]+=sign*now[at+k] }
+        }
+        let values: Vec<f64> = []
+        let q=unit4(sum)
+        for k in 0u64..lanes { values.push(if lanes==4 { q[k] } else { sum[k]/16.0 }) }
+        out.tracks.push(Track { limb:track.limb,path:track.path,mode:1,times:[0.0],values })
+    }
+    out
+}
+
+// Returns the standing pose as ordinary static vertices, normalized like any
+// other prop, with the radius of its footprint.
+priv fn bake_skin(book: Book, mut flesh: Flesh, clips: Vec<Clip>, slots: Vec<i64>, used: [i64;9], wishes: Wishes, names: Vec<str>, mut skin: Skin) -> (Vec<f32>,f32) fails { Invalid, Unfit } {
+    let n=flesh.joints.len()
+    let world: Vec<[f64;16]> = Vec.filled(book.limbs.len(),identity4())
+    let pose: Vec<[f64;16]> = Vec.filled(n,identity4())
+    // Most clips start from a natural stance. A bind pose has its arms out.
+    let stance=for s in [0u64,3,5,4,6,7,1] { if used[s]>=0 { break used[s] } } else { -1i64 }
+    if stance>=0 {
+        let c=slots[stance.to_u64()].to_u64()
+        if used[1]==stance {
+            let mean=mean_pose(clips[c])
+            pose_joints(book,flesh.joints,.Some(mean),0.0,mut world,mut pose)?
+        } else { pose_joints(book,flesh.joints,.Some(clips[c]),clips[c].begin,mut world,mut pose)? }
+    } else { pose_joints(book,flesh.joints,.None,0.0,mut world,mut pose)? }
+
+    let turn=gesture_matrix(Gesture { yaw:wishes.yaw*std.f64.PI/180.0 })
+    for j in 0u64..n { pose[j]=mul4(turn,pose[j])? }
+    let co: Vec<[f64;9]> = []
+    let sign: Vec<f64> = []
+    for m in pose {
+        let b=basis(m)
+        let c=cofactor(b)
+        co.push(c)
+        sign.push(if b[0]*c[0]+b[1]*c[1]+b[2]*c[2]<0.0 { -1.0 } else { 1.0 })
+    }
+    let low=[1e20f64;3]
+    let high=[-1e20f64;3]
+    let at: Vec<f64> = Vec.with_capacity(flesh.count*6)
+    for i in 0u64..flesh.count {
+        let q=[0.0f64;3]
+        let w=[0.0f64;3]
+        for k in 0u64..4 {
+            let share=std.bytes.load_u16_le(flesh.binding.view_of(),i*BINDING+4+k*2).to_f64()/65535.0
+            if share==0.0 { continue }
+            let j=flesh.binding[i*BINDING+k].to_u64()
+            let p=point(pose[j],[flesh.bind[i*8].to_f64(),flesh.bind[i*8+1].to_f64(),flesh.bind[i*8+2].to_f64()])
+            let (x,y,z)=(flesh.bind[i*8+3].to_f64(),flesh.bind[i*8+4].to_f64(),flesh.bind[i*8+5].to_f64())
+            for a in 0u64..3 {
+                q[a]+=share*p[a]
+                w[a]+=share*sign[j]*(co[j][a]*x+co[j][3+a]*y+co[j][6+a]*z)
+            }
+        }
+        for a in 0u64..3 { low[a]=std.num.min(low[a],q[a]); high[a]=std.num.max(high[a],q[a]); at.push(q[a]) }
+        for a in 0u64..3 { at.push(w[a]) }
+    }
+    let height=high[1]-low[1]
+    if !height.is_finite() || height<1e-6 || height>1e6 { fail Unfit { why:"The character has no height." } }
+    let mid=[(low[0]+high[0])*0.5,low[1],(low[2]+high[2])*0.5]
+    let frame=mul4([1.0/height,0.0,0.0,0.0, 0.0,1.0/height,0.0,0.0, 0.0,0.0,1.0/height,0.0,
+                    -mid[0]/height,-mid[1]/height,-mid[2]/height,1.0],turn)?
+
+    let vertices: Vec<f32> = Vec.with_capacity(flesh.count*8)
+    let radius2=0.0
+    let side=0.0
+    for i in 0u64..flesh.count {
+        let x=(at[i*6]-mid[0])/height
+        let y=(at[i*6+1]-mid[1])/height
+        let z=(at[i*6+2]-mid[2])/height
+        radius2=std.num.max(radius2,x*x+z*z)
+        side=std.num.max(side,x)
+        let len=(at[i*6+3]*at[i*6+3]+at[i*6+4]*at[i*6+4]+at[i*6+5]*at[i*6+5]).sqrt()
+        vertices.push(x.to_f32())
+        vertices.push(y.to_f32())
+        vertices.push(z.to_f32())
+        for k in 3u64..6 { vertices.push(if len<1e-12 { if k==4 { 1.0f32 } else { 0.0f32 } } else { (at[i*6+k]/len).to_f32() }) }
+        vertices.push(flesh.bind[i*8+6])
+        vertices.push(flesh.bind[i*8+7])
+    }
+    if radius2<=0.0 || radius2>1e8 { fail Unfit { why:"The character's proportions are out of range." } }
+    // Mirrored parts turn their triangles inside out.
+    for run in flesh.runs {
+        let j=flesh.binding[run[0]*BINDING].to_u64()
+        let best=std.bytes.load_u16_le(flesh.binding.view_of(),run[0]*BINDING+4)
+        for k in 1u64..4 {
+            let w=std.bytes.load_u16_le(flesh.binding.view_of(),run[0]*BINDING+4+k*2)
+            if w>best { best=w; j=flesh.binding[run[0]*BINDING+k].to_u64() }
+        }
+        if sign[j]>0.0 { continue }
+        for t in 0u64..run[3]/3 { flesh.corners[run[1]].swap(run[2]+t*3+1,run[2]+t*3+2) }
+    }
+
+    let have=[false;9]
+    for _ in 0u64..TAKES { skin.motions.push(Motion {}) }
+    // The standing pose is sample 0, whatever clips follow.
+    for m in pose { push_rows(mut skin.frames,mul4(frame,mul4(gesture_matrix(Gesture { yaw: -wishes.yaw*std.f64.PI/180.0 }),m)?)?) }
+    for state in 0u64..TAKES {
+        if used[state]<0 { continue }
+        let twin=if state==2 && (used[2]==used[1] || used[2]==used[8]) { if used[2]==used[1] { 1u64 } else { 8u64 } } else { TAKES }
+        if state==8 && used[8]==used[1] { continue }
+        if twin<TAKES && have[twin] { skin.motions[state]=skin.motions[twin].clone(); have[state]=true; continue }
+        let clip=slots[used[state].to_u64()].to_u64()
+        let motion=bake_motion(book,flesh.joints,clips[clip],state,frame,(if state==8 { wishes.run_stride } else { wishes.stride })/height,mut world,mut pose,mut skin)?
+        if twin<TAKES { motion.mode=STRIDE }
+        motion.source=names[used[state].to_u64()].clone()
+        skin.motions[state]=move motion
+        have[state]=true
+    }
+    fill_motions(mut skin,have,0,side)
+    (move vertices,radius2.sqrt().to_f32())
+}
+
+// The first fox format carries its own samples. Give it the missing states.
+priv fn pose_skin(pose: Pose, indices: u64) -> Skin {
+    let joints=pose.palette.len()/21
+    let count=pose.vertices.len()/8
+    let skin=Skin { joints,clips:["idle","move","dash","hurt","cheer"],shown:5 }
+    let side=0.0
+    for i in 0u64..count {
+        for k in 0u64..6 { skin.bind.push(pose.data[i*14+k]) }
+        skin.bind.push(pose.vertices[i*8+6])
+        skin.bind.push(pose.vertices[i*8+7])
+        side=std.num.max(side,pose.vertices[i*8].to_f64())
+        let left=65535i64
+        let packed=[0i64;4]
+        let top=0u64
+        for k in 0u64..4 {
+            skin.binding.push(pose.data[i*14+6+k].to_u8())
+            packed[k]=(pose.data[i*14+10+k].to_f64()*65535.0).round().to_i64()
+            left-=packed[k]
+            if packed[k]>packed[top] { top=k }
+        }
+        packed[top]+=left
+        for w in packed { skin.binding.push_u16_le(w.to_u16()) }
+        for _ in 0u64..4 { skin.binding.push_u16_le(65535) }
+    }
+    for state in 0u64..5 {
+        let take=pose.clips[state]
+        let first=skin.frames.len()/(joints*12)
+        for f in 0u64..=take.steps { for j in 0u64..joints {
+            let from=take.offset+(f*joints+j)*21
+            for k in 0u64..12 { skin.frames.push(pose.data[from+k]) }
+        } }
+        skin.motions.push(Motion {
+            first,steps:take.steps,ticks:take.ticks,mode:state_mode(state),source:state_name(state),
+            stride:if state==1 { 1.35f32/1.4645f32 } else { 0.0f32 } // Metres per loop over its height
+        })
+    }
+    for _ in 5u64..TAKES { skin.motions.push(Motion {}) }
+    fill_motions(mut skin,[true,true,true,true,true,false,false,false,false],0,side)
+    // Its single material stays with the Model.
+    skin.parts.push(Part { count:indices,factors:Vec.filled(11,0.0f32) })
+    skin
+}

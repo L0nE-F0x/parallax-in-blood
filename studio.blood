@@ -1,0 +1,1117 @@
+namespace parallax
+
+// One code per model slot in each group. graphics/studio.c has the same
+// numbers and refuses to compile when two groups meet.
+priv const ADD_KEY:i32 = 500
+priv const FORGE_KEY:i32 = 531
+priv const COMBINE_KEY:i32 = 236
+priv const COMBINE_DRAFT_KEY:i32 = 237
+priv const ASSIGN_KEY:i32 = 3000
+priv const IMPORT_KEY:i32 = 3030
+priv const DROP_KEY:i32 = 3060
+priv fn in_group(key:i32,first:i32) -> bool { key>=first && key<first+MAX_SLOTS }
+
+// The Hub, workbench and exported player use the same scene and renderer.
+// The host owns window events and GPU widgets. Every persistent change, play
+// transition and world-space pick is resolved here or in project.blood.
+priv fn notify_studio(text:str) needs { Desktop } {
+    let _=Desktop.message(text)
+}
+
+priv fn studio_path() -> Option<str> needs { Desktop } {
+    let buf=Vec.filled(4096,0u8)
+    let n=Desktop.chosen(mut buf.view_of_mut())
+    if n<=0 || n>4096 { return .None }
+    .Some(std.text.from_utf8(buf.slice(0,n.to_u64())) ?? return .None)
+}
+
+priv fn set_panel(p:Project,j:Journey) needs { Desktop } {
+    Desktop.panel(p.mode,if project_dirty(p,j) { 1i32 } else { 0i32 },
+                  j.editor.undo.len().to_i32(),j.editor.redo.len().to_i32(),
+                  if j.editor.scene.none { -1i32 } else if j.editor.scene.count==0 { 0i32 } else { j.editor.scene.items[j.editor.scene.selected].slot })
+}
+
+priv fn send_entities(j:Journey) -> bool needs { Desktop } {
+    let pairs:Vec<i32> = Vec.with_capacity(2*j.editor.scene.count)
+    for i in 0u64..j.editor.scene.count {
+        pairs.push(j.editor.scene.items[i].slot)
+        pairs.push(j.editor.scene.items[i].id)
+    }
+    let values=[0i32;48]
+    for i in 0u64..MAX_SLOTS.to_u64() {
+        values[2*i]=j.editor.scene.roughness[i]
+        values[2*i+1]=j.editor.scene.metallic[i]
+    }
+    if Desktop.entities(pairs.view_of(),values)!=0 { return false }
+    // An empty list also clears the colours of behaviors that are gone.
+    if j.editor.scene.game.components.is_empty() { return Desktop.tints([])==0 }
+    let tints=Vec.filled(j.editor.scene.count,-1i32)
+    for i in 0u64..j.editor.scene.count {
+        if component_of(j.editor.scene.game,j.editor.scene.items[i].id) is .Some(at) { tints[i]=j.editor.scene.game.components[at][14] }
+    }
+    Desktop.tints(tints.view_of())==0
+}
+
+priv fn studio_labels(p:Project) -> bool needs { Desktop } {
+    for i in 0i32..p.slots {
+        if Desktop.label_asset(i,project_asset_path(p,i))!=0 { return false }
+    }
+    true
+}
+
+// Send names only at entry and after editor actions. The host copies the fixed
+// fields synchronously, and only uses indices for the current presentation.
+priv fn studio_nodes(j:Journey) -> bool needs { Desktop } {
+    for i in 0u64..j.editor.scene.count {
+        let item=j.editor.scene.items[i]
+        let active=(if node_selected(j.editor.scene,i) { 1i32 } else { 0i32 })+
+                   (if listed(j.editor.hidden,item.id) { 2i32 } else { 0i32 })+(if listed(j.editor.locked,item.id) { 4i32 } else { 0i32 })
+        if Desktop.scene_node(i.to_i32(),active,item.name,item.group)!=0 { return false }
+    }
+    true
+}
+
+priv const LOCK_TEXT:str = "It is locked. Unlock it in the Outliner to change it."
+
+priv fn studio_node_input() -> Option<str> needs { Desktop } {
+    let buf=Vec.filled(39,0u8)
+    let n=Desktop.node_input(mut buf.view_of_mut())
+    if n<0 || n>39 { return .None }
+    if n==0 { return .Some("") }
+    .Some(std.text.from_utf8(buf.slice(0,n.to_u64())) ?? return .None)
+}
+
+// Action 212 shares the handle payload. Validate the float transport before
+// converting it so a malformed field can never turn into a different edit.
+priv fn studio_transform(mut j:Journey,delta:Vec<f32>) -> bool {
+    if delta.len()!=10 { return false }
+    let axis=delta[8]
+    let value=delta[9]
+    if !axis.is_finite() || axis<0.0 || axis>3.0 ||
+       !value.is_finite() || value< -1850.0 || value>1850.0 ||
+       axis.to_i32().to_f32()!=axis || value.to_i32().to_f32()!=value { return false }
+    project_transform(mut j,axis.to_i32(),value.to_i32())
+}
+
+// Say which line of a gameplay scene was refused. The message box is short.
+priv fn reload_problem(p:Project) -> str needs { std.sys.Fs } {
+    let plain="Reload failed. Current scene preserved."
+    let text=project_text(p.root,p.scene,PROJECT_SCENE_BYTES) ?? return plain
+    let why=if text.starts_with("PARALLAX 6\n") { play.parse_error(text) } else { "" }
+    if why.is_empty() || why.len()>200 { plain } else { "Scene refused. $why" }
+}
+
+priv fn handle_studio(mut p:Project,mut j:Journey,key:i32,delta:Vec<f32>) needs { Desktop,std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    if p.mode==0 || key==202 { Desktop.cut() }
+    if key==200 {
+        if project_play(mut p,mut j) { notify_studio("Playing a copy of the scene. Esc stops playback.") }
+        return
+    }
+    if key==201 || key==' ' {
+        if project_pause(mut p,mut j) { notify_studio(if p.mode==2 { "Paused" } else { "Resumed" }) }
+        return
+    }
+    if key==202 {
+        if project_stop(mut p,mut j) { notify_studio("Stopped. Scene, selection, camera and undo history restored.") }
+        return
+    }
+    if p.mode!=0 {
+        if p.mode==1 && (key==13 || key=='j' || key=='g' || key=='u') { let _=command(mut j,key) }
+        return
+    }
+    j.editor.status=0
+    if key==203 {
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy or unavailable. Try Save again."); return }
+        defer Desktop.project_unlock(lock)
+        notify_studio(if studio_save(mut p,j) { "Saved scene" } else { short_text("Save refused. ${p.problem}") })
+    } else if key==205 {
+        Desktop.approve_build(if !project_dirty(p,j) && project_current(p) { 1i32 } else { 0i32 })
+    } else if key==204 {
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy. Try Reload again."); return }
+        defer Desktop.project_unlock(lock)
+        let root=p.root.clone()
+        if project_environment(root)!=environment_fields(p.manifest) {
+            notify_studio("World, lighting or game changed. Reopen from the Hub.")
+            return
+        }
+        let (_,_,course)=environment_fields(p.manifest) ?? return
+        let id=selected_id(j)
+        let was=p.scene.clone()
+        if project_matches(p) && course==0 {
+            if project_reload(mut p,mut j) { project_reselect(mut j,id); Desktop.changed(0); notify_studio("Reloaded scene") }
+            else { notify_studio(reload_problem(p)) }
+        } else if project_open(mut p,mut j,root) && studio_labels(p) {
+            level_return(mut p,mut j,was)
+            project_reselect(mut j,id)
+            Desktop.changed(0)
+            notify_studio("Reloaded scene and models")
+        } else { notify_studio("Reload failed. Current scene preserved.") }
+    } else if key>=550 && key<=553 {
+        let _=review_camera(mut j,key-549,0)
+    } else if key==207 {
+        let _=project_pick(mut j,delta[8].to_f64(),delta[9].to_f64())
+    } else if key==1458 {
+        let _=project_toggle_pick(mut j,delta[8].to_f64(),delta[9].to_f64())
+    } else if key>=1330 && key<1458 {
+        let _=project_toggle(mut j,key-1330)
+    } else if key==1460 {
+        let _=project_select_group(mut j,"")
+    } else if key==1459 || key==213 || key==214 {
+        let text=studio_node_input() ?? return
+        if key==1459 {
+            if !text.is_empty() { let _=project_select_group(mut j,text) }
+        } else if key==213 {
+            if project_rename(mut j,text) { notify_studio("Updated object name. {undo} to undo.") }
+        } else if project_group(mut j,text) {
+            notify_studio(if text.is_empty() { "Removed selection from groups." } else { "Grouped in $text. {undo} to undo." })
+        }
+    } else if key==212 {
+        if !studio_transform(mut j,delta) && j.editor.status!=4 {
+            notify_studio("Transform unchanged. Check the selection and field range.")
+        }
+    } else if (key=='x' || key=='n') && node_count(j.editor.scene)>1 {
+        if key=='x' { notify_studio("Removed ${project_remove(mut j)} objects. {undo} brings them back.") }
+        else {
+            let clip=clip_take(j)
+            let by=clip_place(j,clip)
+            let why=if by is .Some(at) { clip_paste(mut j,clip,at.0,at.1) } else { "No free place beside them. Copy them and paste where you point." }
+            notify_studio(if why.is_empty() { "Copied ${clip.items.len()} objects beside the others. {undo} takes them back." } else { why })
+        }
+    } else if key==132 {
+        point_at_land(mut j,delta[8].to_f64(),delta[9].to_f64())
+    } else if key>=1200 && key<1328 {
+        if project_select(mut j,key-1200) { focus_prop(mut j) }
+    } else if key>=300 && key<428 {
+        let _=project_select(mut j,key-300)
+    } else if in_group(key,ADD_KEY) {
+        if project_add(mut j,key-ADD_KEY) { focus_prop(mut j) }
+    } else if in_group(key,DROP_KEY) {
+        let _=project_drop(mut j,key-DROP_KEY,delta[8].to_f64(),delta[9].to_f64())
+    } else if in_group(key,ASSIGN_KEY) {
+        let _=project_asset(mut j,key-ASSIGN_KEY)
+    } else if in_group(key,IMPORT_KEY) || key==FORGE_KEY {
+        let slot=if key==FORGE_KEY { p.slots } else { key-IMPORT_KEY }
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { notify_studio("Project busy or unavailable. Try importing again."); return }
+        defer Desktop.project_unlock(lock)
+        let path=if key==FORGE_KEY { "" } else { studio_path() ?? return }
+        let ticket=history_begin(p,false,slot) ?? {
+            notify_studio("Cannot save the old binding. Check the original model and space in .mcp-history.")
+            return
+        }
+        let imported=if key==FORGE_KEY {
+            if forge.station(42,2) is .Some(bytes) { import_bytes(mut p,mut j,slot,"station.glb",bytes) } else { false }
+        } else { project_import(mut p,mut j,slot,path) }
+        history_finish(ticket,p.manifest)
+        if imported {
+            let _=studio_labels(p)
+            notify_studio(if p.adopted.is_empty() || key==FORGE_KEY { "Imported model and saved the project-wide slot reference." }
+                          else { short_text("Imported model and saved.${p.adopted}") })
+        } else { notify_studio(if p.problem.is_empty() { "Import failed. Check the model, models directory and manifest." }
+                               else { short_text("Not imported. ${p.problem}") }) }
+    } else { let _=command(mut j,key) }
+    if j.editor.status==4 {
+        notify_studio(if j.islands.stream.active==surface.GRID { "Choose a point on the grid within 1850 m of the origin." }
+                      else { "Select a dry site inside the island." })
+    }
+    if j.editor.status==8 { notify_studio("Entity ID range exhausted.") }
+    if j.editor.status==5 { notify_studio("Scene limit reached (128 placements).") }
+}
+
+// Replays dispatch clicks through the actual GPU panel's hit regions. Never
+// save, import or touch a user's project from this test.
+priv fn studio_check(mut p:Project,mut j:Journey,net:Network,mut prof:engine.Profiler) -> bool needs { Desktop,std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    let input=Vec.filled(10,0.0f32)
+    let _=Desktop.input(mut input.view_of_mut())
+    let original=encode_layout(j.editor.scene,j.settings)
+    let checking=false
+    for key in [120i32,500,771,241,243,129,200,201,200,202,122,142] {
+        set_panel(p,j)
+        if !send_entities(j) || !draw_timed(mut j,net,mut prof) || Desktop.studio_click(key)!=key {
+            std.sys.Stdio.eprintln("Missing action $key")
+            return false
+        }
+        if key==771 {
+            if inspect_site(j) is .None { return false }
+            checking=true
+        } else { handle_studio(mut p,mut j,key,input) }
+        if !send_site(j,checking && p.mode==0) { return false }
+        if key=='x' && j.editor.scene.count!=0 { return false }
+        if key==200 {
+            if p.mode!=1 { return false }
+            input[3]=1.0
+            update(mut j,16000000,input)
+        }
+        if key==201 && p.mode!=2 { return false }
+        if key==202 && (p.mode!=0 || j.viewer.clock.ticks!=0 || !project_dirty(p,j)) { return false }
+    }
+    j.editor.scene.count==1 && j.editor.scene.items[0].x== -217 && j.editor.scene.roughness[0]==0 &&
+        j.editor.scene.metallic[0]==0 && encode_layout(j.editor.scene,j.settings)!=original
+}
+
+// Message box lines hold 255 bytes. Checker messages are ASCII.
+priv fn short_text(text:str) -> str { if text.len()>250 { "${text[0..247]}..." } else { text.clone() } }
+
+priv fn select_id(mut j:Journey,id:i32) -> bool {
+    for i in 0u64..j.editor.scene.count {
+        if j.editor.scene.items[i].id==id { return project_select(mut j,i.to_i32()) }
+    }
+    false
+}
+
+// Any gap in the game, in the checker's words. Empty when it is complete.
+priv fn game_gap(j:Journey) -> str {
+    let issues=host_issues(j)
+    if issues.is_empty() { "" } else { issues[0].message.clone() }
+}
+
+/// The sound files of the project, and of those only what its scenes can play.
+priv fn game_sounds(mut clips:Clips,host:PlayHost,p:Project) needs { std.sys.Stdio } {
+    if !clips_open(mut clips,p.root,p.manifest,named_sounds(host)) {
+        std.sys.Stdio.eprintln("The sounds in parallax.json are not valid, so the game plays its built-in ones. Run project_check.")
+    }
+}
+
+/// Play from the open level on, or from the first one: the open level as it is
+/// on screen, the others as they were saved. When another level cannot start
+/// yet, the open one still plays alone. Returns why nothing plays, with the
+/// object to blame. `note` is for the person who plays.
+priv fn game_begin(mut host:PlayHost,mut tune:Music,mut clips:Clips,p:Project,j:Journey,start:bool,mut note:str) -> (i32,str) needs { std.sys.Fs,std.sys.Stdio } {
+    let pending=scenery_save_problem(p,j.editor.scene.game)
+    if !pending.is_empty() { return (0,move pending) }
+    let whole=false
+    if !p.levels.is_empty() {
+        let levels:Vec<PlayLevel> = []
+        let why=load_levels(p,j,mut levels)
+        if why.is_empty() {
+            for i in 0u64..levels.len() {
+                if !has_scenery(levels[i].scene.game) { continue }
+                let doc=game_doc(levels[i].scene)
+                if scenery_report(p.root,p.levels[i].scene,doc,.Some(levels[i].hash)).0 is .Some(issue) {
+                    why="Level ${i+1}: ${issue.message}"
+                    break
+                }
+            }
+        }
+        if why.is_empty() { why=host_open_levels(mut host,j,p.name,move levels,if start { 1u32 } else { p.at.to_u32()+1 },true) }
+        whole=why.is_empty()
+        if start && !whole { return (0,why) }
+        note=move why
+    }
+    if !whole {
+        let (world,hash)=match scene_world(p.root,p.scene) { .Ok(found) => found, .Err(problem) => return (0,move problem) }
+        if has_scenery(j.editor.scene.game) && scenery_report(p.root,p.scene,game_doc(j.editor.scene),.Some(hash)).0 is .Some(issue) {
+            return (0,issue.message.clone())
+        }
+        host=host_open_in(j,p.name,true,world,hash) ?? return host_problem(j)
+    }
+    tune=music_start(host.doc.settings[38],host.doc.settings[39])
+    game_sounds(mut clips,host,p)
+    (0,"")
+}
+
+priv fn game_continue(mut host:PlayHost,mut code:Code) -> bool needs { Desktop,std.sys.Fs,std.sys.Process } {
+    if save_read(host) is .Some(data) { if own_load(mut host,mut code,data.view_of()) { host.kept=false; return true } }
+    save_look(mut host,mut code)
+    host_title(mut host)
+    host.saved
+}
+
+/// The project's own code stopped the game. An exported game goes back to its
+/// title and says why. False when even a new run does not start.
+priv fn game_stopped(mut host:PlayHost,mut code:Code,root:str) -> bool needs { Desktop,std.sys.Fs,std.sys.Process } {
+    let why=code.problem.clone()
+    if !code_open(mut host,mut code,root).is_empty() { return false }
+    save_look(mut host,mut code)
+    host_title(mut host)
+    host.checkpointed=false
+    host.news=short_text("The game stopped. $why")
+    true
+}
+
+priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.Channel<ClipJob>,pieces:std.sync.Channel<ClipPiece>,
+                       reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>) -> u8 needs { Desktop,WorldView,Pictures,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { std.sys.IoError } {
+    let player=o.studio==3
+    let hub=o.studio==1
+    let timing=o.mode is .Render
+    let film=o.mode is .Film
+    let recording=film || o.ambience
+    if recording && std.sys.Stdio.is_tty(1) {
+        std.sys.Stdio.eprintln("Pipe the raw video or audio stream to FFmpeg.")
+        return 2
+    }
+    let hidden=timing || (o.mode is .Capture) || o.studio_test || o.course_test
+    let net=Network { lines:[],reached:[0u64] }
+    let stars=[0.0f32;4]
+    let (world,style,play)=project_environment(o.project) ?? {
+        std.sys.Stdio.eprintln("Invalid or missing project environment.")
+        return 3
+    }
+    o.island=world
+    let look=if o.look<0 { style } else { o.look }
+    Desktop.look(look,o.temporal,o.mist)
+    let j=start_journey(o,surface.project_map(island_seed(world),world))
+    let p=Project {}
+    defer Desktop.close()
+    if Desktop.open(if hidden { 0i32 } else if player { 1i32 } else { 3i32 },o.quality,o.cap,o.width,o.height,stars,net.lines.view_of())<0 { return 1 }
+    if Desktop.world_init(world,j.heights.view_of())!=0 { return 1 }
+    let cube=engine.cube()
+    if Desktop.cube(cube.vertices.view_of(),cube.indices.view_of())!=0 { return 1 }
+    if o.project.is_empty() {
+        if !load_world(mut j,o) { return 1 }
+        project_begin(mut p,mut j)
+    } else if !project_open(mut p,mut j,o.project) {
+        std.sys.Stdio.eprintln("Could not open project. Check parallax.json, engine pins, scene and model references.")
+        return 3
+    }
+    if !o.project.is_empty() && (!project_matches(p) || project_environment(p.root)!=.Some((world,style,play))) { return 3 }
+    if !review_camera(mut j,o.shot,o.focus_id) {
+        std.sys.Stdio.eprintln("Requested entity ID is missing.")
+        return 3
+    }
+    if o.area[2]!=0 && !frame_area(mut j,o.area) {
+        std.sys.Stdio.eprintln("--frame-area needs a grid project. Use --shot wide for this world.")
+        return 3
+    }
+    setup_weather(mut j,p,play,o)
+    if o.course_test && play!=(if o.tempest_test { 3i32 } else if o.salvage_test { 2i32 } else { 1i32 }) { std.sys.Stdio.eprintln("Replay type does not match project."); return 2 }
+    if play!=0 && play!=GAME && j.editor.scene.count<2 {
+        std.sys.Stdio.eprintln("The game needs at least two targets.")
+        return 3
+    }
+    j.viewer.hud=false
+    j.settings.telemetry=!player
+    if !player && !hub && !o.studio_test && o.shot==0 && o.focus_id==0 { project_reselect(mut j,0) }
+    if hub { j.settings.open=false }
+    let host=PlayHost {}
+    let around=Surround { quality:o.quality }
+    let hosting=false
+    // Keep the extra replay state out of ordinary play. Let Edit draw once
+    // before a CLI recording opens so the panels retain the authored scene.
+    let review:Vec<StudioReview> = []
+    let queued= !o.plan.is_empty()
+    let code=Code.new()
+    defer Code.close(move code)
+    let tune=Music {}
+    let clips=Clips { wait:o.sound_wait }
+    let sheet=Sheet {}
+    if player {
+        if !project_play(mut p,mut j) { return 1 }
+        if play==GAME && o.shot==0 && o.focus_id==0 {
+            let why=open_game(mut host,mut code,p,j)
+            if !why.is_empty() {
+                std.sys.Stdio.eprintln("The game cannot start. $why")
+                return 3
+            }
+            choose_spot(mut host,o.shadow_lamp)
+            host.weather_transition=o.weather_transition
+            tune=music_start(host.doc.settings[38],host.doc.settings[39])
+            game_sounds(mut clips,host,p)
+            hosting=true
+            // A capture shows the level itself, not the menu over it.
+            if !hidden { save_look(mut host,mut code); records_look(mut host); host_title(mut host) }
+        }
+    } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second,world,if hidden || failed { 0i32 } else { 1i32 })!=0 || !studio_labels(p) { return 1 }
+    if failed { notify_studio("Open failed. Check project files and engine versions in the terminal.") }
+    let prof=engine.profiler(256,if o.cap==30 { 35000000u64 } else { 18500000u64 })
+    if o.studio_test {
+        if !studio_check(mut p,mut j,net,mut prof) { std.sys.Stdio.eprintln("Workbench replay failed"); return 1 }
+        std.sys.Stdio.eprintln("Workbench replay passed | blank / add / site / material / move / play / pause / stop / undo / redo")
+    }
+    let run=RunState { tempest:play==3,salvage:play==2,manifest:p.manifest.clone() }
+    let playable=play!=0 && play!=GAME && (!hidden || (o.shot==0 && o.focus_id==0))
+    if timing {
+        if playable { reset_run(mut run,mut j); if !send_game(run,j,false) { return 1 } }
+        if hosting {
+            let why=surround_follow(mut around,mut host,p)
+            if why.is_empty() { why=surround_settle(mut around,host.focus[0],host.focus[2],reads,builds,parcels) }
+            if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
+            if !host_frame(mut host,mut j,mut around,1.0) { return 1 }
+        }
+        else if !send_entities(j) { return 1 }
+        return render_test(mut j,net,o.steps,o.profile)?
+    }
+    let pixels=Vec.filled(if film { 1600u64*900*4 } else { 0u64 },0u8)
+    let recovering=!hidden && !hub && !player && !p.root.is_empty()
+    let draft=Draft {}
+    if !player && !hub && !p.levels_problem.is_empty() { notify_studio(short_text("The levels cannot be used. ${p.levels_problem}")) }
+    if recovering { draft_tell(p) }
+    let invite=Invitation {}
+    let follow=StudioFollow { enabled:o.follow && recovering }
+    if recovering { follow_status(mut follow,if follow.enabled { 1i32 } else { 0i32 },"") }
+    let history=HistoryView {}
+    if recovering { change_present(follow.log) }
+    let poll=0u64
+    let survey_at=0u64
+    let sound=Sound {}
+    let stereo=Vec.filled(if o.ambience { 1600u64 } else { 0u64 },0.0f32)
+    if recording {
+        // Three-second establishing shot with real camera translation and
+        // time-varying sea, weather and shadows. Restore the authored start
+        // before feeding the exact same controller as the QA replay.
+        if run.tempest {
+            let route=tempest_config(p.manifest,j.editor.scene) ?? return 3
+            let center=j.editor.scene.items[route.indices[2]].id
+            if !review_camera(mut j,2,center) { return 1 }
+        } else if !review_camera(mut j,4,0) { return 1 }
+        if !send_entities(j) { return 1 }
+        // Clock restarts before Play. Avoid a second flash without thunder.
+        j.weather.safe=true
+        let start=j.pilot.yaw
+        for i in 0u64..90u64 {
+            j.viewer.clock.ticks=i*4
+            j.pilot.x+=start.sin()*0.74+start.cos()*0.19
+            j.pilot.z+= -start.cos()*0.74+start.sin()*0.19
+            j.pilot.yaw=start-0.00065*i.to_f64()
+            if film {
+                if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                std.sys.Stdio.write_out(pixels.view_of())?
+            } else { write_effects(mut sound,j,true,mut stereo)? }
+        }
+        if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+    }
+    j.weather.safe=o.safe_fx
+    let drag=HandleDrag {}
+    let clip=NodeClip {}
+    let before=NodePick {}
+    let checking=o.site_check
+    let street_revision=j.editor.revision
+    let audio=false
+    let muted=o.mute
+    defer Desktop.audio_close()
+    let delta=Vec.filled(10,0.0f32)
+    let last=std.perf.now_ns()
+    let frames=0u64
+    loop {
+        let now=std.perf.now_ns()
+        let refresh_site=frames==0 && (checking || o.studio_test)
+        let refresh_nodes=frames==0
+        for i in 0u64..10u64 { delta[i]=0.0 }
+        loop {
+            let start_review=queued && frames>0
+            let key=if start_review { REVIEW_OPEN } else { Desktop.input(mut delta.view_of_mut()) }
+            if key<0 { return 1 }
+            if key==0 { break }
+            if key==INVITE_DISMISS {
+                if recovering && follow.enabled && p.mode==0 {
+                    let why=invite_dismiss(invite,p)
+                    if !why.is_empty() { notify_studio(why) }
+                    poll=0
+                }
+                continue
+            }
+            if key==REVIEW_OPEN || key==INVITE_SHOW {
+                if key==INVITE_SHOW && (!follow.enabled || sheet.picking) { continue }
+                queued=false
+                if !review.is_empty() || player || hub || p.mode!=0 || drag.axis>=0 {
+                    if start_review { std.sys.Stdio.eprintln("Enter Edit mode to inspect a replay."); return 2 }
+                    continue
+                }
+                let seed:Option<u32> = if start_review && o.seed_given { .Some(o.seed) } else { .None }
+                let r=StudioReview { requested:if start_review { o.review_hit } else { 0 } }
+                let why=if play!=GAME { "Open a saved game to inspect a replay." }
+                    else if key==INVITE_SHOW { invite_open(invite,mut r,mut host,mut p,mut j,draft) }
+                    else if start_review { review_open(mut r,mut host,mut p,mut j,o.plan,seed) }
+                    else { review_open(mut r,mut host,mut p,mut j,studio_path() ?? continue,seed) }
+                if !why.is_empty() {
+                    if start_review { std.sys.Stdio.eprintln(why); return 2 }
+                    notify_studio(short_text(why))
+                } else {
+                    hosting=true
+                    review.push(move r)
+                    Desktop.cut()
+                    set_panel(p,j)
+                }
+                continue
+            }
+            if !review.is_empty() && key!=230 && key!=206 {
+                if key==202 {
+                    review.clear()
+                    let _=Desktop.review_page([0i32;12],[0u8;1536])
+                    hosting=false
+                    host_close(mut j)
+                    handle_studio(mut p,mut j,202,delta)
+                    refresh_nodes=true
+                    poll=0
+                    Desktop.cut()
+                    set_panel(p,j)
+                } else if key>=REVIEW_PREV && key<=REVIEW_CLIP {
+                    if !project_current(p) { review_block(mut review[0],REVIEW_CHANGED) }
+                    review_action(mut review[0],key)
+                    if review[0].stage==REVIEW_SEEK { Desktop.cut() }
+                }
+                continue
+            }
+            if hosting && ((key>=900 && key<930) || (key>=200 && key<=202)) {
+                let wish=if key==202 { HostWish.Leave } else if key==200 { HostWish.Resume }
+                         else if key==201 { host_pause(mut host); HostWish.Nothing } else { host_key(mut host,key) }
+                match wish {
+                    .Leave => {
+                        if player { let _=save_write(mut host,mut code); return 0 }
+                        hosting=false
+                        let _=clips_open(mut clips,"","{}",[])
+                        host_close(mut j)
+                        handle_studio(mut p,mut j,202,delta)
+                        refresh_nodes=true
+                    }
+                    .Restart => {
+                        if player { save_anew(mut host,mut code) }
+                        if !own_restart(mut host,mut code,next_seed(host.seed)) { std.sys.Stdio.eprintln("The game cannot start. ${code.problem}"); return 1 }
+                        save_told(mut host)
+                        tune=music_start(host.doc.settings[38],host.doc.settings[39])
+                        clips_quiet(mut clips)
+                    }
+                    .Again => {
+                        if player { save_anew(mut host,mut code) }
+                        if !host_again(mut host,host.seed) { return 1 }
+                        clips_quiet(mut clips)
+                        if host.kept && host.back_tick>0 {
+                            host.said="Your last save is kept until the next checkpoint."
+                            host.say=SAY_TICKS
+                        }
+                    }
+                    .Back => { if !host_back(mut host) { return 1 }; clips_quiet(mut clips) }
+                    .Title => {
+                        if !host_new_run(mut host,next_seed(host.seed)) { return 1 }
+                        if player { save_look(mut host,mut code); records_look(mut host) }
+                        host_title(mut host)
+                        clips_quiet(mut clips)
+                    }
+                    .Resume => { if host.menu==MENU_PAUSED { host.menu=MENU_NONE } }
+                    .Begin => {
+                        if has_levels(host) && host.saved && !host_new_run(mut host,next_seed(host.seed)) { return 1 }
+                        host.menu=MENU_NONE
+                        host.intro=300
+                        host.age=0
+                        host.kept=host.saved
+                        save_told(mut host)
+                    }
+                    .Continue => { host.saved=game_continue(mut host,mut code) }
+                    .Mute => { muted=!muted; host.muted=muted }
+                    .Nothing => {}
+                }
+                if hosting { p.mode=if host.menu==MENU_PAUSED { 2i32 } else { 1i32 }; j.viewer.clock.paused=p.mode==2 }
+                set_panel(p,j)
+                continue
+            }
+            refresh_nodes=true
+            if key>=HISTORY_OPEN && key<=HISTORY_CANCEL && recovering && p.mode==0 && drag.axis<0 && !sheet.picking {
+                if key==HISTORY_LEAVE {
+                    history=HistoryView {}
+                    change_present(follow.log)
+                } else if key==HISTORY_USE {
+                    let why=history_use(mut history,p,mut j,mut draft)
+                    if !why.is_empty() { notify_studio(why); continue }
+                    setup_weather(mut j,p,play,o)
+                    Desktop.cut()
+                    set_panel(p,j)
+                    history_check(mut history,p,j,true)
+                    notify_studio("Whole scene loaded as a draft. {undo} undoes. {save} saves.")
+                } else if key==HISTORY_CANCEL {
+                    if comparison_cancel(mut history) {
+                        history_check(mut history,p,j,project_current(p))
+                        history_present(history)
+                        notify_studio("Comparison cancelled.")
+                    }
+                } else if key==HISTORY_PLAY {
+                    notify_studio(comparison_begin(mut history,p,j))
+                } else if key==HISTORY_FILTER {
+                    history_check(mut history,p,j,project_current(p))
+                    if history.state==HISTORY_READY {
+                        let _=history_select(mut history,j.editor.scene,true,false)
+                        history_present(history)
+                    }
+                } else {
+                    let status=history_load(mut history,p,key)
+                    history.state=status
+                    history.file=p.scene.clone()
+                    history.dirty=project_dirty(p,j)
+                    if status==HISTORY_READY { let _=history_select(mut history,j.editor.scene,false,true) }
+                    history_present(history)
+                }
+                continue
+            }
+            if key>=CHANGE_OLDER && key<CHANGE_FIND+3 && recovering && p.mode==0 && drag.axis<0 && !sheet.picking {
+                if history.state==HISTORY_LIVE {
+                    change_action(mut follow.log,mut j,key,p.scene)
+                    change_present(follow.log)
+                } else {
+                    history_check(mut history,p,j,project_current(p))
+                    if history.state==HISTORY_READY {
+                        if history.only>0 { change_action(mut history.filtered,mut j,key,p.scene) }
+                        else { change_action(mut history.changes,mut j,key,p.scene) }
+                    }
+                    history_present(history)
+                }
+                set_panel(p,j)
+                continue
+            }
+            if key==FOLLOW_KEY && recovering && p.mode==0 {
+                follow.enabled= !follow.enabled
+                follow.rejected=false
+                follow_status(mut follow,if follow.enabled { 1i32 } else { 0i32 },
+                              if follow.enabled { "Following saved edits. Local changes pause updates." } else { "Stopped following saved edits." })
+                poll=0
+                continue
+            }
+            if key==GAME_KEY && !player && !hub && p.mode==0 && play!=GAME {
+                let lock=Desktop.project_lock(p.root)
+                if lock<0 { notify_studio("Project busy. Try again."); continue }
+                defer Desktop.project_unlock(lock)
+                let ticket=history_keep(p,false) ?? { notify_studio(HISTORY_BLOCKED); continue }
+                let made=project_make_game(mut p)
+                history_finish(ticket,p.manifest)
+                if made {
+                    play=GAME
+                    sheet_open(mut sheet,1,0)
+                    notify_studio("This project is a game now. Choose the player and press {play} to play.")
+                } else { notify_studio("Only a saved grid project without outside changes can become a game.") }
+                continue
+            }
+            if play==GAME && !player && !hub && p.mode==0 && drag.axis<0 {
+                let wish=if key>=LEVEL_OPEN && key<LEVELS_PAGE { LevelWish { step:L_OPEN,level:key-LEVEL_OPEN } }
+                         else if key>=ANSWER && key<ANSWER+3 { sheet.asked.clone() } else { LevelWish {} }
+                let answer=if key>=ANSWER && key<ANSWER+3 { key-ANSWER+1 } else { 0i32 }
+                let mine=wish.step!=0 || answer!=0
+                if key==LEVELS_PAGE { sheet_open(mut sheet,2,S_LEVELS); continue }
+                if !mine && sheet_answer(mut sheet,mut j,p,key) { wish=sheet.wish.clone(); mine=true }
+                if mine {
+                    sheet.wish=LevelWish {}
+                    if answer!=0 { sheet.asked=LevelWish {} }
+                    if wish.step!=0 {
+                        level_step(mut p,mut j,mut sheet,mut draft,wish,answer)
+                        setup_weather(mut j,p,play,o)
+                    }
+                    set_panel(p,j)
+                    continue
+                }
+                if sheet.picking && (key==207 || (key>=300 && key<428)) {
+                    let at=if key==207 { picked_node(j,delta[8].to_f64(),delta[9].to_f64()) } else { key-300 }
+                    let id=if at>=0 && at.to_u64()<j.editor.scene.count { j.editor.scene.items[at.to_u64()].id } else { 0 }
+                    let why=sheet_take(mut sheet,mut j,id)
+                    if !why.is_empty() { notify_studio(why) }
+                    set_panel(p,j)
+                    continue
+                }
+            }
+            if !player && !hub && p.mode==0 && drag.axis<0 {
+                if (key>=HIDE_KEY && key<LOCK_KEY+128) || (key>=HIDE_GROUP_KEY && key<=SHOW_ALL_KEY) {
+                    notify_studio(veil_key(mut j,key,studio_node_input() ?? ""))
+                    set_panel(p,j)
+                    continue
+                }
+                if key!=132 && lock_holds(j,key) { notify_studio(LOCK_TEXT); continue }
+            }
+            if key>=COPY_KEY && key<=PASTE_HERE_KEY && !player && !hub && p.mode==0 && drag.axis<0 {
+                notify_studio(clip_key(mut j,mut clip,key,delta[8].to_f64(),delta[9].to_f64()))
+                Desktop.here(-1,clip.items.len().to_i32())
+                set_panel(p,j)
+                continue
+            }
+            if (key==HERE_KEY || key==BOX_KEY || key==BOX_ADD_KEY || (key==132 && before.revision>=0)) &&
+               !player && !hub && p.mode==0 && drag.axis<0 {
+                let (x,y)=(delta[8].to_f64(),delta[9].to_f64())
+                if key==HERE_KEY { Desktop.here(nodes_here(mut j,mut before,x,y),clip.items.len().to_i32()) }
+                else if key==132 {
+                    j.editor.status=0
+                    nodes_move_here(mut j,before,x,y)
+                    before=NodePick {}
+                    if j.editor.status==4 { notify_studio("No room there. Choose another point on the ground.") }
+                    if j.editor.status==LOCKED { notify_studio(LOCK_TEXT) }
+                } else {
+                    let _=project_box(mut j,delta[6].to_f64(),delta[7].to_f64(),x,y,key==BOX_ADD_KEY)
+                    delta[6]=0.0
+                    delta[7]=0.0
+                }
+                set_panel(p,j)
+                continue
+            }
+            if key==771 && !player && !hub && p.mode==0 && j.editor.scene.count>0 && !j.editor.scene.none {
+                checking=!checking
+                refresh_site=true
+                continue
+            }
+            if checking { refresh_site=true }
+            if key==212 && drag.axis>=0 { continue }
+            if !player && !hub && p.mode==0 && key>=209 && key<=211 {
+                let axis=delta[8].to_i32()
+                let valid=project_drag(mut drag,mut j,key,axis,drag_units(axis,delta[9]))
+                if !valid && key==210 {
+                    notify_studio(if world==surface.GRID { "Move cancelled. Keep X and Z within 1850 m of the origin." }
+                                  else { "Move cancelled. Choose dry land within the island." })
+                }
+                set_panel(p,j)
+                Desktop.cut()
+                continue
+            }
+            if drag.axis>=0 && key==230 { let axis=drag.axis; let _=project_drag(mut drag,mut j,211,axis,0) }
+            if recovering && (key==230 || key==206) { sync_draft(mut draft,p,j,true) }
+            if key==230 || (player && (key=='q' || key==27)) {
+                if hosting && player { let _=save_write(mut host,mut code) }
+                return 0
+            }
+            if key==206 { next=Options { studio:1,scene:COAST,focus:true,count:1,traffic:0 }; return 10 }
+            if hub {
+                if key==223 || key==224 {
+                    let dir=if key==223 { studio_path() ?? return 1 } else { "" }
+                    next=Options { studio:2,scene:COAST,focus:true,count:1,traffic:0,project:move dir }
+                    return 10
+                }
+                if key>=225 && key<=228 {
+                    let flag=["galaxy","--game","--storm","--icebound"][(key-225).to_u64()]
+                    next=if key==225 { Options {} } else { options([flag.clone()]) ?? return 1 }
+                    return 10
+                }
+            } else if key==COMBINE_KEY && recovering && p.mode==0 && drag.axis<0 {
+                let lock=Desktop.project_lock(p.root)
+                if lock<0 { notify_studio("Project busy. Try Combine again."); continue }
+                let why=project_combine(mut p,mut j,mut draft)
+                Desktop.project_unlock(lock)
+                if !why.is_empty() { notify_studio("Cannot combine. $why"); continue }
+                Desktop.changed(0)
+                setup_weather(mut j,p,play,o)
+                set_panel(p,j)
+                notify_studio(if project_dirty(p,j) { "Combined edits. Review before {save}. {undo} returns to the saved scene." }
+                              else { "Your edits are already in the saved scene." })
+            } else if key==COMBINE_DRAFT_KEY && recovering && p.mode==0 && drag.axis<0 {
+                let lock=Desktop.project_lock(p.root)
+                if lock<0 { notify_studio("Project busy. Try draft recovery again."); continue }
+                let why=combine_draft(mut draft,p,mut j)
+                Desktop.project_unlock(lock)
+                if !why.is_empty() { notify_studio("Draft kept. $why"); continue }
+                setup_weather(mut j,p,play,o)
+                Desktop.cut()
+                set_panel(p,j)
+                notify_studio("Draft combined. Original backed up. Review before {save}. {undo} returns to disk.")
+            } else if key==208 && recovering && p.mode==0 {
+                let lock=Desktop.project_lock(p.root)
+                if lock<0 { notify_studio("Project busy. Try recovery again."); continue }
+                defer Desktop.project_unlock(lock)
+                if draft_restore(mut draft,p,mut j) {
+                    setup_weather(mut j,p,play,o)
+                    Desktop.cut()
+                    set_panel(p,j)
+                    notify_studio("Recovered unsaved edits. {save} saves. {undo} undoes recovery.")
+                } else if !project_dirty(p,j) && draft_read(p,draft_name(p)) is .Some(data) && !data.starts_with(draft_header(p)) {
+                    notify_studio("Recovery refused. Draft base differs. {combine-draft} checks compatible edits. Keep a separate copy.")
+                } else { notify_studio("Recovery refused. Need a clean scene and a matching valid draft.") }
+            } else if player && !hidden && !recording && (o.mode is .Interactive) &&
+                      run.tempest && run.started && p.mode==2 && (key=='k' || key=='l') {
+                let message=tempest_checkpoint(p,mut run,mut j,mut sound,key=='k')
+                notify_studio(message)
+            } else if playable && run.tempest && run.started && p.mode==1 && (key==13 || key=='j') {
+                tempest_key(mut j,key)
+            } else if playable && p.mode!=0 && (key==13 || key=='g' || key=='j' || key=='u') {
+                continue
+            } else if playable && p.mode==1 && key=='r' {
+                if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+                Desktop.cut()
+                run=RunState { tempest:play==3,salvage:play==2,manifest:p.manifest.clone() }
+                sound=Sound {}
+            } else if play==GAME && p.mode==0 && (key==200 || key==PLAY_START) {
+                if !project_play(mut p,mut j) { notify_studio("Finish the current action before Play."); continue }
+                let note=""
+                let why=game_begin(mut host,mut tune,mut clips,p,j,key==PLAY_START,mut note)
+                if why.1.is_empty() { why=(0,code_open(mut host,mut code,p.root)) }
+                if why.1.is_empty() {
+                    hosting=true
+                    host.muted=muted
+                    Desktop.cut()
+                    let gap=game_gap(j)
+                    notify_studio(if !note.is_empty() { short_text("Playing this level alone. $note") }
+                                  else if gap.is_empty() { "Playing. Esc pauses. Stop returns to the scene as you left it." }
+                                  else { short_text("Playing an unfinished game. $gap") })
+                } else {
+                    let _=project_stop(mut p,mut j)
+                    // Every problem is one click away, and the first is selected.
+                    if why.0>0 { let _=select_id(mut j,why.0) }
+                    sheet_open(mut sheet,2,S_CHECK)
+                    notify_studio(short_text("Not ready to play. ${why.1}"))
+                }
+                set_panel(p,j)
+            } else if play==3 && p.mode==0 && (key==200 || key==203) && !valid_game_scene(p.manifest,j.editor.scene) {
+                notify_studio("Restore the keeper, supply, workbench and beacon IDs before Play or Save.")
+            } else if play==2 && p.mode==0 && (key==200 || key==203) && salvage_config(p.manifest,j.editor.scene) is .None {
+                notify_studio("Restore tagged IDs and keep pods at least 12 m from the depot.")
+            } else if play==1 && p.mode==0 && j.editor.scene.count<2 && (key==200 || key==203) {
+                notify_studio("Add at least two targets before saving or playing a circuit.")
+            } else if key=='m' { muted=!muted }
+            else if !player || key==' ' || key==13 || key=='g' || key=='j' || key=='u' {
+                // Space can arrive in the same event batch as Restart, before
+                // the normal first tick has installed the quest and pause HUD.
+                if player && run.tempest && !run.started && key==' ' && p.mode==1 {
+                    reset_run(mut run,mut j)
+                }
+                handle_studio(mut p,mut j,key,delta)
+                if key==204 { run.manifest=p.manifest.clone(); setup_weather(mut j,p,play,o) }
+
+                if p.mode==0 { run.started=false }
+                set_panel(p,j)
+            }
+        }
+        if (!follow.log.file.is_empty() && follow.log.file!=p.scene) || (history.state!=HISTORY_LIVE && history.file!=p.scene) {
+            history=HistoryView {}
+            follow.log=ChangeLog {}
+            change_present(follow.log)
+        }
+        // Any input may have changed the scene. The draft follows it from this
+        // one place, so a new kind of edit cannot forget it.
+        if recovering && refresh_nodes && p.mode==0 && drag.axis<0 { sync_draft(mut draft,p,j,false) }
+        if recovering && refresh_nodes && p.mode==0 && history.state==HISTORY_READY {
+            history_check(mut history,p,j,project_current(p))
+        }
+        if recovering && p.mode==0 && !hidden { comparison_pump(mut history,p,j) }
+        if play==3 && !player && p.mode==0 && j.editor.revision!=street_revision {
+            setup_weather(mut j,p,play,o)
+            street_revision=j.editor.revision
+        }
+        if !hidden && !player && !hub && !p.root.is_empty() && p.mode==0 && now>=poll {
+            if draft.pending && drag.axis<0 { sync_draft(mut draft,p,j,false) }
+            let listed=false
+            if levels_follow(mut p,mut listed) {
+                refresh_nodes=true
+                if listed { notify_studio("Another program changed the list of levels. This is the new one.") }
+            }
+            for i in levels_refresh(mut p) {
+                refresh_nodes=true
+                notify_studio("Another program changed level ${i+1}. Studio uses the new version.")
+            }
+            let current=project_current(p)
+            if follow_poll(mut follow,mut p,mut j,draft,drag.axis<0 && !sheet.picking,current) {
+                current=true
+                refresh_nodes=true
+                if history.state==HISTORY_LIVE { change_present(follow.log) }
+                refresh_site=checking
+                before=NodePick {}
+                run.manifest=p.manifest.clone()
+                setup_weather(mut j,p,play,o)
+            }
+            history_check(mut history,p,j,current)
+            invite_poll(mut invite,p,j,draft,follow.enabled && play==GAME,current)
+            Desktop.changed(if current { 0i32 } else { 1i32 })
+            poll=now+750000000
+        }
+        let before=std.perf.now_ns()
+        if playable && p.mode==1 {
+            if !run.started {
+                reset_run(mut run,mut j)
+                let title=run_display(run,j).title
+                std.sys.Stdio.eprintln("Game | $title")
+                last=now
+            }
+            if o.course_test {
+                if run.tempest { tempest_demo(mut j,mut delta) }
+                else { steer_demo(run,j,mut delta) }
+            }
+            let elapsed=if o.course_test { (frames+1)*1000000000/30-frames*1000000000/30 }
+                        else if hidden { 0u64 } else { now-last }
+            advance_run(mut run,mut j,elapsed,mut delta,mut sound)
+        } else if !review.is_empty() {
+            if now>=poll {
+                if review[0].stage!=REVIEW_BLOCKED && (!project_current(p) ||
+                   (!review[0].share.token.is_empty() && !invite_current(review[0].share,p))) {
+                    review_block(mut review[0],REVIEW_CHANGED)
+                    Desktop.changed(1)
+                }
+                poll=now+750000000
+            }
+            if !hidden { review_clock(mut review[0],now-last) }
+            if !review_update(mut review[0],mut host,j.editor.scene) { return 1 }
+            if hidden && review[0].dirty { continue }
+        } else if hosting {
+            let running=host.over==0
+            if level_show(mut host,mut j) { tune=music_start(host.doc.settings[38],host.doc.settings[39]) }
+            let why=surround_follow(mut around,mut host,p)
+            if why.is_empty() {
+                why=if hidden { surround_settle(mut around,host.focus[0],host.focus[2],reads,builds,parcels) }
+                    else { surround_step(mut around,host.focus[0],host.focus[2],reads,builds,parcels) }
+            }
+            if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
+            let live=host_live(mut host,mut code,j.editor.scene,mut around,reads,if hidden { 0u64 } else { now-last })
+            if !live && !code.problem.is_empty() {
+                std.sys.Stdio.eprintln("The game stopped at tick ${host.state.tick}. ${code.problem}")
+                if player { if !game_stopped(mut host,mut code,p.root) { return 1 }; clips_quiet(mut clips) }
+                else {
+                    hosting=false
+                    let _=clips_open(mut clips,"","{}",[])
+                    host_close(mut j)
+                    handle_studio(mut p,mut j,202,delta)
+                    notify_studio(short_text("The game stopped. ${code.problem}"))
+                    last=now
+                    continue
+                }
+            } else if !live {
+                std.sys.Stdio.eprintln("The game stopped at tick ${host.state.tick}.")
+                return 1
+            }
+            if player && !hidden {
+                // Progress is kept at checkpoints. A finished run has none.
+                if host.checkpointed || host.begun {
+                    host.checkpointed=false
+                    if !save_write(mut host,mut code) && !host.hold { host.said="Your progress could not be saved."; host.say=SAY_TICKS }
+                }
+                if running && host.over>0 {
+                    save_remove(mut host)
+                    if !records_add(mut host) { std.sys.Stdio.eprintln("Your records could not be saved.") }
+                }
+            }
+            p.mode=if host.menu==MENU_PAUSED { 2i32 } else { 1i32 }
+            j.viewer.clock.paused=p.mode==2
+        } else if p.mode==1 || hub { update(mut j,if hidden { 0u64 } else { now-last },delta) }
+        else if p.mode==0 {
+            // Camera navigation works without advancing the authored world.
+            let dt=std.num.min(now-last,100000000u64).to_f64()*1e-9
+            let speed=if world==surface.GRID { 0.065 } else { 0.32 }
+            surface.fly(mut j.pilot,j.heights,dt*speed,delta[3].to_f64(),delta[4].to_f64(),
+                        delta[5].to_f64(),delta[0].to_f64()*0.005,-delta[1].to_f64()*0.005)
+        }
+        // Preview motion is independent of project time, undo and collision.
+        if !j.editor.previews.is_empty() {
+            if p.mode!=2 && !hidden { engine.advance(mut j.editor.preview_clock,now-last) }
+            let tick=j.editor.preview_clock.ticks
+            if !update_previews(mut j.editor,tick) { return 1 }
+        }
+        last=now
+        engine.record_stage(mut prof,engine.STAGE_SIM,std.perf.now_ns()-before)
+        if hosting && review.is_empty() {
+            if !hidden && !muted && !audio { audio=Desktop.audio_open()==0; muted=!audio }
+            if audio { clips_feed(mut clips,jobs,pieces) }
+            if audio && !host_sound(mut host,mut sound,mut tune,mut clips,!muted) { Desktop.audio_close(); audio=false; muted=true }
+            host.muted=muted
+            host.cues.clear()
+            host.told.clear()
+        } else if !hidden && !muted && p.mode==1 && world!=surface.GRID {
+            if !audio { audio=Desktop.audio_open()==0; muted=!audio }
+            if audio && !sound_tick(mut sound,j,true) { Desktop.audio_close(); audio=false; muted=true }
+        } else if audio { Desktop.audio_close(); audio=false; sound=Sound {} }
+        set_panel(p,j)
+        if refresh_nodes && play==GAME && !player && !hub && p.mode==0 && (!levels_send(mut sheet,p,j) || !sheet_send(mut sheet,j)) { return 1 }
+        if refresh_nodes && !player && !hub {
+            if !studio_nodes(j) { return 1 }
+            send_browser_view(p,j)
+        }
+        // Refresh on selection, edits, undo, reload and mode transitions.
+        // Idle camera frames reuse the report. Drag previews hide it.
+        if refresh_site && drag.axis<0 && !send_site(j,checking && p.mode==0) { return 1 }
+        if playable && !send_game(run,j,p.mode==2) { return 1 }
+        if hosting && !host_frame(mut host,mut j,mut around,if !review.is_empty() || host.waiting { 1.0 } else { host.clock.remainder.to_f64()*1e-9 }) { return 1 }
+        // A game is edited in its own world. Everything else keeps the grid.
+        // So is the picture of an agent's proposal.
+        let dressed=play==GAME && !hub && (!player || o.game_light)
+        let world_of:Vec<f32> = if dressed { edit_stage(j.editor.scene.game.settings,j.settings,j.viewer.clock.ticks.to_f64()/120.0) } else { [] }
+        if !hosting && dressed {
+            // The large world stands around the scene while it is edited, too.
+            if (hidden || now>=survey_at) && !p.root.is_empty() {
+                survey_at=now+750000000
+                let hash=index_hash(p.root,p.scene)
+                let folder=if hash==[0u8;32] { "" } else { world_folder(p.scene) }
+                if folder!=around.folder || hash!=around.hash {
+                    let why=surround_open(mut around,p.root,folder,hash,project_models(p))
+                    if !why.is_empty() { notify_studio(short_text(why)) }
+                }
+            }
+            let (x,z)=(j.pilot.x,j.pilot.z)
+            let why=if hidden { surround_settle(mut around,x,z,reads,builds,parcels) } else { surround_step(mut around,x,z,reads,builds,parcels) }
+            if !why.is_empty() { std.sys.Stdio.eprintln(why); if hidden { return 1 } }
+            if !surround_show(mut around,mut world_of,[x,j.pilot.y,z,j.pilot.yaw,j.pilot.pitch],0.59,Desktop.aspect(),x,z) { return 1 }
+        }
+        if !hosting && Desktop.play_scene(world_of.view_of())!=0 { return 1 }
+        if dressed && !hosting && Desktop.play_lights(edit_lights(game_doc(j.editor.scene),j.editor.hidden,
+            j.viewer.clock.ticks.to_f64()/120.0,[j.pilot.x,0.0,j.pilot.z]))!=0 { return 1 }
+        if !o.ambience && ((!hosting && !send_entities(j)) || !draw_timed(mut j,net,mut prof)) { return 1 }
+        if frames>0 { engine.end_frame(mut prof,std.perf.now_ns()-now,Desktop.gpu_time_ns()) }
+        frames+=1
+        if o.course_test {
+            if film {
+                if Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                std.sys.Stdio.write_out(pixels.view_of())?
+            }
+            if o.ambience { write_effects(mut sound,j,true,mut stereo)? }
+            let state=run_display(run,j)
+            if frames>3600 { std.sys.Stdio.eprintln("Course timed out."); return 1 }
+            if !state.finished { continue }
+            if recording {
+                // Let the victory cue and atmospheric motion finish under
+                // the score without advancing score or accepting more input.
+                for i in 0u64..45u64 {
+                    j.viewer.clock.ticks+=4
+                    if film {
+                        if !draw(mut j,net) || Desktop.read(mut pixels.view_of_mut())!=0 { return 1 }
+                        std.sys.Stdio.write_out(pixels.view_of())?
+                    } else { write_effects(mut sound,j,i<42,mut stereo)? }
+                }
+            }
+            if (o.mode is .Capture) && Desktop.save(o.path)!=0 { return 1 }
+            std.sys.Stdio.eprintln("Course complete | ${state.completed}/${state.total} | ${state.score} points | ${state.ticks} ticks")
+            if !project_stop(mut p,mut j) || !project_play(mut p,mut j) { return 1 }
+            reset_run(mut run,mut j)
+            return if run_display(run,j).completed==0 { 0u8 } else { 1u8 }
+        }
+        if hidden && frames>=12 {
+            if (o.mode is .Capture) && Desktop.save(o.path)!=0 { return 1 }
+            if !review.is_empty() {
+                if review[0].stage==REVIEW_BLOCKED { std.sys.Stdio.eprintln(review[0].issue); return 2 }
+                std.sys.Stdio.eprintln("Studio replay | tick ${host.state.tick} | digest ${digest_word(host)} | ${review[0].hits.len()} listed hits")
+            }
+            return 0
+        }
+        if o.frames>0 && frames==o.frames {
+            if o.profile { std.sys.Stdio.eprintln(engine.format_profile("studio",engine.summary(prof))) }
+            return 0
+        }
+    }
+}
+
+priv fn launch(move settings:Options) -> u8 needs { Desktop,WorldView,Pictures,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc } fails { std.sys.IoError } {
+    let current=move settings
+    let from_hub=false
+    let failed=false
+    loop {
+        let tool=(current.mode is .GameReplay) || (current.mode is .GameReport)
+        if !tool && current.studio==0 { return run(current)? }
+        let next=Options {}
+        let jobs=std.sync.Channel.new<ClipJob>(0)
+        let pieces=std.sync.Channel.new<ClipPiece>(0)
+        let reads=std.sync.Channel.new<RegionJob>(0)
+        let builds=std.sync.Channel.new<ModelJob>(0)
+        let parcels=std.sync.Channel.new<RegionParcel>(0)
+        let done=scope {
+            let reader=fork { clip_reader(jobs,pieces) }
+            let scout=fork { region_reader(reads,parcels,0) }
+            let modeler=fork { region_modeler(builds,parcels,0) }
+            let r=if tool { try game_tool(current,reads,builds,parcels) }
+                  else { try studio_session(mut current,mut next,failed,jobs,pieces,reads,builds,parcels) }
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(reads)
+            std.sync.Channel.close(builds)
+            std.tasks.Task.join_ok(move reader)
+            std.tasks.Task.join_ok(move scout)
+            std.tasks.Task.join_ok(move modeler)
+            r
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move pieces)
+        std.sync.Channel.release(move reads)
+        std.sync.Channel.release(move builds)
+        std.sync.Channel.release(move parcels)
+        let result=done?
+        if tool { return result }
+        failed=result==3 && from_hub
+        if failed { next=Options { studio:1,scene:COAST,focus:true,count:1,traffic:0 } }
+        else if result!=10 { return result }
+        from_hub=current.studio==1
+        next.mute=current.mute
+        next.cap=current.cap
+        next.quality=current.quality
+        next.look=current.look
+        next.temporal=current.temporal
+        next.mist=current.mist
+        next.weather=current.weather
+        next.safe_fx=current.safe_fx
+        next.profile=current.profile
+        next.effects_only=current.effects_only
+        current=move next
+    }
+}

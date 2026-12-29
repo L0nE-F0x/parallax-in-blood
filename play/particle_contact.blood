@@ -1,0 +1,212 @@
+namespace play
+
+/// Cosmetic point particle in Y-up metres and metres per second. A contact
+/// replaces the particle in place, so neither a bounce nor a surface mark
+/// needs another slot. `since` counts ticks from the most recent contact.
+@derive(Copy)
+pub struct SurfaceParticle {
+    pub x:f32 = 0.0
+    pub y:f32 = 0.06
+    pub z:f32 = 0.0
+    pub vx:f32 = 0.0
+    pub vy:f32 = 0.0
+    pub vz:f32 = 0.0
+    pub hits:u32 = 0
+    pub since:u32 = 0
+    pub impact:f32 = 0.0
+    pub collider:u32 = 0            // last impact. The plane is 0.
+    pub normal:[f32;3] = [0.0;3]
+}
+
+/// One horizontal plane. A spark bounces at most once. For droplets set
+/// restitution to zero. Friction removes this fraction of tangential speed
+/// on the bounce. Keep the same plane throughout the flight.
+@derive(Copy)
+pub struct ParticlePlane {
+    pub height:f32 = 0.014
+    pub restitution:f32 = 0.34
+    pub friction:f32 = 0.42
+}
+
+priv fn contact_valid(p:SurfaceParticle,plane:ParticlePlane) -> bool {
+    plane.height.abs()<=100000.0 && plane.restitution>=0.0 && plane.restitution<=1.0 &&
+        plane.friction>=0.0 && plane.friction<=1.0 &&
+        p.x.abs()<=100000.0 && p.y.abs()<=100000.0 && p.z.abs()<=100000.0 &&
+        p.vx.abs()<=1000.0 && p.vy.abs()<=1000.0 && p.vz.abs()<=1000.0 &&
+        p.impact>=0.0 && p.impact<=1000.0 && p.hits<=2 && p.y>=plane.height
+}
+
+/// One 120 Hz step. The vertical crossing time splits the tangential
+/// displacement into incoming and outgoing travel. A second hit rests.
+/// Invalid parameters, an underground start or an out-of-bounds result
+/// return false and leave the whole input untouched. No gameplay writes.
+pub fn contact_step(mut p:SurfaceParticle,plane:ParticlePlane) -> bool {
+    if !contact_valid(p,plane) { return false }
+    let q=p
+    if q.hits>0 {
+        if q.since<4294967295u32 { q.since+=1 }
+        if q.y==plane.height && q.vy==0.0 && q.vx==0.0 && q.vz==0.0 {
+            p=q
+            return true
+        }
+    }
+    let dt=1.0f32/120.0f32
+    q.vx*=0.992
+    q.vy=q.vy*0.999-9.81f32*dt
+    q.vz*=0.992
+    if q.vy<0.0 && q.y+q.vy*dt<=plane.height {
+        let first=std.num.clamp((q.y-plane.height)/(0.0f32-q.vy),0.0f32,dt)
+        q.x+=q.vx*first
+        q.y=plane.height
+        q.z+=q.vz*first
+        q.impact=0.0f32-q.vy
+        q.collider=0
+        q.normal=[0.0f32,1.0,0.0]
+        q.since=0
+        q.hits+=1
+        if q.hits==1 && plane.restitution>0.0 && q.impact>=0.35 {
+            q.vx*=1.0f32-plane.friction
+            q.vz*=1.0f32-plane.friction
+            q.vy=q.impact*plane.restitution
+            let remaining=dt-first
+            q.x+=q.vx*remaining
+            q.y+=q.vy*remaining
+            q.z+=q.vz*remaining
+        } else {
+            q.vx=0.0
+            q.vy=0.0
+            q.vz=0.0
+        }
+    } else {
+        q.x+=q.vx*dt
+        q.y+=q.vy*dt
+        q.z+=q.vz*dt
+    }
+    if !contact_valid(q,plane) { return false }
+    p=q
+    true
+}
+
+/// An upright solid in game metres. Centre coordinates, half lengths,
+/// sine and cosine of yaw, and a positive stable placement ID.
+@derive(Copy)
+pub struct ParticleBox {
+    pub x:f32 = 0.0
+    pub y:f32 = 0.5
+    pub z:f32 = 0.0
+    pub sin:f32 = 0.0
+    pub half_x:f32 = 0.5
+    pub half_y:f32 = 0.5
+    pub half_z:f32 = 0.5
+    pub cos:f32 = 1.0
+    pub id:u32 = 0
+}
+
+@derive(Copy)
+priv struct SurfaceHit {
+    time:f32 = 1.0
+    collider:u32 = 0
+    normal:[f32;3] = [0.0,1.0,0.0]
+}
+
+// Enter the three local slabs, testing the whole segment so that a thin
+// wall cannot be crossed in one tick. A source initially inside a wall may
+// leave it. Ties go to the lowest ID (ground first), then X, Y, Z.
+priv fn box_entry(p:SurfaceParticle,b:ParticleBox) -> SurfaceHit {
+    let x=p.x-b.x
+    let z=p.z-b.z
+    let at=[x*b.cos-z*b.sin,p.y-b.y,x*b.sin+z*b.cos]
+    let v=[p.vx*b.cos-p.vz*b.sin,p.vy,p.vx*b.sin+p.vz*b.cos]
+    let half=[b.half_x+0.014,b.half_y+0.014,b.half_z+0.014]
+    let near= -1.0f32
+    let far=1.0f32
+    let axis=0u64
+    let sign=0.0f32
+    for k in 0u64..3 {
+        if v[k].abs()<0.0000001 {
+            if at[k].abs()>half[k] { return SurfaceHit {} }
+            continue
+        }
+        let side=if v[k]>0.0 { -1.0f32 } else { 1.0f32 }
+        let enter=(side*half[k]-at[k])/v[k]
+        let exit=(0.0f32-side*half[k]-at[k])/v[k]
+        if enter>near { near=enter; axis=k; sign=side }
+        far=std.num.min(far,exit)
+        if far<near { return SurfaceHit {} }
+    }
+    if near< -0.0000001 || far<=0.0 { return SurfaceHit {} }
+    let normal=if axis==0 { [sign*b.cos,0.0f32,0.0f32-sign*b.sin] }
+               else if axis==1 { [0.0f32,sign,0.0f32] }
+               else { [sign*b.sin,0.0f32,sign*b.cos] }
+    SurfaceHit { time:std.num.max(near,0.0f32),collider:b.id,normal }
+}
+
+/// Sweep the incoming and reflected segments against a horizontal floor
+/// and up to eight upright boxes. An impact cannot spawn another particle.
+/// When a resting mark loses its door, it falls without another bounce.
+/// A rejected input or result preserves the particle unchanged.
+pub fn box_step(mut p:SurfaceParticle,plane:ParticlePlane,boxes:[ParticleBox]) -> bool {
+    if boxes.len()>8 || !contact_valid(p,plane) || p.collider>2147483646 { return false }
+    for x in p.normal { if !(x.abs()<=1.00001) { return false } }
+    let support=p.collider==0
+    for i in 0u64..boxes.len() {
+        let b=boxes[i]
+        if b.id==0 || b.id>2147483646 || !((b.cos*b.cos+b.sin*b.sin-1.0).abs()<=0.00001) { return false }
+        for v in [b.x,b.y,b.z] { if !(v.abs()<=100000.0) { return false } }
+        for v in [b.half_x,b.half_y,b.half_z] { if !(v>0.0 && v<=100000.0) { return false } }
+        for j in 0u64..i { if boxes[j].id==b.id { return false } }
+        // A door can sink below a mark before it stops being solid.
+        if b.id==p.collider && (p.y-b.y).abs()<=b.half_y+0.0142 { support=true }
+    }
+    let q=p
+    if q.hits>0 {
+        if q.since<4294967295u32 { q.since+=1 }
+        if support && q.vx==0.0 && q.vy==0.0 && q.vz==0.0 {
+            p=q
+            return true
+        }
+    }
+    let remain=1.0f32/120.0f32
+    q.vx*=0.992
+    q.vy=q.vy*0.999-9.81f32*remain
+    q.vz*=0.992
+    for pass in 0u32..2 {
+        let hit=SurfaceHit {}
+        if q.vy<0.0 && q.y+q.vy*remain<=plane.height {
+            hit.time=std.num.clamp((q.y-plane.height)/(0.0f32-q.vy),0.0f32,remain)
+        }
+        for box in boxes {
+            if pass>0 && q.collider==box.id { continue }
+            let entry=box_entry(q,box)
+            if entry.time<hit.time || (entry.time==hit.time && entry.collider<hit.collider) { hit=entry }
+        }
+        let t=std.num.min(hit.time,remain)
+        q.x+=q.vx*t
+        q.y+=q.vy*t
+        q.z+=q.vz*t
+        if hit.time>remain { break }
+        if hit.collider==0 { q.y=plane.height }
+        q.collider=hit.collider
+        q.normal=hit.normal
+        let n=hit.normal
+        q.impact=std.num.max(0.0f32,0.0f32-(q.vx*n[0]+q.vy*n[1]+q.vz*n[2]))
+        q.since=0
+        q.hits=std.num.min(q.hits+1,2u32)
+        if q.hits==1 && plane.restitution>0.0 && q.impact>=0.35 {
+            let keep=1.0f32-plane.friction
+            let reflect=q.impact*(keep+plane.restitution)
+            q.vx=q.vx*keep+n[0]*reflect
+            q.vy=q.vy*keep+n[1]*reflect
+            q.vz=q.vz*keep+n[2]*reflect
+            remain-=t
+        } else {
+            q.vx=0.0
+            q.vy=0.0
+            q.vz=0.0
+            break
+        }
+    }
+    if !contact_valid(q,plane) { return false }
+    p=q
+    true
+}

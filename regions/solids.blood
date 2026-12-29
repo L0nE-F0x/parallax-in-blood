@@ -1,0 +1,187 @@
+namespace regions
+
+// Collision data does not wait for the renderer. A lookup either sees every
+// solid in range or says that a region is missing, so a slow disk or network
+// can pause a simulation but never change its result.
+pub const MISSING:i32 = -1
+pub const FULL:i32 = -2
+
+// A turned box that stands upright, in the world axes of play.Object.
+@repr(C) @derive(Copy)
+pub struct Solid {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub half_x:f64 = 0.0
+    pub half_z:f64 = 0.0
+    pub sin:f64 = 0.0
+    pub cos:f64 = 1.0
+    pub low:f64 = 0.0           // foot and top above the ground
+    pub top:f64 = 0.0
+    pub row:u32 = 0
+    pub id:i32 = 0
+    pub round:u32 = 0           // 1 for a cylinder with half_x as its radius
+    pub pad:u32 = 0
+}
+
+priv fn near_grid(metres:f64,step:f64) -> i32 {
+    std.num.clamp(region_of(std.num.clamp(metres+step,-5000.0,5000.0).floor().to_i32()),FIRST,LAST)
+}
+
+/// True when every region with something inside the circle is LIVE. Ask with
+/// the distance the player can cover before the next check.
+pub fn ready(s:Stream,w:World,x:f64,z:f64,radius:f64) -> bool {
+    if !(x.abs()<=100000.0 && z.abs()<=100000.0 && radius>=0.0 && radius<=256.0) { return false }
+    let far=radius+OVERHANG.to_f64()
+    for rz in near_grid(z,-far)..=near_grid(z,far) {
+        for rx in near_grid(x,-far)..=near_grid(x,far) {
+            let at=w.at[square(rx,rz)]
+            if at!=0 && s.state[at.to_u64()-1]!=LIVE && touch(w.rows[at.to_u64()-1],x,z)<=radius { return false }
+        }
+    }
+    true
+}
+
+/// Fill out with the solids that touch an upright cylinder of this radius from
+/// low to top, by region row and then file order, whatever order they were
+/// loaded in. Returns their number, MISSING when a region in range is not LIVE,
+/// or FULL when out is too short.
+pub fn solids(s:Stream,w:World,items:[Item],x:f64,z:f64,radius:f64,low:f64,top:f64,mut out:[Solid]) -> i32 {
+    if !ready(s,w,x,z,radius) { return MISSING }
+    let far=radius+OVERHANG.to_f64()
+    let n=0u64
+    for rz in near_grid(z,-far)..=near_grid(z,far) {
+        for rx in near_grid(x,-far)..=near_grid(x,far) {
+            let at=w.at[square(rx,rz)]
+            if at==0 { continue }
+            let row=at.to_u64()-1
+            if touch(w.rows[row],x,z)>radius { continue }
+            let first=(s.cell[row].to_u64()-1)*CELL_ITEMS
+            let changed=any_change(s,row)
+            for i in first..first+w.rows[row].count.to_u64() {
+                let p=items[i]
+                if changed && hidden_item(s,row,p.id) { continue }
+                for k in 0u64..bodies(w,p) {
+                    let b=body(w,p,k)
+                    if b.top<=low || b.low>=top { continue }
+                    let dx=b.x-x
+                    let dz=b.z-z
+                    let r=radius+reach_of(b)
+                    if dx*dx+dz*dz>r*r { continue }
+                    if n==out.len() { return FULL }
+                    b.row=row.to_u32()
+                    out[n]=b
+                    n+=1
+                }
+            }
+        }
+    }
+    n.to_i32()
+}
+
+/// How many solid bodies a thing has: the parts of its model, or its whole box.
+pub fn bodies(w:World,p:Item) -> u64 {
+    if p.flags&SOLID==0 { 0 } else { std.num.max(1u32,w.models[p.slot.to_u64()].parts).to_u64() }
+}
+
+/// Radius, or the outer radius of a box.
+pub fn reach_of(b:Solid) -> f64 { if b.round==1 { b.half_x } else { (b.half_x*b.half_x+b.half_z*b.half_z).sqrt() } }
+
+/// Body k of a thing. A leaning part collides as the upright box around it,
+/// turned by the yaw of the thing.
+pub fn body(w:World,p:Item,k:u64) -> Solid {
+    let m=w.models[p.slot.to_u64()]
+    let h=p.height.to_f64()*0.01
+    let y=p.y.to_f64()*0.01
+    let (sin,cos)=turn(p.yaw,900)
+    let b=Solid { x:p.x.to_f64()*0.01,z:p.z.to_f64()*0.01,half_x:m.half_x.to_f64()*h/10000.0,half_z:m.half_z.to_f64()*h/10000.0,
+                  sin,cos,low:y,top:y+h,id:p.id }
+    let level=p.pitch==0i16 && p.roll==0i16
+    if level && m.parts==0 { return b }
+    let at=[0.0f64,0.5,0.0]
+    let size=[m.half_x.to_f64()/10000.0,0.5,m.half_z.to_f64()/10000.0]
+    if m.parts>0 {
+        let q=w.parts[m.first.to_u64()+k]
+        for i in 0u64..3 {
+            at[i]=(q.low[i]+q.high[i]).to_f64()/20000.0
+            size[i]=(q.high[i]-q.low[i]).to_f64()/20000.0
+        }
+        if level { b.round=q.round }
+    }
+    let (low,high)=hull(Item { height:p.height,pitch:p.pitch,roll:p.roll },at,size)
+    let u=(low[0]+high[0])*0.5
+    let v=(low[2]+high[2])*0.5
+    b.x+=cos*u+sin*v
+    b.z+=cos*v-sin*u
+    b.half_x=(high[0]-low[0])*0.5
+    b.half_z=(high[2]-low[2])*0.5
+    if b.round==1 {
+        b.half_x=std.num.max(b.half_x,b.half_z)
+        b.half_z=b.half_x
+    }
+    b.low=y+low[1]
+    b.top=y+high[1]
+    b
+}
+
+/// Push a circle out of one solid along the shortest way. Returns the moved
+/// centre. The same arithmetic runs in both hosts.
+pub fn push_out(b:Solid,x:f64,z:f64,radius:f64) -> (f64,f64) {
+    let dx=x-b.x
+    let dz=z-b.z
+    if b.round==1 {
+        let far=radius+b.half_x
+        let gap=dx*dx+dz*dz
+        if gap>=far*far { return (x,z) }
+        if gap==0.0 { return (x,z+far) }
+        let k=far/gap.sqrt()
+        return (b.x+dx*k,b.z+dz*k)
+    }
+    // Into the box's axes: the inverse of a yaw about +Y.
+    let u=b.cos*dx-b.sin*dz
+    let v=b.sin*dx+b.cos*dz
+    let cu=std.num.clamp(u,-b.half_x,b.half_x)
+    let cv=std.num.clamp(v,-b.half_z,b.half_z)
+    let gu=u-cu
+    let gv=v-cv
+    let d=gu*gu+gv*gv
+    if d>=radius*radius { return (x,z) }
+    if d>0.0 {
+        let k=radius/d.sqrt()
+        u=cu+gu*k
+        v=cv+gv*k
+    } else if b.half_x-u.abs()<b.half_z-v.abs() {
+        u=(b.half_x+radius)*(if u<0.0 { -1.0 } else { 1.0 })
+    } else { v=(b.half_z+radius)*(if v<0.0 { -1.0 } else { 1.0 }) }
+    (b.x+b.cos*u+b.sin*v,b.z-b.sin*u+b.cos*v)
+}
+
+/// Move an upright cylinder by (dx, dz) and slide it along solids. The answer is
+/// the new place and 1. It is the old place and MISSING when anything the move could
+/// touch is not loaded, or FULL when near is too short. On MISSING the whole
+/// simulation must pause and ask again next frame. It then takes the same
+/// steps whatever the disk or the network does, only later.
+pub fn walk(s:Stream,w:World,items:[Item],x:f64,z:f64,dx:f64,dz:f64,radius:f64,low:f64,top:f64,mut near:[Solid]) -> (f64,f64,i32) {
+    let long=(dx*dx+dz*dz).sqrt()
+    if !(long<=64.0 && radius>=0.05 && radius<=16.0) { return (x,z,MISSING) }
+    let n=solids(s,w,items,x+dx*0.5,z+dz*0.5,long*0.5+radius*3.0,low,top,mut near)
+    if n<0 { return (x,z,n) }
+    // Short pieces, so a fast circle cannot jump over a thin wall.
+    let pieces=std.num.max(1.0,(long/(radius*0.5)).ceil()).to_u64()
+    let px=x
+    let pz=z
+    for _ in 0u64..pieces {
+        let nx=px+dx/pieces.to_f64()
+        let nz=pz+dz/pieces.to_f64()
+        for _ in 0u64..2 {
+            for i in 0u64..n.to_u64() { let p=push_out(near[i],nx,nz,radius); nx=p.0; nz=p.1 }
+        }
+        // Wedged between two solids: stay in the last free place.
+        for i in 0u64..n.to_u64() {
+            let p=push_out(near[i],nx,nz,radius-0.001)
+            if p.0!=nx || p.1!=nz { return (px,pz,1) }
+        }
+        px=nx
+        pz=nz
+    }
+    (px,pz,1)
+}

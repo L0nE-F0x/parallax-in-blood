@@ -1,0 +1,65 @@
+namespace engine
+
+/// World-space bounds over every integration segment of one physics tick.
+/// Keep stable IDs across sorting. Static bodies have dynamic=false.
+@derive(Copy)
+@repr(C)
+pub struct BoxSweep {
+    pub id:u32 = 0
+    pub dynamic:bool = false
+    pub low:[f64;3] = [0.0;3]
+    pub high:[f64;3] = [0.0;3]
+}
+
+priv fn box_bound(b:BoxBody) -> BoxSweep {
+    let f=body_frame(b)
+    let path=BoxSweep { id:b.id,dynamic:b.kg>0.0 }
+    for j in 0u64..3 {
+        let span=0.0f64
+        for k in 0u64..3 { span+=f.axes[k][j].abs()*f.half[k] }
+        path.low[j]=b.center[j]-span
+        path.high[j]=b.center[j]+span
+    }
+    path
+}
+
+/// The box's exact axis-aligned projection at the current pose, in metres.
+pub fn box_bounds(b:BoxBody) -> BoxSweep fails { BodyError } {
+    body_check(b)?
+    box_bound(b)
+}
+
+// A free centre translates linearly. An attached centre also arcs around
+// its pin, so add the lever length to the corner radius. The rotation
+// angle 2*atan(h*|spin|/2) is at most h*|spin|. An arc
+// can bulge beyond its chord by R*(1-cos(angle/2)) <= R*angle²/8.
+// Its projection along the spin axis has no bulge. Allow also for input
+// quaternions within body_check's tolerance that normalise on this step.
+priv fn box_extend(mut path:BoxSweep,a:BoxBody,b:BoxBody,h:f64,lever:f64,correction:f64) {
+    let start=box_bound(a)
+    let end=box_bound(b)
+    let radius=0.5*bd(a.size,a.size).sqrt()+lever
+    let spin=bd(b.spin,b.spin).sqrt()
+    let q=a.rotation
+    let error=2.0*(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]-1.0).abs()
+    for k in 0u64..3 {
+        let u=b.spin[(k+1)%3]
+        let v=b.spin[(k+2)%3]
+        let pad=correction+radius*(error+h*h*spin*(u*u+v*v).sqrt()/8.0)
+        path.low[k]=std.num.min(path.low[k],std.num.min(start.low[k],end.low[k])-pad)
+        path.high[k]=std.num.max(path.high[k],std.num.max(start.high[k],end.high[k])+pad)
+    }
+}
+
+/// Same step as box_step_contact with a caller-provided slot per body,
+/// sorted by ID. No output or world change if the step fails.
+pub fn box_step_swept(mut w:BoxWorld,gravity:[f64;3],mut bounds:[BoxSweep]) -> BoxContact fails { BodyError } {
+    if bounds.len()<w.used { fail BodyError { why:"Reserve one sweep per active body." } }
+    let next=copy_boxes(w)
+    let first=BoxContact {}
+    let paths=[BoxSweep {};16]
+    box_run(mut next,gravity,mut first,mut paths)?
+    for i in 0u64..next.used { bounds[i]=paths[i] }
+    w=move next
+    first
+}

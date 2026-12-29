@@ -1,0 +1,525 @@
+namespace regions
+
+// A world is a grid of squares with scenery plus one index. WORLD.md explains
+// the sizes. Hosts own files, threads and the GPU. Nothing here has effects,
+// so the desktop and the browser reach the same decisions from the same bytes.
+pub const SIZE:i32 = 128        // metres along one side of a region
+pub const HALF:i32 = 64         // local places run from -6400 to 6399 cm
+pub const SPAN:i32 = 64         // regions along one side of the largest world
+pub const FIRST:i32 = -32       // lowest region coordinate on either axis
+pub const LAST:i32 = 31
+pub const MAX_REGIONS:u64 = 4096
+pub const CELL_ITEMS:u64 = 512
+pub const MAX_SLOTS:u64 = 512
+pub const MAX_PARTS:u64 = 32      // solid parts of one model
+pub const ALL_PARTS:u64 = 4096    // and of all models
+pub const OVERHANG:i32 = 64     // how far a model may reach past its region
+pub const INDEX_BYTES:u64 = 2097152
+pub const SCENE_BYTES:u64 = 262144
+
+// Result codes. Zero means accepted. reason() turns the rest into advice.
+pub const OK:i32 = 0
+pub const E_SIZE:i32 = 1
+pub const E_HEADER:i32 = 2
+pub const E_NUMBER:i32 = 3
+pub const E_ORDER:i32 = 4
+pub const E_TOTAL:i32 = 5
+pub const E_SLOT:i32 = 6
+pub const E_BOUNDS:i32 = 7
+pub const E_HASH:i32 = 8
+pub const E_ID:i32 = 9
+pub const E_GAMEPLAY:i32 = 10
+pub const E_OUTSIDE:i32 = 11
+pub const E_COUNT:i32 = 12
+pub const E_STATE:i32 = 13
+pub const E_OLD:i32 = 14
+pub const E_POSITION:i32 = 15
+pub const E_VELOCITY:i32 = 16
+pub const E_RANGE:i32 = 17
+pub const E_LIMITS:i32 = 18
+pub const E_PLACEMENT:i32 = 19
+pub const E_CAPACITY:i32 = 20
+pub const E_REVISION:i32 = 21
+pub const E_DAMAGED:i32 = 22
+pub const E_UNLOADED:i32 = 23
+
+pub const SOLID:u16 = 1u16
+pub const UNSHADED:u16 = 2u16  // casts no shadow
+pub const HIDDEN:u16 = 4u16
+
+// A set of model slots.
+@repr(C) @derive(std.Eq,Copy)
+pub struct Slots { pub bits:[u64;8] = [0u64;8] }
+@inline
+pub fn holds(s:Slots,slot:u64) -> bool { (s.bits[slot/64]>>(slot%64).to_u32())&1==1 }
+@inline
+pub fn put(mut s:Slots,slot:u64) { s.bits[slot/64]=s.bits[slot/64]|(1u64<<(slot%64).to_u32()) }
+@inline
+pub fn take(mut s:Slots,slot:u64) { if holds(s,slot) { s.bits[slot/64]-=1u64<<(slot%64).to_u32() } }
+pub fn join(mut s:Slots,more:Slots) { for i in 0u64..8 { s.bits[i]=s.bits[i]|more.bits[i] } }
+/// Every slot of the first set is in the second one.
+pub fn inside(s:Slots,other:Slots) -> bool { for i in 0u64..8 { if s.bits[i]&other.bits[i]!=s.bits[i] { return false } }; true }
+pub fn size_of(s:Slots) -> u32 { let n=0u32; for b in s.bits { n+=b.popcount().to_u32() }; n }
+
+// Extents of a one metre tall model in 1/10000 m, as in the play payload.
+@repr(C) @derive(Copy)
+pub struct Model {
+    pub half_x:i32 = 0
+    pub half_z:i32 = 0
+    pub kib:u32 = 0             // GPU memory of the shapes
+    pub maps:u32 = 0            // and of the images at full size, with mipmaps
+    pub roughness:i32 = -1      // 0 to 10 replaces the value in the model
+    pub metallic:i32 = -1
+    pub first:u32 = 0           // its solid parts in World.parts. Without any the
+    pub parts:u32 = 0           // whole box of the model is solid
+}
+
+// A solid part of a model, in 1/10000 of its height: x and z from the middle,
+// y from the foot. A round one is an upright cylinder.
+@repr(C) @derive(Copy)
+pub struct Part {
+    pub low:[i32;3] = [0;3]
+    pub high:[i32;3] = [0;3]
+    pub round:u32 = 0
+}
+
+// Bounds are local whole metres and include the models' reach.
+@repr(C) @derive(Copy)
+pub struct Row {
+    pub rx:i32 = 0
+    pub rz:i32 = 0
+    pub count:u32 = 0
+    pub min_x:i32 = 0
+    pub min_y:i32 = 0
+    pub min_z:i32 = 0
+    pub max_x:i32 = 0
+    pub max_y:i32 = 0
+    pub max_z:i32 = 0
+    pub bytes:u32 = 0
+    pub hash:[u8;32] = [0u8;32]
+    pub used:Slots = Slots {}
+}
+
+@repr(C)
+pub struct World {
+    pub regions:u32 = 0
+    pub placements:u32 = 0
+    pub slots:u32 = 0
+    pub line:u32 = 0            // where the last read stopped
+    pub min_rx:i32 = 0
+    pub min_rz:i32 = 0
+    pub max_rx:i32 = 0
+    pub max_rz:i32 = 0
+    pub next_id:i32 = 0
+    pub pad:u32 = 0
+    pub hash:[u8;32] = [0u8;32] // of the index, which holds the hash of every square
+    pub models:[Model;512] = [Model {};512]
+    pub parts:[Part;4096] = [Part {};4096]
+    pub rows:[Row;4096] = [Row {};4096]
+    pub at:[u16;4096] = [0u16;4096] // row + 1 for each square, 0 when empty
+}
+
+// One thing in world centimetres and tenths of a degree. It is turned about
+// the middle of its foot: first yaw, then pitch, then roll. spin is the same as
+// a quaternion, so that nobody works it out for every picture.
+@repr(C) @derive(Copy)
+pub struct Item {
+    pub x:i32 = 0
+    pub y:i32 = 0
+    pub z:i32 = 0
+    pub height:i32 = 100
+    pub id:i32 = 0
+    pub slot:u16 = 0u16
+    pub flags:u16 = 0u16
+    pub yaw:i32 = 0
+    pub pitch:i16 = 0i16
+    pub roll:i16 = 0i16
+    pub spin:[f32;4] = [0.0f32,0.0f32,0.0f32,1.0f32]
+}
+
+pub fn reason(code:i32) -> str {
+    match code {
+        0 => "ok"
+        1 => "The file is empty or too large."
+        2 => "Unknown version, or a header that does not match the grid."
+        3 => "A number is malformed or out of range."
+        4 => "The squares must be unique and sorted by z, then x."
+        5 => "The header totals do not match the rows."
+        6 => "A thing uses a model that the index does not list."
+        7 => "The things reach outside the bounds in the index. Rebuild the index."
+        8 => "The file does not match its hash. Rebuild the index, or restore the file."
+        9 => "IDs must be unique, in order and below the next ID in the index."
+        10 => "This version reads scenery on flat ground only."
+        11 => "A thing lies outside its square."
+        12 => "A square holds 1 to 512 things, as counted in the index."
+        13 => "The square was not waiting for data."
+        14 => "This world has the format of an early test version. Create it again."
+        15 => "Keep the world position between -100000 and 100000 metres on each axis."
+        16 => "World velocity exceeds 1000 m/s on one axis. Slow down or increase the flight duration."
+        17 => "Use sight 64..704 m, collision reach 0..256 m and lead 0..10 seconds."
+        18 => "Set the number of reads to 1..32 and the all-regions switch to 0 or 1."
+        19 => "Check the square coordinates and placement ID against the world index."
+        20 => "At most 128 placements can be removed. Restore one before removing another."
+        21 => "The world or its changes no longer match. Check the index and retry the restore."
+        22 => "The world changes failed their checksum. Restore a previous copy."
+        23 => "Load the required square before changing the world."
+        _ => "Unknown error."
+    }
+}
+
+// A strict reader without allocation. Numbers are canonical decimal, so one
+// world has exactly one spelling and its hash is a stable identity.
+@derive(Copy)
+priv struct Scan {
+    at:u64 = 0
+    line:u32 = 1
+    ok:bool = true
+}
+
+priv fn number(mut s:Scan,d:[u8],low:i32,high:i32,end:u8) -> i32 {
+    let negative=s.at<d.len() && d[s.at]=='-'
+    if negative { s.at+=1 }
+    let first=s.at
+    let n=0i64
+    while s.at<d.len() && d[s.at]>='0' && d[s.at]<='9' && s.at-first<10 {
+        n=n*10+(d[s.at]-'0').to_i64()
+        s.at+=1
+    }
+    let digits=s.at-first
+    let leading=digits>1 && d[first]=='0' || negative && n==0
+    if negative { n=-n }
+    if !s.ok || digits==0 || leading || n<low.to_i64() || n>high.to_i64() ||
+       s.at>=d.len() || d[s.at]!=end { s.ok=false; return low }
+    s.at+=1
+    if end=='\n' { s.line+=1 }
+    n.to_i32()
+}
+
+priv fn literal(mut s:Scan,d:[u8],text:[u8]) -> bool {
+    if s.at+text.len()>d.len() { return false }
+    for i in 0u64..text.len() { if d[s.at+i]!=text[i] { return false } }
+    s.at+=text.len()
+    s.line+=1
+    true
+}
+
+priv fn nibble(c:u8) -> u8 {
+    if c>='0' && c<='9' { return c-'0' }
+    if c>='a' && c<='f' { return c-'a'+10 }
+    255
+}
+
+pub fn square(rx:i32,rz:i32) -> u64 { ((rz-FIRST)*SPAN+rx-FIRST).to_u64() }
+
+pub fn inside_grid(rx:i32,rz:i32) -> bool { rx>=FIRST && rx<=LAST && rz>=FIRST && rz<=LAST }
+
+// The region that owns a whole metre. Squares are half open, so every metre
+// belongs to exactly one region.
+pub fn region_of(metres:i32) -> i32 { ((metres+HALF).to_i64()).div_floor(SIZE.to_i64()).to_i32() }
+
+/// Row index for a grid square, or -1 when nothing is placed there.
+pub fn row_at(w:World,rx:i32,rz:i32) -> i32 {
+    if !inside_grid(rx,rz) { return -1 }
+    w.at[square(rx,rz)].to_i32()-1
+}
+
+/// Replace w with a validated index. On failure w holds no regions and
+/// w.line names the bad line.
+pub fn read_index(mut w:World,d:[u8]) -> i32 {
+    let code=index_rows(mut w,d)
+    w.hash=if code==OK { std.crypto.sha256(d) } else { [0u8;32] }
+    if code!=OK {
+        w.regions=0
+        w.placements=0
+        w.slots=0
+        for i in 0u64..MAX_REGIONS { w.at[i]=0u16 }
+    }
+    code
+}
+
+priv fn index_rows(mut w:World,d:[u8]) -> i32 {
+    for i in 0u64..MAX_REGIONS { w.at[i]=0u16 }
+    w.line=1
+    if d.len()<32 || d.len()>INDEX_BYTES { return E_SIZE }
+    let s=Scan {}
+    if literal(mut s,d,b"PARALLAX REGIONS 1\n") { return E_OLD }
+    if !literal(mut s,d,b"PARALLAX REGIONS 2\n") { return E_HEADER }
+    w.line=2
+    let size=number(mut s,d,1,65536,' ')
+    let regions=number(mut s,d,0,4096,' ').to_u64()
+    let placements=number(mut s,d,0,524288,' ')
+    // Acting things and ground heights have their place here. They come later.
+    let acting=number(mut s,d,0,524288,' ')
+    let slots=number(mut s,d,1,512,' ').to_u64()
+    let ground=number(mut s,d,0,65,' ')
+    w.next_id=number(mut s,d,1,2147483647,'\n')
+    if !s.ok { return E_NUMBER }
+    if size!=SIZE { return E_HEADER }
+    if acting!=0 || ground!=0 { return E_GAMEPLAY }
+    for i in 0u64..MAX_SLOTS { w.models[i]=Model {} }
+    let parts=0u64
+    for i in 0u64..slots {
+        w.line=s.line
+        w.models[i]=Model {
+            half_x:number(mut s,d,1,1000000,' '),half_z:number(mut s,d,1,1000000,' '),
+            kib:number(mut s,d,1,1048576,' ').to_u32(),maps:number(mut s,d,0,1048576,' ').to_u32(),
+            roughness:number(mut s,d,-1,10,' '),metallic:number(mut s,d,-1,10,' ')
+        }
+        let m=w.models[i]
+        w.models[i].first=parts.to_u32()
+        w.models[i].parts=number(mut s,d,0,MAX_PARTS.to_i32(),'\n').to_u32()
+        if !s.ok || parts+w.models[i].parts.to_u64()>ALL_PARTS { return E_NUMBER }
+        for _ in 0u32..w.models[i].parts {
+            w.line=s.line
+            let p=Part {}
+            let most=[m.half_x,10000,m.half_z]
+            let least=[-m.half_x,0,-m.half_z]
+            for k in 0u64..3 { p.low[k]=number(mut s,d,least[k],most[k],' ') }
+            for k in 0u64..3 { p.high[k]=number(mut s,d,least[k],most[k],' ') }
+            p.round=number(mut s,d,0,1,'\n').to_u32()
+            if !s.ok || p.low[0]>=p.high[0] || p.low[1]>=p.high[1] || p.low[2]>=p.high[2] { return E_NUMBER }
+            w.parts[parts]=p
+            parts+=1
+        }
+    }
+    let total=0i64
+    let last= -1i64
+    for i in 0u64..regions {
+        w.line=s.line
+        let r=Row { rx:number(mut s,d,FIRST,LAST,' '),rz:number(mut s,d,FIRST,LAST,' '),count:number(mut s,d,1,512,' ').to_u32() }
+        if number(mut s,d,0,512,' ')!=0 { return E_GAMEPLAY }
+        r.min_x=number(mut s,d,-HALF-OVERHANG,HALF,' ')
+        r.min_y=number(mut s,d,-1000,1000,' ')
+        r.min_z=number(mut s,d,-HALF-OVERHANG,HALF,' ')
+        r.max_x=number(mut s,d,-HALF,HALF+OVERHANG,' ')
+        r.max_y=number(mut s,d,-1000,1000,' ')
+        r.max_z=number(mut s,d,-HALF,HALF+OVERHANG,' ')
+        r.bytes=number(mut s,d,1,262144,' ').to_u32()
+        if !s.ok || s.at+65>d.len() || d[s.at+64]!=' ' { return E_NUMBER }
+        for k in 0u64..32 {
+            let a=nibble(d[s.at+k*2])
+            let b=nibble(d[s.at+k*2+1])
+            if a>15 || b>15 { return E_NUMBER }
+            r.hash[k]=a*16+b
+        }
+        s.at+=65
+        let least=0i32
+        loop {
+            let end=stop_of(s,d)
+            let slot=number(mut s,d,least,slots.to_i32()-1,if end==',' { ',' } else { '\n' })
+            if !s.ok { return E_SLOT }
+            put(mut r.used,slot.to_u64())
+            least=slot+1
+            if end!=',' { break }
+        }
+        if r.min_x>=r.max_x || r.min_y>=r.max_y || r.min_z>=r.max_z { return E_BOUNDS }
+        let key=square(r.rx,r.rz).to_i64()
+        if key<=last { return E_ORDER }
+        last=key
+        w.at[key.to_u64()]=(i+1).to_u16()
+        if i==0 { w.min_rx=r.rx; w.max_rx=r.rx; w.min_rz=r.rz; w.max_rz=r.rz }
+        w.min_rx=std.num.min(w.min_rx,r.rx)
+        w.max_rx=std.num.max(w.max_rx,r.rx)
+        w.min_rz=std.num.min(w.min_rz,r.rz)
+        w.max_rz=std.num.max(w.max_rz,r.rz)
+        w.rows[i]=r
+        total+=r.count.to_i64()
+    }
+    w.line=s.line
+    if s.at!=d.len() || total!=placements.to_i64() { return E_TOTAL }
+    w.regions=regions.to_u32()
+    w.placements=placements.to_u32()
+    w.slots=slots.to_u32()
+    OK
+}
+
+// The character that ends the number here.
+priv fn stop_of(s:Scan,d:[u8]) -> u8 {
+    let at=s.at
+    while at<d.len() && d[at]>='0' && d[at]<='9' && at-s.at<10 { at+=1 }
+    if at<d.len() { d[at] } else { 0u8 }
+}
+
+priv fn skip_token(mut s:Scan,d:[u8],end:u8) {
+    let first=s.at
+    while s.at<d.len() && d[s.at]>32 && d[s.at]<127 && s.at-first<256 { s.at+=1 }
+    if s.at==first || s.at>=d.len() || d[s.at]!=end { s.ok=false; return }
+    s.at+=1
+    if end=='\n' { s.line+=1 }
+}
+
+/// Read one square into world places. out receives exactly the row's things, or nothing useful on failure.
+/// The caller installs it only when the result is OK.
+pub fn read_region(w:World,row:u64,d:[u8],mut out:[Item]) -> i32 {
+    if row>=w.regions.to_u64() { return E_STATE }
+    read_square(w.models[0..w.slots.to_u64()],w.next_id,w.rows[row],d,mut out)
+}
+
+/// The same for a worker, which gets only what it needs and not the whole world.
+pub fn read_square(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i32 {
+    if d.is_empty() || d.len()>SCENE_BYTES { return E_SIZE }
+    if d.len()!=r.bytes.to_u64() { return E_HASH }
+    let digest=std.crypto.sha256(d)
+    for i in 0u64..32 { if digest[i]!=r.hash[i] { return E_HASH } }
+    if out.len()<r.count.to_u64() { return E_COUNT }
+    parse_items(models,next_id,r,d,mut out)
+}
+
+priv fn square_header(mut s:Scan,d:[u8],mut things:u32) -> i32 {
+    if !literal(mut s,d,b"PARALLAX SQUARE 1\n") { return E_HEADER }
+    things=number(mut s,d,0,512,' ').to_u32()
+    let acting=number(mut s,d,0,512,' ')
+    let ground=number(mut s,d,0,65,'\n')
+    if !s.ok { return E_NUMBER }
+    if acting!=0 || ground!=0 { return E_GAMEPLAY }
+    OK
+}
+
+/// A placement and its two printable tokens in the source bytes.
+/// Name occupies [name,group-1), group [group,end). Validate labels
+/// with the editor's vocabulary before presenting them to a person.
+@derive(Copy)
+pub struct SquareEntry {
+    pub item:Item = Item {}
+    pub name:u64 = 0
+    pub group:u64 = 0
+    pub end:u64 = 0
+}
+
+priv fn square_entry(mut s:Scan,d:[u8],rx:i32,rz:i32,mut entry:SquareEntry) -> i32 {
+    if s.at>=d.len() { return E_COUNT }
+    let p=Item { id:number(mut s,d,1,2147483646,' '),slot:number(mut s,d,0,511,' ').to_u16() }
+    let x=number(mut s,d,-1000000,1000000,' ')
+    p.y=number(mut s,d,-5000,50000,' ')
+    let z=number(mut s,d,-1000000,1000000,' ')
+    p.height=number(mut s,d,1,20000,' ')
+    p.yaw=number(mut s,d,0,3599,' ')
+    p.pitch=number(mut s,d,-1800,1800,' ').to_i16()
+    p.roll=number(mut s,d,-1800,1800,' ').to_i16()
+    p.flags=number(mut s,d,0,7,' ').to_u16()
+    entry.name=s.at
+    skip_token(mut s,d,' ')
+    entry.group=s.at
+    skip_token(mut s,d,'\n')
+    if !s.ok { return E_NUMBER }
+    entry.end=s.at-1
+    if x< -HALF*100 || x>=HALF*100 || z< -HALF*100 || z>=HALF*100 { return E_OUTSIDE }
+    p.x=rx*SIZE*100+x
+    p.z=rz*SIZE*100+z
+    entry.item=p
+    OK
+}
+
+/// Inspect historical scenery when the model library and index may have
+/// changed. This only reads the placement records. Loading for play still
+/// requires read_square to verify the digest, model slots and reach.
+pub fn inspect_square(rx:i32,rz:i32,d:[u8]) -> Option<Vec<SquareEntry>> {
+    if !inside_grid(rx,rz) || d.is_empty() || d.len()>SCENE_BYTES { return .None }
+    let s=Scan {}
+    let count=0u32
+    if square_header(mut s,d,mut count)!=OK || count==0 { return .None }
+    let rows:Vec<SquareEntry> = Vec.with_capacity(count.to_u64())
+    let last=0i32
+    for _ in 0u32..count {
+        let entry=SquareEntry {}
+        if square_entry(mut s,d,rx,rz,mut entry)!=OK || entry.item.id<=last { return .None }
+        last=entry.item.id
+        rows.push(entry)
+    }
+    if s.at!=d.len() { return .None }
+    .Some(move rows)
+}
+
+priv fn parse_items(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i32 {
+    let s=Scan {}
+    let things=0u32
+    let code=square_header(mut s,d,mut things)
+    if code!=OK { return code }
+    if things!=r.count { return E_COUNT }
+    if !inside_grid(r.rx,r.rz) { return E_OUTSIDE }
+    let used=Slots {}
+    let last=0i32
+    for i in 0u64..things.to_u64() {
+        let entry=SquareEntry {}
+        let result=square_entry(mut s,d,r.rx,r.rz,mut entry)
+        if result!=OK { return result }
+        let p=entry.item
+        let x=p.x-r.rx*SIZE*100
+        let z=p.z-r.rz*SIZE*100
+        if p.slot.to_u64()>=models.len() { return E_SLOT }
+        if p.id<=last || p.id>=next_id { return E_ID }
+        last=p.id
+        put(mut used,p.slot.to_u64())
+        let (low,high)=reach(models[p.slot.to_u64()],p)
+        let at=[x.to_f64()*0.01,p.y.to_f64()*0.01,z.to_f64()*0.01]
+        let least=[r.min_x,r.min_y,r.min_z]
+        let most=[r.max_x,r.max_y,r.max_z]
+        // The tool rounds outwards but not for less than a micrometre.
+        for k in 0u64..3 { if at[k]+low[k]<least[k].to_f64()-1e-5 || at[k]+high[k]>most[k].to_f64()+1e-5 { return E_BOUNDS } }
+        p.spin=spin_of(p)
+        out[i]=p
+    }
+    if s.at!=d.len() { return E_COUNT }
+    if used!=r.used { return E_SLOT }
+    OK
+}
+
+// The turned box of a model around the thing's place, in metres.
+priv fn reach(m:Model,p:Item) -> ([f64;3],[f64;3]) {
+    hull(p,[0.0,0.5,0.0],[m.half_x.to_f64()/10000.0,0.5,m.half_z.to_f64()/10000.0])
+}
+
+// The same for a box inside a model of 1 m, by its middle and half its size.
+priv fn hull(p:Item,at:[f64;3],size:[f64;3]) -> ([f64;3],[f64;3]) {
+    let h=p.height.to_f64()*0.01
+    let half=[size[0]*h,size[1]*h,size[2]*h]
+    let t=turned(p)
+    let low=[0.0f64;3]
+    let high=[0.0f64;3]
+    for k in 0u64..3 {
+        let middle=(t[k][0]*at[0]+t[k][1]*at[1]+t[k][2]*at[2])*h
+        let far=t[k][0].abs()*half[0]+t[k][1].abs()*half[1]+t[k][2].abs()*half[2]
+        low[k]=middle-far
+        high[k]=middle+far
+    }
+    (low,high)
+}
+
+/// The rows of the turn: yaw about +Y, then pitch about +X, then roll about +Z.
+pub fn turned(p:Item) -> [[f64;3];3] {
+    let (sa,ca)=turn(p.yaw,900)
+    if p.pitch==0i16 && p.roll==0i16 { return [[ca,0.0,sa],[0.0,1.0,0.0],[-sa,0.0,ca]] }
+    let (sb,cb)=turn(p.pitch.to_i32(),900)
+    let (sc,cc)=turn(p.roll.to_i32(),900)
+    [[ca*cc+sa*sb*sc,sa*sb*cc-ca*sc,sa*cb],[cb*sc,cb*cc,-sb],[ca*sb*sc-sa*cc,sa*sc+ca*sb*cc,ca*cb]]
+}
+
+// The same turn as a quaternion: x, y, z, w.
+priv fn spin_of(p:Item) -> [f32;4] {
+    let (sa,ca)=turn(p.yaw,1800)
+    let (sb,cb)=turn(p.pitch.to_i32(),1800)
+    let (sc,cc)=turn(p.roll.to_i32(),1800)
+    let x=ca*sb
+    let y=sa*cb
+    let z= -sa*sb
+    let w=ca*cb
+    [(x*cc+y*sc).to_f32(),(y*cc-x*sc).to_f32(),(z*cc+w*sc).to_f32(),(w*cc-z*sc).to_f32()]
+}
+
+/// Sine and cosine of a turn in small steps, of which quarter make 90 degrees.
+/// Plain arithmetic, so every target gives the same bits. Quarter turns are exact.
+pub fn turn(steps:i32,quarter:i32) -> (f64,f64) {
+    let all=quarter*4
+    let d=((steps%all)+all)%all
+    let near=(d+quarter/2)/quarter
+    let x=(d-near*quarter).to_f64()*(1.5707963267948966/quarter.to_f64())
+    let q=x*x
+    let s=x*(1.0-q/6.0*(1.0-q/20.0*(1.0-q/42.0*(1.0-q/72.0*(1.0-q/110.0*(1.0-q/156.0*(1.0-q/210.0)))))))
+    let c=1.0-q/2.0*(1.0-q/12.0*(1.0-q/30.0*(1.0-q/56.0*(1.0-q/90.0*(1.0-q/132.0*(1.0-q/182.0*(1.0-q/240.0)))))))
+    match near%4 {
+        0 => (s,c)
+        1 => (c,-s)
+        2 => (-s,-c)
+        _ => (-c,s)
+    }
+}

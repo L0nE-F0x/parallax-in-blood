@@ -1,0 +1,150 @@
+namespace crossing
+
+// The consumer owns the floor plan, two teams, shuttles and the centre
+// line counters. The engine deals only with stops, bodies and geometry.
+@repr(C)
+pub struct Demo {
+    priv world:engine.Crowd
+    priv seed:u32
+    priv centre:u32 = 0
+    priv bypass:u32 = 0
+}
+
+priv fn wall(left:f32,back:f32,right:f32,front:f32) -> engine.CrowdWall {
+    engine.CrowdWall { left,back,right,front }
+}
+
+// Leave room for opposing queues at full capacity. The original two
+// crossings keep their wall ends, routes and save fingerprints.
+priv fn layout(count:u64) -> [engine.CrowdWall;7] {
+    let end=if count==192 { 4.0f32 } else { 6.5f32 }
+    [wall(-0.5,-2.5,0.5,2.5),wall(-0.5,-end,0.5,-2.5),wall(-0.5,2.5,0.5,end),
+     wall(-8.0,-4.75,-6.0,-1.5),wall(6.0,-4.75,8.0,-1.5),
+     wall(-8.0,1.5,-6.0,4.75),wall(6.0,1.5,8.0,4.75)]
+}
+
+priv fn start(seed:u32,columns:u64) -> Demo fails { engine.CrowdError } {
+    let people=[engine.CrowdSpawn { id:1,position:engine.CrowdPoint {},goal:0,next:0 };192]
+    let busy=columns>4
+    let stops=[engine.CrowdPoint {};16]
+    let rng=std.rand.seeded(seed.to_u64())
+    for i in 0u64..16 {
+        let x=if i<8 { -16.5f32 } else { 16.5f32 }
+        stops[i]=engine.crowd_point(x,(i%8).to_f32()*2.0-7.0)
+    }
+    for i in 0u64..16*columns {
+        let lane=i%8
+        let team=i/(8*columns)
+        let column=i/8%columns
+        let sign=if team==0 { -1.0f32 } else { 1.0f32 }
+        let dx=rng.unit().to_f32()
+        // Preserve both older layouts and their checkpoint fingerprints.
+        let x=sign*if columns==12 { 9.2+0.72*column.to_f32()+dx*0.12 }
+                   else if busy { 9.2+0.88*column.to_f32()+dx*0.20 }
+                   else { 10.0+1.55*column.to_f32()+dx*0.36 }
+        let z=2.0*lane.to_f32()-7.2+rng.unit().to_f32()*0.4
+        // The busy ferry serves paired adjacent stops. Keep most traffic
+        // on its own side of the pier instead of crossing both queues.
+        let across=if busy { lane/2*2+(lane+column)%2 } else { (lane+3*column+2)%8 }
+        let goal=(8*(1-team)+across).to_u32()
+        let next=(8*team+lane).to_u32()
+        people[i]=engine.CrowdSpawn { id:i.to_u32()+1,position:engine.crowd_point(x,z),
+                                     speed:2.0+0.88*rng.unit().to_f32(),goal,next }
+    }
+    let space=engine.CrowdSpace { half_x:18.0,half_z:10.0,gate:true }
+    let world=engine.crowd_start(space,layout(16*columns),stops,people[0..16*columns])?
+    Demo { world:move world,seed }
+}
+
+@export("px_size")
+pub fn size() -> u32 { std.mem.size_of<Demo>().to_u32() }
+
+@export("px_reset")
+pub fn reset(mut s:Demo,seed:u32) -> u32 {
+    s=start(seed,4) catch { engine.CrowdError { .. } => return 0 }
+    1
+}
+
+@export("px_reset_busy")
+pub fn reset_busy(mut s:Demo,seed:u32) -> u32 {
+    s=start(seed,9) catch { engine.CrowdError { .. } => return 0 }
+    1
+}
+
+@export("px_reset_full")
+pub fn reset_full(mut s:Demo,seed:u32) -> u32 {
+    s=start(seed,12) catch { engine.CrowdError { .. } => return 0 }
+    1
+}
+
+@export("px_step")
+pub fn step(mut s:Demo,open:u32) -> u32 {
+    if open>1 { return 0 }
+    let old=[false;192]
+    let count=engine.crowd_count(s.world)
+    for i in 0u64..count {
+        let a=engine.crowd_agent(s.world,i) ?? return 0
+        old[i]=a.position.x>=0.0
+    }
+    engine.crowd_step(mut s.world,open==1) catch { engine.CrowdError { .. } => return 0 }
+    for i in 0u64..count {
+        let a=engine.crowd_agent(s.world,i) ?? return 0
+        if old[i]!=(a.position.x>=0.0) {
+            if a.position.z.abs()<2.5 { s.centre+=1 } else { s.bypass+=1 }
+        }
+    }
+    1
+}
+
+@export("px_stat")
+pub fn stat(s:Demo,key:u32) -> u32 {
+    let r=engine.crowd_report(s.world)
+    match key {
+        0 => r.tick
+        1 => engine.crowd_count(s.world).to_u32()
+        2 => if r.open { 1u32 } else { 0u32 }
+        3 => {
+            let n=0u32
+            for i in 0u64..engine.crowd_count(s.world) {
+                if engine.crowd_agent(s.world,i) is .Some(a) { n+=a.arrivals }
+            }
+            n
+        }
+        4 => r.slowed
+        5 => r.near
+        6 => r.contacts
+        7 => s.centre
+        8 => s.bypass
+        9 => layout(engine.crowd_count(s.world)).len().to_u32()
+        10 => if r.closing { 1u32 } else { 0u32 }
+        11 => r.unreachable
+        12 => r.steering
+        _ => 0u32
+    }
+}
+
+@export("px_agent")
+pub fn agent(s:Demo,index:u32,key:u32) -> f32 {
+    let a=engine.crowd_agent(s.world,index.to_u64()) ?? return 0.0
+    let goal=engine.crowd_goal(s.world,index.to_u64()) ?? return 0.0
+    match key {
+        0 => a.id.to_f32()
+        1 => a.position.x
+        2 => a.position.z
+        3 => a.velocity.x
+        4 => a.velocity.z
+        5 => (index/(engine.crowd_count(s.world).to_u32()/2)).to_f32()
+        6 => goal.x
+        7 => goal.z
+        8 => a.arrivals.to_f32()
+        _ => 0.0f32
+    }
+}
+
+@export("px_wall")
+pub fn bounds(s:Demo,index:u32,key:u32) -> f32 {
+    let walls=layout(engine.crowd_count(s.world))
+    if index.to_u64()>=walls.len() || engine.crowd_count(s.world)==0 { return 0.0 }
+    let b=walls[index.to_u64()]
+    match key { 0 => b.left, 1 => b.back, 2 => b.right, 3 => b.front, _ => 0.0f32 }
+}

@@ -1,0 +1,195 @@
+namespace play
+
+priv fn close_to(a:f64,b:f64) -> bool { (a-b).abs()<0.000001 }
+
+test "stick percentages round trip through live aim for every integer pair" {
+    let changed=0u32
+    for x in -100i32..101 {
+        for z in -100i32..101 {
+            let (u,v)=stick_percent(x,z)
+            assert u.abs()<=100 && v.abs()<=100
+            assert stick_axes(u.to_f64()/100.0,v.to_f64()/100.0,0.0)==(u,v)
+            assert stick_percent(u,v)==(u,v)
+            if u!=x || v!=z {
+                assert x*x+z*z>10000
+                changed+=1
+            }
+        }
+    }
+    assert changed==8620
+    assert stick_percent(-95,-33)==(-94,-33)
+    assert stick_percent(18,99)==(18,98)
+    assert stick_percent(100,47)==(90,43)
+    assert stick_percent(100,100)==(71,71)
+}
+
+/// A player at 0, 0 and one wall across the way behind them.
+priv fn yard(wall_z:i32) -> State {
+    let d=Doc { settings:SETTING_DEFAULT }
+    d.settings[26]=THIRD_PERSON
+    d.settings[27]=20
+    d.settings[28]=40
+    d.items.push(Item { id:1,height:2 })
+    d.components.push([1,PLAYER,0,0,0,0,0,0,0,0,0,0,100,0,-1])
+    d.items.push(Item { id:2,z:wall_z,height:4 })
+    d.components.push([2,WALL,0,0,0,0,0,0,0,0,0,0,100,0,-1])
+    let s=State {}
+    let bytes=encode(d,[5000,5000,5000,5000,5000,5000,5000,5000]) ?? { assert false; [] }
+    assert start(mut s,bytes,1)
+    s
+}
+
+test "a look survives the way through the buttons, and none is none" {
+    for turn in 0i32..4096 {
+        let tilt=turn%2048-1024
+        let bits=look_units(turn,tilt)|5
+        assert (bits&7)==5 && units_of(bits)==.Some((turn,tilt))
+        // Through radians and back it is the same unit.
+        assert look_bits(look_of(bits) ?? Gaze {})==look_units(turn,tilt)
+    }
+    assert units_of(0xfffffeff) is .None
+}
+
+test "bits above the keys never change a run" {
+    let a=yard(9)
+    let b=yard(9)
+    let mix=77u32
+    for t in 0i32..600 {
+        mix=(mix*137+12345)%16777213
+        let keys=(t/9%8).to_u32()
+        assert step(mut a,t%200-100,100-t%170,keys) && step(mut b,t%200-100,100-t%170,keys|(mix<<8))
+        assert digest(a)==digest(b)
+    }
+}
+
+test "the camera starts behind the player, as the scene turned them" {
+    let s=SETTING_DEFAULT
+    s[26]=THIRD_PERSON
+    for yaw in [0i32,45,90,200,359] {
+        // camera_yaw is for cameras that do not turn, and the look is the other way.
+        s[29]=77
+        let g=first_gaze(s,(yaw.to_f64()+180.0)*std.f64.PI/180.0)
+        let (rise,high,away,turn)=turned_camera(s,g,1.0,2.0,1.0)
+        assert close_to(rise,1.7)
+        assert close_to(high,tenths(s[27])) && close_to(away,tenths(s[28]))
+        assert close_to(round_turn(turn-yaw.to_f64()*std.f64.PI/180.0),0.0)
+        // The stick follows the look, here to within the half unit of rounding.
+        assert round_turn(stick_yaw(s,g)-yaw.to_f64()*std.f64.PI/180.0).abs()<=LOOK_UNIT*0.5000001
+    }
+    s[29]=359
+    s[26]=FIRST_PERSON
+    let eyes=first_gaze(s,1.0)
+    assert close_to(eyes.turn,1.0) && eyes.tilt==0.0
+    let (rise,high,away,_)=turned_camera(s,eyes,1.0,2.0,1.0)
+    assert close_to(rise,EYES*2.0) && high==0.0 && away==0.0
+    assert look_on(FIRST_PERSON,eyes,0.0,-100000.0,0.0,0.0,0.01).tilt>1.3
+    s[26]=1
+    assert close_to(stick_yaw(s,Gaze { turn:1.0 }),359.0*std.f64.PI/180.0)
+    s[0]=2
+    assert stick_yaw(s,Gaze { turn:1.0 })==0.0
+}
+
+test "mouse and stick turn right and down, and the tilt has ends" {
+    // Looking along -Z, right is +X.
+    let g=look_on(THIRD_PERSON,Gaze { turn:std.f64.PI },100.0,50.0,0.0,0.0,0.01)
+    assert g.turn.sin()>0.0 && g.turn.cos()<0.0 && g.tilt<0.0
+    let h=look_on(THIRD_PERSON,Gaze { turn:std.f64.PI },0.0,0.0,1.0,1.0,0.05)
+    assert h.turn.sin()>0.0 && h.tilt<0.0
+    assert look_on(THIRD_PERSON,g,0.0,100000.0,0.0,0.0,0.01).tilt==LOWEST && look_on(THIRD_PERSON,g,0.0,-100000.0,0.0,0.0,0.01).tilt==HIGHEST
+    // A pause of a minute does not spin it.
+    assert look_on(THIRD_PERSON,g,0.0,0.0,1.0,0.0,60.0).turn==look_on(THIRD_PERSON,g,0.0,0.0,1.0,0.0,0.1).turn
+}
+
+test "the camera stops in front of a wall, a round thing and the ground" {
+    // The wall is 4 m thick, so its face is 4 m from the player.
+    let s=yard(6)
+    let focus=[0.0f64,1.7,0.0]
+    let level=Gaze { turn:std.f64.PI }
+    assert s.half_z[1]>1.9 && s.half_z[1]<2.1
+    let way=free_way(s,focus,[0.0,1.7,8.0],0.25)
+    assert close_to(way,(6.0-s.half_z[1]-0.25)/8.0)
+    // Beside it, above it and away from it nothing is in the way.
+    assert free_way(s,focus,[8.0,1.7,0.0],0.25)==1.0 && free_way(s,focus,[0.0,1.7,-8.0],0.25)==1.0
+    assert free_way(s,focus,[0.0,40.0,8.0],0.25)==1.0
+    let b=body_of(s,1)
+    b.round=true
+    b.reach=2.0
+    assert close_to(way_to(b,focus,[0.0,1.7,8.0],0.25),(6.0-2.25)/8.0) && way_to(b,focus,[8.0,1.7,0.0],0.25)==1.0
+    // Low over the ground it comes nearer and does not go below it.
+    assert close_to(free_way(yard(90),focus,[0.0,-2.0,4.0],0.25),1.45/3.7)
+    let st=SETTING_DEFAULT
+    st[26]=THIRD_PERSON
+    st[27]=20
+    st[28]=40
+    assert camera_room(yard(90),st,level,[0.0,0.0,0.0],2.0,1.0)==1.0
+    st[28]=90
+    let near=camera_room(s,st,level,[0.0,0.0,0.0],2.0,1.0)
+    assert near<0.5 && near>0.0
+    // In at once, out slowly.
+    assert ease_room(1.0,near)==near && ease_room(near,1.0)>near && ease_room(near,1.0)<near+0.05
+}
+
+test "a turned wall stops the camera where it really stands" {
+    // 8 m long, half a metre thick, turned by 30 degrees: it faces (0.5, 0.866).
+    let c=0.8660254037844386f64
+    let b=Body { x:0.0,y:0.0,z:0.0,half_x:4.0,half_z:0.25,reach:4.0,tall:3.0,sin:0.5,cos:c,round:false }
+    // Straight at it from 5 m, then from 30 degrees on the other side of +Z.
+    assert close_to(way_to(b,[2.5,1.0,5.0*c],[-2.5,1.0,-5.0*c],0.25),0.45)
+    assert close_to(way_to(b,[-2.5,1.0,5.0*c],[2.5,1.0,-5.0*c],0.25),0.4)
+    // Past its end, which lies towards (0.866, -0.5).
+    assert way_to(b,[5.0,1.0,2.0],[5.0,1.0,-8.0],0.25)==1.0
+    assert way_to(b,[3.0,1.0,2.0],[3.0,1.0,-8.0],0.25)<1.0
+}
+
+priv fn portrait_scene() -> Doc {
+    let d=Doc { settings:SETTING_DEFAULT }
+    d.items.push(Item { id:3,height:2 })
+    d.components.push(component(3,PLAYER))
+    // The centre of this non-solid rail is to one side of the title.
+    d.items.push(Item { id:57,x:3,z:2,height:1,slot:1 })
+    d
+}
+
+test "title camera checks the whole visible rail including its rotation, lift and hidden flag" {
+    let d=portrait_scene()
+    let s=State {}
+    for case in 0i32..5 {
+        d.items[1].yaw=if case==1 { 90 } else { 0 }
+        d.components.truncate(1)
+        if case>=2 {
+            let c=component(57,if case==4 { WALL } else { SCENERY })
+            if case==2 { c[13]=80 }
+            if case==3 { c[11]=INACTIVE }
+            if case==4 { c[4]=1 } // use the model even if the collision radius is tiny
+            d.components.push(c)
+        }
+        let bytes=encode(d,[4500,3200,50000,1200]) ?? { assert false; return }
+        assert start(mut s,bytes,1)
+        let before=digest(s)
+        let p=title_portrait(s,bytes) ?? { assert false; return }
+        assert p.after==0 && p.remaining==0 && digest(s)==before
+        assert title_portrait(s,bytes[0..17]) is .None
+        if case==0 || case==4 {
+            assert p.blocker==57 && p.before>0 && p.before<=72 && (p.lift>0.0 || p.yaw!=0.0)
+        } else { assert p.blocker==0 && p.before==0 && p.lift==0.0 && p.yaw==0.0 }
+        for ratio in [0.5f64,0.95,1.78,2.4] {
+            let low=title_camera(p,ratio,-1.0)
+            let high=title_camera(p,ratio,1.0)
+            assert close_to((low[0]+high[0])*0.5,p.yaw)
+            assert low[2]==high[2] && low[3]>low[4] && low[5]==high[5]
+        }
+    }
+}
+
+test "title camera reports unresolved occlusion by stable ID and keeps the authored angle when enclosed" {
+    let d=portrait_scene()
+    d.settings[29]=57
+    d.items[1].height=6
+    d.items.push(Item { id:7,x:0,z:1,height:6,slot:1 })
+    let bytes=encode(d,[4500,3200,20000,20000]) ?? { assert false; return }
+    let s=State {}
+    assert start(mut s,bytes,1)
+    let p=title_portrait(s,bytes) ?? { assert false; return }
+    assert p.blocker==7 && p.remaining==7 && p.before==72 && p.after==72
+    assert close_to(p.yaw,57.0*std.f64.PI/180.0) && p.lift==0.0
+}

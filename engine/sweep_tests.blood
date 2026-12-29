@@ -1,0 +1,92 @@
+namespace engine
+
+priv fn sweep_fixture(id:u32,x:f32,dx:f32) -> SweepBox {
+    SweepBox { id,bounds:Aabb3 { min:vec3(x,0.0,0.0),max:vec3(x+1.0,1.0,1.0) },delta:vec3(dx,0.0,0.0) }
+}
+
+test "sweep catches moving thin gates in both directions and reports contact point" {
+    let body=sweep_fixture(1,-6.0,8.0)
+    let gate=sweep_fixture(2,0.0,-2.0)
+    gate.bounds.max.x=0.0002
+    let hit=sweep_boxes(body,[gate])? ?? { assert false; return }
+    assert hit.id==2 && hit.fraction==0.5 && hit.normal.x== -1.0
+    assert hit.point.x== -1.0 && hit.point.y==0.5 && hit.point.z==0.5
+    assert hit.penetration_m==0.0
+    let reverse=sweep_boxes(gate,[body])? ?? { assert false; return }
+    assert reverse.point.x==hit.point.x && reverse.normal.x==1.0 && reverse.fraction==0.5
+    gate.delta=body.delta
+    assert sweep_boxes(body,[gate])? is .None
+}
+
+test "sweep permits tangency and separation and rejects tunnelling at both endpoints" {
+    let a=sweep_fixture(1,0.0,1.0)
+    let b=sweep_fixture(2,2.0,0.0)
+    let at_end=sweep_boxes(a,[b])? ?? { assert false; return }
+    assert at_end.fraction==1.0
+    b=sweep_fixture(2,1.0,0.0)
+    let at_start=sweep_boxes(a,[b])? ?? { assert false; return }
+    assert at_start.fraction==0.0 && at_start.penetration_m==0.0
+    a.delta=vec3(-1.0,0.0,0.0)
+    assert sweep_boxes(a,[b])? is .None
+    a.delta=vec3(0.0,0.0,1.0)
+    assert sweep_boxes(a,[b])? is .None
+    a.delta=vec3(1.0,0.0,1.0)
+    b=sweep_fixture(2,2.0,0.0)
+    assert sweep_boxes(a,[b])? is .None
+    b.bounds.min.z=2.0
+    b.bounds.max.z=3.0
+    let corner=sweep_boxes(a,[b])? ?? { assert false; return }
+    assert corner.fraction==1.0 && corner.normal.x== -1.0
+}
+
+test "sweep ordering, containment, bilateral masks and invalid inputs" {
+    let a=sweep_fixture(9,0.0,2.0)
+    let b=sweep_fixture(2,1.0,0.0)
+    let c=sweep_fixture(258,0.75,0.0)
+    let d=sweep_fixture(770,0.75,0.0)
+    for items in [[b,d,c],[d,c,b],[c,d,b]] {
+        let hit=sweep_boxes(a,items)? ?? { assert false; return }
+        assert hit.penetration_m==0.25 && hit.fraction==0.0 && hit.id==258
+    }
+    a.mask=1
+    c.layer=2
+    d.mask=0
+    assert sweep_boxes(a,[c,d])? is .None
+    c.bounds=Aabb3 { min:vec3(-4.0,-2.0,-5.0),max:vec3(6.0,6.0,6.0) }
+    c.layer=1
+    let inside=sweep_boxes(a,[c])? ?? { assert false; return }
+    assert inside.penetration_m==3.0 && inside.normal.y== -1.0 && inside.point.y== -2.0
+    assert (try sweep_boxes(a,[b,d,b])) is .Err
+    assert (try sweep_boxes(a,[a])) is .Err
+    assert (try sweep_boxes(a,[b;129])) is .Err
+    d.bounds.max.z= -1.0
+    assert (try sweep_boxes(a,[c,d])) is .Err
+    assert (try sweep_boxes(a,[sweep_fixture(0,0.0,0.0)])) is .Err
+    assert (try sweep_boxes(a,[sweep_fixture(88,0.0,8193.0)])) is .Err
+}
+
+test "sweep response applies restitution and limits friction to available tangential speed" {
+    let hit=sweep_boxes(sweep_fixture(1,0.0,2.0),[sweep_fixture(2,2.0,0.0)])? ?? { assert false; return }
+    let slide=sweep_response(hit,vec3(5.0,0.0,6.0),vec3(1.0,0.0,0.0),2.0,0.5,0.5)?
+    assert slide.velocity.x== -1.0 && slide.velocity.z==3.0
+    assert slide.impulse_ns.x== -12.0 && slide.impulse_ns.z== -6.0
+    let stop=sweep_response(hit,vec3(2.0,0.0,0.2),Vec3 {},1.0,0.0,0.5)?
+    assert vec3_len(stop.velocity)==0.0
+    let away=sweep_response(hit,vec3(-1.0,0.0,0.2),Vec3 {},1.0,0.0,0.5)?
+    assert away.velocity.x== -1.0 && vec3_len(away.impulse_ns)==0.0
+    assert (try sweep_response(hit,Vec3 {},Vec3 {},0.0,1.0,0.0)) is .Err
+    assert (try sweep_response(hit,Vec3 {},Vec3 {},1.0,1.1,0.0)) is .Err
+}
+
+test "sweep checks a full colliding ID table, exact minimum thickness and nonfinite geometry" {
+    let mover=sweep_fixture(1,-3.0,7.0)
+    let boxes=[sweep_fixture(2,0.0,0.0);128]
+    for i in 0u64..128 {
+        boxes[i].id=2+(127-i.to_u32())*256
+        boxes[i].bounds.max.x=0.0001
+    }
+    let hit=sweep_boxes(mover,boxes)? ?? { assert false; return }
+    assert hit.id==2 && hit.fraction==2.0/7.0
+    boxes[127].delta.z=std.f32.from_bits(0x7fc00000)
+    assert (try sweep_boxes(mover,boxes)) is .Err
+}

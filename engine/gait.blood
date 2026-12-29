@@ -1,0 +1,243 @@
+namespace engine
+
+// Walk a freely steered actor on a static horizontal floor. The caller's
+// XZ trajectory is authoritative. The procedural joints never steer it.
+@derive(Copy)
+@repr(C)
+pub struct GaitPose {
+    pub id:u32
+    pub tick:u32
+    pub position:[f64;2]
+    pub forward:[f64;2]
+    pub feet:[SolePose;2]
+    pub legs:[LegPose;2]
+    pub active:u32 = 0
+    pub landings:u32 = 0
+    pub drive:f64 = 0.0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Gait {
+    priv pose:GaitPose
+    priv floor:BoxBody
+    priv feet:[Foot;2]
+    priv next:u64
+    priv delay:u32 = 0
+    priv velocity:[f64;2] = [0.0;2]
+}
+
+pub fn gait_pose(g:Gait) -> GaitPose { g.pose }
+
+priv fn gait_position(floor:BoxBody,p:[f64;2]) fails { FootingError } {
+    for j in 0u64..2 {
+        if !((p[j]-floor.center[2*j]).abs()<=0.5*floor.size[2*j]-0.26) {
+            fail FootingError { why:"Keep the actor centre 0.26 m inside the edges of its walking plane." }
+        }
+    }
+}
+
+priv fn gait_pin(p:GaitPose,floor:BoxBody,velocity:[f64;2],side:u64,lead:f64) -> FootPin {
+    let hand=if side==0 { -0.105f64 } else { 0.105f64 }
+    let half_x=floor.size[0]*0.5-0.26
+    let half_z=floor.size[2]*0.5-0.26
+    let x=std.num.clamp(p.position[0]+velocity[0]*lead-floor.center[0],-half_x,half_x)
+    let z=std.num.clamp(p.position[1]+velocity[1]*lead-floor.center[2],-half_z,half_z)
+    FootPin { support:floor.id,half:[0.068,0.117],forward:p.forward,
+        local:[x+hand*p.forward[1],z-hand*p.forward[0]] }
+}
+
+priv fn gait_solve(mut p:GaitPose) fails { FootingError } {
+    let hips=[[0.0f64;3];2]
+    let level=[0.0f64;2]
+    let fx=p.forward[0]
+    let fz=p.forward[1]
+    for j in 0u64..2 {
+        let hand=if j==0 { -0.105f64 } else { 0.105f64 }
+        let x=p.position[0]+hand*fz
+        let z=p.position[1]-hand*fx
+        let f=p.feet[j].point
+        let d=(f[0]-x)*(f[0]-x)+(f[2]-z)*(f[2]-z)
+        level[j]=f[1]+0.075+std.num.max(0.0f64,0.716*0.716-d).sqrt()
+        hips[j]=[x,0.0,z]
+    }
+    let delta=level[0]-level[1]
+    let cap=0.5*(level[0]+level[1]-(delta*delta+0.019*0.019).sqrt())
+    let old=p.legs[0].hip[1]
+    let height=if p.tick==0 { cap } else { std.num.min(cap+0.02,old+(cap-old)*0.28) }
+    for j in 0u64..2 {
+        hips[j][1]=height
+        let h=hips[j]
+        p.legs[j]=foot_leg(h,[h[0]+fx,height-0.27,h[2]+fz],p.feet[j],0.38,0.38,0.075)?
+    }
+    let left=p.feet[0].point
+    let right=p.feet[1].point
+    let drive=(left[0]-right[0])*fx+(left[2]-right[2])*fz
+    p.drive+=0.18*(std.num.clamp(drive,-0.55,0.55)-p.drive)
+}
+
+/// Create an upright pedestrian. Supply world XZ position and unit heading,
+/// an unrotated static box and the actor's positive stable ID.
+pub fn gait_start(id:u32,floor:BoxBody,position:[f64;2],heading:[f64;2]) -> Gait fails { FootingError } {
+    if id==0 || floor.kg!=0.0 || floor.rotation!=[0.0,0.0,0.0,1.0] || !foot_heading(heading) {
+        fail FootingError { why:"Use a positive gait ID, static axis-aligned floor and unit XZ direction." }
+    }
+    gait_position(floor,position)?
+    let leg=LegPose { hip:[0.0;3],knee:[0.0;3],ankle:[0.0;3],miss:0.0 }
+    let p=GaitPose { id,tick:0,position,forward:heading,feet:[SolePose {};2],legs:[leg;2] }
+    let l=foot_place(1,0,gait_pin(p,floor,[0.0;2],0,0.0),[floor])?
+    let r=foot_place(2,0,gait_pin(p,floor,[0.0;2],1,0.0),[floor])?
+    p.feet=[foot_pose(l),foot_pose(r)]
+    gait_solve(mut p)?
+    Gait { pose:p,floor,feet:[l,r],next:(id%2).to_u64(),delay:id%4 }
+}
+
+// Restrict yaw rate during tight turns. The actor can back-step while
+// recovering from a sudden change of direction.
+priv fn gait_heading(a:[f64;2],b:[f64;2]) -> [f64;2] {
+    let heading=foot_turn(a,b,0.16)
+    let dx=heading[0]-a[0]
+    let dz=heading[1]-a[1]
+    let chord=(dx*dx+dz*dz).sqrt()
+    if chord<=0.055 { return heading }
+    foot_unit(a[0]+dx*0.055/chord,a[1]+dz*0.055/chord)
+}
+
+priv fn gait_width(foot:[f64;2],axis:[f64;2]) -> f64 {
+    0.068*(foot[1]*axis[0]-foot[0]*axis[1]).abs()+0.117*(foot[0]*axis[0]+foot[1]*axis[1]).abs()
+}
+
+// On a flat floor use the full transfer interval to translate. Preserve
+// the vertical arc and yaw from foot_step. As a swinging shoe passes its
+// planted neighbour, allow room for both projected sole widths.
+priv fn gait_clear(mut f:Foot,other:SolePose,heading:[f64;2],j:u64,floor:BoxBody) fails { FootingError } {
+    let r=f.record
+    let p=f.pose
+    let hand=if j==0 { -1.0f64 } else { 1.0f64 }
+    let axis=[heading[1]*hand,-heading[0]*hand]
+    if r.duration>0 {
+        let t=foot_ease((r.tick-r.start).to_f64()/r.duration.to_f64())
+        let lift=4.0*t*(1.0-t)
+        let end=[floor.center[0]+r.pin.local[0],floor.center[2]+r.pin.local[1]]
+        for k in 0u64..2 {
+            let start=r.launch.point[k*2]
+            p.point[k*2]=start+(end[k]-start)*t+axis[k]*lift*lift*0.025
+        }
+    }
+    let dx=p.point[0]-other.point[0]
+    let dz=p.point[2]-other.point[2]
+    let across=dx*axis[0]+dz*axis[1]
+    let along=(dx*heading[0]+dz*heading[1]).abs()
+    let width=gait_width(p.forward,axis)+gait_width(other.forward,axis)+0.005
+    let need=std.num.max(0.0f64,width-across)
+    let shift=need*foot_ease((0.49-along)/0.21)
+    p.point[0]+=axis[0]*shift
+    p.point[2]+=axis[1]*shift
+    f.pose=p
+    if r.duration==0 {
+        f.record.pin.local=[p.point[0]-floor.center[0],p.point[2]-floor.center[2]]
+        f.pose=foot_target(f.record.pin,[floor])?
+    }
+}
+
+priv fn gait_stance(p:GaitPose,side:u64,v:[f64;2],ticks:u32) -> f64 {
+    let fixed=1-side
+    let hand=if fixed==0 { -0.105f64 } else { 0.105f64 }
+    let t=ticks.to_f64()/120.0
+    let a=p.feet[fixed].point
+    let x=p.position[0]+hand*p.forward[1]+t*v[0]-a[0]
+    let z=p.position[1]-hand*p.forward[0]+t*v[1]-a[2]
+    x*x+z*z
+}
+
+priv fn gait_advance(mut g:Gait,position:[f64;2]) -> FootEvent fails { FootingError } {
+    let p=g.pose
+    let vx=120.0*(position[0]-p.position[0])
+    let vz=120.0*(position[1]-p.position[1])
+    let speed=(vx*vx+vz*vz).sqrt()
+    if !(speed<=3.0) { fail FootingError { why:"Walking is limited to 3 m/s. Restart the gait after a teleport." } }
+    p.position=position
+    g.velocity[0]+=0.36*(vx-g.velocity[0])
+    g.velocity[1]+=0.36*(vz-g.velocity[1])
+    let v=(g.velocity[0]*g.velocity[0]+g.velocity[1]*g.velocity[1]).sqrt()
+    if v>0.32 {
+        let face=[g.velocity[0]/v,g.velocity[1]/v]
+        p.forward=gait_heading(p.forward,face)
+    }
+    let moving=v>0.32
+    if p.active==0 {
+        if g.delay>0 { g.delay-=1 }
+        else {
+            let side=g.next
+            let start=moving
+            if !moving {
+                // Settle the farther shoe first. A stationary actor gradually
+                // returns to a neutral stance, then emits no further events.
+                let worst=0.0016f64
+                for i in 0u64..2 {
+                    let home=gait_pin(p,g.floor,[0.0;2],i,0.0)
+                    let a=foot_record(g.feet[i]).pin
+                    let x=home.local[0]-a.local[0]
+                    let z=home.local[1]-a.local[1]
+                    let d=x*x+z*z
+                    if d>worst { worst=d; side=i; start=true }
+                }
+            }
+            if start {
+                let ticks=if moving { 22u32+p.id%3 } else { 20u32 }
+                // Take a shorter recovery stride during a sudden reversal.
+                // Anticipate the distance to the planted leg at touchdown.
+                while ticks>14 && gait_stance(p,side,g.velocity,ticks+2)>0.33*0.33 { ticks-=2 }
+                let target=gait_pin(p,g.floor,g.velocity,side,ticks.to_f64()/80.0)
+                let lift=if moving { 0.055f64+0.018*v } else { 0.04f64 }
+                foot_transfer(mut g.feet[side],target,ticks,lift,[g.floor])?
+                p.active=side.to_u32()+1
+                g.next=1-side
+            }
+        }
+    }
+    let event=FootEvent { tick:p.tick+1,id:0 }
+    if p.active!=0 {
+        let i=(p.active-1).to_u64()
+        let pending=foot_record(g.feet[i])
+        let remaining=pending.start+pending.duration-p.tick
+        if pending.duration>14 && remaining>6 && gait_stance(p,i,g.velocity,remaining+2)>0.44*0.44 {
+            pending.duration-=1
+            remaining-=1
+        }
+        // Retarget only the swinging foot during acceleration and turns.
+        if remaining>3 {
+            let ahead=(remaining.to_f64()+0.44*pending.duration.to_f64())/120.0
+            let target=gait_pin(p,g.floor,g.velocity,i,ahead)
+            for j in 0u64..2 { pending.pin.local[j]+=0.30*(target.local[j]-pending.pin.local[j]) }
+            pending.pin.forward=foot_turn(pending.pin.forward,target.forward,0.34)
+            g.feet[i]=foot_resume(pending,[g.floor])?
+        }
+    }
+    let active=p.active
+    for j in 0u64..2 {
+        let cue=foot_step(mut g.feet[j],[g.floor])?
+        if cue.released!=0 || cue.landed!=0 { event=cue }
+        if cue.landed!=0 { p.landings+=1; p.active=0; g.delay=2 }
+        if active==j.to_u32()+1 {
+            gait_clear(mut g.feet[j],p.feet[1-j],p.forward,j,g.floor)?
+        }
+        p.feet[j]=foot_pose(g.feet[j])
+    }
+    p.tick+=1
+    gait_solve(mut p)?
+    g.pose=p
+    event
+}
+
+/// Follow the observed position of one fixed tick, preserving the previous
+/// gait if an input or clock check fails. The result names a local foot
+/// (1 left, 2 right) on release or contact, and zero on other ticks.
+pub fn gait_step(mut g:Gait,tick:u32,position:[f64;2]) -> FootEvent fails { FootingError } {
+    if g.pose.tick==4294967295 || tick!=g.pose.tick+1 { fail FootingError { why:"Step each gait once per 120 Hz simulation tick." } }
+    gait_position(g.floor,position)?
+    let candidate=g
+    let event=gait_advance(mut candidate,position)?
+    g=move candidate
+    event
+}

@@ -1,0 +1,111 @@
+namespace parallax
+
+// Decode both sides completely before appending even the first row. A
+// historical square may outlive a particular model or index generation.
+priv struct SavedThing {
+    item:regions.Item
+    name:str
+    group:str
+}
+
+priv fn saved_square(rx:i32,rz:i32,text:str) -> Option<Vec<SavedThing>> {
+    if text.is_empty() { return .Some([]) }
+    let entries=regions.inspect_square(rx,rz,std.bytes.of_str(text))?
+    let things:Vec<SavedThing> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let name=engine.decode_node_token(text[entry.name..entry.group-1].clone(),false)?
+        let group=engine.decode_node_token(text[entry.group..entry.end].clone(),true)?
+        things.push(SavedThing { item:entry.item,name:move name,group:move group })
+    }
+    .Some(move things)
+}
+
+priv fn square_change(mut log:ChangeLog,rx:i32,rz:i32,thing:SavedThing,before:i32,after:i32,detail:str) {
+    let id=thing.item.id
+    let title="Square ($rx, $rz)   #$id"
+    if !thing.name.is_empty() { title.push("   ${thing.name}") }
+    let at=log.rows.len()
+    change_add(mut log,0,title,detail)
+    if at<log.rows.len() {
+        // Square objects can be filtered by ID but have no placement in
+        // the Studio scene to frame, even if another scene reused that ID.
+        log.rows[at].removed_id=id
+        log.rows[at].field="square"
+        log.rows[at].before=before
+        log.rows[at].after=after
+    }
+}
+
+priv fn square_pos(p:regions.Item) -> str { "(${p.x}, ${p.y}, ${p.z})" }
+
+priv fn square_angles(p:regions.Item) -> str {
+    "(${decimal(p.yaw,10)}, ${decimal(p.pitch.to_i32(),10)}, ${decimal(p.roll.to_i32(),10)})"
+}
+
+priv fn square_presence(mut log:ChangeLog,rx:i32,rz:i32,t:SavedThing,added:bool) {
+    let p=t.item
+    let value=if added { 1i32 } else { 0i32 }
+    let action=if added { "Added" } else { "Removed" }
+    let kind=if p.flags&regions.SOLID!=0 { "solid" } else { "passable" }
+    let detail="$action   XYZ ${square_pos(p)} cm   /   slot ${p.slot}   /   height ${p.height} cm   /   $kind"
+    square_change(mut log,rx,rz,t,1-value,value,detail)
+}
+
+priv fn square_properties(mut log:ChangeLog,rx:i32,rz:i32,old:SavedThing,now:SavedThing) {
+    let a=old.item
+    let b=now.item
+    if a.x!=b.x || a.y!=b.y || a.z!=b.z {
+        square_change(mut log,rx,rz,now,1,1,"World XYZ   ${square_pos(a)}  to  ${square_pos(b)} cm")
+    }
+    if a.slot!=b.slot {
+        square_change(mut log,rx,rz,now,1,1,"Model slot   ${a.slot}  to  ${b.slot}")
+    }
+    if a.height!=b.height {
+        square_change(mut log,rx,rz,now,1,1,"Height   ${a.height}  to  ${b.height} cm")
+    }
+    if a.yaw!=b.yaw || a.pitch!=b.pitch || a.roll!=b.roll {
+        square_change(mut log,rx,rz,now,1,1,"Yaw / pitch / roll   ${square_angles(a)}  to  ${square_angles(b)} degrees")
+    }
+    for (flag,label) in [(regions.SOLID,"Solid"),(regions.UNSHADED,"Casts shadow"),(regions.HIDDEN,"Hidden")] {
+        if (a.flags&flag)==(b.flags&flag) { continue }
+        let enabled=(b.flags&flag!=0)!=(flag==regions.UNSHADED)
+        let value=if enabled { "off  to  on" } else { "on  to  off" }
+        square_change(mut log,rx,rz,now,1,1,"$label   $value")
+    }
+    if old.name!=now.name {
+        let was=if old.name.is_empty() { "(unnamed)" } else { old.name.clone() }
+        let is_now=if now.name.is_empty() { "(unnamed)" } else { now.name.clone() }
+        square_change(mut log,rx,rz,now,1,1,"Name   $was  to  $is_now")
+    }
+    if old.group!=now.group {
+        let was=if old.group.is_empty() { "(root)" } else { old.group.clone() }
+        let is_now=if now.group.is_empty() { "(root)" } else { now.group.clone() }
+        square_change(mut log,rx,rz,now,1,1,"Group   $was  to  $is_now")
+    }
+}
+
+// Empty input means no file on that side. Each validated side has up to
+// 512 strictly increasing IDs, so one merge walks the whole square.
+priv fn history_square(mut log:ChangeLog,rx:i32,rz:i32,before:str,after:str) -> bool {
+    if !regions.inside_grid(rx,rz) { return false }
+    let old=saved_square(rx,rz,before) ?? return false
+    if before==after { return true }
+    let now=saved_square(rx,rz,after) ?? return false
+    let i=0u64
+    let j=0u64
+    while i<old.len() || j<now.len() {
+        if log.overflow { break }
+        if j==now.len() || (i<old.len() && old[i].item.id<now[j].item.id) {
+            square_presence(mut log,rx,rz,old[i],false)
+            i+=1
+        } else if i==old.len() || now[j].item.id<old[i].item.id {
+            square_presence(mut log,rx,rz,now[j],true)
+            j+=1
+        } else {
+            square_properties(mut log,rx,rz,old[i],now[j])
+            i+=1
+            j+=1
+        }
+    }
+    true
+}

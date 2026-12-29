@@ -1,0 +1,202 @@
+namespace parallax
+
+// One active island, one optional incoming atlas managed by the reusable
+// `surface.RegionStreamer`. The three small editor snapshots retain
+// placements and undo stacks when their terrain is evicted.
+pub struct Islands {
+    stream: surface.RegionStreamer = surface.streamer(surface.ASTER)
+    depart: bool = false
+    ports: Vec<Editor> = [Editor {},Editor {},Editor {}]
+    previews: Vec<surface.Terrain> = []
+    crossings: u64 = 0
+    crossing: bool = false
+    autopilot: bool = false
+}
+
+priv fn island_seed(id: i32) -> u64 {
+    [42u64,731,1804,0][id.to_u64()]
+}
+
+priv fn island_settings(id: i32) -> Settings {
+    if id==surface.GRID { return Settings { sun:6,cover:0 } }
+    if id==surface.RIME { return Settings { sun: 2, cover: 3 } }
+    if id==surface.EMBER { return Settings { sun: 5, cover: 4 } }
+    Settings {}
+}
+
+priv fn flight_start(h: Vec<f32>,id: i32) -> surface.Pilot {
+    if id==surface.GRID { return grid_camera(0.0,0.0,surface.GRID_Y,11.0) }
+    let p=surface.start(h)
+    if id==surface.RIME {
+        p.x= -10.0
+        p.z=1570.0
+        p.y=181.0
+        p.yaw= -0.05
+        p.pitch= -0.052
+    } else if id==surface.EMBER {
+        p.x= -90.0
+        p.z=1470.0
+        p.y=290.0
+        p.yaw=0.16
+        p.pitch= -0.25
+    }
+    p.y=std.num.max(p.y,surface.height(h,p.x,p.z)+40.0)
+    p
+}
+
+priv fn streaming(j: Journey) -> bool { surface.is_streaming(j.islands.stream) }
+
+priv fn request_island(mut j: Journey,id: i32) {
+    if j.islands.stream.active==surface.GRID || id<surface.ASTER || id>surface.EMBER { return }
+    if id==j.islands.stream.requested {
+        if !streaming(j) { j.landing=Landing { open: true,state: 1 } }
+        return
+    }
+    if surface.request_region(mut j.islands.stream,id) {
+        j.islands.depart=false
+        j.landing=Landing { open: true,state: 1 }
+    }
+}
+
+priv fn switch_port(mut j: Journey,id: i32) {
+    // Both model slots are common to all ports. Their dimensions come
+    // from the uploaded meshes, even with custom assets.
+    j.islands.ports[j.islands.stream.active.to_u64()]=j.editor.clone()
+    let next=j.islands.ports[id.to_u64()].clone()
+    next.radii=j.editor.radii
+    next.half_x=j.editor.half_x
+    next.half_z=j.editor.half_z
+    j.editor=move next
+    j.islands.stream.active=id
+    j.islands.stream.requested=id
+    j.debris=surface.crates()
+    j.transit=surface.idle()
+    j.lantern=false
+    attach_props(mut j)
+}
+
+priv fn restore_port(mut j: Journey,id: i32) {
+    j.settings=island_settings(id)
+    j.pilot=flight_start(j.heights,id)
+    switch_port(mut j,id)
+}
+
+// Both the chart and free flight share a single zero-copy staging grid inside
+// `surface.RegionStreamer`, including the extra edge vertex on the last row.
+priv fn upload_strip(mut j: Journey,id: i32,rows_per_tick: u64) -> bool needs { Desktop,std.tasks.Tasks } {
+    let .Some((first,end))=surface.step_strip(mut j.islands.stream,island_seed(id),id,rows_per_tick) else { return false }
+    Desktop.band(id,first.to_i32(),surface.staging_slice(j.islands.stream,first,end))==0
+}
+
+// Keep the planet moving while building and uploading one 128 m band per
+// frame. The rendered atlas, CPU sampler and landing chart switch together.
+priv fn stream_tick(mut j: Journey) -> bool needs { Desktop, std.tasks.Tasks } {
+    if j.islands.stream.discard_upload {
+        j.islands.stream.discard_upload=false
+        let empty: Vec<f32> = []
+        if Desktop.band(j.islands.stream.active,0,empty.view_of())!=0 { return false }
+    }
+    if !streaming(j) { return true }
+    let id=j.islands.stream.requested
+    if id==adjacent(j) {
+        if Desktop.exchange(j.islands.stream.active,id)!=0 { return false }
+        exchange_grids(mut j)
+    } else {
+        if !surface.streamer_complete(j.islands.stream) { return upload_strip(mut j,id,64) }
+        // Leave a separate frame for publishing the texture mip chain.
+        if Desktop.publish(id)!=0 { return false }
+        let old_active=j.islands.stream.active
+        if !surface.publish_region(mut j.islands.stream,mut j.heights,mut j.terrain) { return false }
+        j.islands.stream.active=old_active
+    }
+    restore_port(mut j,id)
+    if j.islands.depart {
+        j.islands.depart=false
+        descend(mut j)
+    }
+    true
+}
+
+priv fn island_step(mut j: Journey,i: u64) -> bool needs { Desktop, std.tasks.Tasks } {
+    let dummy = engine.profiler(16, 0)
+    island_step_timed(mut j, i, mut dummy)
+}
+
+// Shared 30 Hz recorded flight and repeatable GPU timing route.
+priv fn island_step_timed(mut j: Journey,i: u64, mut prof: engine.Profiler) -> bool needs { Desktop, std.tasks.Tasks } {
+    let frame=i%(TOUR_LENGTH/3)
+    let id=(i/(TOUR_LENGTH/3)+1).to_i32()%3
+    if frame==0 && i!=0 && !command(mut j,'l') { return false }
+    if frame==20 && !command(mut j,'1'+id) { return false }
+    let t_stream = std.perf.now_ns()
+    if !stream_tick(mut j) { return false }
+    let t_sim = std.perf.now_ns()
+    engine.record_stage(mut prof, engine.STAGE_STREAM, t_sim - t_stream)
+    if frame==76 && !command(mut j,13) { return false }
+    if frame==313 && !command(mut j,'h') { return false }
+    let input=Vec.filled(8,0.0f32)
+    if frame>=286 {
+        let u=ease((frame-286).to_f64()/52.0).to_f32()
+        input[3]=0.48*u
+        input[0]=(if id==surface.EMBER { 0.36f32 } else { -0.29f32 })*u
+        input[5]= -0.21*u
+    }
+    update(mut j,(i+1)*1000000000/30-i*1000000000/30,input)
+    engine.record_stage(mut prof, engine.STAGE_SIM, std.perf.now_ns() - t_sim)
+    if frame>=20 && frame<52 {
+        let rows=if frame==51 { surface.SIDE } else { (frame-19)*64 }
+        return streaming(j) && j.landing.open && j.islands.stream.uploaded_rows==rows
+    }
+    if frame<52 { return j.view==NERIS && j.landing.open }
+    if j.islands.stream.active!=id || streaming(j) || j.islands.stream.uploaded_rows!=0 { return false }
+    if frame<76 { return j.landing.open && j.view==NERIS }
+    j.view==COAST && (frame<286 || j.passage.direction==0)
+}
+
+priv fn replay_islands(mut j: Journey,net: Network, profile: bool) -> u8 needs { Desktop,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError } {
+    // Retarget a partial upload and cancel before the timed run.
+    let sample=surface.height(j.heights,-218.0,1202.0)
+    if !command(mut j,'2') || !stream_tick(mut j) || !command(mut j,13) || !j.islands.depart ||
+        !command(mut j,'3') || !stream_tick(mut j) || j.islands.depart || !command(mut j,27) ||
+        !stream_tick(mut j) || streaming(j) || j.landing.open || !command(mut j,'l') { return 1 }
+    let frames: Vec<u64> = []
+    let transfers: Vec<u64> = []
+    let prof=engine.profiler(TOUR_LENGTH, 16666667)
+    let slow=0u64
+    let worst=0u64
+    for _ in 0..24 { if !draw(mut j,net) { return 1 } }
+    for i in 0u64..TOUR_LENGTH {
+        let start=std.perf.now_ns()
+        if !island_step_timed(mut j,i,mut prof) || !draw_timed(mut j,net,mut prof) {
+            std.sys.Stdio.eprintln("Island replay failed at frame $i")
+            return 1
+        }
+        let elapsed=std.perf.now_ns()-start
+        engine.end_frame(mut prof, elapsed, Desktop.gpu_time_ns())
+        let at=i%(TOUR_LENGTH/3)
+        if at>=20 && at<=52 { transfers.push(elapsed) }
+        if i==0 || elapsed>frames[worst] { worst=i }
+        if elapsed>16666667 { slow+=1 }
+        frames.push(elapsed)
+    }
+    if j.islands.stream.active!=surface.ASTER || surface.height(j.heights,-218.0,1202.0)!=sample { return 1 }
+    // Outside the timing sample, let a queued departure finish. Test the
+    // freshly swapped sampler with a water pin, then a dry one.
+    if !command(mut j,'l') || !command(mut j,'2') || !command(mut j,13) { return 1 }
+    for _ in 0..33 { if !stream_tick(mut j) { return 1 } }
+    if j.view!=COAST || j.passage.direction!=1 || j.islands.stream.active!=surface.RIME ||
+        !command(mut j,13) || !command(mut j,'l') { return 1 }
+    pinpoint(mut j,0.5-195.0/4096.0,0.5+1233.0/4096.0)
+    if j.landing.state!=3 || !command(mut j,13) || j.view!=NERIS { return 1 }
+    pinpoint(mut j,0.5-182.0/4096.0,0.5+1248.0/4096.0)
+    if j.landing.state!=2 || !command(mut j,13) || !command(mut j,13) || j.view!=COAST ||
+        j.pilot.x!= -182.0 || j.pilot.z!=1248.0 || !draw(mut j,net) { return 1 }
+    frames.sort()
+    transfers.sort()
+    let n=frames.len()
+    let k=transfers.len()
+    std.sys.Stdio.write_out("Rime > Ember > Aster | $n frames | ${frames[n/2]} ns median | ${frames[n*95/100]} ns p95 | ${frames[n-1]} ns max at $worst | $slow above 16.67 ms\n")?
+    std.sys.Stdio.write_out("Transfers including draw | $k frames | ${transfers[k/2]} ns median | ${transfers[k*95/100]} ns p95 | ${transfers[k-1]} ns max\n")?
+    if profile { std.sys.Stdio.write_out(engine.format_profile("islands", engine.summary(prof)))? }
+    0
+}

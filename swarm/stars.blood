@@ -1,0 +1,94 @@
+namespace swarm
+
+pub const MAX_STARS: u64 = 1000000
+priv const CHUNK: u64 = 4096
+priv const GROUP: u64 = 512
+
+@derive(Copy)
+priv struct Polar {
+    radius: f64
+    angle: f64
+    height: f64
+}
+
+// Pocket Universe's TIDAL pitch, disc scale and radial scatter. Each stream
+// is addressed by star index so increasing detail keeps the old stars intact.
+priv fn arm(mut rng: std.rand.Rng) -> Polar {
+    let radius = 3.0 - 27.0 * (1.0 - rng.unit() * 0.985).ln()
+    let offset = if rng.unit() < 0.5 { 0.0 } else { std.f64.PI }
+    let scatter = rng.normal() * (0.1 + 0.2 * (1.0 - (-0.03 * radius).exp()))
+    Polar {
+        radius,
+        angle: offset + 2.0157594606280327 * (radius / 100.0).ln() + scatter,
+        height: 0.7 * rng.normal(),
+    }
+}
+
+priv fn sample(mut rng: std.rand.Rng, center: Polar) -> Polar {
+    let kind = rng.unit()
+    if kind < 0.10 {
+        // Flatten an isotropic stellar bulge along Y.
+        let radius = 14.0 * rng.unit().pow(1.6)
+        let up = 2.0 * rng.unit() - 1.0
+        return Polar {
+            radius: radius * (1.0 - up * up).sqrt(),
+            angle: std.f64.TAU * rng.unit(),
+            height: radius * up * 0.6,
+        }
+    }
+    if kind < 0.30 {
+        // About a hundred stars share each cloud along a spiral arm.
+        return Polar {
+            radius: center.radius * (1.0 + 0.021 * rng.normal()),
+            angle: center.angle + 0.054 * rng.normal(),
+            height: center.height + 0.32 * rng.normal(),
+        }
+    }
+    arm(mut rng)
+}
+
+priv fn populate(mut points: [f32], first: u64, seed: u64) {
+    let count = points.len() / 4
+    let begin = 0u64
+    while begin < count {
+        let group = (first + begin) / GROUP
+        let clouds = std.rand.seeded(std.rand.splitmix_word(seed, MAX_STARS + group))
+        let center = arm(mut clouds)
+        let end = std.num.min(count, (group + 1) * GROUP - first)
+        for i in begin..end {
+            let rng = std.rand.seeded(std.rand.splitmix_word(seed, first + i))
+            let p = sample(mut rng, center)
+            let sc = p.angle.sin_cos()
+            let base = 4 * i
+            points[base] = (p.radius * sc.1).to_f32()
+            points[base + 1] = p.height.to_f32()
+            points[base + 2] = (p.radius * sc.0).to_f32()
+            points[base + 3] = rng.unit_f32()
+        }
+        begin = end
+    }
+}
+
+/// Single-threaded deterministic star generation (no `Tasks` requirement)
+/// for serial microbenchmarks and headless tooling.
+pub fn stars_serial(count: u64, seed: u64) -> Vec<f32> {
+    if count > MAX_STARS { return [] }
+    let points = Vec.filled(count * 4, 0.0f32)
+    populate(mut points.view_of_mut(), 0, seed)
+    points
+}
+
+/// Packed x, y, z, uniform [0,1) stellar attribute. Y is up, disc scale 100.
+/// An unsupported count returns an empty buffer.
+pub fn stars(count: u64, seed: u64, parallel: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    if count > MAX_STARS { return [] }
+    let points = Vec.filled(count * 4, 0.0f32)
+    if parallel {
+        std.tasks.par_for_chunks_mut(mut points.view_of_mut(), CHUNK * 4, |chunk: u64, mut part: [f32]| -> () {
+            populate(mut part, chunk * CHUNK, seed)
+        })
+    } else {
+        populate(mut points.view_of_mut(), 0, seed)
+    }
+    points
+}

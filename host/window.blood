@@ -1,0 +1,126 @@
+namespace host
+
+// SDL3 as C declares it. Handles are plain addresses, checked against zero.
+priv extern service Sdl {
+    // The C library's values, so both hosts aim the camera with the same bits.
+    // Blood's own differ in the last one for 1.4% of all angles.
+    fn sin(x:f32) -> f32 = "SDL_sinf"
+    fn cos(x:f32) -> f32 = "SDL_cosf"
+    fn init(flags:u32) -> bool = "SDL_Init"
+    fn start(flags:u32) -> bool = "SDL_InitSubSystem"
+    fn quit() = "SDL_Quit"
+    fn error() -> std.ffi.CStr = "SDL_GetError"
+    fn base() -> Option<std.ffi.CStr> = "SDL_GetBasePath"
+    fn pref(org:std.ffi.CStr,app:std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_GetPrefPath"
+    fn known(path:std.ffi.CStr,info:u64) -> bool = "SDL_GetPathInfo"
+    fn env(name:std.ffi.CStr) -> Option<std.ffi.CStr> = "SDL_getenv"
+    fn driver() -> Option<std.ffi.CStr> = "SDL_GetCurrentVideoDriver"
+    fn globals() -> u32 = "SDL_GetGlobalProperties"
+    fn keep(group:u32,name:std.ffi.CStr,value:u64) -> bool = "SDL_SetPointerProperty"
+    fn kept(group:u32,name:std.ffi.CStr,missing:u64) -> u64 = "SDL_GetPointerProperty"
+    fn ticks() -> u64 = "SDL_GetTicksNS"
+    fn delay(ns:u64) = "SDL_DelayPrecise"
+    fn gl_set(what:i32,value:i32) -> bool = "SDL_GL_SetAttribute"
+    fn gl_context(window:u64) -> u64 = "SDL_GL_CreateContext"
+    fn gl_current() -> u64 = "SDL_GL_GetCurrentContext"
+    fn gl_drop(context:u64) -> bool = "SDL_GL_DestroyContext"
+    fn gl_swap(window:u64) -> bool = "SDL_GL_SwapWindow"
+    fn gl_interval(n:i32) -> bool = "SDL_GL_SetSwapInterval"
+    fn gl_proc(name:std.ffi.CStr) -> u64 = "SDL_GL_GetProcAddress"
+    fn window(title:std.ffi.CStr,w:i32,h:i32,flags:u64) -> u64 = "SDL_CreateWindow"
+    fn drop_window(window:u64) = "SDL_DestroyWindow"
+    fn least(window:u64,w:i32,h:i32) -> bool = "SDL_SetWindowMinimumSize"
+    fn pixels(window:u64,mut w:i32,mut h:i32) -> bool = "SDL_GetWindowSizeInPixels"
+    fn points(window:u64,mut w:i32,mut h:i32) -> bool = "SDL_GetWindowSize"
+    fn window_flags(window:u64) -> u64 = "SDL_GetWindowFlags"
+    fn fullscreen(window:u64,on:bool) -> bool = "SDL_SetWindowFullscreen"
+    fn focus() -> u64 = "SDL_GetKeyboardFocus"
+    fn hold_mouse(window:u64,on:bool) -> bool = "SDL_SetWindowRelativeMouseMode"
+    fn pump() = "SDL_PumpEvents"
+    fn flush(kind:u32) = "SDL_FlushEvent"
+    fn poll(@ptr mut event:[u64]) -> bool = "SDL_PollEvent"
+    fn keys(mut count:i32) -> u64 = "SDL_GetKeyboardState"
+    fn pad_open(id:u32) -> u64 = "SDL_OpenGamepad"
+    fn pad_close(pad:u64) = "SDL_CloseGamepad"
+    fn pad_id(pad:u64) -> u32 = "SDL_GetGamepadID"
+    fn pad_axis(pad:u64,axis:i32) -> i16 = "SDL_GetGamepadAxis"
+    fn pad_button(pad:u64,button:i32) -> bool = "SDL_GetGamepadButton"
+    fn from_memory(@ptr data:[u8],size:u64) -> u64 = "SDL_IOFromConstMem"
+    fn load_png(stream:u64,close:bool) -> u64 = "SDL_LoadPNG_IO"
+    fn convert(surface:u64,format:u32) -> u64 = "SDL_ConvertSurface"
+    fn convert_pixels(w:i32,h:i32,from:u32,@ptr data:[u8],size:i32,to:u32,@ptr mut out:[u8],pitch:i32) -> bool = "SDL_ConvertPixels"
+    fn surface(w:i32,h:i32,format:u32,@ptr pixels:[u8],pitch:i32) -> u64 = "SDL_CreateSurfaceFrom"
+    fn flip(surface:u64,mode:i32) -> bool = "SDL_FlipSurface"
+    fn save_png(surface:u64,path:std.ffi.CStr) -> bool = "SDL_SavePNG"
+    fn drop_surface(surface:u64) = "SDL_DestroySurface"
+    fn copy(@ptr mut to:[u8],from:u64,bytes:u64) -> u64 = "SDL_memcpy"
+    fn crc(seed:u32,@ptr data:[u8],size:u64) -> u32 = "SDL_crc32"
+    fn free(address:std.ffi.CStr) = "SDL_free"
+}
+
+/// What the calls of a player need: `provide { std.Unsafe,host.Live }`.
+pub bundle Desk = { Sdl, GL, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+pub layer Live = { Sdl, GL, std.sys.SystemFs, std.sys.SystemStdio }
+
+pub struct Failure { pub why:str }
+
+priv fn words(p:Option<std.ffi.CStr>) -> str { if p is .Some(c) { c.to_str() ?? "" } else { "" } }
+
+priv fn sdl_error(what:str) -> Failure needs { Sdl } { Failure { why:"$what | ${words(.Some(Sdl.error()))}" } }
+
+/// Where the binary lives, with a trailing separator.
+pub fn base_path() -> str needs { Sdl } { words(Sdl.base()) }
+
+pub struct Window {
+    id:u64 = 0
+    context:u64 = 0
+    shown:bool = false
+    old_gl:bool = false // OpenGL 4.1, the newest on macOS
+    w:i32 = 0           // pixels
+    h:i32 = 0
+}
+
+/// A resizable window, or a hidden one of an exact size for stills and timing.
+priv fn open_window(w:i32,h:i32,shown:bool,vsync:bool) -> Window needs { Sdl } fails { Failure } {
+    open_core(w,h,shown,vsync,false)?
+}
+
+priv fn open_core(w:i32,h:i32,shown:bool,vsync:bool,preview:bool) -> Window needs { Sdl } fails { Failure } {
+    if !Sdl.init(0x20) { fail sdl_error("SDL video") }
+    let old=preview || words(Sdl.env(c"PARALLAX_GL41"))=="1"
+    // Mesh previews render straight to the window, including its depth buffer.
+    if preview && !Sdl.gl_set(6,24) { fail sdl_error("24-bit depth buffer") }
+    // Core profile, forward compatible, double buffered.
+    for a in [(20i32,1i32),(19,2),(5,1),(17,4)] { let _=Sdl.gl_set(a.0,a.1) }
+    loop {
+        let _=Sdl.gl_set(18,if old { 1i32 } else { 3i32 })
+        let id=Sdl.window(c"Parallax",w,h,if shown { 0x22u64 } else { 0x0au64 })
+        let context=if id!=0 { Sdl.gl_context(id) } else { 0u64 }
+        if context!=0 {
+            let _=Sdl.gl_interval(if shown && vsync { 1i32 } else { 0i32 })
+            if shown && !preview { let _=Sdl.least(id,800,450) }
+            return Window { id,context,shown,old_gl:old }
+        }
+        if id!=0 { Sdl.drop_window(id) }
+        if old { fail sdl_error("requires OpenGL 4.1+ core") }
+        old=true
+    }
+}
+
+pub fn Window.close(mut v:Window) needs { Sdl } {
+    if v.context!=0 { let _=Sdl.gl_drop(v.context) }
+    if v.id!=0 { Sdl.drop_window(v.id) }
+    v=Window {}
+    Sdl.quit()
+}
+
+/// Write bottom-up RGBA rows, as OpenGL returns them, to a PNG file.
+priv fn save_frame(path:str,w:i32,h:i32,pixels:[u8]) -> bool needs { Sdl } {
+    let image=Sdl.surface(w,h,RGBA32,pixels,w*4)
+    if image==0 { return false }
+    defer Sdl.drop_surface(image)
+    provide { std.mem.Arena } {
+        let name=std.ffi.CStr.from_str(path) ?? return false
+        Sdl.flip(image,2) && Sdl.save_png(image,name)
+    }
+}

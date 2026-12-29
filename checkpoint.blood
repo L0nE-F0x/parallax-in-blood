@@ -1,0 +1,83 @@
+namespace parallax
+
+// Save objectives and route time, not a dump of objects, geometry or physics.
+// Reload beside Pip on the surveyed trail or at the start during the search.
+priv fn mission_id(r: Rescue) -> str {
+    if r.icebound { "icebound" } else if r.storm { "storm" } else { "beacon" }
+}
+
+priv fn progress(r: Rescue) -> str {
+    let mask=0i32
+    for i in 0u64..3u64 { if r.collected[i] { mask+=1i32<<i.to_i32() } }
+    let relay=if r.relayed { 1i32 } else { 0i32 }
+    let ms=(r.elapsed*1000.0).round().to_i64()
+    let escort=(r.escort*1000.0).round().to_i64()
+    "CAPE 1 ${mission_id(r)} $mask ${r.stage} $relay $ms $escort\n"
+}
+
+priv fn parse_progress(text: str, j: Journey) -> Option<Rescue> {
+    let storm=j.rescue.storm
+    if text.len()>128 { return .None }
+    let fields=text.trim().split(" ")
+    if fields.len()!=8 || fields[0]!="CAPE" || fields[1]!="1" || fields[2]!=mission_id(j.rescue) { return .None }
+    let mask=number(fields[3],0,7) ?? return .None
+    let stage=number(fields[4],0,4) ?? return .None
+    let relayed=(number(fields[5],0,1) ?? return .None)==1
+    let elapsed=(number(fields[6],0,2147483647) ?? return .None).to_f64()/1000.0
+    let escort=(number(fields[7],-1120,120000) ?? return .None).to_f64()/1000.0
+    if (mask==7)!=(stage>0) || (relayed && (!storm || stage<2)) { return .None }
+    let r=Rescue { active: true,storm,icebound: j.rescue.icebound,stage,relayed,elapsed,escort }
+    let duration=if r.icebound { surface.trail_duration(j.path) } else { surface.patrol_duration(leg(r)) }
+    if duration<=0.0 { return .None }
+    if (stage==4 && to_boat(r)) || (stage<2 && escort!=0.0) || escort>elapsed ||
+        escort>duration+0.001 || (stage>=3 && (escort-duration).abs()>0.001) { return .None }
+    if stage>=3 { r.escort=duration; r.arrival=elapsed }
+    for i in 0u64..3u64 {
+        if (mask & (1i32<<i.to_i32()))!=0 { r.collected[i]=true; r.count+=1 }
+    }
+    .Some(r)
+}
+
+priv fn restore_progress(mut j: Journey, text: str) -> bool {
+    let .Some(saved)=parse_progress(text,j) else { return false }
+    let (x,z)=if saved.icebound { surface.trail_position(j.path,saved.escort-2.4) }
+        else { surface.patrol_position(leg(saved),std.num.max(0.0,saved.escort)) }
+    // On a bend a fixed offset can put the player in the sea. Rewind
+    // along Pip's safe corridor instead, except at the starting point.
+    if !saved.icebound || saved.escort<2.4 { z+=2.4 }
+    if saved.stage>0 && surface.height(j.heights,x,z)<0.6 { return false }
+    start_rescue(mut j)
+    j.rescue=saved
+    j.viewer.clock=engine.Clock { ticks: (saved.elapsed*120.0).round().to_u64(),paused: true }
+    if saved.stage==4 {
+        finish_rescue(mut j)
+    } else if saved.stage>0 {
+        j.pilot=surface.start(j.heights)
+        j.pilot.x=x
+        j.pilot.z=z
+        attach_props(mut j)
+        surface.land(mut j.pilot,j.heights)
+        face_target(mut j)
+    }
+    true
+}
+
+priv fn checkpoint_file(mut j: Journey,key: i32,dir: str) -> bool needs { std.sys.Fs } {
+    let path="${dir}${mission_id(j.rescue)}.pxsave"
+    if key=='k' {
+        let data=progress(j.rescue)
+        if parse_progress(data,j) is .None { return false }
+        return write_atomic(path,data)
+    }
+    let info=std.sys.Fs.stat(path) ?? return false
+    if info.len>128 { return false }
+    let data=std.sys.Fs.read_text(path) ?? return false
+    restore_progress(mut j,data)
+}
+
+priv fn checkpoint_key(mut j: Journey,key: i32) needs { Desktop,std.sys.Fs } {
+    let dir=bin_dir() ?? return
+    let ok=checkpoint_file(mut j,key,dir)
+    j.rescue.notice=if !ok { 3 } else if key=='k' { 1 } else { 2 }
+    j.rescue.notice_until=engine.seconds(j.viewer.clock)+2.5
+}

@@ -1,0 +1,258 @@
+namespace play
+
+// Saves are the State bytes in C layout. `visit` is the only description of
+// that order: writing and reading both walk it, so they cannot disagree.
+// browser/play/test_runtime.mjs compares it with the struct in Wasm memory.
+priv struct Tape {
+    bytes:std.bytes.Bytes
+    at:u64 = 0
+    reading:bool = false
+}
+
+priv fn Tape.word(mut t:Tape,mut v:u32) {
+    if t.reading {
+        v=std.bytes.load_u32_le(t.bytes,t.at)
+        t.at+=4
+    } else { t.bytes.push_u32_le(v) }
+}
+
+priv fn Tape.number(mut t:Tape,mut v:i32) {
+    let bits=v.to_u32()
+    t.word(mut bits)
+    v=bits.to_i32()
+}
+
+priv fn Tape.real(mut t:Tape,mut v:f64) {
+    if t.reading {
+        v=std.f64.from_bits(std.bytes.load_u64_le(t.bytes,t.at))
+        t.at+=8
+    } else { t.bytes.push_u64_le(v.to_bits()) }
+}
+
+priv fn Tape.words(mut t:Tape,mut list:[u32]) { for i in 0u64..list.len() { t.word(mut list[i]) } }
+priv fn Tape.numbers(mut t:Tape,mut list:[i32]) { for i in 0u64..list.len() { t.number(mut list[i]) } }
+priv fn Tape.reals(mut t:Tape,mut list:[f64]) { for i in 0u64..list.len() { t.real(mut list[i]) } }
+
+priv fn visit(mut t:Tape,mut s:State) {
+    t.word(mut s.tick)
+    t.word(mut s.status)
+    t.word(mut s.health)
+    t.word(mut s.score)
+    t.word(mut s.collected)
+    t.word(mut s.total)
+    t.word(mut s.phase)
+    t.word(mut s.count)
+    t.word(mut s.event_count)
+    t.word(mut s.seed)
+    t.word(mut s.last_dash)
+    t.word(mut s.last_action)
+    t.real(mut s.cooldown)
+    t.real(mut s.dash)
+    t.real(mut s.invulnerable)
+    for i in 0u64..MAX_OBJECTS {
+        t.real(mut s.objects[i].x)
+        t.real(mut s.objects[i].y)
+        t.real(mut s.objects[i].z)
+        t.real(mut s.objects[i].yaw)
+        t.real(mut s.objects[i].scale)
+        t.word(mut s.objects[i].id)
+        t.word(mut s.objects[i].kind)
+        t.word(mut s.objects[i].flags)
+        t.word(mut s.objects[i].source)
+    }
+    for i in 0u64..MAX_EVENTS {
+        t.real(mut s.events[i].x)
+        t.real(mut s.events[i].y)
+        t.real(mut s.events[i].z)
+        t.word(mut s.events[i].id)
+        t.word(mut s.events[i].code)
+    }
+    t.word(mut s.lives)
+    t.word(mut s.keys)
+    t.word(mut s.defeated)
+    t.word(mut s.enemies)
+    t.word(mut s.time_left)
+    t.word(mut s.streak)
+    t.word(mut s.message)
+    t.word(mut s.message_tick)
+    t.word(mut s.checkpoint)
+    t.word(mut s.animation)
+    t.word(mut s.buttons)
+    t.word(mut s.last_hit_tick)
+    t.word(mut s.goal_open)
+    t.word(mut s.required_left)
+    t.word(mut s.shield)
+    t.word(mut s.haste)
+    t.real(mut s.vel_x)
+    t.real(mut s.vel_y)
+    t.real(mut s.vel_z)
+    t.real(mut s.face_x)
+    t.real(mut s.face_z)
+    t.reals(mut s.home_x)
+    t.reals(mut s.home_y)
+    t.reals(mut s.home_z)
+    t.reals(mut s.step_x)
+    t.reals(mut s.step_y)
+    t.reals(mut s.step_z)
+    t.reals(mut s.half_x)
+    t.reals(mut s.half_z)
+    t.reals(mut s.reach)
+    t.reals(mut s.tall)
+    t.reals(mut s.size)
+    t.reals(mut s.sin_yaw)
+    t.reals(mut s.cos_yaw)
+    t.reals(mut s.phase_of)
+    t.reals(mut s.aim_x)
+    t.reals(mut s.aim_z)
+    t.numbers(mut s.role)
+    t.numbers(mut s.motion)
+    t.numbers(mut s.link)
+    t.numbers(mut s.speed)
+    t.numbers(mut s.range)
+    t.numbers(mut s.angle)
+    t.numbers(mut s.period)
+    t.numbers(mut s.value)
+    t.numbers(mut s.life)
+    t.numbers(mut s.full)
+    t.numbers(mut s.flags)
+    t.words(mut s.live)
+    t.words(mut s.timer)
+    t.words(mut s.times)
+    t.words(mut s.made)
+    t.words(mut s.parent)
+    t.words(mut s.flash)
+    t.words(mut s.struck)
+    t.words(mut s.owner)
+    t.numbers(mut s.settings)
+    t.numbers(mut s.rules)
+    t.words(mut s.seen)
+    t.word(mut s.rule_count)
+    t.word(mut s.base)
+    t.word(mut s.player)
+    t.word(mut s.next_id)
+    t.word(mut s.random)
+    t.word(mut s.grounded)
+    t.word(mut s.support)
+    t.word(mut s.ledge_until)
+    t.word(mut s.jump_until)
+    t.word(mut s.dash_wait)
+    t.word(mut s.dash_until)
+    t.word(mut s.dash_from)
+    t.word(mut s.ready_dash)
+    t.word(mut s.safe_until)
+    t.word(mut s.ready_shot)
+    t.word(mut s.swing_until)
+    t.word(mut s.swing_from)
+    t.word(mut s.magnet_until)
+    t.word(mut s.rapid_until)
+    t.word(mut s.streak_until)
+    t.word(mut s.down_until)
+    t.word(mut s.limit)
+    t.word(mut s.gathered)
+    t.word(mut s.beaten)
+    t.word(mut s.opened)
+    t.word(mut s.pressed)
+    t.word(mut s.entered)
+    t.word(mut s.deaths)
+    t.word(mut s.hurt_total)
+    t.word(mut s.at_goal)
+    t.word(mut s.push_tick)
+    t.number(mut s.flow_x)
+    t.number(mut s.flow_z)
+    t.word(mut s.flow_tick)
+    t.word(mut s.no_ground)
+    t.words(mut s.flow)
+    t.word(mut s.changed)
+    t.word(mut s.phases)
+    t.word(mut s.phase_from)
+    t.number(mut s.music)
+    t.words(mut s.loops)
+    t.word(mut s.by_look)
+    t.words(mut s.inventory)
+    t.words(mut s.reserve)
+}
+
+/// The State bytes. This is the save format on every host.
+pub fn dump(s:State) -> Vec<u8> {
+    let t=Tape { bytes:std.bytes.Bytes.with_capacity(std.mem.size_of<State>()) }
+    let copy=s.clone()
+    visit(mut t,mut copy)
+    std.bytes.Bytes.into_vec(move t.bytes)
+}
+
+/// A 64-bit hash of the State bytes. Equal states have equal digests.
+@overflow(wrap)
+pub fn digest(s:State) -> u64 {
+    let bytes=dump(s)
+    let h=14695981039346656037u64
+    for i in 0u64..bytes.len()/4 {
+        h=(h^std.bytes.load_u32_le(bytes,i*4).to_u64())*1099511628211
+        h=h^(h>>29)
+    }
+    h
+}
+
+/// Restore a dump made with the same payload. s is unchanged on failure.
+pub fn load(mut s:State,data:[u8],payload:[u8]) -> bool { resume(mut s,data,payload,[0u8;128]) }
+
+/// The same for a level that began with `enter` and these carried bytes.
+pub fn resume(mut s:State,data:[u8],payload:[u8],carried:[u8]) -> bool {
+    if data.len()!=std.mem.size_of<State>() { return false }
+    let bytes=std.bytes.Bytes.with_capacity(data.len())
+    bytes.push_bytes(data)
+    let t=Tape { bytes,reading:true }
+    let next=State {}
+    visit(mut t,mut next)
+    let origin=State {}
+    if !enter(mut origin,payload,next.seed,carried) || !sound(next,origin) { return false }
+    s=move next
+    true
+}
+
+priv const SAVE_MAGIC:[u8;8] = b"PXSAVE02"
+pub const SAVE_HEAD:u64 = 40
+pub const OTHER_VERSION:str = "The save was written by another version of the player, and this one cannot use it."
+
+/// The hash covers the payload and the state, so that a save of another game
+/// and a single changed bit are both found.
+priv fn save_hash(state:[u8],payload:[u8]) -> [u8;32] {
+    let b=std.bytes.Bytes.with_capacity(payload.len()+state.len())
+    b.push_bytes(payload)
+    b.push_bytes(state)
+    std.crypto.sha256(b)
+}
+
+/// A save file: PXSAVE02, the SHA-256 of payload and State bytes, then the State bytes.
+pub fn write_save(s:State,payload:[u8]) -> Vec<u8> { seal(dump(s),payload) }
+
+/// The same around any bytes that hold a game.
+pub fn seal(state:[u8],payload:[u8]) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(SAVE_HEAD+state.len())
+    b.push_bytes(SAVE_MAGIC)
+    b.push_bytes(save_hash(state,payload))
+    b.push_bytes(state)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Restore a save file. False when `save_error` has something to say.
+pub fn read_save(mut s:State,file:[u8],payload:[u8]) -> bool {
+    save_error(file,payload).is_empty() && load(mut s,file[SAVE_HEAD..file.len()],payload)
+}
+
+/// Why a save file cannot be used, in a sentence for the player. Empty when it can.
+pub fn save_error(file:[u8],payload:[u8]) -> str {
+    let why=seal_error(file,payload,std.mem.size_of<State>())
+    if !why.is_empty() { return why }
+    let probe=State {}
+    if load(mut probe,file[SAVE_HEAD..file.len()],payload) { "" } else { OTHER_VERSION }
+}
+
+/// Is this file whole, from this game and `size` bytes long inside?
+pub fn seal_error(file:[u8],payload:[u8],size:u64) -> str {
+    let wrong="The save is damaged or belongs to another game."
+    if file.len()<8 { return wrong }
+    if file[0..8]==b"PXSAVE01" { return "The save comes from an earlier test version and cannot be loaded. Start a new game." }
+    if file[0..8]!=SAVE_MAGIC || file.len()!=SAVE_HEAD+size { return wrong }
+    if file[8..SAVE_HEAD]!=save_hash(file[SAVE_HEAD..file.len()],payload) { return wrong }
+    ""
+}

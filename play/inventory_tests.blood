@@ -1,0 +1,152 @@
+namespace play
+
+test "same tick inventory credits, purchases and the order of competing rules" {
+    let d=world_of(0)
+    when(mut d,1,0,0,ADD_A,0,3,0)
+    when(mut d,HAS_A,0,3,6,0,10,0)
+    when(mut d,SPEND_A,0,2,ADD_A+1,0,1,0)
+    when(mut d,SPEND_A,0,2,6,0,100,0)
+    when(mut d,SPEND_A+1,0,1,14,0,7,0)
+    let s=begin(d)
+    let before=s.clone()
+    let _=hold(mut s,1,0,0,0)
+    assert s.score==10 && s.phase==7
+    assert s.inventory==[1u32,0,0,0] && inventory_mask(s)==3
+    assert s.seen[2]==1 && s.seen[3]==0
+    assert rule_use(before,s,2) is .Some && rule_use(before,s,3) is .None
+    let _=hold(mut s,120,0,0,0)
+    assert s.score==10 && s.inventory[0]==1 && s.seen[3]==0
+    // Reordering two simultaneous buyers changes who gets the limited stock.
+    let tmp=d.rules[2]
+    d.rules[2]=d.rules[3]
+    d.rules[3]=tmp
+    let changed=begin(d)
+    let _=hold(mut changed,1,0,0,0)
+    assert changed.score==110 && changed.phase==0 && changed.inventory[0]==1
+}
+
+test "unaffordable trades remain available while standing in the right zone" {
+    let d=world_of(0)
+    let checkout=add(mut d,ZONE,0,0,3,1)
+    let remote=add(mut d,ZONE,10,0,3,1)
+    when(mut d,SPEND_A+3,remote,1,10,0,0,0)
+    when(mut d,SPEND_A+3,checkout,2,6,0,50,0)
+    when(mut d,9,0,2,ADD_A+3,0,3,0)
+    let s=begin(d)
+    let _=hold(mut s,24,0,0,0)
+    assert s.inventory[3]==3 && s.seen[1]==0 && s.status==PLAYING
+    let saved=dump(s)
+    let resumed=State {}
+    assert load(mut resumed,saved,bytes_of(d))
+    let _=hold(mut s,12,0,0,0)
+    let _=hold(mut resumed,12,0,0,0)
+    assert s.score==50 && s.inventory[3]==1 && s.seen[1]==1 && s.seen[0]==0
+    assert first_difference(s,resumed) is .None
+}
+
+test "persistent items use two carry words, preserve old saves and do not duplicate on restart" {
+    let d=stage()
+    for i in 0i32..4 { when(mut d,1,0,0,ADD_A+i,0,9999-i,0) }
+    let (_,kept)=through(d,[0u8;128])
+    assert kept[0]==2 && kept.len()==128
+    let next=stage()
+    when(mut next,SPEND_A+2,0,9997,6,0,50,0)
+    when(mut next,1,0,0,ADD_A,0,300,0)
+    when(mut next,1,0,0,ADD_A+3,0,-9999,0)
+    let bytes=bytes_of(next)
+    let s=State {}
+    assert enter(mut s,bytes,17,kept)
+    assert s.inventory==[9999u32,9998,9997,9996] && inventory_mask(s)==15
+    let tick0=digest(s)
+    let _=hold(mut s,42,0,0,0)
+    assert s.inventory==[9999u32,9998,0,0] && s.score==50
+    let restored=State {}
+    assert resume(mut restored,dump(s),bytes,kept)
+    assert digest(restored)==digest(s)
+    let _=hold(mut restored,50,0,0,0)
+    assert restored.score==50 && restored.inventory==s.inventory
+    assert enter(mut s,bytes,17,kept) && digest(s)==tick0
+    // Legacy entry keeps all counts at zero. Empty bags keep v1 bytes.
+    let (_,legacy)=through(stage(),[0u8;128])
+    assert legacy[0]==1
+    assert enter(mut s,bytes,17,legacy) && s.inventory==[0u32;4]
+    for offset in [121u64,123,125,127] {
+        let bad=kept
+        bad[offset]=255
+        let old=digest(s)
+        assert !enter(mut s,bytes,17,bad) && old==digest(s)
+    }
+}
+
+test "malformed inventory and unexpected changes to inactive slots never replace a live run" {
+    let d=stage()
+    let bytes=bytes_of(d)
+    let s=begin(d)
+    let old=digest(s)
+    let bad=s.clone()
+    bad.inventory[0]=1
+    assert !load(mut s,dump(bad),bytes) && digest(s)==old
+    let .Some(delta)=first_difference(s,bad) else { assert false; return }
+    assert delta.field=="inventory[0]"
+    when(mut d,1,0,0,ADD_A,0,1,0)
+    bad=begin(d)
+    bad.inventory[0]=ITEM_LIMIT+1
+    assert !load(mut s,dump(bad),bytes_of(d)) && digest(s)==old
+    for pair in [(0i32,0i32),(0,10000),(1,1),(2,1),(34,1)] {
+        let wrong=d.clone()
+        when(mut wrong,HAS_A,pair.0,pair.1,6,0,1,0)
+        assert bytes_of(wrong).is_empty()
+    }
+}
+
+test "inventory shortages are ordered, use placement IDs and never buy or repeat" {
+    let d=world_of(0)
+    let away=add(mut d,ZONE,10,0,3,1)
+    let _=add(mut d,ZONE,0,0,3,1)
+    d.items[2].id=71
+    d.components[2][0]=71
+    when(mut d,1,0,0,ADD_A,0,1,0)
+    when(mut d,HAS_A+1,0,5,6,0,10,0)
+    when(mut d,SPEND_A+2,away,4,6,0,10,0)
+    when(mut d,SPEND_A,71,2,6,0,50,0)
+    when(mut d,HAS_A+3,71,9999,6,0,1,0)
+    when(mut d,9,0,1,ADD_A,0,1,0)
+    let s=begin(d)
+    assert inventory_shortage(s) is .None && shortage_word(s)==0
+    let _=hold(mut s,1,0,0,0)
+    let before=digest(s)
+    let first=inventory_shortage(s) ?? { assert false; return }
+    assert first.spends && first.rule==3 && first.slot==0 && first.subject==71 && first.have==1 && first.required==2
+    assert shortage_word(s)==4 && digest(s)==before
+    let resumed=State {}
+    assert load(mut resumed,dump(s),bytes_of(d)) && shortage_word(resumed)==4
+    let _=hold(mut s,11,0,0,0)
+    let _=hold(mut resumed,11,0,0,0)
+    assert s.inventory[0]==2 && s.seen[3]==0 && shortage_word(s)==9999*4+3
+    let _=hold(mut s,1,0,0,0)
+    let _=hold(mut resumed,1,0,0,0)
+    assert s.score==50 && s.seen[3]==1 && s.inventory[0]==0 && digest(s)==digest(resumed)
+    let next=inventory_shortage(s) ?? { assert false; return }
+    assert !next.spends && next.rule==4 && next.slot==3 && next.required==9999 && next.have==0
+    let _=hold(mut s,120,100,0,0)
+    assert shortage_word(s)==0
+}
+
+test "inventory shortages clear on a teleport, hidden shop, death or terminal tick" {
+    for action in [13i32,4,9,10] {
+        let d=world_of(0)
+        let checkout=add(mut d,ZONE,0,0,3,1)
+        let away=add(mut d,ZONE,10,0,3,1)
+        let target=if action==13 { away } else if action==4 { checkout } else { 0i32 }
+        when(mut d,SPEND_A,checkout,2,6,0,50,0)
+        when(mut d,9,0,1,action,target,0,0)
+        let s=begin(d)
+        let _=hold(mut s,11,0,0,0)
+        assert shortage_word(s)==8
+        let down=s.clone()
+        down.down_until=101
+        assert shortage_word(down)==0
+        let _=hold(mut s,1,0,0,0)
+        assert shortage_word(s)==0
+    }
+}

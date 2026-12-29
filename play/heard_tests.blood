@@ -1,0 +1,159 @@
+namespace play
+
+priv fn first_of(events:Vec<Event>,code:u32) -> Option<Event> {
+    for e in events { if e.code==code { return .Some(e) } }
+    .None
+}
+
+test "a rule plays a sound at a placement or everywhere, and ends it" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,7,-3,3,1)
+    when(mut d,1,0,0,PLAY_SOUND,gem,6,0)
+    when(mut d,1,0,0,PLAY_SOUND,0,64,0)
+    when(mut d,9,0,5,STOP_SOUND,0,6,0)
+    let s=begin(d)
+    let events=hold(mut s,1,0,0,0)
+    let .Some(near)=first_of(events,E_SOUND_AT) else { assert false; return }
+    assert near.id==6 && near.x==7.0 && near.z== -3.0
+    let .Some(all)=first_of(events,E_SOUND) else { assert false; return }
+    assert all.id==64 && events.len()==2
+    // A sound that plays once leaves nothing behind.
+    assert sounds(s)==[0i32;17]
+    let later=hold(mut s,60,0,0,0)
+    let .Some(end)=first_of(later,E_SOUND_END) else { assert false; return }
+    assert end.id==6 && later.len()==1
+}
+
+test "a loop runs once, stops by its number or place, and ends with its object" {
+    let d=world_of(0)
+    let one=add(mut d,CRATE,7,0,1,1)
+    let two=add(mut d,CRATE,-7,0,1,1)
+    for (object,number) in [(one,3i32),(two,3),(one,3),(0,4),(0,5)] { when(mut d,1,0,0,LOOP_SOUND,object,number,0) }
+    when(mut d,9,0,10,STOP_SOUND,two,0,0)       // whatever sounds at two
+    when(mut d,9,0,20,4,one,0,0)                // hide one
+    when(mut d,9,0,30,3,one,0,0)                // it comes back, and stays silent
+    when(mut d,9,0,40,STOP_SOUND,0,4,0)
+    when(mut d,9,0,50,LOOP_SOUND,two,9,0)
+    when(mut d,9,0,60,STOP_SOUND,0,0,0)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert sounds(s)[0..9]==[0i32,3,2,3,3,4,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0..9]==[0i32,3,2,0,0,4,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0..9]==[0i32,0,0,0,0,4,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0..9]==[0i32,0,0,0,0,4,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0..9]==[0i32,0,0,0,0,0,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0..9]==[0i32,9,3,0,0,0,0,5,0]
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)==[0i32;17]
+}
+
+test "stopping everything at one place ends no effect elsewhere, and many sounds leave room for the end" {
+    let d=world_of(4)
+    let gem=add(mut d,PICKUP,0,0,3,1)
+    when(mut d,1,0,0,STOP_SOUND,gem,0,0)
+    when(mut d,1,0,0,STOP_SOUND,gem,5,0)
+    when(mut d,1,0,0,STOP_SOUND,0,0,0)
+    for _ in 0i32..40 { when(mut d,1,0,0,PLAY_SOUND,0,1,0) }
+    when(mut d,1,0,0,6,0,1,0)
+    let s=begin(d)
+    assert step(mut s,0,0,0)
+    let ends:Vec<u32> = []
+    for i in 0u64..s.event_count.to_u64() { if s.events[i].code==E_SOUND_END { ends.push(s.events[i].id) } }
+    assert ends==[5u32,0] && s.event_count<32 && s.event_count>=28
+}
+
+test "a loop at a hidden thing and a number that is no sound change nothing" {
+    let d=world_of(0)
+    let one=add(mut d,CRATE,7,0,1,1)
+    when(mut d,1,0,0,SET_MUSIC,0,3,0)
+    when(mut d,1,0,0,4,one,0,0)
+    when(mut d,9,0,5,LOOP_SOUND,one,2,0)
+    let s=begin(d)
+    let _=hold(mut s,90,0,0,0)
+    s.event_count=0
+    // encode refuses these numbers. A payload from elsewhere may have them.
+    for n in [65i32,-2,2000000000] {
+        set_music(mut s,n)
+        start_loop(mut s,n,.None)
+        start_sound(mut s,n,.None)
+        stop_sound(mut s,n,.None)
+    }
+    start_loop(mut s,0,.None)
+    assert sounds(s)[0..3]==[3i32,0,0] && s.event_count==0
+}
+
+test "music changes, falls silent and goes back to the scene, and saves keep it" {
+    let d=world_of(0)
+    let one=add(mut d,CRATE,7,0,1,1)
+    d.settings[42]=12
+    when(mut d,1,0,0,SET_MUSIC,0,64,0)
+    when(mut d,1,0,0,LOOP_SOUND,one,2,0)
+    when(mut d,9,0,10,SET_MUSIC,0,-1,0)
+    when(mut d,9,0,20,SET_MUSIC,0,0,0)
+    let s=begin(d)
+    assert sounds(s)[0]==0               // the host reads the setting from the payload
+    let _=hold(mut s,60,0,0,0)
+    assert sounds(s)[0]==64
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    let again=State {}
+    assert load(mut again,dump(s),bytes) && sounds(again)==sounds(s) && digest(again)==digest(s)
+    let _=hold(mut s,60,0,0,0)
+    let _=hold(mut again,60,0,0,0)
+    assert sounds(s)[0]== -1 && digest(again)==digest(s)
+    assert load(mut again,dump(s),bytes) && sounds(again)[0]== -1
+    let _=hold(mut s,120,0,0,0)
+    assert sounds(s)[0]==0
+    // Words that no game writes.
+    for n in 0i32..8 {
+        let bad=s.clone()
+        match n {
+            0 => { bad.music=65 }
+            1 => { bad.music= -2 }
+            2 => { bad.loops[1]=65 }                        // no such sound
+            3 => { bad.loops[1]=256 }                       // a place without a sound
+            4 => { bad.loops[1]=1+(bad.base+1)*256 }        // behind the placements
+            5 => { bad.loops[3]=bad.loops[0] }              // twice
+            6 => { bad.events[0].code=20 }                  // a cue of the hosts
+            _ => { bad.events[0].code=E_SOUND; bad.events[0].id=65 }
+        }
+        assert !load(mut again,dump(bad),bytes)
+    }
+}
+
+test "a game without these rules keeps its bytes" {
+    let d=world_of(0)
+    when(mut d,1,0,0,6,0,5,0)
+    let s=begin(d)
+    let _=hold(mut s,200,3,1,0)
+    let bytes=dump(s)
+    for i in bytes.len()-120..bytes.len() { assert bytes[i]==0 }
+}
+
+test "check names a wrong number, a wrong object and too many loops" {
+    let d=sound_world(0)
+    when(mut d,2,0,0,9,0,0,0)
+    let gem=add(mut d,PICKUP,4,4,3,1)
+    for (action,object,value,want) in [(PLAY_SOUND,0i32,1i32,"|"),(PLAY_SOUND,gem,64,"|"),(PLAY_SOUND,0,0,"range|"),(PLAY_SOUND,0,65,"range|"),
+        (PLAY_SOUND,99,1,"rule_target|"),(LOOP_SOUND,0,0,"range|"),(LOOP_SOUND,gem,1,"|"),(STOP_SOUND,0,0,"|"),(STOP_SOUND,0,-1,"range|"),
+        (STOP_SOUND,99,0,"rule_target|"),(SET_MUSIC,0,-1,"|"),(SET_MUSIC,0,0,"|"),(SET_MUSIC,0,-2,"range|"),(SET_MUSIC,0,65,"range|")] {
+        d.rules.truncate(1)
+        when(mut d,1,0,0,action,object,value,0)
+        judged("${ACTIONS[action.to_u64()]} $value at $object",d,want)
+    }
+    d.rules.truncate(1)
+    for n in 1i32..9 { when(mut d,1,0,0,LOOP_SOUND,0,n,0) }
+    when(mut d,1,0,0,LOOP_SOUND,0,8,0)
+    judged("eight loops, one of them twice",d,"|")
+    when(mut d,1,0,0,LOOP_SOUND,gem,8,0)
+    judged("the same sound at another place is another loop",d,"loops|")
+    d.rules.truncate(1)
+    let ghost=add(mut d,ENEMY,9,9,1,2)
+    put(mut d,ghost,11,TEMPLATE)
+    when(mut d,1,0,0,LOOP_SOUND,ghost,1,0)
+    std.r#test.assert_eq("a template",verdict(d).contains("no_effect"),true)
+}

@@ -1,0 +1,184 @@
+namespace parallax
+
+test "beacon rescue is winnable on the actual island by walking, pausing and using Enter" {
+    provide { std.tasks.PoolTasks } {
+        let j=start_journey(Options { scene: COAST, game: true, traffic: 0 },surface.map(42))
+        j.editor.half_x=[0.377,0.22,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+        j.editor.half_z=[0.305,0.25,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+        start_rescue(mut j)
+        assert surface.grounded(j.pilot) && j.rescue.count==0
+        assert command(mut j,13) && j.rescue.stage==0
+        assert command(mut j,' ')
+        update(mut j,200000000,Vec.filled(8,1.0f32))
+        assert j.rescue.elapsed==0.0 && j.pilot.x== -166.0
+        assert command(mut j,' ')
+        let cues=[0i32;4]
+        for i in 0u64..GAME_FRAMES {
+            assert rescue_demo(mut j,i)
+            if j.rescue.cue!=0 { cues[j.rescue.cue.to_u64()]+=1; j.rescue.cue=0 }
+        }
+        assert j.rescue.stage==4 && j.rescue.count==3 && j.rescue.elapsed<48.0
+        assert cues[1]==3 && cues[2]==1 && cues[3]==1
+        assert command(mut j,13) && j.rescue.stage==0 && j.rescue.count==0 && j.rescue.elapsed==0.0
+        assert !command(mut j,27)
+    }
+}
+
+test "Pip waits for a lagging player and won't turn the light on remotely" {
+    let j=start_journey(Options { scene: COAST, game: true, traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,4.0f32))
+    start_rescue(mut j)
+    j.rescue.stage=2
+    advance_rescue(mut j,0.12)
+    assert j.rescue.waiting && j.rescue.escort==0.0
+    j.pilot.x= -182.0
+    j.pilot.z=1247.0
+    advance_rescue(mut j,0.12)
+    assert !j.rescue.waiting && j.rescue.escort>0.0
+    j.rescue.stage=3
+    j.rescue.escort=surface.patrol_duration(route_home())
+    assert command(mut j,13) && j.rescue.stage==3
+}
+
+test "two different assets survive a save and undo, old single-model layouts stay readable" {
+    let j=start_journey(Options { scene: COAST, edit: true, traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,4.0f32))
+    assert command(mut j,'n') && command(mut j,'t')
+    let text=encode_layout(j.editor.scene,j.settings)
+    let scene=Layout {}
+    assert decode_layout(text,mut scene,mut j.settings) && model_mask(scene)==2
+    assert scene.items[0].slot==0 && scene.items[1].slot==1
+    assert !decode_layout("PARALLAX 2\n0 5 4\n-218 1202 30 0 2",mut scene,mut j.settings)
+    assert model_mask(scene)==2
+    assert command(mut j,'z') && model_mask(j.editor.scene)==0
+    assert command(mut j,'z') && j.editor.scene.count==1
+    assert encode_layout(j.editor.scene,j.settings)=="PARALLAX 1\n0 3 8\n-218 1202 30 0\n"
+}
+
+test "quality profiles, pacing limits and mission options reject conflicting values" {
+    assert options(["--quality","low","--fps","30","--game"]) is .Some
+    assert options(["--quality","balanced","--second","tower.glb"]) is .Some
+    assert options(["--game","--edit"]) is .None
+    assert options(["--game","--scene","harbor"]) is .None
+    assert options(["--quality","max"]) is .None
+    assert options(["--fps","25"]) is .None
+}
+
+test "a clicked dry landing pin sets the actual destination and water stays blocked" {
+    provide { std.tasks.PoolTasks } {
+        let j=start_journey(Options { scene: NERIS, chart: true, traffic: 0 },surface.map(42))
+        assert j.landing.open && j.landing.state==1
+        pinpoint(mut j,0.5,0.5+1235.0/4096.0)
+        assert j.landing.state==3 && command(mut j,13) && j.view==NERIS
+        pinpoint(mut j,0.5-183.0/4096.0,0.5+1247.0/4096.0)
+        assert j.landing.state==2 && command(mut j,13) && !j.landing.open
+        advance_passage(mut j,DURATION)
+        assert j.view==COAST && j.pilot.x== -183.0 && j.pilot.z==1247.0
+        assert (j.pilot.y-surface.height(j.heights,j.pilot.x,j.pilot.z)-60.0).abs()<0.001
+        assert command(mut j,'u') && light_frame(j).len()==4
+        assert command(mut j,'u') && light_frame(j).len()==0
+        assert command(mut j,'p')
+        advance_passage(mut j,DURATION)
+        assert j.view==NERIS && command(mut j,'l') && j.landing.open
+        assert command(mut j,27) && !j.landing.open && j.view==NERIS
+    }
+}
+
+test "effects-only mode drops the continuous layer and preserves pickup cues" {
+    let j=start_journey(Options { scene: COAST, effects_only: true, traffic: 0 },[])
+    let s=Sound {}
+    let quiet=listen(mut s,j,true)
+    assert quiet.motor==0.0 && quiet.surf==0.0 && quiet.wind==0.0
+    cue(mut s,1)
+    assert s.active>0
+    assert command(mut j,'9')
+    let ambient=listen(mut s,j,true)
+    assert ambient.motor>0.0 && ambient.wind>0.0
+}
+
+test "Storm Signal uses two dry legs, one distress call and both save slots stay separate" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let .Some(o)=options(["--storm","--quality","low"]) else { assert false; return }
+        assert o.game && o.storm && o.scene==COAST
+        assert options(["--storm","--edit"]) is .None
+        assert options(["--storm","--model","lookout.glb"]) is .None
+        let j=start_journey(o,surface.map(42))
+        j.editor.half_x=[0.377,1.9,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+        j.editor.half_z=[0.305,1.6,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0]
+        j.rescue.storm=true
+        start_rescue(mut j)
+        let prefix="bin/slot-${std.perf.now_ns()}-"
+        defer {
+            let _=try std.sys.Fs.remove_tree("${prefix}storm.pxsave")
+            let _=try std.sys.Fs.remove_tree("${prefix}beacon.pxsave")
+        }
+        let calls=0i32
+        let restored=false
+        let last_x=j.pilot.x
+        let last_z=j.pilot.z
+        for i in 0u64..mission_frames(j.rescue) {
+            assert rescue_demo(mut j,i)
+            if j.rescue.cue==4 { calls+=1 }
+            j.rescue.cue=0
+            let (x,z)=robot_position(j)
+            assert surface.height(j.heights,x,z)>0.6
+            if i>0 { assert (last_x-x).abs()<0.08 && (last_z-z).abs()<0.08 }
+            last_x=x
+            last_z=z
+            if j.rescue.relayed && j.rescue.escort>2.0 && !restored {
+                assert checkpoint_file(mut j,'k',prefix)
+                let before=progress(j.rescue)
+                assert command(mut j,'r') && j.rescue.storm && !j.rescue.relayed
+                assert checkpoint_file(mut j,'l',prefix) && j.viewer.clock.paused
+                assert progress(j.rescue)==before
+                assert command(mut j,' ')
+                restored=true
+            }
+        }
+        assert restored && calls==1 && j.rescue.stage==4 && j.rescue.count==3
+        assert light_frame(j).len()==4
+        assert command(mut j,13) && !j.rescue.relayed && j.rescue.storm
+        j.rescue.storm=false
+        start_rescue(mut j)
+        assert !checkpoint_file(mut j,'l',prefix)
+        assert checkpoint_file(mut j,'k',prefix)
+        assert checkpoint_file(mut j,'l',prefix) && !j.rescue.storm
+    }
+}
+
+test "bad checkpoints cannot change the active mission and partial pickups stay collected" {
+    let j=start_journey(Options { scene: COAST, game: true,traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,4.0f32))
+    start_rescue(mut j)
+    j.rescue.collected[1]=true
+    j.rescue.count=1
+    let data=progress(j.rescue)
+    for bad in ["", "CAPE 2 beacon 0 0 0 0 0","CAPE 1 storm 0 0 0 0 0","CAPE 1 beacon 7 0 0 0 0",
+                "CAPE 1 beacon 0 3 0 100 100","CAPE 1 beacon 7 2 1 4000 4000","CAPE 1 beacon 7 2 0 50000 44000"] {
+        assert !restore_progress(mut j,bad)
+        assert progress(j.rescue)==data && !j.viewer.clock.paused
+    }
+    assert command(mut j,'r') && j.rescue.count==0
+    assert restore_progress(mut j,data) && j.rescue.collected[1] && j.rescue.count==1 && j.viewer.clock.paused
+}
+
+
+test "live autopilot follows the 30 Hz mission on an irregular display clock and yields to input" {
+    assert options(["--storm","--autoplay"]) is .Some
+    assert options(["--game","--autoplay","--frames","120"]) is .Some
+    assert options(["--autoplay"]) is .None
+    assert options(["--autoplay","--storm","--tour"]) is .None
+    let j=start_journey(Options { scene: COAST,game: true,traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,3.0f32))
+    start_rescue(mut j)
+    let auto=AutoPlay { active: true }
+    let motion=Vec.filled(10,0.0f32)
+    for n in 0u64..100u64 {
+        assert drive(mut auto,mut j,16000000,motion)
+        assert drive(mut auto,mut j,24000000,motion)
+    }
+    assert auto.frame==120 && auto.pending==0
+    assert command(mut j,' ') && drive(mut auto,mut j,16000000,motion)
+    assert auto.frame==120 && auto.pending==0
+    assert command(mut j,' ')
+    motion[3]=1.0
+    assert drive(mut auto,mut j,100000000,motion)
+    assert !auto.active && auto.frame==120
+}
+

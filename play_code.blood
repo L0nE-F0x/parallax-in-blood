@@ -1,0 +1,259 @@
+namespace parallax
+
+// A project's own code never runs inside Studio or an exported player. It has a
+// process of its own, `play serve` of playtest/serve.blood, which gets the
+// buttons and answers with the State after the tick. A mistake in the code, an
+// endless loop or too much memory ends that process, and this one says why.
+//
+// PlayHost stays plain data: it takes a finished State from `given`, where it
+// would otherwise ask play.start or play.step.
+priv const CODE_WAIT:u64 = 5000000000            // ns for one answer
+priv const CODE_WORDS:u64 = 16384                // of a crash
+priv const CODE_FILES:u64 = 64                   // as in tools/game_code.py
+priv const CODE_BYTES:u64 = 1048576
+priv const CODE_PROGRAM:u64 = 67108864
+pub const CODE_LEVELS:str = "Own code works in a game with one level so far. Take out the other levels, or the folder game."
+
+pub const CODE_WORLD:str = "Own code does not work in a game inside a large world so far. Take out the folder game, or the large world."
+
+/// Holds the process. Whoever makes one closes it: `defer Code.close(move code)`.
+pub struct Code {
+    priv child:Vec<std.sys.IoChild>
+    pub problem:str = ""                         // why the game stopped, for a person
+}
+
+pub fn Code.new() -> Code { Code { child:Vec.new_linear() } }
+pub fn Code.close(move c:Code) needs { std.sys.Process } {
+    let Code { child,problem:_ }=move c
+    Vec.drain_with(move child) { move x => x.abort() }
+}
+
+priv fn code_start(mut c:Code,program:str) -> bool needs { std.sys.Process } {
+    code_end(mut c)
+    let cmd=std.sys.command(program)
+    cmd.args=["serve"]
+    cmd.env=.Some([])
+    let how=std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.Capture,own_group:false,reset_sigpipe:true }
+    let one=try { std.sys.spawn_io(cmd,how)? } catch { std.sys.IoError { .. } => { c.problem="The program with the project's own code does not start."; return false } }
+    c.child.push_linear(move one)
+    c.problem=""
+    true
+}
+
+/// Is there nobody who could judge a save of this game?
+pub fn code_gone(h:PlayHost,c:Code) -> bool { h.own && c.child.is_empty() }
+
+priv fn code_end(mut c:Code) needs { std.sys.Process } {
+    loop { let x=c.child.pop_linear() ?? return; x.abort() }
+}
+
+/// The answer to one question of play/wire.blood. .None ends the process, and
+/// `c.problem` says why. Only a file that does not fit leaves it running.
+priv fn code_ask(mut c:Code,what:u32,a:u32,b:u32,k:u32,more:[u8]) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if c.child.is_empty() {
+        if c.problem.is_empty() { c.problem="The program with the project's own code is gone." }
+        return .None
+    }
+    let q=std.bytes.Bytes.with_capacity(16+more.len())
+    for n in [what,a,if more.is_empty() { b } else { more.len().to_u32() },k] { q.push_u32_le(n) }
+    q.push_bytes(more)
+    let got=std.bytes.Bytes.with_capacity(std.mem.size_of<play.State>()+24)
+    let late=false
+    let need=16u64
+    let end=std.perf.now_ns()+CODE_WAIT
+    let whole=try {
+        c.child[0].write_all(q.view_of())?
+        while got.len()<need {
+            let now=std.perf.now_ns()
+            if now>=end { late=true; break }
+            if c.child[0].read_stdout_within(mut got,end-now)?==0 { break }
+            if need==16 && got.len()>=16 {
+                let head=got.view_of()
+                let size=std.bytes.load_u32_le(head,8)
+                if std.bytes.load_u32_le(head,0)!=play.WIRE || size>play.WIRE_MOST || std.bytes.load_u32_le(head,12).to_u64()!=std.mem.size_of<play.State>() {
+                    code_end(mut c)
+                    c.problem="The project's own code was built with another version of Parallax. Build it again."
+                    return .None
+                }
+                need=16+size.to_u64()
+            }
+        }
+        got.len()==need
+    } catch { std.sys.IoError { kind,.. } => { late=kind is .TimedOut; false } }
+    if !whole {
+        code_stopped(mut c,late)
+        return .None
+    }
+    let body=got.view_of()[16..need].to_vec()
+    if std.bytes.load_u32_le(got.view_of(),4)==1 { return .Some(move body) }
+    if what==play.ASK_LOAD { return .None }
+    c.problem=std.text.from_utf8(body) ?? "The project's own code stopped the game."
+    code_end(mut c)
+    .None
+}
+
+/// Collect the last words of the process.
+priv fn code_stopped(mut c:Code,late:bool) needs { std.sys.Process } {
+    let x=c.child.pop_linear() ?? return
+    if late {
+        x.abort()
+        c.problem="A tick of the project's own code took too long."
+        return
+    }
+    let words=std.bytes.Bytes.new()
+    while words.len()<CODE_WORDS {
+        let n=try { x.read_stderr_within(mut words,500000000)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n==0 { break }
+    }
+    let killed=try { x.wait()? is .Signal } catch { std.sys.IoError { .. } => false }
+    c.problem=code_reason(words.to_str() ?? "",killed)
+}
+
+/// What a program said when the project's code stopped it, in a sentence.
+/// tools/game_code.py says the same and more to an agent.
+pub fn code_reason(words:str,killed:bool) -> str {
+    let place=""
+    let at=words.find("game/") ?? words.len()
+    let end=words.find_from(".blood:",at) ?? words.len()
+    if end<words.len() && end-at<80 {
+        let to=end+7
+        while to<words.len() && words.byte(to)>=48 && words.byte(to)<=57 { to+=1 }
+        if to>end+7 { place=words[at..to] }
+    }
+    let what=if words.contains("budget") { "A tick took too long: a loop without end, or more work than TICK_LIMIT allows." }
+        else if words.contains("stack overflow") { "The code calls itself without end, or too deeply." }
+        else if words.contains("bounds_check") || words.contains("out of bounds for") { "The code asked for a part of a list or text that is not there." }
+        else if words.contains("division_by_zero") { "A whole number was divided by zero." }
+        else if words.contains("integer_overflow") { "A whole number got too large or too small for its type." }
+        else if words.contains("arena_out_of_memory") || killed { "The game asked for more memory than there is for it." }
+        else { "The game stopped without a reason." }
+    if place.is_empty() { what } else { "$place: $what" }
+}
+
+// ---- The player with own code --------------------------------------------------
+
+/// Put the answer where the next host_restart, host_tick or host_load takes it.
+priv fn code_give(mut h:PlayHost,answer:Option<Vec<u8>>) -> bool {
+    let body=answer ?? return false
+    let n=std.mem.size_of<play.State>()
+    let s=play.State {}
+    if body.len()!=n+8 || !play.take_dump(mut s,body.slice(0,n)) { return false }
+    h.run=std.bytes.load_u64_le(body,n)
+    h.given=[move s]
+    true
+}
+
+/// From now on this program has the rules of the game. "" or why not.
+pub fn code_join(mut h:PlayHost,mut c:Code,program:str) -> str needs { std.sys.Process } {
+    if has_levels(h) { return CODE_LEVELS }
+    if !h.world.is_empty() { return CODE_WORLD }
+    if !code_start(mut c,program) { return c.problem.clone() }
+    h.own=true
+    if own_restart(mut h,mut c,1) { "" } else if c.problem.is_empty() { "The game could not start." } else { c.problem.clone() }
+}
+
+/// host_restart for every game.
+pub fn own_restart(mut h:PlayHost,mut c:Code,seed:u32) -> bool needs { std.sys.Process } {
+    if h.own && !code_give(mut h,code_ask(mut c,play.ASK_START,seed,0,0,h.payload)) { return false }
+    host_restart(mut h,seed)
+}
+
+/// host_tick for every game.
+pub fn own_tick(mut h:PlayHost,mut c:Code,x:i32,z:i32,buttons:u32) -> bool needs { std.sys.Process } {
+    if h.own && h.menu==MENU_NONE && h.state.status==play.PLAYING &&
+       !code_give(mut h,code_ask(mut c,play.ASK_TICK,x.to_u32(),z.to_u32(),buttons,[])) { return false }
+    host_tick(mut h,x,z,buttons)
+}
+
+/// host_save for every game.
+pub fn own_save(h:PlayHost,mut c:Code) -> Option<Vec<u8>> needs { std.sys.Process } {
+    if h.own { code_ask(mut c,play.ASK_SAVE,0,0,0,[]) } else { .Some(host_save(h)) }
+}
+
+/// host_load for every game.
+pub fn own_load(mut h:PlayHost,mut c:Code,data:[u8]) -> bool needs { std.sys.Process } {
+    if h.own && !code_give(mut h,code_ask(mut c,play.ASK_LOAD,0,0,0,data)) { return false }
+    host_load(mut h,data)
+}
+
+/// host_probe for every game.
+pub fn own_probe(mut h:PlayHost,mut c:Code,data:[u8]) -> Option<(play.State,play.Place)> needs { std.sys.Process } {
+    if h.own && !code_give(mut h,code_ask(mut c,play.ASK_LOAD,1,0,0,data)) { return .None }
+    let found=host_probe(h,data)
+    h.given=[]
+    found
+}
+
+// ---- Which program ---------------------------------------------------------------
+
+/// The names of the project's Blood files, sorted. Empty without own code.
+priv fn code_files(root:str) -> Vec<str> needs { std.sys.Fs } {
+    let out:Vec<str> = []
+    if root.is_empty() { return out }
+    let folder=std.path.join(root,"game")
+    let info=std.sys.Fs.lstat(folder) ?? return out
+    if !(info.kind is .Dir) { return out }
+    for e in std.sys.Fs.list(folder) ?? return out { if e.name.ends_with(".blood") { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// The same hash as code_hash in tools/game_code.py: every byte of the code.
+priv fn code_hash(root:str,names:Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if names.len()>CODE_FILES { return .None }
+    let all=std.bytes.Bytes.new()
+    let total=0u64
+    for name in names {
+        let data=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(root,"game"),name),CODE_BYTES) ?? return .None
+        total+=data.len()
+        if total>CODE_BYTES { return .None }
+        all.push_bytes(std.bytes.of_str(name))
+        all.push_byte(0)
+        all.push_bytes(std.bytes.of_str("${data.len()}"))
+        all.push_byte(0)
+        all.push_bytes(data.view_of())
+    }
+    .Some(std.enc.hex_32(std.crypto.sha256(all.view_of())))
+}
+
+priv const NOT_BUILT:str = "This game has its own code, and it was not built on this computer yet or has changed since. Ask your agent to build it (project_code), or run tools/game_code.py build with the project's folder. Only build code from people you trust."
+
+/// The program with this project's code, "" for a game without. A program that
+/// lies beside a project is never used: `build` writes the hash of the code and
+/// of the program it made into this user's own data folder.
+priv fn code_program(root:str,mut program:str) -> str needs { Desktop,std.sys.Fs } {
+    program=""
+    let names=code_files(root)
+    if names.is_empty() { return "" }
+    let hash=code_hash(root,names) ?? return "The files in the folder game cannot be used. project_code says why."
+    let folder=play_folder() ?? return NOT_BUILT
+    let note=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(std.path.join(folder,"code"),hash),8192) ?? return NOT_BUILT
+    let lines=(note.to_str() ?? return NOT_BUILT).lines()
+    if lines.len()!=2 { return NOT_BUILT }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(lines[1],CODE_PROGRAM) ?? return NOT_BUILT
+    if std.enc.hex_32(std.crypto.sha256(bytes.view_of()))!=lines[0] { return NOT_BUILT }
+    program=lines[1].clone()
+    ""
+}
+
+/// Let the project's own code take part in an opened game, if there is any. An
+/// exported game brings its program along. "" or why it cannot be played.
+priv fn code_open(mut h:PlayHost,mut c:Code,root:str) -> str needs { Desktop,std.sys.Fs,std.sys.Process } {
+    let program=""
+    if packaged() {
+        let path="${bin_dir() ?? ""}code${if std.os.target() is .Windows { ".exe" } else { "" }}"
+        if std.sys.Fs.exists(path) ?? false { program=path }
+    } else {
+        let why=code_program(root,mut program)
+        if !why.is_empty() { return why }
+    }
+    if program.is_empty() { code_end(mut c); return if h.own { NOT_BUILT } else { "" } }
+    code_join(mut h,mut c,program)
+}
+
+/// A packaged executable uses only its own adjacent files.
+priv fn packaged() -> bool needs { Desktop,std.sys.Fs } {
+    let bin=bin_dir() ?? return false
+    let marker=std.sys.Fs.read_regular_bounded_nofollow("${bin}player.px",32) ?? return false
+    (marker.to_str() ?? "")=="PARALLAX PLAYER 1\n"
+}

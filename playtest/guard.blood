@@ -1,0 +1,14 @@
+namespace playtest
+
+// A project's own code can fail: a bad index, an endless loop, endless
+// recursion, too much memory. That ends this process and never the one that
+// asked, and tools/game_code.py turns the last words on stderr into a sentence.
+@derive(Copy) @repr(C) priv struct Limit { now:u64, most:u64 }
+priv extern service Guard { fn setrlimit(which:i32,limit:Limit) -> i32 = "setrlimit" }
+priv const MEMORY:i32 = 9                   // RLIMIT_AS, on Linux
+priv const MEMORY_MOST:u64 = 1073741824
+
+/// Only for a game with own code, and only where the number above is right.
+priv fn limit_memory() needs { Guard } {
+    if gamerun.OWN_CODE && std.os.target() is .Linux { let _=Guard.setrlimit(MEMORY,Limit { now:MEMORY_MOST,most:MEMORY_MOST }) }
+}

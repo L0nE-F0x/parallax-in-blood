@@ -1,0 +1,113 @@
+namespace play
+
+/// Numeric values are supplied as exact JSON number text, including the
+/// sign of a zero. id identifies an object when the field belongs to one.
+pub struct Difference {
+    pub field:str
+    pub left:str
+    pub right:str
+    pub offset:u64
+    pub id:u32
+    pub other_id:u32
+}
+
+// Decode just one differing scalar in the canonical visit order of save.blood.
+// Keep names here instead of adding metadata or callbacks to normal saves.
+priv const UNSIGNED_WORD:u32 = 0
+priv const SIGNED_WORD:u32 = 1
+priv const REAL_WORD:u32 = 2
+
+priv struct FieldWalk {
+    want:u64
+    at:u64 = 0
+    kind:u32 = 0
+    field:str = ""
+    object:u64 = MAX_OBJECTS
+}
+
+priv fn FieldWalk.group(mut m:FieldWalk,names:[str],kind:u32,length:u64,per_object:bool) {
+    if !m.field.is_empty() { return }
+    let size=if kind==REAL_WORD { 8u64 } else { 4u64 }
+    let total=names.len()*length*size
+    if m.want>=m.at+total { m.at+=total; return }
+    let index=(m.want-m.at)/size
+    m.at+=index*size
+    m.kind=kind
+    m.field=names[index/length].clone()
+    if length>1 { m.field.push("[${index%length}]") }
+    if per_object { m.object=index%length }
+}
+
+priv fn FieldWalk.rows(mut m:FieldWalk,table:str,rows:u64,reals:[str],words:[str]) {
+    if !m.field.is_empty() { return }
+    let width=reals.len()*8+words.len()*4
+    let row=(m.want-m.at)/width
+    if row>=rows { m.at+=width*rows; return }
+    m.at+=width*row
+    m.group(reals,REAL_WORD,1,false)
+    m.group(words,UNSIGNED_WORD,1,false)
+    if table=="objects" { m.object=row }
+    m.field="$table[$row].${m.field}"
+}
+
+priv fn state_field(offset:u64) -> FieldWalk {
+    let m=FieldWalk { want:offset }
+    m.group(["tick","status","health","score","collected","total","phase","count","event_count","seed","last_dash","last_action"],UNSIGNED_WORD,1,false)
+    m.group(["cooldown","dash","invulnerable"],REAL_WORD,1,false)
+    m.rows("objects",MAX_OBJECTS,["x","y","z","yaw","scale"],["id","kind","flags","source"])
+    m.rows("events",MAX_EVENTS,["x","y","z"],["id","code"])
+    m.group(["lives","keys","defeated","enemies","time_left","streak","message","message_tick","checkpoint","animation","buttons",
+             "last_hit_tick","goal_open","required_left","shield","haste"],UNSIGNED_WORD,1,false)
+    m.group(["vel_x","vel_y","vel_z","face_x","face_z"],REAL_WORD,1,false)
+    m.group(["home_x","home_y","home_z","step_x","step_y","step_z","half_x","half_z","reach","tall","size","sin_yaw",
+             "cos_yaw","phase_of","aim_x","aim_z"],REAL_WORD,MAX_OBJECTS,true)
+    m.group(["role","motion","link","speed","range","angle","period","value","life","full","flags"],SIGNED_WORD,MAX_OBJECTS,true)
+    m.group(["live","timer","times","made","parent","flash","struck","owner"],UNSIGNED_WORD,MAX_OBJECTS,true)
+    m.group(["settings"],SIGNED_WORD,26,false)
+    m.group(["rules"],SIGNED_WORD,MAX_RULES*RULE_COLUMNS,false)
+    m.group(["seen"],UNSIGNED_WORD,MAX_RULES,false)
+    m.group(["rule_count","base","player","next_id","random","grounded","support","ledge_until","jump_until","dash_wait","dash_until",
+             "dash_from","ready_dash","safe_until","ready_shot","swing_until","swing_from","magnet_until","rapid_until","streak_until",
+             "down_until","limit","gathered","beaten","opened","pressed","entered","deaths","hurt_total","at_goal","push_tick"],UNSIGNED_WORD,1,false)
+    m.group(["flow_x","flow_z"],SIGNED_WORD,1,false)
+    m.group(["flow_tick","no_ground"],UNSIGNED_WORD,1,false)
+    m.group(["flow"],UNSIGNED_WORD,FLOW_WORDS,false)
+    m.group(["changed","phases","phase_from"],UNSIGNED_WORD,1,false)
+    m.group(["music"],SIGNED_WORD,1,false)
+    m.group(["loops"],UNSIGNED_WORD,MOST_LOOPS,false)
+    m.group(["by_look"],UNSIGNED_WORD,1,false)
+    m.group(["inventory"],UNSIGNED_WORD,4,false)
+    m.group(["reserve"],UNSIGNED_WORD,16,false)
+    if m.field=="reserve[0]" { m.field="footstep_um" }
+    if m.field=="reserve[1]" { m.field="footstep_parity" }
+    move m
+}
+
+priv fn scalar_text(m:FieldWalk,bytes:[u8]) -> str {
+    if m.kind==REAL_WORD {
+        let bits=std.bytes.load_u64_le(bytes,m.at)
+        if bits==0x8000000000000000 { return "-0.0" }
+        return "${std.f64.from_bits(bits)}"
+    }
+    let bits=std.bytes.load_u32_le(bytes,m.at)
+    if m.kind==SIGNED_WORD { "${bits.to_i32()}" } else { "$bits" }
+}
+
+/// The first differing field, including internal counters that can change
+/// later gameplay. Comparing bytes rather than just the digest distinguishes
+/// every saved bit. Only an explicit comparison pays the serialisation cost.
+pub fn first_difference(a:State,b:State) -> Option<Difference> {
+    let l=dump(a)
+    let r=dump(b)
+    for i in 0u64..l.len() {
+        if l[i]==r[i] { continue }
+        let m=state_field(i)
+        let id=if m.object<MAX_OBJECTS { a.objects[m.object].id } else { 0u32 }
+        let other_id=if m.object<MAX_OBJECTS { b.objects[m.object].id } else { 0u32 }
+        if m.field.is_empty() {
+            return .Some(Difference { field:"byte[$i]",offset:i,left:"${l[i]}",right:"${r[i]}",id,other_id })
+        }
+        return .Some(Difference { field:m.field.clone(),offset:m.at,left:scalar_text(m,l),right:scalar_text(m,r),id,other_id })
+    }
+    .None
+}

@@ -1,0 +1,267 @@
+namespace regions
+
+// One culling pass for both hosts. It writes instances grouped by model and
+// level of detail, so a renderer uploads one buffer and issues at most
+// slots * LODS draws, however many placements are resident.
+pub const LODS:u64 = 3
+pub const BATCHES:u64 = 1536
+pub const STRIDE:u64 = 10       // floats per instance
+
+@repr(C)
+pub struct Camera {
+    pub eye:[f64;3] = [0.0;3]
+    pub right:[f64;3] = [1.0,0.0,0.0]
+    pub up:[f64;3] = [0.0,1.0,0.0]
+    pub forward:[f64;3] = [0.0,0.0,-1.0]
+    pub tan_x:f64 = 1.0         // tangent of half the field of view
+    pub tan_y:f64 = 0.59
+    pub sight:f64 = 640.0
+    // An object of radius r fades out at r * detail metres. 220 is about seven
+    // pixels on a 900 line view.
+    pub detail:f64 = 220.0
+    pub ground:f64 = 0.0        // height of the ground plane
+    pub disc:u32 = 0            // 1 ignores the view direction, for shadows
+    pub coarse:u32 = 0          // skip this many levels of detail
+}
+
+@repr(C) @derive(Copy)
+pub struct Run {
+    pub first:u32 = 0
+    pub count:u32 = 0
+}
+
+@derive(Copy)
+priv struct Plane {
+    x:f32 = 0.0f32
+    y:f32 = 0.0f32
+    z:f32 = 0.0f32
+    d:f32 = 0.0f32
+}
+
+priv fn side(c:Camera,axis:[f64;3],sign:f64,slope:f64) -> Plane {
+    let x=axis[0]*sign+c.forward[0]*slope
+    let y=axis[1]*sign+c.forward[1]*slope
+    let z=axis[2]*sign+c.forward[2]*slope
+    let k=1.0/std.num.max(1e-9,(x*x+y*y+z*z).sqrt())
+    Plane { x:(x*k).to_f32(),y:(y*k).to_f32(),z:(z*k).to_f32(),
+            d:(-(x*c.eye[0]+y*c.eye[1]+z*c.eye[2])*k).to_f32() }
+}
+
+@inline
+priv fn seen(p:[Plane;4],x:f32,y:f32,z:f32,r:f32) -> bool {
+    p[0].x*x+p[0].y*y+p[0].z*z+p[0].d> -r && p[1].x*x+p[1].y*y+p[1].z*z+p[1].d> -r &&
+        p[2].x*x+p[2].y*y+p[2].z*z+p[2].d> -r && p[3].x*x+p[3].y*y+p[3].z*z+p[3].d> -r
+}
+
+// Two scratch words per instance: which item and batch, then its fade.
+@inline
+priv fn note(mut scratch:[u32],mut n:u64,mut runs:[Run;1536],item:u64,batch:u64,fade:f32) {
+    if (n+1)*2>scratch.len() { return }
+    scratch[n*2]=item.to_u32()*2048+batch.to_u32()   // 21 bits and 11 bits
+    scratch[n*2+1]=fade.to_bits()
+    runs[batch].count+=1
+    n+=1
+}
+
+/// Visible instances: x, y, z, height, the turn as x, y, z, w, then fade and
+/// tone. A fade from 0 to
+/// 1 keeps that share of the pixels. A value below 0 keeps the other share, so
+/// two levels of detail fill one silhouette while they change over.
+/// Returns the number written. scratch needs two words for each of them.
+pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f32],mut runs:[Run;1536]) -> u32 {
+    for i in 0u64..BATCHES { runs[i]=Run {} }
+    if !(c.sight>0.0 && c.sight<=10000.0 && c.detail>0.0) { return 0 }
+    let planes=[side(c,c.right,1.0,c.tan_x),side(c,c.right,-1.0,c.tan_x),
+                side(c,c.up,1.0,c.tan_y),side(c,c.up,-1.0,c.tan_y)]
+    let size=[0.0f32;512]
+    for i in 0u64..w.slots.to_u64() {
+        let hx=w.models[i].half_x.to_f64()/10000.0
+        let hz=w.models[i].half_z.to_f64()/10000.0
+        size[i]=(hx*hx+hz*hz+0.25).sqrt().to_f32()
+    }
+    let ex=c.eye[0].to_f32()
+    let ey=(c.eye[1]-c.ground).to_f32()
+    let ez=c.eye[2].to_f32()
+    let ground=c.ground.to_f32()
+    let sight=c.sight.to_f32()
+    let detail=c.detail.to_f32()
+    let limit=std.num.min(scratch.len()/2,out.len()/STRIDE)
+    // The shadow pass looks from all sides.
+    let skipped=if c.disc==1 { HIDDEN|UNSHADED } else { HIDDEN }
+    let n=0u64
+    for cell in 0u64..s.cells.to_u64() {
+        if s.owner[cell]==0 { continue }
+        let row=s.owner[cell].to_u64()-1
+        if s.state[row]!=LIVE { continue }
+        let r=w.rows[row]
+        if away(r,c.eye[0],c.eye[2])>c.sight { continue }
+        if c.disc==0 {
+            let bx=(r.max_x-r.min_x).to_f32()*0.5
+            let bz=(r.max_z-r.min_z).to_f32()*0.5
+            let by=(r.max_y-r.min_y).to_f32()*0.5
+            if !seen(planes,(r.rx*SIZE).to_f32()+(r.min_x+r.max_x).to_f32()*0.5,ground+(r.min_y+r.max_y).to_f32()*0.5,
+                     (r.rz*SIZE).to_f32()+(r.min_z+r.max_z).to_f32()*0.5,(bx*bx+by*by+bz*bz).sqrt()) { continue }
+        }
+        let changed=any_change(s,row)
+        let first=cell*CELL_ITEMS
+        for i in first..first+r.count.to_u64() {
+            let p=items[i]
+            if changed && hidden_item(s,row,p.id) { continue }
+            let slot=p.slot.to_u64()
+            // Without its model there is nothing to draw. The stream counts it.
+            if !holds(s.live_set,slot) || p.flags&skipped!=0 { continue }
+            let x=p.x.to_f32()*0.01f32
+            let z=p.z.to_f32()*0.01f32
+            let h=p.height.to_f32()*0.01f32
+            let middle=p.y.to_f32()*0.01f32+h*0.5f32
+            let radius=h*size[slot]
+            let dx=x-ex
+            let dz=z-ez
+            let flat=(dx*dx+dz*dz).sqrt()
+            let range=std.num.min(sight,radius*detail)
+            if flat>=range { continue }
+            if c.disc==0 && !seen(planes,x,ground+middle,z,if p.pitch==0i16 && p.roll==0i16 { radius } else { radius+h*0.5f32 }) { continue }
+            if n+2>limit { break }
+            let dy=middle-ey
+            let d=(flat*flat+dy*dy).sqrt()
+            let fade=(range-flat)/(range*0.10f32)
+            // Level thresholds, each with a band where both are drawn.
+            let a=radius*detail*0.08f32
+            let b=radius*detail*0.28f32
+            let lod=if d<a { 0u64 } else if d<b { 1u64 } else { 2u64 }
+            let edge=if lod==0 { a } else { b }
+            let blend=(edge-d)/(edge*0.12f32)
+            let skip=c.coarse.to_u64()
+            let level=std.num.min(2u64,lod+skip)
+            if fade<1.0f32 || lod==2 || blend>=1.0f32 || level==2 {
+                note(mut scratch,mut n,mut runs,i,slot*LODS+level,std.num.min(fade,1.0f32))
+            } else {
+                note(mut scratch,mut n,mut runs,i,slot*LODS+level,blend)
+                note(mut scratch,mut n,mut runs,i,slot*LODS+level+1,blend-2.0f32)
+            }
+        }
+    }
+    let at=0u32
+    let next=[0u32;1536]
+    for i in 0u64..BATCHES {
+        runs[i].first=at
+        next[i]=at
+        at+=runs[i].count
+    }
+    for i in 0u64..n {
+        let word=scratch[i*2]
+        let batch=(word%2048).to_u64()
+        let p=items[(word/2048).to_u64()]
+        let o=next[batch].to_u64()*STRIDE
+        next[batch]+=1
+        out[o]=p.x.to_f32()*0.01f32
+        out[o+1]=p.y.to_f32()*0.01f32
+        out[o+2]=p.z.to_f32()*0.01f32
+        out[o+3]=p.height.to_f32()*0.01f32
+        for k in 0u64..4 { out[o+4+k]=p.spin[k] }
+        out[o+8]=std.f32.from_bits(scratch[i*2+1])
+        out[o+9]=tone(p)
+    }
+    n.to_u32()
+}
+
+// A stable small variation, so a forest of one model does not look stamped.
+@overflow(wrap)
+priv fn tone(p:Item) -> f32 {
+    let h=(p.x.to_u32()*374761393)^(p.z.to_u32()*668265263)^(p.id.to_u32()*2246822519)
+    ((h^(h>>15))%256).to_f32()/255.0f32
+}
+
+/// Two shadow cameras for lights[2] in regions.glsl: 32 floats, near tile
+/// first. They move in whole steps, so a still result means the last shadow
+/// map is still right. map is the side of one tile in pixels.
+pub fn cascades(c:Camera,sun:[f64;3],map:f64) -> [f32;32] {
+    let out=[0.0f32;32]
+    let flat=(sun[0]*sun[0]+sun[2]*sun[2]).sqrt()
+    if !(flat>1e-6 && sun[1]>0.0 && map>=64.0) { return out }
+    let right=[sun[2]/flat,0.0,-sun[0]/flat]
+    let up=[sun[1]*right[2],sun[2]*right[0]-sun[0]*right[2],-sun[1]*right[0]]
+    let ahead=std.num.max(1e-6,(c.forward[0]*c.forward[0]+c.forward[2]*c.forward[2]).sqrt())
+    for i in 0u64..2 {
+        let radius=SHADOW[i]
+        let reach=radius*0.62/ahead
+        let at=[c.eye[0]+c.forward[0]*reach,c.ground,c.eye[2]+c.forward[2]*reach]
+        // A step is a whole number of texels and about a thirtieth of the tile.
+        let texel=radius*2.0/map
+        let stride=texel*(map/64.0).floor()
+        let depth=radius*2.0+120.0
+        for (axis,row) in [(right,0u64),(up,1),(sun,2)] {
+            let k=if row==2 { -1.0/depth } else { 1.0/radius }
+            let middle=((axis[0]*at[0]+axis[1]*at[1]+axis[2]*at[2])/stride).round()*stride
+            for j in 0u64..3 { out[i*16+j*4+row]=(axis[j]*k).to_f32() }
+            out[i*16+12+row]=(-middle*k).to_f32()
+        }
+        out[i*16+15]=1.0f32
+    }
+    out
+}
+pub const SHADOW:[f64;2] = [48.0,200.0]
+
+// A fixed flight for measurements and demonstrations, the same on every host.
+priv const LEGS:[[f64;2];12] = [[0.0,0.0],[0.30,-0.12],[0.42,-0.42],[0.10,-0.34],[-0.16,-0.43],[-0.42,-0.30],
+                                [-0.30,0.0],[-0.43,0.28],[-0.12,0.42],[0.06,0.20],[0.38,0.42],[0.40,0.12]]
+
+/// Shortest whole-second loop obeying the per-axis speed limit, including
+/// peaks between frames. Each cubic leg has quadratic velocity a*t*t+b*t+c
+/// in units of its axis span per leg. The end is the next leg's start.
+pub fn tour_seconds(w:World) -> u32 {
+    let span=[(w.max_rx-w.min_rx+1)*SIZE,(w.max_rz-w.min_rz+1)*SIZE]
+    let seconds=1.0
+    for i in 0u64..12 {
+        for axis in 0u64..2 {
+            let p=LEGS[i][axis]
+            let q=LEGS[(i+1)%12][axis]
+            let r=LEGS[(i+2)%12][axis]
+            let s=LEGS[(i+3)%12][axis]
+            let a=0.5*(-p+3.0*q-3.0*r+s)
+            let b=p-2.0*q+r
+            let c=0.5*(r-p)
+            let peak=c.abs()
+            if a.abs()>1e-12 {
+                let t= -0.5*b/a
+                if t>0.0 && t<1.0 { peak=std.num.max(peak,((a*t+b)*t+c).abs()) }
+            }
+            seconds=std.num.max(seconds,peak*span[axis].to_f64()*12.0/SPEED_LIMIT)
+        }
+    }
+    seconds.ceil().to_u32()
+}
+
+/// Position, velocity in metres per second and view direction at one tick of
+/// a closed loop that lasts ticks at 60 per second.
+pub fn tour(w:World,tick:u64,ticks:u64) -> ([f64;3],[f64;2],[f64;3]) {
+    let period=std.num.max(ticks,60u64)
+    let at=(tick%period).to_f64()*12.0/period.to_f64()
+    let leg=at.floor()
+    let t=at-leg
+    let i=leg.to_u64()
+    let wide=((w.max_rx-w.min_rx+1)*SIZE).to_f64()
+    let deep=((w.max_rz-w.min_rz+1)*SIZE).to_f64()
+    let middle=[((w.min_rx+w.max_rx)*HALF).to_f64(),((w.min_rz+w.max_rz)*HALF).to_f64()]
+    let u=1.0-t
+    let blend=[u*u*u/6.0,(3.0*t*t*t-6.0*t*t+4.0)/6.0,(3.0*u*u*u-6.0*u*u+4.0)/6.0,t*t*t/6.0]
+    let slope=[-u*u/2.0,(3.0*t*t-4.0*t)/2.0,-(3.0*u*u-4.0*u)/2.0,t*t/2.0]
+    let p=[middle[0],middle[1]]
+    let v=[0.0f64,0.0]
+    let rate=12.0*60.0/period.to_f64()
+    for k in 0u64..4 {
+        let leg=LEGS[(i+k)%12]
+        for a in 0u64..2 {
+            let size=if a==0 { wide } else { deep }
+            p[a]+=leg[a]*size*blend[k]
+            v[a]+=leg[a]*size*slope[k]*rate
+        }
+    }
+    // Climb and sink between 16 and 64 m, four times a loop.
+    let wave=(at/3.0-(at/3.0).floor())*2.0-1.0
+    let y=16.0+48.0*(1.0-wave*wave)*(1.0-wave*wave)
+    let speed=std.num.max(1e-9,(v[0]*v[0]+v[1]*v[1]).sqrt())
+    let dip= -0.05-y*0.0035
+    let k=1.0/(1.0+dip*dip).sqrt()
+    ([p[0],y,p[1]],v,[v[0]/speed*k,dip*k,v[1]/speed*k])
+}

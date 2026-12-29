@@ -1,0 +1,167 @@
+namespace play
+
+// Several levels in one game: PLAY.md section 14. The rules above know one
+// level. This file knows the payload file and the save of a whole run.
+pub const MAX_LEVELS:u64 = 12
+priv const BOOK:u32 = 0x314C5850
+
+/// Where the payload of each level lies in the file, from and to. A plain
+/// payload is one level. Empty when the file is neither.
+pub fn level_spans(file:[u8]) -> Vec<(u64,u64)> {
+    if file.len()<12 || file.len()%4!=0 { return [] }
+    if std.bytes.load_u32_le(file,0)==MAGIC { return [(0u64,file.len())] }
+    if std.bytes.load_u32_le(file,0)!=BOOK || std.bytes.load_u32_le(file,4)!=1 { return [] }
+    let n=std.bytes.load_u32_le(file,8).to_u64()
+    if n<2 || n>MAX_LEVELS || file.len()<12+n*4 { return [] }
+    let out:Vec<(u64,u64)> = []
+    let at=12+n*4
+    for i in 0u64..n {
+        let size=std.bytes.load_u32_le(file,12+i*4).to_u64()
+        if size<HEADER*4 || size>65536 || size%4!=0 || size>file.len()-at { return [] }
+        out.push((at,at+size))
+        at+=size
+    }
+    if at!=file.len() { return [] }
+    out
+}
+
+/// All levels can start and share the models. Empty when they do.
+pub fn levels_error(file:[u8]) -> str {
+    let spans=level_spans(file)
+    if spans.is_empty() { return "The payload is not valid. Make one with play pack." }
+    let shared:Vec<i32> = []
+    for i in 0u64..spans.len() {
+        let (from,to)=spans[i]
+        let .Some(pair)=unpack(file[from..to]) else { return "Level ${i+1} of the payload is not valid. Make it again with play pack." }
+        if i==0 { shared=pair.1.clone() }
+        else if pair.1!=shared { return "Level ${i+1} was packed with other models than level 1. Pack all levels together." }
+    }
+    ""
+}
+
+/// One file for 2 to 12 payloads in play order. A single one stays as it is.
+pub fn join_levels(levels:Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if levels.is_empty() || levels.len()>MAX_LEVELS { return .None }
+    if levels.len()==1 { return .Some(levels[0].clone()) }
+    let b=std.bytes.Bytes.with_capacity(65536)
+    for n in [BOOK,1u32,levels.len().to_u32()] { b.push_u32_le(n) }
+    for l in levels { b.push_u32_le(l.len().to_u32()) }
+    for l in levels { b.push_bytes(l) }
+    let file=std.bytes.Bytes.into_vec(move b)
+    if levels_error(file).is_empty() { .Some(move file) } else { .None }
+}
+
+/// Where a run is: the level counts from 1, the sums are about the levels before it.
+pub struct Place {
+    pub level:u32 = 1
+    pub ticks:u32 = 0
+    pub score:u32 = 0
+    pub carried:[u8;128] = [0;128]
+}
+
+priv fn sum(a:u32,b:u32) -> u32 { std.num.min(a.to_u64()+b.to_u64(),MOST.to_u64()).to_u32() }
+
+/// Points and ticks of the whole run so far.
+pub fn run_score(at:Place,s:State) -> u32 { sum(at.score,s.score) }
+pub fn run_ticks(at:Place,s:State) -> u32 { sum(at.ticks,s.tick) }
+
+/// After a won level: the place at the start of the next one.
+pub fn onward(at:Place,s:State) -> Place {
+    Place { level:at.level+1,ticks:run_ticks(at,s),score:run_score(at,s),carried:carry(s) }
+}
+
+/// Tick 0 of the level at this place. s is unchanged on failure.
+pub fn enter_level(mut s:State,file:[u8],at:Place,seed:u32) -> bool {
+    let spans=level_spans(file)
+    if at.level==0 || at.level.to_u64()>spans.len() { return false }
+    let (from,to)=spans[(at.level-1).to_u64()]
+    enter(mut s,file[from..to],seed,at.carried)
+}
+
+priv const RUN_MAGIC:[u8;8] = b"PXSAVE03"
+priv const RUN_HEAD:u64 = 184
+
+/// The save of a game with levels. A game with one level keeps write_save.
+pub fn write_run(s:State,at:Place,file:[u8]) -> Vec<u8> {
+    let rest=std.bytes.Bytes.with_capacity(RUN_HEAD+std.mem.size_of<State>())
+    for n in [at.level,at.ticks,at.score,0u32] { rest.push_u32_le(n) }
+    rest.push_bytes(at.carried)
+    rest.push_bytes(dump(s))
+    let b=std.bytes.Bytes.with_capacity(40+rest.len())
+    b.push_bytes(RUN_MAGIC)
+    b.push_bytes(save_hash(rest,file))
+    b.push_bytes(rest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Restore a run. s and at are unchanged when `run_error` has something to say.
+pub fn read_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> bool {
+    let next=State {}
+    let place=Place {}
+    if !open_run(mut next,mut place,save,file).is_empty() { return false }
+    s=move next
+    at=place
+    true
+}
+
+/// Why this save cannot go on in this game, in a sentence for the player. Empty when it can.
+pub fn run_error(save:[u8],file:[u8]) -> str {
+    let next=State {}
+    let place=Place {}
+    open_run(mut next,mut place,save,file)
+}
+
+priv fn open_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> str {
+    let wrong="The save is damaged or belongs to another game."
+    let spans=level_spans(file)
+    if spans.len()<2 || save.len()!=RUN_HEAD+std.mem.size_of<State>() || save[0..8]!=RUN_MAGIC { return wrong }
+    if save[8..40]!=save_hash(save[40..save.len()],file) { return wrong }
+    let other="The save was written by another version of the player, and this one cannot use it."
+    at.level=std.bytes.load_u32_le(save,40)
+    at.ticks=std.bytes.load_u32_le(save,44)
+    at.score=std.bytes.load_u32_le(save,48)
+    if at.level==0 || at.level.to_u64()>spans.len() || at.ticks>MOST || at.score>MOST || std.bytes.load_u32_le(save,52)!=0 { return other }
+    let first=true
+    for i in 0u64..CARRY {
+        at.carried[i]=save[56+i]
+        if at.carried[i]!=0 { first=false }
+    }
+    // Only level 1 begins with nothing, and before it there is nothing to add up.
+    if first!=(at.level==1) || (first && (at.ticks!=0 || at.score!=0)) { return other }
+    let (from,to)=spans[(at.level-1).to_u64()]
+    if resume(mut s,save[RUN_HEAD..save.len()],file[from..to],at.carried) { "" } else { other }
+}
+
+/// Problems in the order of the levels, never in one of them. `id` is the number of the level.
+pub fn order_warnings(file:[u8]) -> Vec<Issue> {
+    let out:Vec<Issue> = []
+    let spans=level_spans(file)
+    let lives=0i32
+    for i in 0u64..spans.len() {
+        let (from,to)=spans[i]
+        let s=State {}
+        if !start(mut s,file[from..to],1) { return out }
+        if i==0 { lives=s.settings[16]; continue }
+        if s.settings[16]!=lives {
+            out.push(Issue { code:"lives_ignored",id:i.to_i32()+1,
+                message:"Level ${i+1} sets lives to ${s.settings[16]}, which is ignored: lives come from the level before, and level 1 starts with $lives. Set the same number to avoid confusion." })
+        }
+        if rough(file[from..to]) is .Some(tick) {
+            // Rules run after contact, so healing is too late for what touches the player at once.
+            let help=if tick==1 { "Something dangerous touches the start. Move it away." } else { "Move the danger away from the start, or add a rule that heals at the start." }
+            out.push(Issue { code:"rough_start",id:i.to_i32()+1,
+                message:"A player who enters level ${i+1} with 1 health and 1 life and does nothing loses within a second. $help" })
+        }
+    }
+    out
+}
+
+/// When a player who arrives with the least there is and stands still has lost,
+/// if that is within a second.
+priv fn rough(payload:[u8]) -> Option<u32> {
+    let worst=State { status:WON,health:1,lives:1 }
+    let s=State {}
+    if !enter(mut s,payload,1,carry(worst)) { return .None }
+    for _ in 0i32..120 { let _=step(mut s,0,0,0) }
+    if s.status==LOST { .Some(s.tick) } else { .None }
+}

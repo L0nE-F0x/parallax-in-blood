@@ -1,0 +1,179 @@
+namespace engine
+
+priv fn body_stack(reverse:bool) -> BoxWorld fails { BodyError } {
+    let w=box_world()
+    for k in 0u32..7 {
+        let id=if reverse { 7-k } else { k+1 }
+        let b=if id==1 { BoxBody { id,kg:0.0,center:[0.0,-0.25,0.0],size:[18.0,0.5,18.0] } }
+            else if id==2 { BoxBody { id,kg:0.0,center:[0.0,0.25,0.0],size:[1.5,0.5,1.5] } }
+            else { BoxBody { id,center:[0.0,(id-2).to_f64(),0.0] } }
+        box_add(mut w,b)?
+    }
+    move w
+}
+
+test "five box tower sleeps through a minute and wakes when its support disappears" {
+    let w=body_stack(false)?
+    let g=[0.0f64,-9.81,0.0]
+    for _ in 0u64..120 { box_step(mut w,g)? }
+    let first=box_stats(w)
+    assert first.sleeping==5 && first.contacts>=5 && first.substeps==0
+    let initial=w.boxes[6]
+    for i in 2u64..7 {
+        let d=sub3(w.boxes[i].center,[0.0,(i-1).to_f64(),0.0])
+        assert bd(d,d)<0.000001
+    }
+    for _ in 120u64..7200 { box_step(mut w,g)? }
+    assert box_stats(w).tick==7200 && initial.center==w.boxes[6].center && initial.rotation==w.boxes[6].rotation
+    box_remove(mut w,2)?
+    assert box_stats(w).sleeping==0 && box_by_id(w,2) is .None
+    assert (try box_remove(mut w,2)) is .Err
+    for _ in 0u64..15 { box_step(mut w,g)? }
+    assert w.boxes[5].center[1]<4.95
+    for _ in 0u64..465 { box_step(mut w,g)? }
+    assert (w.boxes[5].center[1]-4.5).abs()<0.01
+    assert box_stats(w).sleeping==5
+    box_step(mut w,[0.0,9.81,0.0])?
+    assert box_stats(w).sleeping==0 && w.boxes[5].velocity[1]>0.08
+}
+
+test "a fast thin block stops at a thin wall even when both far faces would be crossed" {
+    let w=box_world()
+    box_add(mut w,BoxBody { id:4,kg:0.0,size:[0.125,4.0,4.0] })?
+    box_add(mut w,BoxBody { id:1,center:[-1.925,0.0,0.0],size:[0.125,0.5,0.5],velocity:[360.0,0.0,0.0] })?
+    box_step(mut w,[0.0;3])?
+    let b=w.boxes[0]
+    assert b.id==1 && (b.center[0]+0.125).abs()<0.00001 && b.velocity[0].abs()<0.001
+    assert w.steps>20 && w.steps<=64
+}
+
+test "head on collision conserves momentum and imposes relative restitution" {
+    let w=box_world()
+    box_add(mut w,BoxBody { id:3,center:[1.0,0.0,0.0],velocity:[-1.0,0.0,0.0],kg:2.0,bounce:0.5 })?
+    box_add(mut w,BoxBody { id:2,velocity:[2.0,0.0,0.0] })?
+    box_step(mut w,[0.0;3])?
+    let a=w.boxes[0]
+    let b=w.boxes[1]
+    assert (a.velocity[0]+2.0*b.velocity[0]).abs()<1e-8
+    assert (b.velocity[0]-a.velocity[0]-1.5).abs()<1e-7
+    assert bd(a.spin,a.spin)+bd(b.spin,b.spin)<1e-12
+}
+
+test "off centre impulse uses the rotated mass tensor and does not require gravity" {
+    let w=box_world()
+    let half=0.5f64.sqrt()
+    // A 2 by 1 by 1 box turned 90 degrees about Z has its long axis
+    // along world Y. The impulse applies a torque impulse of +1 about Y.
+    box_add(mut w,BoxBody { id:7,size:[2.0,1.0,1.0],kg:2.0,rotation:[0.0,0.0,half,half] })?
+    box_impulse(mut w,7,[0.0,0.0,0.5],[2.0,0.0,0.0])?
+    assert (w.boxes[0].spin[1]-3.0).abs()<1e-9 && w.boxes[0].velocity[0]==1.0
+    for _ in 0u64..120 { box_step(mut w,[0.0;3])? }
+    let b=w.boxes[0]
+    assert (b.center[0]-1.0).abs()<1e-9 && b.rotation[3].abs()<0.1
+    assert box_stats(w).contacts==0
+}
+
+test "two skew beams have a finite edge contact and separate along the cross axis" {
+    let a=BoxBody { id:1,size:[2.0,0.2,0.2] }
+    let b=BoxBody { id:2,size:a.size,rotation:[0.2,0.3,0.4,0.71f64.sqrt()] }
+    let x=body_frame(a)
+    let y=body_frame(b)
+    let cross=bx(x.axes[0],y.axes[0])
+    let n=scale3(cross,1.0/bd(cross,cross).sqrt())
+    let d=box_radius(x,n)+box_radius(y,n)
+    let center=scale3(n,d)
+    let hit=box_axis(x,y,center,0.00001) ?? { assert false; return }
+    assert hit.feature==6 && hit.gap.abs()<1e-9
+    assert box_axis(x,y,scale3(n,d+0.001),0.00001) is .None
+    let patch=box_patch(x,y,a.center,center,hit,0.00001)
+    assert patch.count==1 && bd(patch.points[0],patch.points[0])<0.2
+    let w=box_world()
+    b.center=center
+    b.velocity=scale3(n,-2.0)
+    box_add(mut w,a)?
+    box_add(mut w,b)?
+    box_step(mut w,[0.0;3])?
+    assert w.contacts==1 && bd(w.boxes[0].velocity,n)< -0.1
+    assert bd(w.boxes[0].spin,w.boxes[0].spin)>0.00001
+}
+
+test "friction stops a sliding payload, while a frictionless one keeps moving" {
+    for mu in [0.0f64,0.65] {
+        let w=box_world()
+        box_add(mut w,BoxBody { id:1,kg:0.0,center:[0.0,-0.5,0.0],size:[12.0,1.0,12.0] })?
+        box_add(mut w,BoxBody { id:2,friction:mu,center:[0.0,0.2,0.0],size:[1.0,0.4,1.0],velocity:[2.0,0.0,1.0] })?
+        for _ in 0u64..120 { box_step(mut w,[0.0,-9.81,0.0])? }
+        let b=w.boxes[1]
+        if mu==0.0 {
+            assert (b.center[0]-2.0).abs()<1e-8 && (b.center[2]-1.0).abs()<1e-8
+        } else {
+            assert b.center[0]>0.16 && b.center[0]<0.5 && b.center[2]>0.08 && b.center[2]<0.25
+            assert box_stats(w).sleeping==1
+        }
+    }
+}
+
+test "reverse insertion and restore in the middle of a spin both reproduce every bit" {
+    let a=body_stack(false)?
+    let b=body_stack(true)?
+    let x=[0u8;2564]
+    let y=[0u8;2564]
+    let g=[0.0f64,-9.81,0.0]
+    for tick in 0u64..300 {
+        if tick==70 {
+            box_impulse(mut a,5,[0.0,3.35,0.18],[6.0,0.0,1.0])?
+            box_impulse(mut b,5,[0.0,3.35,0.18],[6.0,0.0,1.0])?
+        }
+        box_step(mut a,g)?
+        box_step(mut b,g)?
+        let n=box_save(a,mut x)?
+        assert box_save(b,mut y)?==n && x==y
+        if tick==46 || tick==64 || tick==94 || tick==150 { b=box_restore(x[0..n])? }
+    }
+}
+
+test "invalid input, exhausted motion budget and corrupt saves leave old boxes in place" {
+    let w=body_stack(false)?
+    let x=[0u8;2565]
+    let y=[0u8;2565]
+    let size=box_save(w,mut x)?
+    let nan=std.f64.from_bits(0x7ff8000000000001)
+    for bad in [BoxBody {},BoxBody { id:2 },BoxBody { id:11,center:[0.0,1.1,0.0] },
+                BoxBody { id:10,kg:nan },BoxBody { id:10,velocity:[401.0,0.0,0.0] },
+                BoxBody { id:10,rotation:[0.0;4] },BoxBody { id:10,size:[0.124,1.0,1.0] },
+                BoxBody { id:10,friction:2.1 },BoxBody { id:10,kg:0.0,spin:[0.0,0.0,1.0] }] {
+        assert (try box_add(mut w,bad)) is .Err
+    }
+    assert (try box_impulse(mut w,1,[0.0;3],[1.0;3])) is .Err
+    assert (try box_impulse(mut w,4,[0.0;3],[nan;3])) is .Err
+    assert (try box_impulse(mut w,4,[0.0;3],[1000.0;3])) is .Err
+    assert (try box_step(mut w,[0.0,nan,0.0])) is .Err
+    assert box_save(w,mut y)?==size && x==y
+    let short=[99u8;24]
+    assert (try box_save(w,mut short)) is .Err && short==[99u8;24]
+    for end in [0u64,1,64,size-1,size+1,2565] { assert (try box_restore(x[0..end])) is .Err }
+    x[120]^=1
+    assert (try box_restore(x[0..size])) is .Err
+    // Recomputed checksum must not hide a non-finite value.
+    box_number(mut x,68,nan)
+    let check=box_checksum(x,size-4)
+    box_word(mut x,size-4,check)
+    assert (try box_restore(x[0..size])) is .Err
+    let fast=box_world()
+    box_add(mut fast,BoxBody { id:8,spin:[0.0,0.0,256.0],size:[64.0,0.125,0.125] })?
+    assert (try box_step(mut fast,[0.0;3])) is .Err
+    assert fast.tick==0 && fast.boxes[0].rotation[3]==1.0
+}
+
+test "capacity and maximum save are exact, and a slow free body never freezes" {
+    let w=box_world()
+    for i in 1u32..=16 {
+        box_add(mut w,BoxBody { id:i,center:[i.to_f64()*2.0,0.0,0.0],velocity:[0.0,0.0,0.003] })?
+    }
+    assert (try box_add(mut w,BoxBody { id:17 })) is .Err
+    let out=[0u8;2564]
+    assert box_save(w,mut out)?==MAX_BOX_SAVE
+    let world=box_restore(out)?
+    for _ in 0u64..120 { box_step(mut world,[0.0;3])? }
+    assert world.used==16 && (world.boxes[0].center[2]-0.003).abs()<1e-9
+}

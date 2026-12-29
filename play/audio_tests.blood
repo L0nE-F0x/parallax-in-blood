@@ -1,0 +1,42 @@
+namespace play
+
+test "replay audio rounds forward once on the absolute clock without overflowing" {
+    for k in [0u32,1,4,5,120,191,72000,4294967295] {
+        for rate in [24000u32,44100,48000,384000] {
+            let frame=mix_frame(k,rate,256) ?? { assert false; return }
+            assert frame%256==0
+            let due=k.to_u64()*rate.to_u64()
+            assert frame*120>=due && frame*120-due<256*120
+        }
+    }
+    assert (mix_frame(124,24000,256) ?? 0)==24832
+    assert (mix_frame(31,48000,1) ?? 0)==12400
+    assert mix_frame(1,0,1).is_none() && mix_frame(1,1,0).is_none() && mix_frame(1,4294967295,1).is_none()
+}
+
+test "replay audio knows the host cues and keeps the timer out of tick zero" {
+    assert cue_requested(EVENT_SPARK,1) && cue_requested(EVENT_MESSAGE,1)
+    assert cue_requested(EVENT_PUSH,24) && !cue_requested(EVENT_PUSH,25)
+    assert !cue_requested(E_SOUND,1) && !cue_requested(E_SOUND_AT,1) && !cue_requested(25,1)
+    let settings=SETTING_DEFAULT
+    settings[17]=100
+    settings[18]=0
+    let s=State { time_left:1200 }
+    assert !clock_warning(settings,s)
+    s.tick=120
+    assert clock_warning(settings,s)
+    s.time_left=1199
+    assert !clock_warning(settings,s)
+    s.time_left=120
+    settings[18]=1
+    assert !clock_warning(settings,s)
+}
+
+test "replay audio rejects incomplete payloads and recovers camera settings and IDs" {
+    let d=world_of(0)
+    d.settings[29]=70
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    assert payload_scene(bytes[0..bytes.len()-1]).is_none()
+    let doc=payload_scene(bytes) ?? { assert false; return }
+    assert doc.settings==d.settings && doc.items.len()==1 && doc.items[0].id==1
+}

@@ -1,0 +1,92 @@
+namespace play
+
+// Public calls are fixed by PLAY.md section 9: parse, check, encode and start
+// have their own files, dump, load and digest are in save.blood.
+
+/// One tick of 1/120 s. False only for a state no tick can follow. After a
+/// win or a loss the state stays as it is, without events.
+pub fn step(mut s:State,stick_x:i32,stick_z:i32,buttons:u32) -> bool {
+    let near=Solids {}
+    let log=HitLog { enabled:false }
+    tick(mut s,stick_x,stick_z,buttons,mut near,mut log)
+}
+
+/// One tick in a large world: 1, or 0 where step says false. WAIT means that a
+/// square is missing, see Land.wanted. Then s is as it was, and the same call
+/// comes again once the square is here.
+pub fn step_in(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land) -> i32 {
+    let log=HitLog { enabled:false }
+    step_observed(mut s,stick_x,stick_z,buttons,mut land,mut log)
+}
+
+/// Like step_in, also collecting details of each hit. WAIT and a refused
+/// tick leave the log empty. Reuse the same log across calls.
+pub fn step_observed(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land,mut log:HitLog) -> i32 {
+    clear_hits(mut log)
+    let before=s.clone()
+    // A cold load or an earlier save may use entirely different filters.
+    // Reconstruct before any query, including the first spawn correction.
+    if !land.is_empty() { land.sync_scenery(s) }
+    // A camera or a tool may have looked for a square since the last tick.
+    land.missed.set(false)
+    let near=Solids { land:std.mem.replace(mut land,Land {}) }
+    let fine=tick(mut s,stick_x,stick_z,buttons,mut near,mut log)
+    land=std.mem.replace(mut near.land,Land {})
+    if land.missed.replace(false) {
+        clear_hits(mut log)
+        s=before
+        return WAIT
+    }
+    // All rules in the tick see the same solids. Publish only after the
+    // complete tick commits. WAIT keeps the preceding mask and counts.
+    if fine && !land.is_empty() && s.seen!=before.seen { land.sync_scenery(s) }
+    if fine { 1 } else { 0 }
+}
+
+priv fn tick(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut near:Solids,mut log:HitLog) -> bool {
+    if s.count==0 || s.count>128 || s.tick>=LAST_TICK { return false }
+    s.event_count=0
+    if s.status!=PLAYING { return true }
+    turn(mut s,stick_x,stick_z,buttons,mut near,mut log)
+    true
+}
+
+priv fn turn(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut near:Solids,mut log:HitLog) {
+    s.tick+=1
+    let keys=buttons&7
+    let x=std.num.clamp(stick_x,-100,100)
+    let z=std.num.clamp(stick_z,-100,100)
+    // The start knew nothing about the scenery.
+    if s.tick==1 && !near.land.is_empty() { stand_clear(mut s,near.land) }
+    move_objects(mut s,mut near)
+    let look:Option<(i32,i32)> = if s.by_look==1 { units_of(buttons) } else { .None }
+    if look is .Some(l) { face_look(mut s,l) }
+    let walking=s.grounded==1 && s.down_until==0 && (s.settings[0]==2 || x*x+(if s.settings[0]==0 { z*z } else { 0 })>64)
+    let ride=s.support
+    let impact=move_player(mut s,near,x,z,keys,mut log)
+    attack(mut s,near,x*x+z*z<=64,keys,look)
+    move_shots(mut s,near,mut log)
+    touch_all(mut s,mut log)
+    emitters(mut s)
+    revive(mut s)
+    let contact=foot_contact(mut s,walking,ride)
+    let landing=if impact>0 && s.grounded==1 && alive(s) { impact } else { 0 }
+    if landing>0 {
+        contact=(surface_of(s,LANDING),0)
+        if log.enabled && log.inspect_contacts {
+            log.landing=landing.to_u32()
+            log.surface=placed_id(s,contact.0)
+        }
+    }
+    if log.enabled && log.inspect_contacts && contact.1!=0 {
+        log.foot=contact.1.to_u32()
+        log.surface=placed_id(s,contact.0)
+    }
+    run_rules(mut s,near.land,mut log,contact,landing)
+    end_loops(mut s)
+    settle(mut s,mut log)
+    s.buttons=keys
+    s.last_dash=keys&1
+    s.last_action=(keys/2)&1
+    publish(mut s)
+}

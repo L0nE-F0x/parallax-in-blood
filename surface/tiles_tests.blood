@@ -1,0 +1,129 @@
+namespace surface
+
+test "empty and submerged terrain never request a draw" {
+    let p=Pilot {}
+    let empty=tiles(index([]),p,1.0)
+    assert empty.len()==5
+    for n in empty { assert n==0 }
+    let water=index(Vec.filled(SIDE*SIDE,-1.0f32))
+    assert tiles(water,p,16.0/9.0).len()==5
+    assert tiles(water,p,0.0).len()==5
+}
+
+test "tile stream is ordered, unique and joined only to coarser neighbours" {
+    let p=Pilot {}
+    let chart=index(Vec.filled(SIDE*SIDE,5.0f32))
+    let batch=tiles(chart,p,16.0/9.0)
+    let narrow=tiles(chart,p,0.75)
+    assert batch.len()>narrow.len() && narrow.len()>5
+    assert batch.len()<5+1024*4
+    let steps=[0i32;1024]
+    let masks=[0i32;1024]
+    let at=5u64
+    for i in 0u64..5u64 {
+        assert batch[i]>0
+        for _ in 0u64..batch[i].to_u64() {
+            let x=batch[at].to_u64()
+            let z=batch[at+1].to_u64()
+            let step=batch[at+2]
+            let mask=batch[at+3]
+            assert x%64==0 && z%64==0 && x<2048 && z<2048
+            let key=x/64+z/64*32
+            assert steps[key]==0 && step==[1i32,2,4,8,16][i] && mask>=0 && mask<=15
+            steps[key]=step
+            masks[key]=mask
+            at+=4
+        }
+    }
+    assert at==batch.len()
+    let seams=0u64
+    for i in 0u64..1024u64 {
+        if steps[i]==0 { continue }
+        for axis in [1u64,32u64] {
+            if (axis==1 && i%32==31) || i+axis>=1024 { continue }
+            let j=i+axis
+            if steps[j]==0 { continue }
+            let plus=if axis==1 { 2i32 } else { 8i32 }
+            let minus=plus/2
+            assert ((masks[i]&plus)!=0)==(steps[i]<steps[j])
+            assert ((masks[j]&minus)!=0)==(steps[j]<steps[i])
+            if steps[i]!=steps[j] {
+                assert std.num.max(steps[i],steps[j])==2*std.num.min(steps[i],steps[j])
+                seams+=1
+            }
+        }
+    }
+    assert seams>0
+}
+
+test "turning the camera changes the visible set and avoids tiles behind the pilot" {
+    let heights=Vec.filled(SIDE*SIDE,-1.0f32)
+    heights[400*SIDE+1025]=4.0
+    let chart=index(heights)
+    let p=Pilot { z: 0.0 }
+    let front=tiles(chart,p,1.0)
+    assert front.len()==9 && front[5]==1024 && front[6]==384
+    p.yaw=std.f64.PI
+    assert tiles(chart,p,1.0).len()==5
+}
+
+test "canopy_tiles culls barren peaks, submerged tiles, distant rings and Ember Cay" {
+    let p=Pilot { x: 0.0, y: 80.0, z: 400.0, yaw: 0.0, pitch: -0.1 }
+    let lowland=index(Vec.filled(SIDE*SIDE,25.0f32))
+    let aster=canopy_tiles(lowland,p,16.0/9.0,ASTER)
+    let rime=canopy_tiles(lowland,p,16.0/9.0,RIME)
+    let ember=canopy_tiles(lowland,p,16.0/9.0,EMBER)
+    assert aster.len()>0 && aster.len()%4==0 && rime.len()==aster.len() && ember.is_empty()
+    let alpine=index(Vec.filled(SIDE*SIDE,260.0f32))
+    assert canopy_tiles(alpine,p,16.0/9.0,RIME).is_empty()
+    assert !canopy_tiles(alpine,p,16.0/9.0,ASTER).is_empty()
+    let shore=index(Vec.filled(SIDE*SIDE,1.0f32))
+    assert canopy_tiles(shore,p,16.0/9.0,ASTER).is_empty()
+}
+
+priv fn has_tile(batch: Vec<i32>, tx: i32, tz: i32) -> bool {
+    let at=5u64
+    while at+3<batch.len() {
+        if batch[at]==tx && batch[at+1]==tz { return true }
+        at+=4
+    }
+    false
+}
+
+test "horizon occlusion culls hidden valleys behind a solid ridge while keeping tall peaks and high-altitude views" {
+    // Low valley at 10 m with a wide 150 m ridge across rows 768..896 (world z = -512..-256)
+    // and a tall 900 m summit patch behind the ridge at tx = 1024, tz = 256 (world z = -1472).
+    let h=Vec.filled(SIDE*SIDE,10.0f32)
+    for row in 768u64..=896u64 {
+        for col in 512u64..=1536u64 { h[row*SIDE+col]=150.0f32 }
+    }
+    for row in 256u64..=320u64 {
+        for col in 1024u64..=1088u64 { h[row*SIDE+col]=900.0f32 }
+    }
+    let chart=index(h)
+    let low=Pilot { x: 0.0, y: 25.0, z: 0.0, yaw: 0.0, pitch: 0.0 }
+    let occluded=tiles(chart,low,16.0/9.0)
+    // Patch at (tx=896, tz=256) is a pure 10 m valley behind the 150 m ridge -> culled!
+    assert !has_tile(occluded,896,256)
+    // The 900 m peak at (tx=1024, tz=256) towers well above the 150 m ridge -> MUST remain visible!
+    assert has_tile(occluded,1024,256)
+    // Oblique yaw exercises partial-bin joining across arbitrary radial patch boundaries.
+    let oblique=Pilot { x: 17.0, y: 25.0, z: 0.0, yaw: 0.19, pitch: 0.0 }
+    let occ_oblique=tiles(chart,oblique,16.0/9.0)
+    assert !has_tile(occ_oblique,896,256)
+    assert has_tile(occ_oblique,1024,256)
+    // High-altitude pilot above the ridge sees the hidden valley patch too.
+    let high=Pilot { x: 0.0, y: 300.0, z: 0.0, yaw: 0.0, pitch: -0.2 }
+    let open=tiles(chart,high,16.0/9.0)
+    assert has_tile(open,896,256)
+    assert has_tile(open,1024,256)
+    // Single-pass tiles_with_canopy matches separate tiles + canopy_tiles exactly.
+    for biome in [ASTER,RIME,EMBER] {
+        let (t_pair,c_pair)=tiles_with_canopy(chart,low,16.0/9.0,biome)
+        let t_ref=tiles(chart,low,16.0/9.0)
+        let c_ref=canopy_tiles(chart,low,16.0/9.0,biome)
+        assert t_pair.len()==t_ref.len() && c_pair.len()==c_ref.len()
+        for k in 0u64..t_ref.len() { assert t_pair[k]==t_ref[k] }
+        for k in 0u64..c_ref.len() { assert c_pair[k]==c_ref[k] }
+    }
+}

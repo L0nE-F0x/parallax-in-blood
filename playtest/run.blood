@@ -1,0 +1,243 @@
+namespace playtest
+
+// One game being played, with the notes both replay and pilot report.
+// 20 and 21 are the players' own cues, 22 to 25 are kept for sounds and light.
+priv const EVENT_NAMES:[str;26] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open",
+    "checkpoint","key","power","spawn","spark","message","push","respawn","20","21","sound_at","sound","sound_end","flash"]
+
+@derive(Copy) priv struct Hurt { tick:u32, id:u32, x:i32, y:i32, z:i32, died:bool, detail:play.HitDetail }
+
+priv struct Run {
+    s:play.State
+    g:Vec<gamerun.Run> = []             // with own code the real game, and s is a copy of it
+    steps:Vec<Hold> = []
+    counts:[u32;26] = [0;26]
+    hit_log:play.HitLog = play.HitLog {}
+    missed:u32 = 0
+    hurts:Vec<Hurt> = []
+    trace:Vec<str> = []
+    every:u32 = 0
+    watch:Vec<u64> = []                 // doors and platforms with a job
+    used:[bool;128] = [false;128]       // those the player used
+    heard:Vec<str> = []                 // see heard.blood
+    heard_count:u32 = 0
+    sounding:[i32;17] = [0;17]
+}
+
+/// Two runs are the same when the player did the same and it ended the same.
+/// The digest cannot tell: the seed is part of the state.
+@overflow(wrap)
+priv fn likeness_of(r:Run) -> u64 {
+    let h=(r.s.status.to_u64()^(r.s.tick.to_u64()<<2)^(r.s.score.to_u64()<<32))*1099511628211
+    for step in r.steps {
+        for v in [step.ticks.to_i64(),step.x.to_i64(),step.z.to_i64(),step.keys.to_i64()] { h=(h^v.to_u64())*1099511628211 }
+        h=h^(h>>29)
+    }
+    h
+}
+
+priv fn ended(r:Run) -> bool { r.s.status!=play.PLAYING }
+
+priv fn tenth(v:f64) -> i32 { if v<0.0 { (v*10.0-0.5).to_i32() } else { (v*10.0+0.5).to_i32() } }
+
+priv fn mark(mut r:Run) { r.trace.push("{\"tick\":${r.s.tick},\"digest\":\"${hex(digest_of(r))}\"}") }
+
+priv fn digest_of(r:Run) -> u64 { if gamerun.OWN_CODE { gamerun.digest(r.g[0]) } else { play.digest(r.s) } }
+
+/// The project's own code sees tick 0 before anybody else. True when it could.
+priv fn ready(mut r:Run) -> bool {
+    if !gamerun.OWN_CODE || !r.g.is_empty() { return true }
+    r.g.push(gamerun.Run.new())
+    let fine=gamerun.begin(mut r.g[0],r.s.clone()).is_empty()
+    if fine { r.s=r.g[0].w.state().to_owned() }
+    fine
+}
+
+/// play.step with the project's own code around it.
+priv fn turn(mut r:Run,x:i32,z:i32,keys:u32) -> bool {
+    if !gamerun.OWN_CODE { return play.step(mut r.s,x,z,keys) }
+    if !ready(mut r) { return false }
+    let fine=gamerun.step(mut r.g[0],x,z,keys)
+    r.s=r.g[0].w.state().to_owned()
+    fine
+}
+
+/// Why advance said no. `game:` tells the tools that the project's code is at fault.
+priv fn refusal(r:Run) -> str {
+    if r.g.is_empty() || r.g[0].problem.is_empty() { "The runtime refused its own state. Please report this plan." } else { "game: ${r.g[0].problem}" }
+}
+
+/// The keys, and in first person where a player would look with them.
+priv fn looking(s:play.State,x:i32,z:i32,keys:u32) -> u32 { if s.by_look==1 { keys|play.look_for(s,x,z) } else { keys } }
+
+/// One tick, recorded. False when the runtime refuses the state.
+priv fn advance(mut r:Run,x:i32,z:i32,keys:u32) -> bool {
+    let nowhere=play.Land {}
+    advance_in(mut r,mut nowhere,x,z,keys)
+}
+
+/// The same with the scenery of a world, all of it, so no tick waits.
+priv fn advance_in(mut r:Run,mut land:play.Land,x:i32,z:i32,keys:u32) -> bool {
+    if gamerun.OWN_CODE { if !turn(mut r,x,z,keys) { return false } }
+    else if play.step_observed(mut r.s,x,z,keys,mut land,mut r.hit_log)!=1 { return false }
+    let hit=0u64
+    r.missed+=r.hit_log.missed
+    for k in 0u64..r.watch.len() { if using(r.s,r.watch[k]) { r.used[r.watch[k]]=true } }
+    let n=r.steps.len()
+    if n>0 && r.steps[n-1].x==x && r.steps[n-1].z==z && r.steps[n-1].keys==keys { r.steps[n-1].ticks+=1 }
+    else { r.steps.push(Hold { ticks:1,x,z,keys }) }
+    for i in 0u64..r.s.event_count.to_u64() {
+        let e=r.s.events[i]
+        if e.code<26 { r.counts[e.code.to_u64()]+=1 }
+        if e.code==play.EVENT_HIT {
+            // Custom game code supplies the original event only. The shared
+            // rules can also tell two hits apart across a heal in one tick.
+            let detail=if hit<r.hit_log.hits.len() { r.hit_log.hits[hit] } else { play.HitDetail {} }
+            hit+=1
+            let died=if detail.kind==0 { r.s.health==0 || (r.s.status==play.LOST && e.id==0) }
+                else { detail.kind!=play.HIT_TIME && detail.after==0 }
+            // The first 63 and the latest, which is the one that ended the game.
+            if r.hurts.len()==64 { let _=r.hurts.pop() ?? break }
+            r.hurts.push(Hurt { tick:r.s.tick,id:e.id,x:tenth(e.x),y:tenth(e.y),z:tenth(e.z),died,detail })
+        }
+    }
+    listen(mut r)
+    if r.every>0 && r.s.tick%r.every==0 { mark(mut r) }
+    true
+}
+
+priv fn status_word(status:u32) -> str { if status==play.WON { "won" } else if status==play.LOST { "lost" } else { "playing" } }
+
+priv fn loss_json(s:play.State) -> str {
+    let reason=match play.loss_reason(s) {
+        play.LOSS_DAMAGE => "damage"
+        play.LOSS_TIME => "time"
+        play.LOSS_SCRIPTED => "scripted"
+        _ => { return "" }
+    }
+    ",\"loss_reason\":\"$reason\""
+}
+
+priv fn hit_json(h:Hurt) -> str {
+    let d=h.detail
+    let out="{\"tick\":${h.tick},\"id\":${h.id},\"x\":${h.x},\"y\":${h.y},\"z\":${h.z},\"died\":${h.died}"
+    if d.kind!=0 {
+        out.push(",\"cause\":\"${play.HIT_KINDS[d.kind.to_u64()]}\",\"damage\":${d.before-d.after},\"health_before\":${d.before},\"health_after\":${d.after}")
+        if d.contact!=0 && d.contact!=h.id { out.push(",\"contact_id\":${d.contact}") }
+        if d.rule>=0 { out.push(",\"rule\":${d.rule}") }
+    }
+    out.push("}")
+    out
+}
+
+// Omit unused inventory so a legacy report keeps its exact shape.
+priv fn inventory_json(s:play.State) -> str {
+    if play.inventory_mask(s)==0 { return "" }
+    ",\"inventory\":[${s.inventory[0]},${s.inventory[1]},${s.inventory[2]},${s.inventory[3]}]"
+}
+
+/// The common report. `more` is extra JSON, starting with a comma.
+priv fn report(r:Run,more:str) -> str {
+    let s=r.s
+    let p=s.objects[s.player.to_u64()]
+    let out="{\"status\":\"${status_word(s.status)}\",\"ticks\":${s.tick},\"score\":${s.score},\"health\":${s.health},\"lives\":${s.lives}"
+    out.push(inventory_json(s))
+    out.push(",\"collected\":${s.collected},\"total\":${s.total},\"defeated\":${s.defeated},\"enemies\":${s.enemies}")
+    out.push(",\"damage_taken\":${s.hurt_total},\"deaths\":${s.deaths},\"events\":{")
+    let some=false
+    for i in 1u64..26 {
+        if r.counts[i]==0 { continue }
+        if some { out.push(",") }
+        some=true
+        out.push("\"${EVENT_NAMES[i]}\":${r.counts[i]}")
+    }
+    out.push("},\"hurt\":[")
+    for i in 0u64..r.hurts.len() {
+        if i>0 { out.push(",") }
+        out.push(hit_json(r.hurts[i]))
+    }
+    out.push("],\"left\":${ids_json(play.left(s))},\"at\":{\"x\":${tenth(p.x)},\"y\":${tenth(p.y)},\"z\":${tenth(p.z)}},\"digest\":\"${hex(digest_of(r))}\"")
+    let omitted=r.missed+r.counts[play.EVENT_HIT.to_u64()]-r.hurts.len().to_u32()
+    if omitted>0 { out.push(",\"hurt_more\":$omitted") }
+    out.push(loss_json(s))
+    out.push(heard_json(r))
+    if r.every>0 { out.push(",\"trace\":[${std.text.join(r.trace,",")}]") }
+    out.push(more)
+    out.push("}\n")
+    out
+}
+
+priv fn ids_json(ids:Vec<i32>) -> str {
+    let out="["
+    for i in 0u64..ids.len() {
+        if i>0 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out.push("]")
+    out
+}
+
+// Options.
+
+/// The value after `name`, or .None. Options come in pairs after `from`.
+priv fn option(args:Vec<str>,from:u64,name:str) -> Option<str> {
+    let i=from
+    while i+1<args.len() {
+        if args[i]==name { return .Some(args[i+1].clone()) }
+        i+=2
+    }
+    .None
+}
+
+/// A misspelled option must not be ignored: the report would answer another question.
+priv fn known_options(args:Vec<str>,from:u64,names:[str]) -> bool needs { std.sys.Stdio } {
+    let i=from
+    while i<args.len() {
+        let known=for n in names { if n==args[i] { break true } } else { false }
+        if !known || i+1>=args.len() {
+            std.sys.Stdio.eprintln(if known { "${args[i]} needs a value." } else { "Unknown option ${args[i]}." })
+            return false
+        }
+        i+=2
+    }
+    true
+}
+
+/// A whole number option, `usual` when absent, .None after a message.
+priv fn number_option(args:Vec<str>,from:u64,name:str,usual:u32,low:u32,high:u32) -> Option<u32> needs { std.sys.Stdio } {
+    let text=option(args,from,name) ?? return .Some(usual)
+    let n=std.num.parse_u64(text) ?? 18446744073709551615
+    if n>=low.to_u64() && n<=high.to_u64() { return .Some(n.to_u32()) }
+    std.sys.Stdio.eprintln("$name must be a whole number from $low to $high.")
+    .None
+}
+
+/// The payload file as it is, with one level or several.
+priv fn read_payload(path:str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    let file=std.sys.Fs.read_regular_bounded(path,PAYLOAD_LIMIT) ?? {
+        std.sys.Stdio.eprintln("Cannot read the payload. Make one with play pack.")
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move file))
+}
+
+/// Tick 0 of a game with one level.
+priv fn begin(payload:Vec<u8>,seed:u32) -> Option<play.State> needs { std.sys.Stdio } {
+    let s=play.State {}
+    if !play.start(mut s,payload,seed) {
+        let empty=payload.len()>=12 && std.bytes.load_u32_le(payload,8)==0
+        std.sys.Stdio.eprintln(if empty { "A game needs 1 to 128 placements and this payload has 0." } else { "The payload is not valid. Make one with play pack." })
+        return .None
+    }
+    .Some(move s)
+}
+
+priv fn write_file(path:str,bytes:Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write(path,bytes)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Cannot write $path.")
+            return false
+        }
+    }
+    true
+}

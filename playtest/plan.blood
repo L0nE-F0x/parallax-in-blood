@@ -1,0 +1,192 @@
+namespace playtest
+
+// A plan is what a player did: controls held for a number of ticks.
+priv const PLAN_LIMIT:u64 = 8388608
+priv const MAX_STEPS:u64 = 20000
+priv const MAX_TICKS:u32 = 72000
+
+@derive(Copy) priv struct Hold { ticks:u32 = 1, x:i32 = 0, z:i32 = 0, keys:u32 = 0 }
+
+priv struct Plan {
+    steps:Vec<Hold> = []
+    levels:Vec<Vec<Hold>> = []          // instead of steps, for a game with levels
+    status:Option<str> = .None
+    min_score:Option<u64> = .None
+}
+
+/// A plan, or a sentence about what is wrong with it.
+priv enum Read { Fine { plan:Plan }, Wrong { why:str } }
+
+priv fn whole(v:std.json.Value,low:i64,high:i64) -> Option<i64> {
+    let n=v.as_i64() ?? return .None
+    if n<low || n>high { .None } else { .Some(n) }
+}
+
+priv fn read_plan(bytes:[u8]) -> Read {
+    let doc=try { std.json.decode_bytes<std.json.Value>(bytes)? } catch {
+        std.json.Bad { .. } => { return .Wrong { why:"The plan is not valid JSON." } }
+    }
+    single_document(doc)
+}
+
+priv fn single_document(doc:std.json.Value) -> Read {
+    if doc.get_first_view("levels").is_some() { return .Wrong { why:"The plan has a list named levels, but this game has one level. Use a list named steps." } }
+    let plan=Plan {}
+    let why=read_steps(mut plan.steps,doc.get("steps") ?? .Null,1)
+    if why.is_empty() { why=read_aims(mut plan,doc) }
+    if why.is_empty() { .Fine { plan } } else { .Wrong { why } }
+}
+
+/// The plan of a game with `count` levels. A level without steps is allowed:
+/// the run then waits at its start.
+priv fn read_level_plan(bytes:[u8],count:u64) -> Read {
+    let doc=try { std.json.decode_bytes<std.json.Value>(bytes)? } catch {
+        std.json.Bad { .. } => { return .Wrong { why:"The plan is not valid JSON." } }
+    }
+    level_document(doc,count)
+}
+
+priv fn level_document(doc:std.json.Value,count:u64) -> Read {
+    if doc.get_first_view("steps").is_some() { return .Wrong { why:"This game has $count levels, so the plan needs a list named levels with the steps of each: {\"levels\":[{\"steps\":[...]},...]}." } }
+    let .List { items:rows }=doc.get("levels") ?? .Null else { return .Wrong { why:"The plan needs a list named levels." } }
+    if rows.len()==0 || rows.len()>count { return .Wrong { why:"The plan has ${rows.len()} levels and this game has $count." } }
+    let plan=Plan {}
+    for i in 0u64..rows.len() {
+        let .Object { keys:names }=rows[i] else { return .Wrong { why:"Level ${i+1} must be an object with steps." } }
+        for k in 0u64..names.len() { if names[k]!="steps" { return .Wrong { why:"Level ${i+1} has an unknown field ${names[k]}. Use steps." } } }
+        let steps:Vec<Hold> = []
+        let why=read_steps(mut steps,rows[i].get("steps") ?? .Null,0)
+        if !why.is_empty() { return .Wrong { why:"Level ${i+1}: $why" } }
+        plan.levels.push(move steps)
+    }
+    let why=read_aims(mut plan,doc)
+    if why.is_empty() { .Fine { plan } } else { .Wrong { why } }
+}
+
+/// What is wrong with these steps, or nothing.
+priv fn read_steps(mut out:Vec<Hold>,list:std.json.Value,least:u64) -> str {
+    let .List { items:rows }=list else { return "The plan needs a list named steps." }
+    if rows.len()<least || rows.len()>MAX_STEPS { return "A plan needs $least to $MAX_STEPS steps." }
+    let total=0u32
+    for i in 0u64..rows.len() {
+        let .Object { keys:names,values }=rows[i] else { return "Step $i must be an object." }
+        let hold=Hold { ticks:0 }
+        let turn=-1i32
+        let tilt=0i32
+        for k in 0u64..names.len() {
+            let name=names[k]
+            let value=values[k]
+            let bit=match name { "dash" => play.DASH, "action" => play.ACTION, "jump" => play.JUMP, _ => 0u32 }
+            if bit!=0 {
+                let down=value.as_bool() ?? { return "Step $i: $name must be true or false." }
+                if down { hold.keys|=bit }
+            } else if name=="ticks" {
+                hold.ticks=(whole(value,1,MAX_TICKS.to_i64()) ?? { return "Step $i: ticks must be 1 to $MAX_TICKS." }).to_u32()
+            } else if name=="x" || name=="z" {
+                let n=(whole(value,-100,100) ?? { return "Step $i: $name must be a whole number from -100 to 100." }).to_i32()
+                if name=="x" { hold.x=n } else { hold.z=n }
+            } else if name=="turn" {
+                turn=(whole(value,0,4095) ?? { return "Step $i: turn must be 0 to 4095, in 4096ths of a full turn." }).to_i32()
+            } else if name=="tilt" {
+                tilt=(whole(value,-1024,1023) ?? { return "Step $i: tilt must be -1024 to 1023, in 4096ths of a full turn." }).to_i32()
+            } else { return "Step $i has an unknown field $name. Use ticks, x, z, dash, action, jump, turn and tilt." }
+        }
+        if turn>=0 { hold.keys|=play.look_units(turn,tilt) } else if tilt!=0 { return "Step $i: tilt needs turn." }
+        if hold.ticks==0 { return "Step $i needs ticks." }
+        total+=hold.ticks
+        if total>MAX_TICKS { return "A plan holds at most $MAX_TICKS ticks." }
+        out.push(hold)
+    }
+    ""
+}
+
+priv fn read_aims(mut plan:Plan,doc:std.json.Value) -> str {
+    if doc.get_first_view("status") is .Some(v) {
+        let word=v.as_str() ?? ""
+        if word!="won" && word!="lost" && word!="playing" { return "The plan's status must be won, lost or playing." }
+        plan.status=.Some(word)
+    }
+    if doc.get_first_view("min_score") is .Some(v) {
+        plan.min_score=.Some((whole(v,0,4000000000) ?? { return "min_score must be a whole number from 0." }).to_u64())
+    }
+    ""
+}
+
+priv fn plan_json(steps:Vec<Hold>) -> str { "${steps_json(steps)}\n" }
+
+// Print a new plan only on request. The pilot and every replay keep the
+// historical domain of independent X and Z commands, including diagonals.
+priv fn stick_command(path:str) -> Option<str> needs { std.sys.Fs,std.sys.Stdio } {
+    let bytes=std.sys.Fs.read_regular_bounded(path,PLAN_LIMIT) ?? return problem("Cannot read the plan. Choose a JSON file up to 8 MiB.")
+    let doc=try { std.json.decode_bytes<std.json.Value>(bytes)? } catch {
+        std.json.Bad { .. } => { return problem("The plan is not valid JSON.") }
+    }
+    let .Object { keys:names }=doc else { return problem("The plan must be an object with steps or levels.") }
+    for i in 0u64..names.len() {
+        let name=names[i]
+        for k in 0u64..i { if names[k]==name { return problem("Use each plan field only once.") } }
+        if name!="steps" && name!="levels" && name!="status" && name!="min_score" && name!="seed" {
+            return problem("The plan has an unknown field. Use steps or levels, status, min_score and seed.")
+        }
+    }
+    let read=if doc.get_first_view("levels").is_some() { level_document(doc,play.MAX_LEVELS) } else { single_document(doc) }
+    let plan=match read { .Fine { plan:p } => p, .Wrong { why } => { return problem(why) } }
+    let extra=""
+    if doc.get_first_view("seed") is .Some(value) {
+        let seed=whole(value,0,4294967295) ?? return problem("The seed must be an unsigned 32-bit integer.")
+        extra.push(",\"seed\":$seed")
+    }
+    if plan.status is .Some(word) { extra.push(",\"status\":\"$word\"") }
+    if plan.min_score is .Some(score) { extra.push(",\"min_score\":$score") }
+    let changes=StickChanges {}
+    if plan.levels.is_empty() { stick_steps(mut plan.steps,1,mut changes) }
+    else {
+        for i in 0u64..plan.levels.len() { stick_steps(mut plan.levels[i],i+1,mut changes) }
+    }
+    let body=if plan.levels.is_empty() { plan_json(plan.steps) } else { level_plan_json(plan.levels) }
+    let prefix=body.strip_suffix("}\n") ?? return problem("Could not encode a stick plan.")
+    let out="$prefix$extra}\n"
+    if out.len()>PLAN_LIMIT { return problem("The converted plan exceeds 8 MiB. Use fewer steps.") }
+    if changes.count>0 {
+        std.sys.Stdio.eprintln("Adjusted ${changes.count} steps for stick input. Replay the new plan to check the result.")
+        for line in changes.details { std.sys.Stdio.eprintln(line) }
+    }
+    .Some(move out)
+}
+
+priv struct StickChanges { count:u64 = 0, details:Vec<str> = [] }
+
+priv fn stick_steps(mut steps:Vec<Hold>,level:u64,mut changes:StickChanges) {
+    let tick=1u32
+    for i in 0u64..steps.len() {
+        let h=steps[i]
+        let (x,z)=play.stick_percent(h.x,h.z)
+        if x!=h.x || z!=h.z {
+            if changes.count<8 {
+                changes.details.push("Level $level, step $i, tick $tick, (${h.x}, ${h.z}) to ($x, $z) for ${h.ticks} ticks.")
+            }
+            changes.count+=1
+            steps[i].x=x
+            steps[i].z=z
+        }
+        tick+=h.ticks
+    }
+}
+
+priv fn level_plan_json(levels:Vec<Vec<Hold>>) -> str { "{\"levels\":[${std.text.join([steps_json(l) for l in levels],",")}]}\n" }
+
+priv fn steps_json(steps:Vec<Hold>) -> str {
+    let out="{\"steps\":["
+    for i in 0u64..steps.len() {
+        let h=steps[i]
+        if i>0 { out.push(",") }
+        out.push("{\"ticks\":${h.ticks},\"x\":${h.x},\"z\":${h.z}")
+        if (h.keys&play.DASH)!=0 { out.push(",\"dash\":true") }
+        if (h.keys&play.ACTION)!=0 { out.push(",\"action\":true") }
+        if (h.keys&play.JUMP)!=0 { out.push(",\"jump\":true") }
+        if play.units_of(h.keys) is .Some((turn,tilt)) { out.push(",\"turn\":$turn,\"tilt\":$tilt") }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}

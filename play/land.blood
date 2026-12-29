@@ -1,0 +1,204 @@
+namespace play
+
+// The solid scenery of a large world. It never moves, so it is no part of
+// State. The host fills in whole squares as they load, see squares/.
+//
+// A tick that needs a square which is not here yet is taken back as a whole,
+// see step_in. A slow disk or network can delay a game but never change it.
+pub const SQUARE:f64 = 128.0
+pub const WAIT:i32 = -1
+/// State.support for a player who stands on scenery.
+pub const LAND:u32 = 4294967295
+
+priv const SIDE:u64 = 64        // squares along the world, the middle one is 32
+priv const BINS:u64 = 8         // each square has 8 by 8 bins of 16 m
+priv const BIN:f64 = 16.0
+
+/// A body that stops others: an upright box, turned by its yaw, or a cylinder.
+@repr(C) @derive(Copy)
+pub struct Block {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0             // foot above the ground
+    pub z:f64 = 0.0
+    pub half_x:f64 = 0.0
+    pub half_z:f64 = 0.0
+    pub reach:f64 = 0.0         // radius, or the box's outer radius
+    pub tall:f64 = 0.0
+    pub sin:f64 = 0.0
+    pub cos:f64 = 1.0
+    pub id:u32 = 0
+    pub round:bool = false
+}
+
+/// One square and everything solid in it. `low` and `high` enclose all of it,
+/// also what hangs over the edge.
+pub struct Square {
+    low_x:f64 = 0.0
+    low_z:f64 = 0.0
+    high_x:f64 = 0.0
+    high_z:f64 = 0.0
+    corner_x:f64 = 0.0
+    corner_z:f64 = 0.0
+    here:bool = false
+    blocks:Vec<Block> = []
+    first:Vec<u32> = []         // where each bin starts in `order`, and the end
+    order:Vec<u32> = []         // a block is in every bin that it touches
+}
+
+/// Only the functions here change it. The fields are public because otherwise
+/// no other package could write `play.Land {}`, which is a game without a world.
+pub struct Land {
+    pub squares:Vec<Square> = []
+    pub at:Vec<u32> = []            // SIDE by SIDE, number of the square + 1
+    pub wide:f64 = 0.0              // how far anything hangs over an edge
+    pub used:Vec<std.cell.Cell<u32>> = [] // when somebody last looked into it, see trim
+    pub now:u32 = 1
+    pub asked:Vec<std.cell.Cell<bool>> = []
+    pub missed:std.cell.Cell<bool> = std.cell.Cell.new(false)
+    pub removed:Vec<u64> = []      // projection of fired scenery rules
+    pub removed_columns:u64 = 0   // quick rejection for unaffected squares
+}
+
+priv fn square_at(v:f64) -> i32 { std.num.clamp((v/SQUARE+0.5).floor(),-32.0,31.0).to_i32()+32 }
+
+/// Announce a square that has something in it, with the bounds of all of that.
+/// Returns its number, counted from 0. The host does this once for each square
+/// before the first tick.
+pub fn Land.announce(mut l:Land,rx:i32,rz:i32,low_x:f64,low_z:f64,high_x:f64,high_z:f64) -> u64 {
+    if l.at.is_empty() { for _ in 0u64..SIDE*SIDE { l.at.push(0) } }
+    let q=Square { low_x,low_z,high_x,high_z,corner_x:rx.to_f64()*SQUARE-SQUARE/2.0,corner_z:rz.to_f64()*SQUARE-SQUARE/2.0 }
+    l.wide=larger(l.wide,larger(larger(q.corner_x-low_x,high_x-q.corner_x-SQUARE),larger(q.corner_z-low_z,high_z-q.corner_z-SQUARE)))
+    l.squares.push(move q)
+    l.asked.push(std.cell.Cell.new(false))
+    l.used.push(std.cell.Cell.new(0u32))
+    l.at[(rz+32).to_u64()*SIDE+(rx+32).to_u64()]=l.squares.len().to_u32()
+    l.squares.len()-1
+}
+
+priv fn bin_of(v:f64) -> u64 { std.num.clamp((v/BIN).floor(),0.0,7.0).to_u64() }
+
+/// The square is here. Its blocks go into bins, so a body looks at few of them.
+pub fn Land.put(mut l:Land,n:u64,move blocks:Vec<Block>) {
+    let count=[0u32;65]
+    let corner=(l.squares[n].corner_x,l.squares[n].corner_z)
+    for b in blocks {
+        for bz in bin_of(b.z-b.reach-corner.1)..=bin_of(b.z+b.reach-corner.1) {
+            for bx in bin_of(b.x-b.reach-corner.0)..=bin_of(b.x+b.reach-corner.0) { count[bz*BINS+bx+1]+=1 }
+        }
+    }
+    for i in 0u64..64 { count[i+1]+=count[i] }
+    let first:Vec<u32> = [count[i] for i in 0u64..65]
+    let order:Vec<u32> = [0u32 for _ in 0u64..count[64].to_u64()]
+    for i in 0u64..blocks.len() {
+        let b=blocks[i]
+        for bz in bin_of(b.z-b.reach-corner.1)..=bin_of(b.z+b.reach-corner.1) {
+            for bx in bin_of(b.x-b.reach-corner.0)..=bin_of(b.x+b.reach-corner.0) {
+                order[count[bz*BINS+bx].to_u64()]=i.to_u32()
+                count[bz*BINS+bx]+=1
+            }
+        }
+    }
+    l.squares[n].blocks=move blocks
+    l.squares[n].first=move first
+    l.squares[n].order=move order
+    l.squares[n].here=true
+    l.asked[n].set(false)
+    let now=l.now
+    l.used[n].set(now)
+}
+
+pub fn Land.drop(mut l:Land,n:u64) {
+    l.squares[n].here=false
+    l.squares[n].blocks=[]
+    l.squares[n].first=[]
+    l.squares[n].order=[]
+}
+
+pub fn Land.has(l:Land,n:u64) -> bool { l.squares[n].here }
+pub fn Land.is_empty(l:Land) -> bool { l.squares.is_empty() }
+
+/// Keep at most `most` squares and drop those that nobody has looked into for
+/// longest. It never changes a game: what is needed again is asked for again.
+/// A host calls it now and then, for example once a second.
+pub fn Land.trim(mut l:Land,most:u64) {
+    l.now+=1
+    let ages:Vec<u32> = [l.used[n].get() for n in 0u64..l.squares.len() if l.squares[n].here]
+    if ages.len()<=most { return }
+    ages.sort()
+    let last=ages[ages.len()-most-1]
+    for n in 0u64..l.squares.len() { if l.squares[n].here && l.used[n].get()<=last { l.drop(n) } }
+}
+
+/// The squares that ticks have asked for in vain since the last call.
+pub fn Land.wanted(l:Land) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for n in 0u64..l.squares.len() { if l.asked[n].replace(false) && !l.squares[n].here { out.push(n) } }
+    out
+}
+
+/// Every block whose outer circle touches the box, each once. The order
+/// depends on the world alone, not on what was loaded first.
+pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> {
+    let out:Vec<Block> = []
+    if l.squares.is_empty() { return out }
+    for rz in square_at(z0-l.wide)..=square_at(z1+l.wide) {
+        for rx in square_at(x0-l.wide)..=square_at(x1+l.wide) {
+            let square=rz.to_u64()*SIDE+rx.to_u64()
+            let n=l.at[square].to_u64()
+            if n==0 { continue }
+            let q=l.squares[n-1]
+            if q.low_x>x1 || q.high_x<x0 || q.low_z>z1 || q.high_z<z0 { continue }
+            l.used[n-1].set(l.now)
+            if !q.here {
+                l.asked[n-1].set(true)
+                l.missed.set(true)
+                continue
+            }
+            let filtered=(l.removed_columns>>rx.to_u32())&1!=0
+            let bx0=bin_of(x0-q.corner_x)
+            let bz0=bin_of(z0-q.corner_z)
+            for bz in bz0..=bin_of(z1-q.corner_z) {
+                for bx in bx0..=bin_of(x1-q.corner_x) {
+                    for i in q.first[bz*BINS+bx].to_u64()..q.first[bz*BINS+bx+1].to_u64() {
+                        let b=q.blocks[q.order[i].to_u64()]
+                        if b.x-b.reach>x1 || b.x+b.reach<x0 || b.z-b.reach>z1 || b.z+b.reach<z0 { continue }
+                        // It is in several bins. Only the first one here counts.
+                        if larger_bin(bin_of(b.x-b.reach-q.corner_x),bx0)!=bx || larger_bin(bin_of(b.z-b.reach-q.corner_z),bz0)!=bz { continue }
+                        if filtered && l.removed.contains((square<<32)|b.id.to_u64()) { continue }
+                        out.push(b)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Height of the ground in metres. The land is flat until hills come.
+pub fn ground_at(_l:Land,_x:f64,_z:f64) -> f64 { 0.0 }
+
+priv fn larger_bin(a:u64,b:u64) -> u64 { if a>b { a } else { b } }
+
+/// Does a circle that moves by (dx, dz) meet scenery between two heights?
+/// The part of the way until then, or 2. Long ways go in pieces, so that they
+/// only ask for the squares they really cross.
+priv fn first_hit(l:Land,x:f64,z:f64,dx:f64,dz:f64,r:f64,y:f64,tall:f64) -> f64 {
+    if l.squares.is_empty() { return 2.0 }
+    let parts=(larger(dx.abs(),dz.abs())/BIN).to_i32()+1
+    let best=2.0f64
+    // sweep_past keeps the corners of a box square, so they stick out by more than r.
+    let far=r*1.5
+    for p in 0i32..parts {
+        let ax=x+dx*p.to_f64()/parts.to_f64()
+        let az=z+dz*p.to_f64()/parts.to_f64()
+        let bx=x+dx*(p+1).to_f64()/parts.to_f64()
+        let bz=z+dz*(p+1).to_f64()/parts.to_f64()
+        for b in blocks_in(l,smaller(ax,bx)-far,smaller(az,bz)-far,larger(ax,bx)+far,larger(az,bz)+far) {
+            // A shot has no height. It still hits the very top of a wall.
+            if (if tall==0.0 { y>=b.y && y<=b.y+b.tall } else { overlaps(y,tall,b.y,b.tall) }) { best=smaller(best,sweep_past(b,x,z,dx,dz,r)) }
+        }
+        // Nothing in a later piece can be nearer.
+        if best<=(p+1).to_f64()/parts.to_f64() { break }
+    }
+    best
+}

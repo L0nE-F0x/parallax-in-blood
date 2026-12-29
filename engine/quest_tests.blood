@@ -1,0 +1,45 @@
+namespace engine
+
+test "parallel gather branches share a gated recipe with a one-shot result" {
+    let a=QuestStep { id:0 }
+    a.grant[2]=2
+    let b=QuestStep { id:31 }
+    b.grant[7]=1
+    let craft=QuestStep { id:20,prerequisites:2147483649 }
+    craft.consume[2]=1
+    craft.consume[7]=1
+    craft.grant[4]=1
+    for reverse in [true,false] {
+        let q=start_quest()
+        let first=if reverse { b } else { a }
+        let second=if reverse { a } else { b }
+        assert complete_step(mut q,first) && step_done(q,first.id)
+        assert !complete_step(mut q,first) && !complete_step(mut q,craft)
+        assert complete_step(mut q,second) && can_complete(q,craft)
+        assert item_count(q,2)==.Some(2u16) && item_count(q,7)==.Some(1u16)
+        assert complete_step(mut q,craft) && !complete_step(mut q,craft)
+        assert item_count(q,2)==.Some(1u16) && item_count(q,7)==.Some(0u16)
+        assert item_count(q,4)==.Some(1u16)
+    }
+}
+
+test "inventory overflows and invalid step IDs leave state unchanged" {
+    let q=start_quest()
+    let add=QuestStep { id:0 }
+    add.grant[7]=65535
+    assert complete_step(mut q,add)
+    let next=QuestStep { id:1 }
+    next.grant[0]=4
+    next.grant[7]=65535
+    assert !complete_step(mut q,next) && !step_done(q,1) && item_count(q,0)==.Some(0u16)
+    next.grant[7]=1
+    assert !complete_step(mut q,next)
+    next.consume[7]=1
+    next.consume[0]=1
+    assert !complete_step(mut q,next) && item_count(q,7)==.Some(65535u16)
+    next.consume[0]=0
+    assert complete_step(mut q,next) && item_count(q,0)==.Some(4u16)
+    assert !step_done(q,32) && !complete_step(mut q,QuestStep { id:32 })
+    assert !complete_step(mut q,QuestStep { id:2,prerequisites:4 })
+    assert item_count(q,8) is .None
+}

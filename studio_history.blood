@@ -1,0 +1,680 @@
+namespace parallax
+
+// Browsing existing recovery points never modifies or publishes them.
+// The list of filenames lives for one click. A view holds only its token,
+// two generation stamps and the bounded public change rows.
+priv const HISTORY_OPEN:i32 = 1050
+priv const HISTORY_EARLIER:i32 = 1051
+priv const HISTORY_LATER:i32 = 1052
+priv const HISTORY_REFRESH:i32 = 1053
+priv const HISTORY_LEAVE:i32 = 1054
+priv const HISTORY_FILTER:i32 = 1055
+priv const HISTORY_USE:i32 = 1057
+priv const HISTORY_CANCEL:i32 = 1058
+priv const HISTORY_LIMIT:u64 = 4096
+priv const HISTORY_SLOTS:u64 = 2048
+priv const HISTORY_LIVE:i32 = 0
+priv const HISTORY_READY:i32 = 1
+priv const HISTORY_STALE:i32 = 2
+priv const HISTORY_EMPTY:i32 = 3
+priv const HISTORY_UNAVAILABLE:i32 = 4
+priv const HISTORY_MISSING:i32 = 5
+priv const HISTORY_RELOAD:i32 = 6
+priv const HISTORY_BUSY:i32 = 7
+priv const HISTORY_INVALID:i32 = 8
+priv const HISTORY_FULL:i32 = 9
+priv const HISTORY_COMPARING:i32 = 10  // display state only, preserves the saved rows
+priv const HISTORY_DIR:str = ".mcp-history"
+
+priv struct HistoryView {
+    state:i32=0
+    token:str=""
+    stamp:str=""
+    file:str=""
+    scene_stamp:str=""
+    manifest_stamp:str=""
+    base_revision:str=""
+    squares:Vec<SquareStamp> = []
+    streamed:bool=false
+    initial_stamps:u64=0
+    position:i32=0
+    count:i32=0
+    dirty:bool=false
+    playback:Vec<HistoryPlay> = []
+    recording:str=""
+    play_revision:str=""
+    changes:ChangeLog=ChangeLog {}
+    selected:i32=0
+    only:i32=0
+    filtered:ChangeLog=ChangeLog {}
+}
+
+priv fn history_token(name:str) -> bool {
+    if name.len()!=36 || name.byte(19)!=45 || !name.ends_with(".pxs") { return false }
+    for i in 0u64..32 {
+        if i==19 { continue }
+        let c=name.byte(i)
+        if !(c>=48 && c<=57 || i>19 && c>=97 && c<=102) { return false }
+    }
+    true
+}
+
+priv fn history_mark(scene:str) -> str {
+    let hash=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(scene)))
+    hash[0..8].clone()
+}
+
+// A marked snapshot follows its scene file across renames of the level
+// and changes in play order. Do not guess where an unmarked save belongs.
+priv fn history_for(name:str,mark:str,several:bool) -> bool {
+    if name.len()==37 && name.ends_with(".json") {
+        return history_token("${name[0..32]}.pxs")
+    }
+    if name.ends_with(".pxw") && (name.len()==36 || name.len()==45) {
+        return history_for("${name[0..name.len()-4]}.pxs",mark,several)
+    }
+    if name.len()==36 { return !several && history_token(name) }
+    if name.len()!=45 || !name.ends_with("-${mark}.pxs") { return false }
+    history_token("${name[0..32]}.pxs")
+}
+
+// Bound before allocating. Irrelevant files still count towards the directory
+// limit. Never follow a symlink or read the archive payload during discovery.
+priv fn history_names(path:str,mark:str,several:bool,reserve:u64) -> Option<Vec<str>> needs { std.os.Libc } {
+    let dir=std.os.DirFd.open_dir_nofollow(path) ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor=std.os.DirCursor.new()
+    let scratch=std.bytes.Bytes.zeroed(8192u64)
+    let names:Vec<str> = []
+    for index in 0u64..HISTORY_SLOTS+1 {
+        let entry=cursor.next(dir,mut scratch,8192u64) ?? return .None
+        let .Some(d)=entry else { break }
+        if index+reserve>=HISTORY_SLOTS { return .None }
+        if reserve>0 { continue }
+        if (d.name_len!=36 && d.name_len!=37 && d.name_len!=45) || (d.dtype!=0 && d.dtype!=8) { continue }
+        let name=widget_text(scratch.view_range(d.name_off,d.name_off+d.name_len))
+        if history_for(name,mark,several) { names.push(move name) }
+    }
+    names.sort()
+    .Some(move names)
+}
+
+priv fn scene_state(text:str) -> Option<EditState> {
+    if !stable_scene(text) || text.len()>PROJECT_SCENE_BYTES { return .None }
+    let layout=Layout {}
+    let s=Settings {}
+    if !parse_layout(text,mut layout,mut s,true) { return .None }
+    .Some(EditState { scene:move layout,exposure:s.exposure,sun:s.sun,cover:s.cover })
+}
+
+// Identical saved states have no synthetic "scene updated" row. Compare
+// placement IDs, never row indices. Do not put old game dialogue in the log.
+priv fn history_compare(old:str,now:str,file:str) -> Option<ChangeLog> {
+    let a=scene_state(old)?
+    let b=scene_state(now)?
+    let log=ChangeLog { history:true,file:file.clone() }
+    // Zero is reserved for temporary replay highlights. A terrain-only
+    // edit still needs a real change number when its scene bytes match.
+    if old!=now { change_log(mut log,file,a,b,true,[]) } else { log.number=1 }
+    .Some(move log)
+}
+
+priv fn history_pick(names:Vec<str>,token:str,action:i32) -> Option<u64> {
+    if names.is_empty() { return .None }
+    if token.is_empty() || action==HISTORY_OPEN { return .Some(names.len()-1) }
+    for i in 0u64..names.len() {
+        if names[i]!=token { continue }
+        if action==HISTORY_EARLIER && i>0 { return .Some(i-1) }
+        if action==HISTORY_LATER && i+1<names.len() { return .Some(i+1) }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn history_load(mut h:HistoryView,p:Project,key:i32) -> i32 needs { std.sys.Fs,Desktop,std.os.Libc } {
+    h.playback.clear()
+    h.recording=""
+    h.play_revision=""
+    if p.root.is_empty() || !p.levels_problem.is_empty() || !stable_scene(p.original) ||
+        std.os.target() is .Windows { return HISTORY_UNAVAILABLE }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { return HISTORY_BUSY }
+    defer Desktop.project_unlock(lock)
+    if !project_current(p) { return HISTORY_RELOAD }
+    let dir=std.path.join(p.root,HISTORY_DIR)
+    let info=std.sys.Fs.lstat(dir) ?? return HISTORY_EMPTY
+    if info.kind is .Symlink { return HISTORY_INVALID }
+    let folder=project_file(p.root,HISTORY_DIR) ?? return HISTORY_INVALID
+    let mark=history_mark(p.scene)
+    for level in p.levels {
+        if level.scene!=p.scene && history_mark(level.scene)==mark { return HISTORY_UNAVAILABLE }
+    }
+    let found=history_names(folder,mark,p.levels.len()>1,0)
+    let names=found ?? return HISTORY_FULL
+    if names.is_empty() { return HISTORY_EMPTY }
+    let pick=history_pick(names,h.token,key) ?? return HISTORY_MISSING
+    let path=std.path.join(HISTORY_DIR,names[pick])
+    let stamp=invite_stamp(p.root,path) ?? return HISTORY_INVALID
+    if h.token==names[pick] && h.stamp!=stamp && key!=HISTORY_OPEN { return HISTORY_MISSING }
+    // Keep the position of an unreadable snapshot so an older valid one
+    // remains reachable. Never display the previous rows under a new name.
+    h.count=names.len().to_i32()
+    h.position=pick.to_i32()+1
+    h.token=names[pick].clone()
+    h.stamp=move stamp
+    h.squares.clear()
+    h.streamed=false
+    h.manifest_stamp=invite_stamp(p.root,"parallax.json") ?? return HISTORY_RELOAD
+    h.base_revision=if !h.token.ends_with(".json") { invite_revision(p) ?? "" } else { "" }
+    let rows=if h.token.ends_with(".json") {
+        let old=project_text(p.root,path,65536) ?? return HISTORY_INVALID
+        history_bindings(old,p.manifest,p.original,p.at) ?? return HISTORY_INVALID
+    } else if h.token.ends_with(".pxw") {
+        let side="$path.world"
+        let stamp=square_stamp(p.root,side) ?? return HISTORY_INVALID
+        h.streamed= !stamp.is_empty()
+        h.squares.push(SquareStamp { path:side.clone(),stamp:move stamp })
+        history_world(p.root,p.scene,h.token,p.original,mut h.squares) ?? return HISTORY_INVALID
+    } else {
+        let side="$path.world"
+        let stamp=square_stamp(p.root,side) ?? return HISTORY_INVALID
+        let index="${world_folder(p.scene)}/index.pxr"
+        let bound=square_stamp(p.root,index) ?? return HISTORY_INVALID
+        h.streamed= !bound.is_empty() || !stamp.is_empty()
+        h.squares.push(SquareStamp { path:side.clone(),stamp:move stamp })
+        h.squares.push(SquareStamp { path:index.clone(),stamp:move bound })
+        let text=project_text(p.root,path,PROJECT_SCENE_BYTES) ?? return HISTORY_INVALID
+        history_compare(text,p.original,p.scene) ?? return HISTORY_INVALID
+    }
+    h.scene_stamp=invite_stamp(p.root,p.scene) ?? return HISTORY_RELOAD
+    h.initial_stamps=h.squares.len()
+    h.changes=move rows
+    HISTORY_READY
+}
+
+// Use the scene as one local edit, never as a direct overwrite. A recovery
+// draft is reserved first, using the same ownership checks as Combine. The
+// ordinary Save path must still accept the current manifest and scene.
+priv fn history_stage(p:Project,mut j:Journey,mut draft:Draft,older:str) -> str needs { std.sys.Fs } {
+    if p.root.is_empty() || p.mode!=0 || !j.editor.project || p.slots!=j.editor.slots ||
+       !stable_scene(older) || !stable_scene(p.original) {
+        return "Open a saved scene with stable object IDs first."
+    }
+    if project_dirty(p,j) { return "Save or undo your local changes before using a snapshot." }
+    if (try std.sys.Fs.lstat(std.path.join(p.root,world_folder(p.scene)))) is .Ok {
+        return "This level has streamed squares. Use project_revert to restore the world together."
+    }
+    let (scene,settings)=validated_layout(j,older,true,p.slots) ??
+        return "Check missing model slots and placements outside this world."
+    if !valid_game_scene(p.manifest,scene) || (game_used(scene.game) &&
+        (environment_fields(p.manifest) ?? return "Check the project file.").2!=GAME) {
+        return "The snapshot does not fit this game. Restore the matching project settings first."
+    }
+    for i in 0u64..j.editor.scene.count {
+        let item=j.editor.scene.items[i]
+        if !listed(j.editor.locked,item.id) && !listed(j.editor.hidden,item.id) { continue }
+        if combine_row(scene,item.id) is .Some(k) && item==scene.items[k] { continue }
+        return "Show and unlock object #${item.id} in the Outliner before changing it."
+    }
+    combine_selection(j.editor.scene,mut scene)
+    // Undo, redo and a crash-recovered draft must all keep both ID ranges.
+    scene.next_id=std.num.max(scene.next_id,j.editor.scene.next_id)
+    scene.game.next_rule_id=std.num.max(next_rule(scene.game),next_rule(j.editor.scene.game))
+    let text=encode_project_scene(scene,settings,p.slots)
+    if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None {
+        return "The snapshot cannot be saved with the current model slots and object IDs."
+    }
+    let now=j.editor.scene.clone()
+    now.next_id=scene.next_id
+    now.game.next_rule_id=scene.game.next_rule_id
+    if text==encode_project_scene(now,j.settings,p.slots) { return "This snapshot already matches the saved scene." }
+    if !project_current(p) { return "The project changed. Reload and review the snapshot again." }
+    let data=draft_header(p)
+    data.push(text)
+    if !draft_store(mut draft,p,move data) {
+        return "Cannot create the draft. Check for an earlier recovery draft, another editor or a full disk."
+    }
+    remember_scene(mut j)
+    let state=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover }
+    restore_edit(mut j,move state)
+    ""
+}
+
+priv fn history_use(mut h:HistoryView,p:Project,mut j:Journey,mut draft:Draft) -> str needs { Desktop,std.sys.Fs } {
+    if h.state!=HISTORY_READY || !h.token.ends_with(".pxs") ||
+       !history_for(h.token,history_mark(p.scene),p.levels.len()>1) {
+        return "Choose a scene snapshot of this level first."
+    }
+    if h.only>0 { return "Choose Show all to review the whole scene first." }
+    if !h.playback.is_empty() { return "Wait for Compare play to finish." }
+    if h.changes.overflow { return "The change list is incomplete. Review this snapshot with project_history first." }
+    let lock=Desktop.project_lock(p.root)
+    if lock<0 { return "Project busy. Try the snapshot again." }
+    defer Desktop.project_unlock(lock)
+    history_check(mut h,p,j,project_current(p))
+    if h.state!=HISTORY_READY || h.dirty { return "Refresh History on a clean saved scene first." }
+    if h.base_revision.is_empty() || invite_revision(p)!=.Some(h.base_revision.clone()) {
+        h.state=HISTORY_STALE
+        history_present(h)
+        return "Saved files changed. Reload and review the snapshot again."
+    }
+    let path=std.path.join(HISTORY_DIR,h.token)
+    if square_stamp(p.root,"$path.world")!=.Some("") {
+        return "This snapshot belongs to a streamed world. Restore the matching world together."
+    }
+    let file=project_file(p.root,path) ?? return "The selected snapshot is missing."
+    let info=std.sys.Fs.lstat(file) ?? return "The selected snapshot is missing."
+    if info.nlink!=1 { return "Use an unlinked copy of this snapshot." }
+    let older=project_text(p.root,path,PROJECT_SCENE_BYTES) ?? return "Cannot read the selected snapshot."
+    if invite_stamp(p.root,path)!=.Some(h.stamp.clone()) { return "Snapshot changed. Open History again." }
+    history_stage(p,mut j,mut draft,older)
+}
+
+// Headless transport for project_history. Both files are private copies
+// made under the library lock. The same rows also feed the Studio dock.
+priv fn history_cli(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if words.len()==7 {
+        let level=std.num.parse_u64(words[4]) ?? return 2
+        let first=std.num.parse_u64(words[5]) ?? return 2
+        let only=std.num.parse_u64(words[6]) ?? return 2
+        if only>2147483646 || level==0 || level>play.MAX_LEVELS { return 2 }
+        let old=std.sys.Fs.read_regular_bounded_nofollow(words[1],65536) ?? return 2
+        let now=std.sys.Fs.read_regular_bounded_nofollow(words[2],65536) ?? return 2
+        let scene=std.sys.Fs.read_regular_bounded_nofollow(words[3],PROJECT_SCENE_BYTES) ?? return 2
+        let rows=history_bindings(old.to_str() ?? return 2,now.to_str() ?? return 2,
+                                  scene.to_str() ?? return 2,level-1) ?? return 2
+        return history_output(mut rows,only,first)
+    }
+    if words.len()!=4 && words.len()!=5 { return 2 }
+    let only=if words.len()==5 { std.num.parse_u64(words[4]) ?? return 2 } else { 0u64 }
+    if only>2147483646 { return 2 }
+    let first=std.num.parse_u64(words[3]) ?? return 2
+    let older=std.sys.Fs.read_regular_bounded_nofollow(words[1],PROJECT_SCENE_BYTES) ?? return 2
+    let saved=std.sys.Fs.read_regular_bounded_nofollow(words[2],PROJECT_SCENE_BYTES) ?? return 2
+    let a=older.to_str() ?? return 2
+    let b=saved.to_str() ?? return 2
+    let log=history_compare(a,b,"") ?? return 2
+    history_output(mut log,only,first)
+}
+
+priv fn history_output(mut log:ChangeLog,only:u64,first:u64) -> u8 needs { std.sys.Stdio } {
+    if only>0 { log=history_rows(log,only.to_i32()) }
+    let total=log.rows.len()
+    if first>total { return 3 }
+    let end=std.num.min(total,first+12)
+    let out="{\"offset\":$first,\"total\":$total,\"truncated\":${log.overflow},\"rows\":["
+    for i in first..end {
+        let row=log.rows[i]
+        if i>first { out.push(",") }
+        let id=std.num.max(row.id,row.removed_id)
+        out.push("{\"id\":$id,\"frame\":${row.id>0},\"title\":${std.json.encode(row.title)},\"detail\":${std.json.encode(row.detail)}")
+        if row.field=="square" {
+            out.push(",\"field\":\"square\",\"from\":${row.before},\"to\":${row.after}")
+        }
+        if row.old_rgb>=0 && row.new_rgb>=0 {
+            out.push(",\"from_colour\":\"${hex_colour(row.old_rgb)}\",\"to_colour\":\"${hex_colour(row.new_rgb)}\"")
+        }
+        if !row.binding.is_empty() {
+            out.push(",\"binding\":${std.json.encode(row.binding)},\"field\":${std.json.encode(row.field)}")
+            out.push(",\"from\":${std.json.encode(row.prior)},\"to\":${std.json.encode(row.saved)}")
+        }
+        if row.rule_id>0 {
+            let related:Vec<i32> = []
+            for id in row.related { if id>0 && !listed(related,id) { related.push(id) } }
+            out.push(",\"rule_id\":${row.rule_id},\"related\":${std.json.encode(related)}")
+            if !row.field.is_empty() && row.binding.is_empty() {
+                out.push(",\"field\":${std.json.encode(row.field)},\"from\":${row.before},\"to\":${row.after}")
+            }
+        }
+        out.push("}")
+    }
+    out.push("]")
+    if end<total { out.push(",\"next_offset\":$end") }
+    out.push("}\n")
+    std.sys.Stdio.write_out(out) ?? return 1
+    0
+}
+
+priv fn history_rows(log:ChangeLog,id:i32) -> ChangeLog {
+    let out=ChangeLog { file:log.file.clone(),history:true,overflow:log.overflow }
+    for row in log.rows {
+        let found=row.id==id || row.removed_id==id
+        for other in row.related { if other==id { found=true } }
+        if found { out.rows.push(row.clone()) }
+    }
+    out
+}
+
+// Explicit opt-in. A new single selection retargets the filter. Clearing or
+// extending the selection holds the last ID until the author chooses All.
+priv fn history_select(mut h:HistoryView,scene:Layout,toggle:bool,reloaded:bool) -> bool {
+    let ids=selected_ids(scene)
+    let id=if ids.len()==1 { ids[0] } else { 0i32 }
+    if id==h.selected && !toggle && !reloaded { return false }
+    h.selected=id
+    if toggle {
+        h.only=if h.only>0 { 0i32 } else { id }
+        h.changes.first=0
+    } else if h.only>0 && id>0 { h.only=id }
+    if h.only>0 { h.filtered=history_rows(h.changes,h.only) }
+    true
+}
+
+priv fn history_present(h:HistoryView) needs { Desktop } {
+    if h.state==HISTORY_READY && !h.playback.is_empty() {
+        // The busy view has no selectable rows. Its five dock fields
+        // describe the level, level count, phase, done and total.
+        let at=comparison_progress(h.playback[0])
+        change_send(ChangeLog {},HISTORY_COMPARING,at[0],at[1],false,at[2],at[3],at[4])
+        return
+    }
+    let scope=if h.token.ends_with(".pxw") && !h.streamed { 2i32 } else if h.token.ends_with(".json") { 3i32 } else if h.streamed { 4i32 } else { 0i32 }
+    if h.state!=HISTORY_READY {
+        change_send(ChangeLog {},h.state,h.position,h.count,h.dirty,scope,0,0)
+    } else if h.only>0 {
+        change_send(h.filtered,h.state,h.position,h.count,h.dirty,scope,h.selected,h.only)
+    } else { change_send(h.changes,h.state,h.position,h.count,h.dirty,scope,h.selected,0) }
+}
+
+// Recheck before any frame action, even between two Follow polls. A local
+// draft changes where Frame looks, never what the saved comparison shows.
+priv fn history_check(mut h:HistoryView,p:Project,j:Journey,current:bool) needs { std.sys.Fs,Desktop } {
+    if h.state!=HISTORY_READY { return }
+    let changed=project_dirty(p,j)!=h.dirty
+    if changed { h.dirty= !h.dirty }
+    if !h.recording.is_empty() && (invite_stamp(p.root,INVITE_FILE)!=.Some(h.recording.clone()) ||
+        invite_revision(p)!=.Some(h.play_revision.clone()) || !code_files(p.root).is_empty()) {
+        h.state=HISTORY_STALE
+    } else if !h.manifest_stamp.is_empty() && invite_stamp(p.root,"parallax.json")!=.Some(h.manifest_stamp.clone()) {
+        h.state=HISTORY_STALE
+    } else if !current || h.file!=p.scene || !squares_current(p.root,h.squares) || invite_stamp(p.root,p.scene)!=.Some(h.scene_stamp.clone()) {
+        h.state=HISTORY_STALE
+    } else if invite_stamp(p.root,std.path.join(HISTORY_DIR,h.token))!=.Some(h.stamp.clone()) {
+        h.state=HISTORY_MISSING
+    }
+    if h.state!=HISTORY_READY || history_select(mut h,j.editor.scene,false,false) || changed { history_present(h) }
+}
+
+// A manifest snapshot has no old scene or copy of an asset. Compare immutable
+// file references, never open files named by the old manifest. Resolve users
+// only in the *current saved level*, where Frame and stable IDs make sense.
+priv fn binding_label(path:str) -> str {
+    if path.is_empty() { return "" }
+    let leaf=""
+    for part in path.split("/") { leaf=part.clone() }
+    let plain=leaf.strip_suffix(".glb") ?? leaf.strip_suffix(".wav") ?? leaf.clone()
+    let n=shelf_code(std.bytes.of_str(plain))
+    let len=if n>0 { plain.len()-n-1 } else { plain.len() }
+    let label=""
+    for i in 0u64..std.num.min(len,16u64) {
+        let c=plain.byte(i)
+        if c>=128 { break }
+        if c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 {
+            label.push(plain[i..i+1])
+        } else { label.push(" ") }
+    }
+    // Paths sharing a leaf or import stem still need distinct public labels.
+    // This code identifies the reference, never the contents of the file.
+    let short=label.trim()
+    if short.is_empty() { "@${history_mark(path)}" } else { "$short @${history_mark(path)}" }
+}
+
+priv fn binding_short(value:str) -> str {
+    for part in value.split(" @") { return part.clone() }
+    value.clone()
+}
+
+priv fn binding_change(mut log:ChangeLog,binding:str,field:str,id:i32,title:str,before:str,after:str) {
+    let a=if before.is_empty() { "None" } else { before }
+    let b=if after.is_empty() { "None" } else { after }
+    let i=log.rows.len()
+    // Keep the tag on the wire and when two display stems coincide.
+    if (field=="reference" || field=="uses_model") && binding_short(a)!=binding_short(b) {
+        change_add(mut log,id,title,"${binding_short(a)}  to  ${binding_short(b)}")
+    } else {
+        change_add(mut log,id,title,"$a  to  $b")
+    }
+    if i==log.rows.len() { return }
+    log.rows[i].binding=binding.clone()
+    log.rows[i].field=field.clone()
+    log.rows[i].prior=before.clone()
+    log.rows[i].saved=after.clone()
+}
+
+priv fn history_models(mut log:ChangeLog,b:Vec<str>,a:Vec<str>,scene:Layout) {
+    for i in 0u64..std.num.max(b.len(),a.len()) {
+        let old=if i<b.len() { b[i].clone() } else { "" }
+        let now=if i<a.len() { a[i].clone() } else { "" }
+        if old==now { continue }
+        let was=binding_label(old)
+        let saved=binding_label(now)
+        let binding="model:$i"
+        binding_change(mut log,binding,"reference",0,"Model $i",was,saved)
+        for k in 0u64..scene.count {
+            let item=scene.items[k]
+            if item.slot==i.to_i32() {
+                binding_change(mut log,binding,"uses_model",item.id,"Model $i   ${change_title(item)}",was,saved)
+            }
+        }
+    }
+}
+
+priv fn sound_at(l:SoundList,id:i32) -> Option<SoundRow> {
+    for r in l.rows { if r.id==id { return .Some(r.clone()) } }
+    .None
+}
+
+priv fn cue_value(id:i32) -> str {
+    if id<0 { "Built in" } else if id==0 { "Silent" } else { "Sound $id" }
+}
+
+priv fn history_sounds(mut log:ChangeLog,b:SoundList,a:SoundList,scene:Layout) {
+    let player=if player_place(scene) is .Some(p) { p.id } else { 0i32 }
+    for id in 1i32..65 {
+        let missing=SoundRow { id:0,name:"",file:"",volume:0,kind:0 }
+        let old=sound_at(b,id) ?? missing.clone()
+        let now=sound_at(a,id) ?? missing.clone()
+        let start=log.rows.len()
+        let key="sound:$id"
+        let title="Sound $id"
+        if old.file!=now.file {
+            binding_change(mut log,key,"reference",0,title,binding_label(old.file),binding_label(now.file))
+        }
+        if old.id!=0 && now.id!=0 {
+            if old.name!=now.name { binding_change(mut log,key,"name",0,"$title   Name",old.name,now.name) }
+            if old.volume!=now.volume { binding_change(mut log,key,"volume",0,"$title   Volume","${old.volume}%","${now.volume}%") }
+            if old.kind!=now.kind { binding_change(mut log,key,"kind",0,"$title   Kind",KINDS[old.kind.to_u64()],KINDS[now.kind.to_u64()]) }
+        }
+        if log.rows.len()==start { continue }
+        // A rule can name one sound but two placements. Keep the actual rule
+        // ID and both targets without mislabelling the sound ID as an object.
+        let prior=log.rows[start].prior.clone()
+        let saved=log.rows[start].saved.clone()
+        if scene.game.settings[42]==id { binding_change(mut log,key,"uses_music",0,"$title   Level music",prior,saved) }
+        for k in 0u64..CUE_NAMES.len() {
+            if a.cues[k]==id { binding_change(mut log,key,"uses_cue",0,"$title   ${CUE_LABELS[k]}",prior,saved) }
+        }
+        for k in 0u64..scene.game.rules.len() {
+            let r=scene.game.rules[k]
+            if r[3]<play.PLAY_SOUND || r[3]>play.SET_MUSIC || r[5]!=id { continue }
+            let (target,subject)=rule_refs(r,player)
+            let frame=if target>0 && placement_exists(scene,target) { target }
+                else if subject>0 && placement_exists(scene,subject) { subject } else { 0i32 }
+            let rule=rule_id(scene.game,k)
+            let at=log.rows.len()
+            binding_change(mut log,key,"uses_sound",frame,"$title   Rule R$rule",prior,saved)
+            if log.rows.len()>at {
+                log.rows[at].rule_id=rule
+                log.rows[at].related=[target,subject,0,0]
+            }
+        }
+    }
+    for i in 0u64..CUE_NAMES.len() {
+        if b.cues[i]!=a.cues[i] {
+            binding_change(mut log,"cue:${CUE_NAMES[i]}","sound",0,"Cue   ${CUE_LABELS[i]}",cue_value(b.cues[i]),cue_value(a.cues[i]))
+        }
+    }
+}
+
+priv fn history_levels(mut log:ChangeLog,b:Vec<LevelRef>,a:Vec<LevelRef>) {
+    for i in 0u64..b.len() {
+        let old=b[i]
+        let key="level:${history_mark(old.scene)}"
+        let at=for k in 0u64..a.len() { if a[k].scene==old.scene { break k } } else { a.len() }
+        if at==a.len() { binding_change(mut log,key,"removed",0,"Level ${i+1}",old.name,""); continue }
+        if at!=i { binding_change(mut log,key,"order",0,old.name,"Level ${i+1}","Level ${at+1}") }
+        if old.name!=a[at].name { binding_change(mut log,key,"name",0,"Level ${at+1}",old.name,a[at].name) }
+    }
+    for i in 0u64..a.len() {
+        let found=for row in b { if a[i].scene==row.scene { break true } } else { false }
+        if !found {
+            binding_change(mut log,"level:${history_mark(a[i].scene)}","added",0,"Level ${i+1}","",a[i].name)
+        }
+    }
+}
+
+priv fn history_bindings(old:str,now:str,raw:str,at:u64) -> Option<ChangeLog> {
+    let prior=parse_project(old)?
+    let saved=parse_project(now)?
+    if !prior.levels_problem.is_empty() || !saved.levels_problem.is_empty() { return .None }
+    let levels=level_rows(saved)
+    if at>=levels.len() { return .None }
+    let log=ChangeLog { history:true,file:levels[at].scene.clone() }
+    let current=scene_state(raw)?
+    let b=sound_list(old)
+    let a=sound_list(now)
+    if b.broken || a.broken { return .None }
+    history_models(mut log,project_models(prior),project_models(saved),current.scene)
+    history_sounds(mut log,b,a,current.scene)
+    history_levels(mut log,level_rows(prior),levels)
+    if old!=now && log.rows.is_empty() {
+        change_add(mut log,0,"Project file","No model, sound or level binding changes")
+    }
+    .Some(move log)
+}
+
+// Native Studio and MCP serialize on the same project lock. Save the exact
+// prior text before publishing a new revision, including unknown manifest
+// fields. Draft writes, Play and read-only browsing never enter this path.
+priv const HISTORY_BLOCKED:str = "Cannot save recovery point. Check .mcp-history, free space and permissions. Archive at 2048 entries."
+priv struct HistoryTicket {
+    refs:str=""
+    path:str=""
+    text:str=""
+}
+
+priv fn history_discard(path:str) needs { std.sys.Fs,std.sys.Stdio } {
+    if path.is_empty() { return }
+    std.sys.Fs.remove(path) ?? { std.sys.Stdio.eprintln("Cannot remove unused history file. Check .mcp-history permissions.") }
+}
+
+// Record only the displaced slot. Model names are chosen for readability
+// and can be reused, so the undo operation must also know the old bytes.
+priv fn history_model_sha(fd:std.os.Fd,path:str) -> Option<str> needs { std.sys.Fs } {
+    let before=std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(before.kind is .File) || before.nlink!=1 || before.len<12 || before.len>134217728 { return .None }
+    let digest=std.crypto.Sha256.new()
+    let bytes=std.bytes.Bytes.new()
+    let offset=0u64
+    while offset<before.len {
+        let count=std.num.min(before.len-offset,65536u64)
+        bytes.clear()
+        let got=std.sys.Fs.read_at(fd,offset,count,mut bytes) ?? return .None
+        if got!=count { return .None }
+        digest.update(bytes.view_of())
+        offset+=got
+    }
+    if (std.sys.Fs.lstat(path) ?? return .None)!=before { return .None }
+    .Some(std.enc.hex_32(digest.finish()))
+}
+
+priv fn history_refs(p:Project,slot:i32) -> Option<str> needs { std.sys.Fs } {
+    if slot<0 || slot>=p.slots { return .Some("") }
+    let path=project_file(p.root,project_asset_path(p,slot))?
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return .None
+    let digest=history_model_sha(fd,path)
+    std.sys.Fs.close(move fd) ?? return .None
+    let model=digest?
+    let stamp=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(p.manifest)))
+    .Some("PARALLAX MODELS 1 $stamp\n$slot $model\n")
+}
+
+priv fn history_write(path:str,text:str) -> bool needs { std.sys.Fs,std.sys.Stdio } {
+    // Sync and close first. Linking publishes the complete file, and can
+    // never overwrite a snapshot if the generated name already exists.
+    let temp="$path.writing"
+    let source=std.path.OsPath.from_str(temp)
+    let fd=std.sys.Fs.open_mode_os(source,.CreateNew,384) ?? return false
+    defer history_discard(temp)
+    let wrote=(try std.sys.Fs.write_all(fd,std.bytes.of_str(text))) is .Ok
+    let synced=wrote && (try std.sys.Fs.sync(fd,.Ordered)) is .Ok
+    let closed=(try std.sys.Fs.close(move fd)) is .Ok
+    if !synced || !closed { return false }
+    std.sys.Fs.link_os(source,std.path.OsPath.from_str(path)) ?? return false
+    true
+}
+
+// Only a confirmed absence is an ordinary grid. Never follow a replacement
+// directory or treat an unreadable index as an absent world.
+priv fn history_index(root:str,scene:str) -> Option<str> needs { std.sys.Fs } {
+    let path="${world_folder(scene)}/index.pxr"
+    let stamp=square_stamp(root,path)?
+    if stamp.is_empty() { return .Some("") }
+    let bytes=project_text(root,path,regions.INDEX_BYTES)?
+    if bytes.is_empty() || invite_stamp(root,path)!=.Some(stamp.clone()) { return .None }
+    .Some(move bytes)
+}
+
+priv fn history_keep(p:Project,scene:bool) -> Option<HistoryTicket> needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    history_begin(p,scene,-1)
+}
+
+priv fn history_begin(p:Project,scene:bool,slot:i32) -> Option<HistoryTicket> needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    // Follow the same host and scene boundaries as the history reader.
+    if p.root.is_empty() || std.os.target() is .Windows || (scene && !stable_scene(p.original)) {
+        return .Some(HistoryTicket {})
+    }
+    let root=std.path.resolve(p.root) ?? return .None
+    if root!=p.root { return .None }
+    let folder=std.path.join(root,HISTORY_DIR)
+    if !(std.sys.Fs.exists(folder) ?? return .None) { std.sys.Fs.create_dir_mode(folder,448) ?? return .None }
+    let dir=project_file(root,HISTORY_DIR) ?? return .None
+    // A scene records the exact collision index at save time. Unbound
+    // snapshots still support ordinary grids. The viewer never guesses
+    // that an old scene and a newer streamed world belonged together.
+    let refs=if scene {
+        let index=history_index(p.root,p.scene)?
+        if index.is_empty() { "" } else { "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(index)))}\n" }
+    } else { history_refs(p,slot)? }
+    let _=history_names(dir,"",false,if refs.is_empty() { 1u64 } else { 2u64 })?
+    let stamp=std.sys.Clock.wall().ns
+    let digits="$stamp"
+    if digits.len()>19 || stamp<0 { return .None }
+    let salt=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$stamp/${std.perf.now_ns()}")))
+    let marker=if scene && p.levels.len()>1 { "-${history_mark(p.scene)}" } else { "" }
+    let suffix=if scene { ".pxs" } else { ".json" }
+    let pad="0".repeat(19-digits.len())
+    let name="$pad$digits-${salt[0..12]}$marker$suffix"
+    if !history_for(name,history_mark(p.scene),p.levels.len()>1) { return .None }
+    let path=std.path.join(dir,name)
+    let text=if scene { p.original.clone() } else { p.manifest.clone() }
+    let side=if refs.is_empty() { "" } else if scene { "$path.world" } else { "$path.refs" }
+    if !side.is_empty() && !history_write(side,refs) { return .None }
+    if !history_write(path,text) { history_discard(side); return .None }
+    .Some(HistoryTicket { path,text,refs:side })
+}
+
+priv fn history_finish(ticket:HistoryTicket,now:str) needs { std.sys.Fs,std.sys.Stdio } {
+    if ticket.text==now {
+        history_discard(ticket.path)
+        history_discard(ticket.refs)
+    }
+}
+
+priv fn studio_save(mut p:Project,j:Journey) -> bool needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    if !project_dirty(p,j) { return project_save(mut p,j) }
+    let ticket=history_keep(p,true) ?? { p.problem=HISTORY_BLOCKED; return false }
+    let saved=project_save(mut p,j)
+    history_finish(ticket,p.original)
+    saved
+}

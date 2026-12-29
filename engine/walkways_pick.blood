@@ -1,0 +1,152 @@
+namespace engine
+
+/// A world-space half ray clipped to reach metres. Deck zero includes all
+/// decks. For visibility use both kinds. Select just walkers to look through
+/// a slab or just slabs to identify a support.
+@derive(Copy)
+pub struct WalkRay {
+    pub origin:[f64;3]
+    pub direction:[f64;3] = [0.0,-1.0,0.0]
+    pub reach:f64 = 256.0
+    pub deck:u32 = 0
+    pub walkers:bool = true
+    pub slabs:bool = true
+}
+
+@derive(Copy)
+pub struct WalkHit {
+    pub deck:u32 = 0       // zero means no hit
+    pub actor:u32 = 0      // zero on a deck slab
+    pub distance:f64 = 0.0
+    pub point:[f64;3] = [0.0;3]
+}
+
+@derive(Copy)
+pub struct WalkPicks {
+    pub first:WalkHit = WalkHit {}
+    pub next:WalkHit = WalkHit {}
+    pub total:u32 = 0
+    pub walkers:u32 = 0
+}
+
+/// Lookup by the composite identity, independent of storage slots.
+pub fn walkways_find(w:Walkways,id:u32,actor:u32) -> Option<WalkAgent> {
+    let deck=walk_slot(w,id) ?? return .None
+    let lo=0u64
+    let hi=w.floors[deck].count
+    while lo<hi {
+        let mid=(lo+hi)/2
+        let found=w.floors[deck].agents[mid].id
+        if actor==found { return walkways_agent(w,id,mid) }
+        if actor<found { hi=mid } else { lo=mid+1 }
+    }
+    .None
+}
+
+priv fn walk_clip(p:f64,v:f64,low:f64,high:f64,mut interval:[f64;2]) -> bool {
+    if v==0.0 { return low<=p && p<=high }
+    let a=(low-p)/v
+    let b=(high-p)/v
+    interval[0]=std.num.max(interval[0],std.num.min(a,b))
+    interval[1]=std.num.min(interval[1],std.num.max(a,b))
+    interval[0]<=interval[1]
+}
+
+// Intersect exactly the three prisms cut by the crest lines. In the
+// sloping pieces the shear y' = y - slope*u turns both faces horizontal.
+// A shared edge contributes only one slab hit.
+priv fn walk_slab(d:WalkDeck,ray:WalkRay) -> f64 {
+    let p=sub3(ray.origin,d.origin)
+    let v=ray.direction
+    let x=d.space.half_x.to_f64()
+    let z=d.space.half_z.to_f64()
+    let run=if d.along_z { z } else { x }
+    let axis=if d.along_z { 2u64 } else { 0u64 }
+    let base=[0.0f64,ray.reach]
+    if !walk_clip(p[0],v[0],-x,x,mut base) || !walk_clip(p[2],v[2],-z,z,mut base) {
+        return ray.reach+1.0
+    }
+    let nearest=ray.reach+1.0
+    let edges=[-run,-d.crest,d.crest,run]
+    for i in 0u64..3 {
+        let segment=base
+        if !walk_clip(p[axis],v[axis],edges[i],edges[i+1],mut segment) { continue }
+        let slope=if i==0 { d.grade } else if i==2 { -d.grade } else { 0.0f64 }
+        let level=if i==1 { 0.0f64 } else { d.crest*d.grade }
+        let y=p[1]-p[axis]*slope-level
+        if walk_clip(y,v[1]-v[axis]*slope,-d.thickness,0.0,mut segment) {
+            nearest=std.num.min(nearest,segment[0])
+        }
+    }
+    nearest
+}
+
+// The selection envelope follows the same horizontal radius and vertical
+// clearance as the crowd. It does not depend on the camera's mesh LOD.
+priv fn walk_cylinder(d:WalkDeck,a:CrowdAgent,ray:WalkRay) -> f64 {
+    let x=a.position.x.to_f64()
+    let z=a.position.z.to_f64()
+    let ox=ray.origin[0]-d.origin[0]-x
+    let oz=ray.origin[2]-d.origin[2]-z
+    let v=ray.direction
+    let radius=d.space.radius.to_f64()
+    let interval=[0.0f64,ray.reach]
+    let miss=ray.reach+1.0
+    let y=walk_height(d,x,z)
+    if !walk_clip(ray.origin[1],v[1],y,y+d.height,mut interval) { return miss }
+    let factor=v[0]*v[0]+v[2]*v[2]
+    if factor==0.0 {
+        if ox*ox+oz*oz>radius*radius { return miss }
+    } else {
+        let side=ox*v[2]-oz*v[0]
+        let disc=factor*radius*radius-side*side
+        if disc<0.0 { return miss }
+        let centre= -(ox*v[0]+oz*v[2])
+        let span=disc.sqrt()
+        interval[0]=std.num.max(interval[0],(centre-span)/factor)
+        interval[1]=std.num.min(interval[1],(centre+span)/factor)
+        if interval[0]>interval[1] { return miss }
+    }
+    interval[0]
+}
+
+// IDs are visited in increasing order, slab first on a deck. Strict
+// comparisons preserve the first candidate when distances tie.
+priv fn walk_hit(mut hits:WalkPicks,ray:WalkRay,id:u32,actor:u32,t:f64) {
+    if t>ray.reach { return }
+    hits.total+=1
+    if actor!=0 { hits.walkers+=1 }
+    let item=WalkHit { deck:id,actor,distance:t,point:plus3(ray.origin,ray.direction,t) }
+    if hits.first.deck==0 || t<hits.first.distance {
+        hits.next=hits.first
+        hits.first=item
+    } else if hits.next.deck==0 || t<hits.next.distance { hits.next=item }
+}
+
+/// One bounded scan. Each deck and pedestrian contributes at most once.
+/// Take a camera ray for selection or a vertical ray to inspect a crossing.
+pub fn walkways_pick(w:Walkways,ray:WalkRay) -> WalkPicks fails { CrowdError } {
+    if !(ray.reach>0.0 && ray.reach<=32768.0 && (bd(ray.direction,ray.direction)-1.0).abs()<=1e-9) ||
+       (!ray.walkers && !ray.slabs) {
+        fail CrowdError { why:"Choose walkers or slabs, a unit direction and a positive reach up to 32768 m." }
+    }
+    for v in ray.origin {
+        if !(v.abs()<=16384.0) { fail CrowdError { why:"Keep the picking ray origin within ±16384 m." } }
+    }
+    if ray.deck!=0 && walk_slot(w,ray.deck) is .None {
+        fail CrowdError { why:"Choose a loaded deck ID or zero to query the complete crossing." }
+    }
+    let hits=WalkPicks {}
+    for i in 0u64..w.count {
+        let d=w.decks[i]
+        if ray.deck!=0 && d.id!=ray.deck { continue }
+        if ray.slabs { walk_hit(mut hits,ray,d.id,0,walk_slab(d,ray)) }
+        if ray.walkers {
+            for j in 0u64..w.floors[i].count {
+                let a=w.floors[i].agents[j]
+                walk_hit(mut hits,ray,d.id,a.id,walk_cylinder(d,a,ray))
+            }
+        }
+    }
+    hits
+}

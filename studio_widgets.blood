@@ -1,0 +1,505 @@
+namespace parallax
+
+// A draw list owns its labels. No retained pointers, SDL state or GPU calls.
+// A panel can be tested from its input alone, including which controls are live.
+// Copy is required for the fixed array initializer. Callers borrow the full list.
+@repr(C) @derive(Copy)
+pub struct Widget {
+    kind:i32 = 0
+    ink:i32 = 0
+    action:i32 = 0
+    x:f32 = 0.0
+    y:f32 = 0.0
+    w:f32 = 0.0
+    h:f32 = 0.0
+    size:f32 = 0.0
+    text:[u8;256] = [0u8;256]
+}
+
+@repr(C)
+pub struct Painting {
+    count:i32 = 0
+    ox:f32 = 0.0
+    oy:f32 = 0.0
+    list:[Widget;32] = [Widget {};32]
+}
+
+priv const RECT:i32 = 1
+priv const STROKE:i32 = 2
+priv const TARGET:i32 = 3
+priv const PLAIN:i32 = 4
+priv const BOLD:i32 = 5
+priv const MONO:i32 = 6
+priv const CLIPPED:i32 = 7
+priv const BUTTON:i32 = 8
+priv const PRIMARY:i32 = 9
+priv const SWATCH:i32 = 10
+priv const LINE:i32 = 1
+priv const ACCENT:i32 = 2
+priv const MUTED:i32 = 3
+priv const TEXT:i32 = 4
+priv const WARNING:i32 = 5
+priv const DARK_PANEL:i32 = 6
+priv const DARK_ACCENT:i32 = 7
+priv const DARK_TEXT:i32 = 8
+priv const PANEL:i32 = 9
+
+// Convert local coordinates to window space once, for both paint and hit tests.
+priv fn Painting.begin(mut p:Painting,x:f32,y:f32) {
+    p.count=0
+    p.ox=x
+    p.oy=y
+}
+
+priv fn Painting.add(mut p:Painting,widget:Widget,label:str) {
+    if p.count<0 || p.count>=32 || label.len()>=256 { p.count= -1; return }
+    let i=p.count.to_u64()
+    p.list[i]=widget
+    p.list[i].x+=p.ox
+    p.list[i].y+=p.oy
+    for k in 0u64..label.len() { p.list[i].text[k]=label.byte(k) }
+    p.count+=1
+}
+
+priv fn Painting.box(mut p:Painting,x:f32,y:f32,w:f32,h:f32,r:f32,ink:i32) {
+    p.add(Widget { kind:RECT,x,y,w,h,size:r,ink },"")
+}
+
+priv fn Painting.words(mut p:Painting,kind:i32,x:f32,y:f32,size:f32,ink:i32,label:str) {
+    p.add(Widget { kind,x,y,size,ink },label)
+}
+
+@export("px_dock_dividers")
+pub fn dock_dividers(d:Docks,mx:f32,my:f32,editing:i32,idle:i32,mut p:Painting) {
+    p.begin(0.0,0.0)
+    let boxes=[d.tree,d.inspector,d.shelf]
+    for i in 0u64..3 {
+        let b=boxes[i]
+        if b.h<=46.0 || editing==0 { continue }
+        let v=i!=2
+        let x=if i==0 { b.x+b.w } else { b.x }
+        let y=b.y
+        let n=if v { b.h } else { b.w }
+        let target=Widget { kind:TARGET,action:1000+i.to_i32(),x:if v { x-4.0 } else { x+10.0 },
+                        y:if v { y+10.0 } else { y-4.0 },w:if v { 9.0f32 } else { n-20.0 },
+                        h:if v { n-20.0 } else { 9.0f32 } }
+        let hover=mx>=target.x && my>=target.y && mx<target.x+target.w && my<target.y+target.h
+        let active=d.split==i.to_i32()+1 || (d.split==0 && hover && idle!=0)
+        let grip=if active { ACCENT } else { MUTED }
+        if v { p.box(x-2.0,y+n/2.0-19.0,4.0,38.0,2.0,grip) }
+        else { p.box(x+n/2.0-19.0,y-2.0,38.0,4.0,2.0,grip) }
+        p.add(target,"")
+    }
+    if d.split<1 || d.split>3 { return }
+    let b=boxes[(d.split-1).to_u64()]
+    let size=d.preview.to_f32()
+    if d.split==3 { p.box(b.x,b.y+b.h-size-1.0,b.w,2.0,0.0,ACCENT) }
+    else if d.split==2 { p.box(b.x+b.w-size-1.0,b.y,2.0,b.h,0.0,ACCENT) }
+    else { p.box(b.x+size-1.0,b.y,2.0,b.h,0.0,ACCENT) }
+    let x=std.num.clamp(mx-113.0,12.0f32,d.width-239.0)
+    let y=std.num.clamp(my-64.0,64.0f32,d.height-94.0)
+    p.box(x,y,226.0,39.0,6.0,DARK_PANEL)
+    p.add(Widget { kind:STROKE,x,y,w:226.0,h:39.0,size:6.0,ink:DARK_ACCENT },"")
+    p.words(MONO,x+14.0,y+11.0,12.0,DARK_TEXT,"${d.preview} px    /    Esc to cancel")
+}
+
+@export("px_dock_tabs")
+pub fn dock_tabs(d:Docks,tab:i32,web:i32,watching:i32,mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    let y=0.0f32
+    let right=d.shelf.w
+    let step=if watching==0 { 111.0f32 } else if watching==1 { std.num.min(111.0f32,(right-268.0)/6.0) }
+             else { std.num.min(115.0f32,(right-268.0)/(if web==0 { 6.0f32 } else { 7.0f32 })) }
+    let wide=step>=110.0
+    let names=["Shapes","Console","Profiler","Agents","Browser","Changes",if wide { "Agent review" } else { "Review" }]
+    for i in 0u64..names.len() {
+        if (i==4 && web==0) || (i==5 && watching==0) || (i==6 && watching<2) { continue }
+        let pos=if i>=5 && web==0 { i-1 } else { i }
+        let x=17.0f32+step*pos.to_f32()
+        let selected=tab==i.to_i32()
+        p.words(BOLD,x,y+12.0,14.0,if selected { ACCENT } else { MUTED },names[i])
+        if selected { p.box(x,y+39.0,std.num.min(74.0f32,step-7.0),2.0,0.0,ACCENT) }
+        let action=if i==6 { INVITE_TAB } else if i==5 { CHANGES_TAB } else if i==4 { 1025i32 } else { 215+i.to_i32() }
+        let pending=i==6 && watching==3
+        if pending { p.box(x+(if wide { 95.0f32 } else { 58.0f32 }),y+17.0,7.0,7.0,3.5,ACCENT) }
+        p.add(Widget { kind:TARGET,x:x-4.0,y,w:step-2.0,h:42.0,action },
+              if pending { "Agent review, 1 pending" } else { names[i] })
+    }
+}
+
+priv fn ms_label(us:i32) -> str {
+    let t=(std.num.max(0,us).to_u64()+5)/10
+    let zero=if t%100<10 { "0" } else { "" }
+    "${t/100}.$zero${t%100} ms"
+}
+
+@export("px_dock_profile")
+pub fn dock_profile(d:Docks,stats:[i32],mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    if stats.len()!=14 { return }
+    let right=d.shelf.w
+    let y=(d.panel[2]-199.0)/2.0
+    let names=["Whole frame","Graphics card","Game","Loading land","Sorting the view","Drawing"]
+    let at=[1u64,4,6,7,8,9]
+    for i in 0u64..names.len() {
+        let x=20.0f32+i.to_f32()*(right-34.0)/6.0
+        let w=(right-90.0)/6.0
+        let us=stats[at[i]]
+        p.words(PLAIN,x,y+59.0,14.0,MUTED,names[i])
+        p.words(MONO,x,y+84.0,16.0,TEXT,ms_label(us))
+        p.box(x,y+117.0,w,4.0,2.0,LINE)
+        p.box(x,y+117.0,w*std.num.clamp(us.to_f32()/16667.0,0.0f32,1.0f32),4.0,2.0,ACCENT)
+    }
+    p.words(MONO,20.0,y+150.0,13.0,MUTED,"19 of 20 frames below ${ms_label(stats[2])}, graphics card ${ms_label(stats[5])}    /    Stutters ${stats[13]}    /    Land tiles ${stats[10]}    Trees ${stats[12]}")
+}
+
+priv fn widget_text(bytes:[u8]) -> str {
+    let v:Vec<u8> = []
+    for b in bytes {
+        if b==0 { break }
+        if v.len()==255 { break }
+        v.push(b)
+    }
+    std.text.from_utf8(v) ?? ""
+}
+
+@export("px_dock_console")
+pub fn dock_console(d:Docks,lines:[u8],mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    if lines.len()!=4*256 { return }
+    let y=59.0f32
+    let pitch=31.0f32+(d.panel[2]-199.0)*0.22
+    for i in 0u64..4 {
+        let line=widget_text(lines[i*256..i*256+256])
+        if !line.is_empty() {
+            p.add(Widget { kind:CLIPPED,x:19.0,y:y+pitch*i.to_f32(),w:d.shelf.w-45.0,
+                           size:14.0,ink:if i==0 { TEXT } else { MUTED } },line)
+        }
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct BrowserTray {
+    can_build:i32 = 0
+    dirty:i32 = 0
+    external:i32 = 0
+    id:i32 = 0
+    backend:i32 = 0
+    format:i32 = 0
+    saved_backend:i32 = 0
+    saved_format:i32 = 1
+}
+
+@export("px_dock_browser")
+pub fn dock_browser(d:Docks,b:BrowserTray,mode:[u8],role:[u8],issue:[u8],mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    let right=d.shelf.w
+    let y=65.0f32+(d.panel[2]-199.0)/2.0
+    let split=(right*0.36).floor()
+    let w=((right-split-44.0)/2.0).floor()
+    let problem=if b.external!=0 { "Reload the changed project" } else if b.dirty!=0 { "Save edits before building" } else { widget_text(issue) }
+    let enabled=b.can_build!=0 && problem.is_empty()
+    let name=widget_text(role)
+    p.words(MONO,18.0,y,12.0,ACCENT,"BROWSER TARGET")
+    p.words(BOLD,18.0,y+25.0,17.0,TEXT,widget_text(mode))
+    p.add(Widget { kind:CLIPPED,x:18.0,y:y+52.0,w:split-28.0,size:14.0,ink:MUTED },
+          if b.id>0 { "#${b.id}   $name" } else { name.clone() })
+    p.add(Widget { kind:CLIPPED,x:18.0,y:y+82.0,w:split-28.0,size:13.0,ink:if problem.is_empty() { MUTED } else { WARNING } },
+          if problem.is_empty() { "Export checks files and rules" } else { problem.clone() })
+    p.box(split-7.0,y,1.0,106.0,0.0,LINE)
+    for i in 0u64..2 {
+        let x=split+10.0+i.to_f32()*(w+10.0)
+        p.words(MONO,x,y,12.0,ACCENT,if i==0 { "PREVIEW RENDERER" } else { "EXPORT PACKAGE" })
+        let choice=if i==0 { b.backend } else { b.format }
+        let selected=if choice!=0 { choice } else if i==0 { b.saved_backend } else { b.saved_format }
+        let title=if i==0 { match selected { 1 => "WebGL 2", 2 => "WebGPU", _ => "Auto" } }
+                  else if selected==2 { "Folder" } else { "HTML" }
+        let prefix=if choice==0 { "Saved   /   " } else { "" }
+        p.add(Widget { kind:BUTTON,x,y:y+22.0,w,h:34.0,action:if b.can_build==0 { 0i32 } else if i==0 { 1027i32 } else { 1026i32 } },
+              "$prefix$title   >")
+        p.add(Widget { kind:if i==0 { PRIMARY } else { BUTTON },x,y:y+65.0,w,h:38.0,
+                       action:if i==0 { if enabled { 1015i32 } else { 0i32 } } else if enabled { 219i32 } else { -219i32 } },
+              if i==0 { "▶  Play in browser" } else { "Export player" })
+    }
+}
+
+// A slot is shared across levels. The editor can count uses in the open
+// level. Never present that number as the total for a multi-level project.
+@export("px_shelf_confirm")
+pub fn shelf_confirm(d:Docks,slot:i32,slots:i32,placed:[i32],old:[u8],file:[u8],external:i32,mut p:Painting) {
+    p.begin(0.0,0.0)
+    if slot<0 || slot>slots || slot>=MAX_SLOTS || slots>MAX_SLOTS || placed.len()>MAX_PLACEMENTS { return }
+    let append=slot==slots
+    let n=0i32
+    for v in placed { if v==slot { n+=1 } }
+    let x=d.width/2.0-246.0
+    let y=d.height/2.0-125.0
+    p.box(x,y,492.0,250.0,9.0,PANEL)
+    p.words(BOLD,x+24.0,y+19.0,20.0,TEXT,if append { "Add model to slot $slot?" } else { "Replace model in slot $slot?" })
+    p.words(MONO,x+24.0,y+61.0,12.0,MUTED,"CURRENT")
+    p.add(Widget { kind:CLIPPED,x:x+112.0,y:y+56.0,w:352.0,size:16.0,ink:TEXT },
+          if append { "Empty slot" } else { widget_text(old) })
+    p.words(MONO,x+24.0,y+87.0,12.0,MUTED,"NEW FILE")
+    p.add(Widget { kind:CLIPPED,x:x+112.0,y:y+82.0,w:352.0,size:16.0,ink:ACCENT },widget_text(file))
+    let where=if n==1 { "1 object in this level." } else { "$n objects in this level." }
+    p.words(PLAIN,x+24.0,y+119.0,15.0,TEXT,if append { "Add a model without placing it in the scene." }
+            else { "$where All levels will use the new file." })
+    p.words(PLAIN,x+24.0,y+145.0,14.0,WARNING,if external!=0 { "The project changed on disk. Cancel and reload first." }
+            else { "Import saves immediately. Undo excludes model files." })
+    p.add(Widget { kind:BUTTON,x:x+24.0,y:y+186.0,w:213.0,h:42.0,action:232 },"Cancel   Esc")
+    p.add(Widget { kind:PRIMARY,x:x+255.0,y:y+186.0,w:213.0,h:42.0,action:if external!=0 { 0i32 } else { 233i32 } },
+          if external!=0 { "Reload required" } else if append { "Add model   Enter" } else { "Replace   Enter" })
+}
+
+// The adapter only copies one page. The same actions and layout are available
+// to tests without a graphics context.
+@export("px_dock_changes")
+pub fn dock_changes(d:Docks,meta:[i32],lines:[u8],edit:i32,following:i32,mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    if meta.len()!=8 && meta.len()!=14 && meta.len()!=20 { return }
+    let state=if meta.len()==20 { meta[14] } else { HISTORY_LIVE }
+    let active=state!=HISTORY_LIVE
+    if lines.len()!=1536 || meta[0]<0 || meta[1]<0 || meta[1]>(if active { HISTORY_LIMIT.to_i32() } else { 36i32 }) || meta[0]>meta[1] { return }
+    let right=d.shelf.w
+    let y=42.0f32
+    if meta.len()==20 {
+        p.add(Widget { kind:BUTTON,x:right-198.0,y:y-37.0,w:145.0,h:31.0,
+            action:if edit!=1 { 0i32 } else if active { HISTORY_LEAVE } else { HISTORY_OPEN } },
+            if active { "Back to live" } else { "History" })
+    }
+    if state==HISTORY_COMPARING {
+        let phase=meta[17]
+        let done=meta[18]
+        let total=meta[19]
+        if (phase!=COMPARE_PREPARE && phase!=COMPARE_PLAY) || done<0 || done>total || total>72000 ||
+            meta[15]<1 || meta[15]>meta[16] || meta[16]>12 { return }
+        let preparing=phase==COMPARE_PREPARE
+        let heading=if preparing && meta[16]>1 && meta[15]>1 { "Checking level ${meta[15]} of ${meta[16]}" }
+            else if preparing { "Checking the world" } else if meta[16]>1 {
+            "Comparing level ${meta[15]} of ${meta[16]}"
+        } else { "Comparing play" }
+        let label=if preparing { "$done of $total squares verified" } else { "Tick $done of $total planned" }
+        let track=right-42.0f32
+        let ratio=done.to_f32()/std.num.max(1,total).to_f32()
+        p.words(BOLD,21.0,y+17.0,17.0,TEXT,heading)
+        p.words(PLAIN,21.0,y+44.0,15.0,MUTED,label)
+        p.add(Widget { kind:BUTTON,x:right-177.0,y:y+22.0,w:156.0,h:34.0,
+            action:if edit==1 { HISTORY_CANCEL } else { 0i32 } },"Cancel comparison")
+        p.box(21.0,y+80.0,track,6.0,3.0,LINE)
+        if done>0 { p.box(21.0,y+80.0,std.num.max(6.0f32,track*ratio),6.0,3.0,ACCENT) }
+        return
+    }
+    if !active && meta[1]==0 {
+        p.words(BOLD,21.0,y+28.0,16.0,TEXT,if following==0 { "Follow is off" }
+                else if following==1 { "Waiting for the next saved edit" } else { "Follow paused" })
+        p.words(PLAIN,21.0,y+60.0,14.0,MUTED,if following==0 {
+            "Use History for earlier saves. Turn on Follow to see new edits while your agent works."
+        } else { "Use History for earlier saves. Follow pauses when you edit." })
+        return
+    }
+    if active && (state==HISTORY_READY || state==HISTORY_INVALID) && meta[15]>0 {
+        let compact=right<940.0
+        let can_compare=state==HISTORY_READY && (meta[17]==0 || meta[17]==4)
+        if compact && can_compare {
+            p.words(BOLD,18.0,y+2.0,14.0,TEXT,"Snapshot ${meta[15]}/${meta[16]}")
+            p.words(PLAIN,18.0,y+18.0,13.0,MUTED,"→ Saved scene")
+        } else {
+            p.words(BOLD,20.0,y+10.0,15.0,TEXT,"Snapshot ${meta[15]}/${meta[16]}  →  Saved scene")
+        }
+        if can_compare {
+            p.add(Widget { kind:BUTTON,x:if compact { 171.0f32 } else { 290.0f32 },y:y+3.0,w:112.0,h:30.0,
+                action:if edit==1 && meta[17]==0 && meta[19]==0 && meta[1]>0 { HISTORY_USE } else { 0i32 } },"Use as draft")
+        }
+        if meta[17]!=0 && meta[17]!=4 { p.words(PLAIN,294.0,y+11.0,14.0,MUTED,if meta[17]==2 { "Recorded squares" } else if meta[17]==3 { "Asset bindings" } else { "Saved changes only" }) }
+        if state==HISTORY_READY {
+            if can_compare {
+                p.add(Widget { kind:BUTTON,x:if compact { 292.0f32 } else { 412.0f32 },y:y+3.0,w:137.0,h:30.0,
+                    action:if edit==1 { HISTORY_PLAY } else { 0i32 } },"Compare play")
+            }
+            p.add(Widget { kind:BUTTON,x:right-369.0,y:y+3.0,w:149.0,h:30.0,
+                action:if edit==1 && (meta[18]>0 || meta[19]>0) { HISTORY_FILTER } else { 0i32 } },
+                if meta[19]>0 { "#${meta[19]} / Show all" } else { "Selected only" })
+        }
+        p.add(Widget { kind:BUTTON,x:right-210.0,y:y+3.0,w:94.0,h:30.0,action:if edit==1 && meta[15]>1 { HISTORY_EARLIER } else { 0 } },"Earlier")
+        p.add(Widget { kind:BUTTON,x:right-106.0,y:y+3.0,w:94.0,h:30.0,action:if edit==1 && meta[15]<meta[16] { HISTORY_LATER } else { 0 } },"Later")
+        y+=37.0
+    }
+    if active && state!=HISTORY_READY {
+        let reason=match state {
+            HISTORY_STALE => "New save · Refresh to compare with the same snapshot.",
+            HISTORY_EMPTY => "No earlier saves yet.",
+            HISTORY_UNAVAILABLE => "History needs a saved scene with stable IDs and a unique level.",
+            HISTORY_MISSING => "This snapshot changed or was removed. Open History again.",
+            HISTORY_RELOAD => "The open scene is out of date. Reload before comparing.",
+            HISTORY_BUSY => "The project is busy. Try again in a moment.",
+            HISTORY_FULL => "Cannot list history. Check access and the 2048-entry limit.",
+            _ => "Cannot read this snapshot. Check the file or try an earlier save.",
+        }
+        p.words(BOLD,21.0,y+28.0,16.0,TEXT,reason)
+        if state!=HISTORY_UNAVAILABLE && state!=HISTORY_MISSING {
+            p.add(Widget { kind:BUTTON,x:21.0,y:y+54.0,w:106.0,h:31.0,action:if edit==1 { HISTORY_REFRESH } else { 0 } },"Refresh")
+        }
+        return
+    }
+    if active && meta[1]==0 {
+        p.words(PLAIN,21.0,y+26.0,15.0,MUTED,
+                if meta[19]>0 { "No changes for #${meta[19]} in this comparison." } else { "No changes since this save." })
+        return
+    }
+    let pitch=(d.panel[2]-(if active { 85.0f32 } else { 48.0f32 }))/3.0
+    let rail=right-153.0
+    let details=std.num.min(336.0f32,right*0.312)
+    p.box(rail,y+9.0,1.0,pitch*3.0-12.0,0.0,LINE)
+    for i in 0u64..PER_PAGE {
+        if meta[0]+i.to_i32()>=meta[1] { break }
+        let top=y+pitch*i.to_f32()
+        let mid=top+pitch*0.5
+        if i>0 { p.box(18.0,top,rail-35.0,1.0,0.0,LINE) }
+        if !active { p.words(MONO,19.0,mid-6.0,12.0,if meta[2+i]==meta[2] { ACCENT } else { MUTED },"Save ${meta[2+i]}") }
+        let left=if active { 20.0f32 } else { 92.0f32 }
+        let frame=meta[5+i]>0
+        let swatch=meta.len()>=14 && meta[8+i*2]>0 && meta[9+i*2]>0
+        // Streamed IDs, names and before/after coordinates can both be
+        // long. Use the available row height without moving the controls.
+        if active && meta[17]==4 && !frame && !swatch && pitch>=36.0 {
+            p.add(Widget { kind:CLIPPED,x:left,y:mid-16.0,w:rail-left-12.0,size:14.0,ink:TEXT },
+                  widget_text(lines[512*i..512*i+256]))
+            p.add(Widget { kind:CLIPPED,x:left,y:mid+1.0,w:rail-left-12.0,size:13.0,ink:MUTED },
+                  widget_text(lines[512*i+256..512*i+512]))
+            continue
+        }
+        p.add(Widget { kind:CLIPPED,x:left,y:mid-8.0,w:details-left-12.0,size:14.0,ink:TEXT },
+              widget_text(lines[512*i..512*i+256]))
+        let x=details
+        if swatch {
+            for k in 0u64..2 {
+                p.add(Widget { kind:SWATCH,x,y:mid-8.0,w:16.0,h:16.0,size:3.0,ink:meta[8+i*2+k]-1 },"")
+                x+=20.0
+            }
+            x+=4.0
+        }
+        p.add(Widget { kind:CLIPPED,x,y:mid-8.0,w:rail-x-(if frame { 109.0f32 } else { 14.0f32 }),size:14.0,ink:MUTED },
+              widget_text(lines[512*i+256..512*i+512]))
+        if meta[5+i]>0 {
+            p.add(Widget { kind:BUTTON,x:rail-94.0,y:mid-15.0,w:78.0,h:30.0,action:if edit==1 { CHANGE_FIND+i.to_i32() } else { 0 } },"Frame")
+        }
+    }
+    let last=std.num.min(meta[0]+3,meta[1])
+    p.words(MONO,rail+22.0,y+6.0,12.0,MUTED,"${meta[0]+1} - $last / ${meta[1]}")
+    p.add(Widget { kind:BUTTON,x:rail+16.0,y:y+28.0,w:120.0,h:31.0,action:if edit==1 && meta[0]>0 { CHANGE_NEWER } else { 0 } },if active { "Prev rows" } else { "Newer" })
+    p.add(Widget { kind:BUTTON,x:rail+16.0,y:y+64.0,w:120.0,h:31.0,action:if edit==1 && last<meta[1] { CHANGE_OLDER } else { 0 } },if active { "Next rows" } else { "Older" })
+}
+
+// All text comes from the local project or the bounded invitation reader.
+@export("px_dock_invite")
+pub fn dock_invite(d:Docks,state:i32,lines:[u8],edit:i32,mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    if lines.len()!=512 || state<0 || state>4 { return }
+    let right=d.shelf.w
+    let y=42.0f32
+    if state==0 {
+        p.words(BOLD,21.0,y+27.0,16.0,TEXT,"No pending review")
+        p.words(PLAIN,21.0,y+60.0,14.0,MUTED,"An agent can leave a replay moment here while you work.")
+        return
+    }
+    let narrow=right<1100.0
+    let top=y+(if narrow { 13.0f32 } else { 33.0f32 })
+    p.words(BOLD,21.0,top,18.0,TEXT,widget_text(lines[0..256]))
+    p.words(PLAIN,21.0,top+33.0,15.0,MUTED,widget_text(lines[256..512]))
+    let x=if narrow { 21.0f32 } else { right-282.0 }
+    let by=top+(if narrow { 66.0f32 } else { 6.0f32 })
+    if state==1 || state==3 {
+        p.add(Widget { kind:if state==1 && edit==1 { PRIMARY } else { BUTTON },x,y:by,w:140.0,h:39.0,
+                       action:if state==1 && edit==1 { INVITE_SHOW } else { 0 } },
+              "Show moment")
+    }
+    p.add(Widget { kind:BUTTON,x:if state==1 || state==3 { x+150.0 } else { x },y:by,w:112.0,h:39.0,
+                   action:if edit==1 { INVITE_DISMISS } else { 0 } },"Dismiss")
+}
+
+// Hit navigation and tick navigation are separate. A blocked recording has
+// neither, even if the scan found hits before detecting a stale digest.
+@export("px_dock_review")
+pub fn dock_review(d:Docks,meta:[i32],lines:[u8],mut p:Painting) {
+    p.begin(d.shelf.x,d.shelf.y)
+    if meta.len()!=REVIEW_WORDS || lines.len()!=REVIEW_TEXT || meta[0]<REVIEW_SCAN || meta[0]>REVIEW_BLOCKED { return }
+    let right=d.shelf.w
+    let y=0.0f32
+    let x=right-364.0
+    let top=y+(d.panel[2]-168.0)*0.5
+    let shared=meta[1]<0
+    let ready=meta[0]==REVIEW_READY && meta[1]!=0
+    p.words(MONO,21.0,top+8.0,13.0,ACCENT,if shared { "AGENT REVIEW" } else { "DAMAGE REVIEW" })
+    p.box(x-21.0,top+8.0,1.0,150.0,0.0,LINE)
+    // The C clipped-text adapter accepts ASCII only. Keep trusted labels
+    // with the normal text renderer so minus signs and arrows stay legible.
+    let title=widget_text(lines[0..256])
+    p.words(BOLD,20.0,top+45.0,if title.len()>40 && x<690.0 { 14.0f32 } else { 20.0f32 },TEXT,title)
+    let detail=widget_text(lines[256..512])
+    if meta[0]==REVIEW_BLOCKED {
+        p.add(Widget { kind:CLIPPED,x:21.0,y:top+83.0,w:x-57.0,size:15.0,ink:WARNING },detail)
+    } else { p.words(PLAIN,21.0,top+83.0,15.0,TEXT,detail) }
+    p.words(PLAIN,21.0,top+128.0,14.0,MUTED,widget_text(lines[512..768]))
+    if !shared {
+        p.add(Widget { kind:BUTTON,x,y:top+6.0,w:116.0,h:34.0,action:if ready && meta[1]>1 { REVIEW_PREV } else { 0 } },"Previous hit")
+        p.words(MONO,x+143.0,top+14.0,13.0,MUTED,if meta[2]>0 { "${meta[1]} of ${meta[2]}" } else { "—" })
+        p.add(Widget { kind:BUTTON,x:x+227.0,y:top+6.0,w:116.0,h:34.0,action:if ready && meta[1]<meta[2] { REVIEW_NEXT } else { 0 } },"Next hit")
+    }
+    if ready {
+        let clip=meta[11]
+        let label=if clip==CLIP_PLAY { "Pause" } else if clip==CLIP_PAUSE { "Resume" } else { "Play clip" }
+        p.words(BOLD,x+1.0,top+54.0,15.0,TEXT,"Showing tick ${meta[3]}   ·   ${review_seconds(meta[3].to_u32())}")
+        p.words(PLAIN,x+1.0,top+79.0,13.0,MUTED,"Silent   ·   0.5x")
+        p.add(Widget { kind:BUTTON,x:x+227.0,y:top+55.0,w:116.0,h:39.0,action:REVIEW_CLIP },label)
+    } else {
+        p.words(BOLD,x+1.0,top+67.0,15.0,TEXT,if meta[0]==REVIEW_BLOCKED { if meta[3]==0 { "Initial scene" } else { "Replay unavailable" } }
+                else if meta[0]==REVIEW_SEEK { "Seeking   ·   Tick ${meta[3]}" }
+                else { "Showing tick ${meta[3]}   ·   ${review_seconds(meta[3].to_u32())}" })
+    }
+    p.add(Widget { kind:BUTTON,x,y:top+116.0,w:97.0,h:39.0,action:if ready && meta[5]>0 { REVIEW_BEFORE } else { 0 } },"Before")
+    p.add(Widget { kind:if ready { PRIMARY } else { BUTTON },x:x+107.0,y:top+116.0,w:129.0,h:39.0,
+                   action:if ready { REVIEW_SHOW } else { 0 } },if shared { "Show moment" } else { "Show hit" })
+    p.add(Widget { kind:BUTTON,x:x+246.0,y:top+116.0,w:97.0,h:39.0,
+                   action:if ready && meta[5]<meta[4] { REVIEW_AFTER } else { 0 } },"After")
+}
+
+// This panel shows the impact itself even while the viewport is one tick
+// earlier or later. The selected scene object belongs to Edit mode.
+@export("px_inspect_review")
+pub fn inspect_review(d:Docks,meta:[i32],lines:[u8],mut p:Painting) {
+    p.begin(d.inspector.x,d.inspector.y-58.0)
+    if meta.len()!=REVIEW_WORDS || lines.len()!=REVIEW_TEXT { return }
+    let x=18.0f32
+    let w=d.panel[1]-36.0
+    if meta[1]<0 {
+        p.words(MONO,x,122.0,12.0,ACCENT,"AGENT REVIEW")
+        p.add(Widget { kind:CLIPPED,x,y:154.0,w,size:16.0,ink:TEXT },widget_text(lines[768..1024]))
+        let count=widget_text(lines[1024..1280])
+        if !count.is_empty() { p.words(PLAIN,x,193.0,15.0,TEXT,count) }
+        p.words(PLAIN,x,231.0,14.0,MUTED,"Stop review to edit your level.")
+        return
+    }
+    if meta[1]==0 || meta[0]==REVIEW_BLOCKED {
+        p.words(MONO,x,122.0,12.0,ACCENT,"REPLAY")
+        p.add(Widget { kind:CLIPPED,x,y:154.0,w,size:16.0,ink:TEXT },widget_text(lines[0..256]))
+        p.words(PLAIN,x,194.0,14.0,MUTED,"Stop review to edit your level.")
+        return
+    }
+    p.words(MONO,x,122.0,12.0,ACCENT,"DAMAGE SOURCE")
+    let source=widget_text(lines[768..1024])
+    if source.len()<=18 { p.words(BOLD,x,156.0,19.0,TEXT,source) }
+    else { p.add(Widget { kind:CLIPPED,x,y:156.0,w,size:16.0,ink:TEXT },source) }
+    p.add(Widget { kind:CLIPPED,x,y:194.0,w,size:14.0,ink:TEXT },widget_text(lines[1024..1280]))
+    p.box(x,242.0,w,1.0,0.0,LINE)
+    p.words(MONO,x,265.0,12.0,ACCENT,"AT IMPACT")
+    let labels=["Player X","Player Z","Health","Cue"]
+    let values=["${decimal(meta[7],10)} m","${decimal(meta[8],10)} m","${meta[9]} → ${meta[10]}","hit"]
+    for i in 0u64..labels.len() {
+        let y=304.0f32+43.0*i.to_f32()
+        p.words(PLAIN,x,y,15.0,MUTED,labels[i])
+        p.words(BOLD,x+w-117.0,y,15.0,TEXT,values[i])
+    }
+    p.box(x,482.0,w,1.0,0.0,LINE)
+    p.words(PLAIN,x,504.0,14.0,MUTED,"Sound is off during review.")
+    p.words(PLAIN,x,534.0,14.0,MUTED,"Stop review to edit your level.")
+}

@@ -1,0 +1,782 @@
+namespace host
+
+// Models, their placements, shadows and lights: graphics/material.c and
+// graphics/mesh.c in Blood. The same passes, formats and state changes, so
+// both hosts draw the same picture.
+pub const SLOTS:u64 = 24
+pub const LIMIT:u64 = 128
+priv const PARTS:u64 = 16
+priv const JOINT_UNIT:u32 = 14
+// RGBA8 maps with their mip levels. Terrain, targets and meshes are apart.
+priv const MAP_BUDGET:u64 = 805306368
+
+@derive(Copy)
+pub struct Part {
+    first:u64 = 0
+    count:i32 = 0
+    maps:[u32;4] = [0;4]
+    factors:[f32;11] = [0.0;11]
+}
+
+// One uploaded model. `count` is 0 for an empty slot.
+pub struct Asset {
+    array:u32 = 0
+    buffers:[u32;4] = [0;4] // vertices, indices, placements, joints
+    count:i32 = 0
+    room:u64 = 0            // placements the third buffer holds
+    parts:Vec<Part> = []
+    map_bytes:u64 = 0
+    floats:u64 = 0
+    radius:f32 = 0.0
+    rig:Rig = Rig {}
+    // The idle motion of an object that no game moves. -1 until it starts.
+    idle:i32 = -1
+    last:i32 = 0
+}
+
+@derive(Copy)
+pub struct PropAt {
+    basis:i32 = -1
+    eye:i32 = -1
+    aspect:i32 = -1
+    seconds:i32 = -1
+    sun:i32 = -1
+    kind:i32 = -1
+    tag:i32 = -1
+    selected:i32 = -1
+    tints:i32 = -1
+    staged:i32 = -1
+    stage:i32 = -1
+    change:i32 = -1
+    base:i32 = -1
+    surface:i32 = -1
+    emission:i32 = -1
+    biome:i32 = -1
+    connected:i32 = -1
+    world_x:i32 = -1
+    cover:i32 = -1
+    rig:i32 = -1
+}
+
+// Where a program that receives light and shadow reads them.
+@derive(Copy)
+pub struct Receiver {
+    bulb_count:i32 = -1
+    bulbs:i32 = -1
+    sweep:i32 = -1
+    light:i32 = -1
+    spot_slot:i32 = -1
+    spot_space:i32 = -1
+    spot_depth:i32 = -1
+    props:i32 = -1
+    prints:i32 = -1
+    land_on:i32 = -1
+    land_lights:i32 = -1
+    land:i32 = -1
+}
+
+// Where a program with the look of a game reads its lights.
+@derive(Copy)
+pub struct ShineAt { rows:i32 = -1, count:i32 = -1 }
+
+/// The lights placed in a scene: 12 floats each, at most 16.
+pub const SHINES:u64 = 16
+
+// One optional perspective depth map for a light in an ordinary game.
+// Slot 0 means inactive. The two transforms are for receivers and casters.
+priv struct Spot {
+    side:i32 = 0
+    map:u32 = 0
+    frame:u32 = 0
+    slot:i32 = 0
+    bearer:i32 = -1
+    cast:bool = false
+    draws:i32 = 0
+    space:[f32;32] = [0.0;32]
+}
+
+pub struct Models {
+    g:Gl = Gl {}
+    prop:u32 = 0
+    shadow:u32 = 0
+    at:PropAt = PropAt {}
+    receive:Receiver = Receiver {}
+    light_shadow:i32 = -1
+    textured:i32 = -1
+    alpha_shadow:i32 = -1
+    rig_shadow:i32 = -1
+    omit_shadow:i32 = -1
+    spot:Spot = Spot {}
+    side:i32 = 0
+    map:u32 = 0
+    frame:u32 = 0
+    joints:u32 = 0
+    smooth:f32 = 1.0
+    live:Vec<Asset> = []
+    next:Vec<Asset> = []
+    cube:Asset = Asset {}
+    staging:bool = false
+    complete:bool = false
+    // Placements of the next draw, in the order the app sends them.
+    ids:Vec<i32> = []
+    slots:Vec<i32> = []
+    heights:Vec<f32> = []
+    tints:Vec<u32> = []
+    materials:[i32;48] = [-1;48] // roughness and metallic per slot, tenths
+    cast:Vec<Performer> = []
+    posing:bool = false
+    moved:bool = false
+    rows:Vec<f32> = []
+    first_row:[i32;24] = [0;24]
+    // The last shadow map, kept while nothing moves.
+    saved:Vec<f32> = []
+    saved_slots:Vec<i32> = []
+    prints:Vec<f32> = []
+    was_moving:bool = false
+    lights:i32 = 0
+    bulbs:[f32;12] = [0.0;12]
+    sweep:[f32;3] = [0.0;3]
+    stage:Option<[f32;96]> = .None // `look` in shaders/look.glsl
+    lens:f32 = 0.0 // 0 for the editor's camera
+    land:Land = Land {} // an open large world
+    shines:Vec<f32> = []
+    shine:ShineAt = ShineAt {}
+    sun:[f32;3] = [0.0;3]
+    packed:Vec<f32> = []
+}
+
+priv fn shine_at(g:Gl,id:u32) -> ShineAt needs { GL } { ShineAt { rows:find(g,id,c"LIGHT"),count:find(g,id,c"LIGHTS") } }
+
+pub fn Models.shine(m:Models,at:ShineAt) needs { GL } {
+    let n=(m.shines.len()/12).to_i32()
+    put_int(m.g,at.count,n)
+    if n>0 && at.rows>=0 { GL.vectors(m.g.u4fv,at.rows,n*3,m.shines.view_of()) }
+}
+
+priv fn receiver(g:Gl,id:u32) -> Receiver needs { GL } {
+    Receiver {
+        bulb_count:find(g,id,c"bulbCount"),bulbs:find(g,id,c"bulbs"),sweep:find(g,id,c"sweep"),
+        spot_slot:find(g,id,c"spotSlot"),spot_space:find(g,id,c"spotSpace"),spot_depth:find(g,id,c"spotDepth"),
+        light:find(g,id,c"lightSpace"),props:find(g,id,c"propCount"),prints:find(g,id,c"footprints"),
+        land_on:find(g,id,c"landOn"),land_lights:find(g,id,c"landLights"),land:find(g,id,c"land"),
+    }
+}
+
+priv fn open_models(g:Gl,look:Look) -> Models needs { GL,std.sys.Fs,std.sys.Stdio } fails { Failure } {
+    let most=[1.0f32;1]
+    GL.get_float(g.get_float,MOST_ANISOTROPY,mut most)
+    let q=look.quality.to_u64()
+    // A driver without the extension reports an error here and filters as usual.
+    let smooth=if clean(g) { std.num.min(most[0],[1.0f32,4.0,16.0][q]) } else { 1.0f32 }
+    let side=[1024i32,1536,3072][q]
+    std.sys.Stdio.eprintln("Shadow $side | Anisotropic ${smooth.to_i32()}x")
+    let prop=program(g,look,"prop.vert","prop.frag")?
+    let shadow=program(g,look,"shadow.vert","shadow.frag")?
+    let joints=one(g.gen_textures)
+    GL.enums2(g.bind_texture,TEXTURE_2D,joints)
+    storage(g,1,RGBA32F,(JOINTS*3).to_i32(),LIMIT.to_i32())
+    for v in [(MIN_FILTER,NEAREST),(MAG_FILTER,NEAREST)] { GL.param(g.param,TEXTURE_2D,v.0,v.1) }
+    let map=one(g.gen_textures)
+    GL.enums2(g.bind_texture,TEXTURE_2D,map)
+    storage(g,1,DEPTH24,side,side)
+    for v in [(MIN_FILTER,LINEAR),(MAG_FILTER,LINEAR),(COMPARE_MODE,COMPARE_REF),(COMPARE_FUNC,LEQUAL.to_i32())] {
+        GL.param(g.param,TEXTURE_2D,v.0,v.1)
+    }
+    let frame=one(g.gen_frames)
+    GL.enums2(g.bind_frame,FRAMEBUFFER,frame)
+    GL.attach_image(g.attach_image,FRAMEBUFFER,DEPTH_POINT,TEXTURE_2D,map,0)
+    GL.enums(g.draw_buffer,0)
+    GL.enums(g.read_buffer,0)
+    let whole=GL.status(g.check_frame,FRAMEBUFFER)==FRAME_OK
+    GL.enums2(g.bind_frame,FRAMEBUFFER,0)
+    if !whole || !clean(g) { fail Failure { why:"Shadow framebuffer" } }
+    let m=Models {
+        g,prop,shadow,side,map,frame,joints,smooth,receive:receiver(g,prop),shine:shine_at(g,prop),
+        omit_shadow:find(g,shadow,c"omit"),
+        light_shadow:find(g,shadow,c"lightSpace"),textured:find(g,shadow,c"textured"),
+        alpha_shadow:find(g,shadow,c"alphaFactor"),rig_shadow:find(g,shadow,c"rig"),
+        at:PropAt {
+            basis:find(g,prop,c"basis"),eye:find(g,prop,c"eye"),aspect:find(g,prop,c"aspect"),
+            seconds:find(g,prop,c"seconds"),sun:find(g,prop,c"sun"),kind:find(g,prop,c"kind"),
+            tag:find(g,prop,c"motionBase"),selected:find(g,prop,c"selected"),tints:find(g,prop,c"tints"),
+            staged:find(g,prop,c"staged"),stage:find(g,prop,c"look"),change:find(g,prop,c"materialOverride"),
+            base:find(g,prop,c"baseFactor"),surface:find(g,prop,c"surfaceFactor"),emission:find(g,prop,c"emission"),
+            biome:find(g,prop,c"biome"),connected:find(g,prop,c"connected"),world_x:find(g,prop,c"worldEyeX"),
+            cover:find(g,prop,c"cover"),rig:find(g,prop,c"rig"),
+        },
+    }
+    for _ in 0u64..SLOTS { m.live.push(Asset {}); m.next.push(Asset {}) }
+    m
+}
+
+// ---- Meshes -------------------------------------------------------------
+priv fn mesh(g:Gl,v:[f32],tri:[u32]) -> Option<Asset> needs { GL } {
+    let nv=v.len()
+    let nt=tri.len()
+    if nv==0 || nv%8!=0 || nt==0 || nt%3!=0 || nt>2147483647 || nv>2147483647 { return .None }
+    let limit=(nv/8).to_u32()
+    for i in tri { if i>=limit { return .None } }
+    let ids=[0u32;3]
+    let a=Asset { array:one(g.gen_arrays),count:nt.to_i32(),room:16,floats:nv }
+    GL.enums(g.bind_array,a.array)
+    GL.make(g.gen_buffers,3,mut ids)
+    for i in 0u64..3u64 { a.buffers[i]=ids[i] }
+    GL.enums2(g.bind_buffer,ARRAY,ids[0])
+    GL.floats(g.buffer,ARRAY,(nv*4).to_i64(),.Some(v),STATIC)
+    for i in 0u32..3u32 {
+        GL.attribute(g.attribute,i,if i==2 { 2i32 } else { 3i32 },FLOATS,0,32,(12*i).to_u64())
+        GL.enums(g.enable_attribute,i)
+    }
+    GL.enums2(g.bind_buffer,ELEMENTS,ids[1])
+    GL.words(g.buffer,ELEMENTS,(nt*4).to_i64(),tri,STATIC)
+    GL.enums2(g.bind_buffer,ARRAY,ids[2])
+    GL.floats(g.buffer,ARRAY,16*64,.None,DYNAMIC)
+    for i in 0u32..4u32 {
+        GL.attribute(g.attribute,3+i,4,FLOATS,0,64,(16*i).to_u64())
+        GL.enums2(g.divisor,3+i,1)
+        GL.enums(g.enable_attribute,3+i)
+    }
+    // Without a skin these stay off, and an integer input with no integer value is undefined.
+    GL.fixed_whole(g.fixed_whole,7,0,0,0,0)
+    GL.fixed(g.fixed,8,0.0,0.0,0.0,0.0)
+    GL.fixed(g.fixed,9,1.0,1.0,1.0,1.0)
+    GL.enums(g.bind_array,0)
+    if !clean(g) { release(g,mut a); return .None }
+    .Some(move a)
+}
+
+priv fn release(g:Gl,mut a:Asset) needs { GL } {
+    GL.drop(g.delete_buffers,4,a.buffers)
+    GL.drop(g.delete_arrays,1,[a.array])
+    // Parts may share a map. GL ignores a name that is already gone.
+    for p in a.parts { GL.drop(g.delete_textures,4,p.maps) }
+    a=Asset {}
+}
+
+priv fn place(g:Gl,mut a:Asset,matrices:[f32],n:u64) needs { GL } {
+    GL.enums(g.bind_array,a.array)
+    GL.enums2(g.bind_buffer,ARRAY,a.buffers[2])
+    let bytes=(n*64).to_i64()
+    if n>a.room {
+        a.room=n
+        GL.floats(g.buffer,ARRAY,bytes,.Some(matrices),DYNAMIC)
+    } else { GL.patch(g.buffer_part,ARRAY,0,bytes,matrices) }
+}
+
+// ---- Model slots --------------------------------------------------------
+pub fn Models.light(m:Models,at:Receiver) needs { GL } {
+    let g=m.g
+    if at.spot_slot>=0 {
+        put_int(g,at.spot_slot,m.spot.slot)
+        put_int(g,at.spot_depth,if m.spot.slot>0 { 15i32 } else { 6i32 })
+        if m.spot.slot>0 {
+            GL.matrix(g.m4,at.spot_space,1,0,m.spot.space)
+            bind_unit(g,15,m.spot.map)
+            GL.enums(g.active,TEXTURE0)
+        }
+    }
+    put_int(g,at.bulb_count,m.lights)
+    if m.lights>0 {
+        if at.bulbs>=0 { GL.vectors(g.u4fv,at.bulbs,m.lights,m.bulbs) }
+        if at.sweep>=0 { GL.vectors(g.u3fv,at.sweep,1,m.sweep) }
+    }
+    put_int(g,at.land_on,if m.land.open { 1i32 } else { 0i32 })
+    if m.land.open && (at.land_lights>=0 || at.land>=0) {
+        if at.land_lights>=0 { GL.matrix(g.m4,at.land_lights,2,0,m.land.lights) }
+        if at.land>=0 { GL.vectors(g.u4fv,at.land,1,m.land.place) }
+        bind_unit(g,LAND_SHADOW.to_u32(),m.land.depth)
+        bind_unit(g,LAND_MAP.to_u32(),m.land.map)
+        GL.enums(g.active,TEXTURE0)
+    }
+    if m.saved.is_empty() { return }
+    bind_unit(g,6,m.map)
+    GL.enums(g.active,TEXTURE0)
+    if at.light>=0 { GL.matrix(g.m4,at.light,1,0,m.saved.view_of()) }
+    let n=m.saved_slots.len().to_i32()
+    put_int(g,at.props,n)
+    if at.prints>=0 && n>0 { GL.vectors(g.u4fv,at.prints,n,m.prints.view_of()) }
+}
+
+// Every level, down to one pixel.
+priv fn level_bytes(wide:i32,high:i32) -> u64 {
+    let w=wide.to_u64()
+    let h=high.to_u64()
+    let bytes=w*h*4
+    while w>1 || h>1 {
+        w=std.num.max(1u64,w/2)
+        h=std.num.max(1u64,h/2)
+        bytes+=w*h*4
+    }
+    bytes
+}
+
+pub fn Models.maps_left(m:Models,slot:u64) -> u64 {
+    let left=MAP_BUDGET
+    for i in 0u64..SLOTS {
+        if i==slot { continue }
+        let used=if m.staging && m.next[i].count>0 { m.next[i].map_bytes } else if m.complete { 0u64 } else { m.live[i].map_bytes }
+        if used>=left { return 0 }
+        left-=used
+    }
+    left
+}
+
+priv const PLAIN:[[u8;4];4] = [[255,255,255,255],[128,128,255,255],[255,255,255,255],[255,255,255,255]]
+
+// One map of a part. An empty one becomes a neutral pixel.
+priv fn upload(g:Gl,smooth:f32,mut a:Asset,budget:u64,i:u64,id:u32,data:[u8]) -> bool needs { Sdl,GL,std.Unsafe,std.sys.Stdio } {
+    let b=if data.is_empty() { Bitmap { w:1,h:1,pixels:PLAIN[i].to_vec() } } else {
+        decode(data,16777216) ?? { std.sys.Stdio.eprintln("Invalid or oversized material image $i"); return false }
+    }
+    let bytes=level_bytes(b.w,b.h)
+    if a.map_bytes>budget || bytes>budget-a.map_bytes {
+        std.sys.Stdio.eprintln("Material texture budget exceeded (768 MiB including mipmaps)")
+        return false
+    }
+    a.map_bytes+=bytes
+    GL.enums2(g.bind_texture,TEXTURE_2D,id)
+    let inside=if i==0 || i==3 { SRGB8_ALPHA8 } else { RGBA8 }
+    GL.image(g.image,TEXTURE_2D,0,inside.to_i32(),b.w,b.h,0,RGBA,BYTES,.Some(b.pixels.view_of()))
+    GL.param(g.param,TEXTURE_2D,MIN_FILTER,TRILINEAR)
+    GL.param(g.param,TEXTURE_2D,MAG_FILTER,LINEAR)
+    if smooth>1.0 { GL.paramf(g.paramf,TEXTURE_2D,ANISOTROPY,smooth) }
+    GL.enums(g.mipmaps,TEXTURE_2D)
+    clean(g)
+}
+
+priv fn factors_of(v:[f32]) -> [f32;11] {
+    let out=[0.0f32;11]
+    for i in 0u64..11u64 { out[i]=v[i] }
+    out
+}
+
+/// Build the whole model first, so a bad import never evicts the old one.
+pub fn Models.prop(mut m:Models,slot:i32,radius:f32,v:[f32],tri:[u32],albedo:[u8],normal:[u8],orm:[u8],glow:[u8],factors:[f32]) -> bool
+        needs { Sdl,GL,std.Unsafe,std.sys.Stdio } {
+    if factors.len()!=11 || slot<0 || slot>=SLOTS.to_i32() || !radius.is_finite() || radius<=0.0 { return false }
+    let s=slot.to_u64()
+    let g=m.g
+    let a=mesh(g,v,tri) ?? return false
+    a.radius=radius
+    let part=Part { count:a.count,factors:factors_of(factors) }
+    GL.make(g.gen_textures,4,mut part.maps)
+    a.parts.push(part)
+    let budget=m.maps_left(s)
+    let ok=upload(g,m.smooth,mut a,budget,0,part.maps[0],albedo) && upload(g,m.smooth,mut a,budget,1,part.maps[1],normal) &&
+        upload(g,m.smooth,mut a,budget,2,part.maps[2],orm) && upload(g,m.smooth,mut a,budget,3,part.maps[3],glow)
+    if !ok { release(g,mut a); return false }
+    if m.staging {
+        release(g,mut m.next[s])
+        m.next[s]=move a
+    } else {
+        release(g,mut m.live[s])
+        m.live[s]=move a
+        m.saved.clear()
+    }
+    true
+}
+
+/// A range of the indices with its own material. Part 0 is that of `prop`.
+pub fn Models.part(mut m:Models,slot:i32,index:i32,first:i32,count:i32,albedo:[u8],normal:[u8],orm:[u8],glow:[u8],factors:[f32],same:[i32]) -> bool
+        needs { Sdl,GL,std.Unsafe,std.sys.Stdio } {
+    if slot<0 || slot>=SLOTS.to_i32() || factors.len()!=11 || same.len()!=4 || first<0 || count<3 || count%3!=0 { return false }
+    let s=slot.to_u64()
+    let budget=m.maps_left(s)
+    let (g,smooth)=(m.g,m.smooth)
+    if m.staging && m.next[s].count>0 { return extend(g,smooth,budget,mut m.next[s],index,first,count,albedo,normal,orm,glow,factors,same) }
+    extend(g,smooth,budget,mut m.live[s],index,first,count,albedo,normal,orm,glow,factors,same)
+}
+
+priv fn extend(g:Gl,smooth:f32,budget:u64,mut a:Asset,index:i32,first:i32,count:i32,albedo:[u8],normal:[u8],orm:[u8],glow:[u8],factors:[f32],same:[i32]) -> bool
+        needs { Sdl,GL,std.Unsafe,std.sys.Stdio } {
+    if a.count==0 || first>a.count-count { return false }
+    if index==0 {
+        a.parts[0].first=first.to_u64()
+        a.parts[0].count=count
+        return true
+    }
+    if index!=a.parts.len().to_i32() || index>=PARTS.to_i32() { return false }
+    for k in same { if k< -1 || k>=index { return false } }
+    let part=Part { first:first.to_u64(),count,factors:factors_of(factors) }
+    for i in 0u64..4u64 {
+        if same[i]>=0 { part.maps[i]=a.parts[same[i].to_u64()].maps[i] } else { part.maps[i]=one(g.gen_textures) }
+    }
+    a.parts.push(part)
+    for i in 0u64..4u64 {
+        if same[i]>=0 { continue }
+        let data=if i==0 { albedo } else if i==1 { normal } else if i==2 { orm } else { glow }
+        if !upload(g,smooth,mut a,budget,i,part.maps[i],data) { return false }
+    }
+    true
+}
+
+priv fn finite(v:[f32]) -> bool {
+    // Any infinity or NaN makes the sum of x-x a NaN.
+    let sum=std.simd.f32x8.splat(0.0)
+    let i=0u64
+    while i+8<=v.len() { let x=std.simd.f32x8.load_slice(v,i); sum=sum+(x-x); i+=8 }
+    while i<v.len() { if !v[i].is_finite() { return false }; i+=1 }
+    for x in std.simd.f32x8.to_array(sum) { if x!=0.0 { return false } }
+    true
+}
+
+// Check everything the shader would index blindly.
+priv fn read_rig(joints:i32,binding:[u8],frames:[f32],takes:[i32],strides:[f32]) -> Option<Rig> {
+    if joints<1 || joints>JOINTS.to_i32() || takes.len()!=TAKES*4 || strides.len()!=TAKES { return .None }
+    let size=joints.to_u64()*12
+    if frames.is_empty() || frames.len()%size!=0 || frames.len()>16777216 || binding.len()%20!=0 { return .None }
+    for i in 0u64..binding.len()/20 { for k in 0u64..4u64 { if binding[i*20+k].to_i32()>=joints { return .None } } }
+    if !finite(frames) { return .None }
+    let samples=(frames.len()/size).to_i32()
+    let rig=Rig { joints:joints.to_u64() }
+    for i in 0u64..TAKES {
+        let t=Take { first:takes[i*4],steps:takes[i*4+1],ticks:takes[i*4+2],mode:takes[i*4+3],stride:strides[i] }
+        if t.first<0 || t.steps<1 || t.steps>=samples || t.first>=samples-t.steps || t.ticks<1 || t.mode<0 || t.mode>STRIDE ||
+           !t.stride.is_finite() || t.stride<0.0 || (t.mode==STRIDE && t.stride<=0.0) { return .None }
+        rig.takes[i]=t
+    }
+    rig.frames=frames.to_vec()
+    .Some(move rig)
+}
+
+/// Joints, weights and motions for the model just uploaded.
+pub fn Models.skin(mut m:Models,slot:i32,joints:i32,bind:[f32],binding:[u8],frames:[f32],takes:[i32],strides:[f32]) -> bool needs { GL } {
+    if slot<0 || slot>=SLOTS.to_i32() { return false }
+    let s=slot.to_u64()
+    let rig=read_rig(joints,binding,frames,takes,strides) ?? return false
+    let g=m.g
+    m.moved=true
+    if m.staging && m.next[s].count>0 { return bend(g,mut m.next[s],move rig,bind,binding) }
+    bend(g,mut m.live[s],move rig,bind,binding)
+}
+
+priv fn bend(g:Gl,mut a:Asset,move rig:Rig,v:[f32],binding:[u8]) -> bool needs { GL } {
+    if a.count==0 || a.rig.joints!=0 || a.floats!=v.len() || binding.len()!=v.len()/8*20 { return false }
+    GL.enums(g.bind_array,a.array)
+    GL.enums2(g.bind_buffer,ARRAY,a.buffers[0])
+    GL.floats(g.buffer,ARRAY,(v.len()*4).to_i64(),.Some(v),STATIC)
+    a.buffers[3]=one(g.gen_buffers)
+    GL.enums2(g.bind_buffer,ARRAY,a.buffers[3])
+    GL.bytes(g.buffer,ARRAY,binding.len().to_i64(),binding,STATIC)
+    // Four joints, four weights and the ink of each vertex.
+    GL.whole(g.whole,7,4,BYTES,20,0)
+    GL.attribute(g.attribute,8,4,SHORTS,1,20,4)
+    GL.attribute(g.attribute,9,4,SHORTS,1,20,12)
+    for i in 7u32..10u32 { GL.enums(g.enable_attribute,i) }
+    GL.enums(g.bind_array,0)
+    a.rig=move rig
+    clean(g)
+}
+
+/// Models that arrive between `begin` and `finish` replace the old ones all
+/// at once, or not at all. `complete` also empties every slot left out.
+pub fn Models.begin(mut m:Models,complete:bool) needs { GL } {
+    if m.staging { m.finish(false) }
+    m.staging=true
+    m.complete=complete
+}
+
+pub fn Models.finish(mut m:Models,commit:bool) needs { GL } {
+    let g=m.g
+    for i in 0u64..SLOTS {
+        let fresh=m.next[i].count>0
+        if fresh && commit {
+            release(g,mut m.live[i])
+            std.mem.swap(mut m.live[i],mut m.next[i])
+            m.saved.clear()
+        } else if fresh { release(g,mut m.next[i]) }
+        else if commit && m.complete && m.live[i].count>0 { release(g,mut m.live[i]) }
+    }
+    m.staging=false
+    m.complete=false
+}
+
+// ---- Placements ---------------------------------------------------------
+/// Pairs of slot and ID, then roughness and metallic per slot in tenths.
+pub fn Models.entities(mut m:Models,pairs:[i32],values:[i32]) -> bool {
+    let n=pairs.len()/2
+    if pairs.len()%2!=0 || n>LIMIT || (values.len()!=16 && values.len()!=48) { return false }
+    for i in 0u64..n {
+        let slot=pairs[i*2]
+        if slot<0 || slot>=SLOTS.to_i32() || m.live[slot.to_u64()].count==0 || pairs[i*2+1]<0 { return false }
+    }
+    for v in values { if v< -1 || v>10 { return false } }
+    m.slots.clear()
+    m.ids.clear()
+    for i in 0u64..n { m.slots.push(pairs[i*2]); m.ids.push(pairs[i*2+1]) }
+    if m.heights.len()!=n { m.heights.clear() }
+    for i in 0u64..48u64 { m.materials[i]=if i<values.len() { values[i] } else { -1i32 } }
+    true
+}
+
+pub fn Models.set_heights(mut m:Models,metres:[f32]) -> bool {
+    if !metres.is_empty() && metres.len()!=m.ids.len() { return false }
+    for v in metres { if !v.is_finite() || v<=0.0 { return false } }
+    m.heights.clear()
+    for v in metres { m.heights.push(v) }
+    true
+}
+
+/// sRGB per placement, or -1 for the model's own colour. High byte 1
+/// permits cutaway, 2 also dims emission on a goal with unfinished tasks.
+pub fn Models.set_tints(mut m:Models,rgb:[i32]) -> bool {
+    if rgb.len()>LIMIT { return false }
+    for v in rgb { if v< -1 || v>0x2ffffff { return false } }
+    m.tints.clear()
+    for v in rgb { m.tints.push(if v<0 { 0xffffffu32 } else { v.to_u32() }) }
+    true
+}
+
+// Row i is normally placement i. Objects without a row keep still.
+pub fn Models.placement(m:Models,id:i32,hint:u64) -> Option<u64> {
+    if hint<m.ids.len() && m.ids[hint]==id { return .Some(hint) }
+    for i in 0u64..m.ids.len() { if m.ids[i]==id { return .Some(i) } }
+    .None
+}
+
+/// ID, clip, ticks since it began and speed in mm/s. Call it once per tick,
+/// so a pose never depends on how often frames are drawn.
+pub fn Models.actors(mut m:Models,v:[i32]) -> bool {
+    let n=v.len()/4
+    if v.len()%4!=0 || n>LIMIT { return false }
+    let slot=[0i32;128]
+    let height=[0.0f32;128]
+    for i in 0u64..n {
+        if v[i*4]<1 || v[i*4+1]<0 || v[i*4+1]>7 || v[i*4+2]<0 || v[i*4+3]<0 { return false }
+        let at=m.placement(v[i*4],i) ?? return false
+        slot[i]=m.slots[at]
+        if !m.heights.is_empty() { height[i]=m.heights[at] }
+    }
+    m.posing=n>0
+    m.moved=true
+    if n==0 { m.cast.clear(); return true }
+    for i in 0u64..m.cast.len() { m.cast[i].seen=false }
+    for i in 0u64..n {
+        let k=find_actor(m.cast,v[i*4],i) ?? continue
+        // A changed model starts afresh, like a new object.
+        if m.cast[k].slot!=slot[i] || m.cast[k].seen { continue }
+        m.cast[k].seen=true
+        if height[i]>0.0 { m.cast[k].height=height[i] }
+        actor_advance(mut m.cast[k],m.live[slot[i].to_u64()].rig,v[i*4+1],v[i*4+2],v[i*4+3])
+    }
+    // Make room before adding, since a full stage can change all at once.
+    let i=0u64
+    while i<m.cast.len() {
+        if m.cast[i].seen { i+=1; continue }
+        let last=m.cast.len()-1
+        if i!=last { m.cast.swap(i,last) }
+        m.cast.truncate(last)
+    }
+    for i in 0u64..n {
+        if find_actor(m.cast,v[i*4],i) is .Some(_) { continue }
+        if m.cast.len()>=LIMIT { return false }
+        let (clip,ticks,speed)=(v[i*4+1],v[i*4+2],v[i*4+3])
+        let rig=m.live[slot[i].to_u64()].rig
+        let (shown,late)=if rig.joints>0 { actor_take(clip,ticks,speed,height[i],clip,rig) } else { (clip,0i32) }
+        m.cast.push(Performer {
+            id:v[i*4],slot:slot[i],clip,ticks,speed,shown,age:if late!=0 { late } else { ticks },height:height[i],
+            travel:speed.to_f64()*ticks.to_f64()/120000.0,
+        })
+    }
+    true
+}
+
+/// The project viewer: every object of a character stands and breathes.
+pub fn Models.preview(mut m:Models,tick:i32) -> bool {
+    if tick<0 { return false }
+    for i in 0u64..SLOTS {
+        if m.live[i].rig.joints==0 { continue }
+        let past=tick-m.live[i].last
+        m.live[i].last=tick
+        if m.live[i].idle<0 { m.live[i].idle=0 } else if past>0 { m.live[i].idle+=past } else { continue }
+        m.moved=true
+    }
+    true
+}
+
+// ---- Drawing ------------------------------------------------------------
+// Pose every skinned object in slot order, the order `draw` packs them.
+// Returns whether there was any, so still scenes keep their shadow map.
+pub fn Models.pose(mut m:Models,batch:[f32]) -> bool needs { GL } {
+    let n=m.slots.len()
+    if m.heights.is_empty() {
+        for i in 0u64..n { for k in 0u64..m.cast.len() { if m.cast[k].id==m.ids[i] { m.cast[k].height=batch[16*(i+1)+5] } } }
+    }
+    let row=0i32
+    bind_unit(m.g,JOINT_UNIT,m.joints)
+    for slot in 0u64..SLOTS {
+        let joints=m.live[slot].rig.joints
+        if joints==0 { continue }
+        let size=joints*12
+        let used=0u64
+        m.first_row[slot]=row
+        for i in 0u64..n {
+            if m.slots[i]!=slot.to_i32() { continue }
+            let (from,to)=(size*used,size*(used+1))
+            if m.rows.len()<to { m.rows.reserve(to-m.rows.len()) }
+            while m.rows.len()<to { m.rows.push(0.0) }
+            let k:Option<u64> = if m.posing { find_actor(m.cast,m.ids[i],i) } else { .None }
+            if k is .Some(at) && m.cast[at].slot==slot.to_i32() { actor_pose(m.cast[at],m.live[slot].rig,mut m.rows.slice_mut(from,to)) }
+            else {
+                let rig=m.live[slot].rig
+                let span=rig.takes[IDLE.to_u64()].ticks
+                let ticks=if m.posing { 0i32 } else { std.num.max(0i32,m.live[slot].idle) }
+                rig_sample(rig,IDLE,(ticks%span).to_f64()/span.to_f64(),mut m.rows.slice_mut(from,to))
+            }
+            used+=1
+        }
+        if used==0 { continue }
+        GL.rows(m.g.rows,TEXTURE_2D,0,0,row,(joints*3).to_i32(),used.to_i32(),RGBA,FLOATS,m.rows.view_of())
+        row+=used.to_i32()
+    }
+    GL.enums(m.g.active,TEXTURE0)
+    row>0
+}
+
+// Draw each model once with all of its placements.
+priv fn Models.each(mut m:Models,batch:[f32],shadow:bool,local:bool) needs { GL } {
+    let g=m.g
+    let rig_at=if shadow { m.rig_shadow } else { m.at.rig }
+    for slot in 0u64..SLOTS {
+        let dye=[0xffffffu32;128]
+        let used=0u64
+        let omit=0i32
+        m.packed.clear()
+        for i in 0u64..m.slots.len() {
+            if m.slots[i]!=slot.to_i32() { continue }
+            if local && i.to_i32()==m.spot.bearer { omit=used.to_i32()+1 }
+            for k in 16*(i+1)..16*(i+2) { m.packed.push(batch[k]) }
+            if i<m.tints.len() { dye[used]=m.tints[i] }
+            used+=1
+        }
+        if used==0 || m.live[slot].count==0 || (used==1 && omit>0) { continue }
+        if shadow { put_int(g,m.omit_shadow,omit) }
+        let bones=m.live[slot].rig.joints>0
+        put_int(g,rig_at,if bones { m.first_row[slot] } else { -1i32 })
+        if bones { bind_unit(g,JOINT_UNIT,m.joints) }
+        if !shadow {
+            GL.u2f(g.u2f,m.at.change,m.materials[slot*2].to_f32()*0.1,m.materials[slot*2+1].to_f32()*0.1)
+            GL.uvectors(g.u4uiv,m.at.tints,((used+3)/4).to_i32(),dye)
+        }
+        place(g,mut m.live[slot],m.packed.view_of(),used)
+        for p in m.live[slot].parts {
+            if shadow { put_float(g,m.alpha_shadow,p.factors[3]) }
+            else {
+                GL.vectors(g.u4fv,m.at.base,1,p.factors)
+                GL.vectors(g.u4fv,m.at.surface,1,p.factors[4..8])
+                GL.vectors(g.u3fv,m.at.emission,1,p.factors[8..11])
+            }
+            for i in 0u32..(if shadow { 1u32 } else { 4u32 }) { bind_unit(g,if i==3 { 8u32 } else { 3+i },p.maps[i.to_u64()]) }
+            GL.draw_many(g.draw_many,TRIANGLES,p.count,WORDS,p.first*4,used.to_i32())
+            if local { m.spot.draws+=1 }
+        }
+        GL.enums(g.active,TEXTURE0)
+    }
+    put_int(g,rig_at,-1)
+}
+
+/// The shadow map. `batch` starts with the light camera and continues with
+/// one matrix per placement. A still scene keeps its map.
+pub fn Models.cast_shadow(mut m:Models,batch:[f32],motion:[f32]) -> bool needs { GL } {
+    let n=m.slots.len()
+    if batch.len()!=16*(n+1) || motion.len()%16!=0 || motion.len()>8192 { return false }
+    for s in m.slots { if m.live[s.to_u64()].count==0 { return false } }
+    let same=m.saved_slots==m.slots
+    if (m.moved || m.saved.is_empty() || !same) && m.pose(batch) { m.saved.clear() }
+    m.moved=false
+    if same && motion.is_empty() && !m.was_moving && m.saved.view_of()==batch { return true }
+    m.was_moving=!motion.is_empty()
+    m.saved_slots.clear()
+    m.saved_slots.append_copy(m.slots)
+    m.saved.clear()
+    for v in batch { m.saved.push(v) }
+    m.prints.clear()
+    for i in 0u64..n {
+        let at=16*(i+1)
+        for k in 12u64..15u64 { m.prints.push(batch[at+k]) }
+        m.prints.push(batch[at+5]*m.live[m.slots[i].to_u64()].radius)
+    }
+    let g=m.g
+    GL.enums2(g.bind_frame,FRAMEBUFFER,m.frame)
+    GL.viewport(g.viewport,0,0,m.side,m.side)
+    GL.enums(g.clear,DEPTH_BIT)
+    GL.enums(g.enable,DEPTH_TEST)
+    GL.enums(g.enable,POLYGON_OFFSET)
+    GL.offset(g.offset,1.75,3.0)
+    GL.enums(g.use_program,m.shadow)
+    GL.matrix(g.m4,m.light_shadow,1,0,batch)
+    put_int(g,m.textured,1)
+    m.each(batch,true,false)
+    put_int(g,m.textured,0)
+    if !motion.is_empty() { m.boxes(motion,(motion.len()/16).to_i32()) }
+    m.spot.cast=m.spot.slot>0
+    if m.spot.cast {
+        GL.enums2(g.bind_frame,FRAMEBUFFER,m.spot.frame)
+        GL.viewport(g.viewport,0,0,m.spot.side,m.spot.side)
+        GL.enums(g.clear,DEPTH_BIT)
+        GL.offset(g.offset,1.5,2.0)
+        GL.matrix(g.m4,m.light_shadow,1,0,m.spot.space[16..32])
+        put_int(g,m.textured,1)
+        m.each(batch,true,true)
+        put_int(g,m.omit_shadow,0)
+        put_int(g,m.textured,0)
+    }
+    GL.enums(g.disable,POLYGON_OFFSET)
+    GL.enums(g.disable,DEPTH_TEST)
+    clean(g)
+}
+
+pub fn Models.boxes(mut m:Models,matrices:[f32],n:i32) needs { GL } {
+    if m.cube.count==0 || n<1 { return }
+    place(m.g,mut m.cube,matrices,n.to_u64())
+    GL.draw_many(m.g.draw_many,TRIANGLES,m.cube.count,WORDS,0,n)
+}
+
+// The height of the sun that an editor scene sets, 0 to 1.
+priv fn low_sun(sun:f32) -> f32 { std.f32.fma(1.40*sun*sun,sun,std.f32.fma(0.30,sun,0.025)) }
+
+priv fn view_basis(pose:[f32]) -> [f32;9] needs { Sdl } {
+    let (s,c)=(Sdl.sin(pose[3]),Sdl.cos(pose[3]))
+    let (p,q)=(Sdl.sin(pose[4]),Sdl.cos(pose[4]))
+    [c,0.0,s,-p*s,q,p*c,s*q,p,-c*q]
+}
+
+/// Every model, then the plain boxes in `motion`, six kinds in a row.
+pub fn Models.draw(mut m:Models,pose:[f32],batch:[f32],sun:f32,aspect:f32,seconds:f32,cover:f32,motion:[f32],groups:[i32]) -> bool needs { Sdl,GL } {
+    let g=m.g
+    let at=m.at
+    let axes=view_basis(pose)
+    // prop.vert divides by the editor's .59. Scale the screen axes to match.
+    if m.lens>0.0 { for i in 0u64..6u64 { axes[i]*=0.59/m.lens } }
+    GL.enums(g.use_program,m.prop)
+    m.light(m.receive)
+    GL.matrix(g.m3,at.basis,1,0,axes)
+    GL.vectors(g.u3fv,at.eye,1,pose)
+    put_float(g,at.aspect,aspect)
+    put_float(g,at.seconds,seconds)
+    let low=[0.247f32,low_sun(sun),-1.0]
+    if at.sun>=0 { GL.vectors(g.u3fv,at.sun,1,if m.lens>0.0 { m.sun } else { low }) }
+    put_int(g,at.biome,3)
+    put_int(g,at.connected,0)
+    put_float(g,at.world_x,0.0)
+    put_float(g,at.cover,cover)
+    put_int(g,at.staged,if m.stage is .Some(_) { 1i32 } else { 0i32 })
+    if m.stage is .Some(v) { GL.vectors(g.u4fv,at.stage,24,v) }
+    m.shine(m.shine)
+    GL.enums(g.enable,DEPTH_TEST)
+    put_int(g,at.kind,0)
+    put_int(g,at.tag,0)
+    if at.selected>=0 { GL.uvectors(g.u4uiv,at.selected,1,[0u32;4]) }
+    m.each(batch,false,false)
+    let offset=0u64
+    for i in 0u64..6u64 {
+        let n=groups[i]
+        if n<0 || n>256 || offset+16*n.to_u64()>motion.len() { return false }
+        if n==0 { continue }
+        put_int(g,at.kind,i.to_i32()+1)
+        m.boxes(motion[offset..offset+16*n.to_u64()],n)
+        offset+=16*n.to_u64()
+    }
+    GL.enums(g.disable,DEPTH_TEST)
+    offset==motion.len() && clean(g)
+}

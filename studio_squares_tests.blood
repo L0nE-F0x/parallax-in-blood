@@ -1,0 +1,86 @@
+namespace parallax
+
+priv const SQUARE_ONE:str = "PARALLAX SQUARE 1\n1 0 0\n"
+priv const SQUARE_TWO:str = "PARALLAX SQUARE 1\n2 0 0\n"
+priv const SQUARE_OAK:str = "1000001 3 -1250 0 6399 325 900 0 0 1 Old~oak Farm/East\n"
+
+test "Saved square history uses world centimetres and keeps both ends of a stable ID" {
+    let a="${SQUARE_TWO}12 1 0 0 0 10 0 0 0 0 - -\n$SQUARE_OAK"
+    let b="${SQUARE_TWO}1000001 511 1245 10 -6400 876 1234 -24 1 6 Red~oak Farm/West\n2147483646 0 10 5 7 14 0 0 0 1 - -\n"
+    let log=ChangeLog { history:true,number:7 }
+    assert history_square(mut log,-2,1,a,b)
+    assert log.rows.len()==11 && !log.overflow
+    let removed=log.rows[0]
+    let added=log.rows[10]
+    assert removed.removed_id==12 && removed.before==1 && removed.after==0 && removed.detail.contains("Removed")
+    assert added.removed_id==2147483646 && added.before==0 && added.after==1 && added.detail.contains("Added")
+    let subset=history_rows(log,1000001)
+    assert subset.rows.len()==9
+    for row in subset.rows {
+        assert row.number==7 && row.field=="square" && row.before==1 && row.after==1
+        assert row.id==0 && row.removed_id==1000001 && row.title=="Square (-2, 1)   #1000001   Red oak"
+    }
+    assert subset.rows[0].detail=="World XYZ   (-26850, 0, 19199)  to  (-24355, 10, 6400) cm"
+    assert subset.rows[1].detail=="Model slot   3  to  511"
+    assert subset.rows[2].detail=="Height   325  to  876 cm"
+    assert subset.rows[3].detail=="Yaw / pitch / roll   (90, 0, 0)  to  (123.4, -2.4, 0.1) degrees"
+    assert subset.rows[4].detail=="Solid   on  to  off"
+    assert subset.rows[5].detail=="Casts shadow   on  to  off"
+    assert subset.rows[6].detail=="Hidden   off  to  on"
+    assert subset.rows[7].detail=="Name   Old oak  to  Red oak"
+    assert subset.rows[8].detail=="Group   Farm/East  to  Farm/West"
+}
+
+test "Saved square presence follows removal and addition across a boundary" {
+    let old="$SQUARE_ONE$SQUARE_OAK"
+    let next=old.replace("6399","-6400")
+    let log=ChangeLog { history:true }
+    assert history_square(mut log,0,0,"","")
+    assert history_square(mut log,0,0,old,old) && log.rows.is_empty()
+    assert history_square(mut log,0,0,old,"")
+    assert history_square(mut log,0,1,"",next)
+    let visible=history_rows(log,1000001)
+    assert visible.rows.len()==2
+    assert visible.rows[0].title.contains("(0, 0)") && visible.rows[0].detail.contains("(-1250, 0, 6399) cm")
+    assert visible.rows[1].title.contains("(0, 1)") && visible.rows[1].detail.contains("(-1250, 0, 6400) cm")
+    assert visible.rows[0].id==0 && visible.rows[1].id==0
+    let blank=old.replace("Old~oak Farm/East","- -")
+    let labels=ChangeLog { history:true }
+    assert history_square(mut labels,-32,31,old,blank)
+    assert labels.rows.len()==2 && labels.rows[0].detail.ends_with("(unnamed)") && labels.rows[1].detail.ends_with("(root)")
+}
+
+test "Saved square rejects invalid tokens, coordinates, duplicate IDs and truncated input atomically" {
+    let old="$SQUARE_ONE$SQUARE_OAK"
+    let log=ChangeLog { history:true }
+    assert history_square(mut log,0,0,"",old)
+    assert !history_square(mut log,-33,0,"","") && !history_square(mut log,1,32,old,"")
+    for bad in ["PARALLAX SQUARE 1\n0 0 0\n","$SQUARE_TWO$SQUARE_OAK$SQUARE_OAK",
+                "$SQUARE_TWO${SQUARE_OAK}1000002 0 0 0 0 50 0 0 0 0 Bad<script> -\n",
+                old.replace("1 0 0\n","1 1 0\n"),old.replace("3 -1250","512 -1250"),old.replace("6399","6400"),
+                old.replace("Old~oak","<tag>"),old.replace("Old~oak","ThirtyCharactersOfInvalidName"),
+                old.replace("Old~oak","Oak~"),old.replace("Farm/East","Farm/../Door"),
+                old.replace("1 Old","8 Old"),old.replace("900 ","3600 "),old.replace("325","0325"),
+                old.replace("325 ","0 "),old.replace("900 0 0","900 1801 0"),
+                old.replace("East\n","East"),old.replace("Farm","Café"),"$old\n"] {
+        assert !history_square(mut log,0,0,old,bad)
+        assert !history_square(mut log,0,0,bad,bad)
+        assert log.rows.len()==1 && log.rows[0].removed_id==1000001 && !log.overflow
+    }
+    let huge="x"
+    for _ in 0u64..19 { let copy=huge.clone(); huge.push(copy) }
+    assert !history_square(mut log,0,0,"",huge)
+}
+
+test "Saved square at 512 placements respects the shared history budget" {
+    let text="PARALLAX SQUARE 1\n512 0 0\n"
+    for id in 1i32..=512 { text.push("$id 0 0 0 0 100 0 0 0 0 - -\n") }
+    let log=ChangeLog { history:true }
+    assert history_square(mut log,31,-32,"",text)
+    assert log.rows.len()==512 && !log.overflow
+    let edited=text.replace(" 0 0 0 0 100 0 0 0 0 - -"," 1 23 -14 19 25 5 12 -13 7 Pine Yard")
+    assert history_square(mut log,31,-32,text,edited)
+    assert log.rows.len()==HISTORY_LIMIT && log.overflow
+    assert log.rows[HISTORY_LIMIT-1].removed_id>0
+    assert !history_square(mut log,31,-32,"",text.replace("512 0 0\n","513 0 0\n"))
+}

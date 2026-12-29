@@ -1,0 +1,88 @@
+namespace play
+
+// Loss reasons can be read from a saved game or a running one. Losing the
+// last life and a scripted loss both finish before settle checks the clock.
+// On the same tick as expiry, time_left still holds the previous value.
+pub const LOSS_NONE:u32 = 0
+pub const LOSS_DAMAGE:u32 = 1
+pub const LOSS_TIME:u32 = 2
+pub const LOSS_SCRIPTED:u32 = 3
+
+pub fn loss_reason(s:State) -> u32 {
+    if s.status!=LOST { return LOSS_NONE }
+    if s.lives==0 { return LOSS_DAMAGE }
+    if s.limit>0 && s.time_left==0 { return LOSS_TIME }
+    LOSS_SCRIPTED
+}
+
+/// A level may explain a confirmed loss. A scripted ending keeps only its own headline.
+pub fn loss_tip(s:State,d:Doc) -> str {
+    let (index,fallback)=match loss_reason(s) {
+        LOSS_DAMAGE => (DAMAGE_TIP_TEXT,"No health left.")
+        LOSS_TIME => (TIME_TIP_TEXT,"Time ran out.")
+        _ => return ""
+    }
+    let tip=d.text(index).trim()
+    if tip.is_empty() { fallback } else { tip }
+}
+
+pub const HIT_HAZARD:u32 = 1
+pub const HIT_ENEMY:u32 = 2
+pub const HIT_SHOT:u32 = 3
+pub const HIT_FALL:u32 = 4
+pub const HIT_GROUND:u32 = 5
+pub const HIT_RULE:u32 = 6
+pub const HIT_TIME:u32 = 7
+pub const HIT_KINDS:[str;8] = ["unknown","hazard","enemy","shot","fall","ground","rule","time_limit"]
+
+/// Pairs with an EVENT_HIT, whose id names the responsible placement. For a
+/// shot or a spawned enemy, contact names the actual object at the instant
+/// of impact. Rule numbers are zero based. Health is sampled at each hit.
+@derive(Copy)
+pub struct HitDetail {
+    pub kind:u32 = 0
+    pub contact:u32 = 0
+    pub rule:i32 = -1
+    pub before:u32 = 0
+    pub after:u32 = 0
+}
+
+/// Optional scratch space for one observed tick. Holds at most MAX_EVENTS
+/// rows in hit order. The normal players never allocate or save these rows.
+pub struct HitLog {
+    enabled:bool = true
+    pub hits:Vec<HitDetail> = []
+    pub missed:u32 = 0
+    /// Additional trigger evidence is opt-in, independently of hit tracking.
+    pub inspect_contacts:bool = false
+    pub contacts:Vec<TickContact> = []
+    pub contacts_more:u32 = 0
+    /// A walking contact, even if no rule is listening on that side.
+    pub foot:u32 = 0             // 0 no step, 1 left, 2 right
+    pub landing:u32 = 0          // downward speed in tenths of a metre per second
+    pub surface:u32 = 0          // bound placement ID or 0 other ground
+}
+
+priv fn clear_hits(mut log:HitLog) {
+    log.hits.clear()
+    log.missed=0
+    if !log.contacts.is_empty() { log.contacts.clear() }
+    log.contacts_more=0
+    log.foot=0
+    log.surface=0
+    log.landing=0
+}
+
+/// Called just before emit. A full event queue must never shift an annotation
+/// to another hit. Count any unsent hits without changing the simulation.
+priv fn record_hit(mut log:HitLog,s:State,detail:HitDetail,before:u32) {
+    if !log.enabled { return }
+    if s.event_count.to_u64()>=MAX_EVENTS {
+        log.missed+=1
+        return
+    }
+    let row=detail
+    row.before=before
+    row.after=s.health
+    log.hits.push(row)
+}

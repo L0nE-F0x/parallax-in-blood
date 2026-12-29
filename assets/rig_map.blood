@@ -1,0 +1,140 @@
+namespace assets
+
+priv const RETARGET_LIMIT:u64 = 128
+
+priv fn rig_key(name:str) -> str {
+    if name.len()>128 { return "" }
+    let key=""
+    for ch in std.text.ascii_lower_str(name).chars() {
+        if ch==':' || ch=='|' || ch=='/' { key="" }
+        else if ch!='.' && ch!='_' && ch!='-' && ch!=' ' { key.push_char(ch) }
+    }
+    key
+}
+
+priv fn limb_role(word:str) -> str {
+    match word {
+        "thigh" | "upleg" | "upperleg" => "thigh"
+        "lowerleg" | "calf" | "shin" | "leg2" => "shin"
+        "ankle" | "foot" | "leg3" => "ankle"
+        "upperarm" | "arm" => "arm"
+        "forearm" | "fore" | "elbow" | "lowerarm" => "fore"
+        "hand" | "wrist" => "wrist"
+        "clavicle" | "shoulder" => "shoulder"
+        "toe" | "toebase" | "toes" => "toe"
+        _ => ""
+    }
+}
+
+// Recognize explicit side labels. A generated legL/leg2L/leg3L chain
+// uses 'leg' for the thigh. Blender's LeftUpLeg/LeftLeg uses it for the shin.
+priv fn rig_role(key:str,keys:Vec<str>) -> str {
+    if key=="pelvis" || key=="hips" { return "hips" }
+    for marker in ["left","right","l","r"] {
+        if key.len()<=marker.len() { continue }
+        let side=if marker.starts_with("l") { "l" } else { "r" }
+        for prefix in [true,false] {
+            let word=if prefix && key.starts_with(marker) { key[marker.len()..key.len()].clone() }
+                else if !prefix && key.ends_with(marker) { key[0..key.len()-marker.len()].clone() }
+                else { continue }
+            let role=limb_role(word)
+            if !role.is_empty() { return "$side/$role" }
+            if word=="leg" {
+                let numbered="leg2$side"
+                let upper="${marker}upleg"
+                for name in keys {
+                    if name==numbered { return "$side/thigh" }
+                    if name==upper { return "$side/shin" }
+                }
+            }
+        }
+    }
+    key.clone()
+}
+
+priv struct RigLabels {
+    roles:Vec<str> = []
+    order:Vec<u64>
+    clips:str
+}
+
+priv fn rig_influence(rig:RigSource) -> Vec<bool> {
+    let eligible:Vec<bool> = Vec.filled(rig.book.limbs.len(),false)
+    for joint in rig.joints {
+        let id=joint.limb.to_i64()
+        while id>=0 && !eligible[id.to_u64()] {
+            eligible[id.to_u64()]=true
+            id=rig.book.limbs[id.to_u64()].parent
+        }
+    }
+    move eligible
+}
+
+priv fn rig_labels(bytes:[u8]) -> RigLabels fails { GltfError } {
+    let rig=RigSource {}
+    let model=rig_model(bytes,mut rig)?
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let clips="["
+    for i in 0u64..model.skin.clips.len() {
+        if i!=0 { clips.push(",") }
+        clips.push("{\"id\":$i,\"name\":${rig_label(model.skin.clips[i])}}")
+    }
+    clips.push("]")
+    let eligible=rig_influence(rig)
+    let keys:Vec<str> = []
+    let rows=doc.field("nodes") ?? fail GltfError { why:"No nodes in the GLB." }
+    while (rows.next_elem() ?? fail GltfError { why:"Invalid rig node." }) is .Some(node) {
+        let label=node.str_or("name","") ?? fail GltfError { why:"A node name must be text." }
+        keys.push(if eligible[keys.len()] { rig_key(label) } else { "" })
+    }
+    let out=RigLabels { order:[],clips }
+    for key in keys { out.roles.push(rig_role(key,keys)) }
+    for id in rig.book.order { if eligible[id] { out.order.push(id) } }
+    move out
+}
+
+priv fn role_group(rig:RigLabels,key:str) -> Vec<u64> {
+    let ids:Vec<u64> = []
+    for id in rig.order { if rig.roles[id]==key { ids.push(id) } }
+    move ids
+}
+
+priv fn id_list(ids:Vec<u64>) -> str {
+    let out="["
+    for i in 0u64..ids.len() {
+        if i!=0 { out.push(",") }
+        out.push("${ids[i]}")
+    }
+    out.push("]")
+    out
+}
+
+/// Suggest pairs for explicit review. Never pick from a set of duplicates.
+pub fn suggest_rig_map(source:[u8],target:[u8]) -> str fails { GltfError } {
+    let a=rig_labels(source)?
+    let b=rig_labels(target)?
+    let pairs=""
+    let ambiguous=""
+    let unmatched:Vec<u64> = []
+    let seen:Set<str> = []
+    for id in a.order {
+        let key=a.roles[id]
+        if key.is_empty() { unmatched.push(id); continue }
+        if seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let from=role_group(a,key)
+        let to=role_group(b,key)
+        if to.is_empty() { for i in from { unmatched.push(i) } }
+        else if from.len()==1 && to.len()==1 {
+            if !pairs.is_empty() { pairs.push(",") }
+            pairs.push("{\"source\":${from[0]},\"target\":${to[0]}}")
+        } else {
+            if !ambiguous.is_empty() { ambiguous.push(",") }
+            ambiguous.push("{\"key\":${std.json.encode(key)},\"source\":${id_list(from)},\"target\":${id_list(to)}}")
+        }
+    }
+    let out="{\"ok\":true,\"schema\":1,\"pair_limit\":$RETARGET_LIMIT,\"source_clips\":${a.clips},\"target_clips\":${b.clips},"
+    out.push("\"pairs\":[$pairs],\"ambiguous\":[$ambiguous],\"unmatched\":${id_list(unmatched)}}")
+    out
+}

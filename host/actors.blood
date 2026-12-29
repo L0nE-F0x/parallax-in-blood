@@ -1,0 +1,156 @@
+namespace host
+
+// Which pose each object shows. Pure state, no GL, no clock: everything
+// follows from the rows a host sends per simulation tick. graphics/actors.h
+// and browser/skin/cast.js are the same logic and give the same matrices.
+priv const TAKES:u64 = 9
+priv const JOINTS:u64 = 256
+priv const IDLE:i32 = 0
+priv const MOVE:i32 = 1
+priv const RUN:i32 = 8
+priv const LOOP:i32 = 0
+priv const ONCE:i32 = 2
+priv const STRIDE:i32 = 3
+priv const FADE:[i32;9] = [18,14,6,5,14,6,8,10,14]
+priv const STILL_SPEED:i32 = 60 // mm/s. Below this a walk would tread on the spot.
+
+@derive(Copy)
+pub struct Take {
+    first:i32 = 0
+    steps:i32 = 1
+    ticks:i32 = 1
+    mode:i32 = 0
+    stride:f32 = 0.0
+}
+
+pub struct Rig {
+    joints:u64 = 0 // 0 without a skeleton
+    takes:[Take;9] = [Take {};9]
+    frames:Vec<f32> = [] // sample x joint x 12, model height 1
+}
+
+pub struct Performer {
+    id:i32
+    slot:i32
+    clip:i32
+    ticks:i32
+    speed:i32
+    shown:i32            // take on screen
+    age:i32              // and its own ticks
+    since:i32 = 0        // cross-fade out of `from`
+    fade:i32 = 0
+    height:f32           // metres, 0 until known
+    travel:f64           // metres walked
+    from:Vec<f32> = []   // pose at the last change
+    seen:bool = true
+}
+
+// Neighbours made from one model must not breathe and step in unison.
+@overflow(wrap)
+priv fn actor_seed(id:i32) -> f64 {
+    let h=id.cast_unsigned()*2654435761
+    ((h^(h>>15))&0xffff).to_f64()/65536.0
+}
+
+// out = a + (b - a) * k, rounded once as the C compiler does. Blood rounds a
+// plain product and sum twice, which moves a few pixels of a character.
+priv fn mix(a:[f32],b:[f32],k:f32,mut out:[f32]) {
+    let n=out.len()
+    let v=std.simd.f32x8.splat(k)
+    let i=0u64
+    while i+8<=n {
+        let x=std.simd.f32x8.load_slice(a,i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(std.simd.f32x8.load_slice(b,i)-x,v,x),mut out,i)
+        i+=8
+    }
+    while i<n { out[i]=std.f32.fma(b[i]-a[i],k,a[i]); i+=1 }
+}
+
+// Matrices blend linearly between samples at most 1/60 s apart.
+priv fn rig_sample(rig:Rig,take:i32,cycle:f64,mut out:[f32]) {
+    let t=rig.takes[take.to_u64()]
+    let at=std.num.min(1.0f64,std.num.max(0.0f64,cycle))*t.steps.to_f64()
+    let i=std.num.min(at.to_i32(),t.steps-1)
+    let n=rig.joints*12
+    let a=(t.first+i).to_u64()*n
+    let f=rig.frames.view_of()
+    mix(f[a..a+n],f[a+n..a+2*n],(at-i.to_f64()).to_f32(),mut out)
+}
+
+priv fn wrap(x:f64) -> f64 { x-x.floor() }
+
+priv fn actor_pose(p:Performer,rig:Rig,mut out:[f32]) {
+    let t=rig.takes[p.shown.to_u64()]
+    let tall=if p.height>0.0 { p.height } else { 1.0f32 }
+    let part=p.age.to_f64()/t.ticks.to_f64()
+    let cycle=if t.mode==STRIDE { wrap(actor_seed(p.id)+p.travel/(t.stride*tall).to_f64()) }
+        else if t.mode==LOOP { wrap((if p.shown==IDLE { actor_seed(p.id) } else { 0.0f64 })+part) }
+        else if p.age>=t.ticks { 1.0f64 } else { part }
+    rig_sample(rig,p.shown,cycle,mut out)
+    if p.since>=p.fade || p.from.len()!=rig.joints*12 { return }
+    let u=p.since.to_f32()/p.fade.to_f32()
+    u=u*u*(3.0-2.0*u)
+    for k in 0u64..rig.joints*12 { out[k]=std.f32.fma(out[k]-p.from[k],u,p.from[k]) }
+}
+
+// Walk or run by speed, with a dead band so the gait does not flicker.
+priv fn actor_gait(speed:i32,height:f32,shown:i32,rig:Rig) -> i32 {
+    if speed<STILL_SPEED { return IDLE }
+    let walk=rig.takes[MOVE.to_u64()]
+    let run=rig.takes[RUN.to_u64()]
+    if walk.first==run.first || walk.mode!=STRIDE || run.mode!=STRIDE { return MOVE }
+    let slow=walk.stride.to_f64()/walk.ticks.to_f64()
+    let fast=run.stride.to_f64()/run.ticks.to_f64()
+    let limit=(slow*fast).sqrt()*120.0*(if height>0.0 { height } else { 1.0f32 }).to_f64()*1000.0
+    if speed.to_f64()>limit*(if shown==RUN { 0.9f64 } else { 1.1f64 }) { RUN } else { MOVE }
+}
+
+// The take for a row, and how long ago a one-time motion ended.
+priv fn actor_take(clip:i32,ticks:i32,speed:i32,height:f32,shown:i32,rig:Rig) -> (i32,i32) {
+    if clip==MOVE { return (actor_gait(speed,height,shown,rig),0) }
+    let t=rig.takes[clip.to_u64()]
+    if t.mode==ONCE && ticks>=t.ticks { return (actor_gait(speed,height,shown,rig),ticks-t.ticks) }
+    (clip,0)
+}
+
+priv fn find_actor(list:Vec<Performer>,id:i32,hint:u64) -> Option<u64> {
+    if hint<list.len() && list[hint].id==id { return .Some(hint) }
+    for i in 0u64..list.len() { if list[i].id==id { return .Some(i) } }
+    .None
+}
+
+// Show a take that suits the new row. Fade from whatever is on screen, so an
+// interrupted fade never jumps.
+priv fn actor_advance(mut p:Performer,rig:Rig,clip:i32,ticks:i32,speed:i32) {
+    let again=clip!=p.clip || ticks<p.ticks
+    let elapsed=if again { ticks } else { ticks-p.ticks }
+    let posed=rig.joints>0
+    let (take,late)=if posed { actor_take(clip,ticks,speed,p.height,p.shown,rig) } else { (clip,0i32) }
+    let mode=rig.takes[take.to_u64()].mode
+    let change=take!=p.shown || (again && posed && mode!=LOOP && mode!=STRIDE)
+    if change && posed {
+        let pose=Vec.filled(rig.joints*12,0.0f32)
+        actor_pose(p,rig,mut pose.view_of_mut())
+        p.from=move pose
+        p.fade=FADE[take.to_u64()]
+    }
+    p.clip=clip
+    p.ticks=ticks
+    p.speed=speed
+    if change {
+        p.shown=take
+        p.since=if late!=0 { late } else if again { ticks } else { 0i32 }
+        p.age=p.since
+    } else {
+        p.age+=elapsed
+        p.since+=elapsed
+    }
+    if p.since>p.fade { p.since=p.fade }
+    // Past four steps a second legs only blur, so let the ground slip instead.
+    let metres=speed.to_f64()*elapsed.to_f64()/120000.0
+    let t=rig.takes[p.shown.to_u64()]
+    if posed && p.height>0.0 && t.mode==STRIDE {
+        metres=std.num.min(metres,4.0*t.stride.to_f64()*p.height.to_f64()*elapsed.to_f64()/120.0)
+    }
+    p.travel+=metres
+}

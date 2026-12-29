@@ -1,0 +1,186 @@
+namespace surface
+
+test "terrain collision samples both triangles including the far corner" {
+    let heights = Vec.filled(SIDE*SIDE,0.0f32)
+    heights[1]=2.0
+    heights[SIDE]=4.0
+    heights[SIDE+1]=10.0
+    heights[SIDE*SIDE-1]=13.0
+    assert height(heights,-2047.5,-2047.5)==1.5
+    assert height(heights,-2046.5,-2046.5)==6.5
+    assert height(heights,2048.0,2048.0)==13.0
+    assert height(heights,2048.01,2048.0)<0.0
+}
+
+test "flight respects the terrain, sea level, altitude limit and frame time cap" {
+    let heights = Vec.filled(SIDE*SIDE,132.0f32)
+    let p = start(heights)
+    for _ in 0..8 { fly(mut p,heights,0.25,0.0,0.0,-1.0,0.0,0.0) }
+    assert (p.y-132.0-EYE).abs()<0.0001
+    let z = p.z
+    fly(mut p,heights,5.0,1.0,0.0,0.0,0.0,8.0)
+    assert p.pitch==1.54 && (z-p.z-27.5).abs()<0.0001
+    for _ in 0..150 { fly(mut p,heights,0.25,0.0,0.0,1.0,0.0,0.0) }
+    assert p.y==2200.0
+    let sea = Vec.filled(SIDE*SIDE,-12.0f32)
+    p.y=2.0
+    fly(mut p,sea,0.25,0.0,0.0,-1.0,0.0,0.0)
+    assert p.y==EYE
+    land(mut p,sea)
+    assert !grounded(p)
+}
+
+test "seed 42 supports beach landing, walking with ground contact and takeoff" {
+    provide { std.tasks.PoolTasks } {
+        let heights = map(42)
+        assert heights.len()==SIDE*SIDE
+        let p = start(heights)
+        assert !grounded(p) && altitude(p,heights)>5.0
+        assert pose(p).len()==5
+        land(mut p,heights)
+        assert grounded(p) && height(heights,p.x,p.z)>0.0
+        let z = p.z
+        for _ in 0..30 {
+            fly(mut p,heights,1.0/60.0,1.0,0.0,0.0,0.0,0.0)
+            assert altitude(p,heights)<0.0001
+        }
+        assert p.z<z-1.0
+        land(mut p,heights)
+        assert !grounded(p) && altitude(p,heights)>7.9
+    }
+}
+
+test "a grounded pilot stops before a cliff regardless of update rate" {
+    let heights=Vec.filled(SIDE*SIDE,3.0f32)
+    let k=(SIDE/2)*SIDE+SIDE/2
+    heights[k-SIDE]=13.0
+    for dt in [0.008f64,0.05f64,0.2f64] {
+        let p=Pilot { x: 0.0, z: 0.0 }
+        land(mut p,heights)
+        fly(mut p,heights,dt,1.0,0.0,0.0,0.0,0.0)
+        assert p.z==0.0
+    }
+}
+
+test "a guided landing stays above the island and can pause and take off" {
+    provide { std.tasks.PoolTasks } {
+        let heights=map(42)
+        let p=start(heights)
+        let a=approach(p,heights)
+        assert moving(a)
+        approach_step(mut a,mut p,heights,0.0)
+        assert p.y==start(heights).y
+        for _ in 0..450 {
+            approach_step(mut a,mut p,heights,1.0/120.0)
+            assert p.y>=std.num.max(0.0,height(heights,p.x,p.z))+1.779
+        }
+        assert !moving(a) && grounded(p) && altitude(p,heights)<0.001
+        let takeoff=approach(p,heights)
+        approach_step(mut takeoff,mut p,heights,0.35)
+        assert altitude(p,heights)>0.1 && altitude(p,heights)<8.0
+        approach_step(mut takeoff,mut p,heights,0.35)
+        assert !grounded(p) && !moving(takeoff)
+    }
+}
+
+test "max_cone fast path is bit-exact with direct cone evaluation" {
+    for i in -32i32..=32i32 {
+        let x=i.to_f32()*47.0f32
+        for j in -32i32..=32i32 {
+            let z=j.to_f32()*47.0f32
+            let base=cone(x+330.0f32,z+175.0f32,638.0f32,0.84f32)
+            let fast=max_cone(base,x+755.0f32,z-203.0f32,405.0f32,0.84f32)
+            let direct=std.num.max(base,cone(x+755.0f32,z-203.0f32,405.0f32,0.84f32))
+            assert fast.to_bits()==direct.to_bits()
+            let fast2=max_cone(fast,x-980.0f32,z+554.0f32,316.0f32,0.86f32)
+            let direct2=std.num.max(direct,cone(x-980.0f32,z+554.0f32,316.0f32,0.86f32))
+            assert fast2.to_bits()==direct2.to_bits()
+        }
+    }
+}
+
+test "8-wide SIMD floor8 and terrain kernels are bit-exact with scalar region_height across all 3 islands" {
+    // Exhaustive edge cases for floor8: negative, -0.0, exact integers, sub-ULP fractions, large coords.
+    let edge_in = std.simd.f32x8.from_array([-2048.0f32, -2.0f32, -0.0001f32, -0.0f32, 0.0f32, 0.9999999f32, 2.0f32, 1399.999f32])
+    let (iu, fl) = floor8(edge_in)
+    let iu_a = std.simd.u32x8.to_array(iu)
+    let fl_a = std.simd.f32x8.to_array(fl)
+    let in_a = std.simd.f32x8.to_array(edge_in)
+    for k in 0u64..8u64 {
+        let sc_i = in_a[k].floor().to_i32()
+        assert iu_a[k] == sc_i.to_u32()
+        assert fl_a[k].to_bits() == sc_i.to_f32().to_bits()
+    }
+    // Check dense representative rows (including coast, summits, ocean, outpost channel & edges) across all 3 islands.
+    let seeds = [42u64, 731u64, 1804u64]
+    let test_rows = [0u64, 128u64, 512u64, 1024u64, 1500u64, 1633u64, 1641u64, 1700u64, 2048u64]
+    let row_buf = Vec.filled(SIDE, 0.0f32)
+    for id in ASTER..=EMBER {
+        let key = (std.rand.splitmix_mix(seeds[id.to_u64()]) >> 32).to_u32()
+        for r in test_rows {
+            assert fill_strip_serial(seeds[id.to_u64()], id, r, 1, mut row_buf.view_of_mut())
+            let z = r.to_f32() * 2.0f32 - 2048.0f32
+            for col in 0u64..SIDE {
+                let expected = region_height(col.to_f32() * 2.0f32 - 2048.0f32, z, key, id)
+                assert row_buf[col].to_bits() == expected.to_bits()
+            }
+        }
+    }
+    // Also verify Aster bounding-circle reject across every 8th row x every 8th column of the entire 4096 m grid.
+    let akey = (std.rand.splitmix_mix(42u64) >> 32).to_u32()
+    for row in 0u64..257u64 {
+        let r = row * 8
+        assert fill_strip_serial(42u64, ASTER, r, 1, mut row_buf.view_of_mut())
+        let z = r.to_f32() * 2.0f32 - 2048.0f32
+        for c in 0u64..257u64 {
+            let col = c * 8
+            let expected = region_height(col.to_f32() * 2.0f32 - 2048.0f32, z, akey, ASTER)
+            assert row_buf[col].to_bits() == expected.to_bits()
+        }
+    }
+}
+
+test "coyote time permits late ledge jumps and jump buffer triggers on touchdown" {
+    // High terrace at z >= 0 (10 m) dropping steeply to 2 m for z < 0.
+    let ledge=Vec.filled(SIDE*SIDE,2.0f32)
+    for row in (SIDE/2)..SIDE {
+        for col in 0u64..SIDE { ledge[row*SIDE+col]=10.0f32 }
+    }
+    let p=Pilot { x: 0.0, z: 0.4 }
+    land(mut p,ledge)
+    assert grounded(p) && !airborne(p)
+    // Walk north off the ledge (~80 ms) -> enters air with coyote window still active.
+    fly(mut p,ledge,0.08,1.0,0.0,0.0,0.0,0.0)
+    assert airborne(p)
+    // Press jump during coyote window -> triggers upward velocity immediately.
+    jump(mut p)
+    let y0=p.y
+    fly(mut p,ledge,0.05,0.0,0.0,0.0,0.0,0.0)
+    assert p.y>y0
+    // Mid-air press after coyote expires cannot double-jump.
+    let mid_v=p.velocity
+    jump(mut p)
+    assert p.velocity==mid_v
+
+    // Jump buffering: press jump ~60 ms before landing on flat ground -> auto-jumps on touchdown.
+    let flat=Vec.filled(SIDE*SIDE,5.0f32)
+    let q=Pilot { x: 0.0, z: 0.0 }
+    land(mut q,flat)
+    jump(mut q)
+    // Arc duration is 2*5.2/9.81 = 1.0601 s. Advance to 1.00 s (60 ms before landing).
+    for _ in 0..20 { fly(mut q,flat,0.05,0.0,0.0,0.0,0.0,0.0) }
+    assert airborne(q)
+    jump(mut q)
+    // Advance 0.12 s across touchdown -> buffered jump fires, pilot stays airborne climbing!
+    fly(mut q,flat,0.12,0.0,0.0,0.0,0.0,0.0)
+    assert airborne(q) && altitude(q,flat)>0.05
+
+    // Expired buffer (> 150 ms before landing) lands cleanly without re-jumping.
+    let r=Pilot { x: 0.0, z: 0.0 }
+    land(mut r,flat)
+    jump(mut r)
+    for _ in 0..16 { fly(mut r,flat,0.05,0.0,0.0,0.0,0.0,0.0) } // 0.80 s (260 ms before landing)
+    jump(mut r)
+    for _ in 0..8 { fly(mut r,flat,0.05,0.0,0.0,0.0,0.0,0.0) } // 1.20 s total
+    assert !airborne(r) && altitude(r,flat)<0.001
+}

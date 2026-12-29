@@ -1,0 +1,234 @@
+namespace play
+
+// Model half extents of play/samples/index.json.
+priv const BOXES:[i32;8] = [5000,5000,2500,2000,20000,20000,3500,3500]
+
+priv fn sample(name:str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("play/samples/$name")?
+}
+
+priv fn same_rows(a:Doc,b:Doc) -> bool {
+    if a.items.len()!=b.items.len() || a.components.len()!=b.components.len() || a.rules.len()!=b.rules.len() { return false }
+    for i in 0u64..SETTINGS { if a.settings[i]!=b.settings[i] { return false } }
+    for i in 0u64..a.items.len() {
+        let p=a.items[i]
+        let q=b.items[i]
+        if p.x!=q.x || p.z!=q.z || p.height!=q.height || p.yaw!=q.yaw || p.slot!=q.slot || p.id!=q.id { return false }
+    }
+    for i in 0u64..a.components.len() { for k in 0u64..COLUMNS { if a.components[i][k]!=b.components[i][k] { return false } } }
+    for i in 0u64..a.rules.len() { for k in 0u64..RULE_COLUMNS { if a.rules[i][k]!=b.rules[i][k] { return false } } }
+    true
+}
+
+test "every sample gives the issue its index promises" {
+    provide { std.sys.Host } {
+        let text=sample("index.json")?
+        let index=std.json.decode<std.json.Value>(text)?
+        let scenes=index.get_view("scenes") ?? { assert false; return }
+        let seen=0u64
+        for name in std.sys.Fs.list("play/samples")? {
+            if !name.name.ends_with(".pxs") { continue }
+            seen+=1
+            let entry=std.json.encode(scenes.get_view(name.name) ?? { assert false; return })
+            let scene=sample(name.name)?
+            let got="{\"ok\":true,\"issues\":[]}"
+            if parse(scene) is .Some(doc) {
+                assert parse_error(scene).is_empty()
+                // As bin/play check does it.
+                let issues=check(doc)
+                for i in check_placed(doc,BOXES) { issues.push(i.clone()) }
+                let rows=["{\"code\":\"${i.code}\",\"id\":${i.id}}" for i in issues]
+                if !rows.is_empty() { got="{\"ok\":false,\"issues\":[${std.text.join(rows,",")}]}" }
+            } else {
+                assert parse_error(scene).starts_with("Line ")
+                got="{\"ok\":false,\"issues\":[{\"code\":\"format\",\"id\":0}]}"
+            }
+            std.r#test.assert_eq(name.name,got,entry)
+        }
+        assert seen>=30
+    }
+}
+
+test "parse reads every section of the rich scene" {
+    provide { std.sys.Host } {
+        let doc=parse(sample("rich.pxs")?) ?? { assert false; return }
+        assert doc.items.len()==57 && doc.components.len()==56 && doc.rules.len()==8
+        assert doc.items[0].x==0 && doc.items[0].z==10 && doc.items[0].height==2 && doc.items[0].yaw==180 && doc.items[0].slot==1
+        assert doc.settings[19]==7 && doc.settings[8]==BY_SHOT && doc.settings[25]==240
+        assert doc.text(0)=="Night Garden" && doc.text(8)=="One heart left." && doc.text(31)=="" && doc.text(99)==""
+        assert doc.components[0][1]==PLAYER && doc.components[3][2]==FOLLOW
+        assert doc.rules[2][0]==6 && doc.rules[2][3]==3
+    }
+}
+
+test "rule IDs preserve payload and reject malformed identity tables" {
+    provide { std.sys.Host } {
+        let scene=sample("rich.pxs")?
+        let old=parse(scene) ?? { assert false; return }
+        let key="\n57 56 8 9\n"
+        let updated=scene.replace(key,"\n57 56 8 9 0 25 9 2 3 4 5 6 7 24\n")
+        let doc=parse(updated) ?? { assert false; return }
+        assert old.rule_ids[0]==1 && old.next_rule_id==9
+        assert doc.rule_ids[0]==9 && doc.rule_ids[7]==24 && doc.next_rule_id==25
+        assert encode(old,BOXES) is .Some && encode(old,BOXES)==encode(doc,BOXES)
+        for broken in ["0 25 9 2 3 4 5 6 7", "0 25 9 2 3 4 5 6 7 9", "0 25 9 2 3 4 5 6 7 25",
+                       "0 9 1 2 3 4 5 6 7 8", "0 25 9 2 3 4 5 6 7 0", "0 2147483648 9 2 3 4 5 6 7 8"] {
+            assert parse(scene.replace(key,"\n57 56 8 9 $broken\n")) is .None
+        }
+    }
+}
+
+test "parse refuses a scene cut at any line and any single damaged token" {
+    provide { std.sys.Host } {
+        let text=sample("minimal.pxs")?
+        let rows=text.trim().lines()
+        for n in 0u64..rows.len() { assert parse(std.text.join(rows.slice(0,n),"\n")).is_none() }
+        for i in 0u64..rows.len() {
+            let parts=rows[i].split(" ")
+            for k in 0u64..parts.len() {
+                for junk in ["x","","1.5","99999999999","--1"] {
+                    // In a placement name or group these two are ordinary labels.
+                    if i>=4 && k>=6 && (junk=="x" || junk=="99999999999") { continue }
+                    let changed=parts.clone()
+                    changed[k]=junk.clone()
+                    let lines=rows.clone()
+                    lines[i]=std.text.join(changed," ")
+                    std.r#test.assert_eq("line $i token $k '$junk'",parse(std.text.join(lines,"\n")).is_none(),true)
+                }
+            }
+        }
+    }
+}
+
+test "text keeps to its limit and to printable ASCII" {
+    assert valid_text("",0) && valid_text("Forty characters fit the title exactly..",0)
+    assert !valid_text("Forty-one characters do not fit the title",0)
+    assert !valid_text("tilde ~",6) && !valid_text("tab\t",6) && !valid_text("é",6)
+}
+
+test "encode and unpack are inverse, and encode refuses what check calls a fault" {
+    provide { std.sys.Host } {
+        for name in ["minimal.pxs","rich.pxs","runner.pxs","climb.pxs","waves.pxs","slide.pxs"] {
+            let doc=parse(sample(name)?) ?? { assert false; return }
+            let bytes=encode(doc,BOXES) ?? { assert false; return }
+            let (back,extents)=unpack(bytes) ?? { assert false; return }
+            assert same_rows(doc,back) && extents.len()==8 && extents[2]==2500
+            assert (encode(back,extents) ?? [])==bytes
+            // A used slot without extents, an odd count and a negative size.
+            assert encode(doc,[5000,5000]).is_none() && encode(doc,[5000]).is_none()
+            assert encode(doc,[5000,5000,-1,2000,20000,20000,3500,3500]).is_none()
+        }
+        for name in ["bad-no-player.pxs","bad-two-players.pxs","bad-player-flags.pxs","bad-dangling-link.pxs",
+            "bad-wrong-link.pxs","bad-no-template.pxs","bad-rule-target.pxs"] {
+            let doc=parse(sample(name)?) ?? { assert false; return }
+            assert encode(doc,BOXES).is_none()
+        }
+        // Dull or unwinnable games still start, so an author can look at them.
+        let doc=parse(sample("bad-no-win.pxs")?) ?? { assert false; return }
+        assert encode(doc,BOXES).is_some()
+    }
+}
+
+test "unpack survives truncation and damaged words" {
+    provide { std.sys.Host } {
+        let doc=parse(sample("rich.pxs")?) ?? { assert false; return }
+        let bytes=encode(doc,BOXES) ?? { assert false; return }
+        for n in 0u64..bytes.len() { assert unpack(bytes[0..n]).is_none() }
+        let accepted=0u64
+        for at in 0u64..bytes.len()/4 {
+            for value in [0u32,1,0x7fffffff,0x80000000,0xffffffff] {
+                let damaged=bytes.clone()
+                damaged.put_u32_le(at*4,value)
+                // Whatever is accepted must be a document encode accepts too.
+                if unpack(damaged) is .Some(pair) {
+                    accepted+=1
+                    assert (encode(pair.0,pair.1) ?? [])==damaged
+                }
+            }
+        }
+        assert accepted>0
+    }
+}
+
+priv fn with_line(rows:Vec<str>,at:u64,line:str) -> str {
+    let lines=rows.clone()
+    lines[at]=line.clone()
+    std.text.join(lines,"\n")
+}
+
+priv fn with_number(rows:Vec<str>,at:u64,column:u64,n:i64) -> str {
+    let parts=rows[at].split(" ")
+    parts[column]="$n"
+    with_line(rows,at,std.text.join(parts," "))
+}
+
+test "components are ascending, unique and have a placement" {
+    provide { std.sys.Host } {
+        let rows=sample("minimal.pxs")?.trim().lines()
+        assert parse(with_line(rows,8,rows[7])).is_none()
+        let swapped=rows.clone()
+        swapped[7]=rows[8].clone()
+        swapped[8]=rows[7].clone()
+        assert parse(std.text.join(swapped,"\n")).is_none()
+        assert parse(with_number(rows,9,0,4)).is_none() && parse_error(with_number(rows,9,0,4)).contains("no placement")
+        // A second placement with the same ID.
+        assert parse(with_number(rows,6,5,2)).is_none()
+    }
+}
+
+test "every column accepts both ends of its range and nothing beyond" {
+    provide { std.sys.Host } {
+        let rows=sample("minimal.pxs")?.trim().lines()
+        for i in 0u64..SETTINGS {
+            assert parse(with_number(rows,3,i,SETTING_LOW[i].to_i64())).is_some() && parse(with_number(rows,3,i,SETTING_HIGH[i].to_i64())).is_some()
+            assert parse(with_number(rows,3,i,SETTING_LOW[i].to_i64()-1)).is_none() && parse(with_number(rows,3,i,SETTING_HIGH[i].to_i64()+1)).is_none()
+        }
+        for i in 1u64..COLUMNS {
+            assert parse(with_number(rows,8,i,COLUMN_LOW[i].to_i64())).is_some() && parse(with_number(rows,8,i,COLUMN_HIGH[i].to_i64())).is_some()
+            assert parse(with_number(rows,8,i,COLUMN_LOW[i].to_i64()-1)).is_none() && parse(with_number(rows,8,i,COLUMN_HIGH[i].to_i64()+1)).is_none()
+        }
+        let ruled=sample("bad-rule-text.pxs")?.trim().lines()
+        let at=ruled.len()-1
+        for i in 0u64..RULE_COLUMNS {
+            assert parse(with_number(ruled,at,i,RULE_LOW[i].to_i64())).is_some() && parse(with_number(ruled,at,i,RULE_HIGH[i].to_i64())).is_some()
+            assert parse(with_number(ruled,at,i,RULE_LOW[i].to_i64()-1)).is_none() && parse(with_number(ruled,at,i,RULE_HIGH[i].to_i64()+1)).is_none()
+        }
+    }
+}
+
+test "a scene without placements parses, and nothing else accepts it" {
+    provide { std.sys.Host } {
+        let lines=sample("minimal.pxs")?.split("\n")
+        let doc=parse("${lines[0]}\n${lines[1]}\n0 0 0 0\n${lines[3]}\n") ?? { assert false; Doc {} }
+        let issues=check(doc)
+        assert issues.len()==1 && issues[0].code=="object_count" && issues[0].message.contains("has 0")
+        assert encode(doc,[5000,5000]).is_none() && check_placed(doc,[5000,5000]).is_empty()
+        // A payload made by hand: one slot, nothing in it.
+        let bytes=std.bytes.Bytes.new()
+        for n in [MAGIC,1u32,0,0,0,1] { bytes.push_u32_le(n) }
+        for n in doc.settings { bytes.push_u32_le(n.to_u32()) }
+        for _ in 0i32..2 { bytes.push_u32_le(5000) }
+        let s=State {}
+        assert !start(mut s,bytes,1) && !step(mut s,0,0,0)
+    }
+}
+
+test "a placed shot needs the template flag" {
+    let d=world_of(0)
+    let shot=add(mut d,SHOT,5,5,3,1)
+    let issues=check(d)
+    assert issues.len()==1 && issues[0].code=="shot_flags" && issues[0].id==shot && encode(d,SHAPES).is_none()
+    put(mut d,shot,11,TEMPLATE)
+    assert encode(d,SHAPES).is_some()
+}
+
+test "every text index is read from a file, and one more is refused" {
+    let rows:Vec<str> = ["PARALLAX 6","0 6 0 2${std.text.join([" 5 0" for _ in 0u64..MAX_SLOTS],"")}","1 1 0 $MAX_TEXTS",
+        std.text.join(["$n" for n in SETTING_DEFAULT]," "),"0 0 1 0 0 1 - -","1 1${std.text.join([" ${COLUMN_DEFAULT[k]}" for k in 2u64..COLUMNS],"")}"]
+    for i in 0u64..MAX_TEXTS { rows.push("$i t$i") }
+    let doc=parse("${std.text.join(rows,"\n")}\n") ?? { std.r#test.fail_msg(parse_error("${std.text.join(rows,"\n")}\n")); return }
+    assert doc.text(COUNTER_TEXT)=="t32" && doc.text(GOAL_OPEN_TEXT)=="t33" && doc.text(TOUCH_HINT_TEXT)=="t34"
+    assert doc.text(DAMAGE_TIP_TEXT)=="t35" && doc.text(TIME_TIP_TEXT)=="t36"
+    rows[rows.len()-1]="$MAX_TEXTS t"
+    assert parse("${std.text.join(rows,"\n")}\n").is_none()
+}

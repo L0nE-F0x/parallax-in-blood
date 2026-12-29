@@ -1,0 +1,361 @@
+namespace play
+
+// Cameras that the player turns. The desktop and the browser both call this
+// file, so a game looks and steers the same in both. Nothing here changes
+// State: the rules only see the stick, which the host turned already, and the
+// look direction in the upper bits of `buttons`.
+
+pub const THIRD_PERSON:i32 = 3
+pub const FIRST_PERSON:i32 = 4
+
+/// Does the player turn this camera?
+pub fn turns(camera:i32) -> bool { camera==THIRD_PERSON || camera==FIRST_PERSON }
+
+/// The height of the eyes, as a part of the player's.
+pub const EYES:f64 = 0.88
+
+/// Where the camera looks, in radians. `turn` is like the yaw of a placement:
+/// 0 looks along +Z. `tilt` is positive upwards.
+@derive(Copy)
+pub struct Gaze { pub turn:f64 = 0.0, pub tilt:f64 = 0.0 }
+
+// How fast it turns. These three, and THUMB in browser/play/input.js, are the
+// only places. After a change run `make play-web`.
+priv const MOUSE:f64 = 0.0024      // radians for one count of a mouse
+priv const STICK_TURN:f64 = 3.4    // radians a second with the stick at its end
+priv const STICK_TILT:f64 = 2.2
+priv const LOWEST:f64 = -1.40      // 80 degrees down
+priv const HIGHEST:f64 = 0.70      // 40 degrees up: from behind that is close to the ground
+priv const NEAREST:f64 = 0.35      // metres between the camera and what it looks at
+
+/// Where a run starts to look: the way the scene turned the player, whose yaw
+/// is `facing`. Third person looks down as camera_height and camera_distance say.
+pub fn first_gaze(settings:[i32;48],facing:f64) -> Gaze {
+    let away=larger(0.01,tenths(settings[28]))
+    let tilt=if settings[26]==FIRST_PERSON { 0.0 } else { limit(-std.f64.atan2(tenths(settings[27]),away),LOWEST,HIGHEST) }
+    Gaze { turn:round_turn(facing),tilt }
+}
+
+/// The yaw of the player, 0 looks along +Z.
+pub fn facing(s:State) -> f64 { s.objects[s.player.to_u64()].yaw }
+
+/// Into (-pi, pi].
+priv fn round_turn(a:f64) -> f64 { std.f64.atan2(a.sin(),a.cos()) }
+
+/// The look after a frame: `right` and `down` in counts of the mouse, the right
+/// stick from -1 to 1, and the time in which it was held.
+pub fn look_on(camera:i32,g:Gaze,right:f64,down:f64,stick_x:f64,stick_y:f64,seconds:f64) -> Gaze {
+    // Squared, so that a small push aims finely.
+    let sx=limit(stick_x,-1.0,1.0)
+    let sy=limit(stick_y,-1.0,1.0)
+    // One long frame must not spin the camera around.
+    let t=limit(seconds,0.0,0.1)
+    let turn=g.turn-right*MOUSE-sx*sx.abs()*STICK_TURN*t
+    let tilt=g.tilt-down*MOUSE-sy*sy.abs()*STICK_TILT*t
+    Gaze { turn:round_turn(turn),tilt:limit(tilt,LOWEST,if camera==FIRST_PERSON { -LOWEST } else { HIGHEST }) }
+}
+
+// ---- The look in the input ------------------------------------------------
+
+/// Set in `buttons` when bits 9 to 31 hold a look direction.
+pub const LOOKING:u32 = 256
+priv const LOOK_UNIT:f64 = 0.0015339807878856412   // 360/4096 degrees
+
+/// `buttons` bits 8 to 31: 12 bits of turn, 0 to 4095, and 11 of tilt with its sign.
+pub fn look_bits(g:Gaze) -> u32 {
+    let turn=((g.turn/LOOK_UNIT+0.5).floor().to_i32()+8192)%4096
+    let tilt=std.num.clamp((g.tilt/LOOK_UNIT+0.5).floor().to_i32(),-1024,1023)
+    look_units(turn,tilt)
+}
+
+/// The same from whole units of 360/4096 degrees, as a plan writes them: turn 0 to 4095, tilt -1024 to 1023.
+pub fn look_units(turn:i32,tilt:i32) -> u32 { LOOKING|(turn.to_u32()<<9)|(((tilt+2048)%2048).to_u32()<<21) }
+
+/// Turn and tilt in those units.
+pub fn units_of(buttons:u32) -> Option<(i32,i32)> {
+    if (buttons&LOOKING)==0 { return .None }
+    let tilt=((buttons>>21)&2047).to_i32()
+    .Some((((buttons>>9)&4095).to_i32(),if tilt>1023 { tilt-2048 } else { tilt }))
+}
+
+/// The direction in `buttons`, or none.
+pub fn look_of(buttons:u32) -> Option<Gaze> {
+    let (turn,tilt)=units_of(buttons) ?? return .None
+    .Some(Gaze { turn:turn.to_f64()*LOOK_UNIT,tilt:tilt.to_f64()*LOOK_UNIT })
+}
+
+/// The camera yaw that turns the stick, in radians. It is the rounded look, so
+/// that every player gets the same x and z out of the same bits.
+pub fn stick_yaw(settings:[i32;48],g:Gaze) -> f64 {
+    if settings[0]!=0 { return 0.0 }
+    if !turns(settings[26]) { return settings[29].to_f64()*std.f64.PI/180.0 }
+    (look_of(look_bits(g)) ?? g).turn+std.f64.PI
+}
+
+/// Host-side movement after the device dead zone. Limit the combined stick,
+/// rotate by camera yaw in radians, then round world axes as in browser aim().
+pub fn stick_axes(right:f64,back:f64,yaw:f64) -> (i32,i32) {
+    let n=std.num.max(1.0,(right*right+back*back).sqrt())
+    let r=right/n
+    let b=back/n
+    let x=(100.0*(r*yaw.cos()+b*yaw.sin())+0.5).floor()
+    let z=(100.0*(b*yaw.cos()-r*yaw.sin())+0.5).floor()
+    (x.to_i32(),z.to_i32())
+}
+
+/// Explicit conversion for a plan to be driven as world-aligned percentages.
+/// A first projection can round just outside the circle, e.g. (100,47)
+/// becomes (91,43), then (90,43). Two passes cover all 201 × 201 pairs.
+/// Recorded gameplay and regular live input never call this conversion.
+pub fn stick_percent(x:i32,z:i32) -> (i32,i32) {
+    let (u,v)=stick_axes(std.num.clamp(x,-100,100).to_f64()/100.0,std.num.clamp(z,-100,100).to_f64()/100.0,0.0)
+    stick_axes(u.to_f64()/100.0,v.to_f64()/100.0,0.0)
+}
+
+// ---- Where it stands ------------------------------------------------------
+
+/// The upright body of a solid thing: a turned box, or a cylinder when round.
+@derive(Copy)
+priv struct Body { x:f64, y:f64, z:f64, half_x:f64, half_z:f64, reach:f64, tall:f64, sin:f64, cos:f64, round:bool }
+
+priv fn body_of(s:State,i:u64) -> Body {
+    let o=s.objects[i]
+    Body { x:o.x,y:o.y,z:o.z,half_x:s.half_x[i],half_z:s.half_z[i],reach:s.reach[i],tall:s.tall[i],
+        sin:s.sin_yaw[i],cos:s.cos_yaw[i],round:is(s.live[i],ROUND) }
+}
+
+/// How far a ball of radius r gets from one point towards another before it
+/// touches the body, as a part of the way. 1 when it misses.
+priv fn way_to(b:Body,from:[f64;3],to:[f64;3],r:f64) -> f64 {
+    let first=0.0f64
+    let last=1.0f64
+    let dx=to[0]-from[0]
+    let dz=to[2]-from[2]
+    let mx=from[0]-b.x
+    let mz=from[2]-b.z
+    // The height, and for a box its two sides: the ball is inside between them.
+    let sides=[(from[1]-b.y-b.tall*0.5,to[1]-from[1],b.tall*0.5+r),
+        (mx*b.cos-mz*b.sin,dx*b.cos-dz*b.sin,b.half_x+r),
+        (mx*b.sin+mz*b.cos,dx*b.sin+dz*b.cos,b.half_z+r)]
+    for n in 0u64..(if b.round { 1u64 } else { 3u64 }) {
+        let (p,v,h)=sides[n]
+        if v.abs()<0.000000001 {
+            if p.abs()>=h { return 1.0 }
+            continue
+        }
+        first=larger(first,smaller((-h-p)/v,(h-p)/v))
+        last=smaller(last,larger((-h-p)/v,(h-p)/v))
+    }
+    if b.round {
+        let far=b.reach+r
+        let a=squared(dx,dz)
+        let k=mx*dx+mz*dz
+        let c=squared(mx,mz)-far*far
+        if a<0.000000001 {
+            if c>=0.0 { return 1.0 }
+        } else {
+            let disc=k*k-a*c
+            if disc<=0.0 { return 1.0 }
+            first=larger(first,(-k-disc.sqrt())/a)
+            last=smaller(last,(-k+disc.sqrt())/a)
+        }
+    }
+    if first>=last { 1.0 } else { first }
+}
+
+/// Things that stop the camera. What is small or walks around would make it
+/// jump, and the picture opens softly around those.
+priv fn stops_camera(s:State,i:u64) -> bool {
+    let role=s.role[i]
+    is_solid(s,i) && role!=CRATE && role!=ENEMY && role!=ALLY && s.reach[i]>0.35
+}
+
+/// How far a ball of radius r gets from one point to another, 0 to 1.
+pub fn free_way(s:State,from:[f64;3],to:[f64;3],r:f64) -> f64 {
+    let out=1.0f64
+    for i in 0u64..s.count.to_u64() {
+        if stops_camera(s,i) { out=smaller(out,way_to(body_of(s,i),from,to,r)) }
+    }
+    // The ground is a floor at 0, also below something that floats.
+    if to[1]<r && from[1]>to[1] { out=smaller(out,larger(0.0,(from[1]-r)/(from[1]-to[1]))) }
+    out
+}
+
+/// The offset of the camera from what it looks at, with nothing in the way.
+/// `wide` moves it back on a narrow screen, 1 otherwise.
+priv fn stand_off(settings:[i32;48],g:Gaze,wide:f64) -> [f64;3] {
+    let reach=larger(NEAREST,distance(tenths(settings[27]),tenths(settings[28]))*wide)
+    [-g.turn.sin()*g.tilt.cos()*reach,-g.tilt.sin()*reach,-g.turn.cos()*g.tilt.cos()*reach]
+}
+
+// It looks over the shoulder, so the hero does not hide the way.
+priv const SHOULDER:f64 = 0.85
+
+/// Which part of its distance the camera has behind a player of this height
+/// whose feet are at `feet`: 1 with nothing in the way.
+pub fn camera_room(s:State,settings:[i32;48],g:Gaze,feet:[f64;3],tall:f64,wide:f64) -> f64 {
+    let off=stand_off(settings,g,wide)
+    let from=[feet[0],feet[1]+SHOULDER*tall,feet[2]]
+    // Not wider than the player, or it would be stuck wherever they touch a wall.
+    let r=smaller(0.25,s.reach[s.player.to_u64()]*0.8)
+    let way=free_way(s,from,[from[0]+off[0],from[1]+off[1],from[2]+off[2]],r)
+    larger(way,smaller(1.0,NEAREST/distance(distance(off[0],off[1]),off[2])))
+}
+
+/// One tick of the room: in at once, or a wall would be in the picture, and out slowly.
+pub fn ease_room(was:f64,want:f64) -> f64 { if want<was { want } else { was+(want-was)*0.045 } }
+
+/// The camera of a player: how far above the feet it looks, and from there its
+/// height, its distance and its yaw, as the settings name them for one that
+/// does not turn. Close behind the hero it looks over their head. In first
+/// person it is the eyes: no height and no distance, and the caller tilts it.
+pub fn turned_camera(settings:[i32;48],g:Gaze,room:f64,tall:f64,wide:f64) -> (f64,f64,f64,f64) {
+    if settings[26]==FIRST_PERSON { return (EYES*tall,0.0,0.0,g.turn+std.f64.PI) }
+    let off=stand_off(settings,g,wide)
+    (SHOULDER*tall*(1.0+0.5*(1.0-room)*(1.0-room)),off[1]*room,distance(off[0],off[2])*room,g.turn+std.f64.PI)
+}
+
+// The hand is drawn this much nearer and smaller. That is the same picture,
+// but it reaches into no wall in front of the player.
+pub const HAND:f64 = 0.3
+
+/// The model held in view: where its feet are, its yaw and its pitch. `eye` is
+/// the camera and `part` the part of the tick that has passed. An attack swings
+/// it, or a shot pushes it back.
+pub fn hand_at(eye:[f64;3],g:Gaze,s:State,part:f64) -> (f64,f64,f64,f64,f64) {
+    let melee=s.settings[8]==BY_MELEE
+    let since=if s.swing_until>0 { s.tick.to_f64()+part-s.swing_from.to_f64() } else { 99.0 }
+    let t=if since>=0.0 && since<16.0 { 1.0-since/16.0 } else { 0.0 }
+    let swing=if melee { (t*std.f64.PI).sin() } else { t*t }
+    let right=0.34-(if melee { 0.22*swing } else { 0.0 })
+    let down=0.42
+    let ahead=0.72+(if melee { 0.25*swing } else { -0.14*swing })
+    let tilt=g.tilt+(if melee { -0.9*swing } else { 0.16*swing })
+    let (st,ct,sp,cp)=(g.turn.sin(),g.turn.cos(),g.tilt.sin(),g.tilt.cos())
+    // Ahead, up and right of somebody who looks along the gaze.
+    let x=st*cp*ahead+st*sp*down-ct*right
+    let y=sp*ahead-cp*down
+    let z=ct*cp*ahead+ct*sp*down+st*right
+    (eye[0]+x*HAND,eye[1]+y*HAND,eye[2]+z*HAND,g.turn,-tilt)
+}
+// ---- Title portrait -------------------------------------------------------
+
+// Relative to the hero's height. A wide screen leaves the left side for type,
+// a tall one keeps the lower half free. Also sample both ends of the sway.
+priv const SWAY:f64 = 0.12
+
+/// A single angle and elevation for the entire title, including resizes.
+/// Counts are obstructed sample rays, out of 72. IDs identify the smallest
+/// visible placement responsible before and after, 0 if clear.
+@derive(Copy)
+pub struct Portrait {
+    pub yaw:f64 = 0.0
+    pub lift:f64 = 0.0
+    pub before:u32 = 0
+    pub after:u32 = 0
+    pub blocker:u32 = 0
+    pub remaining:u32 = 0
+}
+
+/// Eye yaw, lateral offset, range, eye height, aim height, and lens in degrees.
+/// Sway is in [-1,1], zero for a still title or reduced motion.
+pub fn title_camera(p:Portrait,aspect:f64,sway:f64) -> [f64;6] {
+    let yaw=p.yaw+SWAY*limit(sway,-1.0,1.0)
+    if aspect<0.95 { return [yaw,0.0,3.9,0.95+p.lift*1.5,-0.22-p.lift*0.13,44.0] }
+    [yaw,-0.38*smaller(2.4,aspect),2.5,0.72+p.lift,0.56,38.0]
+}
+
+priv struct Obstacle { id:u32, box:Body }
+
+// The player faces the camera on the title. Cover the face, torso, hands,
+// and feet, checking the actual offset eye instead of the screen centre.
+// Per-ray cost weights the face and torso above the edges of the silhouette.
+priv fn obstruction(blocks:[Obstacle],p:Portrait,feet:Object,h:f64) -> (u32,u32,u32,u32) {
+    let backdrop=0u32
+    let cost=0u32
+    let count=0u32
+    let blocker=0u32
+    for drift in [0.0f64,-1.0,1.0] {
+        for aspect in [1.7777777778f64,0.95,2.4,0.5] {
+            let c=title_camera(p,aspect,drift)
+            let dx=c[0].sin()
+            let dz=c[0].cos()
+            let eye=[feet.x+(dx*c[2]+dz*c[1])*h,feet.y+c[3]*h,feet.z+(dz*c[2]-dx*c[1])*h]
+            // A backdrop lining up with the crown can look like part of
+            // the player. Discourage it without hiding a foreground fault.
+            let crown=[feet.x,feet.y+h,feet.z]
+            let behind=[feet.x+(feet.x-eye[0])*1.5,crown[1]+(crown[1]-eye[1])*1.5,feet.z+(feet.z-eye[2])*1.5]
+            for q in blocks {
+                if way_to(q.box,crown,behind,h*0.24)<1.0 { backdrop+=1; break }
+            }
+            for (x,y,r,w) in [(0.0f64,0.78f64,0.17f64,8u32),(0.0,0.45,0.15,6u32),
+                               (-0.26,0.39,0.11,2u32),(0.26,0.39,0.11,2u32),
+                               (-0.11,0.13,0.09,1u32),(0.11,0.13,0.09,1u32)] {
+                let at=[feet.x+x*dz*h,feet.y+y*h,feet.z-x*dx*h]
+                let hit=false
+                for q in blocks {
+                    if way_to(q.box,at,eye,h*r)<1.0 {
+                        if blocker==0 || q.id<blocker { blocker=q.id }
+                        hit=true
+                    }
+                }
+                if hit { count+=1; cost+=w }
+            }
+        }
+    }
+    (cost,count,blocker,backdrop)
+}
+
+/// Plan once, before the title starts. Use oriented visual bounds, including
+/// non-solid scenery, independent of any overridden collision shape. A scene
+/// at most has 128 objects. Streamed cells and individual triangles are not
+/// sampled. This does not touch the simulation or override the gameplay camera.
+pub fn title_portrait(s:State,payload:[u8]) -> Option<Portrait> {
+    let (doc,extents)=unpack(payload)?
+    if s.count>128 || s.player>=s.count { return .None }
+    let me=s.player.to_u64()
+    let feet=s.objects[me]
+    let h=s.tall[me]
+    if h<=0.0 { return .None }
+    let blocks:Vec<Obstacle> = []
+    for i in 0u64..s.count.to_u64() {
+        let o=s.objects[i]
+        if i==me || (o.flags&HIDDEN)!=0 || o.scale<=0.0 { continue }
+        if o.kind==0 || o.kind.to_u64()*2>extents.len() || s.size[i]<=0.0 { return .None }
+        let tall=s.tall[i]*(o.scale/s.size[i])
+        if o.y+tall<=feet.y || o.y>feet.y+2.7*h { continue }
+        let k=(o.kind.to_u64()-1)*2
+        let x=extents[k].to_f64()*tall/10000.0
+        let z=extents[k+1].to_f64()*tall/10000.0
+        let range=x+z+6.2*h
+        if (o.x-feet.x).abs()>range || (o.z-feet.z).abs()>range { continue }
+        let box=Body { x:o.x,y:o.y,z:o.z,half_x:x,half_z:z,reach:0.0,tall,sin:o.yaw.sin(),cos:o.yaw.cos(),round:false }
+        blocks.push(Obstacle { id:o.id,box })
+    }
+    let a=if turns(doc.settings[26]) { facing(s)+std.f64.PI } else { doc.settings[29].to_f64()*std.f64.PI/180.0 }
+    let best=Portrait { yaw:a }
+    if blocks.is_empty() { return .Some(best) }
+    // Prefer the authored heading and low lens. For equally clear shots at
+    // the same angle, favour the side the key light comes from.
+    let sign=if rig(doc.settings[40]).dir[0]<0.0 { -1.0f64 } else { 1.0f64 }
+    let low=100000u32
+    for n in 0i32..16 {
+        let offset=if n%2==0 { -(n/2) } else { (n+1)/2 }
+        for (rise,price) in [(0.0f64,0u32),(0.48,3u32),(0.99,7u32)] {
+            let preference=offset.abs().to_u32()*2+price
+            if preference>=low { continue }
+            let probe=Portrait { yaw:a+sign*offset.to_f64()*std.f64.PI/8.0,lift:rise }
+            let (weight,count,id,backdrop)=obstruction(blocks,probe,feet,h)
+            if preference==0 { best.before=count; best.blocker=id }
+            let cost=weight*64+preference+backdrop
+            if cost<low {
+                low=cost
+                best.yaw=probe.yaw
+                best.lift=probe.lift
+                best.after=count
+                best.remaining=id
+            }
+        }
+    }
+    .Some(best)
+}

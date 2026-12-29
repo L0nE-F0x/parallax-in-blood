@@ -1,0 +1,208 @@
+namespace host
+
+// Events, keys, mouse and gamepad: the input half of graphics/play_screen.h
+// and px_input of desktop.c in Blood. The app polls; no callback is needed.
+pub const ACCEPT:i32 = 900
+pub const BACK:i32 = 901
+pub const RESTART:i32 = 902
+pub const MUTE:i32 = 903
+pub const UP:i32 = 904
+pub const DOWN:i32 = 905
+pub const PAUSE:i32 = 906
+pub const CHOOSE:i32 = 910
+pub const HOVER:i32 = 920
+
+priv const ESCAPE:u32 = 27
+priv const ENTER:u32 = 13
+priv const PAD_ENTER:u32 = 0x40000058
+priv const KEY_RIGHT:u32 = 0x4000004f
+priv const KEY_LEFT:u32 = 0x40000050
+priv const KEY_DOWN:u32 = 0x40000051
+priv const KEY_UP:u32 = 0x40000052
+priv const F1:u32 = 0x4000003a
+priv const F3:u32 = 0x4000003c
+priv const F11:u32 = 0x40000044
+priv const F12:u32 = 0x40000045
+priv const LEFT_SHIFT:u32 = 0x400000e1
+priv const RIGHT_SHIFT:u32 = 0x400000e5
+
+/// The mouse of a game that turns its camera.
+@derive(Copy)
+pub enum Grab { Free, Waiting, Held }
+
+pub struct Controls {
+    grab:Grab = .Free
+    turn:[f32;2] = [0.0;2]  // mouse counts since the last reading
+    tapped:i32 = 0      // pressed since the last tick, so a short press counts
+    stale:i32 = 0       // chose a menu entry and is still held
+    lost:bool = false   // the window or the pad went away
+    away:bool = false   // the window is in the background
+    mouse:bool = false
+    stick:i32 = 0
+    pad:u64 = 0
+    pads:bool = false   // gamepads are looked for
+}
+
+// SDL_Event is a 128-byte union: a u32 type, then fields at fixed offsets.
+priv fn field(e:[u64;16],offset:u64) -> u32 { ((e[offset/8]>>((offset%8)*8).to_u32())&0xffffffff).to_u32() }
+priv fn real(e:[u64;16],offset:u64) -> f32 { std.f32.from_bits(field(e,offset)) }
+
+pub fn Controls.take(mut c:Controls,window:Window) needs { Sdl } {
+    c.turn=[0.0;2]
+    if Sdl.focus()!=window.id { c.grab=.Waiting; return }
+    // A system that cannot hold the mouse still turns the camera while it is over the window.
+    let _=Sdl.hold_mouse(window.id,true)
+    // The way to the middle of the window is no turn.
+    Sdl.pump()
+    Sdl.flush(0x400)
+    c.grab=.Held
+}
+pub fn Controls.let_go(mut c:Controls,window:Window,next:Grab) needs { Sdl } {
+    if c.grab is .Held { let _=Sdl.hold_mouse(window.id,false) }
+    c.grab=next
+}
+
+/// One event during a game. None: not for the game. 0: used, otherwise a code.
+pub fn Controls.event(mut c:Controls,h:Hud,window:Window,e:[u64;16]) -> Option<i32> needs { Sdl } {
+    let menu=h.info[P_MENU]!=MENU_NONE
+    match field(e,0) {
+        0x20f => {
+            c.lost=true
+            c.tapped=0
+            c.mouse=false
+            if !(c.grab is .Free) { c.let_go(window,.Waiting) }
+            .None
+        }
+        0x653 => { if c.pad==0 { c.pad=Sdl.pad_open(field(e,16)) }; .Some(0) }
+        0x654 => {
+            if c.pad!=0 && Sdl.pad_id(c.pad)==field(e,16) { Sdl.pad_close(c.pad); c.pad=0; c.lost=true }
+            .Some(0)
+        }
+        0x650 => {
+            if field(e,20)&255!=1 || !menu { return .Some(0) }
+            let value=(field(e,24)&0xffff).to_i32()
+            if value>32767 { value-=65536 }
+            let way=if value>19000 { 1i32 } else if value< -19000 { -1i32 } else if value.abs()<11000 { 0i32 } else { c.stick }
+            if way==c.stick { return .Some(0) }
+            c.stick=way
+            .Some(if way>0 { DOWN } else if way<0 { UP } else { 0i32 })
+        }
+        0x651 => .Some(match field(e,20)&255 {
+            6 => PAUSE,
+            11 | 13 => if menu { UP } else { 0i32 },
+            12 | 14 => if menu { DOWN } else { 0i32 },
+            0 => { if menu { ACCEPT } else { c.tapped|=1; 0i32 } }
+            1 => { if menu { BACK } else { c.tapped|=2; 0i32 } }
+            2 => { if !menu { c.tapped|=4 }; 0i32 }
+            _ => 0i32,
+        }),
+        0x400 => {
+            if !menu && c.grab is .Held { c.turn[0]+=real(e,36); c.turn[1]+=real(e,40); return .Some(0) }
+            let (x,y)=spot(window,real(e,28),real(e,32)) ?? return .None
+            if !menu { return .Some(0) }
+            let i=h.over(x,y) ?? return .Some(0)
+            .Some(if i!=h.info[P_CHOICE] { HOVER+i } else { 0i32 })
+        }
+        0x402 => { if field(e,24)&255==1 { c.mouse=false }; .None }
+        0x401 => {
+            // A held mouse has no place on the screen.
+            let at=spot(window,real(e,28),real(e,32))
+            if at is .None && (menu || !(c.grab is .Held)) { return .None }
+            if field(e,24)&255!=1 { return .Some(0) }
+            if menu {
+                let (x,y)=at ?? return .None
+                return .Some(if h.over(x,y) is .Some(i) { CHOOSE+i } else { 0i32 })
+            }
+            if c.grab is .Waiting { c.take(window); return .Some(0) } // this click is no attack
+            c.tapped|=4
+            c.mouse=true
+            .Some(0)
+        }
+        0x300 => c.key(menu,field(e,28),field(e,32)&0xffff,(field(e,36)>>8)&255!=0),
+        _ => .None,
+    }
+}
+
+pub fn Controls.key(mut c:Controls,menu:bool,k:u32,mod:u32,again:bool) -> Option<i32> {
+    if mod&0x0fc0!=0 { return .None } // Control, Alt or the system key
+    // Only Escape and B may leave the game. P and Start stop and go on.
+    let code=if k==ESCAPE { BACK } else if k=='p' { PAUSE } else if k=='m' { MUTE } else if k=='r' { RESTART } else { 0i32 }
+    if code!=0 { return .Some(if again { 0i32 } else { code }) }
+    if menu {
+        if k==KEY_UP || k=='w' || k==KEY_LEFT || k=='a' { return .Some(UP) }
+        if k==KEY_DOWN || k=='s' || k==KEY_RIGHT || k=='d' || k==9 { return .Some(DOWN) }
+        if !again && (k==ENTER || k==PAD_ENTER || k==' ' || k=='e') { return .Some(ACCEPT) }
+    } else if !again {
+        if k==' ' { c.tapped|=1 }
+        if k==LEFT_SHIFT || k==RIGHT_SHIFT { c.tapped|=2 }
+        if k=='e' || k=='j' { c.tapped|=4 }
+    }
+    // Function keys and full screen stay with the host.
+    if (k>=F1 && k<=F12) || k=='f' { .None } else { .Some(0) }
+}
+
+// Mouse points to pixels, when inside the window.
+priv fn spot(v:Window,x:f32,y:f32) -> Option<(f32,f32)> needs { Sdl } {
+    let w=0i32
+    let h=0i32
+    if !Sdl.points(v.id,mut w,mut h) || w<1 || h<1 { return .None }
+    let px=x*v.w.to_f32()/w.to_f32()
+    let py=y*v.h.to_f32()/h.to_f32()
+    if px>=0.0 && px<v.w.to_f32() && py>=0.0 && py<v.h.to_f32() { .Some((px,py)) } else { .None }
+}
+
+/// The keyboard as SDL sees it now, by scancode.
+@derive(Copy)
+pub struct Held { state:u64, count:i32 }
+priv fn held_keys() -> Held needs { Sdl } {
+    let count=0i32
+    let state=Sdl.keys(mut count)
+    Held { state,count }
+}
+pub fn Held.down(k:Held,code:i32) -> bool needs { std.Unsafe } {
+    k.state!=0 && code<k.count && std.ffi.Ptr.from_raw<u8>(k.state).read_at(code.to_u64())!=0
+}
+pub fn Held.axis(k:Held,more:i32,less:i32) -> f32 needs { std.Unsafe } {
+    (if k.down(more) { 1.0f32 } else { 0.0f32 })-(if k.down(less) { 1.0f32 } else { 0.0f32 })
+}
+pub fn Held.pair(k:Held,a:i32,b:i32,c:i32,d:i32) -> f32 needs { std.Unsafe } {
+    (if k.down(a) || k.down(b) { 1.0f32 } else { 0.0f32 })-(if k.down(c) || k.down(d) { 1.0f32 } else { 0.0f32 })
+}
+
+// The left stick begins at axis 0, the right one at 2.
+pub fn Controls.stick_of(c:Controls,first:i32,mut axes:[f32]) needs { Sdl } {
+    if c.pad==0 { return }
+    let x=Sdl.pad_axis(c.pad,first).to_f32()/32767.0
+    let y=Sdl.pad_axis(c.pad,first+1).to_f32()/32767.0
+    let r=x.hypot(y)
+    // Rescale after the dead zone, so slow walking stays possible.
+    if r>0.19 { let k=std.num.min(1.0f32,(r-0.19)/0.81)/r; axes[0]=std.f32.fma(x,k,axes[0]); axes[1]=std.f32.fma(y,k,axes[1]) }
+}
+
+/// Held and tapped buttons: 1 Space or A, 2 Shift or B, 4 E, J, mouse or X.
+/// Bit 8 reports a lost window or pad once. axes[0] is right, axes[1] is back.
+/// The key that chose Start or Resume must be let go before it plays a move.
+pub fn Controls.read(mut c:Controls,window:Window,playing:bool,menu:bool,mut axes:[f32]) -> i32 needs { Sdl,std.Unsafe } {
+    let bits=c.tapped
+    c.tapped=0
+    axes[0]=0.0
+    axes[1]=0.0
+    if c.lost { bits|=8; c.lost=false }
+    if !window.shown || !playing { return bits }
+    let held=0i32
+    if Sdl.focus()==window.id {
+        let k=held_keys()
+        axes[0]=k.pair(7,79,4,80)
+        axes[1]=k.pair(22,81,26,82)
+        if k.down(44) { held|=1 }
+        if k.down(225) || k.down(229) { held|=2 }
+        if k.down(8) || k.down(13) || c.mouse { held|=4 }
+    }
+    if c.pad!=0 {
+        c.stick_of(0,mut axes)
+        for b in [(14i32,0u64,1.0f32),(13,0,-1.0),(12,1,1.0),(11,1,-1.0)] { if Sdl.pad_button(c.pad,b.0) { axes[b.1]+=b.2 } }
+        for i in 0i32..3 { if Sdl.pad_button(c.pad,i) { held|=1<<i } }
+    }
+    c.stale=if menu { held } else { c.stale&held }
+    bits|(held&~c.stale)
+}

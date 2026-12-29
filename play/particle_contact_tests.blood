@@ -1,0 +1,107 @@
+namespace play
+
+test "surface contact splits the tick, dissipates and rests without a new slot" {
+    let plane=ParticlePlane {height:0.0,restitution:0.5,friction:0.75}
+    let p=SurfaceParticle {x:0.0,y:0.005,z:1.0,vx:4.0,vy: -1.5,vz: -2.0}
+    assert contact_step(mut p,plane) && p.hits==1 && p.since==0
+    let impact=1.5f32*0.999+9.81f32/120.0
+    let first=0.005f32/impact
+    let more=1.0f32/120.0-first
+    assert (p.impact-impact).abs()<0.00001
+    assert (p.vy-impact*0.5).abs()<0.00001
+    assert (p.vx-0.992).abs()<0.00001 && (p.vz+0.496).abs()<0.00001
+    assert (p.x-0.992f32*(4.0*first+more)).abs()<0.00001
+    assert (p.y-0.5f32*impact*more).abs()<0.00001
+    assert (p.z-(1.0f32-0.5*p.x)).abs()<0.00001
+    for _ in 0u32..42 {
+        assert contact_step(mut p,plane) && p.y>=0.0
+    }
+    assert p.hits==2 && p.since>0 && p.y==0.0 && p.vx==0.0 && p.vy==0.0 && p.vz==0.0
+    let stop=p
+    assert contact_step(mut p,plane) && p.hits==2 && p.since==stop.since+1 && p.x==stop.x && p.z==stop.z
+}
+
+test "surface contact catches a fast drop and leaves a stationary mark" {
+    let plane=ParticlePlane {height: -4.0,restitution:0.0}
+    let p=SurfaceParticle {y: -2.0,vx:1.0,vy: -450.0}
+    assert contact_step(mut p,plane) && p.y==plane.height && p.hits==1
+    assert p.x>0.0 && p.x<0.005 && p.vx==0.0 && p.vy==0.0
+    let stop=p.x
+    p.since=4294967295u32
+    assert contact_step(mut p,plane) && p.x==stop && p.since==4294967295u32 && p.hits==1
+}
+
+test "surface contact rejects invalid input or a move out of bounds atomically" {
+    let p=SurfaceParticle {x:100000.0,vx:900.0,y:0.05}
+    assert !contact_step(mut p,ParticlePlane {})
+    assert p.x==100000.0 && p.vx==900.0 && p.y==0.05 && p.vy==0.0
+    p.x=5.0
+    assert !contact_step(mut p,ParticlePlane {height:0.06})
+    assert !contact_step(mut p,ParticlePlane {restitution:1.01})
+    assert !contact_step(mut p,ParticlePlane {friction: -0.01})
+    p.hits=3
+    assert !contact_step(mut p,ParticlePlane {})
+    assert p.hits==3 && p.x==5.0 && p.vx==900.0 && p.vy==0.0
+}
+
+test "box contact crosses a paper thin slab, reflects and catches another in the same tick" {
+    let plane=ParticlePlane { restitution:0.5,friction:0.4 }
+    let wall=ParticleBox { id:16777217,half_x:0.001 }
+    let p=SurfaceParticle { x: -0.5, y:0.5, vx:120.0, vz:3.0 }
+    let q=p
+    assert box_step(mut p,plane,[wall]) && p.collider==wall.id
+    assert p.hits==1 && p.normal[0]== -1.0 && (p.vx+59.52).abs()<0.0001
+    assert p.x< -0.2 && p.vz>1.7 && p.vz<1.8
+    let second=ParticleBox { id:5, x: -0.22, half_x:0.01 }
+    // An obstacle behind the launch is struck on the return trip.
+    q.x= -0.1
+    assert box_step(mut q,plane,[wall,second]) && q.hits==2
+    assert q.collider==5 && q.vx==0.0 && q.normal[0]==1.0
+}
+
+test "box contact uses actual yaw, stable tie order, finite height and releases a door" {
+    let plane=ParticlePlane { restitution:0.0 }
+    let b=ParticleBox { id:12,half_x:0.01,half_z:1.5,sin:0.6,cos:0.8 }
+    let a=b
+    a.id=4
+    let p=SurfaceParticle { x: -0.2,y:0.25,z:0.15,vx:40.0,vz: -30.0 }
+    let q=p
+    let above=p
+    above.y=1.12
+    assert box_step(mut p,plane,[a,b]) && box_step(mut q,plane,[b,a])
+    assert p.collider==4 && q.collider==4 && p.hits==1 && p.normal[0]== -0.8 && p.normal[2]==0.6
+    assert p.x==q.x && p.z==q.z
+    let y=p.y
+    assert box_step(mut p,plane,[a]) && p.y==y
+    assert box_step(mut p,plane,[]) && p.y<y
+    assert box_step(mut above,plane,[a,b]) && above.hits==0 && above.x>0.0
+}
+
+test "box contact rejects duplicates, excess rows and invalid orientation atomically" {
+    let p=SurfaceParticle { y:0.25,vx:3.0 }
+    let a=ParticleBox { id:5 }
+    assert !box_step(mut p,ParticlePlane {},[a,a])
+    assert !box_step(mut p,ParticlePlane {},[a;9])
+    assert !box_step(mut p,ParticlePlane {},[ParticleBox {id:3,sin:0.5}])
+    assert p.y==0.25 && p.x==0.0 && p.vx==3.0 && p.hits==0
+}
+
+test "burst boxes preserve exact IDs, omit moving walls and honor the gameplay door" {
+    let d=world_of(0)
+    let _=add(mut d,DOOR,3,0,0,2)
+    let m=add(mut d,WALL,7,0,0,2)
+    put(mut d,m,2,PATROL)
+    for i in 0i32..9 { let _=add(mut d,WALL,14+i*2,0,0,1) }
+    let s=begin(d)
+    let row=[0.0f32;100]
+    s.objects[1].id=16777217
+    assert burst_boxes(s,mut row)
+    assert row[0]==8.0 && row[1]==1.0 && row[2]==2.0
+    assert row[12]==1.0 && row[13]==256.0
+    set_door(mut s,1,true)
+    assert burst_boxes(s,mut row) && row[2]==2.0
+    let _=hold(mut s,60,0,0,0)
+    assert burst_boxes(s,mut row) && row[2]==1.0 && row[13]==0.0
+    let short=[0.0f32;99]
+    assert !burst_boxes(s,mut short)
+}

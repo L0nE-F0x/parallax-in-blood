@@ -1,0 +1,306 @@
+namespace parallax
+
+// The list of levels in Studio: open, add, rename, order and remove. The file
+// format is PLAY.md section 14. A step on the list rewrites only "levels" and
+// "scene" in parallax.json, at once and without undo, like a model import.
+// No step deletes a scene from the disk.
+
+/// What the list shows. A game without levels is one level without a name.
+pub fn level_rows(p:Project) -> Vec<LevelRef> {
+    if p.levels.is_empty() { [LevelRef { scene:p.scene.clone(),name:"Level 1" }] } else { p.levels.clone() }
+}
+
+/// The saved text of every level, "" where a file cannot be read.
+priv fn read_scenes(p:Project) -> Vec<str> needs { std.sys.Fs } {
+    let out:Vec<str> = []
+    for l in p.levels { out.push(project_text(p.root,l.scene,PROJECT_SCENE_BYTES) ?? "") }
+    out
+}
+
+/// Another program may change a level that is not open. Nothing here can be
+/// lost by that, so Studio takes the new text. Returns the levels that changed.
+priv fn levels_refresh(mut p:Project) -> Vec<i32> needs { std.sys.Fs } {
+    let now=read_scenes(p)
+    let out:Vec<i32> = []
+    for i in 0u64..now.len() {
+        if i!=p.at && (i>=p.scenes.len() || p.scenes[i]!=now[i]) { out.push(i.to_i32()) }
+    }
+    if !out.is_empty() || p.scenes.len()!=now.len() { p.scenes=move now }
+    out
+}
+
+/// The manifest without its lists. Two of these are equal when only levels
+/// or sounds were added, renamed, moved or taken out.
+priv fn level_base(manifest:str) -> str {
+    without(manifest,["levels","scene","sounds","cues"])
+}
+priv fn without(manifest:str,keys:Vec<str>) -> str {
+    let out=manifest.clone()
+    for key in keys { out=with_value(out,key,.None) ?? return manifest.clone() }
+    out
+}
+
+priv fn same_levels(a:Vec<LevelRef>,b:Vec<LevelRef>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0u64..a.len() { if a[i].scene!=b[i].scene || a[i].name!=b[i].name { return false } }
+    true
+}
+
+/// An agent may work on the list while a level is open. Take the new list
+/// when nothing else changed and the open level is still in it.
+priv fn levels_follow(mut p:Project,mut levels:bool) -> bool needs { std.sys.Fs } {
+    if p.mode!=0 || p.root.is_empty() { return false }
+    let now=project_text(p.root,"parallax.json",65536) ?? return false
+    if now==p.manifest || level_base(now)!=level_base(p.manifest) { return false }
+    let read=parse_project(now) ?? return false
+    if !read.levels_problem.is_empty() { return false }
+    let rows=level_rows(read)
+    let at=for i in 0u64..rows.len() { if rows[i].scene==p.scene { break i } } else { return false }
+    // The same levels: a change of the sounds is taken, other spaces alone are not.
+    levels= !p.levels_problem.is_empty() || !same_levels(rows,level_rows(p))
+    if !levels && without(now,["levels","scene"])==without(p.manifest,["levels","scene"]) { return false }
+    p.manifest=move now
+    if !levels { return true }
+    p.levels=read.levels.clone()
+    p.levels_problem=""
+    p.at=at
+    p.scenes=read_scenes(p)
+    true
+}
+
+/// Reading a project opens its first level. Go back to the one that was open.
+priv fn level_return(mut p:Project,mut j:Journey,was:str) needs { std.sys.Fs } {
+    for i in 0u64..p.levels.len() { if p.levels[i].scene==was { let _=level_open(mut p,mut j,i.to_i32()) } }
+}
+
+/// The parsed scene of a level that is not open, or why it cannot be used.
+priv fn level_scene(p:Project,j:Journey,i:u64,mut why:str) -> Option<(Layout,Settings)> {
+    let l=p.levels[i]
+    let text=if i<p.scenes.len() { p.scenes[i].clone() } else { "" }
+    if text.is_empty() { why="${l.scene} is missing or cannot be read."; return .None }
+    if validated_layout(j,text,true,p.slots) is .Some(found) { return .Some(move found) }
+    why=if text.starts_with("PARALLAX 6\n") { play.parse_error(text) } else { "This is not a game scene." }
+    if why.is_empty() { why="An object stands outside the world or uses a missing model." }
+    .None
+}
+
+// Why no step on the list is possible now, or nothing.
+priv fn levels_locked(p:Project) -> str needs { std.sys.Fs } {
+    if p.mode!=0 { return "Stop the game first." }
+    if p.root.is_empty() || (environment_fields(p.manifest) ?? (0i32,0i32,0i32)).2!=GAME { return "Only a saved game can have levels." }
+    if !p.levels_problem.is_empty() { return "Repair the list in parallax.json first. ${p.levels_problem}" }
+    if !project_matches(p) { return "parallax.json was changed by another program. Reload first." }
+    ""
+}
+
+/// Put another level on screen. The caller has saved or given up its edits.
+pub fn level_open(mut p:Project,mut j:Journey,at:i32) -> str needs { std.sys.Fs } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return locked }
+    if at<0 || at.to_u64()>=p.levels.len() { return "That level is not in the list." }
+    let k=at.to_u64()
+    if k==p.at { return "" }
+    let l=p.levels[k]
+    p.scenes=read_scenes(p)
+    let why=""
+    let (scene,settings)=level_scene(p,j,k,mut why) ?? return "Level ${k+1} stays closed. $why"
+    p.scene=l.scene.clone()
+    p.original=p.scenes[k].clone()
+    p.at=k
+    j.settings=settings
+    j.lantern=false
+    j.editor.undo.clear()
+    j.editor.hidden.clear()
+    j.editor.locked.clear()
+    j.editor.redo.clear()
+    apply_edit(mut j,move scene)
+    project_begin(mut p,mut j)
+    frame_grid(mut j,0)
+    project_reselect(mut j,0)
+    ""
+}
+
+/// The manifest with this list. One level needs no list.
+priv fn manifest_levels(manifest:str,rows:Vec<LevelRef>) -> Option<str> {
+    if rows.is_empty() { return .None }
+    let first=with_field(manifest,"scene",rows[0].scene) ?? return .None
+    if rows.len()==1 { return with_value(first,"levels",.None) }
+    let raw="["
+    for i in 0u64..rows.len() {
+        raw.push(if i==0 { "\n    " } else { ",\n    " })
+        raw.push("{\"scene\": ${std.json.encode(rows[i].scene)}, \"name\": ${std.json.encode(rows[i].name)}}")
+    }
+    raw.push("\n  ]")
+    with_value(first,"levels",.Some(raw))
+}
+
+// The same reader that opens projects judges the new list before it is written.
+priv fn levels_write(mut p:Project,rows:Vec<LevelRef>,at:u64) -> str needs { std.sys.Fs } {
+    let next=manifest_levels(p.manifest,rows) ?? return "parallax.json has no room for this list."
+    let read=parse_project(next) ?? return "parallax.json would not be valid with this list."
+    if !read.levels_problem.is_empty() { return read.levels_problem }
+    std.sys.Fs.write_atomic(std.path.join(p.root,"parallax.json"),next) ?? {
+        return "parallax.json could not be written. Check free space and folder permissions."
+    }
+    p.manifest=move next
+    p.levels=read.levels.clone()
+    p.at=if p.levels.is_empty() { 0u64 } else { at }
+    p.scenes=read_scenes(p)
+    ""
+}
+
+pub fn level_rename(mut p:Project,i:i32,name:str) -> str needs { std.sys.Fs } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return locked }
+    if i<0 || i.to_u64()>=p.levels.len() { return "That level is not in the list." }
+    let rows=p.levels.clone()
+    rows[i.to_u64()].name=name.trim().clone()
+    let at=p.at
+    levels_write(mut p,rows,at)
+}
+
+/// Earlier (-1) or later (1). The open level stays open wherever it goes.
+pub fn level_move(mut p:Project,i:i32,way:i32) -> str needs { std.sys.Fs } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return locked }
+    let to=i+way
+    let n=p.levels.len().to_i32()
+    if i<0 || i>=n || to<0 || to>=n || (way!=1 && way!= -1) { return "That level cannot move further." }
+    let rows=p.levels.clone()
+    let one=rows[i.to_u64()].clone()
+    rows[i.to_u64()]=rows[to.to_u64()].clone()
+    rows[to.to_u64()]=move one
+    let open=p.at.to_i32()
+    let at=if open==i { to } else if open==to { i } else { open }
+    levels_write(mut p,rows,at.to_u64())
+}
+
+/// Take a level out of the list. Its file stays. An open level first gives its
+/// place on screen to a neighbour, so it must not have unsaved edits.
+pub fn level_remove(mut p:Project,mut j:Journey,i:i32) -> str needs { std.sys.Fs } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return locked }
+    let n=p.levels.len().to_i32()
+    if i<0 || i>=n { return "That level is not in the list." }
+    if i.to_u64()==p.at {
+        if project_dirty(p,j) { return "This level has unsaved edits. Save or undo them first." }
+        let why=level_open(mut p,mut j,if i+1<n { i+1 } else { i-1 })
+        if !why.is_empty() { return why }
+    }
+    let rows:Vec<LevelRef> = []
+    for k in 0u64..p.levels.len() { if k!=i.to_u64() { rows.push(p.levels[k].clone()) } }
+    let open=p.at.to_i32()
+    levels_write(mut p,rows,(if open>i { open-1 } else { open }).to_u64())
+}
+
+/// A new level: a copy of level `from` behind it, or with -1 a blank one at
+/// the end. The open level is copied as on screen. `made` is the new place.
+pub fn level_add(mut p:Project,j:Journey,from:i32,mut made:i32) -> str needs { std.sys.Fs,std.sys.Stdio } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return locked }
+    if p.slots!=j.editor.slots { return "The models of this project changed. Reload first." }
+    let rows=level_rows(p)
+    if from< -1 || from>=rows.len().to_i32() { return "That level is not in the list." }
+    if rows.len()>=play.MAX_LEVELS { return "A game has at most ${play.MAX_LEVELS} levels." }
+    let copy=from>=0
+    let text=if copy && from.to_u64()!=p.at {
+        project_text(p.root,rows[from.to_u64()].scene,PROJECT_SCENE_BYTES) ?? return "${rows[from.to_u64()].scene} is missing or cannot be read."
+    } else {
+        let scene=if copy { j.editor.scene.clone() } else { blank_level(j) ?? return "This scene is full. Remove an object first." }
+        encode_project_scene(scene,j.settings,p.slots)
+    }
+    if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None {
+        return "This level cannot be copied as it is. Check says what to repair."
+    }
+    let dir=std.path.join(p.root,"levels")
+    if !(std.sys.Fs.exists(dir) ?? return "The folder levels cannot be read.") { std.sys.Fs.create_dir(dir) ?? return "The folder levels could not be made." }
+    let st=std.sys.Fs.lstat(dir) ?? return "The folder levels cannot be read."
+    if !(st.kind is .Dir) { return "levels in this project is not a folder." }
+    // Removed levels keep their file, so a free name may be some steps away.
+    let number=rows.len()+1
+    let path=for k in number..number+500 {
+        let name="levels/level-$k.pxs"
+        if (try std.sys.Fs.lstat(std.path.join(p.root,name))) is .Err { break name }
+    } else { "" }
+    if path.is_empty() { return "The folder levels is full." }
+    let place=if copy { from.to_u64()+1 } else { rows.len() }
+    let at=if place<=p.at { p.at+1 } else { p.at }
+    let name=if copy { short_name("Copy of ${rows[from.to_u64()].name}") } else { "Level $number" }
+    let next:Vec<LevelRef> = []
+    for k in 0u64..rows.len()+1 {
+        if k==place { next.push(LevelRef { scene:path.clone(),name:name.clone() }) }
+        if k<rows.len() { next.push(rows[k].clone()) }
+    }
+    let file=std.path.join(p.root,path)
+    if !write_new(file,std.bytes.of_str(text)) { return "$path could not be written. Check free space and folder permissions." }
+    let why=levels_write(mut p,next,at)
+    if !why.is_empty() { discard_import(file); return why }
+    made=place.to_i32()
+    ""
+}
+
+priv fn short_name(name:str) -> str { if name.len()>40 { name[0u64..40].trim().clone() } else { name.clone() } }
+
+/// The player, the goals and what they stand on, with the look, the camera and
+/// the moves of the open level. Rules and words belong to the old one.
+priv fn blank_level(j:Journey) -> Option<Layout> {
+    let from=j.editor.scene
+    let out=from.clone()
+    let hero=player_place(from)
+    let ends:Vec<Placement> = []
+    if hero is .Some(h) { ends.push(h) }
+    for i in 0u64..from.count { if role_at(from,i)==play.GOAL { ends.push(from.items[i]) } }
+    out.items=[Placement {};128]
+    out.count=0
+    out.selected=0
+    out.active=[false;128]
+    out.game.components.clear()
+    out.game.lamps.clear()
+    out.game.rules.clear()
+    out.game.rule_ids.clear()
+    out.game.next_rule_id=1
+    out.game.texts.clear()
+    for i in 0u64..from.count {
+        let p=from.items[i]
+        let role=role_at(from,i)
+        let keep=role==play.PLAYER || role==play.GOAL || p.id==from.game.settings[9]
+        if !keep && (role==play.PLATFORM || role==play.WALL) {
+            for e in ends { if carries(j,p,e) { keep=true } }
+        }
+        if !keep { continue }
+        out.items[out.count]=p
+        out.count+=1
+        if component_of(from.game,p.id) is .Some(at) {
+            let c=from.game.components[at]
+            // A link to something that is not here any more would be a fault.
+            c[COLUMN_LINK]=0
+            out.game.components.push(c)
+        }
+    }
+    if hero is .Some(h) {
+        out.game.settings[19]=play.WIN_GOAL
+        let goals=for i in 0u64..out.count { if role_at(out,i)==play.GOAL { break true } } else { false }
+        if !goals {
+            if out.count>=MAX_PLACEMENTS || out.next_id>=ID_LIMIT { return .None }
+            let id=out.next_id
+            out.items[out.count]=Placement { x:h.x,z:h.z-8,yaw:0,height:2,slot:(h.slot+1)%j.editor.slots,id }
+            out.count+=1
+            out.next_id+=1
+            component_add(mut out.game,play.component(id,play.GOAL))
+        }
+    }
+    .Some(move out)
+}
+
+priv fn role_at(scene:Layout,i:u64) -> i32 {
+    let at=component_of(scene.game,scene.items[i].id) ?? return play.SCENERY
+    scene.game.components[at][COLUMN_ROLE]
+}
+
+// Whether `below` lies under `one`, near enough to stand on.
+priv fn carries(j:Journey,below:Placement,one:Placement) -> bool {
+    let r=placement_radius(j.editor,below)
+    let (size,lift)=shown_size(j.editor.scene,below)
+    let (_,feet)=shown_size(j.editor.scene,one)
+    (below.x-one.x).to_f64().abs()<=r && (below.z-one.z).to_f64().abs()<=r && lift+size<=feet+0.7
+}

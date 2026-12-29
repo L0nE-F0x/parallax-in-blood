@@ -1,0 +1,43 @@
+namespace assets
+
+priv fn build_bench_glb(tris_per_node: u64) -> Vec<u8> {
+    let verts = tris_per_node * 3
+    let vbytes = verts * 32
+    let ibytes = verts * 4
+    let bin_len = vbytes + ibytes
+    let json = """
+{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0,"children":[1]},{"mesh":0,"translation":[2.5,1.0,-1.5],"rotation":[0,0.3826834,0,0.9238795]}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2},"indices":3,"material":0}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":$verts,"type":"VEC3"},{"bufferView":0,"byteOffset":12,"componentType":5126,"count":$verts,"type":"VEC3"},{"bufferView":0,"byteOffset":24,"componentType":5126,"count":$verts,"type":"VEC2"},{"bufferView":1,"componentType":5125,"count":$verts,"type":"SCALAR"}],"buffers":[{"byteLength":$bin_len}],"bufferViews":[{"buffer":0,"byteLength":$vbytes,"byteStride":32},{"buffer":0,"byteOffset":$vbytes,"byteLength":$ibytes}],"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.7,0.8,0.9,1.0],"roughnessFactor":0.6,"metallicFactor":0.1}}]}
+"""
+    let jsize = (json.len() + 3) / 4 * 4
+    let b = std.bytes.Bytes.with_capacity(28 + jsize + bin_len)
+    b.push_str("glTF")
+    b.push_u32_le(2)
+    b.push_u32_le((28 + jsize + bin_len).to_u32())
+    b.push_u32_le(jsize.to_u32())
+    b.push_str("JSON")
+    b.push_str(json)
+    while b.len() % 4 != 0 { b.push_byte(32) }
+    b.push_u32_le(bin_len.to_u32())
+    b.push_u32_le(0x004e4942)
+    for t in 0u64..tris_per_node {
+        let base = t.to_f32() * 0.05f32
+        for f in [
+            base, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+            base + 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32,
+            base, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 1.0f32,
+        ] { b.push_u32_le(f.to_bits()) }
+    }
+    for i in 0u64..verts { b.push_u32_le(i.to_u32()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn bench_glb_multinode_decode(mut b: std.perf.Bencher) -> u64 {
+    let raw = build_bench_glb(1024)
+    let acc = 0u64
+    while b.step() {
+        if decode(raw.view_of()) is .Some(m) {
+            acc += m.vertices.len().black_box()
+        }
+    }
+    acc
+}

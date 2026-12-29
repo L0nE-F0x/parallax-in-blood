@@ -1,0 +1,275 @@
+namespace parallax
+
+priv fn level_of(sample:str,name:str) -> Option<PlayLevel> needs { std.sys.Fs } {
+    let text=std.sys.Fs.read_text("play/samples/$sample.pxs") ?? return .None
+    let j=grid_fixture()
+    let (scene,s)=validated_layout(j,text,true,4) ?? return .None
+    .Some(PlayLevel { name:name.clone(),scene:move scene,exposure:s.exposure,sun:s.sun,cover:s.cover })
+}
+
+/// minimal is won by walking north. waves is lost by standing still.
+priv fn three_levels() -> Option<PlayHost> needs { std.sys.Fs } {
+    let j=grid_fixture()
+    j.editor.slots=4
+    let h=PlayHost {}
+    let levels:Vec<PlayLevel> = [level_of("minimal","First") ?? return .None,level_of("waves","Second") ?? return .None,level_of("minimal","Third") ?? return .None]
+    let why=host_open_levels(mut h,j,"Garden",move levels,1,false)
+    if why.is_empty() { .Some(move h) } else { .None }
+}
+
+/// Stand still for n ticks.
+priv fn stay(mut h:PlayHost,n:i32) -> bool {
+    for _ in 0i32..n { if !host_tick(mut h,0,0,0) { return false } }
+    true
+}
+
+const LEVELS_HEAD:str = "{\"schema\":1,\"project\":\"Yard\",\"engine_version\":\"0.1.0\",\"blood_toolchain\":\"0.0.24\",\"scene\":\"a.pxs\",\"model\":\"m/a.glb\",\"second\":\"m/b.glb\",\"world\":\"grid\",\"play\":\"game\""
+
+test "a list of levels is read in order and a wrong one names the level and the reason" {
+    let .Some(p)=parse_project("$LEVELS_HEAD,\"levels\":[{\"scene\":\"a.pxs\",\"name\":\"One\"},{\"name\":\"Two & more\",\"scene\":\"levels/b.pxs\"}]}") else { assert false; return }
+    assert p.levels.len()==2 && p.levels_problem.is_empty() && p.levels[1].scene=="levels/b.pxs" && p.levels[1].name=="Two & more"
+    let .Some(plain)=parse_project("$LEVELS_HEAD}") else { assert false; return }
+    assert plain.levels.is_empty() && plain.levels_problem.is_empty()
+    let one="{\"scene\":\"a.pxs\",\"name\":\"One\"}"
+    let long="x".repeat(41)
+    for bad in [("[]","2 to 12"),("[$one]","2 to 12"),("7","2 to 12"),("[$one,3]","Level 2 needs"),("[$one,{\"scene\":\"b.pxs\"}]","Level 2 needs"),
+                ("[$one,{\"scene\":\"b.pxs\",\"name\":\"B\",\"x\":1}]","Level 2 needs"),("[$one,{\"scene\":\"../b.pxs\",\"name\":\"B\"}]","Level 2 needs a scene"),
+                ("[$one,{\"scene\":\"b.glb\",\"name\":\"B\"}]","Level 2 needs a scene"),("[$one,$one]","Level 2 uses a.pxs"),
+                ("[{\"scene\":\"b.pxs\",\"name\":\"B\"},$one]","Level 1 must be"),("[$one,{\"scene\":\"b.pxs\",\"name\":\" \"}]","Level 2 needs a name"),
+                ("[$one,{\"scene\":\"b.pxs\",\"name\":\"$long\"}]","Level 2 needs a name"),("[$one,{\"scene\":\"b.pxs\",\"name\":\"\u{e9}\"}]","name of level 2")] {
+        // The project still opens, so that it can be repaired.
+        let .Some(q)=parse_project("$LEVELS_HEAD,\"levels\":${bad.0}}") else { assert false; return }
+        std.r#test.assert_eq("${bad.0}: ${q.levels_problem}",q.levels_problem.contains(bad.1),true)
+        assert q.levels.is_empty()
+    }
+}
+
+test "a level that could run alone also runs among others, and one that cannot is named" {
+    provide { std.sys.Host } {
+        let j=grid_fixture()
+        j.editor.slots=4
+        // Without its enemy nothing in this level can hurt. check says so, and it is still a game.
+        let .Some(calm)=level_of("minimal","Calm") else { assert false; return }
+        assert calm.scene.game.components.len()==3
+        calm.scene.game.components=[calm.scene.game.components[0],calm.scene.game.components[1]]
+        let doc=game_doc(calm.scene)
+        assert play.check(doc)[0].code=="no_lose" && play.encode(doc,host_extents(j.editor)) is .Some
+        let .Some(first)=level_of("minimal","First") else { assert false; return }
+        let h=PlayHost {}
+        let levels:Vec<PlayLevel> = [move first,move calm]
+        assert host_open_levels(mut h,j,"Garden",move levels,1,false).is_empty()
+        // Without a player there is nothing to start.
+        let .Some(a)=level_of("minimal","First") else { assert false; return }
+        let .Some(b)=level_of("minimal","Nobody") else { assert false; return }
+        b.scene.game.components=[]
+        let broken:Vec<PlayLevel> = [move a,move b]
+        assert host_open_levels(mut h,j,"Garden",move broken,1,false).starts_with("Level 2: ") && h.levels.len()==2
+    }
+}
+
+test "a won level leads over a card to the next, with the sums and the start already saved" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        assert h.at.level==1 && !h.begun && walk(mut h,400)
+        assert h.state.status==play.WON && h.menu==MENU_CARD && h.begun && host_choices(h)==1
+        let ticks=h.state.tick
+        let points=h.state.score
+        assert points>0 && host_words(h).contains("\nFirst\nSecond")
+        // A button pressed in the heat of the level does not end the card.
+        h.age=CARD_HOLD-1
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && host_key(mut h,KEY_RESTART) is .Nothing
+        h.age=CARD_HOLD
+        assert host_key(mut h,KEY_ACCEPT) is .Back && host_key(mut h,KEY_BACK) is .Title
+        // What is written while the card shows already is the next level.
+        let .Some(fresh)=three_levels() else { assert false; return }
+        assert host_load(mut fresh,h.back.view_of()) && fresh.at.level==2 && fresh.state.tick==0
+        assert host_back(mut h) && h.at.level==2 && h.menu==MENU_NONE && h.state.score==0 && h.at.ticks==ticks && h.at.score==points
+        assert h.doc.settings[14]==h.levels[1].scene.game.settings[14] && play.digest(h.state)==play.digest(fresh.state)
+        // The screen shows the sum, the goal of the level its own points.
+        let n=host_numbers(h)
+        assert n[7]==0 && n[31]==2 && n[32]==3 && n[33]==points.to_i32()
+        // Lives are shown by what the run has and not by the setting of the level.
+        assert n[6]==1
+    }
+}
+
+test "every level has the light of its own scene" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        h.levels[1].sun=9
+        h.levels[1].cover=2
+        let first=h.looks.rows
+        h.at.level=2
+        level_take(mut h)
+        let own=play.looks(h.levels[1].scene.game.settings,h.levels[1].exposure,9,2)
+        assert h.looks.rows==own && h.looks.rows!=first
+        h.at.level=3
+        level_take(mut h)
+        assert h.looks.rows==first
+    }
+}
+
+test "the screen shows the lives of the run and not the setting of the level" {
+    provide { std.sys.Host } {
+        let j=grid_fixture()
+        j.editor.slots=4
+        let .Some(a)=level_of("minimal","First") else { assert false; return }
+        let .Some(b)=level_of("minimal","Second") else { assert false; return }
+        a.scene.game.settings[16]=3
+        b.scene.game.settings[16]=1
+        let h=PlayHost {}
+        let levels:Vec<PlayLevel> = [move a,move b]
+        assert host_open_levels(mut h,j,"Garden",move levels,1,false).is_empty() && walk(mut h,400) && host_back(mut h)
+        let n=host_numbers(h)
+        assert h.at.level==2 && n[5]==3 && n[6]==3
+        // Hidden when there is only one: 1 of 1, as with one scene.
+        h.levels[0].scene.game.settings[16]=1
+        h.state.lives=1
+        assert host_numbers(h)[6]==1
+    }
+}
+
+test "the screen has a score when anything in the game gives points" {
+    provide { std.sys.Host } {
+        let j=grid_fixture()
+        j.editor.slots=4
+        let .Some(a)=level_of("minimal","First") else { assert false; return }
+        let .Some(b)=level_of("minimal","Second") else { assert false; return }
+        for i in 0u64..a.scene.game.components.len() { a.scene.game.components[i][9]=0 }
+        j.editor.scene=a.scene.clone()
+        let one=host_open_in(j,"Garden",false,"",[0u8;32])
+        assert one is .Some(h) && host_numbers(h)[39]==0
+        // One level with points is enough for all of them.
+        let both=PlayHost {}
+        let mixed:Vec<PlayLevel> = [a.clone(),move b]
+        assert host_open_levels(mut both,j,"Garden",move mixed,1,false).is_empty() && host_numbers(both)[39]==1
+        let none=PlayHost {}
+        let plain:Vec<PlayLevel> = [a.clone(),move a]
+        assert host_open_levels(mut none,j,"Garden",move plain,1,false).is_empty() && host_numbers(none)[39]==0
+    }
+}
+
+test "a loss offers the last checkpoint, or only the level again when there is none" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        assert walk(mut h,400) && host_back(mut h)
+        let start=play.digest(h.state)
+        assert stay(mut h,3000) && h.state.status==play.LOST && h.menu==MENU_LOST
+        // No checkpoint: Continue and Restart level would be the same.
+        assert host_choices(h)==2 && host_key(mut h,KEY_ACCEPT) is .Again && host_key(mut h,KEY_RESTART) is .Again && host_key(mut h,KEY_BACK) is .Title
+        let seed=h.seed
+        assert host_again(mut h,h.seed) && play.digest(h.state)==start && h.at.level==2 && h.seed==seed
+        // With one it leads there, also after the level was started again.
+        assert stay(mut h,60)
+        host_mark(mut h)
+        let marked=play.digest(h.state)
+        assert host_again(mut h,h.seed) && stay(mut h,3000) && h.menu==MENU_LOST && host_choices(h)==3
+        assert host_key(mut h,KEY_ACCEPT) is .Back && host_back(mut h) && play.digest(h.state)==marked
+        assert stay(mut h,3000) && host_key(mut h,KEY_DOWN) is .Nothing && host_key(mut h,KEY_ACCEPT) is .Again
+        assert host_key(mut h,KEY_DOWN) is .Nothing && host_key(mut h,KEY_ACCEPT) is .Title
+    }
+}
+
+test "the last win ends the run, and its save is not offered as a run" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        h.at=play.Place { level:3,ticks:500,score:70,carried:won_with(2,2) }
+        assert host_again(mut h,4) && h.state.lives==2 && walk(mut h,400)
+        assert h.menu==MENU_WON && !h.begun && host_choices(h)==2 && host_key(mut h,KEY_RESTART) is .Restart
+        assert host_numbers(h)[33]==70+h.state.score.to_i32() && host_numbers(h)[24]==((500+h.state.tick)/12).to_i32()
+        assert host_probe(h,host_save(h).view_of()) is .None
+        assert host_restart(mut h,5) && h.at.level==1 && h.at.score==0 && h.state.lives==1 && h.seed==5
+    }
+}
+
+test "a run can begin at a later level, exactly as that level begins alone, and be continued there" {
+    provide { std.sys.Host } {
+        let j=grid_fixture()
+        j.editor.slots=4
+        for first in 1u32..4 {
+            let .Some(a)=level_of("minimal","First") else { assert false; return }
+            let .Some(b)=level_of("waves","Second") else { assert false; return }
+            let .Some(c)=level_of("minimal","Third") else { assert false; return }
+            let levels:Vec<PlayLevel> = [move a,move b,move c]
+            let h=PlayHost {}
+            assert host_open_levels(mut h,j,"Garden",move levels,first,true).is_empty() && h.studio && h.at.level==first
+            let alone=play.State {}
+            assert play.start(mut alone,h.payload,h.seed) && play.digest(h.state)==play.digest(alone)
+            // Continue after a loss reads the same bytes as a save on disk.
+            assert walk(mut h,20)
+            host_mark(mut h)
+            let marked=play.digest(h.state)
+            assert walk(mut h,20) && host_back(mut h) && play.digest(h.state)==marked && h.at.level==first
+            assert host_restart(mut h,9) && h.at.level==first && h.at.score==0 && h.state.tick==0
+        }
+        let .Some(h)=three_levels() else { assert false; return }
+        h.first=4
+        assert !host_new_run(mut h,1) && h.at.level==1
+    }
+}
+
+/// What a level hands on that was won with these lives and this health.
+priv fn won_with(lives:u32,health:u32) -> [u8;128] { play.carry(play.State { status:play.WON,lives,health }) }
+
+test "New game asks once when a run in a later level would be left" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        host_title(mut h)
+        assert host_key(mut h,KEY_ACCEPT) is .Begin
+        h.saved=true
+        h.disk_level=1
+        h.choice=1
+        assert host_key(mut h,KEY_ACCEPT) is .Begin
+        h.disk_level=3
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.ask && h.news.contains("level 3") && host_numbers(h)[2]==2
+        assert host_key(mut h,KEY_ACCEPT) is .Begin
+        // Moving on takes the question back.
+        assert host_key(mut h,KEY_DOWN) is .Nothing && !h.ask
+        h.choice=0
+        assert host_key(mut h,KEY_ACCEPT) is .Continue
+    }
+}
+
+test "with levels an older run is replaced at a checkpoint and never by time" {
+    provide { std.sys.Host } {
+        let .Some(h)=three_levels() else { assert false; return }
+        h.kept=true
+        h.disk=300
+        h.state.tick=60000
+        assert !save_ripe(h)
+        h.state.checkpoint=4
+        assert save_ripe(h)
+    }
+}
+
+test "plans and moments with levels name the level that is wrong" {
+    let plans:Vec<Vec<PlanStep>> = []
+    assert read_level_plan("{\"levels\":[{\"steps\":[{\"ticks\":60}]},{\"steps\":[]}]}",3,mut plans).is_empty() && plans.len()==2 && plans[0][0].until==60
+    for bad in [("{\"steps\":[{\"ticks\":1}]}","list named levels"),("{\"levels\":[]}","1 to 3"),("{\"levels\":[{},{},{},{}]}","1 to 3"),
+                ("{\"levels\":[{\"steps\":[]},{\"steps\":[{\"ticks\":0}]}]}","Level 2: Step 1"),("{\"levels\":[4]}","Level 1")] {
+        let none:Vec<Vec<PlanStep>> = []
+        assert read_level_plan(bad.0,3,mut none).contains(bad.1)
+    }
+    let steps:Vec<PlanStep> = []
+    assert read_plan("{\"levels\":[]}",mut steps).contains("one level")
+    let m:Vec<Moment> = []
+    assert read_level_moments("title,1-0,2-600,2-card,end",3,mut m).is_empty() && m.len()==5 && m[2].level==2 && m[2].tick==600 && m[3].kind==3
+    for bad in [("600","such as 2-600"),("4-1","such as 2-600"),("0-1","such as 2-600"),("2-","such as 2-600"),("2-01","such as 2-600"),("02-1","such as 2-600"),
+                ("2-Card","such as 2-600"),("3-card","Use end"),("1-1,1-1","different"),("../2-1","such as 2-600")] {
+        let none:Vec<Moment> = []
+        std.r#test.assert_eq("${bad.0}: ${read_level_moments(bad.0,3,mut none)}",read_level_moments(bad.0,3,mut none).contains(bad.1),true)
+    }
+}
+
+/// Why these moments are refused in a run that wins level 1 of 3 and loses level 2.
+priv fn refused_moment(text:str) -> str {
+    let went:Vec<Went> = [Went { ticks:900,status:play.WON,score:4,digest:"" },Went { ticks:1700,status:play.LOST,score:4,digest:"" }]
+    let m:Vec<Moment> = []
+    let why=read_level_moments(text,3,mut m)
+    if why.is_empty() { moment_problem(m,went) } else { why }
+}
+
+test "a moment that the run never reaches is refused before any picture" {
+    assert refused_moment("title,1-card,2-99999,end").is_empty()
+    assert refused_moment("3-10").contains("level 2 ends with a loss at tick 1700") && refused_moment("2-card").contains("level 2 is not won")
+}

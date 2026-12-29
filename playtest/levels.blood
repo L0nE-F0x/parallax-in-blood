@@ -1,0 +1,376 @@
+namespace playtest
+
+// The commands for a game with 2 to 12 levels: PLAY.md section 14. Each level
+// is played and reported like a game of its own, with its own time limit.
+
+/// How many of the files are scenes. The first always is one.
+priv fn scenes_in(args:Vec<str>) -> u64 {
+    let n=2u64
+    while n<args.len() && args[n].ends_with(".pxs") { n+=1 }
+    n-1
+}
+
+priv struct Checked { ok:bool = true, rows:Vec<Verdict> = [], payloads:Vec<Vec<u8>> = [], order:Vec<play.Issue> = [] }
+
+priv struct Verdict { doc:Option<play.Doc>, issues:Vec<play.Issue>, warnings:Vec<play.Issue> }
+
+/// Every level by itself, then their order. `end` is behind the last model.
+priv fn inspect_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<Checked> needs { std.sys.Fs, std.sys.Stdio } {
+    let n=scenes_in(args)
+    if n>play.MAX_LEVELS { return no_levels("A game has at most ${play.MAX_LEVELS} levels, and these are $n scenes.") }
+    let extents=read_extents(args[n+1..end]) ?? return .None
+    let out=Checked {}
+    for i in 1u64..n+1 {
+        let text=read_scene(args[i]) ?? return no_levels("That was level $i.")
+        let (issues,warnings,payload)=inspect(text,extents,worlds,i.to_u32()) ?? return .None
+        if payload is .Some(bytes) { out.payloads.push(bytes.clone()) } else { out.ok=false }
+        out.rows.push(Verdict { doc:play.parse(text),issues,warnings })
+    }
+    if out.payloads.len()==n { with_gifts(mut out,extents) }
+    for v in out.rows { if !v.issues.is_empty() { out.ok=false } }
+    // The order can only be judged when every level can start.
+    if out.payloads.len()==n && play.join_levels(out.payloads) is .Some(file) {
+        for w in play.order_warnings(file) { out.order.push(w.clone()) }
+    }
+    .Some(move out)
+}
+
+// ---- What earlier levels give ---------------------------------------------
+
+/// A rule that sets a number of the player, as if it happened at the start.
+@derive(Copy)
+priv struct Gift { action:i32, value:i32, level:u64 }
+
+priv fn gifts_of(doc:play.Doc,level:u64,mut out:Vec<Gift>) {
+    for r in doc.rules {
+        if play.set_by(r[3]) is .None { continue }
+        let known=for g in out { if g.action==r[3] && g.value==r[5] { break true } } else { false }
+        if !known { out.push(Gift { action:r[3],value:r[5],level }) }
+    }
+}
+
+/// This level for a player who brings the gifts. None when they do not fit in.
+priv fn gifted(doc:play.Doc,gifts:Vec<Gift>) -> Option<play.Doc> {
+    if doc.rules.len()+gifts.len()>play.MAX_RULES { return .None }
+    let out=doc.clone()
+    for g in gifts { out.rules.push([1,0,0,g.action,0,g.value,0]) }
+    .Some(move out)
+}
+
+/// A level alone cannot know what the player brings. An issue that the gifts of
+/// earlier levels solve becomes a warning, and a gift that a later level can
+/// use is not useless.
+priv fn with_gifts(mut c:Checked,extents:[i32]) {
+    let gifts:Vec<Gift> = []
+    for i in 0u64..c.rows.len() {
+        let .Some(doc)=c.rows[i].doc else { return }
+        if i>0 && !gifts.is_empty() && gifted(doc,gifts) is .Some(there) {
+            let left=play.check(there)
+            let kept:Vec<play.Issue> = []
+            for issue in c.rows[i].issues {
+                let stays=for o in left { if o.code==issue.code && o.id==issue.id { break true } } else { false }
+                if stays || issue.code=="no_model" { kept.push(issue.clone()); continue }
+                c.rows[i].warnings.push(play.Issue { code:issue.code.clone(),id:issue.id,
+                    message:"${issue.message} An earlier level can give this, so it only matters to a player who did not take it." })
+            }
+            c.rows[i].issues=move kept
+            for g in gifts {
+                if play.set_by(g.action)==.Some(8u64) && g.value==play.BY_SHOT && doc.settings[9]==0 {
+                    c.order.push(play.Issue { code:"no_shot",id:i.to_i32()+1,
+                        message:"A player who learned to shoot in level ${g.level} has nothing to shoot in level ${i+1}. Set shot to a component with role shot and the template flag, or give another attack at the start." })
+                    break
+                }
+            }
+        }
+        gifts_of(doc,i+1,mut gifts)
+        let worth:Vec<play.Issue> = []
+        for w in c.rows[i].warnings { if !used_later(c,i,w,gifts,extents) { worth.push(w.clone()) } }
+        c.rows[i].warnings=move worth
+    }
+}
+
+/// Is this the warning that a rule sets a number of no use here, and can a later level use it?
+priv fn used_later(c:Checked,level:u64,w:play.Issue,gifts:Vec<Gift>,extents:[i32]) -> bool {
+    if w.code!="no_effect" { return false }
+    let .Some(doc)=c.rows[level].doc else { return false }
+    let at=for i in 0u64..doc.rules.len() { if play.set_by(doc.rules[i][3]) is .Some && w.message.starts_with("Rule $i sets ") { break i } } else { return false }
+    let mine=doc.rules[at]
+    for k in level+1..c.rows.len() {
+        let .Some(later)=c.rows[k].doc else { continue }
+        let all=gifts.clone()
+        all.push(Gift { action:mine[3],value:mine[5],level })
+        let .Some(there)=gifted(later,all) else { continue }
+        // Look only at the last rule, which is the one in question.
+        let start="Rule ${there.rules.len()-1} sets "
+        let idle=for o in play.warnings(there,extents) { if o.message.starts_with(start) { break true } } else { false }
+        if !idle { return true }
+    }
+    false
+}
+
+priv fn no_levels(message:str) -> Option<Checked> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    .None
+}
+
+priv fn levels_check_json(c:Checked) -> str {
+    let order=std.text.join(["{\"code\":${quote(i.code)},\"level\":${i.id},\"message\":${quote(i.message)}}" for i in c.order],",")
+    "{\"ok\":${c.ok},\"levels\":[${std.text.join([check_json(v.issues,v.warnings).trim() for v in c.rows],",")}],\"issues\":[],\"warnings\":[$order]}\n"
+}
+
+priv fn check_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let c=inspect_levels(args,end,worlds) ?? return .None
+    .Some(levels_check_json(c))
+}
+
+priv fn pack_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let c=inspect_levels(args,end,worlds) ?? return .None
+    let file:Option<Vec<u8>> = if c.payloads.len()==c.rows.len() { play.join_levels(c.payloads) } else { .None }
+    let .Some(bytes)=file else {
+        std.sys.Stdio.eprintln(levels_check_json(c))
+        return problem("Not every level can run, so nothing was written.")
+    }
+    write_payload(args[end+1],bytes)
+}
+
+/// Where a run is, and the game being played there.
+priv struct Course { file:Vec<u8>, count:u32, at:play.Place = play.Place {}, s:play.State = play.State {} }
+
+/// The start of the run, or the place of a save. None after a message.
+priv fn open_course(file:Vec<u8>,seed:u32,resume:Option<str>) -> Option<Course> needs { std.sys.Fs, std.sys.Stdio } {
+    let c=Course { file:file.clone(),count:play.level_spans(file).len().to_u32() }
+    let why=if gamerun.OWN_CODE { "game: Own code works in a game with one level so far. Take out the other levels, or the folder game." } else { play.levels_error(file) }
+    if why.is_empty() {
+        if resume is .Some(path) {
+            let save=std.sys.Fs.read_regular_bounded(path,PLAN_LIMIT) ?? {
+                std.sys.Stdio.eprintln("Cannot read the save.")
+                return .None
+            }
+            if !play.read_run(mut c.s,mut c.at,save,file) { why=play.run_error(save,file) }
+        } else if !play.enter_level(mut c.s,file,c.at,seed) { why="The payload is not valid. Make one with play pack." }
+    }
+    if why.is_empty() { return .Some(move c) }
+    std.sys.Stdio.eprintln(why)
+    .None
+}
+
+/// Is there a level after this won one?
+priv fn goes_on(c:Course,s:play.State) -> bool { s.status==play.WON && c.at.level<c.count }
+
+/// Into the next level with what `s` carries. All levels use the seed of the run.
+priv fn next_level(mut c:Course,s:play.State) -> bool {
+    let at=play.onward(c.at,s)
+    if !play.enter_level(mut c.s,c.file,at,s.seed) { return false }
+    c.at=at
+    true
+}
+
+/// LEVEL-TICK, such as 2-600.
+priv fn moment_of(text:str,count:u32) -> Option<(u32,u32)> {
+    let cut=text.find("-") ?? return .None
+    let level=std.num.parse_u64(text[0..cut]) ?? return .None
+    let tick=std.num.parse_u64(text[cut+1..text.len()]) ?? return .None
+    if level==0 || level>count.to_u64() || tick>MAX_TICKS.to_u64() { return .None }
+    .Some((level.to_u32(),tick.to_u32()))
+}
+
+/// The report of the whole run around those of its levels. `s` is the last state.
+priv fn run_json(c:Course,s:play.State,rows:Vec<str>,more:str) -> str {
+    let out="{\"status\":\"${status_word(s.status)}\",\"level\":${c.at.level},\"level_count\":${c.count}${loss_json(s)}"
+    out.push(",\"ticks\":${play.run_ticks(c.at,s)},\"score\":${play.run_score(c.at,s)},\"health\":${s.health},\"lives\":${s.lives}")
+    out.push(",\"digest\":\"${hex(play.digest(s))}\",\"levels\":[${std.text.join(rows,",")}]$more}\n")
+    out
+}
+
+// Report the actual tick-zero values after carry validation and health
+// clamping. A deliberately changed setting may equal the new default.
+priv fn entry_json(s:play.State) -> str {
+    let fields:Vec<str> = []
+    for k in play.PLAYER_NUMBERS {
+        if s.changed&(1u32<<k.to_u32())!=0 {
+            fields.push("\"${play.SETTING_NAMES[k]}\":${play.setting(s,k)}")
+        }
+    }
+    ",\"entry\":{\"health\":${s.health},\"lives\":${s.lives}${inventory_json(s)},\"settings\":{${std.text.join(fields,",")}}}"
+}
+
+/// Play a plan over all levels it has. After a won level the run stands at
+/// the start of the next one, also when the plan has nothing for it.
+priv fn replay_levels(args:Vec<str>,file:Vec<u8>,seed:u32,every:u32,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let c=open_course(file,seed,option(args,3,"--resume")) ?? return .None
+    let word=option(args,3,"--save-at") ?? ""
+    let save_at=(0u32,0u32)
+    if !word.is_empty() {
+        save_at=moment_of(word,c.count) ?? return problem("This game has ${c.count} levels, so --save-at must be a level and a tick, such as 2-600.")
+    }
+    let state=option(args,3,"--state")
+    let text=std.sys.Fs.read_regular_bounded(args[2],PLAN_LIMIT) ?? return problem("Cannot read the plan (limit 8 MiB).")
+    let plan=match read_level_plan(text,c.count.to_u64()) { .Fine { plan } => plan, .Wrong { why } => { return problem(why) } }
+    let rows:Vec<str> = []
+    let saved=false
+    let last=play.State {}
+    loop {
+        let land=land_for(level_payload(file,c.at.level),worlds,c.at.level) ?? return .None
+        let run=Run { s:c.s.clone(),every }
+        let entry=if every>0 && run.s.tick==0 { mark(mut run); entry_json(run.s) } else { "" }
+        let skip=run.s.tick
+        let at=0u32
+        if state is .Some(path) && save_at==(c.at.level,run.s.tick) {
+            if !write_file(path,play.write_run(run.s,c.at,file)) { return .None }
+            saved=true
+        }
+        let k=(c.at.level-1).to_u64()
+        let steps:Vec<Hold> = if k<plan.levels.len() { plan.levels[k].clone() } else { [] }
+        for h in steps {
+            for _ in 0u32..h.ticks {
+                at+=1
+                if at<=skip { continue }
+                if ended(run) { break }
+                if !advance_in(mut run,mut land,h.x,h.z,h.keys) { return problem("The runtime refused its own state. Please report this plan.") }
+                if state is .Some(path) && save_at==(c.at.level,run.s.tick) {
+                    if !write_file(path,play.write_run(run.s,c.at,file)) { return .None }
+                    saved=true
+                }
+            }
+            if ended(run) { break }
+        }
+        rows.push(report(run,",\"level\":${c.at.level}$entry").trim())
+        last=run.s.clone()
+        if !goes_on(c,last) { break }
+        if !next_level(mut c,last) { return problem("The runtime refused to start level ${c.at.level+1}. Please report this plan.") }
+    }
+    if state.is_some() && !saved { return problem("The run did not reach $word, so nothing was saved.") }
+    let more=""
+    if plan.status.is_some() || plan.min_score.is_some() {
+        let met=(plan.status ?? status_word(last.status))==status_word(last.status) && play.run_score(c.at,last).to_u64()>=(plan.min_score ?? 0)
+        more=",\"as_planned\":$met"
+    }
+    .Some(run_json(c,last,rows,more))
+}
+
+// Thinking for a whole run is paid from one purse, however many levels it has.
+// A level takes what it needs, because nobody sees the next one without
+// winning it. This much stays back for each level after it, which is enough
+// for an ordinary one.
+priv const LATER_WORK:u64 = 300000000
+priv const LEVELS_WORK:u64 = SERIES_WORK-10*LAZY_WORK
+
+/// What the level may spend that is being played, with `after` more behind it:
+/// at least an equal share of the rest.
+priv fn allowance(purse:u64,after:u64) -> u64 { std.num.min(WORK,purse-std.num.min(after*LATER_WORK,purse/(after+1)*after)) }
+
+/// The test player through the levels until it does not win one.
+priv fn play_levels(mut c:Course,name:str,seed:u32,last:u32,mut purse:u64) -> Vec<Pilot> {
+    let out:Vec<Pilot> = []
+    loop {
+        let work=allowance(purse,(c.count-c.at.level).to_u64())
+        let p=play_once(c.s,name,seed,last,work)
+        purse-=work-p.work
+        p.part=work<WORK
+        let s=p.run.s.clone()
+        out.push(move p)
+        if !goes_on(c,s) || !next_level(mut c,s) { return out }
+    }
+}
+
+priv fn pilot_levels(file:Vec<u8>,name:str,seed:Option<u32>,many:u32,last:u32,out:Option<str>,resume:Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let resumed=resume.is_some()
+    let c=open_course(file,seed ?? 1,resume) ?? return .None
+    // The hands of the run that was saved, unless told otherwise. Then a level
+    // goes the same way from its save as in the whole run.
+    let hands=seed ?? c.s.seed
+    if many>0 {
+        if hands>4294967295-many { return problem("--seed is too high for that many --seeds.") }
+        return .Some(several_levels(c,name,hands,many,last,resumed))
+    }
+    let first=c.at.level
+    let purse=LEVELS_WORK
+    let games=play_levels(mut c,name,hands,last,mut purse)
+    if out is .Some(path) {
+        for p in games { if p.run.steps.len()>MAX_STEPS { return problem("The plan needs more than $MAX_STEPS steps for one level. Use fewer --ticks.") } }
+        if !write_file(path,std.bytes.of_str(level_plan_json([p.run.steps.clone() for p in games]))) { return .None }
+    }
+    let rows:Vec<str> = []
+    let level=first
+    for p in games {
+        let idle=Idle {}
+        note_run(mut idle,p.run)
+        rows.push(report(p.run,",\"level\":$level${ending_json(p)}${idle_json(idle,p.run.s)}${warnings_json(level_payload(file,level),p.run.s,last,[],c.count.to_u64())}").trim())
+        level+=1
+    }
+    let end=games[games.len()-1]
+    let more=reason_json(end)
+    // Nobody has seen these, which is not the same as losing them.
+    if c.at.level<c.count { more.push(",\"not_played\":[${std.text.join(["$n" for n in c.at.level+1..c.count+1],",")}]") }
+    .Some(run_json(c,end.run.s,rows,more))
+}
+
+priv fn level_payload(file:Vec<u8>,level:u32) -> Vec<u8> {
+    let (from,to)=play.level_spans(file)[(level-1).to_u64()]
+    let b=std.bytes.Bytes.with_capacity(to-from)
+    b.push_bytes(file[from..to])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The same style with several seeds. A whole run comes before the next seed,
+/// and one that the purse cuts short does not count, except the first. From a save the game keeps its own seed
+/// and only the hands differ.
+priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:bool) -> str {
+    let rows:Vec<str> = []
+    let kinds:Set<str> = []
+    let won=0u32
+    let begun=from.at.level
+    let reached:[u32;12] = [0;12]
+    let beaten:[u32;12] = [0;12]
+    let idles=[Idle {} for _ in 0i32..12]
+    let purse=LEVELS_WORK
+    let played=0u32
+    for n in 0u32..many {
+        // Not begun when it would likely be cut short: as dear as the runs before.
+        if n>0 && purse<(LEVELS_WORK-purse)/played.to_u64() { break }
+        let c=Course { file:from.file.clone(),count:from.count,at:from.at.clone(),s:from.s.clone() }
+        if !resumed && !play.enter_level(mut c.s,c.file,c.at,first+n) { break }
+        let games=play_levels(mut c,name,first+n,last,mut purse)
+        let end=games[games.len()-1]
+        let short=end.cut && end.run.s.status!=play.WON
+        if short && n>0 { break }
+        played+=1
+        let hurt=0u32
+        let kind=""
+        for k in 0u64..games.len() {
+            let i=(begun-1).to_u64()+k
+            let r=games[k].run
+            reached[i]+=1
+            if r.s.status==play.WON { beaten[i]+=1 }
+            note_run(mut idles[i],r)
+            hurt+=r.s.hurt_total
+            kind.push(hex(likeness_of(r)))
+        }
+        let _=kinds.insert(kind)
+        let s=end.run.s
+        if s.status==play.WON { won+=1 }
+        let reason=reason_json(end)
+        rows.push("{\"seed\":${first+n},\"status\":\"${status_word(s.status)}\",\"level\":${c.at.level},\"ticks\":${play.run_ticks(c.at,s)},\"score\":${play.run_score(c.at,s)},\"health\":${s.health},\"damage_taken\":$hurt${loss_json(s)}$reason}")
+        // The next seed would have less to spend and say less.
+        if short { break }
+    }
+    let levels:Vec<str> = []
+    for i in 0u64..from.count.to_u64() {
+        let payload=level_payload(from.file,i.to_u32()+1)
+        let s=play.State {}
+        let _=play.start(mut s,payload,1)
+        levels.push("{\"level\":${i+1},\"reached\":${reached[i]},\"won\":${beaten[i]}${idle_json(idles[i],s)}${warnings_json(payload,s,last,[idle_warning(idles[i],s),not_played(i.to_u32()+1,begun,reached[i])],from.count.to_u64())}}")
+    }
+    "{\"style\":${quote(name)},\"won\":$won,\"of\":$played,\"different\":${kinds.len()},\"level_count\":${from.count},\"runs\":[${std.text.join(rows,",")}],\"levels\":[${std.text.join(levels,",")}],\"warnings\":[${short_runs(played,many,first) ?? ""}]}\n"
+}
+
+priv fn short_runs(played:u32,many:u32,first:u32) -> Option<str> {
+    if played==many { return .None }
+    .Some(warning("stopped_early","Only the first $played of $many runs were played, because these levels take much computing. Play the others with --seed ${first+played}."))
+}
+
+/// No run got to this level, so nothing is known about it.
+priv fn not_played(level:u32,begun:u32,reached:u32) -> Option<str> {
+    if reached>0 || level<begun { return .None }
+    .Some(warning("not_played","No run got as far as level $level, so nobody tried it. That does not show whether it can be won. To test it, continue a save made at its start: replay with --save-at $level-0, then pilot with --resume."))
+}

@@ -1,0 +1,392 @@
+namespace play
+
+// What a project's own code holds: the running game. It reads everything and
+// changes things only through these functions, so whatever code does, the
+// state still saves, loads and draws. Things are named by their ID, never by
+// their place in a table.
+@repr(C)
+pub struct World { priv s:State = State {} }
+
+/// The controls of this tick. x and z go from -100 to 100. `_pressed` is true
+/// only in the first tick of a press. `looking` is true when the camera can be
+/// turned: then `turn` and `tilt` say where to, in degrees.
+@derive(Copy)
+pub struct Keys {
+    pub x:i32 = 0
+    pub z:i32 = 0
+    pub dash:bool = false
+    pub action:bool = false
+    pub jump:bool = false
+    pub dash_pressed:bool = false
+    pub action_pressed:bool = false
+    pub jump_pressed:bool = false
+    pub looking:bool = false
+    pub turn:f64 = 0.0
+    pub tilt:f64 = 0.0
+}
+
+/// One thing as it is right now. A copy: changing it changes nothing.
+@derive(Copy)
+pub struct Thing {
+    pub id:i32 = 0
+    pub role:i32 = 0
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub yaw:f64 = 0.0         // degrees: 0 looks along +z, 90 along +x
+    pub health:i32 = 0
+    pub value:i32 = 0
+    pub here:bool = false     // in the game: not collected, defeated or hidden
+    pub template:i32 = 0      // the ID it was copied from, 0 for a placement
+}
+
+// What can happen in a tick, for World.happened and World.events.
+pub const EVENT_DASH:u32 = E_DASH
+pub const EVENT_COLLECT:u32 = E_COLLECT
+pub const EVENT_HIT:u32 = E_HIT
+pub const EVENT_DEFEAT:u32 = E_DEFEAT
+pub const EVENT_PRESS:u32 = E_PRESS
+pub const EVENT_WIN:u32 = E_WIN
+pub const EVENT_LOSE:u32 = E_LOSE
+pub const EVENT_SHOOT:u32 = E_SHOOT
+pub const EVENT_JUMP:u32 = E_JUMP
+pub const EVENT_LAND:u32 = E_LAND
+pub const EVENT_OPEN:u32 = E_OPEN
+pub const EVENT_CHECKPOINT:u32 = E_CHECKPOINT
+pub const EVENT_KEY:u32 = E_KEY
+pub const EVENT_POWER:u32 = E_POWER
+pub const EVENT_SPAWN:u32 = E_SPAWN
+pub const EVENT_SPARK:u32 = E_SPARK
+pub const EVENT_MESSAGE:u32 = E_MESSAGE
+pub const EVENT_PUSH:u32 = E_PUSH
+pub const EVENT_RESPAWN:u32 = E_RESPAWN
+
+// The numbers of the player, for World.set and World.get. Units as in the settings.
+pub const PLAYER_SPEED:u64 = 1
+pub const PLAYER_ACCEL:u64 = 2
+pub const PLAYER_DASH_SPEED:u64 = 3
+pub const PLAYER_DASH_TICKS:u64 = 4
+pub const PLAYER_DASH_COOLDOWN:u64 = 5
+pub const PLAYER_JUMP:u64 = 6
+pub const PLAYER_GRAVITY:u64 = 7
+pub const PLAYER_ATTACK:u64 = 8
+pub const PLAYER_SHOT_SPEED:u64 = 10
+pub const PLAYER_SHOT_RANGE:u64 = 11
+pub const PLAYER_SHOT_COOLDOWN:u64 = 12
+pub const PLAYER_SHOT_DAMAGE:u64 = 13
+pub const PLAYER_HEALTH:u64 = 14
+pub const PLAYER_INVULNERABLE:u64 = 15
+
+// ---- For the host and gamerun ---------------------------------------------
+
+pub fn World.new() -> World { World {} }
+pub fn World.from(move s:State) -> World { World { s } }
+
+/// Everything there is to read, as listed in PLAY.md section 8.
+pub fn World.state(w:World) -> view State { w.s }
+
+pub fn World.start(mut w:World,payload:[u8],seed:u32) -> bool { start(mut w.s,payload,seed) }
+pub fn World.load(mut w:World,data:[u8],payload:[u8]) -> bool { load(mut w.s,data,payload) }
+
+/// Before the project's tick. False when the game is over or cannot go on.
+pub fn World.open_tick(mut w:World) -> bool {
+    w.s.event_count=0
+    w.s.count>0 && w.s.tick<LAST_TICK && w.s.status==PLAYING
+}
+
+/// After it: what code has changed shows in this tick and not in the next one.
+pub fn World.close_tick(mut w:World) { pose_all(mut w.s) }
+
+pub fn World.keys(w:World,x:i32,z:i32,buttons:u32) -> Keys {
+    let now=buttons&7
+    let new=now&(7^(w.s.buttons&7))
+    let look=units_of(buttons)
+    let (turn,tilt)=look ?? (0i32,0i32)
+    Keys { x:std.num.clamp(x,-100,100),z:std.num.clamp(z,-100,100),
+        dash:is(now,DASH),action:is(now,ACTION),jump:is(now,JUMP),
+        dash_pressed:is(new,DASH),action_pressed:is(new,ACTION),jump_pressed:is(new,JUMP),
+        looking:look.is_some(),turn:turn.to_f64()*FINE,tilt:tilt.to_f64()*FINE }
+}
+
+// `buttons` of a tick: bits 0 to 2 are keys, 3 to 7 free, and the rest is the
+// look direction, see camera.blood.
+priv const FINE:f64 = 0.087890625       // 360/4096 degrees, exact in binary
+
+priv fn bits_of(keys:Keys) -> u32 {
+    let bits=(if keys.dash { DASH } else { 0u32 })|(if keys.action { ACTION } else { 0u32 })|(if keys.jump { JUMP } else { 0u32 })
+    if !keys.looking || !(keys.turn.abs()<=3600.0) || !(keys.tilt.abs()<=90.0) { return bits }
+    let turn=((keys.turn+3600.0)/FINE+0.5).to_i32()%4096
+    bits|look_units(turn,std.num.clamp((keys.tilt/FINE+1024.5).to_i32()-1024,-1024,1023))
+}
+
+// ---- Time and rules -------------------------------------------------------
+
+/// Our roles, movement, fights and rules for one tick of 1/120 s. The project
+/// calls it once in every tick, with the keys as they are or changed.
+pub fn World.step(mut w:World,keys:Keys) {
+    if w.s.status!=PLAYING { return }
+    let near=Solids {}
+    let log=HitLog { enabled:false }
+    turn(mut w.s,keys.x,keys.z,bits_of(keys),mut near,mut log)
+}
+
+/// Ticks since the start, 120 a second.
+pub fn World.tick(w:World) -> u32 { w.s.tick }
+pub fn World.seconds(w:World) -> f64 { w.s.tick.to_f64()*DT }
+
+/// True once every `ticks`. every(120) is once a second.
+pub fn World.every(w:World,ticks:u32) -> bool { ticks>0 && w.s.tick%ticks==0 }
+
+/// The same numbers in every run with the same seed, from 0 up to 1.
+pub fn World.random(mut w:World) -> f64 { roll(mut w.s) }
+
+pub fn World.win(mut w:World) { finish(mut w.s,WON) }
+pub fn World.lose(mut w:World) { finish(mut w.s,LOST) }
+
+/// Points for the player. A negative number takes some away.
+pub fn World.add_score(mut w:World,points:i32) {
+    w.s.score=std.num.clamp(w.s.score.to_i64()+points.to_i64(),0,MOST.to_i64()).to_u32()
+}
+
+/// Show message `text` of the scene, 6 to 31, as the rule action `say` does.
+pub fn World.say(mut w:World,text:i32) -> bool {
+    if text<0 || text.to_u64()>=MESSAGES_END { return false }
+    let p=w.player()
+    w.s.message=text.to_u32()
+    w.s.message_tick=w.s.tick
+    emit(mut w.s,E_MESSAGE,w.s.message,p.x,p.y,p.z)
+    true
+}
+
+/// Change a number of the player, such as play.PLAYER_JUMP. It stays inside
+/// the limits of PLAY.md section 3. False for any other setting.
+pub fn World.set(mut w:World,number:u64,value:i32) -> bool {
+    for k in PLAYER_NUMBERS {
+        if k!=number { continue }
+        set_number(mut w.s,k,value)
+        return true
+    }
+    false
+}
+
+pub fn World.get(w:World,number:u64) -> i32 { setting(w.s,number) }
+
+// ---- Finding things -------------------------------------------------------
+
+/// The place in the table, for things that exist. What is hidden still exists,
+/// a used copy does not.
+priv fn World.find(w:World,id:i32) -> Option<u64> {
+    if id<=0 { return .None }
+    for i in 0u64..w.s.count.to_u64() {
+        if w.s.objects[i].id==id.to_u32() && (i<w.s.base.to_u64() || w.s.live[i]!=0) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn World.look_at(w:World,i:u64) -> Thing {
+    let p=w.s.objects[i]
+    Thing { id:p.id.to_i32(),role:w.s.role[i],x:p.x,y:p.y,z:p.z,yaw:degrees(p.yaw/TURN),health:if i==w.s.player.to_u64() { w.s.health.to_i32() } else { w.s.life[i] },
+        value:w.s.value[i],here:present(w.s,i),template:if i<w.s.base.to_u64() { 0 } else { p.source.to_i32() } }
+}
+
+pub fn World.player(w:World) -> Thing { w.look_at(w.s.player.to_u64()) }
+
+/// The thing with this ID, .None when there is none (any more).
+pub fn World.thing(w:World,id:i32) -> Option<Thing> { .Some(w.look_at(w.find(id) ?? return .None)) }
+
+/// Is it in the game right now?
+pub fn World.here(w:World,id:i32) -> bool { if w.find(id) is .Some(i) { present(w.s,i) } else { false } }
+
+/// Everything of one role that is in the game, such as play.ENEMY.
+pub fn World.things(w:World,role:i32) -> Vec<Thing> {
+    let out:Vec<Thing> = []
+    for i in 0u64..w.s.count.to_u64() { if w.s.role[i]==role && present(w.s,i) { out.push(w.look_at(i)) } }
+    out
+}
+
+/// Everything in the game at most `radius` metres from (x, z), but not the player.
+pub fn World.near(w:World,x:f64,z:f64,radius:f64) -> Vec<Thing> {
+    let out:Vec<Thing> = []
+    for i in 0u64..w.s.count.to_u64() {
+        if i==w.s.player.to_u64() || !present(w.s,i) { continue }
+        if distance(w.s.objects[i].x-x,w.s.objects[i].z-z)<=radius { out.push(w.look_at(i)) }
+    }
+    out
+}
+
+/// Over the ground between two things.
+pub fn metres(a:Thing,b:Thing) -> f64 { distance(a.x-b.x,a.z-b.z) }
+
+/// The direction of a step over the ground, from 0 up to 360 degrees.
+pub fn angle(x:f64,z:f64) -> f64 { degrees(atan2(x,z)/TURN) }
+
+/// The step (x, z) of this length in this direction.
+pub fn along(degrees:f64,metres:f64) -> (f64,f64) {
+    let (sin,cos)=sin_cos(degrees/360.0)
+    (sin*metres,cos*metres)
+}
+
+priv fn degrees(turns:f64) -> f64 { wrap_turn(turns)*360.0 }
+
+/// What has happened in this tick so far. The codes are in PLAY.md section 8.
+pub fn World.events(w:World) -> [Event] { w.s.events[0..w.s.event_count.to_u64()] }
+
+/// Did this happen in this tick? `code` is play.EVENT_HIT, play.EVENT_COLLECT
+/// and so on, `id` the thing it happened to, 0 for any.
+pub fn World.happened(w:World,code:u32,id:i32) -> bool {
+    for e in w.events() { if e.code==code && (id==0 || e.id==id.to_u32()) { return true } }
+    false
+}
+
+// ---- Changing things ------------------------------------------------------
+
+/// Is this a place in the world? Not a number is none.
+priv fn place_fits(x:f64,y:f64,z:f64) -> bool { x.abs()<=WORLD && y.abs()<=WORLD && z.abs()<=WORLD }
+
+/// Move something there at once, through walls. A thing with a motion of its
+/// own goes on from its path in the next tick.
+pub fn World.put(mut w:World,id:i32,x:f64,y:f64,z:f64) -> bool {
+    let i=w.find(id) ?? return false
+    if !place_fits(x,y,z) { return false }
+    w.s.objects[i].x=x
+    w.s.objects[i].y=y
+    w.s.objects[i].z=z
+    if i==w.s.player.to_u64() {
+        w.s.grounded=0
+        w.s.support=0
+        w.s.vel_y=0.0
+    }
+    true
+}
+
+/// One tick of walking to (x, z) at `speed` metres a second, around no corner
+/// but along walls. True when it has arrived.
+pub fn World.walk(mut w:World,id:i32,x:f64,z:f64,speed:f64) -> bool {
+    let i=w.find(id) ?? return false
+    if i==w.s.player.to_u64() || !present(w.s,i) || !place_fits(x,0.0,z) || !(speed>=0.0) { return false }
+    let from_x=w.s.objects[i].x
+    let from_z=w.s.objects[i].z
+    let near=Solids {}
+    gather(w.s,mut near)
+    walk(mut w.s,near,i,x,z,smaller(speed,100.0))
+    let dx=w.s.objects[i].x-from_x
+    let dz=w.s.objects[i].z-from_z
+    // Hosts let it run or stand by its movement in this tick.
+    w.s.step_x[i]=limit(w.s.step_x[i]+dx,-FARTHEST,FARTHEST)
+    w.s.step_z[i]=limit(w.s.step_z[i]+dz,-FARTHEST,FARTHEST)
+    look(mut w.s,i,dx,dz,0.12)
+    distance(w.s.objects[i].x-x,w.s.objects[i].z-z)<0.05
+}
+
+/// Turn it toward (x, z), at most `degrees` in this tick.
+pub fn World.face(mut w:World,id:i32,x:f64,z:f64,degrees:f64) -> bool {
+    let i=w.find(id) ?? return false
+    if !place_fits(x,0.0,z) || !(degrees>=0.0) { return false }
+    look(mut w.s,i,x-w.s.objects[i].x,z-w.s.objects[i].z,smaller(degrees,360.0)/360.0*TURN)
+    true
+}
+
+/// The player's velocity in metres a second. Walking and gravity go on from
+/// there, and walls still stop the player.
+pub fn World.velocity(w:World) -> (f64,f64,f64) { (w.s.vel_x,w.s.vel_y,w.s.vel_z) }
+
+pub fn World.push(mut w:World,x:f64,y:f64,z:f64) -> bool {
+    if !(x.abs()<=100.0 && y.abs()<=100.0 && z.abs()<=100.0) { return false }
+    w.s.vel_x=x
+    w.s.vel_y=y
+    w.s.vel_z=z
+    if y>0.0 {
+        w.s.grounded=0
+        w.s.support=0
+    }
+    true
+}
+
+/// Does the player stand on something?
+pub fn World.on_ground(w:World) -> bool { w.s.grounded==1 }
+
+/// Take health from the player, an enemy, turret, spawner or wall. `by` is the
+/// ID of whoever does it, 0 for nobody. A player who was just hit or carries a
+/// shield is protected as usual.
+pub fn World.hurt(mut w:World,id:i32,amount:i32,by:i32) -> bool {
+    let i=w.find(id) ?? return false
+    if amount<=0 || !present(w.s,i) { return false }
+    let from=if w.find(by) is .Some(k) { w.s.objects[k] } else { w.s.objects[i] }
+    if i==w.s.player.to_u64() {
+        let before=w.s.hurt_total
+        let log=HitLog { enabled:false }
+        hurt(mut w.s,amount,from.source,from.x,from.z,HitDetail {},mut log)
+        return w.s.hurt_total>before
+    }
+    let dx=w.s.objects[i].x-from.x
+    let dz=w.s.objects[i].z-from.z
+    let d=larger(0.001,distance(dx,dz))
+    let before=w.s.life[i]
+    strike(mut w.s,i,amount,dx/d,dz/d)
+    w.s.life[i]<before
+}
+
+/// Health for the player, up to the setting `health`.
+pub fn World.heal(mut w:World,amount:i32) { heal(mut w.s,amount) }
+
+/// Bring a placement into the game or take it out, as the rules `show` and `hide`.
+pub fn World.show(mut w:World,id:i32,on:bool) -> bool {
+    let i=w.find(id) ?? return false
+    if i>=w.s.base.to_u64() || i==w.s.player.to_u64() || has(w.s.flags[i],TEMPLATE) { return false }
+    show(mut w.s,i,on)
+    true
+}
+
+/// Open or close a door.
+pub fn World.open(mut w:World,id:i32,on:bool) -> bool {
+    let i=w.find(id) ?? return false
+    if w.s.role[i]!=DOOR { return false }
+    set_door(mut w.s,i,on)
+    true
+}
+
+/// A copy of a template at this place. Its ID, or 0 when the world is full or
+/// the ID names no template. Copies are never needed for a win.
+pub fn World.spawn(mut w:World,template:i32,x:f64,y:f64,z:f64) -> i32 {
+    let t=w.find(template) ?? return 0
+    if !has(w.s.flags[t],TEMPLATE) || w.s.role[t]==SHOT || !place_fits(x,y,z) { return 0 }
+    let i=copy_template(mut w.s,t,w.s.player.to_u64(),x,y,z) ?? return 0
+    emit_at(mut w.s,E_SPAWN,i)
+    w.s.objects[i].id.to_i32()
+}
+
+/// Let `by` shoot a copy of a shot template toward (x, z). Shots of the player
+/// hurt enemies, all others hurt the player.
+pub fn World.shoot(mut w:World,template:i32,by:i32,x:f64,z:f64) -> bool {
+    let t=w.find(template) ?? return false
+    let i=w.find(by) ?? return false
+    if w.s.role[t]!=SHOT || !has(w.s.flags[t],TEMPLATE) || !present(w.s,i) || !place_fits(x,0.0,z) { return false }
+    let dx=x-w.s.objects[i].x
+    let dz=z-w.s.objects[i].z
+    let d=distance(dx,dz)
+    if d<0.001 { return false }
+    let speed=if w.s.speed[t]>0 { tenths(w.s.speed[t]) } else { 8.0 }
+    let range=if w.s.range[t]>0 { tenths(w.s.range[t]) } else { 15.0 }
+    let before=w.s.next_id
+    fire(mut w.s,t,i,dx/d,dz/d,speed,range,i!=w.s.player.to_u64())
+    w.s.next_id!=before
+}
+
+/// Play sound `number` of the scene once, from the place of a thing or, with
+/// ID 0, from everywhere. The numbers are those of the rule action `play`.
+pub fn World.sound(mut w:World,number:i32,id:i32) -> bool {
+    if !is_sound(number) || (id!=0 && w.find(id).is_none()) { return false }
+    start_sound(mut w.s,number,w.find(id))
+    true
+}
+
+/// The music from now on: a sound, 0 for the one of the scene, -1 for silence.
+pub fn World.music(mut w:World,number:i32) { set_music(mut w.s,number) }
+
+/// Take a copy out of the world for good. Placements can only be hidden.
+pub fn World.remove(mut w:World,id:i32) -> bool {
+    let i=w.find(id) ?? return false
+    if i<w.s.base.to_u64() { return false }
+    release(mut w.s,i)
+    true
+}

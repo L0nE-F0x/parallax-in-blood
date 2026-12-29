@@ -1,0 +1,57 @@
+namespace playtest
+
+/// `count` bytes from the start of `box`, or .None at the end of the input.
+priv fn take(mut box:std.bytes.Bytes,count:u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    while box.len()<count { if (std.sys.Stdio.read_in(mut box) ?? 0)==0 { return .None } }
+    let all=box.view_of().to_vec()
+    box.clear()
+    box.push_bytes(all[count..all.len()])
+    .Some(all[0..count].to_vec())
+}
+
+priv fn answer(ok:bool,body:[u8]) -> bool needs { std.sys.Stdio } {
+    let b=std.bytes.Bytes.with_capacity(16+body.len())
+    for n in [play.WIRE,if ok { 1u32 } else { 0u32 },body.len().to_u32(),std.mem.size_of<play.State>().to_u32()] { b.push_u32_le(n) }
+    b.push_bytes(body)
+    let sent=try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    sent
+}
+
+priv fn seen(r:gamerun.Run) -> Vec<u8> {
+    let b=std.bytes.Bytes.with_capacity(std.mem.size_of<play.State>()+8)
+    b.push_bytes(play.dump(r.w.state()))
+    b.push_u64_le(gamerun.digest(r))
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `play serve`, see play/wire.blood. Until whoever asks closes the pipe.
+priv fn serve() needs { std.sys.Stdio } {
+    let r=gamerun.Run.new()
+    let payload:Vec<u8> = []
+    let box=std.bytes.Bytes.new()
+    loop {
+        let q=take(mut box,16) ?? return
+        let (what,a,b,c)=(std.bytes.load_u32_le(q,0),std.bytes.load_u32_le(q,4),std.bytes.load_u32_le(q,8),std.bytes.load_u32_le(q,12))
+        let more:Vec<u8> = []
+        if what==play.ASK_START || what==play.ASK_LOAD {
+            if b>play.WIRE_MOST { return }
+            more=take(mut box,b.to_u64()) ?? return
+        }
+        let body:Vec<u8> = []
+        let why=""
+        if what==play.ASK_START {
+            payload=move more
+            if gamerun.start(mut r,payload,a) { body=seen(r) }
+            else { why=if r.problem.is_empty() { "The game cannot start." } else { r.problem.clone() } }
+        } else if what==play.ASK_TICK {
+            if gamerun.step(mut r,a.to_i32(),b.to_i32(),c) { body=seen(r) } else { why=r.problem.clone() }
+        } else if what==play.ASK_SAVE {
+            body=gamerun.write_save(r,payload)
+        } else if what==play.ASK_LOAD {
+            let next=gamerun.Run.new()
+            if gamerun.read_save(mut next,more,payload) { body=seen(next); if a==0 { r=move next } }
+            else { why=gamerun.save_error(more,payload) }
+        } else { return }
+        if !answer(why.is_empty(),if why.is_empty() { body } else { std.bytes.of_str(why) }) { return }
+    }
+}

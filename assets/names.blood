@@ -1,0 +1,112 @@
+namespace assets
+
+// Match a file's clip names to the runtime's animation states. The browser
+// does the same in browser/skin/names.js. Change both together.
+
+/// idle, move, dash, hurt, cheer, attack, jump, die, then an optional run
+/// cycle that replaces the walk at speed.
+pub const TAKES: u64 = 9
+priv const RUN: u64 = 8
+
+pub fn state_name(state: u64) -> str {
+    match state {
+        0 => "idle"
+        1 => "move"
+        2 => "dash"
+        3 => "hurt"
+        4 => "cheer"
+        5 => "attack"
+        6 => "jump"
+        7 => "die"
+        _ => "run"
+    }
+}
+
+// Best word first.
+priv fn state_words(state: u64) -> str {
+    match state {
+        0 => "idle breathe breathing stand standing rest wait waiting float hover survey stay look"
+        1 => "walk walking move moving trot locomotion jog jogging run running fly flying swim swimming crawl hop march patrol"
+        2 => "dash dodge roll sprint charge slide boost burst evade"
+        3 => "hurt hit damage damaged flinch react reaction pain stagger recoil impact"
+        4 => "cheer victory win celebrate celebration celebrating dance dancing happy excited joy wave waving yes taunt"
+        5 => "attack punch slash swing bite strike melee lunge shoot shot kick stab cast headbutt claw peck throw fire"
+        6 => "jump jumping leap fall falling air"
+        7 => "die death dead dying defeat defeated knockout ko faint collapse"
+        _ => "run running gallop sprint jog jogging"
+    }
+}
+
+// Transitions, half poses and one-sided steps. Used only if nothing else fits.
+priv const PARTIAL: str = " back backward backwards left right start stop end to turn strafe crouch crouched crouching sneak additive upper lower land landing up in out tpose apose "
+
+// "Armature|WalkCycle_02" gives walk, cycle. Digits only number the variants.
+// Blender ends some names with the layer, as in "Armature|walking_man|baselayer".
+priv fn name_tokens(whole: str) -> Vec<str> {
+    let end=whole.len()
+    let lower=std.text.ascii_lower_str(whole)
+    for tail in ["|baselayer","|base layer","|base_layer"] { if lower.ends_with(tail) { end-=tail.len() } }
+    let name=whole[0..end].clone()
+    let raw=std.bytes.of_str(name)
+    let small=std.text.ascii_lower_str(name)
+    let first=0u64
+    for i in 0u64..raw.len() { if raw[i]=='|' || raw[i]==':' { first=i+1 } }
+    let out: Vec<str> = []
+    let start=first
+    let was_lower=false
+    for i in first..=raw.len() {
+        let upper=i<raw.len() && raw[i]>='A' && raw[i]<='Z'
+        let lower=i<raw.len() && raw[i]>='a' && raw[i]<='z'
+        if (!upper && !lower) || (upper && was_lower) {
+            if i>start { out.push(small[start..i].clone()) }
+            start=if upper { i } else { i+1 }
+        }
+        was_lower=lower
+    }
+    out
+}
+
+priv fn word_rank(state: u64, token: str) -> Option<u64> {
+    let words=state_words(state).split(" ")
+    for i in 0u64..words.len() { if words[i]==token { return .Some(i*4) } }
+    for i in 0u64..words.len() {
+        if words[i].len()>=4 && token.starts_with(words[i]) { return .Some(i*4+50) }
+    }
+    .None
+}
+
+/// Lower is better. None when no word of the name suits the state.
+priv fn name_score(state: u64, tokens: Vec<str>) -> Option<u64> {
+    let best=1000u64
+    let extra=0u64
+    for token in tokens {
+        if word_rank(state,token) is .Some(rank) { best=std.num.min(best,rank); continue }
+        extra+=1
+        if PARTIAL.contains(" $token ") { extra+=40; continue }
+        for other in 0u64..RUN {
+            if other!=state && !(state==RUN && other==1) && word_rank(other,token) is .Some(rank) && rank<50 { extra+=60; break }
+        }
+    }
+    if best==1000 { .None } else { .Some(best+extra) }
+}
+
+/// Clip index for each state. An absent state gets the importer's fallback.
+pub fn match_clips(names: Vec<str>) -> Vec<Option<u64>> {
+    let split: Vec<Vec<str>> = []
+    for name in names { split.push(name_tokens(name)) }
+    let out: Vec<Option<u64>> = []
+    for state in 0u64..TAKES {
+        let best=160u64
+        let found: Option<u64> = .None
+        for i in 0u64..split.len() {
+            if name_score(state,split[i]) is .Some(score) && score<best { best=score; found=.Some(i) }
+        }
+        out.push(found)
+    }
+    // A lone unnamed take ("mixamo.com", "Take 001") is what the character does.
+    if names.len()==1 {
+        let any=for m in out { if m is .Some { break true } } else { false }
+        if !any { out[0]=.Some(0) }
+    }
+    out
+}

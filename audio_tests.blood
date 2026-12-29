@@ -1,0 +1,39 @@
+namespace parallax
+
+priv extern service AudioHint { fn set(name:std.ffi.CStr,value:std.ffi.CStr,priority:i32) -> bool = "SDL_SetHintWithPriority" }
+
+// A lower priority loses to an SDL_AUDIO_DRIVER variable of the caller.
+priv const OVERRIDE:i32 = 2
+
+// SDL's dummy driver plays to nowhere in real time, so this needs no device.
+test "sound opens once, counts frames, starts on real sound and closes twice" {
+    provide { AudioHint } { assert AudioHint.set(c"SDL_AUDIO_DRIVER",c"dummy",OVERRIDE) }
+    let block=[0.25f32;512]
+    assert audio_queue([])==-1
+    audio_close()
+    assert audio_open()==0
+    assert audio_open()==0
+    assert audio_queue(block[0..3])==-1
+    assert audio_queue(block)==256
+    provide { Speaker } { assert Speaker.paused(stream()) }
+    // Paused below 1024 frames, so nothing has played yet.
+    assert audio_queue(block)==512
+    assert audio_queue([])==512
+    let _=audio_queue(block)
+    assert audio_queue(block)==1024
+    provide { Speaker } { assert !Speaker.paused(stream()) }
+    audio_close()
+    audio_close()
+    assert audio_queue(block)==-1
+}
+
+test "a missing driver leaves the game silent and can be tried again" {
+    provide { AudioHint } {
+        assert AudioHint.set(c"SDL_AUDIO_DRIVER",c"nothing",OVERRIDE)
+        assert audio_open()==-1
+        assert audio_queue([])==-1
+        assert AudioHint.set(c"SDL_AUDIO_DRIVER",c"dummy",OVERRIDE)
+    }
+    assert audio_open()==0
+    audio_close()
+}

@@ -1,0 +1,162 @@
+namespace engine
+
+priv fn shift_site() -> BoxSite { BoxSite { world:[3u8;32],rx:0,rz:0,gravity:[0.0;3] } }
+
+priv fn shift_refusal(mut c:Crowd,mut p:BoxPage,mut paths:[BoxSweep]) -> u32 {
+    let _=crowd_page_step(mut c,mut p,false,CrowdLayer {},mut paths) catch {
+        CrowdError { .. } => return 1
+        BodyError { .. } => return 2
+    }
+    0
+}
+
+priv fn shift_walker(x:f32) -> Crowd fails { CrowdError } {
+    let a=CrowdSpawn { id:77,position:crowd_point(x,0.0),goal:0,next:0 }
+    crowd_start(CrowdSpace { half_x:6.0,half_z:4.0 },[],[crowd_point(3.0,0.0)],[a])?
+}
+
+test "crowd sweep encloses a rotating corner outside both end poses and refuses a crossing square" {
+    // A cube turns through 45° yaw in one substep. Only the middle of
+    // the sweep escapes the right edge of the 128 m square.
+    let cube=BoxBody { id:8,center:[63.3,1.0,0.0],spin:[0.0,42.32,0.0],
+        rotation:[0.0,0.3007057995042731,0.0,0.9537169507482269] }
+    let w=box_world()
+    box_add(mut w,cube)?
+    let floor=BoxBody { id:2,kg:0.0,center:[62.0,-1.0,0.0] }
+    box_add(mut w,floor)?
+    let paths=[BoxSweep { id:999 };3]
+    assert (try box_step_swept(mut w,[0.0;3],mut paths[0..1])) is .Err
+    assert box_stats(w).tick==0 && paths[0].id==999
+    let hit=box_step_swept(mut w,[0.0;3],mut paths)?
+    let end=box_at(w,1) ?? { assert false; return }
+    assert box_stats(w).substeps==1 && hit.tick==0
+    assert box_bounds(cube)?.high[0]<64.0 && box_bounds(end)?.high[0]<64.0
+    assert paths[0].id==2 && !paths[0].dynamic && paths[0].low==box_bounds(floor)?.low
+    assert paths[1].id==8 && paths[1].dynamic && paths[1].high[0]>=63.3+0.5f64.sqrt()
+    assert paths[2].id==999
+    let p=box_page(shift_site(),[cube])?
+    assert (try box_page_advance(mut p,1,1)) is .Err && box_page_stats(p).tick==0
+    let c=shift_walker(0.0)?
+    assert shift_refusal(mut c,mut p,mut paths)==2
+    assert crowd_report(c).tick==0 && box_page_stats(p).tick==0 && paths[0].id==2
+}
+
+test "crowd sweep matches a multi-substep spinning beam and preserves overhead clearance" {
+    let beam=BoxBody { id:3,center:[0.0,1.79,0.0],size:[3.0,0.15,0.2],spin:[0.0,130.0,0.0],
+        velocity:[1.0,0.0,3.0] }
+    let w=box_world()
+    box_add(mut w,beam)?
+    let control=copy_boxes(w)
+    let paths=[BoxSweep {};1]
+    let _=box_step_swept(mut w,[0.0;3],mut paths)?
+    box_step(mut control,[0.0;3])?
+    let a=[0u8;2564]
+    let b=[0u8;2564]
+    assert box_stats(w).substeps>=20 && box_save(w,mut a)?==box_save(control,mut b)? && a==b
+    assert paths[0].low[1]>1.7 && paths[0].high[1]<1.87
+    let c=shift_walker(0.0)?
+    assert crowd_barrier(c,CrowdLayer {},paths[0])? is .None
+    let high=CrowdLayer { origin:[0.0,0.05,0.0] }
+    assert crowd_barrier(c,high,paths[0])? is .Some(wall) && wall.id==3
+    let p=box_page(shift_site(),[beam])?
+    let result=crowd_page_step(mut c,mut p,false,CrowdLayer {},mut paths)?
+    assert result.count==0 && result.report.tick==1 && box_page_stats(p).tick==1
+    let too_fast=box_world()
+    box_add(mut too_fast,BoxBody { id:99,size:[64.0,0.125,0.5],spin:[0.0,256.0,0.0] })?
+    assert (try box_step_swept(mut too_fast,[0.0;3],mut paths)) is .Err
+    assert box_stats(too_fast).tick==0 && paths[0].id==3
+}
+
+test "crowd sweep projects and clips at an offset floor and rejects invalid coordinates" {
+    let c=shift_walker(0.0)?
+    let layer=CrowdLayer { origin:[2048.0,8.0,-256.0] }
+    let path=BoxSweep { id:12,low:[2040.0,8.0,-257.0],high:[2048.75,8.5,-254.0] }
+    let obstacle=crowd_barrier(c,layer,path)? ?? { assert false; return }
+    assert obstacle.id==12 && obstacle.bounds.left== -6.0 && obstacle.bounds.right>0.75
+    assert obstacle.bounds.front>2.0 && obstacle.bounds.back< -1.0
+    path.high[0]=2041.0
+    assert crowd_barrier(c,layer,path)? is .None
+    path.high[0]=2048.0
+    path.low[1]=7.0
+    path.high[1]=8.0
+    assert crowd_barrier(c,layer,path)? is .None
+    path.high[1]=8.1
+    assert (try crowd_barrier(c,CrowdLayer { height:0.0 },path)) is .Err
+    assert (try crowd_barrier(c,CrowdLayer { origin:[8193.0;3] },path)) is .Err
+    path.id=0
+    assert (try crowd_barrier(c,layer,path)) is .Err
+    path.id=1
+    path.low[0]=std.f64.from_bits(0x7ff8000000000000)
+    assert (try crowd_barrier(c,layer,path)) is .Err
+}
+
+test "crowd sweep collision veto preserves both saves and identifies the offending body and worker" {
+    let crate=BoxBody { id:21,center:[-1.0,0.5,0.0],velocity:[48.0,0.0,0.0] }
+    let c=shift_walker(0.0)?
+    let p=box_page(shift_site(),[crate])?
+    let paths=[BoxSweep { id:999 };1]
+    let before=[0u8;308]
+    let after=[0u8;308]
+    let people=[0u8;80]
+    let check=[0u8;80]
+    assert box_page_save(p,mut before)?==308 && crowd_save(c,mut people)?==80
+    assert shift_refusal(mut c,mut p,mut paths[0..0])==1
+    let blocked=crowd_page_step(mut c,mut p,false,CrowdLayer {},mut paths)?
+    assert blocked.blocked_agent==77 && blocked.blocker==21 && blocked.report.tick==0 && paths[0].id==999
+    assert box_page_save(p,mut after)?==308 && before==after && crowd_save(c,mut check)?==80 && people==check
+    box_page_impulse(mut p,0,21,crate.center,[-48.0,0.0,0.0])?
+    let step=crowd_page_step(mut c,mut p,false,CrowdLayer {},mut paths)?
+    assert step.blocked_agent==0 && step.report.tick==1 && paths[0].id==21
+    assert box_page_evict(mut p,mut after)?==308
+    assert shift_refusal(mut c,mut p,mut paths)==1
+    p=box_page_restore(shift_site(),[crate],before)?
+    assert shift_refusal(mut c,mut p,mut paths)==1
+    p=box_page_restore(shift_site(),[crate],after)?
+    let resumed=crowd_page_step(mut c,mut p,false,CrowdLayer {},mut paths)?
+    assert resumed.report.tick==2 && box_page_stats(p).tick==2
+}
+
+test "crowd moving walls keep stable order and let a covered stop accept arrivals only once clear" {
+    let c=shift_walker(2.5)?
+    let a=CrowdBarrier { id:2,bounds:CrowdWall { left:2.9,right:3.1,back: -0.1,front:0.1 } }
+    let b=CrowdBarrier { id:1,bounds:CrowdWall { left: -1.0,right:0.0,back: -1.0,front:1.0 } }
+    assert (try crowd_step_around(mut c,false,[a,b,a])) is .Err
+    assert (try crowd_step_around(mut c,false,[CrowdBarrier {}])) is .Err
+    assert (try crowd_step_around(mut c,false,[a;13])) is .Err
+    assert crowd_report(c).tick==0
+    let r=crowd_step_around(mut c,false,[a,b])?
+    assert r.blocked_agent==0 && r.diverted==1 && r.ids[0]==77 && r.report.unreachable==1
+    assert crowd_agent(c,0) is .Some(w) && w.arrivals==0
+    let d=shift_walker(2.5)?
+    let _=crowd_step_around(mut d,false,[b,a])?
+    let left=[0u8;80]
+    let right=[0u8;80]
+    assert crowd_save(c,mut left)?==crowd_save(d,mut right)? && left==right
+    crowd_load(mut d,left)?
+    let _=crowd_step_around(mut c,false,[])?
+    let _=crowd_step(mut d,false)?
+    assert crowd_save(c,mut left)?==crowd_save(d,mut right)? && left==right
+    assert crowd_agent(c,0) is .Some(done) && done.arrivals==1
+    let near=CrowdBarrier { id:8,bounds:CrowdWall { left:2.1,right:2.6,back: -0.1,front:0.1 } }
+    let first=near
+    first.id=5
+    assert crowd_step_around(mut c,false,[near,first])?.blocker==5
+    assert crowd_report(c).tick==2
+}
+
+test "crowd moving wall budget includes an open gate and closing still waits for its occupant" {
+    let gate=CrowdWall { left: -0.5,right:0.5,back: -1.0,front:1.0 }
+    let a=CrowdSpawn { id:31,position:crowd_point(0.0,0.0),goal:0,next:0 }
+    let c=crowd_start(CrowdSpace { half_x:6.0,half_z:4.0,gate:true },[gate],[crowd_point(3.0,0.0)],[a])?
+    let moving=[CrowdBarrier {};12]
+    for i in 0u64..12 {
+        let x=i.to_f32()*0.7-4.0
+        moving[i]=CrowdBarrier { id:i.to_u32()+1,bounds:CrowdWall { left:x,right:x+0.2,back:2.0,front:2.3 } }
+    }
+    assert (try crowd_step_around(mut c,true,moving)) is .Err
+    let start=crowd_step_around(mut c,false,moving[0..11])?
+    assert start.count==11 && start.report.closing && start.report.open
+    for _ in 0u64..180 { let _=crowd_step_around(mut c,false,moving[0..1])? }
+    assert !crowd_report(c).open && !crowd_report(c).closing
+    assert crowd_agent(c,0) is .Some(done) && done.arrivals==1
+}

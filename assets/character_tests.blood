@@ -1,0 +1,210 @@
+namespace assets
+
+// A one-metre-wide, two-metre-tall banner on two joints. The upper joint, one
+// metre up, carries the top edge. Three clips use the three interpolations.
+priv const BANNER: str = """
+{
+    "asset":{"version":"2.0"},
+    "scenes":[{"nodes":[0,2]}],
+    "nodes":[{"children":[1]},{"translation":[0,1,0]},{"mesh":0,"skin":0}],
+    "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2},"indices":3,"material":0}]}],
+    "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0.5,0.25,1]}}],
+    "skins":[{"joints":[0,1],"inverseBindMatrices":4}],
+    "animations":[
+        {"name":"Idle","samplers":[{"input":5,"output":6}],"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]},
+        {"name":"Cheer","samplers":[{"input":5,"output":6,"interpolation":"STEP"}],"channels":[{"sampler":0,"target":{"node":1,"path":"translation"}}]},
+        {"name":"Wobble","samplers":[{"input":5,"output":7,"interpolation":"CUBICSPLINE"}],"channels":[{"sampler":0,"target":{"node":1,"path":"rotation"}}]}
+    ],
+    "accessors":[
+        {"bufferView":0,"componentType":5126,"count":4,"type":"VEC3"},
+        {"bufferView":1,"componentType":5121,"count":4,"type":"VEC4"},
+        {"bufferView":2,"componentType":5121,"normalized":true,"count":4,"type":"VEC4"},
+        {"bufferView":3,"componentType":5123,"count":6,"type":"SCALAR"},
+        {"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"},
+        {"bufferView":5,"componentType":5126,"count":3,"type":"SCALAR"},
+        {"bufferView":6,"componentType":5126,"count":3,"type":"VEC3"},
+        {"bufferView":7,"componentType":5126,"count":9,"type":"VEC4"}
+    ],
+    "buffers":[{"byteLength":416}],
+    "bufferViews":[
+        {"buffer":0,"byteLength":48},
+        {"buffer":0,"byteOffset":48,"byteLength":16},
+        {"buffer":0,"byteOffset":64,"byteLength":16},
+        {"buffer":0,"byteOffset":80,"byteLength":12},
+        {"buffer":0,"byteOffset":96,"byteLength":128},
+        {"buffer":0,"byteOffset":224,"byteLength":12},
+        {"buffer":0,"byteOffset":236,"byteLength":36},
+        {"buffer":0,"byteOffset":272,"byteLength":144}
+    ]
+}
+"""
+
+priv fn banner(json: str) -> Vec<u8> {
+    let size=(json.len()+3)/4*4
+    let b=std.bytes.Bytes.new()
+    b.push_str("glTF")
+    b.push_u32_le(2)
+    b.push_u32_le((28+size+416).to_u32())
+    b.push_u32_le(size.to_u32())
+    b.push_str("JSON")
+    b.push_str(json)
+    while b.len()%4!=0 { b.push_byte(32) }
+    b.push_u32_le(416)
+    b.push_u32_le(0x004e4942)
+    for f in [-0.5f32,0.0,0.0, 0.5,0.0,0.0, -0.5,2.0,0.0, 0.5,2.0,0.0] { b.push_u32_le(f.to_bits()) }
+    b.push_bytes([0,0,0,0, 0,0,0,0, 1,0,0,0, 1,0,0,0])
+    b.push_bytes([255,0,0,0, 255,0,0,0, 255,0,0,0, 255,0,0,0])
+    for i in [0u16,1,2, 1,3,2, 0,0] { b.push_u16_le(i) }
+    for f in [1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0,
+              1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,-1.0,0.0,1.0] { b.push_u32_le(f.to_bits()) }
+    for f in [0.0f32,0.5,1.0, 0.0,1.0,0.0, 0.0,1.0,0.8, 0.0,1.0,0.0] { b.push_u32_le(f.to_bits()) }
+    // In-tangent, value, out-tangent. Zero tangents ease between the keys.
+    let h=0.70710677f32
+    for turn in [[0.0f32,0.0,0.0,1.0],[0.0f32,0.0,h,h],[0.0f32,0.0,0.0,1.0]] {
+        for _ in 0u64..4 { b.push_u32_le(0) }
+        for f in turn { b.push_u32_le(f.to_bits()) }
+        for _ in 0u64..4 { b.push_u32_le(0) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn character(json: str) -> Model fails { Unfit } {
+    let result=read_glb(banner(json).view_of())
+    result.model ?? fail Unfit { why:result.reason }
+}
+
+// Where the renderers put vertex i, a fraction u through a motion.
+priv fn posed(skin: Skin, state: u64, u: f64, i: u64) -> [f64;3] {
+    let m=skin.motions[state].clone()
+    let at=u*m.steps.to_f64()
+    let f=std.num.min(at.floor().to_u64(),m.steps-1)
+    let mix=at-f.to_f64()
+    let out=[0.0f64;3]
+    for k in 0u64..4 {
+        let w=std.bytes.load_u16_le(skin.binding.view_of(),i*20+4+k*2).to_f64()/65535.0
+        let a=((m.first+f)*skin.joints+skin.binding[i*20+k].to_u64())*12
+        let b=a+skin.joints*12
+        for r in 0u64..3 {
+            for c in 0u64..4 {
+                let e=skin.frames[a+r*4+c].to_f64()*(1.0-mix)+skin.frames[b+r*4+c].to_f64()*mix
+                out[r]+=w*e*(if c==3 { 1.0 } else { skin.bind[i*8+c].to_f64() })
+            }
+        }
+    }
+    out
+}
+
+priv fn near(a: f64, b: f64) -> bool { (a-b).abs()<0.0001 }
+
+test "a skinned GLB samples linear, step and cubic clips in the normalized frame" {
+    let model=character(BANNER)?
+    let skin=model.skin
+    assert skin.joints==2 && skin.clips.len()==3 && skin.shown==8 && skin.parts.len()==1
+    assert model.vertices.len()==32 && model.indices.len()==6
+    // Standing pose: base at zero, one unit tall, centred, facing +Z.
+    assert near(model.vertices[0].to_f64(),-0.25) && model.vertices[1]==0.0 && near(model.vertices[17].to_f64(),1.0) && model.vertices[5]==1.0
+    // The base colour moved into the vertices as linear unorm16.
+    assert std.bytes.load_u16_le(skin.binding.view_of(),12)==65535 && std.bytes.load_u16_le(skin.binding.view_of(),14)==32768
+    let p=posed(skin,0,0.25,2)
+    assert near(p[2],0.2) && near(p[1],1.0) && near(p[0],-0.25)
+    assert near(posed(skin,0,0.5,2)[2],0.4) && near(posed(skin,0,0.5,0)[2],0.0)
+    // Cheer steps: nothing moves until the key at half time.
+    assert near(posed(skin,4,0.45,2)[2],0.0) && near(posed(skin,4,0.75,2)[2],0.4)
+    // Map the spline to attack by hand. At a quarter the ease is one half and
+    // the blended rotation is an eighth of a turn about Z, one metre up.
+    let turned=character(BANNER.replace("\"version\":\"2.0\"","\"version\":\"2.0\",\"extras\":{\"parallax\":{\"clips\":{\"attack\":\"Wobble\"}}}"))?
+    assert turned.skin.motions[5].source=="Wobble" && turned.skin.motions[5].mode==ONCE
+    let q=posed(turned.skin,5,0.25,3)
+    assert near(q[0],(0.5*0.70710678-0.70710678)*0.5) && near(q[1],(1.0+0.5*0.70710678+0.70710678)*0.5)
+    let r=posed(turned.skin,5,0.5,3)
+    assert near(r[0],-0.5) && near(r[1],0.75)
+}
+
+test "every state has a motion, and missing clips get one that keeps the feet down" {
+    let skin=character(BANNER)?.skin
+    assert skin.motions.len()==TAKES
+    for i in 0u64..TAKES {
+        let m=skin.motions[i].clone()
+        assert m.steps>0 && m.ticks>0 && (m.first+m.steps+1)*skin.joints*12<=skin.frames.len()
+        assert m.source.is_empty()==!(i==0 || i==4)
+        assert m.mode!=STRIDE || m.stride>0.0
+    }
+    for f in skin.frames { assert f.is_finite() }
+    // A waddle lifts but never sinks, and a fallen character lies on the floor.
+    for t in 0u64..=20 { for v in 0u64..4 { assert posed(skin,1,t.to_f64()/20.0,v)[1]> -0.05 } }
+    let low=1.0
+    let high=0.0
+    for v in 0u64..4 { let y=posed(skin,7,1.0,v)[1]; low=std.num.min(low,y); high=std.num.max(high,y) }
+    assert low> -0.03 && low<0.05 && high<0.6
+}
+
+priv fn own(extras: str) -> str { BANNER.replace("\"version\":\"2.0\"","\"version\":\"2.0\",\"extras\":{\"parallax\":$extras}") }
+
+test "stored overrides pick clips, disable them, set the stride and turn the model" {
+    let skin=character(own("{\"clips\":{\"move\":\"Wobble\",\"cheer\":null},\"stride\":3}"))?.skin
+    assert skin.motions[1].source=="Wobble" && skin.motions[1].mode==STRIDE && skin.motions[1].stride==1.5
+    assert skin.motions[4].source.is_empty()
+    let back=character(own("{\"yaw\":180}"))?
+    assert back.vertices[0]>0.24 && back.vertices[5]< -0.99
+    for (extras,needle) in [("{\"clips\":{\"fly\":\"Idle\"}}","unknown state 'fly'"),("{\"clips\":{\"idle\":\"Idel\"}}","no clip named 'Idel'"),("{\"stride\":-1}","out of range"),("{\"run_stride\":-1}","out of range"),("{\"yaw\":999}","out of range")] {
+        assert read_glb(banner(own(extras)).view_of()).reason.contains(needle)
+    }
+}
+
+test "refusals name the cause" {
+    for (from,to,needle) in [
+        ("\"asset\"","\"extensionsRequired\":[\"KHR_draco_mesh_compression\"],\"asset\"","KHR_draco_mesh_compression"),
+        ("\"indices\":3","\"targets\":[{\"POSITION\":0}],\"indices\":3","Morph targets"),
+        ("\"indices\":3","\"mode\":1,\"indices\":3","triangle"),
+        ("\"WEIGHTS_0\":2","\"COLOR_1\":2","without weights"),
+        ("\"JOINTS_0\":1,\"WEIGHTS_0\":2","\"COLOR_1\":2","no JOINTS_0"),
+        ("\"joints\":[0,1]","\"joints\":[0,9]","outside the scene"),
+        ("\"joints\":[0,1]","\"joints\":[0]","invalid joint"),
+        ("\"children\":[1]","\"children\":[0]","node tree"),
+        ("\"path\":\"rotation\"","\"path\":\"scale\"","wrong type"),
+        ("\"interpolation\":\"STEP\"","\"interpolation\":\"BEZIER\"","unknown interpolation"),
+        ("\"bufferView\":6,\"componentType\":5126,\"count\":3","\"bufferView\":6,\"componentType\":5126,\"count\":2","mismatched keys"),
+        ("{\"translation\":[0,1,0]}","{\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1]}","has a matrix"),
+        ("\"count\":6,","\"count\":7,","outside its buffer view"),
+        ("\"type\":\"MAT4\"}","\"type\":\"MAT4\",\"sparse\":{}}","Sparse")
+    ] {
+        let json=BANNER.replace("{\"name\":\"Wobble\"","{\"name\":\"Attack\"").replace(from,to)
+        let result=read_glb(banner(json).view_of())
+        assert result.model is .None
+        assert result.reason.contains(needle)
+    }
+}
+
+test "node animation without a skin moves whole parts" {
+    // The banner itself hangs on the animated node.
+    let json=BANNER.replace("{\"translation\":[0,1,0]},{\"mesh\":0,\"skin\":0}","{\"translation\":[0,1,0],\"mesh\":0},{}")
+        .replace("\"JOINTS_0\":1,\"WEIGHTS_0\":2","\"COLOR_1\":2").replace("\"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":4}],","")
+    let skin=character(json)?.skin
+    assert skin.joints==1 && near(posed(skin,0,0.5,0)[2],0.4) && near(posed(skin,0,0.5,3)[2],0.4)
+}
+
+test "a truncated or damaged character never traps" {
+    let raw=banner(BANNER)
+    for n in 0u64..raw.len()/7 { assert read_glb(raw[0..n*7]).model is .None }
+    // Flip every byte of the binary chunk and one in five of the JSON.
+    for i in 0u64..raw.len() {
+        if i<raw.len()-416 && i%5!=0 { continue }
+        let bad=raw.clone()
+        bad[i]=bad[i]^255u8
+        let result=read_glb(bad.view_of())
+        if result.model is .Some(m) { for f in m.skin.frames { assert f.is_finite() } } else { assert !result.reason.is_empty() }
+    }
+}
+
+test "the older sampled fox keeps its CPU poses on the GPU path" {
+    let raw=pose_fixture()
+    let rest=[0.0f32,0.0,0.0,0.0,1.0,0.0,0.25,0.75]
+    let pose=read_pose(raw.view_of(),rest) ?? { assert false; return }
+    let skin=pose_skin(pose,3)
+    assert skin.joints==2 && skin.shown==5 && skin.motions.len()==TAKES
+    for clip in 0u64..5 { for tick in [0u64,17,60,119] {
+        assert sample_pose(mut pose,clip,tick)
+        let p=posed(skin,clip,tick.to_f64()/120.0,0)
+        for k in 0u64..3 { assert near(p[k],pose.vertices[k].to_f64()) }
+    } }
+}

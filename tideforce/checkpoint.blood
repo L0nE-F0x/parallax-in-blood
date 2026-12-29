@@ -1,0 +1,49 @@
+namespace tideforce
+
+// PXTIDE01 wraps the unmodified chain and basin readers, retaining the
+// exact clock, all gate bits, joint loads, ruptures and body velocities.
+// Selection, drag, current control and release remain per-tick inputs.
+pub const MAX_SAVE:u64 = 150796
+priv const MAGIC:[u8;8] = b"PXTIDE01"
+
+pub fn save(chain:engine.ChainWorld,water:play.Basin) -> Vec<u8> fails { engine.BodyError } {
+    let stats=play.basin_stats(water)
+    if stats.nx==0 || stats.tick!=engine.chain_stats(chain).tick {
+        fail engine.BodyError { why:"Save a valid field and chain from the same tick." }
+    }
+    let body=[0u8;3212]
+    let n=engine.chain_save(chain,mut body)?
+    let field=play.basin_save(water)
+    let bytes=std.bytes.Bytes.with_capacity(52+n+field.len())
+    bytes.push_bytes(MAGIC)
+    bytes.push_u32_le(stats.tick)
+    bytes.push_u32_le(n.to_u32())
+    bytes.push_u32_le(field.len().to_u32())
+    bytes.push_bytes(body[0..n])
+    bytes.push_bytes(field)
+    let digest=std.crypto.sha256(bytes)
+    bytes.push_bytes(digest)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+pub fn restore(mut chain:engine.ChainWorld,mut water:play.Basin,boxes:[engine.BoxBody],
+               joints:[engine.ChainJoint],bytes:[u8]) fails { engine.BodyError } {
+    let total=bytes.len()
+    if total<632 || total>MAX_SAVE || bytes[0..8]!=MAGIC {
+        fail engine.BodyError { why:"Use a complete PXTIDE01 checkpoint." }
+    }
+    let tick=std.bytes.load_u32_le(bytes,8)
+    let n=std.bytes.load_u32_le(bytes,12).to_u64()
+    let m=std.bytes.load_u32_le(bytes,16).to_u64()
+    if n>engine.MAX_CHAIN_SAVE || m>play.BASIN_SAVE_LIMIT || n+m+52!=total ||
+       std.crypto.sha256(bytes[0..total-32])!=bytes[total-32..total] {
+        fail engine.BodyError { why:"Mismatched lengths or digest in tide checkpoint." }
+    }
+    let rig=engine.chain_restore(boxes,joints,bytes[20..20+n])?
+    let field=play.basin_load(bytes[20+n..total-32]) ?? { fail engine.BodyError { why:"Invalid nested basin checkpoint." } }
+    if engine.chain_stats(rig).tick!=tick || play.basin_stats(field).tick!=tick {
+        fail engine.BodyError { why:"The field and chain must match the saved tick." }
+    }
+    chain=move rig
+    water=move field
+}

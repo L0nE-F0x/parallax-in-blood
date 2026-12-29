@@ -1,0 +1,335 @@
+namespace play
+
+// Things that are solid, doors and emitters that move, and a full table.
+
+/// Walk straight at object 1 for a while and collect all events.
+priv fn walk_into(mut s:State,ticks:i32) -> Vec<Event> {
+    let out:Vec<Event> = []
+    for _ in 0i32..ticks {
+        let dx=s.objects[1].x-s.objects[0].x
+        let dz=s.objects[1].z-s.objects[0].z
+        let d=larger(0.01,distance(dx,dz))
+        for e in hold(mut s,1,(dx/d*100.0).to_i32(),(dz/d*100.0).to_i32(),0) { out.push(e) }
+    }
+    out
+}
+
+test "solid things are touched from every side" {
+    for spot in [[0i32,5],[4,3],[5,0],[3,-4],[-1,-5],[-5,1]] {
+        for case in [(HAZARD,E_HIT),(ENEMY,E_HIT),(PICKUP,E_COLLECT),(KEY,E_KEY),(POWER,E_POWER),(SWITCH,E_PRESS),(ALLY,E_POWER),(CHECKPOINT,E_CHECKPOINT)] {
+            for slot in [0i32,3] {
+                let d=world_of(0)
+                d.items[0].x=spot[0]
+                d.items[0].z=spot[1]
+                let id=add(mut d,case.0,0,0,slot,2)
+                put(mut d,id,11,SOLID)
+                let s=begin(d)
+                assert is_solid(s,1)
+                std.r#test.assert_eq("role ${case.0} slot $slot from ${spot[0]} ${spot[1]}",count_of(walk_into(mut s,200),case.1)>0,true)
+                // Solid still means solid.
+                assert s.role[1]!=HAZARD || way_out(block_of(s,1),s.objects[0].x,s.objects[0].z,s.reach[0]).2<0.02
+            }
+        }
+    }
+    let d=world_of(2)
+    let goal=add(mut d,GOAL,0,-4,0,1)
+    put(mut d,goal,11,SOLID)
+    let s=begin(d)
+    let _=walk_into(mut s,200)
+    assert s.status==WON
+}
+
+test "standing on a solid touches it, and a stomp works on one" {
+    for case in [(HAZARD,E_HIT),(SWITCH,E_PRESS),(GOAL,E_WIN)] {
+        let d=world_of(if case.0==GOAL { 2 } else { 0 })
+        let plate=add(mut d,case.0,0,-3,2,1)
+        put(mut d,plate,12,10)
+        put(mut d,plate,11,SOLID)
+        let s=begin(d)
+        // Drop in from above: no side is ever touched.
+        s.objects[0].z= -3.0
+        s.objects[0].y=2.0
+        s.grounded=0
+        let events=hold(mut s,120,0,0,0)
+        assert count_of(events,case.1)>0
+        assert case.0==HAZARD || near_to(s.objects[0].y,0.1,0.001)
+    }
+    let d=world_of(4)
+    d.settings[8]=BY_STOMP
+    d.settings[6]=20
+    let foe=add(mut d,ENEMY,0,0,0,1)
+    put(mut d,foe,11,SOLID)
+    put(mut d,foe,10,2)
+    let s=begin(d)
+    s.objects[0].y=3.0
+    s.grounded=0
+    let events=hold(mut s,240,0,0,0)
+    assert count_of(events,E_SPARK)==1 && count_of(events,E_DEFEAT)==1 && count_of(events,E_HIT)==0 && s.status==WON
+}
+
+test "a crate pushed against a solid switch presses it at any speed" {
+    // The last push that does not fit is undone, so a crate may stop just short.
+    for speed in [15i32,40,55,75,90,130,200] {
+        let d=world_of(0)
+        d.settings[1]=speed
+        let plate=add(mut d,SWITCH,0,-5,0,1)
+        put(mut d,plate,11,SOLID)
+        let _=add(mut d,CRATE,0,-3,0,1)
+        let s=begin(d)
+        let events=hold(mut s,600,0,-100,0)
+        std.r#test.assert_eq("speed $speed",count_of(events,E_PRESS),1)
+        assert s.objects[0].z> -3.5 && s.objects[2].z> -4.07
+    }
+}
+
+test "wandering emitters keep firing and spawning while they walk" {
+    let d=world_of(0)
+    d.settings[14]=99
+    let ball=add(mut d,SHOT,9,9,3,1)
+    put(mut d,ball,11,TEMPLATE)
+    let coin=add(mut d,PICKUP,9,9,3,1)
+    put(mut d,coin,11,TEMPLATE)
+    let gun=add(mut d,TURRET,-6,6,0,1)
+    put(mut d,gun,2,WANDER)
+    put(mut d,gun,3,ball)
+    let maker=add(mut d,SPAWNER,6,6,0,1)
+    put(mut d,maker,2,WANDER)
+    put(mut d,maker,3,coin)
+    put(mut d,maker,8,20)
+    let s=begin(d)
+    let shots=0u64
+    let made=0u64
+    let far=[0.0f64,0.0]
+    for _ in 0i32..240 {
+        let events=hold(mut s,10,0,0,0)
+        shots+=count_of(events,E_SHOOT)
+        made+=count_of(events,E_SPAWN)
+        far[0]=larger(far[0],distance(s.objects[3].x+6.0,s.objects[3].z-6.0))
+        far[1]=larger(far[1],distance(s.objects[4].x-6.0,s.objects[4].z-6.0))
+    }
+    // One shot every 1.5 s, one coin every 2 s, at most 8 coins lying around.
+    assert shots>=12 && shots<=14 && made==8
+    assert far[0]>1.0 && far[0]<=2.9 && far[1]>1.0 && far[1]<=2.9
+}
+
+test "a door that moves is solid until it opens" {
+    for motion in [STILL,PATROL,ORBIT,WANDER,SPIN,BOB,SCROLL] {
+        let d=world_of(0)
+        let door=add(mut d,DOOR,9,9,0,2)
+        put(mut d,door,2,motion)
+        put(mut d,door,13,10)
+        let s=begin(d)
+        for _ in 0i32..100 {
+            let _=hold(mut s,9,0,0,0)
+            std.r#test.assert_eq("motion $motion closed",is_solid(s,1) && (s.objects[1].flags&HIDDEN)==0 && s.objects[1].y>0.9,true)
+        }
+        set_door(mut s,1,true)
+        let _=hold(mut s,60,0,0,0)
+        std.r#test.assert_eq("motion $motion open",!is_solid(s,1) && (s.objects[1].flags&HIDDEN)==1 && s.objects[1].y< -0.7,true)
+        set_door(mut s,1,false)
+        let _=hold(mut s,60,0,0,0)
+        assert is_solid(s,1) && s.objects[1].y>0.9
+    }
+}
+
+test "check counts the free places that shots and spawners need" {
+    let d=world_of(4)
+    d.settings[8]=BY_SHOT
+    let _=add(mut d,ENEMY,0,-5,1,2)
+    let ball=add(mut d,SHOT,9,9,3,1)
+    put(mut d,ball,11,TEMPLATE)
+    d.settings[9]=ball
+    // 12 m at 16 m/s with a shot every 0.25 s: four in the air. A turret adds
+    // two: 15 m at 8 m/s, every 1.5 s.
+    assert places_needed(d,facts_of(d))==4
+    let gun=add(mut d,TURRET,0,-9,1,2)
+    put(mut d,gun,3,ball)
+    assert places_needed(d,facts_of(d))==6
+    // However far a shot may fly, it ends at the edge, 57 m away at most.
+    put(mut d,ball,6,5000)
+    assert places_needed(d,facts_of(d))==9
+    put(mut d,ball,6,0)
+    // A rule may let the player shoot four times as often later on.
+    when(mut d,9,0,50,FIRST_SET+10,0,8,0)
+    assert places_needed(d,facts_of(d))==14
+    d.rules.clear()
+    while d.items.len()<122 { let _=add(mut d,SCENERY,9,-9,3,1) }
+    assert check(d).is_empty()
+    let _=add(mut d,SCENERY,9,-9,3,1)
+    let doubts=warnings(d,SHAPES)
+    assert check(d).is_empty() && doubts.len()==1 && doubts[0].code=="no_room"
+    assert doubts[0].message.contains("about 6 free places") && doubts[0].message.contains("leave 5 of 128")
+}
+
+test "one free place is enough to shoot and spawn, none is not" {
+    for size in [126u64,127,128] {
+        let d=world_of(4)
+        d.settings[8]=BY_SHOT
+        d.settings[12]=15
+        let foe=add(mut d,ENEMY,0,-5,1,2)
+        put(mut d,foe,10,2)
+        let ball=add(mut d,SHOT,9,9,3,1)
+        put(mut d,ball,11,TEMPLATE)
+        d.settings[9]=ball
+        while d.items.len()<size { let _=add(mut d,SCENERY,9,-9,3,1) }
+        let full=size==128
+        std.r#test.assert_eq("$size issues",check(d).len()==1,full)
+        std.r#test.assert_eq("$size warnings",warnings(d,SHAPES).len()==1,!full)
+        let s=begin(d)
+        let _=hold(mut s,400,0,0,ACTION)
+        std.r#test.assert_eq("$size won",s.status==WON,!full)
+    }
+    // A spawner alone needs one place. Full, one that is shown later has none either.
+    for size in [127u64,128] {
+        for flags in [0i32,INACTIVE] {
+            let d=world_of(1)
+            d.settings[17]=600
+            let _=add(mut d,PICKUP,0,-5,3,1)
+            let gem=add(mut d,PICKUP,9,9,3,1)
+            put(mut d,gem,11,TEMPLATE)
+            let maker=add(mut d,SPAWNER,0,-9,0,1)
+            put(mut d,maker,3,gem)
+            put(mut d,maker,11,flags)
+            when(mut d,1,0,0,3,maker,0,0)
+            while d.items.len()<size { let _=add(mut d,SCENERY,9,-9,3,1) }
+            let sure=check(d)
+            std.r#test.assert_eq("$size flags $flags",std.text.join([i.code.clone() for i in sure],","),if size==128 { "no_room" } else { "" })
+            let s=begin(d)
+            let events=hold(mut s,900,0,0,0)
+            // What a rule shows appears with the same event, under its own ID.
+            let copies=[e.id for e in events if e.code==E_SPAWN && e.id>=SPAWN_ID]
+            std.r#test.assert_eq("$size flags $flags spawns",!copies.is_empty(),size==127)
+        }
+    }
+}
+
+test "a moving wall takes the player along on both axes, also when it is fast" {
+    for angle in [0i32,90,180,270] {
+        for speed in [20i32,500] {
+            let d=world_of(0)
+            let dx=if angle==90 { 1 } else if angle==270 { -1 } else { 0 }
+            let dz=if angle==0 { 1 } else if angle==180 { -1 } else { 0 }
+            let wall=add(mut d,WALL,-3*dx,-3*dz,0,2)
+            put(mut d,wall,2,PATROL)
+            put(mut d,wall,5,speed)
+            put(mut d,wall,6,80)
+            put(mut d,wall,7,angle)
+            // Both far thinner than one tick at 50 m/s: 2 cm.
+            let thin=if dx!=0 { [50i32,20000] } else { [20000i32,50] }
+            let s=State {}
+            assert start(mut s,encode(d,[thin[0],thin[1],2500,2000]) ?? [],1)
+            let most=0.0f64
+            for _ in 0i32..500 {
+                let was=s.objects[0]
+                let _=hold(mut s,1,0,0,0)
+                // Always on the side it was on, never through.
+                let ahead=(s.objects[0].x-s.objects[1].x)*dx.to_f64()+(s.objects[0].z-s.objects[1].z)*dz.to_f64()
+                std.r#test.assert_eq("angle $angle speed $speed",ahead>0.2,true)
+                let along=s.objects[0].x*dx.to_f64()+s.objects[0].z*dz.to_f64()
+                if along>most { most=along }
+                // Pushed to the face and no further.
+                if s.objects[0].x!=was.x || s.objects[0].z!=was.z { assert ahead<s.reach[0]+smaller(s.half_x[1],s.half_z[1])+0.02 }
+            }
+            std.r#test.assert_eq("angle $angle speed $speed pushed",most>4.9 && most<6.0,true)
+        }
+    }
+}
+
+test "a stomp needs the feet above the middle of the enemy" {
+    let d=world_of(0)
+    d.settings[8]=BY_STOMP
+    d.settings[6]=10
+    let foe=add(mut d,ENEMY,2,0,1,4)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,JUMP)
+    // They meet on the way down, with the feet far below 2 m.
+    let _=hold(mut s,34,45,0,0)
+    assert s.health==3 && s.vel_y<0.0
+    let events=hold(mut s,30,45,0,0)
+    assert first_id(events,E_HIT)==foe.to_i64() && count_of(events,E_DEFEAT)==0
+}
+
+test "a movement past the corner misses a round body and meets a box" {
+    let d=world_of(0)
+    let ball=add(mut d,ENEMY,0,-6,1,2)
+    let box=add(mut d,WALL,8,-6,0,2)
+    let s=begin(d)
+    assert is(s.live[1],ROUND) && !is(s.live[2],ROUND)
+    for (i,meets) in [(1u64,false),(2,true)] {
+        // Along the diagonal in front of the corner of the box around it.
+        let h=s.half_x[i]*0.92
+        let hits=sweep(s,i,s.objects[i].x+h*2.0,s.objects[i].z,-h*2.0,h*2.0,0.0)<=1.0
+        std.r#test.assert_eq("${s.objects[i].id}",hits,meets)
+        assert sweep(s,i,s.objects[i].x+h*2.0,s.objects[i].z,-h*4.0,0.0,0.0)<=1.0
+    }
+    assert ball==2 && box==3
+}
+
+test "on a line the player stops at the face of a solid, wherever it is" {
+    for at in [-9i32,-4,4,9] {
+        let d=world_of(0)
+        d.settings[0]=1
+        let _=add(mut d,WALL,at,0,0,2)
+        let s=begin(d)
+        let way=if at<0 { -1 } else { 1 }
+        let _=hold(mut s,400,100*way,0,0)
+        let gap=(at.to_f64()-s.objects[0].x)*way.to_f64()
+        std.r#test.assert_eq("wall at $at",(gap-s.half_x[1]-s.reach[0]).abs()<0.02 && s.objects[0].z==0.0,true)
+        // Away from it and back again.
+        let _=hold(mut s,30,-100*way,0,0)
+        assert (at.to_f64()-s.objects[0].x)*way.to_f64()>gap+0.5
+    }
+}
+
+test "a wandering spawner keeps choosing new places" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,15,15,3,1)
+    put(mut d,gem,11,TEMPLATE)
+    let maker=add(mut d,SPAWNER,0,-9,0,1)
+    put(mut d,maker,2,WANDER)
+    put(mut d,maker,3,gem)
+    put(mut d,maker,5,40)
+    put(mut d,maker,6,60)
+    let s=begin(d)
+    let aims:Set<i64> = []
+    for _ in 0i32..40 {
+        let _=hold(mut s,120,0,0,0)
+        aims.insert((s.aim_x[2]*1000.0).to_i64())
+        assert distance(s.objects[2].x-s.home_x[2],s.objects[2].z-s.home_z[2])<=6.0
+    }
+    assert aims.len()>=8
+}
+
+test "the way out of a solid is through its nearest side" {
+    let d=world_of(0)
+    let _=add(mut d,WALL,0,-6,0,4)
+    let s=begin(d)
+    for (dx,dz) in [(-1.5f64,0.2f64),(1.5,0.2),(0.2,-1.5),(0.2,1.5)] {
+        let (nx,nz,depth)=way_out(block_of(s,1),s.objects[1].x+dx,s.objects[1].z+dz,0.3)
+        assert nx*dx+nz*dz>1.4 && (depth-0.8).abs()<0.001
+    }
+}
+
+test "at top speed nothing small is jumped over, along both axes" {
+    for (x,z) in [(100i32,0i32),(-100,0),(0,100),(0,-100)] {
+        for shift in 0i32..6 {
+            let d=world_of(0)
+            d.settings[1]=500
+            d.settings[2]=100
+            d.settings[21]=0
+            d.settings[22]=0
+            put(mut d,1,4,1)
+            let gem=add(mut d,PICKUP,x/20,z/20,3,1)
+            put(mut d,gem,4,1)
+            let s=begin(d)
+            s.haste=1000
+            s.objects[0].x+=shift.to_f64()*0.1*x.to_f64()/100.0
+            s.objects[0].z+=shift.to_f64()*0.1*z.to_f64()/100.0
+            let was=s.objects[0]
+            let first=hold(mut s,1,x,z,0)
+            // The path of the tick, which contacts and shots are swept along.
+            assert s.step_x[0]==s.objects[0].x-was.x && s.step_z[0]==s.objects[0].z-was.z && first.is_empty()
+            std.r#test.assert_eq("$x $z $shift",first_id(hold(mut s,40,x,z,0),E_COLLECT),gem.to_i64())
+        }
+    }
+}

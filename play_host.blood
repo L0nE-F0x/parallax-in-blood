@@ -1,0 +1,1807 @@
+namespace parallax
+
+// The desktop player for a "game" project. The shared runtime owns every rule
+// and position. This file turns its State into models, light, effects, menus
+// and sound. Nothing here writes to State. All motion advances per tick, so
+// frame T of a recorded plan looks the same on every run.
+priv const MENU_NONE:i32 = 0
+priv const MENU_TITLE:i32 = 1
+priv const MENU_PAUSED:i32 = 2
+priv const MENU_WON:i32 = 3
+priv const MENU_LOST:i32 = 4
+priv const MENU_CARD:i32 = 5 // between two levels
+// Ticks before a card takes a button, so one pressed in the heat of the level does not end it.
+priv const CARD_HOLD:i32 = 40
+// Ticks between the last move and the win or lose screen.
+priv const END_WAIT:i32 = 84
+priv const END_TICKS:i32 = 150
+priv const BLEND:f64 = 0.011
+// As long as the web player shows a message.
+priv const SAY_TICKS:i32 = 420
+
+// Codes sent by graphics/play_screen.h.
+priv const KEY_ACCEPT:i32 = 900
+priv const KEY_BACK:i32 = 901
+priv const KEY_RESTART:i32 = 902
+priv const KEY_MUTE:i32 = 903
+priv const KEY_UP:i32 = 904
+priv const KEY_DOWN:i32 = 905
+priv const KEY_PAUSE:i32 = 906
+priv const KEY_CHOOSE:i32 = 910
+priv const KEY_HOVER:i32 = 920
+
+// One object as drawn. `part` and `place` are rows of the document, found by
+// the source ID, so a spawned copy looks like its template.
+// Copied on purpose: two fixed tables of 128 rows swap once per tick.
+@derive(Copy)
+priv struct Seen {
+    id:u32 = 0
+    source:u32 = 0
+    part:i32 = -1
+    place:i32 = -1
+    flags:u32 = 1
+    x:f64 = 0.0
+    y:f64 = 0.0
+    z:f64 = 0.0
+    yaw:f64 = 0.0
+    scale:f64 = 1.0
+    clip:i32 = 0
+    since:i32 = 0
+    speed:i32 = 0
+}
+
+priv struct Spark {
+    x:f64
+    y:f64
+    z:f64
+    vx:f64 = 0.0
+    vy:f64 = 0.0
+    vz:f64 = 0.0
+    pull:f64 = 0.0
+    drag:f64 = 0.0
+    from:f64
+    to:f64
+    angle:f64 = 0.0
+    turn:f64 = 0.0
+    stretch:f64 = 1.0
+    ink:[f64;3]
+    strength:f64 = 1.0
+    kind:i32 = 0
+    age:i32 = 0
+    life:i32
+}
+
+/// A sound file that a rule started once, or ended.
+pub struct Heard { ends:bool, id:i32, pan:f32, near:f32 }
+
+pub struct PlayHost {
+    doc:play.Doc = play.Doc {}
+    payload:Vec<u8> = []
+    points:bool = false         // anything in the whole game gives points, or winning needs them
+    state:play.State = play.State {}
+    // A project with own code: play_code.blood puts the next State here.
+    own:bool = false
+    given:Vec<play.State> = []
+    run:u64 = 0                 // digest of the whole run, also what its code remembers
+    seed:u32 = 1
+    clock:engine.Clock = engine.Clock {}
+    menu:i32 = 0
+    studio:bool = false
+    choice:i32 = 0
+    age:i32 = 0
+    over:i32 = 0
+    saved:bool = false
+    // The run in the save file: how far it got, whether it had reached a
+    // checkpoint, and whether it is an older run than the one being played.
+    disk:u64 = 0
+    marked:bool = false
+    kept:bool = false
+    // A file that could be neither used nor moved. Nothing may replace it.
+    hold:bool = false
+    news:str = ""
+    muted:bool = false
+    // One optional cone light for this player session. Never part of saves.
+    shadow_lamp:i32 = 0
+    spot_problem:str = ""
+    spot_size:i32 = 0
+    spot_active:bool = false
+    weather_transition:[i32;7] = [0i32;7]
+    weather_phase:i32 = 0
+    weather_rain:i32 = 0
+    weather_share:i32 = 0
+    // The large world around the level, see play_world.blood: the folder, what is
+    // solid in it, and the folder that this belongs to.
+    world:str = ""
+    land:play.Land = play.Land {}
+    land_at:str = ""
+    waiting:bool = false        // the last tick needs a square that is not here yet
+    // A game with levels, see play_levels.blood. Empty for one scene.
+    levels:Vec<PlayLevel> = []
+    file:Vec<u8> = []           // all levels, while `payload` is the one being played
+    at:play.Place = play.Place {}
+    back:Vec<u8> = []           // where Continue goes after a loss: a save of this run
+    back_tick:u32 = 0           // its tick, 0 at the start of a level
+    back_left:i32 = -1          // tenths of a second left there, -1 without a time limit
+    begun:bool = false          // `back` is the start of the next level and not on disk yet
+    first:u32 = 1               // where a new run begins
+    records:Records = Records {}
+    fresh:i32 = 0               // which of them the last run has set
+    disk_level:u32 = 0          // the level of the run in the save file
+    ask:bool = false            // New game waits for a second press
+    shown:u32 = 0               // the level whose scene the journey has
+    priv name:str = ""
+    priv before:[Seen;128] = [Seen {};128]
+    priv now:[Seen;128] = [Seen {};128]
+    priv was:u64 = 0
+    priv count:u64 = 0
+    priv order:Vec<i32> = []
+    priv sent:Vec<i32> = []
+    priv gate:u32 = 0
+    priv focus:[f64;3] = [0.0;3]
+    priv focus_was:[f64;3] = [0.0;3]
+    priv gaze:play.Gaze = play.Gaze {}   // where a camera looks that the player turns
+    priv room:f64 = 1.0                  // the part of its distance that walls leave it
+    priv blend:f64 = 1.0
+    priv blend_was:f64 = 1.0
+    priv portrait:play.Portrait = play.Portrait {}
+    priv sway:f64 = 0.0
+    priv shake:f64 = 0.0
+    priv sparks:Vec<Spark> = []
+    priv bursts:play.BurstTrack = play.BurstTrack {}
+    priv has_bursts:bool = false
+    priv wake:play.Wake = play.Wake {}
+    priv dice:u32 = 0x2f6e2b1
+    priv hurt:i32 = 0
+    priv say:i32 = 0
+    priv said:str = ""
+    priv intro:i32 = 0
+    priv health:u32 = 0
+    priv pending:u32 = 0
+    priv cues:Vec<(i32,f32,i32)> = []
+    priv told:Vec<Heard> = []         // sound files that rules started or ended
+    priv checkpointed:bool = false
+    priv looks:Looks = Looks {}
+    // The drawn hero turns to an attack and holds that look for a moment.
+    priv half:Vec<f64> = []
+    priv aim:Aim = Aim {}
+    priv aim_was:Aim = Aim {}
+    priv foes:Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct Aim {
+    to:f64 = 0.0
+    facing:f64 = 0.0
+    turn:f64 = 0.0
+    hold:f64 = 0.0
+    swing:f64 = 0.0
+}
+
+// The light of the level from play/look.blood, and the colours effects use.
+priv struct Looks {
+    rows:[f32;60] = [0.0f32;60]
+    ground:[f64;3] = [0.0;3]
+    accent:[f64;3] = [0.0;3]
+    sun:[f64;3] = [0.0,1.0,0.0]
+    lantern:f64 = 0.0
+}
+
+priv fn blend3(a:[f64;3],b:[f64;3],k:f64) -> [f64;3] {
+    [a[0]+(b[0]-a[0])*k,a[1]+(b[1]-a[1])*k,a[2]+(b[2]-a[2])*k]
+}
+
+priv fn scale3(a:[f64;3],k:f64) -> [f64;3] { [a[0]*k,a[1]*k,a[2]*k] }
+
+priv fn play_looks(s:[i32;48],light:Settings) -> Looks {
+    let rows=play.looks(s,light.exposure,light.sun,light.cover)
+    Looks { rows,ground:play.colour(s[32]),accent:play.colour(s[34]),lantern:if rows[15]>0.5 { 1.0 } else { 0.0 },
+        sun:[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()] }
+}
+
+// Only the light changes. No weather accumulator needs restoring or stepping
+// when paused, resuming a save, replaying an input plan or restarting.
+priv fn host_weather(mut h:PlayHost,light:Settings) {
+    if h.weather_transition[1]==0 || has_levels(h) || !h.world.is_empty() { return }
+    let frame=play.weather_at(h.doc.settings,light.exposure,light.sun,light.cover,h.weather_transition,h.state.tick)
+    h.weather_phase=frame[63].to_i32()
+    if h.weather_phase==0 { return }
+    h.weather_rain=frame[61].to_i32()
+    h.weather_share=frame[62].to_i32()
+    h.looks.lantern=frame[60].to_f64()
+    for i in 0u64..60 { h.looks.rows[i]=frame[i] }
+    for i in 0u64..3 { h.looks.sun[i]=frame[i+4].to_f64() }
+}
+
+// ---- Start and restart ---------------------------------------------------
+
+priv fn host_extents(e:Editor) -> Vec<i32> {
+    let out:Vec<i32> = []
+    for i in 0u64..e.slots.to_u64() {
+        out.push((e.half_x[i]*10000.0+0.5).to_i32())
+        out.push((e.half_z[i]*10000.0+0.5).to_i32())
+    }
+    out
+}
+
+/// Everything the checker knows, with the sizes of the loaded models.
+pub fn host_issues(j:Journey) -> Vec<play.Issue> {
+    let doc=game_doc(j.editor.scene)
+    let out=play.check(doc)
+    if out.is_empty() { play.check_placed(doc,host_extents(j.editor)) } else { out }
+}
+
+/// Why the scene cannot run, in the checker's own words. The ID is 0 when no
+/// single placement is to blame.
+pub fn host_problem(j:Journey) -> (i32,str) {
+    let issues=host_issues(j)
+    if issues.is_empty() { return (0,"The game could not start.") }
+    (issues[0].id,issues[0].message.clone())
+}
+
+/// Opens the game of a scene. In a large world with its folder and the hash of
+/// its index, else with an empty name and zeros.
+pub fn host_open_in(j:Journey,name:str,studio:bool,world:str,hash:[u8;32]) -> Option<PlayHost> {
+    let doc=game_doc(j.editor.scene)
+    let payload=play.encode_in(doc,host_extents(j.editor),hash) ?? return .None
+    let looks=play_looks(doc.settings,j.settings)
+    let half:Vec<f64> = []
+    for i in 0u64..j.editor.slots.to_u64() { half.push(std.num.max(j.editor.half_x[i],j.editor.half_z[i])) }
+    let h=PlayHost { doc:move doc,points:play.has_points(payload),payload:move payload,studio,name:name.clone(),world:world.clone(),looks,half:move half }
+    if !host_restart(mut h,1) { return .None }
+    .Some(move h)
+}
+
+/// Back to tick 0. The camera cuts and every effect ends.
+pub fn host_restart(mut h:PlayHost,seed:u32) -> bool {
+    if has_levels(h) { return host_new_run(mut h,seed) }
+    if h.own { h.state=h.given.pop() ?? return false }
+    else if !play.start(mut h.state,h.payload,seed) { return false }
+    h.seed=seed
+    host_settle(mut h)
+    h.intro=300
+    true
+}
+
+// After a restart or a loaded save nothing may slide in from an old place.
+priv fn host_settle(mut h:PlayHost) {
+    h.clock=engine.Clock {}
+    h.menu=MENU_NONE
+    h.choice=0
+    h.age=0
+    h.over=0
+    h.gate=0
+    h.count=0
+    h.was=0
+    h.now=[Seen {};128]
+    h.sparks=[]
+    h.has_bursts=false
+    for r in h.doc.rules { if r[3]==play.PARTICLE_BURST { h.has_bursts=true; break } }
+    play.burst_tick(mut h.bursts,h.state,true)
+    if water_surface(h) { play.water_tick(mut h.wake,h.state,true,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) }
+    h.cues=[]
+    h.told=[]
+    h.sent=[]
+    h.dice=0x2f6e2b1
+    h.shake=0.0
+    h.hurt=0
+    h.say=0
+    h.said=""
+    h.intro=0
+    h.pending=0
+    h.blend=1.0
+    h.blend_was=1.0
+    h.health=h.state.health
+    h.checkpointed=false
+    h.aim=Aim {}
+    h.aim_was=h.aim
+    h.foes=[]
+    host_read(mut h)
+    h.before=h.now
+    h.was=h.count
+    h.focus=focus_goal(h)
+    h.focus_was=h.focus
+    h.gaze=play.first_gaze(h.doc.settings,play.facing(h.state))
+    h.room=host_room(h,h.focus)
+}
+
+pub fn host_title(mut h:PlayHost) {
+    h.portrait=play.title_portrait(h.state,h.payload) ?? play.Portrait { yaw:h.doc.settings[29].to_f64()*std.f64.PI/180.0 }
+    h.sway=0.0
+    h.menu=MENU_TITLE
+    h.age=0
+    h.choice=0
+    h.intro=0
+    h.blend=0.0
+    h.blend_was=0.0
+}
+
+priv fn find_place(d:play.Doc,id:i32) -> i32 {
+    for i in 0u64..d.items.len() { if d.items[i].id==id { return i.to_i32() } }
+    -1
+}
+
+priv fn host_read(mut h:PlayHost) {
+    h.gate=play.gate_cue(h.state,h.gate)
+    h.before=h.now
+    h.was=h.count
+    h.count=std.num.min(h.state.count.to_u64(),128u64)
+    for i in 0u64..h.count {
+        let o=h.state.objects[i]
+        let old=h.before[i]
+        let next=Seen { id:o.id,source:o.source,flags:o.flags,x:o.x,y:o.y,z:o.z,yaw:o.yaw,scale:o.scale }
+        if i<h.was && old.id==o.id && old.source==o.source { next.part=old.part; next.place=old.place }
+        else {
+            let id=o.source.to_i32()
+            next.part=if h.doc.find(id) is .Some(k) { k.to_i32() } else { -1i32 }
+            next.place=find_place(h.doc,id)
+        }
+        next.clip=((o.flags/256)%16).to_i32()
+        if next.clip>7 { next.clip=0 }
+        if i<h.was && old.id==o.id && (old.flags&1)==0 {
+            if old.clip==next.clip { next.since=std.num.min(old.since+1,1000000i32) }
+            let dx=o.x-old.x
+            let dz=o.z-old.z
+            let far=(dx*dx+dz*dz).sqrt()
+            if far<2.0 { next.speed=(far*120000.0+0.5).to_i32() }
+        }
+        h.now[i]=next
+    }
+    h.order=[]
+    for i in 0u64..h.count {
+        if drawn(h,h.now[i]) { h.order.push(i.to_i32()) }
+    }
+}
+
+priv fn role_of(h:PlayHost,s:Seen) -> i32 {
+    if s.part<0 { play.SCENERY } else { h.doc.components[s.part.to_u64()][1] }
+}
+
+priv fn drawn(h:PlayHost,s:Seen) -> bool {
+    (s.flags&1)==0 && s.place>=0 && s.scale>0.0 && role_of(h,s)!=play.ZONE
+}
+
+priv fn player_row(h:PlayHost) -> u64 {
+    for i in 0u64..h.count { if role_of(h,h.now[i])==play.PLAYER { return i } }
+    0
+}
+
+// ---- Camera --------------------------------------------------------------
+
+priv fn focus_goal(h:PlayHost) -> [f64;3] {
+    let s=h.doc.settings
+    let cx=s[23].to_f64()
+    let cz=s[24].to_f64()
+    if s[26]==0 { return [cx,0.0,cz] }
+    let p=h.now[player_row(h)]
+    if s[26]==2 { [p.x,p.y,cz] } else { [p.x,p.y,p.z] }
+}
+
+// PLAY.md section 1, stepped once per tick.
+priv fn camera_tick(mut h:PlayHost) {
+    h.focus_was=h.focus
+    h.blend_was=h.blend
+    let goal=focus_goal(h)
+    let lag=h.doc.settings[31].to_f64()
+    let k=if lag<=0.0 { 1.0 } else { 1.0-(-100.0/(120.0*lag)).exp() }
+    if (goal[0]-h.focus[0]).abs()+(goal[2]-h.focus[2]).abs()>14.0 { h.focus=goal; h.focus_was=goal; return }
+    h.focus[0]+=(goal[0]-h.focus[0])*k
+    h.focus[2]+=(goal[2]-h.focus[2])*k
+    // A follow camera takes jumps slowly, or the whole level bounces.
+    h.focus[1]+=(goal[1]-h.focus[1])*(if h.doc.settings[26]==1 || play.turns(h.doc.settings[26]) { k*0.35 } else { k })
+    h.room=play.ease_room(h.room,host_room(h,h.focus))
+    if h.menu==MENU_TITLE {
+        h.blend=0.0
+        h.sway=(h.age.to_f64()*0.32/120.0).sin()
+    }
+    else { h.blend=std.num.min(1.0,h.blend+BLEND) }
+}
+
+priv fn hero_height(h:PlayHost) -> f64 {
+    let p=h.now[player_row(h)]
+    h.doc.items[p.place.to_u64()].height.to_f64()*p.scale
+}
+
+priv fn host_room(h:PlayHost,focus:[f64;3]) -> f64 {
+    if play.turns(h.doc.settings[26]) { play.camera_room(h.state,h.doc.settings,h.gaze,focus,hero_height(h),1.0) } else { 1.0 }
+}
+
+priv fn mix(a:f64,b:f64,k:f64) -> f64 { a+(b-a)*k }
+
+priv fn flight(h:PlayHost,alpha:f64) -> f64 {
+    let b=mix(h.blend_was,h.blend,alpha)
+    b*b*(3.0-2.0*b)
+}
+
+priv fn host_lens(h:PlayHost,b:f64,title:[f64;6]) -> f64 {
+    let fov=mix(title[5],h.doc.settings[30].to_f64(),b)
+    (fov*std.f64.PI/360.0).tan()
+}
+
+priv fn turn_to(angle:f64,target:f64,amount:f64) -> f64 {
+    let delta=target-angle
+    angle+std.f64.atan2(delta.sin(),delta.cos())*amount
+}
+
+// x, y, z, yaw, pitch, and the focus the camera looks at.
+priv fn host_camera(h:PlayHost,alpha:f64,title:[f64;6]) -> [f64;8] {
+    let s=h.doc.settings
+    let yaw=s[29].to_f64()*std.f64.PI/180.0
+    let away=s[28].to_f64()*0.1
+    let high=s[27].to_f64()*0.1
+    let fx=mix(h.focus_was[0],h.focus[0],alpha)
+    let fy=mix(h.focus_was[1],h.focus[1],alpha)
+    let fz=mix(h.focus_was[2],h.focus[2],alpha)
+    if play.turns(s[26]) {
+        let g=h.gaze
+        let room=std.num.min(h.room,host_room(h,[fx,fy,fz]))
+        if first_person(h) {
+            // Only the title stands off, by the size of the hero.
+            s[26]=play.THIRD_PERSON
+            s[27]=(hero_height(h)*20.0).to_i32()
+            s[28]=(hero_height(h)*36.0).to_i32()
+            room=1.0
+        }
+        let (rise,up,back,turn)=play.turned_camera(s,g,room,hero_height(h),1.0)
+        fy+=rise
+        high=up
+        away=back
+        yaw=turn
+    } else if s[26]!=0 {
+        // A camera that travels with the player looks at the chest, not at the feet.
+        fy+=0.3*hero_height(h)
+    }
+    let b=flight(h,alpha)
+    if b<1.0 {
+        // Fly around the player to reach the authored angle. Keep the same
+        // title pose on Start even though the menu clock returns to zero.
+        let p=between(h,player_row(h),alpha)
+        let tall=hero_height(h)
+        let side=title[1]*tall
+        fx=mix(p.x+title[0].cos()*side,fx,b)
+        fy=mix(p.y+title[4]*tall,fy,b)
+        fz=mix(p.z-title[0].sin()*side,fz,b)
+        yaw=turn_to(yaw,title[0],1.0-b)
+        away=mix(title[2]*tall,away,b)
+        high=mix((title[3]-title[4])*tall,high,b)
+    }
+    let pitch=std.f64.atan2(-high,std.num.max(0.01,away))
+    let ex=fx+yaw.sin()*away
+    let ez=fz+yaw.cos()*away
+    if h.shake>0.0 {
+        let t=h.state.tick.to_f64()+alpha
+        ex+=(t*0.93).sin()*0.10*h.shake
+        fy+=(t*1.27).sin()*0.08*h.shake
+    }
+    // Bring the turn into (-pi, pi], as the pilot does.
+    let turn=std.f64.atan2((-yaw).sin(),(-yaw).cos())
+    if first_person(h) {
+        // From the title into the eyes. The feet are the real ones, without a lag.
+        let p=between(h,player_row(h),alpha)
+        let eye=p.y+play.EYES*hero_height(h)
+        return [mix(ex,p.x,b),mix(fy+high,eye,b)+surface.GRID_Y,mix(ez,p.z,b),turn,mix(pitch,h.gaze.tilt,b),
+            mix(fx,p.x,b),mix(fy,eye,b),mix(fz,p.z,b)]
+    }
+    [ex,fy+high+surface.GRID_Y,ez,turn,pitch,fx,fy,fz]
+}
+
+priv fn first_person(h:PlayHost) -> bool { h.doc.settings[26]==play.FIRST_PERSON }
+
+/// Inside the head of the player nobody sees them.
+priv fn in_head(h:PlayHost) -> bool { first_person(h) && h.blend>0.5 }
+
+/// The row of the scene with the model that is held in view, if any.
+priv fn held_item(h:PlayHost) -> Option<u64> {
+    let id=h.doc.settings[44]
+    if id==0 || !first_person(h) { return .None }
+    for i in 0u64..h.doc.items.len() { if h.doc.items[i].id==id { return .Some(i) } }
+    .None
+}
+// Above every ID that the rules give.
+priv const HELD_ID:i32 = 2147483600
+
+// ---- Effects -------------------------------------------------------------
+
+priv fn roll(mut h:PlayHost) -> f64 {
+    let x=h.dice
+    x^=x<<13
+    x^=x>>17
+    x^=x<<5
+    h.dice=x
+    (x%1000000).to_f64()*0.000001
+}
+
+priv fn throw(mut h:PlayHost,move s:Spark) { if h.sparks.len()<150 { h.sparks.push(move s) } }
+
+priv fn burst(mut h:PlayHost,x:f64,y:f64,z:f64,n:i32,ink:[f64;3],speed:f64,up:f64,size:f64,life:i32,kind:i32) {
+    for i in 0i32..n {
+        let a=(i.to_f64()+roll(mut h))/n.to_f64()*2.0*std.f64.PI
+        let s=speed*(0.35+0.65*roll(mut h))
+        let vy=up*(0.35+0.8*roll(mut h))
+        let from=size*(0.7+0.6*roll(mut h))
+        let angle=roll(mut h)*6.28
+        let turn=(roll(mut h)-0.5)*0.14
+        let long=(life.to_f64()*(0.6+0.5*roll(mut h))).to_i32()+1
+        throw(mut h,Spark { x:x+a.cos()*0.1,y,z:z+a.sin()*0.1,vx:a.cos()*s,vy,vz:a.sin()*s,pull:if kind==5 { 0.0 } else { 7.5 },
+            drag:if kind==5 { 3.2 } else { 1.3 },from,to:if kind==5 { from*2.6 } else { from*0.2 },angle,turn,
+            stretch:if kind==1 { 0.6 } else { 1.0 },ink,strength:if kind==5 { 0.34 } else { 1.0 },kind,life:long })
+    }
+}
+
+priv fn ring(mut h:PlayHost,x:f64,y:f64,z:f64,size:f64,ink:[f64;3],life:i32) {
+    throw(mut h,Spark { x,y:y+0.05,z,from:size*0.22,to:size,ink,strength:0.9,kind:2,life })
+}
+
+priv fn flash(mut h:PlayHost,x:f64,y:f64,z:f64,size:f64,ink:[f64;3],life:i32) {
+    throw(mut h,Spark { x,y,z,from:size,to:size*0.4,ink,strength:1.0,kind:0,life })
+}
+
+priv fn row_by_id(h:PlayHost,id:u32) -> Option<u64> {
+    for i in 0u64..h.count { if h.now[i].id==id { return .Some(i) } }
+    .None
+}
+
+// Effect colours as in browser/play/view.js.
+priv const GOLD:[f64;3] = [1.6,1.15,0.35]
+priv fn glow_of(c:[f64;3]) -> [f64;3] { [c[0]*1.6+0.12,c[1]*1.6+0.12,c[2]*1.6+0.12] }
+
+// The colour an effect takes from the object that caused it.
+priv fn ink_of(h:PlayHost,id:u32) -> [f64;3] {
+    let accent=scale3(h.looks.accent,1.5)
+    let i=row_by_id(h,id) ?? return accent
+    let s=h.now[i]
+    if s.part<0 { return accent }
+    let c=h.doc.components[s.part.to_u64()]
+    if c[14]>=0 { return glow_of(play.colour(c[14])) }
+    if c[1]==play.POWER { return power_ink(c[9]) }
+    if c[1]==play.PICKUP || c[1]==play.KEY { return GOLD }
+    accent
+}
+
+// ---- Attacks --------------------------------------------------------------
+
+priv const DANGER:[f64;3] = [2.1,0.32,0.2]
+
+// The short way round between two directions.
+priv fn around(a:f64) -> f64 { std.f64.atan2(a.sin(),a.cos()) }
+priv fn toward(rate:f64) -> f64 { 1.0-(-rate/120.0).exp() }
+priv fn flat(x:f64,z:f64) -> f64 { (x*x+z*z).sqrt() }
+
+// Half the width of an object as it stands in the scene, in metres.
+priv fn half_of(h:PlayHost,s:Seen) -> f64 {
+    let item=h.doc.items[s.place.to_u64()]
+    if item.slot.to_u64()<h.half.len() { h.half[item.slot.to_u64()]*item.height.to_f64()*s.scale } else { 0.0 }
+}
+
+priv fn aim_tick(mut h:PlayHost) {
+    h.aim_was=h.aim
+    let a=h.aim
+    a.hold=std.num.max(0.0,a.hold-1.0/120.0)
+    a.swing=std.num.max(0.0,a.swing-4.5/120.0)
+    a.turn+=if a.hold>0.0 { (1.0-a.turn)*toward(30.0) } else { -a.turn*toward(8.0) }
+    a.facing+=around(a.to-a.facing)*toward(26.0)
+    h.aim=a
+}
+
+// The rules turn the player to the target for one tick, then walking takes
+// over. Hold that look, or attacks seem to leave sideways.
+priv fn aim_at(mut h:PlayHost,x:f64,z:f64) {
+    let s=host_now(h)
+    let p=h.now[player_row(h)]
+    let to=p.yaw
+    if s[8]==play.BY_MELEE {
+        let near=half_of(h,p)+1.4
+        for i in h.order {
+            let o=h.now[i.to_u64()]
+            let role=role_of(h,o)
+            if role!=play.ENEMY && role!=play.TURRET && role!=play.SPAWNER { continue }
+            if h.doc.components[o.part.to_u64()][10]<=0 { continue }
+            let far=flat(o.x-p.x,o.z-p.z)-half_of(h,o)
+            let way=std.f64.atan2(o.x-p.x,o.z-p.z)
+            if far<near && (p.speed<300 || (way-p.yaw).cos()>0.45) { near=far; to=way }
+        }
+    } else if flat(x-p.x,z-p.z)>0.05 { to=std.f64.atan2(x-p.x,z-p.z) }
+    if h.aim.turn<0.05 { h.aim.facing=p.yaw }
+    h.aim.to=to
+    h.aim.hold=0.35
+}
+
+// The shot that just left this place. `own`: only the player's kind.
+priv fn shot_near(h:PlayHost,x:f64,z:f64,own:bool) -> Option<u64> {
+    let near=1.5
+    let found:Option<u64> = .None
+    for i in h.order {
+        let o=h.now[i.to_u64()]
+        if role_of(h,o)!=play.SHOT || (own && o.source.to_i32()!=h.doc.settings[9]) { continue }
+        let far=flat(o.x-x,o.z-z)
+        if far<near { near=far; found=.Some(i.to_u64()) }
+    }
+    found
+}
+
+// Red for shots at the player, unless the author chose a colour.
+priv fn hostile(h:PlayHost,s:Seen) -> bool {
+    if role_of(h,s)!=play.SHOT || h.doc.components[s.part.to_u64()][14]>=0 { return false }
+    if s.source.to_i32()!=h.doc.settings[9] { return true }
+    for id in h.foes { if id==s.id { return true } }
+    false
+}
+
+priv fn shot_ink(h:PlayHost,s:Seen) -> [f64;3] {
+    if hostile(h,s) { DANGER } else if h.doc.components[s.part.to_u64()][14]>=0 { ink_of(h,s.id) } else { GOLD }
+}
+
+// A short arc in front of the player.
+priv fn swipe(mut h:PlayHost,ink:[f64;3]) {
+    let p=h.now[player_row(h)]
+    let reach=half_of(h,p)+0.95
+    let y=p.y+surface.GRID_Y+h.doc.items[p.place.to_u64()].height.to_f64()*p.scale*0.45
+    h.aim.swing=1.0
+    for k in 0i32..15i32 {
+        let u=k.to_f64()/14.0
+        let bulge=(u*std.f64.PI).sin()
+        let a=h.aim.to+1.15-u*2.3
+        let sin=a.sin()
+        let cos=a.cos()
+        let x=p.x+sin*reach
+        let z=p.z+cos*reach
+        throw(mut h,Spark { x,y:y+0.12*bulge,z,vx: -cos*3.2,vz:sin*3.2,from:0.2+0.3*bulge,to:0.04,ink,strength:0.9,life:(12.0+u*17.0).to_i32() })
+        if k%3==0 {
+            throw(mut h,Spark { x,y,z,vx:sin*1.5-cos*4.0,vy:1.2,vz:cos*1.5+sin*4.0,pull:4.0,drag:2.0,from:0.09,to:0.02,ink,kind:1,stretch:0.6,life:36 })
+        }
+    }
+}
+
+priv fn attack_seen(mut h:PlayHost,e:play.Event,x:f64,y:f64,z:f64,accent:[f64;3]) {
+    if e.id!=h.now[player_row(h)].id {
+        if shot_near(h,x,z,false) is .Some(i) { h.foes.push(h.now[i].id) }
+        flash(mut h,x,y+0.1,z,0.75,DANGER,12)
+        return
+    }
+    aim_at(mut h,x,z)
+    if play.setting(h.state,8)==play.BY_MELEE { swipe(mut h,accent); return }
+    let ink=if shot_near(h,x,z,true) is .Some(i) { shot_ink(h,h.now[i]) } else { accent }
+    flash(mut h,x,y+0.1,z,0.75,ink,12)
+}
+
+priv fn power_ink(value:i32) -> [f64;3] {
+    [[1.0f64,1.0,1.0],[1.6,0.35,0.5],[0.35,0.9,1.8],[1.7,1.3,0.25],[1.2,0.45,1.7],[1.8,0.7,0.2]][std.num.clamp(value,0i32,5i32).to_u64()]
+}
+
+// Left and right of the picture. A camera that turns also sees depth change sides.
+priv fn pan_of(h:PlayHost,x:f64,z:f64) -> f32 {
+    let s=h.doc.settings
+    let side=if play.turns(s[26]) {
+        let yaw=play.stick_yaw(s,h.gaze)
+        (x-h.focus[0])*yaw.cos()-(z-h.focus[2])*yaw.sin()
+    } else { (x-h.focus[0])*(s[29].to_f64()*std.f64.PI/180.0).cos() }
+    std.num.clamp(side*0.05,-0.7,0.7).to_f32()
+}
+
+// Left and right, and how loud at this distance from the player.
+priv fn from_here(h:PlayHost,x:f64,y:f64,z:f64) -> (f32,f32) {
+    let p=h.now[player_row(h)]
+    let (dx,dy,dz)=(x-p.x,y-p.y-surface.GRID_Y,z-p.z)
+    (pan_of(h,x,z),clip_near((dx*dx+dy*dy+dz*dz).sqrt()))
+}
+
+priv fn host_event(mut h:PlayHost,e:play.Event) {
+    let x=e.x
+    let y=e.y+surface.GRID_Y
+    let z=e.z
+    let ink=ink_of(h,e.id)
+    let accent=scale3(h.looks.accent,1.5)
+    let dust=blend3(scale3(h.looks.ground,2.2),[0.55,0.52,0.48],0.55)
+    let code=e.code.to_i32()
+    if e.code>=play.E_SOUND_AT && e.code<=play.E_SOUND_END {
+        let (pan,near)=if e.code==play.E_SOUND_AT { from_here(h,x,y,z) } else { (0.0f32,1.0f32) }
+        h.told.push(Heard { ends:e.code==play.E_SOUND_END,id:e.id.to_i32(),pan,near })
+        return
+    }
+    let pan=pan_of(h,x,z)
+    if code==1 { burst(mut h,x,y+0.15,z,6,dust,1.6,0.5,0.22,44,5); ring(mut h,x,y,z,1.1,accent,26) }
+    else if code==2 {
+        burst(mut h,x,y+0.45,z,11,ink,2.5,3.0,0.13,64,0)
+        ring(mut h,x,y,z,1.2,ink,40)
+        flash(mut h,x,y+0.5,z,1.1,ink,18)
+    } else if code==3 {
+        let mine=if row_by_id(h,e.id) is .Some(i) { role_of(h,h.now[i])==play.PLAYER } else { true }
+        if mine || h.state.health<h.health {
+            h.hurt=100
+            h.shake=1.0
+            burst(mut h,x,y+0.7,z,14,[1.7,0.22,0.18],3.4,2.6,0.12,56,1)
+        } else { burst(mut h,x,y+0.6,z,7,[1.5,1.4,1.2],3.0,2.2,0.09,36,0) }
+        flash(mut h,x,y+0.7,z,1.3,[1.6,0.7,0.4],14)
+    } else if code==4 {
+        burst(mut h,x,y+0.5,z,16,ink,3.8,3.8,0.15,84,1)
+        burst(mut h,x,y+0.4,z,6,[0.62,0.60,0.58],1.8,1.0,0.36,64,5)
+        flash(mut h,x,y+0.5,z,1.8,[1.6,1.1,0.6],20)
+        h.shake=std.num.max(h.shake,0.35)
+    } else if code==5 || code==11 { ring(mut h,x,y,z,1.7,ink,54); burst(mut h,x,y+0.3,z,8,ink,1.7,2.2,0.10,60,0) }
+    else if code==6 {
+        for k in 0i32..4i32 {
+            let paint=[accent,[1.7,1.1,0.2],[1.6,0.3,0.45],[0.35,0.85,1.7]][k.to_u64()]
+            burst(mut h,x,y+0.9,z,19,paint,3.4,8.4,0.13,220,1)
+        }
+        ring(mut h,x,y,z,3.4,accent,80)
+    } else if code==7 { burst(mut h,x,y+0.3,z,9,[0.42,0.40,0.42],1.5,0.9,0.44,100,5) }
+    else if code==8 { attack_seen(mut h,e,x,y,z,accent) }
+    else if code==9 { burst(mut h,x,y+0.08,z,5,dust,1.2,0.3,0.18,36,5) }
+    else if code==10 { burst(mut h,x,y+0.08,z,7,dust,1.9,0.3,0.20,40,5) }
+    else if code==12 {
+        h.checkpointed=true
+        ring(mut h,x,y,z,2.3,accent,70)
+        burst(mut h,x,y+0.3,z,14,accent,1.7,4.4,0.12,96,0)
+    } else if code==13 || code==14 {
+        burst(mut h,x,y+0.5,z,14,ink,2.4,3.6,0.14,80,0)
+        ring(mut h,x,y,z,1.7,ink,54)
+        flash(mut h,x,y+0.5,z,1.6,ink,24)
+    } else if code==15 { burst(mut h,x,y+0.4,z,7,[0.55,0.54,0.58],1.6,0.8,0.30,52,5) }
+    else if code==16 { burst(mut h,x,y+0.05,z,5,[1.6,1.2,0.6],2.4,1.6,0.07,28,0) }
+    else if code==17 {
+        h.said=h.doc.text(e.id.to_u64())
+        h.say=SAY_TICKS
+    } else if code==18 { if h.state.tick%12==0 { burst(mut h,x,y+0.08,z,2,dust,0.7,0.2,0.16,34,5) } }
+    else if code==19 { ring(mut h,x,y,z,1.9,accent,60); flash(mut h,x,y+0.7,z,2.0,accent,34) }
+    if code!=18 || h.state.tick%24==0 { h.cues.push((code,pan,h.state.streak.to_i32())) }
+}
+
+priv fn effects_tick(mut h:PlayHost) {
+    let k=0u64
+    while k<h.sparks.len() {
+        let s=h.sparks[k]
+        s.age+=1
+        if s.age>=s.life {
+            let last=h.sparks.len()-1
+            h.sparks[k]=h.sparks[last]
+            let _=h.sparks.pop() ?? break
+            continue
+        }
+        let keep=1.0-s.drag/120.0
+        s.vx*=keep
+        s.vz*=keep
+        s.vy=s.vy*keep-s.pull/120.0
+        s.x+=s.vx/120.0
+        s.y+=s.vy/120.0
+        s.z+=s.vz/120.0
+        s.angle+=s.turn
+        let floor=surface.GRID_Y+0.04
+        if s.pull>0.0 && s.y<floor && h.doc.settings[33]!=5 { s.y=floor; s.vy*= -0.35; s.vx*=0.6; s.vz*=0.6 }
+        h.sparks[k]=s
+        k+=1
+    }
+    h.shake=std.num.max(0.0,h.shake-0.024)
+    h.hurt=std.num.max(0i32,h.hurt-2)
+    h.say=std.num.max(0i32,h.say-1)
+    h.intro=std.num.max(0i32,h.intro-1)
+}
+
+// ---- One tick ------------------------------------------------------------
+
+/// Advance 1/120 s. A paused game only ages its menu. The rules stop at the
+/// end of a run while the last effects and the camera finish their motion.
+/// When h.waiting is true afterwards, nothing has changed: the tick needs a part
+/// of the world that is not loaded, and the same call comes again later.
+pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
+    let running=h.menu==MENU_NONE && h.state.status==play.PLAYING
+    let health=h.state.health
+    h.waiting=false
+    if running && h.own { h.state=h.given.pop() ?? return false }
+    else if running {
+        let done=if h.world.is_empty() { on(play.step(mut h.state,x,z,buttons)) }
+                 else if h.land_at!=h.world { play.WAIT }
+                 else { play.step_in(mut h.state,x,z,buttons,mut h.land) }
+        if done==0 { return false }
+        h.waiting=done==play.WAIT
+        if h.waiting { return true }
+    }
+    h.age=std.num.min(h.age+1,1000000i32)
+    if h.menu==MENU_PAUSED { return true }
+    if running {
+        h.health=health
+        let told=h.checkpointed
+        h.checkpointed=false
+        host_read(mut h)
+        if h.has_bursts { play.burst_tick(mut h.bursts,h.state,false) }
+        if water_surface(h) { play.water_tick(mut h.wake,h.state,false,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) }
+        aim_tick(mut h)
+        // Shots that are gone need no colour any more.
+        if h.state.tick%120==0 {
+            let left:Vec<u32> = []
+            for id in h.foes { if row_by_id(h,id) is .Some { left.push(id) } }
+            h.foes=move left
+        }
+        for i in 0u64..std.num.min(h.state.event_count.to_u64(),32u64) {
+            let e=h.state.events[i]
+            host_event(mut h,e)
+        }
+        if h.checkpointed && has_levels(h) && h.state.status==play.PLAYING { host_mark(mut h) }
+        if told { h.checkpointed=true }
+        let left=h.state.time_left
+        if h.doc.settings[17]>0 && h.doc.settings[18]==0 && left>0 && left<=1200 && left%120==0 { h.cues.push((21,0.0,0)) }
+    } else {
+        // Idle and cheering characters keep moving behind a menu.
+        for i in 0u64..h.count { h.now[i].since=std.num.min(h.now[i].since+1,1000000i32); h.now[i].speed=0 }
+        h.before=h.now
+        h.was=h.count
+        if h.menu==MENU_NONE {
+            h.over+=1
+            let goes_on=has_levels(h) && h.state.status==play.WON && !last_level(h)
+            if h.over==1 && goes_on { host_won(mut h) }
+            if h.over==END_WAIT {
+                h.menu=if goes_on { MENU_CARD } else if h.state.status==play.WON { MENU_WON } else { MENU_LOST }
+                h.age=0
+                h.choice=0
+            }
+        }
+    }
+    effects_tick(mut h)
+    camera_tick(mut h)
+    true
+}
+
+/// Turn a stick by the camera and round it. PLAY.md section 1.
+pub fn host_aim(settings:[i32;48],gaze:play.Gaze,right:f64,back:f64) -> (i32,i32) {
+    play.stick_axes(right,back,play.stick_yaw(settings,gaze))
+}
+
+priv fn has_jump(s:[i32;48]) -> bool { s[6]>0 }
+priv fn has_dash(s:[i32;48]) -> bool { s[3]>0 }
+priv fn has_act(s:[i32;48]) -> bool { s[8]==play.BY_SHOT || s[8]==play.BY_MELEE }
+
+/// The settings as they are now. A rule can give the player a jump, another
+/// attack or more hearts, and an earlier level can have done so.
+priv fn host_now(h:PlayHost) -> [i32;48] {
+    let s=h.doc.settings
+    for k in play.PLAYER_NUMBERS { s[k]=play.setting(h.state,k) }
+    s
+}
+
+/// Raw keys (1 Space, 2 Shift, 4 E) to the runtime's buttons.
+pub fn host_buttons(s:[i32;48],raw:i32) -> u32 {
+    let out=0u32
+    if (raw&1)!=0 { out|=if has_jump(s) { play.JUMP } else if has_dash(s) { play.DASH } else { play.ACTION } }
+    if (raw&2)!=0 && has_dash(s) { out|=play.DASH }
+    if (raw&4)!=0 { out|=play.ACTION }
+    out
+}
+
+// ---- Menus ---------------------------------------------------------------
+
+@derive(Copy)
+// In a game with levels Again is the start of this level, Back the last place
+// of this run or the next level, and Title the main menu.
+priv enum HostWish { Nothing, Restart, Resume, Continue, Begin, Leave, Mute, Again, Back, Title }
+
+priv fn host_choices(h:PlayHost) -> i32 {
+    if h.menu==MENU_TITLE { (if h.saved { 2i32 } else { 1i32 })+(if h.studio { 0i32 } else { 1i32 }) }
+    else if h.menu==MENU_PAUSED { 3 }
+    else if h.menu==MENU_NONE { 0 }
+    else if h.menu==MENU_CARD { 1 }
+    else if h.menu==MENU_LOST && h.back_tick>0 { 3 }
+    else { 2 }
+}
+
+priv fn host_pause(mut h:PlayHost) {
+    if h.menu!=MENU_NONE || h.state.status!=play.PLAYING { return }
+    h.menu=MENU_PAUSED
+    h.age=0
+    h.choice=0
+    h.pending=0
+}
+
+/// Resolve one key. The caller acts on the wish, since saves and the editor
+/// are not known here.
+priv fn host_key(mut h:PlayHost,key:i32) -> HostWish {
+    if key==KEY_MUTE { return .Mute }
+    if key==KEY_BACK {
+        if h.menu==MENU_NONE { host_pause(mut h); return .Nothing }
+        if h.menu==MENU_PAUSED { return .Resume }
+        if h.menu==MENU_CARD || (h.menu==MENU_LOST && has_levels(h)) { return .Title }
+        return .Leave
+    }
+    if key==KEY_PAUSE {
+        if h.menu==MENU_PAUSED { return .Resume }
+        host_pause(mut h)
+        return .Nothing
+    }
+    if key==KEY_RESTART {
+        if h.menu==MENU_TITLE { return .Nothing }
+        if !has_levels(h) || h.menu==MENU_WON { return .Restart }
+        // A won level is not played again by a slip.
+        return if h.state.status==play.WON { HostWish.Nothing } else { HostWish.Again }
+    }
+    let n=host_choices(h)
+    if n==0 { return .Nothing }
+    if key==KEY_UP || key==KEY_DOWN {
+        h.choice=(h.choice+(if key==KEY_UP { n-1 } else { 1i32 }))%n
+        h.ask=false
+        h.cues.push((20,0.0,0))
+        return .Nothing
+    }
+    if key>=KEY_HOVER && key<KEY_HOVER+n { h.choice=key-KEY_HOVER; return .Nothing }
+    if key>=KEY_CHOOSE && key<KEY_CHOOSE+n { h.choice=key-KEY_CHOOSE }
+    else if key!=KEY_ACCEPT { return .Nothing }
+    let pick=h.choice
+    if h.menu==MENU_CARD { return if h.age<CARD_HOLD { HostWish.Nothing } else { HostWish.Back } }
+    if h.menu==MENU_LOST && has_levels(h) {
+        // Continue is only there when it leads somewhere else than Restart level.
+        return if pick==n-1 { HostWish.Title } else if pick==n-2 { HostWish.Again } else { HostWish.Back }
+    }
+    if h.menu==MENU_TITLE {
+        if h.saved && pick==0 { return .Continue }
+        if pick==(if h.saved { 1i32 } else { 0i32 }) {
+            // Hours of play deserve one question.
+            if !has_levels(h) || !h.saved || h.disk_level<2 || h.ask { return .Begin }
+            h.ask=true
+            h.news="Your run is in level ${h.disk_level}. Choose once more to start over at level 1."
+            return .Nothing
+        }
+        return .Leave
+    }
+    if h.menu==MENU_PAUSED { return if pick==0 { HostWish.Resume } else if pick==2 { HostWish.Leave } else if has_levels(h) { HostWish.Again } else { HostWish.Restart } }
+    if pick==0 { HostWish.Restart } else { HostWish.Leave }
+}
+
+// ---- Drawing -------------------------------------------------------------
+
+// Between the last two ticks. Revealed, reused and teleported rows snap.
+priv fn between(h:PlayHost,i:u64,alpha:f64) -> Seen {
+    let b=h.now[i]
+    let a=h.before[i]
+    if i>=h.was || a.id!=b.id || (a.flags&1)!=0 { return b }
+    let dx=b.x-a.x
+    let dy=b.y-a.y
+    let dz=b.z-a.z
+    if dx*dx+dy*dy+dz*dz>=4.0 { return b }
+    let turn=std.f64.atan2((b.yaw-a.yaw).sin(),(b.yaw-a.yaw).cos())
+    b.x=a.x+dx*alpha
+    b.y=a.y+dy*alpha
+    b.z=a.z+dz*alpha
+    b.yaw=a.yaw+turn*alpha
+    b.scale=mix(a.scale,b.scale,alpha)
+    b
+}
+
+// Light camera of the shadow map. The box follows the focus in whole texels,
+// so shadow edges do not crawl while the camera moves.
+priv fn host_shadow(mut out:Vec<f32>,h:PlayHost,x:f64,y:f64,z:f64,lens:f64) {
+    let s=h.doc.settings
+    let far=(s[27].to_f64()*s[27].to_f64()+s[28].to_f64()*s[28].to_f64()).sqrt()*0.1
+    let span=std.num.clamp(far*lens*2.6+4.0,9.0,90.0)
+    let l=h.looks.sun
+    let r=(l[0]*l[0]+l[2]*l[2]).sqrt()
+    let u:[f64;3]=if r>0.0001 { [-l[2]/r,0.0f64,l[0]/r] } else { [1.0f64,0.0,0.0] }
+    let v=[u[1]*l[2]-u[2]*l[1],u[2]*l[0]-u[0]*l[2],u[0]*l[1]-u[1]*l[0]]
+    let texel=span/256.0
+    let near=span*6.0
+    let rows=[scale3(u,1.0/span),scale3(v,1.0/span),scale3(l,-1.0/near)]
+    for k in 0u64..3u64 {
+        for c in [rows[0][k],rows[1][k],rows[2][k],0.0] { out.push(c.to_f32()) }
+    }
+    for axis in [u,v] {
+        let at=x*axis[0]+y*axis[1]+z*axis[2]
+        out.push((-(at/texel).round()*texel/span).to_f32())
+    }
+    out.push(((x*l[0]+y*l[1]+z*l[2])/near).to_f32())
+    out.push(1.0f32)
+}
+
+priv fn push3(mut out:Vec<f32>,c:[f64;3],w:f64) {
+    for v in c { out.push(v.to_f32()) }
+    out.push(w.to_f32())
+}
+
+// Light that things throw around them: colour times power, and how far.
+priv struct Lamp { x:f64, y:f64, z:f64, reach:f64, ink:[f64;3] }
+
+// The first six lamps in the order of the objects, as in browser/play/view.js.
+priv fn host_lamps(h:PlayHost,alpha:f64) -> Vec<Lamp> {
+    let out:Vec<Lamp> = []
+    let gain=h.looks.lantern
+    let night=gain>0.0
+    let p=between(h,player_row(h),alpha)
+    if night && !has_lamp(h.doc,h.doc.items[p.place.to_u64()].id) {
+        let high=h.doc.items[p.place.to_u64()].height.to_f64()
+        out.push(Lamp { x:p.x,y:p.y+high*0.9,z:p.z,reach:7.5,ink:scale3([0.85,0.68,0.4675],gain) })
+    }
+    for i in h.order {
+        if out.len()>=6 { break }
+        let s=between(h,i.to_u64(),alpha)
+        let role=role_of(h,s)
+        let high=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+        let lit=(s.flags&2)!=0
+        if role==play.SHOT { out.push(Lamp { x:s.x,y:s.y+high*0.5,z:s.z,reach:4.2,ink:shot_ink(h,s) }) }
+        else if role==play.GOAL && lit { out.push(Lamp { x:s.x,y:1.4,z:s.z,reach:6.5,ink:scale3(h.looks.accent,0.9) }) }
+        else if role==play.CHECKPOINT && lit && night { out.push(Lamp { x:s.x,y:s.y+high*0.8,z:s.z,reach:4.5,ink:scale3(h.looks.accent,0.6*gain) }) }
+        else if night && (role==play.PICKUP || role==play.KEY || role==play.POWER) &&
+                (s.x-p.x)*(s.x-p.x)+(s.z-p.z)*(s.z-p.z)<130.0 {
+            out.push(Lamp { x:s.x,y:s.y+high*0.5,z:s.z,reach:3.4,ink:scale3(ink_of(h,s.id),0.55*gain) })
+        }
+    }
+    out
+}
+
+// Only a single placement with a cone. Never infer the wanted bearer from
+// a mesh slot, a runtime spawn, or an ID reused on another level.
+priv fn choose_spot(mut h:PlayHost,id:i32) {
+    h.shadow_lamp=id
+    if id==0 { return }
+    if has_levels(h) || !h.world.is_empty() {
+        h.spot_problem="Spotlight shadows support a single grid level."
+        return
+    }
+    let count=0i32
+    for l in h.doc.lamps { if l[0]==id && l[8]>0 { count+=1 } }
+    if count!=1 {
+        h.spot_problem="Choose an object carrying one lamp with a cone."
+        return
+    }
+    if h.doc.find(id) is .Some(i) {
+        let c=h.doc.components[i]
+        if play.has(c[11],play.TEMPLATE) || c[1]==play.SHOT || c[1]==play.ZONE {
+            h.spot_problem="Choose a visible placement without spawned copies."
+        }
+    }
+}
+
+priv fn spot_json(h:PlayHost) -> str needs { Desktop } {
+    if h.shadow_lamp==0 { return "" }
+    let active=h.spot_active
+    let size=h.spot_size
+    let draws=if active { Desktop.spot_draws() } else { 0i32 }
+    let status=if !h.spot_problem.is_empty() { "unsupported" } else if active { "active" } else { "inactive" }
+    let reason=if !h.spot_problem.is_empty() { h.spot_problem.clone() } else { "Lamp hidden, off or outside the active light budget." }
+    let why=if active { "" } else { ",\"reason\":\"$reason\"" }
+    "\"shadow_lamp\":{\"id\":${h.shadow_lamp},\"status\":\"$status\",\"size\":$size,\"draws\":$draws,\"depthBytes\":${size*size*4}$why},"
+}
+
+/// The lights that objects carry. Hidden ones are dark.
+priv fn host_lights(mut h:PlayHost,alpha:f64,seconds:f64,focus:[f64;3]) -> bool needs { Desktop } {
+    if h.doc.lamps.is_empty() { return Desktop.play_lights([])==0 }
+    let all:Vec<play.Bearer> = []
+    let wanted=if h.spot_problem.is_empty() { h.shadow_lamp } else { 0i32 }
+    let bearer= -1i32
+    for k in 0u64..h.order.len() {
+        let i=h.order[k]
+        let s=between(h,i.to_u64(),alpha)
+        let item=h.doc.items[s.place.to_u64()]
+        for lamp in h.doc.lamps {
+            if lamp[0]!=item.id { continue }
+            if wanted==item.id { bearer=k.to_i32() }
+            let row=lamp
+            if role_of(h,s)==play.GOAL && (h.gate&play.GATE_CLOSED)!=0 { row[3]/=8 }
+            all.push(play.Bearer { lamp:row,x:s.x,y:s.y,z:s.z,turns:s.yaw/(2.0*std.f64.PI),tall:item.height.to_f64()*s.scale })
+        }
+    }
+    let (rows,slot,space)=play.shine_for(all,focus,seconds,false,wanted)
+    if Desktop.play_lights(rows)!=0 { return false }
+    if wanted==0 { return true }
+    // Receivers are in game metres. Casters in the desktop renderer stand
+    // on the construction grid, a metre higher. Translate only that matrix.
+    let pair=[0.0f32;32]
+    for j in 0u64..16u64 { pair[j]=space[j]; pair[j+16]=space[j] }
+    for j in 0u64..4u64 { pair[j+28]-=surface.GRID_Y.to_f32()*space[j+4] }
+    h.spot_size=Desktop.play_spot(pair,slot.to_i32(),bearer)
+    h.spot_active=slot>0 && h.spot_size>0
+    if h.spot_size<=0 {
+        h.spot_size=0
+        h.spot_problem="This player could not allocate a spotlight shadow map."
+    }
+    true
+}
+
+/// The same while the level is edited. An object that is out of sight is dark.
+priv fn edit_lights(doc:play.Doc,hidden:Vec<i32>,seconds:f64,focus:[f64;3]) -> Vec<f32> {
+    let all:Vec<play.Bearer> = []
+    for lamp in doc.lamps {
+        if hidden.contains(lamp[0]) { continue }
+        let p=play.place(doc,lamp[0]) ?? continue
+        let lift=0.0f64
+        let scale=1.0f64
+        if doc.find(p.id) is .Some(k) {
+            lift=doc.components[k][13].to_f64()/10.0
+            scale=doc.components[k][12].to_f64()/100.0
+        }
+        all.push(play.Bearer { lamp,x:p.x.to_f64(),y:lift,z:p.z.to_f64(),turns:p.yaw.to_f64()/360.0,tall:p.height.to_f64()*scale })
+    }
+    play.shine(all,focus,seconds,false)
+}
+
+/// Does this object carry a light of its own?
+priv fn has_lamp(d:play.Doc,id:i32) -> bool {
+    for lamp in d.lamps { if lamp[0]==id { return true } }
+    false
+}
+
+// `look` of shaders/look.glsl, where the floor is y=0, then the lens and the air.
+priv fn far_ground(s:[i32;48]) -> f32 { std.num.max(240.0,0.9*std.num.max(s[21],s[22]).to_f64()).to_f32() }
+
+priv fn water_surface(h:PlayHost) -> bool {
+    h.doc.settings[33]==4 && h.doc.settings[41]==0 && h.world.is_empty()
+}
+
+priv fn host_stage(h:PlayHost,seconds:f64,alpha:f64,camera:[f64;8],lens:f64) -> Vec<f32> {
+    let out:Vec<f32> = Vec.with_capacity(if water_surface(h) { 172u64 } else { 108u64 })
+    push3(mut out,[camera[0],camera[1]-surface.GRID_Y,camera[2]],seconds)
+    for i in 4u64..40u64 { out.push(h.looks.rows[i]) }
+    // A camera that can look at the horizon needs ground up to there, as in edit_stage.
+    if play.turns(h.doc.settings[26]) { out[35]=far_ground(h.doc.settings) }
+    push3(mut out,[camera[5],camera[6],camera[7]],0.0)
+    let p=between(h,player_row(h),alpha)
+    push3(mut out,[p.x,p.y,p.z],std.num.clamp(half_of(h,p),0.25,1.2))
+    let lamps=host_lamps(h,alpha)
+    for i in 0u64..6u64 {
+        if i<lamps.len() { push3(mut out,[lamps[i].x,lamps[i].y,lamps[i].z],lamps[i].reach) } else { push3(mut out,[0.0;3],0.0) }
+    }
+    // The title keeps its picture whole. After it, things open around a player
+    // of this height, but not around one who looks out of their own eyes.
+    let b=mix(h.blend_was,h.blend,alpha)
+    let tall=if h.menu==MENU_TITLE || first_person(h) { 0.0 } else { h.doc.items[p.place.to_u64()].height.to_f64()*p.scale*b*b*(3.0-2.0*b) }
+    // Impacts share the actor clock. A whole frame samples the current
+    // tick, a fractional frame interpolates from the preceding one.
+    let rain=h.looks.rows[59].to_f64()
+    let weather=if rain==0.0 { 0.0 } else if h.menu==MENU_PAUSED { h.state.tick.to_f64()/120.0 }
+                else { std.num.max(0.0,seconds+(h.over.to_f64()-1.0)/120.0) }
+    for i in 0u64..6u64 { push3(mut out,if i<lamps.len() { lamps[i].ink } else { [0.0f64;3] },[tall,h.looks.rows[56].to_f64(),0.0,0.0,weather,rain][i]) }
+    push3(mut out,[lens,h.doc.settings[33].to_f64(),0.0],0.0)
+    for i in 48u64..56u64 { out.push(h.looks.rows[i]) }
+    if water_surface(h) { for f in play.water_rows(h.wake,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) { out.push(f) } }
+    out
+}
+
+/// The same ground, light and sky while the level is edited, so a colour looks
+/// the way it will in the game. Nobody plays here: no lamps, no shadow under a
+/// player and nothing opens. px_draw fills in the eye.
+priv fn edit_stage(s:[i32;48],light:Settings,seconds:f64) -> Vec<f32> {
+    let rows=play_looks(s,light).rows
+    // This camera stands farther away and looks at the horizon. Its mist is
+    // thinner, and soon after the level the ground melts into the sky, or the
+    // far edge would be one hard line.
+    rows[19]=rows[19]*0.33
+    rows[35]=far_ground(s)
+    let out:Vec<f32> = Vec.with_capacity(108)
+    push3(mut out,[0.0;3],seconds)
+    for i in 4u64..40u64 { out.push(rows[i]) }
+    push3(mut out,[s[23].to_f64(),0.0,s[24].to_f64()],0.0)
+    push3(mut out,[1000000.0,0.0,0.0],0.0)
+    for i in 0u64..12u64 {
+        let w=if i==7 { rows[56].to_f64() } else if i==10 && rows[59]>0.0 { seconds }
+              else if i==11 { rows[59].to_f64() } else { 0.0 }
+        push3(mut out,[0.0;3],w)
+    }
+    push3(mut out,[0.59,s[33].to_f64(),0.0],0.0)
+    for i in 48u64..56u64 { out.push(rows[i]) }
+    out
+}
+
+priv fn put_spark(mut out:Vec<f32>,x:f64,y:f64,z:f64,size:f64,ink:[f64;3],strength:f64,kind:i32,angle:f64,stretch:f64) {
+    if out.len()>=2304 { return }
+    push3(mut out,[x,y,z],size)
+    push3(mut out,ink,strength)
+    push3(mut out,[kind.to_f64(),angle,stretch],0.0)
+}
+
+// Steady marks that tell the player what a thing is for.
+priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
+    let pulse=0.5+0.5*(seconds*3.2).sin()
+    let accent=scale3(h.looks.accent,1.3)
+    let glows=0i32
+    for i in h.order {
+        let s=between(h,i.to_u64(),alpha)
+        let role=role_of(h,s)
+        if role==play.SCENERY || role==play.WALL || role==play.DOOR { continue }
+        let floor=surface.GRID_Y+0.03
+        let base=s.y+floor
+        let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+        let active=(s.flags&2)!=0
+        if role==play.GOAL && (h.gate&play.GATE_CLOSED)!=0 {
+            // Two interrupted arcs on the floor, a small upright padlock.
+            put_spark(mut out,s.x,base+0.13,s.z,1.30,accent,1.0,10,0.0,1.0)
+            put_spark(mut out,s.x,base+0.55,s.z,0.58,accent,1.0,11,0.0,1.0)
+        } else if role==play.GOAL {
+            let open=h.state.goal_open!=0
+            let power=if open { 0.75+0.25*pulse } else { 0.16 }
+            let ink=if open { accent } else { [0.55f64,0.58,0.64] }
+            put_spark(mut out,s.x,floor,s.z,1.1+0.12*pulse,ink,power,2,0.0,1.0)
+            if open { put_spark(mut out,s.x,floor,s.z,0.62,ink,0.55,4,0.0,5.5) }
+        } else if role==play.CHECKPOINT {
+            put_spark(mut out,s.x,base,s.z,0.95,if active { accent } else { [0.55f64,0.58,0.64] },if active { 0.7 } else { 0.22 },2,0.0,1.0)
+        } else if role==play.PICKUP || role==play.KEY || role==play.POWER {
+            if glows<56 {
+                glows+=1
+                put_spark(mut out,s.x,floor,s.z,0.55+0.42*size,ink_of(h,s.id),0.34+0.10*pulse,3,0.0,1.0)
+            }
+        } else if role==play.HAZARD {
+            put_spark(mut out,s.x,floor,s.z,0.5+0.6*size,[1.4,0.16,0.10],0.20,3,0.0,1.0)
+        } else if role==play.SHOT {
+            let ink=shot_ink(h,s)
+            put_spark(mut out,s.x,s.y+surface.GRID_Y+0.5*size,s.z,0.45+0.5*size,ink,0.9,0,0.0,1.0)
+            put_spark(mut out,s.x,floor,s.z,0.9+size,ink,0.30,3,0.0,1.0)
+        } else if role==play.PLAYER {
+            if h.state.shield>0 { put_spark(mut out,s.x,s.y+surface.GRID_Y+0.5*size,s.z,0.95*size+0.2,[0.30,0.80,1.7],0.45+0.15*pulse,0,0.0,1.0) }
+            if h.state.haste>0 { put_spark(mut out,s.x,base,s.z,1.0,[1.6,1.1,0.2],0.4,3,0.0,1.0) }
+        }
+    }
+}
+
+priv fn host_bursts(t:play.BurstTrack,calm:bool,mut out:Vec<f32>) {
+    let data=[0.0f32;720]
+    let n=play.particle_rows(t,calm,mut data)
+    for i in 0u64..n.to_u64() {
+        let j=i*play.BURST_WIDTH
+        let ink=[data[j+4].to_f64(),data[j+5].to_f64(),data[j+6].to_f64()]
+        let kind=match data[j+8].to_i32() { 0=>12i32, 1=>5i32, 2=>6i32, _=>7i32 }
+        put_spark(mut out,data[j].to_f64(),data[j+1].to_f64()+surface.GRID_Y,data[j+2].to_f64(),
+                  data[j+3].to_f64(),ink,data[j+7].to_f64(),kind,data[j+9].to_f64(),1.0)
+    }
+}
+
+priv fn host_sparks(h:PlayHost,alpha:f64,seconds:f64,calm:bool) -> Vec<f32> {
+    let out:Vec<f32> = Vec.with_capacity(2304)
+    host_marks(h,mut out,alpha,seconds)
+    if water_surface(h) && h.wake.strike_age<36 {
+        let drops=[0.0f32;256]
+        let n=play.spray_rows(h.wake,h.doc.settings[play.IMPACT_SPRAY],mut drops)
+        for i in 0u64..n.to_u64() {
+            let j=i*play.BURST_STRIDE
+            let v=drops[j+5].to_f64()
+            let ink=[0.40+0.52*v,0.86+0.12*v,1.0]
+            put_spark(mut out,drops[j].to_f64(),drops[j+1].to_f64()+surface.GRID_Y,drops[j+2].to_f64(),
+                      drops[j+3].to_f64(),ink,drops[j+4].to_f64(),if drops[j+6]>0.0f32 { 7i32 } else { 6i32 },0.0,1.0)
+        }
+    }
+    if h.bursts.active>0 { host_bursts(h.bursts,calm,mut out) }
+    for s in h.sparks {
+        let t=std.num.min(1.0,(s.age.to_f64()+alpha)/s.life.to_f64())
+        let ease=1.0-(1.0-t)*(1.0-t)
+        let back=(alpha-1.0)/120.0
+        put_spark(mut out,s.x+s.vx*back,s.y+s.vy*back,s.z+s.vz*back,mix(s.from,s.to,ease),s.ink,
+                  s.strength*std.num.min(1.0,(1.0-t)*1.8),s.kind,s.angle,s.stretch)
+    }
+    out
+}
+
+// Words for a goal the author left out.
+priv fn goal_text(h:PlayHost) -> str {
+    let w=h.doc.settings[19]
+    if h.menu==MENU_NONE && h.gate>=play.GATE_NOTICE {
+        if (h.gate&play.GATE_READY)!=0 {
+            let next=h.doc.text(33).trim().clone()
+            return if next.is_empty() { "Gate open" } else { "Gate open · $next" }
+        }
+        if (h.gate&play.GATE_COLLECT)==0 { return "Gate closed" }
+        let words=h.doc.text(32).split(",")
+        let noun=if words.is_empty() { "" } else { words[0].trim().clone() }
+        let left=h.state.required_left
+        if left>1 && !noun.is_empty() && noun.len()<=18 { return "Gate closed · $left $noun left" }
+        return "Gate closed · ${h.state.collected} of ${h.state.total}"
+    }
+    // goal_open also becomes true in games without an exit. Only direct
+    // players to an exit when reaching one is part of the win condition.
+    if play.has(w,play.WIN_GOAL) && h.state.goal_open!=0 {
+        let next=h.doc.text(33).trim().clone()
+        if !next.is_empty() { return next }
+        if play.has(w,play.WIN_COLLECT) || play.has(w,play.WIN_DEFEAT) || play.has(w,play.WIN_SCORE) {
+            return "Now get to the exit"
+        }
+    }
+    let own=play.guidance(h.doc.text(1).trim(),h.state.inventory)
+    if !own.is_empty() { return own }
+    let parts:Vec<str> = []
+    if play.has(w,play.WIN_COLLECT) { parts.push("Collect everything") }
+    if play.has(w,play.WIN_DEFEAT) { parts.push("Defeat every enemy") }
+    if play.has(w,play.WIN_SCORE) { parts.push("Score ${h.doc.settings[20]}") }
+    if play.has(w,play.WIN_GOAL) { parts.push("Reach the goal") }
+    if h.doc.settings[18]==1 && h.doc.settings[17]>0 { parts.push("Survive") }
+    let out=""
+    for i in 0u64..parts.len() {
+        if i>0 { out.push(", then ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// The words beside the counters for collected, defeated and score. The author's
+/// names go in turn to those that the screen shows. PLAY.md section 5.
+priv fn counter_names(own:str,shown:[bool;3],points:str) -> [str;3] {
+    let out=["Collected","Defeated",points.clone()]
+    let names=own.split(",")
+    let at=0u64
+    for i in 0u64..3 {
+        if !shown[i] { continue }
+        if at<names.len() && !names[at].trim().is_empty() { out[i]=names[at].trim().clone() }
+        at+=1
+    }
+    out
+}
+
+priv fn item_label(text:str,i:u64) -> str {
+    let clean=text.trim()
+    if clean.is_empty() { ["A","B","C","D"][i].clone() } else { clean }
+}
+
+priv fn host_words(h:PlayHost) -> str {
+    let n=host_numbers(h)
+    host_lines(h,mut n)
+}
+
+priv fn host_lines(h:PlayHost,mut n:[i32;45]) -> str {
+    let name=counter_names(h.doc.text(32),[n[10]>0,n[12]>0,n[8]>0],
+        // The corner has the score of the whole run.
+        if has_levels(h) { "This level" } else { "Score" })
+    let home=if h.doc.text(33).is_empty() { "Reach the goal" } else { h.doc.text(33) }
+    let title=if has_levels(h) { text_at(h.levels[0].scene.game,0) } else { h.doc.text(0) }
+    if title.is_empty() { title=h.name.clone() }
+    let ending=if h.state.status==play.WON { h.doc.text(3) } else { h.doc.text(4) }
+    if ending.is_empty() && h.menu!=MENU_CARD { ending=if h.state.status==play.WON { "You win" } else { "Game over" } }
+    let clean=title.replace("\n"," ")
+    // The title, the playing HUD and the result card never share the screen.
+    let last=if h.menu==MENU_TITLE { h.news.clone() }
+        else if h.menu==MENU_LOST { play.loss_tip(h.state,h.doc) }
+        else { play.guidance(h.said.trim(),h.state.inventory) }
+    // Show an unmet price only while the player can act on it. A message
+    // from the creator or a save notice always gets to finish first.
+    if h.menu==MENU_NONE && h.state.status==play.PLAYING && n[40]!=0 && h.say==0 {
+        if play.inventory_shortage(h.state) is .Some(offer) {
+            let i=offer.slot.to_u64()
+            let label=item_label(h.doc.text(play.ITEM_TEXT+i),i)
+            last="$label · need ${offer.required-offer.have} more"
+            n[19]=100
+        }
+    }
+    let lines="$clean\n${goal_text(h)}\n${h.doc.text(2).trim()}\n$ending\n${h.doc.text(5)}\n$last\n${level_name(h,h.at.level)}\n${level_name(h,h.at.level+1)}\n${name[0]}\n${name[1]}\n${name[2]}\n$home"
+    if n[40]!=0 {
+        for i in 0u64..4u64 {
+            let label=item_label(h.doc.text(play.ITEM_TEXT+i),i)
+            lines.push("\n$label")
+        }
+    }
+    move lines
+}
+
+priv fn on(b:bool) -> i32 { if b { 1 } else { 0 } }
+priv fn fades(ticks:i32) -> i32 { std.num.clamp(ticks*4,0i32,100i32) }
+
+// Order of the P_ values in graphics/play_screen.h.
+priv fn host_numbers(h:PlayHost) -> [i32;45] {
+    let s=host_now(h)
+    let st=h.state
+    let win=s[19]
+    let collects=play.has(win,play.WIN_COLLECT)
+    let defeats=play.has(win,play.WIN_DEFEAT)
+    for r in h.doc.rules {
+        if r[0]==10 { collects=true }
+        if r[0]==11 { defeats=true }
+    }
+    // Simulation stops while the final impact still animates. Preserve a
+    // deliberate last-tick line, retire advice for the preceding action.
+    let show_line=st.status==play.PLAYING || (st.message!=0 && st.tick==st.message_tick)
+    let ready=if s[5]<=0 { 100i32 } else { 100-std.num.clamp((st.cooldown*12000.0/s[5].to_f64()).to_i32(),0i32,100i32) }
+    let moves=0i32
+    if has_jump(s) { moves+=1 }
+    if has_dash(s) { moves+=2 }
+    if has_act(s) { moves+=4 }
+    if s[0]!=0 { moves+=8 }
+    // The middle of the picture is where attacks go.
+    if first_person(h) { moves+=16 }
+    [h.menu,h.choice,on(h.saved)+on(h.ask),st.health.to_i32(),std.num.max(s[14],st.health.to_i32()),st.lives.to_i32(),
+     // The lives of a run come from level 1. Later settings do not count.
+     if has_levels(h) { std.num.max(st.lives.to_i32(),h.levels[(h.first-1).to_u64()].scene.game.settings[16]) } else { s[16] },
+     st.score.to_i32(),if play.has(win,play.WIN_SCORE) { s[20] } else { 0i32 },
+     st.collected.to_i32(),if collects { st.total.to_i32() } else { 0i32 },
+     st.defeated.to_i32(),if defeats { st.enemies.to_i32() } else { 0i32 },
+     // Tenths rounded up, so a countdown shows 0:01 until the last tick.
+     if s[17]>0 { ((st.time_left+11)/12).to_i32() } else { -1i32 },s[18],st.streak.to_i32(),st.keys.to_i32(),
+     (st.shield/12).to_i32(),(st.haste/12).to_i32(),if show_line { fades(h.say) } else { 0i32 },
+     if !play.has(win,play.WIN_GOAL) { 0i32 } else if st.goal_open!=0 { 2i32 } else { 1i32 },
+     s[34],on(h.muted),moves,((if h.menu==MENU_CARD { st.tick } else { play.run_ticks(h.at,st) })/12).to_i32(),h.age,on(h.studio),ready,h.hurt,if st.status==play.PLAYING { fades(h.intro) } else { 0i32 },st.buttons.to_i32(),
+     h.at.level.to_i32(),h.levels.len().to_i32(),std.num.min(play.run_score(h.at,st),2000000000u32).to_i32(),
+     // Continue after a loss: -2 it is not there, -1 without a time limit, else the tenths left.
+     if h.back_tick==0 { -2i32 } else { h.back_left },
+     h.records.best.to_i32(),h.records.wins.to_i32(),(h.records.time/12).to_i32(),h.fresh,on(h.points),
+     play.inventory_mask(st).to_i32(),st.inventory[0].to_i32(),st.inventory[1].to_i32(),
+     st.inventory[2].to_i32(),st.inventory[3].to_i32()]
+}
+
+// What fights, hurts or can be picked up stays whole, or it would be a trap.
+priv fn opens(role:i32) -> bool {
+    role==play.SCENERY || role==play.WALL || role==play.DOOR || role==play.PLATFORM || role==play.CRATE ||
+        role==play.GOAL || role==play.CHECKPOINT || role==play.SWITCH || role==play.SPAWNER
+}
+
+// Once per tick. Characters learn their pose from ticks, never from frames.
+priv fn host_send(mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
+    let ids:Vec<i32> = Vec.with_capacity(h.order.len()*2)
+    let actors:Vec<i32> = Vec.with_capacity(h.order.len()*4)
+    let tints:Vec<i32> = Vec.with_capacity(h.order.len())
+    let tall:Vec<f32> = Vec.with_capacity(h.order.len())
+    for i in h.order {
+        let s=h.now[i.to_u64()]
+        ids.push(h.doc.items[s.place.to_u64()].slot)
+        ids.push(s.id.to_i32())
+        tall.push((h.doc.items[s.place.to_u64()].height.to_f64()*s.scale).to_f32())
+        for v in [s.id.to_i32(),s.clip,s.since,s.speed] { actors.push(v) }
+        let tint=if s.part<0 { -1i32 } else { h.doc.components[s.part.to_u64()][14] }
+        if s.part>=0 && hostile(h,s) { tint=0xff4a35 }
+        if (s.flags&4)!=0 && h.state.tick%14<7 { tint=0xff7a68 }
+        else if role_of(h,s)==play.PLAYER && h.state.invulnerable>0.0 && h.state.dash<=0.0 && h.state.tick>0 &&
+                h.state.status==play.PLAYING && h.state.tick%16<7 { tint=0x7c8ca8 }
+        // High byte 1 opens around the player, 2 also dims the goal.
+        let gate=role_of(h,s)==play.GOAL && (h.gate&play.GATE_CLOSED)!=0
+        let tag=if gate { 0x2000000i32 } else { 0x1000000i32 }
+        tints.push(if opens(role_of(h,s)) { (if tint<0 { 0xffffffi32 } else { tint })+tag } else { tint })
+    }
+    if held_item(h) is .Some(k) {
+        let item=h.doc.items[k]
+        for v in [item.slot,HELD_ID] { ids.push(v) }
+        for v in [HELD_ID,0i32,0,0] { actors.push(v) }
+        tall.push(held_size(h,k).to_f32())
+        let part=h.doc.find(item.id)
+        tints.push(if part is .Some(i) { h.doc.components[i][14] } else { -1i32 })
+    }
+    // A restart forgets every pose before the first new one.
+    if h.sent.is_empty() && Desktop.actors([])!=0 { return false }
+    if ids!=h.sent {
+        let values=[0i32;48]
+        for i in 0u64..MAX_SLOTS.to_u64() {
+            values[2*i]=scene.roughness[i]
+            values[2*i+1]=scene.metallic[i]
+        }
+        if Desktop.entities(ids.view_of(),values)!=0 { return false }
+        h.sent=move ids
+    }
+    Desktop.heights(tall.view_of())==0 && Desktop.tints(tints.view_of())==0 && Desktop.actors(actors.view_of())==0
+}
+
+// The look of an attack over the direction of walking.
+priv fn held_yaw(h:PlayHost,yaw:f64,alpha:f64) -> f64 {
+    let was=h.aim_was
+    let turn=mix(was.turn,h.aim.turn,alpha)
+    let swing=h.aim.swing-alpha*4.5/120.0
+    let facing=was.facing+around(h.aim.facing-was.facing)*alpha
+    let out=if turn>0.002 { yaw+around(facing-yaw)*turn } else { yaw }
+    if swing>0.0 { out-(swing*2.0*std.f64.PI).sin()*0.75 } else { out }
+}
+
+/// Everything one picture needs, `alpha` of the way through the last tick.
+priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool needs { Desktop,WorldView } {
+    host_weather(mut h,j.settings)
+    let alpha=if h.menu==MENU_PAUSED { 1.0 } else { part }
+    if h.sent.is_empty() && !h.order.is_empty() && !host_send(mut h,j.editor.scene) { return false }
+    let seconds=(h.state.tick.to_f64()+(if h.menu==MENU_NONE { 0.0 } else { h.age.to_f64() })+alpha)/120.0
+    let b=flight(h,alpha)
+    let aspect=Desktop.aspect()
+    let sway=if b<1.0 && Desktop.reduced_motion()==0 { h.sway } else { 0.0f64 }
+    let title=play.title_camera(h.portrait,aspect,sway)
+    let lens=host_lens(h,b,title)
+    let camera=host_camera(h,alpha,title)
+    j.pilot.x=camera[0]
+    j.pilot.y=camera[1]
+    j.pilot.z=camera[2]
+    j.pilot.yaw=camera[3]
+    j.pilot.pitch=camera[4]
+    let models:Vec<f32> = Vec.with_capacity((h.order.len()+1)*16)
+    host_shadow(mut models,h,camera[5],surface.GRID_Y,camera[7],lens)
+    for i in h.order {
+        let s=between(h,i.to_u64(),alpha)
+        if role_of(h,s)==play.PLAYER {
+            if h.menu!=MENU_TITLE { s.yaw=held_yaw(h,s.yaw,alpha) }
+            if b<1.0 { s.yaw=turn_to(s.yaw,h.portrait.yaw+sway*0.03,1.0-b) }
+        }
+        let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+        // Whoever is seen from inside is put far below the ground.
+        let y=if role_of(h,s)==play.PLAYER && in_head(h) { -900.0 } else { s.y+surface.GRID_Y }
+        for v in engine.trs_y(s.x.to_f32(),y.to_f32(),s.z.to_f32(),s.yaw,size.to_f32()) { models.push(v) }
+    }
+    if held_item(h) is .Some(k) { for v in held_matrix(h,k,camera,alpha) { models.push(v) } }
+    j.stage=GameStage { active:true,models:move models }
+    let numbers=host_numbers(h)
+    let lines=host_lines(h,mut numbers)
+    let rows=host_stage(h,seconds,alpha,camera,lens)
+    surround_game(mut s,h.state,mut rows,[camera[0],camera[1],camera[2],camera[3],camera[4]],lens,aspect,camera[5],camera[7]) &&
+        Desktop.play_stage(rows)==0 && host_lights(mut h,alpha,seconds,[camera[5],camera[6],camera[7]]) &&
+        Desktop.play_sparks(host_sparks(h,alpha,seconds,h.bursts.active>0 && Desktop.reduced_motion()!=0))==0 &&
+        Desktop.play_hud(numbers,lines)==0
+}
+
+priv fn held_size(h:PlayHost,k:u64) -> f64 {
+    let item=h.doc.items[k]
+    let scale=if h.doc.find(item.id) is .Some(i) { h.doc.components[i][12].to_f64()*0.01 } else { 1.0 }
+    item.height.to_f64()*scale*play.HAND
+}
+
+priv fn held_matrix(h:PlayHost,k:u64,camera:[f64;8],alpha:f64) -> [f32;16] {
+    let item=h.doc.items[k]
+    let (x,y,z,yaw,pitch)=play.hand_at([camera[0],camera[1],camera[2]],h.gaze,h.state,alpha)
+    // Its own turn in the scene is how it lies in the hand.
+    let turn=item.yaw.to_f64()*std.f64.PI/180.0
+    let size=if in_head(h) { held_size(h,k) } else { 0.0001 }
+    let (sy,cy,sp,cp,st,ct)=(yaw.sin(),yaw.cos(),pitch.sin(),pitch.cos(),turn.sin(),turn.cos())
+    // Turn in the hand, then pitch, then the look.
+    let m=[cy*ct-sy*cp*st,sp*st,-sy*ct-cy*cp*st,0.0,
+        sy*sp,cp,cy*sp,0.0,
+        cy*st+sy*cp*ct,-sp*ct,cy*cp*ct-sy*st,0.0]
+    let out=[0.0f32;16]
+    for i in 0u64..12 { out[i]=(m[i]*size).to_f32() }
+    out[12]=x.to_f32()
+    out[13]=y.to_f32()
+    out[14]=z.to_f32()
+    out[15]=1.0
+    out
+}
+
+priv fn host_close(mut j:Journey) needs { Desktop } {
+    let _=Desktop.play_capture(0)
+    j.stage=GameStage {}
+    let _=Desktop.play_stage([])
+}
+
+// Input follows the gameplay camera. Skip the remaining title orbit
+// before showing the first move or turn, as the web player does.
+priv fn cut_to_game(mut h:PlayHost) {
+    h.blend_was=1.0
+    h.blend=1.0
+}
+
+/// The mouse and the right stick turn the camera, once per picture. Behind a
+/// menu the mouse is free, and what it did there does not count.
+priv fn host_look(mut h:PlayHost,elapsed:u64) -> bool needs { Desktop } {
+    let playing=h.menu==MENU_NONE && play.turns(h.doc.settings[26])
+    let held=Desktop.play_capture(on(playing))
+    let look=[0.0f32;4]
+    if held<0 || Desktop.play_look(mut look)<0 { return false }
+    if playing {
+        let mouse=if held==1 { 1.0 } else { 0.0 }
+        if h.blend_was<1.0 && ((held==1 && (look[0]!=0.0 || look[1]!=0.0)) || look[2]!=0.0 || look[3]!=0.0) {
+            cut_to_game(mut h)
+        }
+        h.gaze=play.look_on(h.doc.settings[26],h.gaze,look[0].to_f64()*mouse,look[1].to_f64()*mouse,look[2].to_f64(),look[3].to_f64(),elapsed.to_f64()*0.000000001)
+    }
+    true
+}
+
+/// A recorded tick is about to be played: look where its player looked.
+pub fn host_watch(mut h:PlayHost,buttons:u32) {
+    if play.turns(h.doc.settings[26]) { h.gaze=play.look_of(buttons) ?? h.gaze }
+}
+
+/// The look for the rules and for a recording, nothing where the camera does not turn.
+priv fn look_word(h:PlayHost) -> u32 { if play.turns(h.doc.settings[26]) { play.look_bits(h.gaze) } else { 0 } }
+
+/// Spend real time. Ticks use the keys of this frame, and a tap shorter than
+/// a tick waits for the next one.
+priv fn host_live(mut h:PlayHost,mut c:Code,scene:Layout,mut s:Surround,reads:std.sync.Channel<RegionJob>,elapsed:u64) -> bool needs { Desktop,std.sys.Process } {
+    let axes=[0.0f32;2]
+    let raw=Desktop.play_pad(mut axes)
+    if raw<0 { return false }
+    if (raw&8)!=0 { host_pause(mut h) }
+    if h.menu==MENU_NONE { h.pending|=(raw&7).to_u32() } else { h.pending=0 }
+    if !host_look(mut h,elapsed) { return false }
+    let start=h.clock.ticks
+    engine.advance(mut h.clock,elapsed)
+    let (x,z)=host_aim(h.doc.settings,h.gaze,axes[0].to_f64(),axes[1].to_f64())
+    if h.menu==MENU_NONE && h.blend_was<1.0 && (x!=0 || z!=0 || h.pending!=0 || h.doc.settings[0]==2 || Desktop.reduced_motion()!=0) {
+        cut_to_game(mut h)
+    }
+    for n in start..h.clock.ticks {
+        let keys=host_buttons(host_now(h),h.pending.to_i32())|look_word(h)
+        if !own_tick(mut h,mut c,x,z,keys) { return false }
+        // Most squares are on the screen already, so one more try is enough.
+        while h.waiting && surround_feed(mut s,mut h.land,reads) { if !host_tick(mut h,x,z,keys) { return false } }
+        // Time stands still for the whole game until the others are read.
+        if h.waiting { h.clock.ticks=n; h.clock.remainder=0; break }
+        if !host_send(mut h,scene) { return false }
+        h.pending=(raw&7).to_u32()&h.pending
+        if n%120==0 { h.land.trim(LAND_KEPT) }
+    }
+    if h.clock.ticks!=start { h.pending=0 }
+    true
+}
+
+// ---- Sound ---------------------------------------------------------------
+
+/// The numbers of the sound files that the scenes of this game name.
+pub fn named_sounds(h:PlayHost) -> Vec<i32> {
+    let out=[]
+    scene_sounds(h.doc.settings,h.doc.rules,mut out)
+    for l in h.levels { scene_sounds(l.scene.game.settings,l.scene.game.rules,mut out) }
+    out
+}
+priv fn scene_sounds(settings:[i32;48],rules:Vec<[i32;7]>,mut out:Vec<i32>) {
+    out.push(settings[42])
+    for r in rules { if r[3]>=play.PLAY_SOUND && r[3]<=play.SET_MUSIC { out.push(r[5]) } }
+}
+
+// What the rules want to be heard now. A loaded game has no events, so music
+// and loops follow the state.
+priv fn rule_sounds(mut h:PlayHost,mut clips:Clips) {
+    let now=play.sounds(h.state)
+    clips_music(mut clips,if now[0]==0 { h.doc.settings[42] } else { now[0] })
+    for t in h.told { if t.ends { clip_stop(mut clips,t.id) } else { let _=clip_start(mut clips,t.id,t.pan,t.near,1.0) } }
+    h.told.clear()
+    let loops:Vec<(i32,i32)> = []
+    for i in 0u64..play.MOST_LOOPS { if now[1+2*i]>0 { loops.push((now[1+2*i],now[2+2*i])) } }
+    clips_loops(mut clips,loops.view_of())
+    for l in loops {
+        if l.1==0 { continue }
+        let o=h.state.objects[(l.1-1).to_u64()]
+        let (pan,near)=from_here(h,o.x,o.y+surface.GRID_Y,o.z)
+        clips_place(mut clips,l.1,pan,near)
+    }
+}
+
+/// Cues of the last ticks, then enough samples to stay ahead of the device.
+priv fn host_sound(mut h:PlayHost,mut sound:Sound,mut music:Music,mut clips:Clips,enabled:bool) -> bool needs { Desktop } {
+    rule_sounds(mut h,mut clips)
+    if enabled { for c in h.cues { if !clip_cue(mut clips,c.0,c.1,c.2) { play_cue(mut sound,c.0,c.1,c.2) } } }
+    h.cues.clear()
+    let volume=if !enabled { 0.0f32 } else if h.menu==MENU_NONE && h.over==0 { 0.62f32 } else if h.menu==MENU_TITLE { 0.50f32 } else { 0.20f32 }
+    // The same three steps for music from a file. A game behind a menu holds.
+    let level=if h.menu==MENU_NONE && h.over==0 { 1.0f32 } else if h.menu==MENU_TITLE { 0.81f32 } else { 0.32f32 }
+    let hold=h.menu==MENU_TITLE || h.menu==MENU_PAUSED
+    let queued=Desktop.audio_queue([])
+    let enough=lead_target(mut sound.lead,queued)
+    let block=[0.0f32;512]
+    for _ in 0..QUEUE_BLOCKS {
+        if queued<0 { return false }
+        if queued>=enough { break }
+        synth(mut sound,Levels {},enabled,mut block)
+        music_mix(mut music,volume*clips_tune(clips),mut block)
+        clips_mix(mut clips,level,hold,enabled,mut block)
+        queued=Desktop.audio_queue(block)
+    }
+    if queued>=0 { sound.lead.last=queued }
+    queued>=0
+}
+
+// ---- Saves ---------------------------------------------------------------
+
+pub fn host_save(h:PlayHost) -> Vec<u8> {
+    if has_levels(h) { play.write_run(h.state,h.at,h.file) } else { play.write_save(h.state,h.payload.view_of()) }
+}
+
+/// The state and place in a save of this exact game, if its run goes on.
+priv fn host_probe(h:PlayHost,data:[u8]) -> Option<(play.State,play.Place)> {
+    if h.own {
+        // The process has checked the file and gave its State.
+        if h.given.is_empty() || h.given[0].status!=play.PLAYING { return .None }
+        return .Some((h.given[0].clone(),play.Place {}))
+    }
+    let next=play.State {}
+    let at=play.Place {}
+    let fits=if has_levels(h) { play.read_run(mut next,mut at,data,h.file) } else { play.read_save(mut next,data,h.payload.view_of()) }
+    if fits && next.status==play.PLAYING { .Some((move next,move at)) } else { .None }
+}
+
+/// Accept only an unfinished run of this exact game. A refused file changes
+/// nothing.
+pub fn host_load(mut h:PlayHost,data:[u8]) -> bool {
+    let (next,at)=host_probe(h,data) ?? return false
+    h.given=[]
+    h.state=move next
+    h.at=move at
+    h.seed=h.state.seed
+    if has_levels(h) {
+        level_take(mut h)
+        host_mark(mut h)
+        h.begun=false
+    }
+    host_settle(mut h)
+    true
+}
+
+// One file per exact game, named by its content. A changed level starts over.
+priv fn play_folder() -> Option<str> needs { Desktop,std.sys.Fs } {
+    let buf=Vec.filled(4096,0u8)
+    let n=Desktop.play_dir(mut buf.view_of_mut())
+    if n<=0 || n>=4096 { return .None }
+    let raw=std.text.from_utf8(buf.slice(0,n.to_u64())) ?? return .None
+    let dir=std.path.resolve(raw) ?? return .None
+    .Some(move dir)
+}
+
+priv fn save_path(h:PlayHost) -> Option<(str,str)> needs { Desktop,std.sys.Fs } {
+    let dir=play_folder() ?? return .None
+    let name=std.enc.hex_32(std.crypto.sha256(if has_levels(h) { h.file.view_of() } else { h.payload.view_of() }))
+    .Some((dir.clone(),std.path.join(dir,"play-${name[0..32]}.pxsave")))
+}
+
+/// Is there a run to continue? A file that does not fit is put aside under
+/// another name, so an autosave can never replace it, and the player is told.
+priv fn save_look(mut h:PlayHost,mut c:Code) needs { Desktop,std.sys.Fs,std.sys.Process } {
+    h.saved=false
+    h.hold=false
+    h.ask=false
+    h.news=""
+    let (dir,path)=save_path(h) ?? return
+    if (try std.sys.Fs.lstat(path)) is .Err { return }
+    if save_read(h) is .Some(trial) {
+        // Try it first, so Continue never offers a damaged file.
+        if own_probe(mut h,mut c,trial.view_of()) is .Some(found) {
+            h.saved=true
+            h.disk=found.0.tick.to_u64()
+            h.disk_level=found.1.level
+            h.marked=found.0.checkpoint!=0
+            // A new game after this one uses another seed.
+            if has_levels(h) { h.seed=found.0.seed }
+            return
+        }
+        // The file may be fine. Leave it alone and save nothing over it.
+        if code_gone(h,c) { h.hold=true; return }
+    }
+    h.hold=true
+    h.news="Your earlier save cannot be used or moved. This run will not be saved."
+    let lock=Desktop.project_lock(dir)
+    if lock<0 { return }
+    defer Desktop.project_unlock(lock)
+    let k=set_aside(path)
+    if k>0 {
+        h.hold=false
+        h.news="Your earlier save cannot be read. It is kept in the save folder, with .old-$k at the end of its name."
+    }
+}
+
+/// Rename a file that cannot be used, so that nothing replaces it. The number
+/// at the end of its new name, or 0 when it had to stay. The folder is locked.
+priv fn set_aside(path:str) -> i32 needs { std.sys.Fs } {
+    for k in 1i32..100 {
+        let aside="$path.old-$k"
+        if (try std.sys.Fs.lstat(aside)) is .Ok { continue }
+        return if (try std.sys.Fs.rename(path,aside)) is .Ok { k } else { 0 }
+    }
+    0
+}
+
+priv fn save_read(h:PlayHost) -> Option<Vec<u8>> needs { Desktop,std.sys.Fs } {
+    let (_,path)=save_path(h) ?? return .None
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,131072) ?? return .None
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn save_write(mut h:PlayHost,mut c:Code) -> bool needs { Desktop,std.sys.Fs,std.sys.Process } {
+    // The start of the next level is saved at once, also over an older run.
+    let begun=h.begun
+    if h.hold || (!begun && (h.state.status!=play.PLAYING || h.state.tick==0 || !save_ripe(h))) { return false }
+    let (dir,path)=save_path(h) ?? return false
+    let data=if begun { h.back.clone() } else { own_save(h,mut c) ?? return false }
+    let lock=Desktop.project_lock(dir)
+    if lock<0 { return false }
+    defer Desktop.project_unlock(lock)
+    if (try std.sys.Fs.write_atomic(path,data)) is .Err { return false }
+    h.begun=false
+    h.saved=true
+    h.disk_level=if begun { h.at.level+1 } else { h.at.level }
+    h.disk=h.state.tick.to_u64()
+    h.marked=h.state.checkpoint!=0
+    h.kept=false
+    true
+}
+
+/// A new run replaces an older one once it reaches a checkpoint, or once it
+/// has gone on for longer than an older one that never reached any. In a game
+/// with levels only a checkpoint or the next level counts.
+priv fn save_ripe(h:PlayHost) -> bool {
+    !h.kept || h.state.checkpoint!=0 || (!has_levels(h) && !h.marked && h.state.tick.to_u64()>h.disk)
+}
+
+/// Starting over may be a slip of the finger. Keep the run it ends.
+priv fn save_anew(mut h:PlayHost,mut c:Code) needs { Desktop,std.sys.Fs,std.sys.Process } {
+    if !has_levels(h) { let _=save_write(mut h,mut c) }
+    h.kept=h.saved
+}
+
+priv fn save_told(mut h:PlayHost) {
+    if !h.kept { return }
+    h.said="A new run. Your last one is kept until the next checkpoint."
+    h.say=SAY_TICKS
+}
+
+// A finished run has nothing left to continue. With levels only the last win
+// finishes it: whoever loses goes on from `back`, which is what the file has.
+priv fn save_remove(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    if has_levels(h) && !(h.state.status==play.WON && last_level(h)) { return }
+    if h.hold || h.kept { return }
+    h.saved=false
+    let (_,path)=save_path(h) ?? return
+    std.sys.Fs.remove(path) ?? return
+}

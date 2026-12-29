@@ -1,0 +1,490 @@
+namespace parallax
+
+// The storage is inline to keep placements copyable. All explicit edits and
+// file input pass engine.valid_node_text before writing a bounded field.
+priv fn node_set(mut bytes:[u8],text:str) {
+    for i in 0u64..bytes.len() {
+        bytes[i]=if i<text.len() { text.byte(i) } else { 0u8 }
+    }
+}
+
+priv fn node_text(bytes:[u8]) -> str {
+    let n=0u64
+    while n<bytes.len() && bytes[n]!=0 { n+=1 }
+    std.text.from_utf8_slice(bytes[0..n]) ?? ""
+}
+
+priv fn node_token(text:str) -> str {
+    if text.is_empty() { return "-" }
+    text.replace(" ","~")
+}
+
+pub fn node_name(p:Placement) -> str { node_text(p.name) }
+pub fn node_group(p:Placement) -> str { node_text(p.group) }
+
+pub fn node_selected(scene:Layout,i:u64) -> bool {
+    !scene.none && i<scene.count && i<MAX_PLACEMENTS && (i==scene.selected || scene.active[i])
+}
+
+pub fn node_count(scene:Layout) -> i32 {
+    if scene.none || scene.selected>=scene.count || scene.count>MAX_PLACEMENTS { return 0 }
+    let n=1i32
+    for i in 0u64..scene.count {
+        if scene.active[i] && i!=scene.selected { n+=1 }
+    }
+    n
+}
+
+priv fn node_editable(j:Journey) -> bool {
+    j.editor.project && j.settings.open && j.view==COAST &&
+    j.editor.scene.selected<j.editor.scene.count && j.editor.scene.count<=MAX_PLACEMENTS
+}
+
+// The first selection is the pivot. Deselecting it promotes the first
+// remaining placement in scene order. A nonempty scene always has a pivot.
+pub fn project_toggle(mut j:Journey,index:i32) -> bool {
+    if !node_editable(j) || index<0 || index.to_u64()>=j.editor.scene.count { return false }
+    let i=index.to_u64()
+    if j.editor.scene.none { return project_select(mut j,index) }
+    if i==j.editor.scene.selected {
+        let next=for k in 0u64..j.editor.scene.count {
+            if j.editor.scene.active[k] { break k }
+        } else { return true }
+        j.editor.scene.selected=next
+        j.editor.scene.active[next]=false
+    } else {
+        j.editor.scene.active[i]=!j.editor.scene.active[i]
+    }
+    j.editor.revision+=1
+    true
+}
+
+// A folder selects its whole subtree. An empty path selects the entire
+// scene. Include the separator in the prefix so Town never selects Township.
+pub fn project_select_group(mut j:Journey,path:str) -> bool {
+    if !node_editable(j) || !engine.valid_node_text(path,true) { return false }
+    let prefix="$path/"
+    let first=MAX_PLACEMENTS
+    let active=[false;128]
+    for i in 0u64..j.editor.scene.count {
+        // "Everything" is what the mouse could reach too. A group is all of it.
+        if path.is_empty() { if out_of_reach(j,i) { continue } }
+        else {
+            let folder=node_group(j.editor.scene.items[i])
+            if folder!=path && !folder.starts_with(prefix) { continue }
+        }
+        if first==MAX_PLACEMENTS { first=i } else { active[i]=true }
+    }
+    if first==MAX_PLACEMENTS { return false }
+    j.editor.scene.selected=first
+    j.editor.scene.active=active
+    j.editor.scene.none=false
+    j.editor.revision+=1
+    true
+}
+
+pub fn project_rename(mut j:Journey,name:str) -> bool {
+    if !node_editable(j) || j.editor.scene.none || !engine.valid_node_text(name,false) { return false }
+    let i=j.editor.scene.selected
+    if node_name(j.editor.scene.items[i])==name { return true }
+    remember_scene(mut j)
+    node_set(mut j.editor.scene.items[i].name,name)
+    j.editor.revision+=1
+    j.editor.status=1
+    true
+}
+
+pub fn project_group(mut j:Journey,path:str) -> bool {
+    if !node_editable(j) || !engine.valid_node_text(path,true) { return false }
+    let changed=false
+    for i in 0u64..j.editor.scene.count {
+        if !node_selected(j.editor.scene,i) || node_group(j.editor.scene.items[i])==path { continue }
+        if !changed { remember_scene(mut j); changed=true }
+        node_set(mut j.editor.scene.items[i].group,path)
+    }
+    if changed { j.editor.revision+=1; j.editor.status=1 }
+    true
+}
+
+// Work on a scratch copy. Rotate exactly on the metre grid using the same
+// positive yaw as engine.trs_y, then translate. Reject the whole proposal if
+// even one member ends up outside the patch or below the dry-land cutoff.
+priv fn transform_nodes(mut scene:Layout,heights:Vec<f32>,dx:i32,dz:i32,turns:i32) -> bool {
+    if dx< -3700 || dx>3700 || dz< -3700 || dz>3700 || turns< -3 || turns>3 { return false }
+    let pivot=scene.items[scene.selected]
+    let angle=(4+turns)%4
+    for i in 0u64..scene.count {
+        if !node_selected(scene,i) { continue }
+        let p=scene.items[i]
+        let x=p.x-pivot.x
+        let z=p.z-pivot.z
+        for _ in 0i32..angle {
+            let old=x
+            x=z
+            z= -old
+        }
+        p.x=pivot.x+x+dx
+        p.z=pivot.z+z+dz
+        p.yaw=(p.yaw+90*angle)%360
+        if p.x< -1850 || p.x>1850 || p.z< -1850 || p.z>1850 ||
+           surface.height(heights,p.x.to_f64(),p.z.to_f64())<0.5 { return false }
+        scene.items[i]=p
+    }
+    true
+}
+
+pub fn project_transform_group(mut j:Journey,dx:i32,dz:i32,turns:i32) -> bool {
+    if !node_editable(j) || j.editor.scene.none { return false }
+    if dx==0 && dz==0 && turns==0 { return true }
+    let scene=j.editor.scene.clone()
+    if !transform_nodes(mut scene,j.heights,dx,dz,turns) {
+        j.editor.status=4
+        return false
+    }
+    remember_scene(mut j)
+    apply_edit(mut j,move scene)
+    true
+}
+
+priv const COPY_KEY:i32 = 3350
+priv const PASTE_KEY:i32 = 3351
+priv const PASTE_HERE_KEY:i32 = 3352
+priv const HERE_KEY:i32 = 3353
+priv const BOX_KEY:i32 = 3354
+priv const BOX_ADD_KEY:i32 = 3355
+
+// What Copy took, with the pivot first. The editor keeps it while the project
+// is open, so it also reaches the other levels.
+priv struct NodeClip {
+    items:Vec<Placement> = []
+    rows:Vec<[i32;15]> = []
+}
+
+priv fn clip_take(j:Journey) -> NodeClip {
+    let clip=NodeClip {}
+    if !node_editable(j) || j.editor.scene.none { return move clip }
+    let pivot=j.editor.scene.selected
+    clip.items.push(j.editor.scene.items[pivot])
+    for i in 0u64..j.editor.scene.count {
+        if i!=pivot && j.editor.scene.active[i] { clip.items.push(j.editor.scene.items[i]) }
+    }
+    for p in clip.items {
+        if component_of(j.editor.scene.game,p.id) is .Some(at) { clip.rows.push(j.editor.scene.game.components[at]) }
+    }
+    move clip
+}
+
+priv fn clip_id(clip:NodeClip,first:i32,id:i32) -> Option<i32> {
+    for k in 0u64..clip.items.len() { if clip.items[k].id==id { return .Some(first+k.to_i32()) } }
+    .None
+}
+
+priv fn clip_fits(j:Journey,clip:NodeClip,dx:i32,dz:i32) -> bool {
+    for p in clip.items {
+        let x=p.x+dx
+        let z=p.z+dz
+        if p.slot<0 || p.slot>=j.editor.slots || x< -1850 || x>1850 || z< -1850 || z>1850 ||
+           surface.height(j.heights,x.to_f64(),z.to_f64())<0.5 { return false }
+    }
+    true
+}
+
+// Add the copies, moved by whole metres, and select them. They stand to each
+// other as the originals do. A link between two copies leads to the copy, and
+// any other link stays while its target is in this scene. All or nothing, in
+// one undo step. The answer is empty, or says why nothing happened.
+priv fn clip_paste(mut j:Journey,clip:NodeClip,dx:i32,dz:i32) -> str {
+    let n=clip.items.len()
+    if n==0 { return "Copy an object first.   {copy}" }
+    if !j.editor.project || !j.settings.open || j.view!=COAST || j.editor.scene.count>MAX_PLACEMENTS {
+        return "Finish the current action first."
+    }
+    let room=MAX_PLACEMENTS-j.editor.scene.count
+    if n>room { return "This scene has room for $room more objects, and this would add $n." }
+    let first=j.editor.scene.next_id
+    if first>=ID_LIMIT-n.to_i32() { return "Entity ID range exhausted." }
+    if !clip_fits(j,clip,dx,dz) {
+        return if j.islands.stream.active==surface.GRID { "No room there. Keep X and Z within 1850 m of the origin." }
+               else { "No room there. Choose dry land within the island." }
+    }
+    let scene=j.editor.scene.clone()
+    scene.selected=scene.count
+    scene.active=[false;128]
+    scene.none=false
+    for k in 0u64..n {
+        let p=clip.items[k]
+        p.x+=dx
+        p.z+=dz
+        p.id=first+k.to_i32()
+        scene.items[scene.count]=p
+        if k>0 { scene.active[scene.count]=true }
+        scene.count+=1
+    }
+    scene.next_id=first+n.to_i32()
+    for old in clip.rows {
+        let row=old
+        row[COLUMN_ID]=clip_id(clip,first,old[COLUMN_ID]) ?? continue
+        let link=old[COLUMN_LINK]
+        if link!=0 && clip_id(clip,first,link) is .Some(copy) { row[COLUMN_LINK]=copy }
+        else if link!=0 && !placement_exists(j.editor.scene,link) { row[COLUMN_LINK]=0 }
+        component_add(mut scene.game,row)
+    }
+    remember_scene(mut j)
+    apply_edit(mut j,move scene)
+    ""
+}
+
+// Where copies go when nobody points at a place: where the originals stood if
+// that is empty, as in another level, and else beside them. What touches an
+// original already, such as the floor below it, may touch its copy too.
+priv fn clip_place(j:Journey,clip:NodeClip) -> Option<(i32,i32)> {
+    if clip.items.is_empty() { return .None }
+    let count=j.editor.scene.count
+    let taken=false
+    for i in 0u64..count {
+        for p in clip.items { if p.x==j.editor.scene.items[i].x && p.z==j.editor.scene.items[i].z { taken=true } }
+    }
+    if !taken && clip_fits(j,clip,0,0) { return .Some((0i32,0i32)) }
+    let reach:Vec<f64> = []
+    let x0=1.0e9
+    let x1= -1.0e9
+    let z0=1.0e9
+    let z1= -1.0e9
+    for p in clip.items {
+        let r=placement_radius(j.editor,p)
+        reach.push(r)
+        x0=std.num.min(x0,p.x.to_f64()-r)
+        x1=std.num.max(x1,p.x.to_f64()+r)
+        z0=std.num.min(z0,p.z.to_f64()-r)
+        z1=std.num.max(z1,p.z.to_f64()+r)
+    }
+    let wide=(x1-x0).ceil().to_i32()
+    let deep=(z1-z0).ceil().to_i32()
+    // How far each copy has to stay from everything its original is clear of.
+    let apart:Vec<[i32;3]> = []
+    for i in 0u64..count {
+        let o=j.editor.scene.items[i]
+        let far=placement_radius(j.editor,o)
+        let original=for p in clip.items { if p==o { break true } } else { false }
+        for k in 0u64..clip.items.len() {
+            let p=clip.items[k]
+            let gap=(reach[k]+far).ceil().to_i32()
+            if original || (p.x-o.x).abs()>=gap || (p.z-o.z).abs()>=gap { apart.push([p.x-o.x,p.z-o.z,gap]) }
+        }
+    }
+    for step in 0i32..96i32 {
+        let ring=step/8+1
+        let dir=(step%8).to_u64()
+        let dx=ring*wide*[1i32,-1,0,0,1,-1,1,-1][dir]
+        let dz=ring*deep*[0i32,0,1,-1,1,1,-1,-1][dir]
+        if !clip_fits(j,clip,dx,dz) { continue }
+        let free=for a in apart {
+            if (a[0]+dx).abs()<a[2] && (a[1]+dz).abs()<a[2] { break false }
+        } else { true }
+        if free { return .Some((dx,dz)) }
+    }
+    .None
+}
+
+// Remove everything that is selected, in one step. Returns how many went.
+priv fn project_remove(mut j:Journey) -> i32 {
+    if !node_editable(j) || j.editor.scene.none { return 0 }
+    let scene=j.editor.scene.clone()
+    let kept=0u64
+    let gone=0i32
+    for i in 0u64..j.editor.scene.count {
+        let p=j.editor.scene.items[i]
+        if node_selected(j.editor.scene,i) { game_forget(mut scene.game,p.id); gone+=1; continue }
+        scene.items[kept]=p
+        kept+=1
+    }
+    for i in kept..j.editor.scene.count { scene.items[i]=Placement {} }
+    scene.count=kept
+    scene.selected=0
+    scene.active=[false;128]
+    scene.none=kept!=0
+    if kept==0 { j.lantern=false }
+    remember_scene(mut j)
+    apply_edit(mut j,move scene)
+    gone
+}
+
+// Copy, Paste, or Paste where the person points. Returns what to tell them.
+priv fn clip_key(mut j:Journey,mut clip:NodeClip,key:i32,screen_x:f64,screen_y:f64) -> str {
+    if key==COPY_KEY {
+        let taken=clip_take(j)
+        let n=taken.items.len()
+        if n==0 { return "Click an object first. Then copy it." }
+        clip=move taken
+        return if n==1 { "Copied. {paste} puts it where you point." } else { "Copied $n objects. {paste} puts them where you point." }
+    }
+    if clip.items.is_empty() { return "Copy an object first.   {copy}" }
+    let by=clip_place(j,clip) ?? (0i32,0i32)
+    if key==PASTE_HERE_KEY {
+        let at=land_at(j,screen_x,screen_y) ?? return "Point at the ground and paste again."
+        by=(at.0-clip.items[0].x,at.1-clip.items[0].z)
+    }
+    // The same thing twice in one place looks like nothing happened.
+    for p in clip.items {
+        for i in 0u64..j.editor.scene.count {
+            let o=j.editor.scene.items[i]
+            if o.slot==p.slot && o.x==p.x+by.0 && o.z==p.z+by.1 {
+                return "The same object stands there already. Point at another place and paste again."
+            }
+        }
+    }
+    let why=clip_paste(mut j,clip,by.0,by.1)
+    if !why.is_empty() { return move why }
+    let n=clip.items.len()
+    if n==1 { "Pasted a copy. {undo} takes it back." } else { "Pasted $n objects. {undo} takes them back." }
+}
+
+// What was selected before a right click. The menu's first line moves that,
+// even when the click selected something else, such as the floor.
+priv struct NodePick {
+    selected:u64 = 0
+    active:[bool;128] = [false;128]
+    none:bool = true
+    revision:i32 = -1
+}
+
+// Look at the point below the mouse, and select an object there. Returns 0
+// for nothing, 1 for the ground and 2 for an object.
+priv fn nodes_here(mut j:Journey,mut before:NodePick,screen_x:f64,screen_y:f64) -> i32 {
+    before=NodePick { selected:j.editor.scene.selected,active:j.editor.scene.active,none:j.editor.scene.none || j.editor.scene.count==0 }
+    let hit=picked_node(j,screen_x,screen_y)
+    if hit>=0 && !node_selected(j.editor.scene,hit.to_u64()) { let _=project_select(mut j,hit) }
+    before.revision=j.editor.revision
+    if hit>=0 { return 2 }
+    if land_at(j,screen_x,screen_y) is .Some(_) { 1 } else { 0 }
+}
+
+priv fn nodes_move_here(mut j:Journey,before:NodePick,screen_x:f64,screen_y:f64) {
+    if before.revision==j.editor.revision && !before.none && before.selected<j.editor.scene.count {
+        j.editor.scene.selected=before.selected
+        j.editor.scene.active=before.active
+        j.editor.scene.none=false
+    }
+    if lock_holds(j,132) { j.editor.status=LOCKED; return }
+    point_at_land(mut j,screen_x,screen_y)
+}
+
+// Where a point of the world shows in the view, the way back from
+// pointer_direction. Nothing for a point behind the camera.
+priv fn view_point(p:surface.Pilot,x:f64,y:f64,z:f64) -> Option<(f64,f64)> {
+    let yaw=p.yaw.sin_cos()
+    let pitch=p.pitch.sin_cos()
+    let dx=x-p.x
+    let dy=y-p.y
+    let dz=z-p.z
+    let ahead=dx*yaw.0-dz*yaw.1
+    let depth=ahead*pitch.1+dy*pitch.0
+    if depth<0.5 { return .None }
+    .Some(((dx*yaw.1+dz*yaw.0)/(0.59*depth),(dy*pitch.1-ahead*pitch.0)/(0.59*depth)))
+}
+
+// A box takes the objects whose middle lies inside it, also those behind
+// others. With add, the selection and its pivot stay. An empty box clears it.
+priv fn project_box(mut j:Journey,x0:f64,y0:f64,x1:f64,y1:f64,add:bool) -> i32 {
+    if !node_editable(j) || !(x0+y0+x1+y1).is_finite() { return 0 }
+    let keep=add && !j.editor.scene.none
+    let first=if keep { j.editor.scene.selected } else { MAX_PLACEMENTS }
+    let active=if keep { j.editor.scene.active } else { [false;128] }
+    for i in 0u64..j.editor.scene.count {
+        let p=j.editor.scene.items[i]
+        let (tall,lift)=shown_size(j.editor.scene,p)
+        let (x,y)=view_point(j.pilot,p.x.to_f64(),placement_floor(j,p)+lift+tall*0.5,p.z.to_f64()) ?? continue
+        if out_of_reach(j,i) || x<std.num.min(x0,x1) || x>std.num.max(x0,x1) || y<std.num.min(y0,y1) || y>std.num.max(y0,y1) { continue }
+        if first==MAX_PLACEMENTS { first=i } else if i!=first { active[i]=true }
+    }
+    j.editor.scene.none=first==MAX_PLACEMENTS
+    if first<MAX_PLACEMENTS { j.editor.scene.selected=first }
+    j.editor.scene.active=active
+    j.editor.revision+=1
+    node_count(j.editor.scene)
+}
+
+// Hide and lock are about working in a full level. A hidden object is not drawn
+// while editing, and a locked one keeps its place, size and shape. The mouse
+// passes both in the view, so they are chosen in the Outliner.
+priv const HIDE_KEY:i32 = 7100
+priv const LOCK_KEY:i32 = 7228
+priv const HIDE_GROUP_KEY:i32 = 1461
+priv const LOCK_GROUP_KEY:i32 = 1462
+priv const SHOW_ALL_KEY:i32 = 1463
+priv const LOCKED:i32 = 10
+
+priv fn listed(ids:Vec<i32>,id:i32) -> bool {
+    for v in ids { if v==id { return true } }
+    false
+}
+
+priv fn out_of_reach(j:Journey,i:u64) -> bool {
+    let id=j.editor.scene.items[i].id
+    listed(j.editor.hidden,id) || listed(j.editor.locked,id)
+}
+
+// Everything that would change the place, size or shape of what is selected.
+priv fn lock_holds(j:Journey,key:i32) -> bool {
+    if j.editor.locked.is_empty() { return false }
+    let edits=(key>=128 && key<=132) || (key>=136 && key<=141) || (key>=209 && key<=212) || in_group(key,ASSIGN_KEY) ||
+              key=='x' || key=='t' || (key>='1' && key<='4')
+    if !edits { return false }
+    for i in 0u64..j.editor.scene.count {
+        if node_selected(j.editor.scene,i) && listed(j.editor.locked,j.editor.scene.items[i].id) { return true }
+    }
+    false
+}
+
+// An object by its row, or a whole group by its path. A group that is only
+// partly hidden or locked becomes so completely first. Returns what to say.
+priv fn veil_key(mut j:Journey,key:i32,path:str) -> str {
+    if key==SHOW_ALL_KEY {
+        let n=j.editor.hidden.len()
+        j.editor.hidden.clear()
+        j.editor.revision+=1
+        return if n==0 { "Nothing is hidden." } else { "Everything shows again." }
+    }
+    let hide=key==HIDE_GROUP_KEY || (key>=HIDE_KEY && key<LOCK_KEY)
+    let ids:Vec<i32> = []
+    if key==HIDE_GROUP_KEY || key==LOCK_GROUP_KEY {
+        if path.is_empty() { return "" }
+        for i in 0u64..j.editor.scene.count {
+            let folder=node_group(j.editor.scene.items[i])
+            if folder==path || folder.starts_with("$path/") { ids.push(j.editor.scene.items[i].id) }
+        }
+    } else {
+        let i=(key-(if hide { HIDE_KEY } else { LOCK_KEY })).to_u64()
+        if i<j.editor.scene.count { ids.push(j.editor.scene.items[i].id) }
+    }
+    if ids.is_empty() { return "" }
+    let old=if hide { j.editor.hidden.clone() } else { j.editor.locked.clone() }
+    let add=false
+    for id in ids { if !listed(old,id) { add=true } }
+    let next:Vec<i32> = []
+    for id in old { if !listed(ids,id) { next.push(id) } }
+    if add { for id in ids { next.push(id) } }
+    if hide { j.editor.hidden=move next } else { j.editor.locked=move next }
+    if hide && add { deselect_hidden(mut j) }
+    j.editor.revision+=1
+    let what=if ids.len()==1 { "It" } else { "${ids.len()} objects" }
+    let verb=if ids.len()==1 { "is" } else { "are" }
+    if hide && add { "$what $verb hidden here and still in the game." }
+    else if hide { if ids.len()==1 { "It shows again." } else { "$what show again." } }
+    else if add { "$what $verb locked. The mouse passes, and nothing moves or removes it." }
+    else { "$what can be changed again." }
+}
+
+// What cannot be seen should not be moved by accident.
+priv fn deselect_hidden(mut j:Journey) {
+    let scene=j.editor.scene.clone()
+    let first=MAX_PLACEMENTS
+    let active=[false;128]
+    for i in 0u64..scene.count {
+        if !node_selected(scene,i) || listed(j.editor.hidden,scene.items[i].id) { continue }
+        if first==MAX_PLACEMENTS || i==scene.selected { if first<MAX_PLACEMENTS { active[first]=true }; first=i }
+        else { active[i]=true }
+    }
+    j.editor.scene.active=active
+    if first==MAX_PLACEMENTS { j.editor.scene.none=true } else { j.editor.scene.selected=first }
+}

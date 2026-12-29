@@ -1,0 +1,93 @@
+namespace play
+
+/// A single directed fan of droplets, sparks or grit in Y-up metres.
+/// Sampling is a pure function of the seed and elapsed tick. Authors may
+/// seek, pause or sample two cameras without advancing any particle pool.
+pub struct Burst {
+    pub seed:u32 = 1
+    pub count:u32 = 20
+    pub lifetime:u32 = 36
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub nx:f64 = 1.0
+    pub nz:f64 = 0.0
+    pub spread:f64 = 1.48       // radians to either side of the axis
+    pub hollow:f64 = 0.0        // half angle left open around the axis
+    pub offset:f64 = 0.30       // leave an opening at the source
+    pub speed:f64 = 6.0
+    pub lift:f64 = 5.0
+    pub gravity:f64 = 40.0
+    pub drag:f64 = 2.8
+    pub size:f64 = 0.074
+}
+
+pub const BURST_LIMIT:u64 = 32
+pub const BURST_STRIDE:u64 = 8
+
+priv fn burst_valid(b:Burst) -> bool {
+    b.count>0 && b.count.to_u64()<=BURST_LIMIT && b.lifetime>0 && b.lifetime<=240 &&
+        b.x.abs()<=100000.0 && b.y.abs()<=100000.0 && b.z.abs()<=100000.0 &&
+        b.nx.abs()<=10000.0 && b.nz.abs()<=10000.0 && b.nx*b.nx+b.nz*b.nz>=0.000001 &&
+        b.spread>=0.0 && b.spread<=std.f64.PI && b.hollow>=0.0 && b.hollow<=b.spread && b.offset>=0.0 && b.offset<=10.0 &&
+        b.speed>=0.0 && b.speed<=100.0 && b.lift>=0.0 && b.lift<=100.0 &&
+        b.gravity>=0.01 && b.gravity<=300.0 && b.drag>=0.0 && b.drag<=50.0 && b.size>0.0 && b.size<=5.0
+}
+
+// An independent stream per burst. Sampling a different effect cannot
+// influence the next gameplay decision or the appearance of this one.
+@derive(Copy)
+priv struct Scatter { bits:u32 }
+priv fn scatter_next(mut s:Scatter) -> f64 {
+    let x=s.bits
+    x=x^(x<<13)
+    x=x^(x>>17)
+    x=x^(x<<5)
+    s.bits=x
+    (x>>8).to_f64()/16777216.0
+}
+
+/// Writes one 8-float row per live particle in stable emission order.
+/// [x,y,z,radius,opacity,variation,landed,index]. On landing at the source
+/// plane, a drop becomes a stationary, expanding mark for at most six ticks.
+/// Invalid input or insufficient capacity leaves the entire output untouched.
+pub fn burst_rows(b:Burst,age:u32,mut out:[f32]) -> u32 {
+    if !burst_valid(b) || age>=b.lifetime || out.len()<b.count.to_u64()*BURST_STRIDE { return 0 }
+    let rng=Scatter { bits:if b.seed==0 { 0x7a5163d5u32 } else { b.seed } }
+    let norm=(b.nx*b.nx+b.nz*b.nz).sqrt()
+    let t=age.to_f64()/120.0
+    let fade=std.num.min(1.0,(b.lifetime-age).to_f64()/9.0)
+    let used=0u64
+    for i in 0u64..b.count.to_u64() {
+        // Stratify the fan so a short burst always shows its bearing.
+        let arc=(i.to_f64()+scatter_next(mut rng))*2.0/b.count.to_f64()-1.0
+        let angle=(b.spread-b.hollow)*arc+(if arc>=0.0 { b.hollow } else { -b.hollow })
+        let c=angle.cos()/norm
+        let s=angle.sin()/norm
+        let offset=b.offset*(0.7+0.8*scatter_next(mut rng))
+        let speed=b.speed*(0.4+0.8*scatter_next(mut rng))
+        let lift=b.lift*(0.45+0.55*scatter_next(mut rng))
+        let radius=b.size*(0.52+0.68*scatter_next(mut rng))
+        let variation=scatter_next(mut rng)
+        // Ballistic vertical motion. Planar drag decreases velocity as
+        // 1/(1+drag*t)^2. Solve the instant of landing, even on a seek.
+        let touch=2.0*lift/b.gravity
+        let after=(t-touch)*120.0
+        if after>=6.0 { continue }
+        let travel=std.num.min(t,touch)
+        let d=offset+speed*travel/(1.0+b.drag*travel)
+        let height=travel*(lift-0.5*b.gravity*travel)
+        let j=used*BURST_STRIDE
+        out[j]=(b.x+(b.nx*c-b.nz*s)*d).to_f32()
+        out[j+1]=(b.y+0.022+std.num.max(0.0,height)).to_f32()
+        out[j+2]=(b.z+(b.nz*c+b.nx*s)*d).to_f32()
+        out[j+3]=(radius*(if after<0.0 { 1.0-0.48*t/touch } else { 0.75+0.29*after })).to_f32()
+        let pulse=if after<0.0 { std.num.min(1.0,0.65+age.to_f64()*0.07) } else { (1.0-after/6.0)*0.58 }
+        out[j+4]=(fade*pulse).to_f32()
+        out[j+5]=variation.to_f32()
+        out[j+6]=if after<0.0 { 0.0f32 } else { 1.0f32 }
+        out[j+7]=i.to_f32()
+        used+=1
+    }
+    used.to_u32()
+}

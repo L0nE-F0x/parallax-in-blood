@@ -1,0 +1,96 @@
+namespace basinweb
+
+// Opt-in bridge. The client owns a separate opaque state buffer for each
+// field. All other buffers are borrowed for one call. See BASIN.md.
+@export("px_basin_abi")
+pub fn layout(which:u32) -> u32 {
+    match which {
+        0 => 1
+        1 => std.mem.size_of<play.Basin>().to_u32()
+        2 => std.mem.align_of<play.Basin>().to_u32()
+        3 => 4
+        4 => play.BASIN_SIDE
+        5 => play.BASIN_SAVE_LIMIT.to_u32()
+        6 => 12
+        7 => 10
+        _ => 0
+    }
+}
+
+priv fn yes(value:bool) -> u32 { if value { 1u32 } else { 0u32 } }
+
+@export("px_basin_init")
+pub fn init(mut b:play.Basin,nx:u32,nz:u32,spacing:f64) -> u32 {
+    yes(play.basin_init(mut b,nx,nz,spacing))
+}
+
+@export("px_basin_cell")
+pub fn cell(mut b:play.Basin,x:u32,z:u32,bed:f64,depth:f64,wall:u32) -> u32 {
+    yes(wall<=1 && play.basin_cell(mut b,x,z,bed,depth,wall!=0))
+}
+
+@export("px_basin_gate")
+pub fn gate(mut b:play.Basin,x:u32,z:u32,along_x:u32,closed:u32) -> u32 {
+    yes(along_x<=1 && closed<=1 && play.basin_gate(mut b,x,z,along_x!=0,closed!=0))
+}
+
+@export("px_basin_impulse")
+pub fn impulse(mut b:play.Basin,x:u32,z:u32,vx:f64,vz:f64) -> u32 {
+    yes(play.basin_impulse(mut b,x,z,vx,vz))
+}
+
+@export("px_basin_step")
+pub fn step(mut b:play.Basin,count:u32) -> u32 {
+    if count==0 || count>120 || (count>1 && play.basin_stats(b).tick>4294967295-count) { return 0 }
+    for _ in 0u32..count { if !play.basin_step(mut b) { return 0 } }
+    1
+}
+
+@export("px_basin_grid")
+pub fn grid(b:play.Basin,mut out:[f32]) -> u32 { yes(play.basin_grid(b,mut out)) }
+
+@export("px_basin_sample")
+pub fn sample(b:play.Basin,x:f64,z:f64,mut out:[f64]) -> u32 {
+    if out.len()!=10 { return 0 }
+    let s=play.basin_sample(b,x,z) ?? return 0
+    let row=[s.bed,s.depth,s.height,s.vx,s.vz,s.nx,s.ny,s.nz,yes(s.wet).to_f64(),yes(s.wall).to_f64()]
+    for i in 0u64..out.len() { out[i]=row[i] }
+    1
+}
+
+@export("px_basin_stats")
+pub fn stats(b:play.Basin,mut out:[f64]) -> u32 {
+    if out.len()!=12 { return 0 }
+    let s=play.basin_stats(b)
+    if s.nx==0 { return 0 }
+    let row=[s.nx.to_f64(),s.nz.to_f64(),s.spacing,s.tick.to_f64(),s.wet.to_f64(),s.volume,s.error,
+             s.max_depth,s.max_speed,s.substeps.to_f64(),s.clamped.to_f64(),s.bytes.to_f64()]
+    for i in 0u64..out.len() { out[i]=row[i] }
+    1
+}
+
+@export("px_basin_float")
+pub fn lift(b:play.Basin,x:f64,z:f64,mut values:[f64]) -> u32 {
+    if values.len()!=4 { return 0 }
+    let s=play.basin_sample(b,x,z) ?? return 0
+    let body=play.Buoy { y:values[0],vy:values[1],height:values[2],density:values[3] }
+    if !play.basin_float(mut body,s) { return 0 }
+    values[0]=body.y
+    values[1]=body.vy
+    1
+}
+
+@export("px_basin_save")
+pub fn save(b:play.Basin,mut out:[u8]) -> u32 {
+    let data=play.basin_save(b)
+    if data.len()>out.len() { return 0 }
+    for i in 0u64..data.len() { out[i]=data[i] }
+    data.len().to_u32()
+}
+
+@export("px_basin_load")
+pub fn load(mut b:play.Basin,bytes:[u8]) -> u32 {
+    let next=play.basin_load(bytes) ?? return 0
+    b=move next
+    1
+}

@@ -1,0 +1,372 @@
+namespace assets
+
+// Exact local rotation mask. Children inherit their parent's new frame,
+// but keep every local animation channel unless explicitly selected.
+priv struct LayerPlan {
+    base:u64
+    clip:u64
+    state:str
+    name:str
+    nodes:Vec<u64>
+    protect:Vec<u64> = []
+    start:u64 = 0
+    end:Option<u64> = .None
+    blend:u64 = 0
+    weight:f64 = 1.0
+    mode:str = "add"
+}
+
+priv fn layer_ids(rows:std.json.Cursor,key:str) -> Vec<u64> fails { std.json.Bad, Unfit } {
+    if !(rows.kind()? is .Array) { fail Unfit { why:"Expected a list of node IDs in '$key'." } }
+    let list=rows
+    let ids:Vec<u64> = []
+    while list.next_elem()? is .Some(node) {
+        if ids.len()>=32 { fail Unfit { why:"Use at most 32 node IDs in '$key'." } }
+        let id=node.as_u64() ?? fail Unfit { why:"Use nonnegative node IDs in '$key'." }
+        for other in ids {
+            if id==other { fail Unfit { why:"Node $id appears twice in '$key'." } }
+        }
+        ids.push(id)
+    }
+    move ids
+}
+
+priv fn layer_plan(data:[u8]) -> LayerPlan fails { std.json.Bad, Invalid, Unfit } {
+    let cursor=std.json.Cursor.new(data)
+    let doc=cursor.next_doc()? ?? fail Invalid {}
+    if !cursor.at_end() { fail Invalid {} }
+    pin_fields(doc,["schema","base","clip","name","state","nodes","protect","start","end","blend","weight","mode"])?
+    if doc.field("schema")?.as_u64()?!=1 { fail Unfit { why:"Use layer plan schema 1." } }
+    let plan=LayerPlan {
+        base:doc.field("base")?.as_u64()?,
+        clip:doc.field("clip")?.as_u64()?,
+        name:doc.field("name")?.as_str()?,
+        state:doc.field("state")?.as_str()?,
+        nodes:layer_ids(doc.field("nodes")?,"nodes")?
+    }
+    if doc.get_field("protect")? is .Some(rows) { plan.protect=layer_ids(rows,"protect")? }
+    if doc.get_field("start")? is .Some(value) {
+        plan.start=value.as_u64() ?? fail Unfit { why:"Use a nonnegative integer tick for 'start'." }
+    }
+    if doc.get_field("end")? is .Some(value) {
+        let tick=value.as_u64() ?? fail Unfit { why:"Use a nonnegative integer tick for 'end'." }
+        plan.end=.Some(tick)
+    }
+    if doc.get_field("blend")? is .Some(value) {
+        plan.blend=value.as_u64() ?? fail Unfit { why:"Use a nonnegative integer tick count for 'blend'." }
+    }
+    if doc.get_field("weight")? is .Some(value) {
+        plan.weight=value.as_f64() ?? fail Unfit { why:"Use a number for 'weight'." }
+    }
+    if doc.get_field("mode")? is .Some(value) {
+        plan.mode=value.as_str() ?? fail Unfit { why:"Use 'add' or 'replace' for 'mode'." }
+    }
+    if plan.base==plan.clip { fail Unfit { why:"Choose different clip IDs for 'base' and 'clip'." } }
+    let known=for s in 0u64..TAKES { if state_name(s)==plan.state { break true } } else { false }
+    if !known { fail Unfit { why:"Select idle, move, dash, hurt, cheer, attack, jump, die or run." } }
+    let control=for ch in plan.name.chars() { if ch<' ' { break true } } else { false }
+    if control || plan.name.len()>128 || plan.name.trim().is_empty() {
+        fail Unfit { why:"Give the new clip a name of 1 to 128 bytes without control characters." }
+    }
+    if plan.nodes.is_empty() { fail Unfit { why:"Select at least one local rotation in 'nodes'." } }
+    if plan.mode!="add" && plan.mode!="replace" { fail Unfit { why:"Use mode 'add' or 'replace'." } }
+    if !(plan.weight>0.0 && plan.weight<=1.0) { fail Unfit { why:"Use a layer weight above zero and at most one." } }
+    move plan
+}
+
+priv fn layer_end(base:Clip,overlay:Clip,plan:LayerPlan) -> u64 fails { Unfit } {
+    let ticks=clip_ticks(base)
+    if base.end<=base.begin || overlay.end<=overlay.begin || ticks>1200 || clip_ticks(overlay)>1200 {
+        fail Unfit { why:"Select two clips with positive duration up to 1200 ticks each." }
+    }
+    let end=plan.end ?? ticks
+    if plan.start>=end || end>ticks || plan.blend>120 || 2*plan.blend>end-plan.start {
+        fail Unfit { why:"Use 0 ≤ start < end ≤ $ticks. Blend must be 0–120 ticks and fit twice inside that interval." }
+    }
+    end
+}
+
+// Blender often writes a constant scale with a little float32 jitter.
+// Match the rigid frame tolerance in quat_local. Cubic tangents can
+// introduce motion even when the endpoint samples are identical.
+priv fn layer_constant_scale(track:Track) -> bool {
+    let low=1e9f64
+    let high=0.0f64
+    for i in 0u64..track.values.len() {
+        let v=track.values[i]
+        if track.mode==2 && (i/3)%3!=1 {
+            if v!=0.0 { return false }
+            continue
+        }
+        low=std.num.min(low,v)
+        high=std.num.max(high,v)
+    }
+    low>=1e-9 && high-low<=low*2e-6
+}
+
+priv fn layer_affected(rig:RigSource,plan:LayerPlan,base:Clip,overlay:Clip) -> Vec<u64> fails { Unfit, Invalid } {
+    let book=rig.book
+    let count=book.limbs.len()
+    let eligible=rig_influence(rig)
+    let palette:Vec<bool> = Vec.filled(count,false)
+    let selected:Vec<bool> = Vec.filled(count,false)
+    let lineage:Vec<bool> = Vec.filled(count,false)
+    for joint in rig.joints { palette[joint.limb]=true }
+    let rest:Vec<[f64;16]> = Vec.filled(count,identity4())
+    let _=sample_nodes(book,.None,0.0,mut rest)?
+    for id in plan.nodes {
+        check_mapped(book,id,"layer")?
+        if !eligible[id] { fail Unfit { why:"Node $id does not affect the active skin." } }
+        let above=false
+        let ancestor=book.limbs[id].parent
+        while ancestor>=0 {
+            let node=ancestor.to_u64()
+            if palette[node] { above=true }
+            lineage[node]=true
+            ancestor=book.limbs[node].parent
+        }
+        if !above { fail Unfit { why:"Node $id is a root or has no parent joint. Choose joints below the top of the skin." } }
+        let _=quat_local([0.0,0.0,0.0,1.0],rest[id]) ?? fail Unfit {
+            why:"Node $id has a reflected, sheared or unevenly scaled rest frame. Apply transforms before layering."
+        }
+        let _=quat_local([0.0,0.0,0.0,1.0],parent_axis(book,rest,id)) ?? fail Unfit {
+            why:"Node $id has an unsupported parent transform. Apply transforms before layering."
+        }
+        selected[id]=true
+        lineage[id]=true
+    }
+    for track in base.tracks {
+        if track.path==2 && lineage[track.limb] && !layer_constant_scale(track) {
+            fail Unfit { why:"Base clip animates scale at node ${track.limb} in the selected hierarchy." }
+        }
+    }
+    for track in overlay.tracks {
+        if track.path==2 && lineage[track.limb] && !layer_constant_scale(track) {
+            fail Unfit { why:"Source clip animates scale at node ${track.limb} in the selected hierarchy." }
+        }
+    }
+    let affected:Vec<u64> = []
+    for node in book.order {
+        let parent=book.limbs[node].parent
+        if parent>=0 && selected[parent.to_u64()] { selected[node]=true }
+        if selected[node] {
+            if book.limbs[node].unseen { fail Unfit { why:"The mask also moves hidden collision node $node. Select a narrower branch." } }
+            affected.push(node)
+        }
+    }
+    for id in plan.protect {
+        if id>=count || book.limbs[id].parent== -2 || book.limbs[id].unseen {
+            fail Unfit { why:"Protected node $id is outside the active rig." }
+        }
+        if selected[id] { fail Unfit { why:"Protected node $id would move. Remove it and its ancestors from 'nodes'." } }
+    }
+    move affected
+}
+
+priv fn layer_weight(plan:LayerPlan,end:u64,tick:u64) -> f64 {
+    if tick<plan.start || tick>end { return 0.0 }
+    let inside=std.num.min(tick-plan.start,end-tick)
+    if inside>=plan.blend { return plan.weight }
+    let t=inside.to_f64()/plan.blend.to_f64()
+    plan.weight*t*t*(3.0-2.0*t)
+}
+
+priv fn layer_track(clip:Clip,node:u64) -> Option<u64> {
+    for i in 0u64..clip.tracks.len() {
+        if clip.tracks[i].limb==node && clip.tracks[i].path==1 { return .Some(i) }
+    }
+    .None
+}
+
+// A zero key can be hidden by interpolation or a short mask interval.
+// Check the authored values, excluding CUBICSPLINE's tangent rows.
+priv fn layer_check_keys(track:Track) fails { Unfit } {
+    for i in 0u64..track.times.len() {
+        let at=if track.mode==2 { i*12+4 } else { i*4 }
+        let norm=0.0f64
+        for k in 0u64..4 { norm+=track.values[at+k]*track.values[at+k] }
+        if !(norm>=1e-18 && norm.is_finite()) {
+            fail Unfit { why:"Invalid rotation on node ${track.limb} at key $i." }
+        }
+    }
+}
+
+priv fn layer_sample(clip:Clip,id:Option<u64>,t:f64,rest:[f64;10]) -> [f64;4] fails { Unfit } {
+    let trs=rest
+    if id is .Some(i) {
+        sample_track(clip.tracks[i],t,mut trs)
+        let norm=trs[3]*trs[3]+trs[4]*trs[4]+trs[5]*trs[5]+trs[6]*trs[6]
+        if !(norm>=1e-18 && norm.is_finite()) {
+            fail Unfit { why:"Invalid rotation on node ${clip.tracks[i].limb} at $t seconds." }
+        }
+    }
+    trs_rotation(trs)
+}
+
+priv fn layer_keys(book:Book,base:Clip,overlay:Clip,plan:LayerPlan,end:u64) -> Vec<BoneKeys> fails { Unfit } {
+    let ticks=clip_ticks(base)
+    let keys:Vec<BoneKeys> = []
+    let active=false
+    for node in plan.nodes {
+        let from=layer_track(overlay,node) ?? fail Unfit { why:"Source clip ${plan.clip} has no rotation channel on node $node." }
+        let parent=layer_track(base,node)
+        layer_check_keys(overlay.tracks[from])?
+        if parent is .Some(i) { layer_check_keys(base.tracks[i])? }
+        let rest=book.limbs[node].trs
+        let first=layer_sample(overlay,.Some(from),overlay.begin,rest)?
+        let track=BoneKeys { node,values:Vec.with_capacity(ticks+1) }
+        for tick in 0u64..=ticks {
+            let q=layer_sample(base,parent,clip_time(base,tick),rest)?
+            let weight=layer_weight(plan,end,tick)
+            if weight==0.0 { append_rotation(mut track,q); continue }
+            let fraction=(tick-plan.start).to_f64()/(end-plan.start).to_f64()
+            let time=overlay.begin+(overlay.end-overlay.begin)*fraction
+            let gesture=layer_sample(overlay,.Some(from),time,rest)?
+            // Post-multiply in joint coordinates. The overlay's own
+            // starting orientation is the local additive reference.
+            let target=if plan.mode=="add" {
+                quat_compose(q,quat_compose(quat_invert(first),gesture))
+            } else { gesture }
+            let blended=slerp(q,target,weight)
+            let cosine=(q[0]*blended[0]+q[1]*blended[1]+q[2]*blended[2]+q[3]*blended[3]).abs()
+            if cosine<1.0-1e-12 { active=true }
+            append_rotation(mut track,blended)
+        }
+        keys.push(move track)
+    }
+    if !active {
+        fail Unfit { why:"No visible rotation in the selected window. Check the mask, weight and timing, or replace a static pose." }
+    }
+    move keys
+}
+
+priv fn layer_tracks_report(book:Book,base:Clip,result:Clip,plan:LayerPlan,
+                            before:RigChannels,source:RigChannels,after:RigChannels) -> str
+    fails { Invalid, Unfit } {
+    let out="["
+    for i in 0u64..plan.nodes.len() {
+        let node=plan.nodes[i]
+        let old=layer_track(base,node)
+        let index=layer_track(result,node) ?? fail Invalid {}
+        let peak=0.0f64
+        for tick in 0u64..=clip_ticks(base) {
+            let t=clip_time(base,tick)
+            let a=layer_sample(base,old,t,book.limbs[node].trs)?
+            let b=layer_sample(result,.Some(index),t,book.limbs[node].trs)?
+            let dot=(a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]).abs()
+            let angle=std.num.min(dot,1.0).acos()*360.0/std.f64.PI
+            peak=std.num.max(peak,angle)
+        }
+        if i!=0 { out.push(",") }
+        let prior=if before.by_node[node]<0 { "null" } else { "${before.by_node[node]}" }
+        out.push("{\"node\":$node,\"path\":\"rotation\",\"source_channel\":${source.by_node[node]},")
+        out.push("\"base_channel\":$prior,\"target_channel\":${after.by_node[node]},\"peak_deg\":$peak}")
+    }
+    out.push("]")
+    out
+}
+
+// Measure protected scene-space transforms after reimport, including the
+// exact endpoint and rotations, even when the origin would not have moved.
+priv fn layer_protected(book:Book,base:Clip,copy:Book,result:Clip,ids:Vec<u64>) -> str fails { Invalid, Unfit } {
+    if ids.is_empty() { return "[]" }
+    let before:Vec<[f64;16]> = Vec.filled(book.limbs.len(),identity4())
+    let after:Vec<[f64;16]> = Vec.filled(copy.limbs.len(),identity4())
+    let drift:Vec<f64> = Vec.filled(ids.len(),0.0)
+    let matrix:Vec<f64> = Vec.filled(ids.len(),0.0)
+    for tick in 0u64..=clip_ticks(base) {
+        let time=clip_time(base,tick)
+        let _=sample_nodes(book,.Some(base),time,mut before)?
+        let _=sample_nodes(copy,.Some(result),time,mut after)?
+        for i in 0u64..ids.len() {
+            let node=ids[i]
+            let a=before[node]
+            let b=after[node]
+            drift[i]=std.num.max(drift[i],rig_norm(rig_delta(joint_at(a),joint_at(b))))
+            for k in 0u64..16 { matrix[i]=std.num.max(matrix[i],(a[k]-b[k]).abs()) }
+            if matrix[i]>0.0 {
+                fail Unfit { why:"Protected node $node changed at tick $tick. No output was written." }
+            }
+        }
+    }
+    let text="["
+    for i in 0u64..ids.len() {
+        if i!=0 { text.push(",") }
+        text.push("{\"node\":${ids[i]},\"drift_m\":${drift[i]},\"max_matrix_delta\":${matrix[i]}}")
+    }
+    text.push("]")
+    text
+}
+
+priv fn layer_bake(bytes:[u8],plan:LayerPlan,dry_run:bool) -> Pinned fails { std.json.Bad, Invalid, Unfit, GltfError } {
+    let rig=RigSource {}
+    let labels=checked_clips(bytes,mut rig)?
+    let id=labels.len()
+    if plan.base>=id || plan.clip>=id { fail Unfit { why:"Select 'base' and 'clip' from the zero-based IDs in the rig report." } }
+    if id>=MAX_CLIPS { fail Unfit { why:"The asset already contains 128 animations. Free a clip slot before layering." } }
+    for name in labels {
+        if name==plan.name { fail Unfit { why:"That clip name already exists. Choose a unique name." } }
+    }
+    let size=std.bytes.load_u32_le(bytes,12).to_u64()
+    let doc=std.json.Cursor.new(bytes[20..20+size])
+    let bin=bytes[28+size..bytes.len()]
+    let base_doc=doc.field("animations")?.index(plan.base)?
+    let source_doc=doc.field("animations")?.index(plan.clip)?
+    let base=read_clip(bin,rig.book,base_doc)?
+    let overlay=read_clip(bin,rig.book,source_doc)?
+    let end=layer_end(base,overlay,plan)?
+    let affected=layer_affected(rig,plan,base,overlay)?
+    let before=rig_channels(base_doc,base,rig.book.limbs.len())?
+    let source=rig_channels(source_doc,overlay,rig.book.limbs.len())?
+    if source.count>MAX_LIMBS*3 { fail Unfit { why:"The source clip exceeds the layer tool's 3072-channel budget." } }
+    let channels=before.count
+    for node in plan.nodes { if before.by_node[node]<0 { channels+=1 } }
+    if channels>MAX_LIMBS*3 { fail Unfit { why:"No room for these rotations within the 3072-channel budget." } }
+    let keys=layer_keys(rig.book,base,overlay,plan,end)?
+    let baked=write_tracks(doc,bin,base,keys,
+        .AppendLayer { base:plan.base,label:plan.name.clone(),state:plan.state.clone(),previous:move labels })?
+    let check=RigSource {}
+    let model=rig_model(baked.view_of(),mut check)?
+    let state=for s in 0u64..TAKES { if state_name(s)==plan.state { break s } } else { fail Invalid {} }
+    if model.skin.clips.len()!=id+1 || model.skin.clips[id]!=plan.name || model.skin.motions[state].source!=plan.name {
+        fail Unfit { why:"The new layer did not bind to the requested state. Check duplicate names and state bindings." }
+    }
+    let n=std.bytes.load_u32_le(baked.view_of(),12).to_u64()
+    let updated=std.json.Cursor.new(baked[20..20+n])
+    let animation=updated.field("animations")?.index(id)?
+    let result=read_clip(baked[28+n..baked.len()],check.book,animation)?
+    let after=rig_channels(animation,result,check.book.limbs.len())?
+    if result.begin!=base.begin || result.end!=base.end || after.count!=channels {
+        fail Unfit { why:"The layer changed the base duration or channel layout. No output was written." }
+    }
+    let protected=layer_protected(rig.book,base,check.book,result,plan.protect)?
+    let tracks=layer_tracks_report(rig.book,base,result,plan,before,source,after)?
+    let report="{\"ok\":true,\"schema\":1,\"hz\":120,\"dry_run\":$dry_run,\"base\":${plan.base},"
+    report.push("\"source_clip\":${plan.clip},\"target_clip\":$id,\"ticks\":${clip_ticks(base)},\"source_ticks\":${clip_ticks(overlay)},")
+    report.push("\"start\":${plan.start},\"end\":$end,\"blend\":${plan.blend},\"weight\":${plan.weight},\"mode\":\"${plan.mode}\",")
+    report.push("\"state\":${std.json.encode(plan.state)},\"name\":${std.json.encode(plan.name)},\"bytes\":${baked.len()},")
+    report.push("\"tracks\":$tracks,\"protected\":$protected,\"affected_nodes\":[")
+    for i in 0u64..affected.len() {
+        if i!=0 { report.push(",") }
+        report.push("${affected[i]}")
+    }
+    report.push("]}")
+    Pinned { bytes:if dry_run { [] } else { move baked },report }
+}
+
+/// Append a local rotation layer on an existing clip. Dry runs perform the
+/// full bake and reimport, then return only the receipt and an empty buffer.
+pub fn layer_rig(bytes:[u8],data:[u8],dry_run:bool) -> Pinned fails { GltfError } {
+    if data.len()>MAX_PIN_PLAN { fail GltfError { why:"Layer plans accept up to 16 KiB of JSON." } }
+    let plan=layer_plan(data) catch {
+        Unfit { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Expected exactly one layer plan." }
+        std.json.Bad { .. } => fail GltfError { why:"Expected schema 1 with base, clip, name, state and a list of node IDs in nodes." }
+    }
+    layer_bake(bytes,plan,dry_run) catch {
+        Unfit { why } => fail GltfError { why }
+        GltfError { why } => fail GltfError { why }
+        Invalid {} => fail GltfError { why:"Invalid node, transform or animation data in GLB." }
+        std.json.Bad { .. } => fail GltfError { why:"Missing or invalid GLB metadata." }
+    }
+}

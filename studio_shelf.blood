@@ -1,0 +1,217 @@
+namespace parallax
+
+// One window owns this record. Numbers in the asset tray identify project
+// slots, even when two slots happen to point at the same model file.
+@repr(C) @derive(Copy)
+pub struct Shelf {
+    first:i32 = 0
+    fit:i32 = 0
+    step:i32 = 0
+    columns:i32 = 0
+    last:i32 = 0
+    slots:i32 = 0
+    total:i32 = 0
+    selected:i32 = -1
+    edit:u8 = 0
+    place:u8 = 0
+    assign:u8 = 0
+    files:u8 = 0
+    left:f32 = 0.0
+    top:f32 = 0.0
+    width:f32 = 0.0
+    height:f32 = 0.0
+    row_height:f32 = 0.0
+    right:f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct ShelfTile {
+    x:f32 = 0.0
+    y:f32 = 0.0
+    slot:i32 = -1
+    active:i32 = 0
+    add:i32 = 0
+    menu:i32 = 0
+    assign:i32 = 0
+    file:i32 = 0
+}
+
+priv const SHAPE_KEY:i32 = 3360
+priv const SHELF_GAP:f32 = 9.0
+
+priv fn shelf_show(mut s:Shelf,slot:i32) {
+    if slot<0 || slot>=s.total { return }
+    if slot<s.first { s.first=slot/s.step*s.step }
+    if slot>=s.first+s.fit { s.first=(slot-s.fit+s.step)/s.step*s.step }
+}
+
+@export("px_shelf_layout")
+pub fn shelf_layout(mut s:Shelf,d:Docks,slots:i32,selected:i32,count:i32,picked:i32,locked:i32,
+                    edit:i32,saved:i32,external:i32) {
+    if slots<0 || slots>MAX_SLOTS || count<0 || count>MAX_PLACEMENTS.to_i32() ||
+       d.width<1280.0-0.01 || d.height<760.0-0.01 || d.panel[2]<188.0 {
+        s=Shelf {}
+        return
+    }
+    let prev=s
+    s.slots=slots
+    s.selected=if count>0 && selected>=0 && selected<slots { selected } else { -1i32 }
+    s.edit=if edit!=0 { 1u8 } else { 0u8 }
+    s.place=if edit!=0 && count<MAX_PLACEMENTS.to_i32() { 1u8 } else { 0u8 }
+    s.assign=if edit!=0 && picked==1 && locked==0 && s.selected>=0 { 1u8 } else { 0u8 }
+    s.files=if edit!=0 && saved!=0 && external==0 { 1u8 } else { 0u8 }
+    // A full tray has 24 real models and no spurious slot 25.
+    s.total=std.num.min(MAX_SLOTS,slots+1)
+    s.left=d.shelf.x+14.0
+    s.right=d.shelf.x+d.shelf.w-14.0
+    s.top=d.shelf.y+52.0
+    s.height=d.panel[2]-62.0
+    let most=std.num.max(1i32,((s.height+SHELF_GAP)/124.0).to_i32())
+    for pass in 0i32..2 {
+        let room=s.right-s.left
+        for rows in 1i32..most+1 {
+            s.row_height=(s.height+SHELF_GAP)/rows.to_f32()-SHELF_GAP
+            s.width=std.num.clamp(s.row_height*1.12,124.0f32,220.0f32)
+            s.columns=std.num.max(1i32,((room+SHELF_GAP)/(s.width+SHELF_GAP)).to_i32())
+            s.fit=rows*s.columns
+            s.step=if rows>1 { s.columns } else { 1i32 }
+            if s.fit>=s.total { break }
+        }
+        if s.fit>=s.total { break }
+        if pass==0 {
+            s.left+=32.0
+            s.right-=32.0
+        } else { s.width=(room+SHELF_GAP)/s.columns.to_f32()-SHELF_GAP }
+    }
+    s.last=std.num.max(0i32,(s.total-s.fit+s.step-1)/s.step*s.step)
+    s.first=std.num.clamp(prev.first,0i32,s.last)/s.step*s.step
+    // Scroll only on a change. Otherwise a manual scroll away from the
+    // selection would snap straight back on the next frame.
+    if prev.fit>0 && slots>prev.slots { shelf_show(mut s,slots-1) }
+    else if prev.selected!=s.selected || prev.slots!=slots || prev.fit!=s.fit || prev.step!=s.step {
+        shelf_show(mut s,s.selected)
+    }
+}
+
+@export("px_shelf_tile")
+pub fn shelf_tile(s:Shelf,slot:i32,mut t:ShelfTile) {
+    t=ShelfTile {}
+    if slot<0 || slot>=s.total { return }
+    t.slot=slot
+    if slot>=s.first && slot<s.first+s.fit {
+        let k=slot-s.first
+        t.x=s.left+(k%s.columns).to_f32()*(s.width+SHELF_GAP)
+        t.y=s.top+(k/s.columns).to_f32()*(s.row_height+SHELF_GAP)
+    }
+    if s.files!=0 { t.file=IMPORT_KEY+slot }
+    if slot==s.slots { return }
+    if s.selected==slot { t.active=1 }
+    if s.edit!=0 { t.menu=SHAPE_KEY+slot }
+    if s.place!=0 { t.add=ADD_KEY+slot }
+    if s.assign!=0 && s.selected!=slot { t.assign=ASSIGN_KEY+slot }
+}
+
+@export("px_shelf_scroll")
+pub fn shelf_scroll(mut s:Shelf,direction:i32,page:i32) {
+    if direction!=1 && direction!= -1 { return }
+    let distance=if page!=0 { std.num.max(s.step,s.fit-s.step) } else { s.step }
+    s.first=std.num.clamp(s.first+direction*distance,0i32,s.last)
+}
+
+// The host maps physical keys to these intents. Enter uses the same action
+// as the pointer. At the placement limit each model's menu remains reachable.
+@export("px_shelf_nav")
+pub fn shelf_nav(mut s:Shelf,action:i32,intent:i32) -> i32 {
+    if s.edit==0 { return 0 }
+    let last=if s.files!=0 { s.total-1 } else { s.slots-1 }
+    if last<0 { return 0 }
+    let i=if intent==1 { std.num.max(0i32,s.selected) }
+          else if in_group(action,ADD_KEY) { action-ADD_KEY }
+          else if in_group(action,SHAPE_KEY) { action-SHAPE_KEY }
+          else if in_group(action,IMPORT_KEY) && action==IMPORT_KEY+s.slots { s.slots }
+          else { return 0 }
+    if i>last { return 0 }
+    if intent==2 { i-=1 }
+    else if intent==3 { i+=1 }
+    else if intent==4 { i-=s.columns }
+    else if intent==5 { i+=s.columns }
+    else if intent==6 { i=0 }
+    else if intent==7 { i=last }
+    else if intent==8 { i-=s.fit }
+    else if intent==9 { i+=s.fit }
+    else if intent!=1 && intent!=10 { return 0 }
+    i=std.num.clamp(i,0i32,last)
+    shelf_show(mut s,i)
+    let t=ShelfTile {}
+    shelf_tile(s,i,mut t)
+    if intent==10 { return t.menu }
+    if i==s.slots { t.file } else if t.add!=0 { t.add } else { t.menu }
+}
+
+// The host retains the original filename for searches and tooltips. A title
+// hides the import code except where different files would then look alike.
+// A code is 16 lowercase hex digits after '_' or a desktop clock after '-'.
+// Preserve short numbers such as wall_2024.
+priv fn shelf_code(name:[u8]) -> u64 {
+    let hex=name.len()
+    let digits=hex
+    while hex>0 {
+        let b=name[hex-1]
+        if !(b>=48 && b<=57 || b>=97 && b<=102) { break }
+        hex-=1
+    }
+    if hex>1 && name.len()-hex==16 && name[hex-1]==95 { return 16 }
+    while digits>0 && name[digits-1]>=48 && name[digits-1]<=57 { digits-=1 }
+    if digits>1 && name.len()-digits>=11 && name[digits-1]==45 { name.len()-digits } else { 0u64 }
+}
+
+priv fn shelf_equal(a:[u8],b:[u8]) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0u64..a.len() { if a[i]!=b[i] { return false } }
+    true
+}
+
+// Two distinct buffers of 256-byte NUL-terminated rows. Run on label changes
+// only. Compute all plain names before extending any with a unique suffix.
+@export("px_shelf_titles")
+pub fn shelf_titles(raw:[u8],mut labels:[u8],slots:i32) {
+    if slots<=0 || slots>MAX_SLOTS { return }
+    let count=slots.to_u64()
+    if raw.len()<count*256 || labels.len()<count*256 { return }
+    let end=[0u64;24]
+    let code=[0u64;24]
+    let plain=[0u64;24]
+    for i in 0u64..count {
+        let at=i*256
+        let n=at
+        while n<at+255 && raw[n]!=0 { n+=1 }
+        if n>at+4 && raw[n-4]==46 && (raw[n-3]|32)==103 && (raw[n-2]|32)==108 && (raw[n-1]|32)==98 { n-=4 }
+        end[i]=n
+        code[i]=shelf_code(raw[at..n])
+        if code[i]>0 { n-=code[i]+1 }
+        plain[i]=n
+        for k in at..n {
+            let b=raw[k]
+            labels[k]=if b==95 || b==45 { 32u8 } else if k==at && b>=97 && b<=122 { b-32 } else { b }
+        }
+        labels[n]=0
+    }
+    for i in 0u64..count {
+        if code[i]==0 { continue }
+        let show=0u64
+        for j in 0u64..count {
+            if i==j || !shelf_equal(labels[i*256..plain[i]],labels[j*256..plain[j]]) ||
+               shelf_equal(raw[i*256..end[i]],raw[j*256..end[j]]) { continue }
+            show=4
+            if code[j]>=4 && shelf_equal(raw[end[i]-4..end[i]],raw[end[j]-4..end[j]]) {
+                show=code[i]
+                break
+            }
+        }
+        if show>0 {
+            labels[plain[i]]=32
+            for k in 0u64..show { labels[plain[i]+1+k]=raw[end[i]-show+k] }
+            labels[plain[i]+1+show]=0
+        }
+    }
+}

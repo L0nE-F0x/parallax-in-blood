@@ -1,0 +1,74 @@
+namespace surface
+
+test "audit_site checks the whole approach and rotates it with the building" {
+    let h=Vec.filled(SIDE*SIDE,0.5f32)
+    let site=Site { id:1,x:0.0,z:0.0,half_x:2.0,half_z:2.0,yaw:0.0 }
+    let .Some(flat)=audit_site(h,site,[],8.0,2.0) else { assert false; return }
+    assert flat.footprint.clear && flat.approach.clear && flat.footprint.grade==0.0
+    let k=(SIDE/2+3)*SIDE+SIDE/2
+    h[k]= -1.0f32
+    let .Some(wet)=audit_site(h,site,[],8.0,2.0) else { assert false; return }
+    assert wet.footprint.clear && !wet.approach.clear && wet.approach.flooded && wet.approach.steep
+    assert wet.approach.low== -1.0 && wet.approach.high==0.5
+    site.yaw=std.f64.PI/2.0
+    let .Some(east)=audit_site(h,site,[],8.0,2.0) else { assert false; return }
+    assert east.approach.clear && east.approach.low==0.5
+    let post=Site { id:2,x:6.0,z:1.0,half_x:0.2,half_z:0.2,yaw:0.1 }
+    let .Some(blocked)=audit_site(h,site,[post],8.0,2.0) else { assert false; return }
+    assert blocked.approach.blocker==2 && !blocked.approach.clear && blocked.footprint.clear
+}
+
+test "audit_site clips both terrain triangles and ignores zero-area contact on their diagonal" {
+    let h=Vec.filled(SIDE*SIDE,2.0f32)
+    h[(SIDE/2+1)*SIDE+SIDE/2+1]=4.0f32
+    let site=Site { id:1,x:0.5,z:0.5,half_x:0.5,half_z:0.5,yaw:0.0 }
+    let .Some(touch)=audit_site(h,site,[],1.0,1.0) else { assert false; return }
+    assert touch.footprint.clear && touch.footprint.grade==0.0 && touch.footprint.high==2.0
+    site.x=1.0; site.z=1.0
+    let .Some(cut)=audit_site(h,site,[],1.0,1.0) else { assert false; return }
+    assert cut.footprint.low==2.0 && cut.footprint.high==3.0
+    assert cut.footprint.steep && (cut.footprint.grade-2.0f64.sqrt()).abs()<1e-8
+    site.yaw=std.f64.PI/4.0
+    let .Some(rotated)=audit_site(h,site,[],1.0,1.0) else { assert false; return }
+    assert (rotated.footprint.high-2.0-0.5f64.sqrt()).abs()<1e-8
+    // The whole 2x2 m cell now has a 50% grade.
+    h[(SIDE/2+1)*SIDE+SIDE/2+1]=3.0f32
+    h[(SIDE/2)*SIDE+SIDE/2+1]=3.0f32
+    let .Some(ramp)=audit_site(h,site,[],1.0,1.0) else { assert false; return }
+    assert ramp.footprint.clear && ramp.footprint.grade==0.5
+}
+
+test "audit_site reports the lowest blocker ID independent of order and tests axes of both boxes" {
+    let h=Vec.filled(SIDE*SIDE,2.0f32)
+    let site=Site { id:10,x:0.0,z:0.0,half_x:1.0,half_z:1.0,yaw:0.0 }
+    let rail=Site { id:4,x:1.5,z:1.5,half_x:2.0,half_z:0.1,yaw:std.f64.PI/4.0 }
+    let touch=Site { id:5,x:2.0,z:0.0,half_x:1.0,half_z:1.0,yaw:0.0 }
+    let .Some(open)=audit_site(h,site,[rail,touch],8.0,2.0) else { assert false; return }
+    assert open.footprint.clear && open.approach.blocker==4
+    rail.x=0.5
+    touch.x=1.99
+    let .Some(a)=audit_site(h,site,[rail,touch],8.0,2.0) else { assert false; return }
+    let .Some(b)=audit_site(h,site,[touch,rail],8.0,2.0) else { assert false; return }
+    assert !a.footprint.clear && a.footprint.blocker==4 && b.footprint.blocker==4
+}
+
+test "audit_site rejects unsupported extents, malformed inputs and duplicate IDs" {
+    let h=Vec.filled(SIDE*SIDE,2.0f32)
+    let site=Site { id:1,x:0.0,z:EDGE-50.0,half_x:2.0,half_z:2.0,yaw:0.0 }
+    assert audit_site(h,site,[],48.0,20.0) is .Some(_)
+    assert audit_site([],site,[],8.0,2.0) is .None
+    assert audit_site(h,site,[],49.0,2.0) is .None
+    assert audit_site(h,site,[],8.0,0.0) is .None
+    assert audit_site(h,site,[site],8.0,2.0) is .None
+    let peer=site
+    peer.id=2
+    assert audit_site(h,site,[peer,peer],8.0,2.0) is .None
+    peer.id=0
+    assert audit_site(h,site,[peer],8.0,2.0) is .None
+    site.z+=0.01
+    assert audit_site(h,site,[],48.0,20.0) is .None
+    site.half_x=0.0
+    assert audit_site(h,site,[],8.0,2.0) is .None
+    site.half_x=100.01
+    assert audit_site(h,site,[],8.0,2.0) is .None
+}

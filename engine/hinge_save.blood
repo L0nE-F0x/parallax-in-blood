@@ -1,0 +1,90 @@
+namespace engine
+
+// PXHJ v1 embeds an ordinary, unmodified PXBX. Bind both initial poses
+// and the authored hinge specification, independent of insertion order.
+priv const HINGE_MAGIC:u32 = 0x4a485850
+pub const MAX_HINGE_SAVE:u64 = 2900
+
+priv fn hinge_origin(h:HingeWorld) -> [u8;32] fails { BodyError } {
+    let bytes=[0u8;3112]
+    box_word(mut bytes,0,h.count.to_u32())
+    let n=box_save(h.live,mut bytes[4..3112])?
+    let start=4+n
+    for i in 0u64..h.count {
+        let pin=h.pins[i].pin
+        let base=start+68*i
+        box_word(mut bytes,base,pin.id)
+        box_word(mut bytes,base+4,pin.support)
+        box_word(mut bytes,base+8,pin.child)
+        for k in 0u64..3 {
+            box_number(mut bytes,base+12+8*k,pin.pivot[k])
+            box_number(mut bytes,base+36+8*k,pin.axis[k])
+        }
+        box_number(mut bytes,base+60,pin.limit)
+    }
+    std.crypto.sha256(bytes[0..start+68*h.count])
+}
+
+pub fn hinge_save_size(h:HingeWorld) -> u64 { 48+36*h.count+box_save_size(h.live) }
+
+pub fn hinge_save(h:HingeWorld,mut bytes:[u8]) -> u64 fails { BodyError } {
+    let n=hinge_save_size(h)
+    if bytes.len()<n { fail BodyError { why:"Hinge checkpoint needs $n bytes." } }
+    box_word(mut bytes,0,HINGE_MAGIC)
+    box_word(mut bytes,4,1)
+    box_word(mut bytes,8,h.count.to_u32())
+    for i in 0u64..32 { bytes[12+i]=h.source[i] }
+    for i in 0u64..h.count {
+        let offset=44+36*i
+        let j=h.pins[i]
+        box_word(mut bytes,offset,j.pin.id)
+        box_word(mut bytes,offset+4,j.broke)
+        box_word(mut bytes,offset+8,j.substep)
+        for k in 0u64..3 { box_number(mut bytes,offset+12+k*8,j.reaction[k]) }
+    }
+    let _=box_save(h.live,mut bytes[44+36*h.count..n-4])?
+    let sum=box_checksum(bytes,n-4)
+    box_word(mut bytes,n-4,sum)
+    n
+}
+
+pub fn hinge_restore(boxes:[BoxBody],pins:[Hinge],bytes:[u8]) -> HingeWorld fails { BodyError } {
+    let n=bytes.len()
+    if n<464 || n>MAX_HINGE_SAVE || std.bytes.load_u32_le(bytes,0)!=HINGE_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 || box_checksum(bytes,n-4)!=std.bytes.load_u32_le(bytes,n-4) {
+        fail BodyError { why:"Expected one intact PXHJ v1 hinge checkpoint. Try the previous save." }
+    }
+    let h=hinge_world(boxes,pins)?
+    if n!=hinge_save_size(h) || std.bytes.load_u32_le(bytes,8).to_u64()!=h.count || bytes[12..44]!=h.source {
+        fail BodyError { why:"Authored bodies or hinges changed. Load the original scene revision or restart." }
+    }
+    let w=box_restore(bytes[44+36*h.count..n-4])?
+    if w.used!=h.live.used { fail BodyError { why:"Unexpected number of boxes in hinge checkpoint." } }
+    for i in 0u64..w.used {
+        let a=h.live.boxes[i]
+        let b=w.boxes[i]
+        if a.id!=b.id || a.size!=b.size || a.kg!=b.kg || a.friction!=b.friction || a.bounce!=b.bounce ||
+           (a.kg==0.0 && (a.center!=b.center || a.rotation!=b.rotation)) ||
+           (w.tick==0 && (a.center!=b.center || a.rotation!=b.rotation || a.velocity!=b.velocity || a.spin!=b.spin)) {
+            fail BodyError { why:"Saved body differs from the original hinge scene." }
+        }
+    }
+    for i in 0u64..h.count {
+        let offset=44+36*i
+        let j=h.pins[i]
+        j.broke=std.bytes.load_u32_le(bytes,offset+4)
+        j.substep=std.bytes.load_u32_le(bytes,offset+8)
+        for k in 0u64..3 { j.reaction[k]=read_number(bytes,offset+12+k*8) }
+        let square=bd(j.reaction,j.reaction)
+        if std.bytes.load_u32_le(bytes,offset)!=j.pin.id || j.broke>w.tick || j.substep>64 ||
+           (j.broke==0)!=(j.substep==0) || (j.broke==w.tick && j.substep>w.steps) ||
+           !square.is_finite() || (w.tick==0 && j.reaction!=[0.0;3]) ||
+           (j.broke!=0)!=(square>j.pin.limit*j.pin.limit) {
+            fail BodyError { why:"Invalid hinge identity, failure time or bearing reaction." }
+        }
+        if j.broke==0 { pin_matches(j,w.boxes[j.slot])? }
+        h.pins[i]=j
+    }
+    h.live=move w
+    move h
+}

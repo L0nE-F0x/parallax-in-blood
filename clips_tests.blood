@@ -1,0 +1,327 @@
+namespace parallax
+
+// Sound files are easiest to check with sounds nobody would like: one steady
+// value, which shows volumes, and a climbing line, which shows every lost or
+// doubled sample.
+priv fn pcm(rate:u32,channels:u32,values:[i32]) -> Vec<u8> {
+    let b:Vec<u8> = []
+    let size=(values.len()*2).to_u32()
+    for part in [(0x46464952u32,4u64),(36+size,4),(0x45564157,4),(0x20746d66,4),(16,4),(1,2),(channels,2),(rate,4),(rate*channels*2,4),(channels*2,2),(16,2),(0x61746164,4),(size,4)] {
+        for i in 0u32..part.1.to_u32() { b.push(((part.0>>(i*8))&255).to_u8()) }
+    }
+    for v in values { let u=(if v<0 { v+65536 } else { v }).to_u32(); b.push((u&255).to_u8()); b.push((u>>8).to_u8()) }
+    move b
+}
+
+priv fn clip_of(id:i32,kind:i32,rate:u32,channels:u32,values:[i32]) -> ClipFile {
+    let all=pcm(rate,channels,values)
+    let form=soundfile.wav(all.view_of(),all.len()) ?? soundfile.Wav {}
+    ClipFile { id,kind,form,state:1,head:all.slice(soundfile.HEADER,all.len()) }
+}
+
+priv fn steady(id:i32,kind:i32,frames:u64) -> ClipFile { clip_of(id,kind,24000,1,Vec.filled(frames,16384i32).view_of()) }
+
+// A line that climbs by one step per frame.
+priv fn line(id:i32,kind:i32,frames:u64) -> ClipFile {
+    let v:Vec<i32> = []
+    for i in 0u64..frames { v.push(i.to_i32()) }
+    clip_of(id,kind,24000,1,v.view_of())
+}
+
+// Left samples of `blocks` blocks.
+priv fn heard(mut c:Clips,blocks:u64,hold:bool) -> Vec<f32> {
+    let out:Vec<f32> = []
+    for _ in 0u64..blocks {
+        let b=[0.0f32;512]
+        clips_mix(mut c,1.0,hold,true,mut b)
+        for i in 0u64..256 { out.push(b[2*i]) }
+    }
+    move out
+}
+
+priv fn near_to(a:f32,b:f32) -> bool { (a-b).abs()<0.0002 }
+
+// The largest step between two neighbours.
+priv fn jump_in(v:Vec<f32>) -> f32 {
+    let most=0.0f32
+    for i in 1u64..v.len() { most=std.num.max(most,(v[i]-v[i-1]).abs()) }
+    most
+}
+
+test "a game without sound files keeps every sample and the tune at exactly 1" {
+    let c=Clips {}
+    clips_music(mut c,0)
+    let b=[0.25f32;512]
+    for _ in 0u64..300 { clips_mix(mut c,1.0,false,true,mut b) }
+    assert b[0]==0.25 && b[511]==0.25 && clips_tune(c)==1.0
+    assert !clip_cue(mut c,9,0.0,0) && !clip_start(mut c,1,0.0,1.0,1.0)
+}
+
+test "a file sounds at volume times 0.35, left and right by place, and for its own length" {
+    let c=Clips { files:[steady(4,EFFECT,1000)] }
+    assert clip_start(mut c,4,0.5,1.0,1.0)
+    let b=[0.0f32;512]
+    clips_mix(mut c,1.0,false,true,mut b)
+    assert near_to(b[2],0.5*0.35*0.5) && near_to(b[3],0.5*0.35*1.5)
+    let rest=heard(mut c,3,false)
+    assert near_to(rest[700],0.0875) && rest[760]==0.0 && c.shots.is_empty()
+    c.files[0].volume=0.5
+    assert clip_start(mut c,4,0.0,clip_near(22.0),1.0) && near_to(heard(mut c,1,false)[9],0.5*0.35*0.5*0.25)
+    assert clip_near(0.0)==1.0 && clip_near(4.0)==1.0 && clip_near(40.0)==0.0 && clip_near(90.0)==0.0
+}
+
+test "every rate gives the right pitch, and stereo keeps its sides" {
+    for rate in [8000u32,11025,22050,24000,44100,48000] {
+        let v:Vec<i32> = []
+        for i in 0u64..rate.to_u64()/2 {
+            let s=((i.to_f64()*440.0/rate.to_f64()*2.0*std.f64.PI).sin()*16000.0).round().to_i32()
+            v.push(s)
+            v.push(-s/2)
+        }
+        let c=Clips { files:[clip_of(1,EFFECT,rate,2,v.view_of())] }
+        assert clip_start(mut c,1,0.0,1.0,1.0)
+        let at=0u64
+        let worst=0.0
+        for _ in 0u64..40 {
+            let b=[0.0f32;512]
+            clips_mix(mut c,1.0,false,true,mut b)
+            for i in 0u64..256 {
+                let want=((at.to_f64()*440.0/24000.0*2.0*std.f64.PI).sin()*16000.0/32768.0*0.35).to_f32()
+                // Before the start lies silence, which bends the first samples.
+                if at>=6 { worst=std.num.max(worst,std.num.max((b[2*i]-want).abs(),(b[2*i+1]+want*0.5).abs()).to_f64()) }
+                at+=1
+            }
+        }
+        assert worst<0.001
+    }
+}
+
+test "a streak plays a pickup higher, an octave at most" {
+    let c=Clips { files:[steady(1,EFFECT,2400)] }
+    c.cues[2]=1
+    c.cues[9]=0
+    for (streak,blocks) in [(1i32,10u64),(13,5),(99,5)] {
+        assert clip_cue(mut c,2,0.0,streak)
+        let n=0u64
+        while !c.shots.is_empty() { let _=heard(mut c,1,false); n+=1 }
+        assert n==blocks
+    }
+    // Silence replaces the built-in sound. Other codes keep it.
+    assert clip_cue(mut c,9,0.0,0) && c.shots.is_empty() && !clip_cue(mut c,10,0.0,0) && !clip_cue(mut c,20,0.0,0)
+}
+
+test "the oldest of 16 effects ends for a new one, and never the voice" {
+    let c=Clips { files:[steady(1,EFFECT,90000),steady(2,VOICE,90000)] }
+    assert clip_start(mut c,2,0.0,1.0,1.0)
+    for _ in 0u64..15 { assert clip_start(mut c,1,0.0,1.0,1.0) }
+    let _=heard(mut c,2,false)
+    let second=c.shots[1].ticket
+    assert c.shots.len()==16 && clip_start(mut c,1,0.0,1.0,1.0)
+    let _=heard(mut c,1,false)
+    assert c.shots.len()==16 && c.shots[0].file==1 && c.shots[1].ticket!=second
+}
+
+test "a new voice ends the last in 0.1 s, and a voice lowers the music" {
+    let c=Clips { files:[steady(1,VOICE,24000),steady(2,VOICE,24000)] }
+    clips_music(mut c,0)
+    assert clip_start(mut c,1,0.0,1.0,1.0)
+    let _=heard(mut c,15,false)
+    assert clips_tune(c)>0.6
+    let _=heard(mut c,15,false)
+    assert near_to(clips_tune(c),0.35) && clip_start(mut c,2,0.0,1.0,1.0)
+    let _=heard(mut c,8,false)
+    assert c.shots.len()==2
+    let _=heard(mut c,2,false)
+    assert c.shots.len()==1 && c.files[c.shots[0].file].id==2 && near_to(clips_tune(c),0.35)
+    // The voice has 94 blocks. Then the music needs 0.8 s to come back.
+    let _=heard(mut c,85,false)
+    let low=clips_tune(c)
+    let _=heard(mut c,60,false)
+    assert c.shots.is_empty() && low<0.4 && clips_tune(c)<1.0
+    let _=heard(mut c,20,false)
+    assert clips_tune(c)==1.0
+}
+
+test "stop, pause and mute never click, and a pause loses nothing" {
+    let c=Clips { files:[steady(1,EFFECT,9000),line(2,EFFECT,9000)] }
+    assert clip_start(mut c,1,0.0,1.0,1.0)
+    let sound=heard(mut c,2,false)
+    sound.append_copy(heard(mut c,3,true))
+    assert sound[767]==0.0 && sound[1200]==0.0
+    sound.append_copy(heard(mut c,2,false))
+    clip_stop(mut c,1)
+    sound.append_copy(heard(mut c,3,false))
+    assert jump_in(sound)<0.001 && c.shots.is_empty()
+    // The line goes on where it stopped, one block later than it fell silent.
+    assert clip_start(mut c,2,0.0,1.0,1.0)
+    let _=heard(mut c,3,false)
+    let _=heard(mut c,9,true)
+    assert c.shots[0].at==1024.0
+    assert near_to(heard(mut c,2,false)[256],1280.0/32768.0*0.35)
+}
+
+test "a voice from a slow disk starts late, holds in a gap and skips nothing" {
+    let whole=line(1,VOICE,6000)
+    let c=Clips { files:[ClipFile { id:1,kind:VOICE }] }
+    assert clip_start(mut c,1,0.0,1.0,1.0) && heard(mut c,4,false)[900]==0.0
+    c.files[0]=whole.clone()
+    c.files[0].head=whole.head.slice(0,4000)
+    // 2000 frames are here. It stops before they run out.
+    let a=heard(mut c,12,false)
+    assert near_to(a[1000],1000.0/32768.0*0.35) && jump_in(a)<0.0002 && a[3000]==0.0
+    let at=c.shots[0].at
+    assert at<=1998.0 && at>1400.0
+    c.shots[0].parts.push(ClipPart { from:2000,bytes:whole.head.slice(4000,8000) })
+    c.shots[0].parts.push(ClipPart { from:4000,bytes:whole.head.slice(8000,12000) })
+    let b=heard(mut c,8,false)
+    for i in 256u64..2048u64 { assert near_to(b[i],(at.to_f32()+i.to_f32())/32768.0*0.35) }
+    let _=heard(mut c,12,false)
+    assert c.shots.is_empty()
+}
+
+test "music goes round without a seam, from parts too" {
+    let v:Vec<i32> = []
+    for i in 0u64..3000 { v.push(((i.to_f64()/3000.0*2.0*std.f64.PI*9.0).sin()*16000.0).round().to_i32()) }
+    let whole=clip_of(1,MUSIC,24000,1,v.view_of())
+    let c=Clips { files:[whole.clone()] }
+    let d=Clips { files:[whole.clone()] }
+    d.files[0].head=whole.head.slice(0,2000)
+    clips_music(mut c,1)
+    clips_music(mut d,1)
+    for (from,a,b) in [(1000u64,2000u64,6000u64),(3000,0,6000),(6000,0,6000),(9000,0,6000)] { d.tracks[0].parts.push(ClipPart { from,bytes:whole.head.slice(a,b) }) }
+    assert clips_tune(c)==0.0
+    let x=heard(mut c,40,false)
+    let y=heard(mut d,40,false)
+    for i in 0u64..x.len() { assert near_to(x[i],((i.to_f64()/3000.0*2.0*std.f64.PI*9.0).sin()*16000.0/32768.0*0.35).to_f32()) && x[i]==y[i] }
+    // Parts that have been played are gone.
+    assert d.tracks[0].parts.len()<3
+}
+
+test "music crosses in 1.5 s, and the old piece waits for the new one" {
+    let c=Clips { files:[steady(1,MUSIC,3000),ClipFile { id:2,kind:MUSIC }] }
+    clips_music(mut c,1)
+    let _=heard(mut c,20,false)
+    clips_music(mut c,2)
+    assert near_to(heard(mut c,200,false)[51000],0.175) && c.tracks.len()==2
+    c.files[1]=steady(2,MUSIC,3000)
+    let both=heard(mut c,139,false)
+    assert c.tracks.len()==2 && jump_in(both)<0.001
+    for v in both { assert v>0.17 && v<0.18 }
+    let _=heard(mut c,5,false)
+    assert c.tracks.len()==1 && c.files[c.tracks[0].file].id==2
+    // Back to the composed tune, then silence, then a number nobody has.
+    clips_music(mut c,0)
+    let _=heard(mut c,70,false)
+    assert clips_tune(c)>0.4 && clips_tune(c)<0.6
+    let _=heard(mut c,75,false)
+    assert clips_tune(c)==1.0 && c.tracks.is_empty()
+    clips_music(mut c,-1)
+    let _=heard(mut c,145,false)
+    assert clips_tune(c)==0.0
+    clips_music(mut c,40)
+    assert heard(mut c,9,false)[2000]==0.0 && clips_tune(c)==0.0
+}
+
+test "loops follow the list of the rules" {
+    let c=Clips { files:[steady(3,EFFECT,700),steady(4,EFFECT,700)] }
+    clips_loops(mut c,[(3,0),(4,8),(0,0)])
+    clips_place(mut c,8,0.0,0.25)
+    assert c.loops.len()==2 && near_to(heard(mut c,30,false)[7000],0.175*1.25)
+    clips_loops(mut c,[(3,0),(4,8)])
+    assert c.loops.len()==2
+    clips_place(mut c,8,0.0,0.0)
+    let turn=heard(mut c,2,false)
+    assert jump_in(turn)<0.001 && near_to(turn[400],0.175)
+    clips_loops(mut c,[(4,8)])
+    let _=heard(mut c,2,false)
+    assert c.loops.len()==1 && c.loops[0].object==8
+    clips_quiet(mut c)
+    let _=heard(mut c,2,false)
+    assert c.loops.is_empty()
+}
+
+test "many loud files bend instead of clipping" {
+    let loud=clip_of(1,EFFECT,24000,1,Vec.filled(2000,32767i32).view_of())
+    let c=Clips { files:[loud] }
+    for _ in 0u64..16 { assert clip_start(mut c,1,0.0,1.0,1.0) }
+    let v=heard(mut c,2,false)
+    assert v[300]>0.9 && v[300]<1.0
+}
+
+priv const SOUNDS:str = """
+{"sounds": [{"id": 3, "name": "Door", "file": "sounds/door_9f2c61d07ab35e18.wav", "kind": "effect", "volume": 80, "original": "sounds/x_9f2c61d07ab35e18.mp3"},
+ {"id": 7, "name": "Sea", "file": "sounds/sea_9f2c61d07ab35e18.wav", "kind": "music", "volume": 100}],
+ "cues": {"open": 3, "land": 0}}
+"""
+
+test "the list of parallax.json, and only what the game can play" {
+    let .Some(c)=clips_list(SOUNDS) else { assert false; return }
+    assert c.files.len()==2 && c.files[0].id==3 && c.files[0].volume==0.8 && c.files[1].kind==MUSIC
+    assert c.cues[11]==3 && c.cues[10]==0 && c.cues[2]== -1
+    let .Some(none)=clips_list("{\"project\":\"x\"}") else { assert false; return }
+    assert none.files.is_empty() && none.cues[11]== -1
+    for (old,new) in [("\"id\": 7","\"id\": 3"),("\"id\": 7","\"id\": 65"),("\"open\"","\"spark\""),("\"open\"","\"opened\""),("\"land\": 0","\"land\": 65"),
+                      ("\"music\"","\"song\""),(": 80",": 101"),("sounds/door","sounds/../door"),("sounds/door","models/door"),("8.wav","8.mp3")] {
+        assert SOUNDS.contains(old) && clips_list(SOUNDS.replace(old,new)) is .None
+    }
+    assert clips_open(mut c,"/x",SOUNDS,[0]) && c.files.len()==1 && c.files[0].id==3
+    assert clips_open(mut c,"/x",SOUNDS,[0,7]) && c.files.len()==2
+    assert !clips_open(mut c,"/x","{\"sounds\":[]}",[7]) && c.files.is_empty()
+}
+
+test "every list gets the answer that the tools give" {
+    provide { std.sys.SystemFs } {
+        let cases=std.json.Value.parse(std.sys.Fs.read_text("tests/sounds/lists.json")?) ?? { assert false; return }
+        assert cases.len()>40
+        let wrong=""
+        for i in 0u64..cases.len() {
+            let row=cases.at_view(i) ?? { assert false; return }
+            let good=(row.get_view("answer") ?? { assert false; return }).as_str()==.Some("good")
+            let list=(row.get_view("manifest") ?? { assert false; return }).encode()
+            if (clips_list(list) is .Some)!=good { wrong="$wrong | ${(row.get_view("case") ?? row).encode()}" }
+        }
+        assert wrong==""
+    }
+}
+
+test "the worker reads heads and parts, and refuses what is not a sound file" {
+    provide { std.tasks.PoolTasks,std.sys.Host } {
+        let made="bin/sounds-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$made/sounds")?
+        defer { let _=try std.sys.Fs.remove_tree(made) }
+        let root=std.path.resolve(made)?
+        let v:Vec<i32> = []
+        for i in 0u64..30000 { v.push((i%30000).to_i32()) }
+        for (name,rate) in [("sea_9f2c61d07ab35e18",8000u32),("door_9f2c61d07ab35e18",24000)] { std.sys.Fs.write_atomic("$root/sounds/$name.wav",pcm(rate,1,v.view_of()))? }
+        std.sys.Fs.write_atomic("$root/sounds/bad_9f2c61d07ab35e18.wav",[1u8,2,3])?
+        let c=Clips { wait:true }
+        assert clips_open(mut c,root,SOUNDS,[7])
+        let jobs=std.sync.Channel.new<ClipJob>(0)
+        let pieces=std.sync.Channel.new<ClipPiece>(0)
+        scope {
+            let reader=fork { clip_reader(jobs,pieces) }
+            clips_music(mut c,7)
+            clips_feed(mut c,jobs,pieces)
+            clips_feed(mut c,jobs,pieces)
+            assert c.files[0].state==1 && c.files[0].head.len()==60000 && c.files[1].state==1 && c.files[1].head.len()==16000
+            // 30000 frames at 8 kHz are 351 blocks. Go round twice.
+            let sound:Vec<f32> = []
+            for _ in 0u64..1000 { clips_feed(mut c,jobs,pieces); sound.append_copy(heard(mut c,1,false)) }
+            for i in 0u64..sound.len()/3 {
+                let at=(i%30000).to_f32()
+                assert at<2.0 || at>29997.0 || near_to(sound[i*3],at/32768.0*0.35)
+            }
+            assert c.tracks[0].parts.len()<=5
+            assert clips_open(mut c,root,SOUNDS.replace("sounds/door","sounds/bad").replace("sounds/sea","sounds/none"),[7])
+            clips_feed(mut c,jobs,pieces)
+            clips_feed(mut c,jobs,pieces)
+            assert c.files[0].state== -1 && c.files[1].state== -1 && c.waiting==0
+            c.cues[9]=3
+            assert !clip_cue(mut c,9,0.0,0)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move reader)
+        }
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move pieces)
+    }
+}

@@ -1,0 +1,265 @@
+namespace forge
+
+// The sample lighthouse: the beacon's lantern, gallery and windows on a tower
+// with one climbing stripe, above a walled yard on a rock. Everything is built
+// in the beacon's measures (24 high) and scaled to 22 m at the end.
+//
+// The size is fixed. Saved scenes count on this footprint, and the engine
+// lights the lamp 80% up and 8.6% of the height left of the middle
+// (light_frame in rescue.blood). The tower therefore stands left in the yard.
+priv const LIGHTHOUSE_SCALE: f64 = 22.0/24.0
+priv const ROCK_X: f64 = 8.288*24.0/22.0
+priv const ROCK_Z: f64 = 6.69*24.0/22.0
+priv const TOWER_X: f64 = -0.086*24.0
+priv const YARD: f64 = 2.05
+priv const RIM: u64 = 28
+
+// A quad with one normal per corner, for round towers and bent planks. The
+// grain runs from a to d. `flip` mirrors it, so that it goes on in the next quad.
+priv fn curved(mut m:engine.Mesh,p:[[f64;3];4],n:[[f64;3];4],tile:u64,flip:bool) {
+    let face=cross(direction(p[0],p[1]),direction(p[0],p[3]))
+    let front=face[0]*n[0][0]+face[1]*n[0][1]+face[2]*n[0][2]>0.0
+    let first=(m.vertices.len()/8).to_u32()
+    for i in 0u64..4u64 {
+        let k=if front { i } else { [1u64,0,3,2][i] }
+        for v in p[k] { m.vertices.push(v.to_f32()) }
+        for v in unit(n[k]) { m.vertices.push(v.to_f32()) }
+        let x=if i==0 || i==3 { 0.1 } else { 0.9 }
+        let y=if (i<2)!=flip { 0.9 } else { 0.1 }
+        m.vertices.push((((tile%4).to_f64()+x)*0.25).to_f32())
+        m.vertices.push((((tile/4).to_f64()+y)*0.25).to_f32())
+    }
+    for k in [0u32,1,2,0,2,3] { m.indices.push(first+k) }
+}
+
+priv fn shard(mut m:engine.Mesh,a:[f64;3],b:[f64;3],c:[f64;3],tile:u64) {
+    let n=unit(cross(direction(a,b),direction(a,c)))
+    let first=(m.vertices.len()/8).to_u32()
+    let points=[a,b,c]
+    for i in 0u64..3u64 {
+        for v in points[i] { m.vertices.push(v.to_f32()) }
+        for v in n { m.vertices.push(v.to_f32()) }
+        m.vertices.push((((tile%4).to_f64()+[0.1f64,0.9,0.5][i])*0.25).to_f32())
+        m.vertices.push((((tile/4).to_f64()+[0.9f64,0.9,0.1][i])*0.25).to_f32())
+    }
+    for k in 0u32..3u32 { m.indices.push(first+k) }
+}
+
+priv fn place(mut m:engine.Mesh,part:engine.Mesh,by:[f64;3],scale:f64) {
+    let first=(m.vertices.len()/8).to_u32()
+    for i in 0u64..part.vertices.len() {
+        let v=part.vertices[i].to_f64()
+        m.vertices.push(if i%8<3 { (v*scale+by[i%8]).to_f32() } else { part.vertices[i] })
+    }
+    for i in part.indices { m.indices.push(first+i) }
+}
+
+// The outline of the rock, i of RIM steps from +Z towards +X.
+priv fn rim(i:u64,size:f64,y:f64) -> [f64;3] {
+    let (s,c)=((i%RIM).to_f64()*std.f64.TAU/RIM.to_f64()).sin_cos()
+    let bow=if s.abs()<1e-9 { 0.0 } else { s/s.abs()*s.abs().pow(0.8) }
+    let side=if c.abs()<1e-9 { 0.0 } else { c/c.abs()*c.abs().pow(0.8) }
+    [ROCK_X*size*bow,y,ROCK_Z*size*side]
+}
+
+// The way down to the shore leaves the yard between these two corners.
+priv fn gate(i:u64) -> bool { i%RIM==5 || i%RIM==6 }
+
+priv fn rock(mut m:engine.Mesh,mut rng:std.rand.Rng) {
+    let size=[1.0f64,0.965,0.875,0.80]
+    let high=[0.0f64,0.72,1.46,YARD]
+    let last:Vec<[f64;3]> = []
+    for k in 0u64..4u64 {
+        let ring:Vec<[f64;3]> = []
+        for i in 0u64..RIM {
+            let rough=rng.unit()
+            let lift=rng.unit()-0.5
+            // The four outermost corners set the size of the whole model.
+            let r=if gate(i) || i%RIM==7 { 0.80-0.004*(3-k).to_f64() } else if k==3 || (k==0 && i%7==0) { size[k] } else { size[k]*(1.0-0.085*rough) }
+            ring.push(rim(i,r,high[k]+if k==1 || k==2 { 0.42*lift } else { 0.0 }))
+        }
+        if k>0 {
+            for i in 0u64..RIM {
+                let j=(i+1)%RIM
+                if (i+k)%2==0 {
+                    shard(mut m,last[i],last[j],ring[j],STONE)
+                    shard(mut m,last[i],ring[j],ring[i],STONE)
+                } else {
+                    shard(mut m,last[i],last[j],ring[i],STONE)
+                    shard(mut m,last[j],ring[j],ring[i],STONE)
+                }
+            }
+        }
+        last=move ring
+    }
+    // Paving in three rings around the middle of the yard.
+    for k in 0u64..3u64 {
+        let outer=0.80*(k+1).to_f64()/3.0
+        let inner=0.80*k.to_f64()/3.0
+        for i in 0u64..RIM {
+            if k==0 { shard(mut m,rim(i,outer,YARD),rim(i+1,outer,YARD),[0.0,YARD,0.0],STONE) }
+            else { quad(mut m,rim(i,outer,YARD),rim(i+1,outer,YARD),rim(i+1,inner,YARD),rim(i,inner,YARD),STONE) }
+        }
+    }
+}
+
+priv fn yard_wall(mut m:engine.Mesh) {
+    for i in 0u64..RIM {
+        let a=rim(i,0.775,YARD)
+        let b=rim(i+1,0.775,YARD)
+        if !gate(i) {
+            beam(mut m,[a[0],YARD+0.30,a[2]],[b[0],YARD+0.30,b[2]],0.34,0.62,STONE)
+            beam(mut m,[a[0],YARD+0.66,a[2]],[b[0],YARD+0.66,b[2]],0.48,0.12,TRIM)
+        }
+        if i%RIM==6 { continue }
+        let end=i%RIM==5 || i%RIM==7
+        let tall=if end { 1.16 } else { 0.70 }
+        let wide=if end { 0.62 } else { 0.40 }
+        beam(mut m,[a[0],YARD-0.05,a[2]],[a[0],YARD+tall,a[2]],wide,wide,STONE)
+        if end { beam(mut m,[a[0],YARD+tall,a[2]],[a[0],YARD+tall+0.13,a[2]],0.76,0.76,TRIM) }
+    }
+}
+
+// Eight steps from the shore to the gate, which stand on the ground.
+priv fn landing(mut m:engine.Mesh) {
+    let run=(ROCK_X-7.0)/8.0
+    for i in 0u64..8u64 {
+        let x=ROCK_X-run*(i.to_f64()+0.5)
+        let top=YARD*(i.to_f64()+1.0)/8.0
+        beam(mut m,[x,top*0.5,0.42],[x,top*0.5,2.72],run,top,STONE)
+        beam(mut m,[x-0.01,top-0.02,0.38],[x-0.01,top-0.02,2.76],run-0.02,0.07,TRIM)
+    }
+    for z in [0.52f64,2.62] {
+        for i in [0u64,4,7] {
+            let x=ROCK_X-run*(i.to_f64()+0.5)
+            let y=YARD*(i.to_f64()+1.0)/8.0
+            beam(mut m,[x,y-0.05,z],[x,y+0.92,z],0.075,0.075,INK)
+        }
+        beam(mut m,[ROCK_X-run*0.5,YARD/8.0+0.92,z],[ROCK_X-run*7.5,YARD+0.92,z],0.085,0.085,BRASS)
+    }
+}
+
+// A cream tower with one stripe that climbs around it one and a half times.
+priv fn striped_tower(mut m:engine.Mesh) {
+    beacon_course(mut m,3.72,YARD-0.05,3.72,YARD+0.24,STONE)
+    beacon_course(mut m,3.72,YARD+0.24,3.34,YARD+0.58,STONE)
+    beacon_course(mut m,3.34,YARD+0.58,3.28,YARD+1.06,STONE)
+    beacon_course(mut m,3.28,YARD+1.06,3.12,YARD+1.20,INK)
+    // Each side is cut along the stripe, so that its edge is one clean line.
+    // Both ends of the wall are hidden, in the stone foot and in the gallery.
+    let pitch:f64=9.45
+    let rise=pitch/32.0
+    for i in 0u64..32u64 {
+        let y:f64=2.3
+        while y<16.45 {
+            let around=i.to_f64()/32.0-(y+0.001-3.25)/pitch
+            let phase=around-around.floor()
+            let red=phase<0.30
+            let next=y+0.001+(if red { phase } else { phase-0.30 })*pitch
+            let end=std.num.min(std.num.min(next,y+1.6),16.45)
+            let p=[beacon_point(i,32,3.36-0.07*y,y),beacon_point(i+1,32,3.36-0.07*(y+rise),y+rise),
+                   beacon_point(i+1,32,3.36-0.07*(end+rise),end+rise),beacon_point(i,32,3.36-0.07*end,end)]
+            let a=beacon_point(i,32,1.0,0.07)
+            let b=beacon_point(i+1,32,1.0,0.07)
+            curved(mut m,p,[a,b,b,a],if red { RED } else { TRIM },false)
+            y=end
+        }
+    }
+    for w in [(0u64,6.9f64,true),(1,6.0,false),(3,7.6,false),(2,6.3,true),(1,10.2,true),(0,11.4,false),(2,10.9,false),(3,12.0,true),(1,14.3,false),(0,15.0,true)] {
+        beacon_window(mut m,w.0,w.1,w.2)
+    }
+    let door=engine.Mesh { vertices:[],indices:[] }
+    beacon_entry(mut door)
+    place(mut m,door,[0.0,YARD,-0.13],1.0)
+    beacon_gallery(mut m)
+    beacon_lens(mut m,ROOF)
+}
+
+// The oil for the lamp is kept away from the tower, in a small stone store.
+priv fn oil_store(mut m:engine.Mesh) {
+    let z= -2.95
+    let top=YARD+1.75
+    beam(mut m,[2.75,YARD+0.85,z],[5.25,YARD+0.85,z],2.0,1.8,STONE)
+    for x in [2.80f64,5.20] {
+        for k in 0u64..5u64 {
+            let half=1.0-0.2*(k.to_f64()+0.5)
+            beam(mut m,[x,top+0.1+0.2*k.to_f64(),z-half],[x,top+0.1+0.2*k.to_f64(),z+half],0.2,0.2,STONE)
+        }
+    }
+    for s in [-1.0f64,1.0] {
+        beam(mut m,[4.0,top-0.14,z+1.26*s],[4.0,top+1.10,z],2.96,0.13,DARK)
+        for k in 0u64..9u64 {
+            let x=2.64+0.34*k.to_f64()
+            beam(mut m,[x,top-0.06,z+1.28*s],[x,top+1.18,z],0.05,0.05,INK)
+        }
+    }
+    beam(mut m,[2.5,top+1.16,z],[5.5,top+1.16,z],0.2,0.14,BRASS)
+    beam(mut m,[4.0,YARD,z+1.02],[4.0,YARD+1.50,z+1.02],0.92,0.92*0.12,TRIM)
+    for k in 0u64..4u64 {
+        let x=3.70+0.2*k.to_f64()
+        beam(mut m,[x,YARD+0.05,z+1.08],[x,YARD+1.40,z+1.08],0.185,0.1,BLUE)
+    }
+    for y in [YARD+0.35,YARD+1.10] { beam(mut m,[3.62,y,z+1.15],[4.38,y,z+1.15],0.05,0.07,INK) }
+}
+
+// The bell for days on which nobody can see the light.
+priv fn fog_bell(mut m:engine.Mesh) {
+    let x=3.75
+    let z=3.85
+    for s in [-1.0f64,1.0] {
+        beam(mut m,[x+0.78*s,YARD,z],[x+0.62*s,YARD+2.35,z],0.17,0.17,OAK)
+        beam(mut m,[x+0.72*s,YARD+0.09,z-0.6],[x+0.72*s,YARD+0.09,z+0.6],0.2,0.18,DARK)
+        for t in [-0.54f64,0.54] { beam(mut m,[x+0.72*s,YARD+0.12,z+t],[x+0.67*s,YARD+1.3,z],0.1,0.1,CEDAR) }
+        beam(mut m,[x,YARD+2.86,z],[x,YARD+2.46,z+0.62*s],1.95,0.09,ROOF)
+    }
+    beam(mut m,[x-0.85,YARD+2.36,z],[x+0.85,YARD+2.36,z],0.2,0.2,OAK)
+    beam(mut m,[x-1.0,YARD+2.88,z],[x+1.0,YARD+2.88,z],0.14,0.1,BRASS)
+    let bell=[(0.05f64,2.28f64),(0.12,2.18),(0.22,2.08),(0.27,1.80),(0.33,1.55),(0.43,1.42),(0.40,1.40),(0.0,1.60)]
+    for k in 0u64..bell.len()-1 {
+        for i in 0u64..16u64 {
+            let p=[[0.0f64;3];4]
+            for c in 0u64..4u64 {
+                let (r,y)=bell[if c<2 { k+1 } else { k }]
+                let q=beacon_point(i+if c==1 || c==2 { 1u64 } else { 0u64 },16,r,y)
+                p[c]=[x+q[0],YARD+q[1],z+q[2]]
+            }
+            if k+2==bell.len() { shard(mut m,p[2],p[3],p[0],INK) }
+            else { quad(mut m,p[0],p[1],p[2],p[3],BRASS) }
+        }
+    }
+    beam(mut m,[x,YARD+1.02,z],[x,YARD+1.5,z],0.045,0.045,PINE)
+}
+
+priv fn barrel(mut m:engine.Mesh,x:f64,z:f64) {
+    let rows=[(0.27f64,0.0f64,OAK),(0.34,0.24,INK),(0.35,0.31,OAK),(0.35,0.58,INK),(0.34,0.65,OAK),(0.27,0.90,DARK)]
+    for k in 0u64..rows.len() {
+        let next=if k+1==rows.len() { (0.0f64,0.88f64,DARK) } else { rows[k+1] }
+        for i in 0u64..10u64 {
+            let a=beacon_point(i,10,rows[k].0,YARD+rows[k].1)
+            let b=beacon_point(i+1,10,rows[k].0,YARD+rows[k].1)
+            let c=beacon_point(i+1,10,next.0,YARD+next.1)
+            let d=beacon_point(i,10,next.0,YARD+next.1)
+            let at=[[a[0]+x,a[1],a[2]+z],[b[0]+x,b[1],b[2]+z],[c[0]+x,c[1],c[2]+z],[d[0]+x,d[1],d[2]+z]]
+            if k+1==rows.len() { shard(mut m,at[0],at[1],at[2],rows[k].2) }
+            else { quad(mut m,at[0],at[1],at[2],at[3],rows[k].2) }
+        }
+    }
+}
+
+priv fn lighthouse(seed:u64) -> engine.Mesh {
+    let m=engine.Mesh { vertices:[],indices:[] }
+    let rng=std.rand.seeded(seed^0x11647u64)
+    rock(mut m,mut rng)
+    yard_wall(mut m)
+    landing(mut m)
+    let tower=engine.Mesh { vertices:[],indices:[] }
+    striped_tower(mut tower)
+    place(mut m,tower,[TOWER_X,0.0,0.0],1.0)
+    oil_store(mut m)
+    fog_bell(mut m)
+    barrel(mut m,1.95,4.15)
+    barrel(mut m,2.35,3.45)
+    let out=engine.Mesh { vertices:Vec.with_capacity(m.vertices.len()),indices:Vec.with_capacity(m.indices.len()) }
+    place(mut out,m,[0.0,0.0,0.0],LIGHTHOUSE_SCALE)
+    out
+}

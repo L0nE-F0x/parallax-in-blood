@@ -1,0 +1,78 @@
+namespace play
+
+// PXBASN01. Integers are little-endian u32 and real values are the exact
+// little-endian binary64 bits. No native padding, scratch fields or pointers.
+priv const BASIN_MAGIC:[u8;8] = b"PXBASN01"
+priv const BASIN_HEAD:u64 = 44
+priv const BASIN_RECORD:u64 = 36
+pub const BASIN_SAVE_LIMIT:u64 = 147532  // 44 + 4096 * 36 + 32
+
+/// A standalone checkpoint, including the metric origin for volume error.
+/// Save any floating bodies separately with the consumer's own game state.
+pub fn basin_save(b:Basin) -> Vec<u8> {
+    if !basin_shape(b.nx,b.nz,b.spacing) { return [] }
+    let n=b.nx.to_u64()*b.nz.to_u64()
+    let bytes=std.bytes.Bytes.with_capacity(BASIN_HEAD+BASIN_RECORD*n+32)
+    bytes.push_bytes(BASIN_MAGIC)
+    bytes.push_u32_le(b.nx)
+    bytes.push_u32_le(b.nz)
+    bytes.push_u64_le(b.spacing.to_bits())
+    bytes.push_u32_le(b.tick)
+    bytes.push_u32_le(b.substeps)
+    bytes.push_u32_le(b.clamped)
+    bytes.push_u64_le(b.reference.to_bits())
+    for i in 0u64..n {
+        let c=b.cells[i]
+        bytes.push_u64_le(c.bed.to_bits())
+        bytes.push_u64_le(c.h.to_bits())
+        bytes.push_u64_le(c.vx.to_bits())
+        bytes.push_u64_le(c.vz.to_bits())
+        bytes.push_u32_le(c.flags)
+    }
+    let check=std.crypto.sha256(bytes)
+    bytes.push_bytes(check)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn water_read(bytes:[u8],at:u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(bytes,at))
+}
+
+priv fn water_valid(c:Column) -> bool {
+    if !(c.bed>= -128.0 && c.bed<=128.0 && c.h>=0.0 && c.h<=32769.0 && c.flags<=7) ||
+       !c.vx.is_finite() || !c.vz.is_finite() || c.vx.abs()>12.000001 || c.vz.abs()>12.000001 { return false }
+    if c.flags&BANK!=0 && c.h!=0.0 { return false }
+    if c.h<=BASIN_DRY && (c.vx!=0.0 || c.vz!=0.0) { return false }
+    c.vx*c.vx+c.vz*c.vz<=BASIN_SPEED*BASIN_SPEED+0.000000001
+}
+
+/// Decode into a fresh field. Shape and length precede the bounded checksum.
+/// The checksum covers accidents. Independently validate all solver invariants.
+pub fn basin_load(bytes:[u8]) -> Option<Basin> {
+    if bytes.len()<BASIN_HEAD+32 || bytes.len()>BASIN_SAVE_LIMIT || bytes[0..8]!=BASIN_MAGIC { return .None }
+    let nx=std.bytes.load_u32_le(bytes,8)
+    let nz=std.bytes.load_u32_le(bytes,12)
+    let spacing=water_read(bytes,16)
+    if !basin_shape(nx,nz,spacing) { return .None }
+    let n=nx.to_u64()*nz.to_u64()
+    let end=BASIN_HEAD+BASIN_RECORD*n
+    if bytes.len()!=end+32 || std.crypto.sha256(bytes[0..end])!=bytes[end..end+32] { return .None }
+    let tick=std.bytes.load_u32_le(bytes,24)
+    let substeps=std.bytes.load_u32_le(bytes,28)
+    let clamped=std.bytes.load_u32_le(bytes,32)
+    let reference=water_read(bytes,36)
+    if substeps>25 || clamped.to_u64()>n*substeps.to_u64() || !reference.is_finite() ||
+       reference<0.0 || reference>n.to_f64()*8.0*spacing*spacing+0.00000001 { return .None }
+    if tick==0 && (substeps!=0 || reference!=0.0) || tick>0 && substeps==0 { return .None }
+    let b=Basin { nx,nz,spacing,tick,substeps,clamped,reference }
+    for i in 0u64..n {
+        let at=BASIN_HEAD+i*BASIN_RECORD
+        let c=Column { bed:water_read(bytes,at),h:water_read(bytes,at+8),
+                       vx:water_read(bytes,at+16),vz:water_read(bytes,at+24),flags:std.bytes.load_u32_le(bytes,at+32) }
+        if !water_valid(c) || (tick==0 && c.h>8.0) ||
+           (c.flags&GATE_X!=0 && (i+1)%nx.to_u64()==0) || (c.flags&GATE_Z!=0 && i+nx.to_u64()>=n) { return .None }
+        b.cells[i]=c
+    }
+    if basin_stats(b).error.abs()>0.00000001*std.num.max(1.0,reference) { return .None }
+    .Some(move b)
+}

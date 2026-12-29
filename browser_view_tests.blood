@@ -1,0 +1,33 @@
+namespace parallax
+
+test "browser inspector validates current scene bindings without saving" {
+    let scene=Layout {}
+    let guest="""
+{"browser":{"mode":"guest","models":[{"kind":1,"slot":0}],"character":{"id":1},"format":"folder","backend":"webgpu"}}
+"""
+    let info=browser_view(scene,1,guest) ?? { assert false; return }
+    assert info.issue.is_empty() && info.role=="Skinned character" && info.format==2 && info.backend==2
+    scene.items[0].id=5
+    assert (browser_view(scene,1,guest) ?? BrowserView {}).issue=="Missing character #1"
+    let vale="""
+{"browser":{"mode":"vale","actors":[{"id":5,"kind":"wisp"}]}}
+"""
+    assert (browser_view(scene,1,vale) ?? BrowserView {}).role=="wisp"
+    scene.count=2
+    assert (browser_view(scene,1,vale) ?? BrowserView {}).issue=="No binding for #1"
+    let blank=browser_view(scene,1,"{}") ?? { assert false; return }
+    assert blank.backend==1 && blank.format==1
+    let scenery="""
+{"browser":{"mode":"guest","models":[{"kind":0,"slot":0}],"character":{"id":5}}}
+"""
+    let invalid=browser_view(scene,1,scenery) ?? { assert false; return }
+    assert invalid.role=="Scenery" && invalid.issue=="Missing character #5"
+    let camera="""
+{"browser":{"mode":"guest","camera":{"follow":83}}}
+"""
+    assert (browser_view(scene,1,camera) ?? BrowserView {}).issue=="Missing camera target #83"
+    assert browser_view(scene,1,"{") is .None
+    assert browser_view(scene,1,"""
+{"browser":{"mode":"guest","models":[{"kind":256,"slot":0}]}}
+""") is .None
+}

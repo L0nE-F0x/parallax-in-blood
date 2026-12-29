@@ -1,0 +1,162 @@
+namespace engine
+
+// A page owns one isolated 128 m square of rotating boxes. A sleeping or
+// absent square has no interaction with any other square. A caller supplies
+// the simulation clock, never the renderer's frame count or a wall clock.
+@derive(Copy)
+@repr(C)
+pub struct BoxSite {
+    pub world:[u8;32]
+    pub rx:i32
+    pub rz:i32
+    pub gravity:[f64;3] = [0.0,-9.81,0.0]
+}
+
+@repr(C)
+pub struct BoxPage {
+    priv site:BoxSite
+    priv source:[u8;32]
+    priv live:BoxWorld
+}
+
+pub struct BoxProgress {
+    pub tick:u32
+    pub remaining:u32
+    pub first:BoxContact    // first contact of this batch across all substeps
+}
+
+pub const MAX_BOX_PAGE:u64 = 2648  // 80-byte header, PXBX v1 and checksum
+priv const BOX_PAGE_MAGIC:u32 = 0x50425850  // PXBP
+pub const BOX_BUDGET:u32 = 30
+
+/// Empty slot for a stream cell. A save owns no pointers into this slot.
+pub fn box_vacant() -> BoxPage {
+    BoxPage { site:BoxSite { world:[0u8;32],rx:0,rz:0 },source:[0u8;32],live:box_world() }
+}
+
+priv fn box_inside_site(path:BoxSweep,site:BoxSite) fails { BodyError } {
+    for axis in [0u64,2] {
+        let mid=128.0*(if axis==0 { site.rx } else { site.rz }).to_f64()
+        if path.low[axis]<mid-64.0 || path.high[axis]>mid+64.0 {
+            fail BodyError { why:"Box ${path.id} crosses square (${site.rx}, ${site.rz}). Keep its entire sweep inside the square." }
+        }
+    }
+}
+
+priv fn box_local(w:BoxWorld,site:BoxSite) fails { BodyError } {
+    for i in 0u64..w.used { box_inside_site(box_bound(w.boxes[i]),site)? }
+}
+
+priv fn box_page_run(mut next:BoxWorld,site:BoxSite,mut first:BoxContact,mut paths:[BoxSweep]) fails { BodyError } {
+    box_run(mut next,site.gravity,mut first,mut paths)?
+    for i in 0u64..next.used { box_inside_site(paths[i],site)? }
+}
+
+/// Build from fresh authored boxes. Bind the save to the entire original
+/// island (including static bodies, spawn poses and gravity), sorted by ID.
+pub fn box_page(site:BoxSite,boxes:[BoxBody]) -> BoxPage fails { BodyError } {
+    if site.rx< -32 || site.rx>31 || site.rz< -32 || site.rz>31 || !(bd(site.gravity,site.gravity)<=10000.0) ||
+       site.world==[0u8;32] {
+        fail BodyError { why:"Supply the world index hash, square in -32..31 and gravity up to 100 m/s²." }
+    }
+    if boxes.is_empty() || boxes.len()>BOX_LIMIT {
+        fail BodyError { why:"A box page needs 1–16 authored boxes, including supports." }
+    }
+    let w=box_world()
+    w.gravity=site.gravity
+    for b in boxes { box_add(mut w,b)? }
+    box_local(w,site)?
+    let bytes=[0u8;2564]
+    let n=box_save(w,mut bytes)?
+    let source=std.crypto.sha256(bytes[0..n])
+    BoxPage { site,source,live:move w }
+}
+
+pub fn box_page_stats(p:BoxPage) -> BoxStats { box_stats(p.live) }
+pub fn box_page_at(p:BoxPage,index:u64) -> Option<BoxBody> { box_at(p.live,index) }
+pub fn box_page_body(p:BoxPage,id:u32) -> Option<BoxBody> { box_by_id(p.live,id) }
+
+/// Only permit an external impulse at a fully restored tick boundary.
+pub fn box_page_impulse(mut p:BoxPage,tick:u32,id:u32,at:[f64;3],impulse:[f64;3]) fails { BodyError } {
+    if p.live.used==0 || p.live.tick!=tick {
+        fail BodyError { why:"Load the box page and finish catch-up to tick $tick before applying the impulse." }
+    }
+    box_impulse(mut p.live,id,at,impulse)?
+}
+
+/// Advance at most budget fixed ticks. Hold the previous complete scene and
+/// refuse interactions while remaining>0. Failure commits no part of a batch.
+pub fn box_page_advance(mut p:BoxPage,target:u32,budget:u32) -> BoxProgress fails { BodyError } {
+    if p.live.used==0 { fail BodyError { why:"Load the box page before advancing it." } }
+    if target<p.live.tick || budget==0 || budget>BOX_BUDGET {
+        fail BodyError { why:"Use a target at or after tick ${p.live.tick} and a budget of 1–30 ticks." }
+    }
+    let next=copy_boxes(p.live)
+    let todo=std.num.min(target-next.tick,budget)
+    let first=BoxContact {}
+    let paths=[BoxSweep {};16]
+    for _ in 0u32..todo { box_page_run(mut next,p.site,mut first,mut paths)? }
+    let tick=next.tick
+    p.live=move next
+    BoxProgress { tick,remaining:target-tick,first }
+}
+
+pub fn box_page_size(p:BoxPage) -> u64 {
+    if p.live.used==0 { 0 } else { 84+box_save_size(p.live) }
+}
+
+/// Save without changing residency. Short destinations are left unchanged.
+pub fn box_page_save(p:BoxPage,mut out:[u8]) -> u64 fails { BodyError } {
+    let size=box_page_size(p)
+    if size==0 { fail BodyError { why:"The cell has no box page. Use the stored checkpoint." } }
+    if out.len()<size { fail BodyError { why:"Box page needs $size bytes." } }
+    box_word(mut out,0,BOX_PAGE_MAGIC)
+    box_word(mut out,4,1)
+    for i in 0u64..32 { out[8+i]=p.site.world[i]; out[48+i]=p.source[i] }
+    box_word(mut out,40,(p.site.rx+32).to_u32())
+    box_word(mut out,44,(p.site.rz+32).to_u32())
+    let _=box_save(p.live,mut out[80..size-4])?
+    let sum=box_checksum(out,size-4)
+    box_word(mut out,size-4,sum)
+    size
+}
+
+/// Save into caller-owned storage, then empty the cell on success.
+pub fn box_page_evict(mut p:BoxPage,mut out:[u8]) -> u64 fails { BodyError } {
+    let n=box_page_save(p,mut out)?
+    p=box_vacant()
+    n
+}
+
+/// Validate against freshly loaded source before exposing any changed pose.
+/// A different world, placement definition or gravity needs explicit migration.
+pub fn box_page_restore(site:BoxSite,boxes:[BoxBody],bytes:[u8]) -> BoxPage fails { BodyError } {
+    let n=bytes.len()
+    if n<308 || n>MAX_BOX_PAGE || std.bytes.load_u32_le(bytes,0)!=BOX_PAGE_MAGIC ||
+       std.bytes.load_u32_le(bytes,4)!=1 || box_checksum(bytes,n-4)!=std.bytes.load_u32_le(bytes,n-4) {
+        fail BodyError { why:"Expected an intact PXBP v1 box page. Try a previous save." }
+    }
+    let p=box_page(site,boxes)?
+    if bytes[8..40]!=site.world || std.bytes.load_u32_le(bytes,40)!=(site.rx+32).to_u32() ||
+       std.bytes.load_u32_le(bytes,44)!=(site.rz+32).to_u32() {
+        fail BodyError { why:"This page belongs to another world or square. Load the original world or start fresh." }
+    }
+    if bytes[48..80]!=p.source {
+        fail BodyError { why:"The authored boxes or gravity changed. Load the matching revision or start fresh." }
+    }
+    let live=box_restore(bytes[80..n-4])?
+    if live.used!=p.live.used || live.gravity!=site.gravity {
+        fail BodyError { why:"Saved body count or gravity does not match the box page." }
+    }
+    for i in 0u64..live.used {
+        let a=p.live.boxes[i]
+        let b=live.boxes[i]
+        if a.id!=b.id || a.size!=b.size || a.kg!=b.kg || a.friction!=b.friction || a.bounce!=b.bounce ||
+           (a.kg==0.0 && (a.center!=b.center || a.rotation!=b.rotation)) {
+            fail BodyError { why:"Saved body ${b.id} does not match authored box ${a.id}." }
+        }
+    }
+    box_local(live,site)?
+    p.live=move live
+    move p
+}

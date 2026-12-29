@@ -1,0 +1,916 @@
+namespace playtest
+
+// The built-in test player. It reads the state like a person reads the screen
+// and only ever uses the stick and the three buttons.
+//
+// expert   looks ahead with the real rules, steady hands
+// careful  the same eyes, unsteady hands, no dash, stops to look
+// reckless runs straight at the next thing, shooting and dashing
+// idle     does nothing
+// stand    does nothing but hold action
+// random   presses anything
+// The seed decides how late, how crooked and at which of two equal targets a
+// style acts. Ten seeds are ten different games, so winning them all says
+// something about the level, and the same seed always gives the same game.
+// All it does is paid for, in about nanoseconds of a desktop computer, rather
+// too many than too few. The count and not the clock decides, so that the same
+// seed stops at the same tick everywhere. One game stays below ten seconds, and
+// so do several seeds together, more or less.
+priv const WORK:u64 = 9000000000
+priv const LAST_WORK:u64 = 1500000000   // of that, for plainly walking on when the rest is used up
+priv const SERIES_WORK:u64 = 11800000000   // for one call: all seeds, all levels and the games of effort.blood
+
+@derive(Copy) priv struct Style {
+    plans:bool = false
+    dashes:bool = false
+    bold:bool = false     // does not walk around danger
+    fear:f64 = 0.0        // ticks one lost health is worth
+    shake:i32 = 0         // degrees the stick is off, at most
+    slip:i32 = 0          // ticks a change of controls comes early or late, at most
+    late:u64 = 0          // ticks until something new is noticed, at most
+    chunk:u32 = 72000     // ticks between two thoughts
+}
+
+priv struct Pilot {
+    run:Run
+    style:Style
+    dice:u64
+    work:u64 = 0          // what it may still spend on thinking
+    price:u64 = 1         // of one simulated tick
+    plenty:u64 = 0        // above this it need not save
+    cut:bool = false      // it had to stop thinking before it was done
+    part:bool = false     // with less to spend than a game alone, because of other levels
+    tried:[u8;128] = [0;128]
+    rest:Vec<Hold> = []   // of the last plan, still to be played
+    gets:bool = false     // and whether it achieves something, not only leads closer
+    stuck:bool = false    // a long search has just found nothing here
+    tough:bool = false    // the last quick search was for nothing
+    fresh:bool = true     // something changed that a person has to notice first
+    liked:u64 = 128       // the target picked among equally near ones
+    rounds:i32 = 0
+    lost:Vec<i32> = []
+    why:Vec<str> = []
+    aimless:str = ""      // why there is nothing left to go to
+    last:u32 = 72000
+}
+
+priv const STYLES:[str;6] = ["expert","careful","reckless","idle","stand","random"]
+
+priv fn style_of(name:str) -> Option<Style> {
+    match name {
+        "expert" => Option.Some(Style { plans:true,dashes:true,fear:1500.0,shake:2,slip:2,late:8,chunk:120 })
+        "careful" => Option.Some(Style { plans:true,fear:2400.0,shake:7,slip:4,late:18,chunk:48 })
+        "reckless" => Option.Some(Style { dashes:true,bold:true,shake:12,slip:3,late:12,chunk:12 })
+        "idle" | "stand" | "random" => Option.Some(Style {})
+        _ => Option.None
+    }
+}
+
+priv fn throw_dice(mut p:Pilot,sides:u64) -> u64 {
+    p.dice=(p.dice*48271)%2147483647
+    p.dice/7%sides
+}
+
+priv fn pilot_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()<2 { return usage() }
+    if !known_options(args,2,["--style","--seed","--seeds","--ticks","--plan-out","--resume"]) { return .None }
+    let name=option(args,2,"--style") ?? "expert"
+    if style_of(name).is_none() { return problem("--style must be one of ${std.text.join(["$n" for n in STYLES],", ")}.") }
+    let seed=number_option(args,2,"--seed",1,0,4294967295) ?? return .None
+    let last=number_option(args,2,"--ticks",21600,1,MAX_TICKS) ?? return .None
+    let many=number_option(args,2,"--seeds",0,1,50) ?? return .None
+    let out=option(args,2,"--plan-out")
+    if many>0 && out.is_some() { return problem("--plan-out needs a single run, without --seeds.") }
+    if many>0 && seed>4294967295-many { return problem("--seed is too high for that many --seeds.") }
+    let resume=option(args,2,"--resume")
+    // A plan is what happened since tick 0, and nobody recorded what came before the save.
+    if resume.is_some() && out.is_some() { return problem("--plan-out needs a run from the beginning, without --resume.") }
+    let payload=read_payload(args[1]) ?? return .None
+    for (from,to) in play.level_spans(payload) {
+        if play.world_hash(payload[from..to])!=[0u8;32] { return problem("The test player does not know its way in a large world yet. Play a plan of your own with play replay.") }
+    }
+    if play.level_spans(payload).len()>1 { return pilot_levels(payload,name,if option(args,2,"--seed").is_some() { .Some(seed) } else { .None },many,last,out,resume) }
+    if resume.is_some() { return problem("This game has one level. pilot continues a save only in a game with levels.") }
+    let s=begin(payload,seed) ?? return .None
+    if many>0 { return .Some(several_json(payload,name,seed,many,last,SERIES_WORK)) }
+    let p=play_once(s,name,seed,last,WORK)
+    if out is .Some(path) {
+        if p.run.steps.len()>MAX_STEPS { return problem("The plan needs more than $MAX_STEPS steps. Use fewer --ticks.") }
+        if !write_file(path,std.bytes.of_str(plan_json(p.run.steps))) { return .None }
+    }
+    let idle=Idle {}
+    note_run(mut idle,p.run)
+    // One run is not enough for a warning. Whoever plays more can compare the lists.
+    .Some(report(p.run,"${ending_json(p)}${idle_json(idle,p.run.s)}${warnings_json(payload,p.run.s,last,[],1)}"))
+}
+
+/// One whole game from a started state, in the given style.
+priv fn play_once(s:play.State,name:str,seed:u32,last:u32,work:u64) -> Pilot {
+    let p=Pilot { run:Run { s:s.clone() },style:style_of(name) ?? Style {},dice:seed.to_u64()%2147483646+1,last,work }
+    p.price=price_of(p.run.s)
+    p.run.watch=[i for i in 0u64..s.base.to_u64() if (s.role[i]==play.DOOR || s.role[i]==play.PLATFORM) && has_job(s,i)]
+    // The first throws of neighbouring seeds are alike.
+    for _ in 0i32..8 { let _=throw_dice(mut p,2) }
+    match name {
+        "idle" => { while going(p) { live(mut p,0,0,0) } }
+        "stand" => { while going(p) { live(mut p,0,0,play.ACTION) } }
+        "random" => { press_anything(mut p) }
+        "reckless" => { rush(mut p) }
+        _ => {
+            let rest=std.num.min(LAST_WORK,work/4)
+            p.work-=rest
+            play_well(mut p)
+            p.cut=p.work==0
+            // Out of thinking time: finish by plainly following the way.
+            p.work+=rest
+            if p.lost.is_empty() && p.aimless.is_empty() { rush(mut p) }
+        }
+    }
+    if p.work==0 { p.cut=true }
+    p
+}
+
+/// Why a game was not won, as extra JSON.
+priv fn ending_json(p:Pilot) -> str {
+    if p.run.s.status==play.WON { return "" }
+    if ended(p.run) && !p.cut { return fall_json(p.run) }
+    let why=if !ended(p.run) && !p.lost.is_empty() { std.text.join(p.why,",") }
+        else if !ended(p.run) && !p.aimless.is_empty() { "{\"id\":0,\"because\":${quote(p.aimless)}}" }
+        else if p.cut { "{\"id\":0,\"because\":${quote(if p.part { STOPPED_LEVEL } else { STOPPED })}}" }
+        else { return reason_json(p) }
+    "${reason_json(p)},\"why\":[$why]"
+}
+
+/// Why it stopped while the game was still running.
+priv fn stop_reason(p:Pilot) -> str {
+    // Lost after the thinking was over: that is no judgement of the game.
+    if ended(p.run) { return "stopped_early" }
+    if !p.lost.is_empty() { "unreachable" } else if !p.aimless.is_empty() { "no_goal" } else if p.cut { "stopped_early" } else { "timeout" }
+}
+
+// Without numbers, because tools put names in place of them.
+priv const STOPPED:str = "This scene takes too much computing, so the test player had to stop thinking ahead before it was done. That does not show whether the game can be won. Fewer solids, fewer things that move and shorter jumps make it faster."
+priv const STOPPED_LEVEL:str = "The levels before this one used most of the computing time, so the test player had to stop thinking ahead before it was done. That does not show whether the level can be won. Continue from a save made at its start with --resume to give it all of the time."
+
+priv fn reason_json(p:Pilot) -> str {
+    if p.run.s.status==play.WON || (ended(p.run) && !p.cut) { return "" }
+    ",\"reason\":\"${stop_reason(p)}\"${if p.lost.is_empty() { "" } else { ",\"unreachable\":${ids_json(p.lost)}" }}"
+}
+
+/// The same style with several seeds. A win rate is worth as much as the
+/// number of different games behind it.
+priv fn several_json(payload:Vec<u8>,name:str,first:u32,many:u32,last:u32,all:u64) -> str {
+    let rows:Vec<str> = []
+    let kinds:Set<u64> = []
+    let won=0u32
+    let idle=Idle {}
+    let start=play.State {}
+    let _=play.start(mut start,payload,first)
+    let (words,spent)=lazy_words(payload,start,last,1)
+    let purse=all-std.num.min(all,spent)
+    let played=0u32
+    for n in 0u32..many {
+        let s=play.State {}
+        if !play.start(mut s,payload,first+n) { break }
+        let work=std.num.min(WORK,purse)
+        let p=play_once(s,name,first+n,last,work)
+        // With less to spend than others had, this game says nothing.
+        if p.cut && work<WORK { break }
+        purse-=work-p.work
+        played+=1
+        let r=p.run
+        if r.s.status==play.WON { won+=1 }
+        note_run(mut idle,r)
+        let _=kinds.insert(likeness_of(r))
+        let reason=reason_json(p)
+        rows.push("{\"seed\":${first+n},\"status\":\"${status_word(r.s.status)}\",\"ticks\":${r.s.tick},\"score\":${r.s.score},\"health\":${r.s.health},\"damage_taken\":${r.s.hurt_total}${loss_json(r.s)}$reason}")
+        start=r.s.clone()
+    }
+    "{\"style\":${quote(name)},\"won\":$won,\"of\":$played,\"different\":${kinds.len()},\"runs\":[${std.text.join(rows,",")}]${idle_json(idle,start)}${warning_list([idle_warning(idle,start),short_series(played,many,first)],words)}}\n"
+}
+
+priv fn short_series(played:u32,many:u32,first:u32) -> Option<str> {
+    if played==many { return .None }
+    .Some(warning("stopped_early","Only the first $played of $many games were played, because this scene takes much computing. Play the others with --seed ${first+played}."))
+}
+
+/// After a deadly fall: the hardest jump from where the player last stood.
+priv fn fall_json(r:Run) -> str {
+    let n=r.hurts.len()
+    if play.loss_reason(r.s)!=play.LOSS_DAMAGE || n==0 || !r.hurts[n-1].died { return "" }
+    if r.hurts[n-1].id!=0 || r.s.no_ground==0 || r.s.settings[6]==0 { return "" }
+    let cause=r.hurts[n-1].detail.kind
+    if cause!=0 && cause!=play.HIT_FALL && cause!=play.HIT_GROUND { return "" }
+    let s=r.s
+    let ways:Vec<Leap> = []
+    for id in play.left(s) {
+        for i in 0u64..s.base.to_u64() {
+            if s.objects[i].id.to_i32()!=id || (s.role[i]==play.GOAL && s.required_left>0) { continue }
+            let from=s.clone()
+            place_back(mut from)
+            if hardest(way_of_leaps(glimpse(from),i)) is .Some(l) { ways.push(l) }
+        }
+    }
+    let worst=hardest(ways) ?? return ""
+    ",\"hardest_jump\":${leap_json(worst)},\"why\":[{\"id\":0,\"because\":${quote(leap_words(s,worst))}}]"
+}
+
+/// The start or the checkpoint, on whatever stands there.
+priv fn place_back(mut s:play.State) {
+    let me=s.player.to_u64()
+    let at=for i in 0u64..s.base.to_u64() { if s.checkpoint>0 && s.objects[i].id==s.checkpoint { break i } } else { me }
+    s.objects[me].x=s.home_x[at]
+    s.objects[me].y=s.home_y[at]
+    s.objects[me].z=s.home_z[at]
+    s.support=0
+    s.status=play.PLAYING
+    s.down_until=0
+    s.health=1
+    s.lives=1
+    for i in 0u64..s.count.to_u64() {
+        if i!=me && play.solid(s,i) && play.within_reach(s,i,s.home_x[at],s.home_z[at],0.1) {
+            s.support=i.to_u32()+1
+            s.objects[me].y=std.num.max(s.objects[me].y,s.objects[i].y+s.tall[i])
+        }
+    }
+}
+
+/// What a tick costs, in nanoseconds: rather too much than too little. Solids
+/// that go where they like are tested against all others and cost the most.
+/// Measured over 250 scenes, from 170 for two things to 47000 for 126 of those.
+priv fn price_of(s:play.State) -> u64 {
+    let n=s.count.to_u64()
+    let solids=0u64
+    for i in 0u64..n { if play.solid(s,i) { solids+=1 } }
+    let sum=90+n*7+s.rule_count.to_u64()*3
+    let hunted=false
+    for i in 0u64..n {
+        if !play.here(s,i) { continue }
+        let role=s.role[i]
+        let moves=s.motion[i]
+        let alive=role==play.ENEMY || role==play.ALLY
+        if (moves==play.FOLLOW && role!=play.SHOT) || play.is_following(s,i) { hunted=true }
+        if role==play.SWITCH || role==play.SHOT { sum+=35 }
+        if role==play.CRATE { sum+=25+solids*5/4 }
+        if moves!=play.STILL && role!=play.WALL && role!=play.DOOR {
+            sum+=30
+            if alive { sum+=35+solids/2+(if moves==play.CHASE || moves==play.FOLLOW { n/3 } else { 0 }) }
+            if play.solid(s,i) && (moves==play.CHASE || moves==play.FLEE || moves==play.WANDER) { sum+=solids*3 }
+        }
+    }
+    if !hunted { return sum }
+    // A follower without a clear line looks for a way several times a second.
+    // The cells that the last search reached tell how much that took.
+    let cells=0u64
+    if s.tick<s.flow_tick+60 { for word in s.flow { if word!=0 { cells+=5 } } }
+    sum+500+solids*14+cells
+}
+
+/// Pay for playing on a copy: the ticks, and once for the copy and for judging it.
+priv fn spend(mut p:Pilot,ticks:u64) { p.work-=std.num.min(p.work,ticks*p.price+2000+p.run.s.count.to_u64()*30) }
+
+priv fn going(p:Pilot) -> bool { !ended(p.run) && p.run.s.tick<p.last }
+
+/// One tick of the real game.
+priv fn live(mut p:Pilot,x:i32,z:i32,keys:u32) {
+    if p.run.s.tick%64==0 { p.price=price_of(p.run.s) }
+    p.work-=std.num.min(p.work,p.price)
+    let _=advance(mut p.run,x,z,looking(p.run.s,x,z,keys))
+}
+
+priv fn press_anything(mut p:Pilot) {
+    while going(p) {
+        let x=throw_dice(mut p,3).to_i32()*100-100
+        let z=throw_dice(mut p,3).to_i32()*100-100
+        let keys=throw_dice(mut p,8).to_u32()
+        for _ in 0u64..12+throw_dice(mut p,48) { if going(p) { live(mut p,x,z,keys) } }
+    }
+}
+
+/// Turn the stick a little, as an unsteady hand does.
+priv fn shaken(mut p:Pilot,h:Hold) -> Hold {
+    if p.style.shake==0 || (h.x==0 && h.z==0) { return h }
+    let turn=(throw_dice(mut p,2*p.style.shake.to_u64()+1).to_i32()-p.style.shake).to_f64()/360.0
+    let (sin,cos)=play.sin_cos(turn)
+    Hold { ticks:h.ticks,keys:h.keys,x:stick((h.x.to_f64()*cos+h.z.to_f64()*sin)/100.0),z:stick((h.z.to_f64()*cos-h.x.to_f64()*sin)/100.0) }
+}
+
+/// Play holds for real, at most `chunk` ticks, with the hands of this style.
+/// Who plans also notices a slip that would end badly and corrects it, unless
+/// it goes wrong four times: then the level asks for more than these hands have.
+priv fn perform(mut p:Pilot,holds:Vec<Hold>) {
+    let picked:Vec<Hold> = []
+    let wait=if p.fresh && p.run.s.grounded==1 && p.style.late>0 { throw_dice(mut p,p.style.late+1).to_u32() } else { 0 }
+    p.fresh=false
+    for again in 0i32..4 {
+        picked=[]
+        if wait>0 { picked.push(Hold { ticks:wait,keys:holds[0].keys&play.ACTION }) }
+        let used=0u32
+        let k=0u64
+        let off=0i32
+        while k<holds.len() && used<p.style.chunk {
+            let h=shaken(mut p,holds[k])
+            used+=h.ticks
+            // Each change of controls is early or late by itself, the errors do not add up.
+            let next=if p.style.slip>0 { throw_dice(mut p,2*p.style.slip.to_u64()+1).to_i32()-p.style.slip } else { 0 }
+            let ticks=std.num.max(1,h.ticks.to_i32()+next-off)
+            off+=ticks-h.ticks.to_i32()
+            h.ticks=ticks.to_u32()
+            picked.push(h)
+            k+=1
+        }
+        p.rest=[holds[n] for n in k..holds.len()]
+        if p.style.shake==0 || !p.style.plans || again==3 { break }
+        let s=p.run.s.clone()
+        for h in picked { spend(mut p,try_hold(mut s,h).to_u64()) }
+        // The rest of the plan shows whether a jump still lands.
+        for n in k..std.num.min(holds.len(),k+6) { spend(mut p,try_hold(mut s,holds[n]).to_u64()) }
+        if harm_since(p.run.s,s)==0.0 { break }
+    }
+    if any_fatal(p.run.s) && loses_by_rule(mut p,picked) {
+        picked=[away_from_loss(mut p)]
+        p.rest=[]
+    }
+    for h in picked {
+        for n in 0u32..h.ticks {
+            if !going(p) { return }
+            live(mut p,h.x,h.z,if n<2 { h.keys } else { h.keys&play.ACTION })
+        }
+    }
+}
+
+/// Would this set off a rule that loses? Sloppy players know such a switch too
+/// and do not slide onto it, so the moment after counts.
+priv fn loses_by_rule(mut p:Pilot,holds:Vec<Hold>) -> bool {
+    let s=p.run.s.clone()
+    for h in holds { spend(mut p,try_hold(mut s,h).to_u64()) }
+    if p.style.shake>0 { spend(mut p,try_hold(mut s,Hold { ticks:12 }).to_u64()) }
+    s.status==play.LOST && s.health>0
+}
+
+/// Any short step that does not lose, else no step at all.
+priv fn away_from_loss(mut p:Pilot) -> Hold {
+    let ways=[(100i32,0i32),(71,71),(0,100),(-71,71),(-100,0),(-71,-71),(0,-100),(71,-71)]
+    let first=throw_dice(mut p,8)
+    for n in 0u64..8 {
+        let w=ways[(first+n)%8]
+        let h=Hold { ticks:12,x:w.0,z:w.1 }
+        if !loses_by_rule(mut p,[h]) { return h }
+    }
+    Hold { ticks:12 }
+}
+
+/// The state now and a few seconds ahead while the player stands still. Shows
+/// where moving things will be. One state is enough when nothing moves.
+priv fn foresee(mut p:Pilot) -> Vec<play.State> {
+    let out=glimpse(p.run.s)
+    spend(mut p,(out.len()-1)*60)
+    out
+}
+
+priv fn glimpse(now:play.State) -> Vec<play.State> {
+    let s=now.clone()
+    let out:Vec<play.State> = [s.clone()]
+    let moves=for i in 0u64..s.count.to_u64() {
+        if i!=s.player.to_u64() && s.role[i]!=play.SHOT && play.here(s,i) && moving(s,i) { break true }
+    } else { false }
+    if !moves { return out }
+    s.safe_until=4100000000
+    for _ in 0u32..std.num.max(720,cycle_of(s))/60 {
+        for _ in 0i32..60 { let _=play.step(mut s,0,0,0) }
+        if s.status!=play.PLAYING { break }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// Ticks until the slowest moving solid is back where it was, 20 s at most.
+priv fn cycle_of(s:play.State) -> u32 {
+    let out=0.0f64
+    for i in 0u64..s.count.to_u64() {
+        if !play.solid(s,i) || !moving(s,i) { continue }
+        let speed=std.num.max(0.1,s.speed[i].to_f64()/10.0)
+        let range=s.range[i].to_f64()/10.0
+        let time=match s.motion[i] {
+            1 => range*2.0/speed
+            2 => range*6.3/speed
+            7 => if s.speed[i]>0 { std.num.max(0.1,range*3.0)/speed*1.0 } else { 2.5 }
+            9 => range/speed
+            _ => 0.0
+        }
+        out=std.num.max(out,time)
+    }
+    (std.num.min(out,20.0)*120.0).to_u32()
+}
+
+/// The map to the given targets. It has nothing on it when the work ran out.
+priv fn terrain_for(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,hopeful:bool) -> Terrain {
+    if p.work==0 { return Terrain {} }
+    let t=survey(ahead,p.style.bold,hopeful,p.work)
+    for i in ends {
+        let (r,sight)=working_range(ahead[0],i)
+        aim_for(mut t,ahead,i,r,sight)
+    }
+    solve(mut t)
+    p.work-=std.num.min(p.work,t.cost)
+    // An unfinished map would show walls that are not there.
+    if p.work==0 { Terrain {} } else { t }
+}
+
+/// The thing the way from here leads to.
+priv fn headed_for(t:Terrain,s:play.State) -> Option<u64> {
+    let (_,k)=stand(t,s) ?? return .None
+    if t.who[k]==0 { return .None }
+    .Some(t.who[k].to_u64()-1)
+}
+
+/// What to press when simply following the way.
+priv fn follow_way(t:Terrain,s:play.State) -> Hold {
+    let keys=fighting(s)
+    let out=Hold { ticks:6,keys }
+    let left=to_go(t,s)
+    let end=headed_for(t,s)
+    let me=s.player.to_u64()
+    if end is .Some(i) {
+        // From the last coarse cell straight at the thing itself.
+        if (left<0.7 && (play.beatable(s,i) || play.solid(s,i))) || (t.size>0.5 && left<t.size*1.5) {
+            // Close enough. Shooting and melee aim by themselves.
+            let fight=play.beatable(s,i)
+            if fight && (s.settings[8]==play.BY_SHOT || s.settings[8]==play.BY_MELEE) { return Hold { ticks:6,keys:keys|play.ACTION } }
+            let dx=s.objects[i].x-s.objects[me].x
+            let dz=s.objects[i].z-s.objects[me].z
+            let d=std.num.max(0.01,distance(dx,dz))
+            out.x=stick(dx/d)
+            out.z=stick(dz/d)
+            // A solid target is touched from the side or by standing on it.
+            let above=s.objects[i].y>=s.objects[me].y+s.tall[me]
+            out.keys=if fight && s.settings[8]==play.BY_DASH && s.tick>=s.ready_dash { play.DASH } else if s.settings[6]>0 && (fight || above) { play.JUMP } else { 0 }
+            return out
+        }
+    }
+    let (x,z,hop)=lead(t,s) ?? return out
+    // Slow down for the last step instead of circling around it.
+    let pace=if left<0.4 { 0.5 } else { 1.0 }
+    out.x=stick(x*pace)
+    out.z=stick(z*pace)
+    if hop && s.grounded==1 { out.keys|=play.JUMP }
+    out
+}
+
+/// Follow the way on a copy. Good when it ends in success without a scratch.
+/// A long way that later goes wrong is still good up to a safe point.
+priv fn stroll(mut p:Pilot,t:Terrain) -> Found {
+    let s=p.run.s.clone()
+    let had=achieved(s)
+    let from=s.clone()
+    let start=to_go(t,s)
+    let best=start
+    let since=0u32
+    let holds:Vec<Hold> = []
+    let safe=0u64
+    let safe_at=0u32
+    let safe_left=start
+    for _ in 0i32..200 {
+        let h=follow_way(t,s)
+        let used=try_hold(mut s,h)
+        spend(mut p,used.to_u64())
+        h.ticks=used
+        holds.push(h)
+        let bad=harm_since(from,s)>0.0
+        if !bad && (s.status==play.WON || achieved(s)>had) {
+            if landing(s) is .Some(down) {
+                for h in down { holds.push(h) }
+                return Found { holds,done:true }
+            }
+            bad=true
+        }
+        if bad || since>150 || p.work==0 { break }
+        let left=to_go(t,s)
+        if left<best-0.25 {
+            best=left
+            since=0
+        } else { since+=used }
+        // Remember the way behind the last half second as safe.
+        if s.grounded==1 && left<safe_left-1.0 && s.tick>=safe_at+30 {
+            safe=holds.len()
+            safe_at=s.tick
+            safe_left=left
+        }
+    }
+    let keep=if safe>12 { safe-10 } else { 0 }
+    if keep<4 || start-best<3.0 { return Found {} }
+    while holds.len()>keep { let _=holds.pop() ?? break }
+    Found { holds }
+}
+
+/// Stand somewhere safe for a while: more enemies are coming, or time wins.
+priv fn bide(mut p:Pilot) {
+    let still:Vec<Hold> = [Hold { ticks:HOLD_TICKS,keys:fighting(p.run.s) }]
+    let s=p.run.s.clone()
+    for _ in 0i32..8 { spend(mut p,try_hold(mut s,still[0]).to_u64()) }
+    if harm_since(p.run.s,s)==0.0 { perform(mut p,still) } else { perform(mut p,evade(mut p)) }
+}
+
+/// Metres to the nearest danger, at most 4, a little less near the edge of
+/// the play area, where one gets cornered.
+priv fn room(s:play.State) -> f64 {
+    let p=s.objects[s.player.to_u64()]
+    let out=4.0f64
+    for i in 0u64..s.count.to_u64() {
+        let danger=play.here(s,i) && (s.role[i]==play.ENEMY || play.is_dangerous(s,i) || (s.role[i]==play.SHOT && s.parent[i]!=s.player+1))
+        if danger { out=std.num.min(out,distance(s.objects[i].x-p.x,s.objects[i].z-p.z)-s.reach[i]) }
+    }
+    for k in 0u64..2 {
+        if s.settings[21+k]==0 { continue }
+        let at=if k==0 { p.x-s.settings[23].to_f64() } else { p.z-s.settings[24].to_f64() }
+        out-=std.num.max(0.0,2.0-(s.settings[21+k].to_f64()/10.0-at.abs()))*0.4
+    }
+    out
+}
+
+/// Something is coming. Keep the best dozen ways to move for a second and
+/// take the start of the one that ends with the most room and health.
+priv fn evade(mut p:Pilot) -> Vec<Hold> {
+    let t=Terrain {}
+    let from=p.run.s.clone()
+    let beam:Vec<play.State> = [from.clone()]
+    let first:Vec<Vec<Hold>> = [[]]
+    for depth in 0i32..9 {
+        let next:Vec<play.State> = []
+        let tracks:Vec<Vec<Hold>> = []
+        let order:Vec<u64> = []
+        for b in 0u64..beam.len() {
+            for h in choices(t,beam[b],p.style,false) {
+                if (h.keys&play.JUMP)!=0 && depth%3!=0 { continue }
+                let s=beam[b].clone()
+                spend(mut p,try_hold(mut s,h).to_u64())
+                push_heap(mut order,((100.0+harm_since(from,s)*50.0-room(s))*1000.0).to_u64()*4294967296+next.len())
+                next.push(move s)
+                let track=first[b].clone()
+                if depth<2 { track.push(h) }
+                tracks.push(move track)
+            }
+        }
+        beam=[]
+        first=[]
+        while beam.len()<12 {
+            let k=(pop_heap(mut order) ?? break)%4294967296
+            beam.push(next[k].clone())
+            first.push(tracks[k].clone())
+        }
+        if beam.is_empty() { break }
+    }
+    if first.is_empty() { [Hold { ticks:HOLD_TICKS }] } else { first[0].clone() }
+}
+
+priv fn untried(p:Pilot,list:[u64]) -> Vec<u64> { [i for i in list if p.tried[i]==0] }
+
+priv fn play_well(mut p:Pilot) {
+    let had=achieved(p.run.s)
+    let hurt=0u32
+    let quiet=0i32
+    let alone=0u32
+    while going(p) && p.work>0 {
+        p.price=price_of(p.run.s)
+        if p.run.s.down_until>0 {
+            live(mut p,0,0,0)
+            continue
+        }
+        let now=achieved(p.run.s)
+        if now>had {
+            p.tried=[0;128]
+            p.rounds=0
+            quiet=0
+        }
+        if now!=had || p.run.s.hurt_total!=hurt {
+            p.fresh=true
+            p.liked=128
+        }
+        hurt=p.run.s.hurt_total
+        had=now
+        if p.style.shake>0 && throw_dice(mut p,14)==0 { look_around(mut p) }
+        let goals=goals_of(p.run.s)
+        if goals.near.is_empty() && goals.leave<128 {
+            step_off(mut p,goals.leave)
+            continue
+        }
+        // Staying alive is all there is to do until time wins or something comes.
+        if goals.near.is_empty() && (p.run.s.tick<goals.wins || nowhere_to_go(goals)) {
+            // A few seconds more may show something that the rules do not say.
+            alone=if goals.comes { 0 } else { alone+HOLD_TICKS }
+            if alone>1200 {
+                give_up(mut p,[p.run.s.clone()],goals)
+                return
+            }
+            bide(mut p)
+            continue
+        }
+        alone=0
+        let ahead=foresee(mut p)
+        let found=think(mut p,ahead,goals)
+        // An unfinished thought proves nothing.
+        if p.work==0 { return }
+        if !found.holds.is_empty() {
+            quiet=if found.done { 0 } else { quiet+1 }
+            p.gets=found.done
+            perform(mut p,found.holds)
+            // Going around in circles is no progress.
+            if quiet>60 {
+                let t=terrain_for(mut p,ahead,if !goals.near.is_empty() { goals.near.clone() } else if !goals.ways.is_empty() { goals.ways.clone() } else { goals.rest.clone() },false)
+                if headed_for(t,p.run.s) is .Some(i) { p.tried[i]=2 }
+                quiet=0
+            }
+            continue
+        }
+        // Nothing works now. Doors, platforms and enemies may change that.
+        p.rounds+=1
+        if p.rounds>std.num.max(3,cycle_of(p.run.s)/120).to_i32() {
+            // A rule may still open something at its time.
+            let due=std.num.max(goals.wins,goals.opens)
+            if p.run.s.tick>=due {
+                give_up(mut p,ahead,goals)
+                return
+            }
+            while going(p) && p.work>0 && p.run.s.tick<due && achieved(p.run.s)<=now { bide(mut p) }
+            p.rounds=0
+            p.tried=[0;128]
+            continue
+        }
+        for _ in 0i32..10 { if going(p) { bide(mut p) } }
+        if p.rounds<std.num.max(3,cycle_of(p.run.s)/120).to_i32() { p.tried=[0;128] }
+    }
+}
+
+/// Of several targets about equally near, one, and then keep to it.
+priv fn choose_one(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,hopeful:bool) -> Vec<u64> {
+    if ends.len()<2 { return ends.clone() }
+    for i in ends { if i==p.liked { return [i] } }
+    let s=ahead[0]
+    let all=terrain_for(mut p,ahead,ends,hopeful)
+    let nearest=headed_for(all,s) ?? return ends.clone()
+    let far=to_go(all,s)*1.25+1.0
+    let equal:Vec<u64> = [nearest]
+    let me=s.player.to_u64()
+    let start=throw_dice(mut p,ends.len())
+    for n in 0u64..ends.len() {
+        let i=ends[(start+n)%ends.len()]
+        if i==nearest || equal.len()>3 || distance(s.objects[i].x-s.objects[me].x,s.objects[i].z-s.objects[me].z)>far { continue }
+        // Near through the air may be far on foot.
+        let t=terrain_for(mut p,ahead,[i],hopeful)
+        if to_go(t,s)<=far { equal.push(i) }
+    }
+    p.liked=equal[throw_dice(mut p,equal.len())]
+    [p.liked]
+}
+
+/// The rest of the last plan, if it still works from where the hands really
+/// led. Making a new plan for every second of a jump costs far more.
+priv fn carry_on(mut p:Pilot,t:Terrain) -> Found {
+    let holds=p.rest.clone()
+    p.rest=[]
+    // The end of a plan is as far as it looked, so near the end look again.
+    let long=0u32
+    for h in holds { long+=h.ticks }
+    if long<(if p.gets { 1 } else { 120 }) { return Found {} }
+    let from=p.run.s.clone()
+    let s=from.clone()
+    let had=achieved(from)
+    for h in holds { spend(mut p,try_hold(mut s,h).to_u64()) }
+    if s.status==play.LOST || harm_since(from,s)>0.0 { return Found {} }
+    if s.status==play.WON || achieved(s)>had { return if landing(s) is .Some(down) { Found { holds:joined(holds,down),done:true } } else { Found {} } }
+    if !p.gets && s.grounded==1 && to_go(t,s)<to_go(t,from)-1.0 { Found { holds } } else { Found {} }
+}
+
+priv fn joined(a:Vec<Hold>,b:Vec<Hold>) -> Vec<Hold> {
+    let out=a.clone()
+    for h in b { out.push(h) }
+    out
+}
+
+/// Find a way to the nearest wanted thing, else to something that may help.
+/// Then the same once more, counting on dashes and open doors.
+priv fn think(mut p:Pilot,ahead:Vec<play.State>,goals:Goals) -> Found {
+    p.stuck=false
+    for tier in 0i32..6 {
+        let hopeful=tier>2
+        loop {
+            let ends=match tier%3 { 0 => untried(p,goals.near), 1 => untried(p,goals.ways), _ => untried(p,goals.rest) }
+            if ends.is_empty() || p.work==0 { break }
+            let one=choose_one(mut p,ahead,ends,hopeful)
+            let t=terrain_for(mut p,ahead,one,hopeful)
+            if to_go(t,p.run.s)>=9999.0 && one.len()<ends.len() {
+                p.liked=128
+                t=terrain_for(mut p,ahead,ends,hopeful)
+            }
+            if to_go(t,p.run.s)>=9999.0 { break }
+            let easy=stroll(mut p,t)
+            if !easy.holds.is_empty() { return easy }
+            let from=p.run.s.clone()
+            let on=carry_on(mut p,t)
+            if !on.holds.is_empty() { return on }
+            let jumps=from.settings[6]>0
+            if !(jumps && p.tough) {
+                let near=search(mut p,t,from,500,500,false)
+                if !near.holds.is_empty() { return near }
+            }
+            // Platforms need patience and exact timing. Flat ground does not,
+            // and a jump that went wrong is over before patience helps.
+            let hard=if !jumps { search(mut p,t,from,1500,1500,true) } else { search(mut p,t,from,2500,if p.stuck || from.grounded==0 { 2500 } else { 8000 },true) }
+            p.tough=hard.looked>500
+            if !hard.holds.is_empty() { return hard }
+            // Nothing leads anywhere from here, so the next target gets less.
+            p.stuck=true
+            let i=headed_for(t,from) ?? break
+            p.tried[i]=1
+        }
+    }
+    Found {}
+}
+
+/// Name what could not be reached, one by one, and what is in the way. Without
+/// anything to reach, say why no way to win is left.
+priv fn give_up(mut p:Pilot,ahead:Vec<play.State>,goals:Goals) {
+    let s=ahead[0]
+    let list=goals.near.clone()
+    for i in 0u64..s.base.to_u64() {
+        let needed=for id in play.left(s) { if id==s.objects[i].id.to_i32() { break true } } else { false }
+        if needed && !(s.role[i]==play.GOAL && s.required_left>0) { list.push(i) }
+    }
+    let named:Set<i32> = []
+    for i in list {
+        let id=s.objects[i].source.to_i32()
+        if named.contains(id) { continue }
+        if !play.here(s,i) {
+            named.insert(id)
+            p.lost.push(id)
+            p.why.push("{\"id\":$id,\"because\":${quote("It is not in the game now, and nothing the player can do brings it in.")}}")
+            continue
+        }
+        let near=terrain_for(mut p,ahead,[i],false)
+        let mapped=to_go(near,s)<9999.0
+        if mapped && p.tried[i]==0 { continue }
+        named.insert(id)
+        p.lost.push(id)
+        let open=terrain_for(mut p,ahead,[i],true)
+        let worst:Option<Leap> = if s.settings[6]>0 { hardest(way_of_leaps(ahead,i)) } else { .None }
+        let because=if worst is .Some(l) { if l.over>0.0 || mapped { leap_words(s,l) } else { blocked_words(s,open) } }
+            else if mapped { "There is a way on the map, but no try along it worked. It may need better timing or more health." }
+            else { blocked_words(s,open) }
+        p.why.push("{\"id\":$id,\"because\":${quote(because)}}")
+    }
+    if p.work==0 {
+        // Some of these maps were never finished, so nothing is known.
+        p.lost=[]
+        p.why=[]
+    } else if p.lost.is_empty() && goals.near.is_empty() && !goals.comes { p.aimless=aimless_words(s) }
+}
+
+/// Leave a zone or a plate, because it only counts again after that.
+priv fn step_off(mut p:Pilot,i:u64) {
+    let from=p.run.s.clone()
+    let ways=if from.settings[0]==0 { [(100i32,0i32),(71,71),(0,100),(-71,71),(-100,0),(-71,-71),(0,-100),(71,-71)] }
+        else { [(100i32,0i32),(-100,0),(100,0),(-100,0),(100,0),(-100,0),(100,0),(-100,0)] }
+    let first=throw_dice(mut p,8)
+    for ticks in [18u32,36,72,144] {
+        for n in 0u64..8 {
+            let w=ways[(first+n)%8]
+            let h=Hold { ticks,x:w.0,z:w.1,keys:0 }
+            let s=from.clone()
+            spend(mut p,try_hold(mut s,h).to_u64())
+            if s.grounded==1 && !touching(s,i) && harm_since(from,s)==0.0 {
+                perform(mut p,[h])
+                return
+            }
+        }
+    }
+    bide(mut p)
+}
+
+priv fn blocked_words(s:play.State,open:Terrain) -> str {
+    if to_go(open,s)<9999.0 { return closed_doors(s) }
+    if s.settings[6]==0 { return "Solid placements or missing ground surround it, even with every door open. The player cannot jump: setting jump is 0." }
+    "Solid placements or missing ground surround it, even with every door open."
+}
+
+priv fn closed_doors(s:play.State) -> str {
+    let shut:Vec<str> = []
+    let plates:Vec<str> = []
+    for i in 0u64..s.base.to_u64() {
+        if s.role[i]==play.DOOR && play.solid(s,i) { shut.push("${s.objects[i].id}") }
+        if s.role[i]==play.SWITCH && play.has(s.flags[i],play.RESPAWNS) { plates.push("${s.objects[i].id}") }
+    }
+    if shut.is_empty() { return "Only a dash might get there, and no try worked." }
+    let more=if plates.is_empty() { "" } else { " Switch ${std.text.join(plates,", ")} comes up again when it is left, and this test player does not push crates onto switches." }
+    "A closed door is in the way: ${std.text.join(shut,", ")}.$more"
+}
+
+/// A careful player stops now and then, where stopping is safe.
+priv fn look_around(mut p:Pilot) {
+    let s=p.run.s.clone()
+    let hurt=s.hurt_total
+    let wait=Hold { ticks:24,keys:0 }
+    for _ in 0i32..3 { let _=try_hold(mut s,wait) }
+    spend(mut p,72)
+    if s.hurt_total==hurt && s.grounded==1 { perform(mut p,[wait]) }
+}
+
+/// The map in use, and when to draw the next one.
+priv struct Route {
+    t:Terrain
+    what:u64 = 0      // the targets and solids it was drawn for
+    due:u32 = 0
+    soon:u32 = 0      // when these have changed
+}
+
+/// Changes when a map is wrong and not only old.
+@overflow(wrap)
+priv fn outline(s:play.State,ends:Vec<u64>) -> u64 {
+    let h=(1469598103934665603u64^s.support.to_u64())*1099511628211
+    for i in ends { h=(h^(i+1))*1099511628211 }
+    for i in 0u64..s.count.to_u64() { if play.solid(s,i) && play.here(s,i) { h=(h^(i+1000))*1099511628211 } }
+    h
+}
+
+/// Ticks until the next map. While there is plenty it is drawn for every step.
+/// Then so rarely that what is left lasts until the end.
+priv fn patience(p:Pilot,cost:u64) -> u32 {
+    if p.work>p.plenty { return 0 }
+    let ticks=(p.last-p.run.s.tick).to_u64()
+    let left=p.work-std.num.min(p.work,ticks*p.price*2)
+    // A little more, so that it never quite runs out.
+    std.num.min(ticks,cost*ticks/std.num.max(1,left)*9/8).to_u32()
+}
+
+/// Straight at the next thing without looking ahead.
+priv fn rush(mut p:Pilot) {
+    p.plenty=p.work/2
+    let map=Route { t:Terrain {} }
+    let best=9999.0f64
+    let since=p.run.s.tick
+    let had=achieved(p.run.s)
+    let alone=0u32
+    while going(p) && p.work>0 {
+        p.price=price_of(p.run.s)
+        let s=p.run.s
+        if s.down_until>0 {
+            live(mut p,0,0,0)
+            continue
+        }
+        let goals=goals_of(s)
+        if goals.near.is_empty() && goals.leave<128 {
+            step_off(mut p,goals.leave)
+            continue
+        }
+        if nowhere_to_go(goals) && !goals.comes {
+            alone+=HOLD_TICKS
+            if alone>1200 {
+                p.aimless=aimless_words(s)
+                return
+            }
+        } else { alone=0 }
+        let ends=untried(p,goals.near)
+        if ends.is_empty() { ends=untried(p,goals.ways) }
+        if ends.is_empty() { ends=untried(p,goals.rest) }
+        if achieved(s)>had {
+            p.fresh=true
+            had=achieved(s)
+            best=9999.0
+            since=s.tick
+            p.tried=[0;128]
+        }
+        let what=outline(s,ends)
+        if s.tick>=map.due || (what!=map.what && s.tick>=map.soon) {
+            let had_work=p.work
+            let now:Vec<play.State> = [s.clone()]
+            map.t=terrain_for(mut p,now,ends,false)
+            if to_go(map.t,s)>=9999.0 { map.t=terrain_for(mut p,now,untried(p,goals.ways),false) }
+            if to_go(map.t,s)>=9999.0 && !goals.rest.is_empty() { map.t=terrain_for(mut p,now,untried(p,goals.rest),false) }
+            map.what=what
+            let gap=patience(p,had_work-p.work)
+            map.due=s.tick+gap
+            map.soon=s.tick+gap/8
+        }
+        let left=to_go(map.t,s)
+        if left<best-0.25 {
+            best=left
+            since=s.tick
+        }
+        if ends.is_empty() || left>=9999.0 || s.tick>since+360 {
+            // Stuck: wander for a moment, then look for something else.
+            if headed_for(map.t,s) is .Some(i) { p.tried[i]=1 }
+            let x=throw_dice(mut p,3).to_i32()*100-100
+            let z=throw_dice(mut p,3).to_i32()*100-100
+            let keys=throw_dice(mut p,2).to_u32()*play.JUMP
+            perform(mut p,[Hold { ticks:12+throw_dice(mut p,24).to_u32(),x,z,keys:keys|play.ACTION }])
+            best=9999.0
+            since=p.run.s.tick
+            if throw_dice(mut p,20)==0 { p.tried=[0;128] }
+            continue
+        }
+        let h=follow_way(map.t,s)
+        h.ticks=12
+        h.keys|=if s.settings[8]==play.BY_SHOT || s.settings[8]==play.BY_MELEE { play.ACTION } else { 0 }
+        if throw_dice(mut p,8)==0 && s.settings[3]>0 { h.keys|=play.DASH }
+        perform(mut p,[h])
+    }
+}

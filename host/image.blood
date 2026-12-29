@@ -1,0 +1,107 @@
+namespace host
+
+// The PNG and JPEG maps inside a model. SDL decodes them. These checks come
+// first, because its decoder skips PNG checksums and accepts half a JPEG.
+priv struct Bitmap {
+    w:i32
+    h:i32
+    pixels:Vec<u8> // RGBA rows from the top
+}
+
+priv const PNG_MARK:[u8;8] = [0x89,0x50,0x4e,0x47,13,10,26,10]
+priv const RGBA32:u32 = 0x16762004 // ABGR8888, bytes R G B A on little-endian
+priv const MJPG:u32 = 0x47504a4d
+
+// The public head of SDL_Surface.
+@repr(C) @derive(Copy)
+priv struct Surface {
+    flags:u32
+    format:u32
+    w:i32
+    h:i32
+    pitch:i32
+    pixels:u64
+    refcount:i32
+    reserved:u64
+}
+
+priv fn be32(v:[u8],i:u64) -> u64 { (v[i].to_u64()<<24)|(v[i+1].to_u64()<<16)|(v[i+2].to_u64()<<8)|v[i+3].to_u64() }
+
+/// Size of a PNG whose chunks are all there with correct checksums.
+priv fn png_size(v:[u8]) -> Option<(u64,u64)> needs { Sdl } {
+    if v.len()<33 || v[0..8]!=PNG_MARK || v[12..16]!=[0x49u8,0x48,0x44,0x52] { return .None }
+    let i=8u64
+    while v.len()-i>=12 {
+        let n=be32(v,i)
+        if n>v.len()-i-12 || Sdl.crc(0,v[i+4..i+8+n],n+4).to_u64()!=be32(v,i+8+n) { return .None }
+        if v[i+4..i+8]==[0x49u8,0x45,0x4e,0x44] { return if n==0 { .Some((be32(v,16),be32(v,20))) } else { .None } }
+        i+=n+12
+    }
+    .None
+}
+
+/// Size of a JPEG that reaches its end marker. Padding may follow.
+priv fn jpeg_size(v:[u8]) -> Option<(u64,u64)> {
+    let size=v.len()
+    if size<2 || v[0]!=0xff || v[1]!=0xd8 { return .None }
+    let scans=0i32
+    let entropy=false
+    let payload=false
+    let found:Option<(u64,u64)> = .None
+    let i=2u64
+    while i<size {
+        let mark=v[i]
+        i+=1
+        if mark!=0xff {
+            if !entropy { return .None }
+            payload=true
+            continue
+        }
+        while i<size && v[i]==0xff { i+=1 }
+        if i==size { return .None }
+        let m=v[i]
+        i+=1
+        if entropy && m==0 { payload=true; continue }            // a stuffed 0xff
+        if entropy && m>=0xd0 && m<=0xd7 { continue }            // restart
+        if entropy && !payload { return .None }
+        if m==0xd9 { return if scans>0 { found } else { .None } }
+        // Skip whole segments, with any thumbnail nested in metadata.
+        if m==0 || (m>=0xd0 && m<=0xd8) || size-i<2 { return .None }
+        let n=(v[i].to_u64()<<8)|v[i+1].to_u64()
+        if n<2 || n>size-i { return .None }
+        if (m&0xf0)==0xc0 && m!=0xc4 && m!=0xc8 && m!=0xcc && n>=7 && found is .None {
+            found=.Some(((v[i+5].to_u64()<<8)|v[i+6].to_u64(),(v[i+3].to_u64()<<8)|v[i+4].to_u64()))
+        }
+        i+=n
+        entropy=m==0xda
+        payload=false
+        if entropy { scans+=1; if scans>128 { return .None } }
+    }
+    .None
+}
+
+// `most` is the largest number of pixels.
+priv fn decode(v:[u8],most:u64) -> Option<Bitmap> needs { Sdl,std.Unsafe } {
+    if v.len()<8 || v.len()>67108864 { return .None }
+    let png=v[0]==0x89
+    let (w,h)=(if png { png_size(v) } else { jpeg_size(v) }) ?? return .None
+    if w<1 || w>8192 || h<1 || h>8192 || w*h>most { return .None }
+    let row=w*4
+    let pixels=Vec.filled(row*h,0u8)
+    if !png {
+        if !Sdl.convert_pixels(w.to_i32(),h.to_i32(),MJPG,v,v.len().to_i32(),RGBA32,mut pixels.view_of_mut(),row.to_i32()) { return .None }
+        return .Some(Bitmap { w:w.to_i32(),h:h.to_i32(),pixels:move pixels })
+    }
+    let raw=Sdl.load_png(Sdl.from_memory(v,v.len()),true)
+    if raw==0 { return .None }
+    defer Sdl.drop_surface(raw)
+    let rgba=Sdl.convert(raw,RGBA32)
+    if rgba==0 { return .None }
+    defer Sdl.drop_surface(rgba)
+    let s=std.ffi.Ptr.from_raw<Surface>(rgba).read()
+    if s.w!=w.to_i32() || s.h!=h.to_i32() || s.pitch<s.w*4 || s.pixels==0 { return .None }
+    for y in 0u64..h {
+        let _=Sdl.copy(mut pixels.slice_mut(y*row,(y+1)*row),s.pixels+y*s.pitch.to_u64(),row)
+    }
+    .Some(Bitmap { w:s.w,h:s.h,pixels:move pixels })
+}

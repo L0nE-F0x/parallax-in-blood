@@ -1,0 +1,173 @@
+namespace host
+
+// Text and flat shapes in one vertex stream: graphics/ui.c in Blood, with the
+// same arithmetic in the same order, so both hosts write equal vertices.
+// Logical coordinates start at the top left. Colours are 0xRRGGBBAA.
+priv const VERTEX_WORDS:u64 = 9 // x y, u v, half size, radius, stroke, colour
+priv const UI_ROOM:u64 = 12288  // vertices in one batch
+
+@derive(Copy)
+pub enum Face { Sans, Bold }
+
+pub struct Ui {
+    g:Gl = Gl {}
+    program:u32 = 0
+    array:u32 = 0
+    buffer:u32 = 0
+    atlas:u32 = 0
+    projection:i32 = -1
+    scale:f32 = 1.0
+    data:Vec<u32> = []
+}
+
+@derive(Copy)
+pub struct Corner {
+    x:f32
+    y:f32
+    u:f32 = 0.0
+    v:f32 = 0.0
+    w:f32 = -3.0 // half width, or a kind: -1 glyph, -3 plain, -4 and -5 shade
+    h:f32 = 0.0
+    radius:f32 = 0.0
+    stroke:f32 = 0.0
+    ink:u32
+}
+
+priv fn open_ui(g:Gl,program:u32,atlas:[u8]) -> Option<Ui> needs { GL } {
+    if atlas.len()!=FONT_W.to_u64()*FONT_H.to_u64() { return .None }
+    let ui=Ui { g,program,array:one(g.gen_arrays),buffer:one(g.gen_buffers),atlas:one(g.gen_textures),projection:find(g,program,c"projection") }
+    GL.enums2(g.bind_texture,TEXTURE_2D,ui.atlas)
+    GL.image(g.image,TEXTURE_2D,0,R8.to_i32(),FONT_W,FONT_H,0,RED,BYTES,.Some(atlas))
+    for v in [(MAX_LEVEL,2i32),(MIN_FILTER,TRILINEAR),(MAG_FILTER,LINEAR),(WRAP_S,CLAMP),(WRAP_T,CLAMP)] {
+        GL.param(g.param,TEXTURE_2D,v.0,v.1)
+    }
+    GL.enums(g.mipmaps,TEXTURE_2D)
+    GL.enums(g.bind_array,ui.array)
+    GL.enums2(g.bind_buffer,ARRAY,ui.buffer)
+    for a in [(0u32,2i32,FLOATS,0u8,0u64),(1,2,FLOATS,0,8),(2,4,FLOATS,0,16),(3,4,BYTES,1,32)] {
+        GL.attribute(g.attribute,a.0,a.1,a.2,a.3,36,a.4)
+        GL.enums(g.enable_attribute,a.0)
+    }
+    if ui.projection<0 || !clean(g) { return .None }
+    .Some(move ui)
+}
+
+// Draw over the finished picture in window pixels.
+pub fn Ui.begin(mut ui:Ui,w:i32,h:i32,scale:f32) needs { GL } {
+    let g=ui.g
+    ui.scale=scale
+    ui.data.clear()
+    GL.enums(g.disable,DEPTH_TEST)
+    GL.enums(g.enable,BLEND)
+    GL.enums2(g.blend,ONE,REST_ALPHA)
+    GL.enums(g.use_program,ui.program)
+    GL.enums(g.bind_array,ui.array)
+    GL.enums2(g.bind_buffer,ARRAY,ui.buffer)
+    GL.viewport(g.viewport,0,0,w,h)
+    GL.u2f(g.u2f,ui.projection,2.0/w.to_f32(),-2.0/h.to_f32())
+}
+
+pub fn Ui.flush(mut ui:Ui) needs { GL } {
+    let g=ui.g
+    if ui.data.is_empty() { return }
+    bind_unit(g,0,ui.atlas)
+    GL.words(g.buffer,ARRAY,(ui.data.len()*4).to_i64(),ui.data.view_of(),STREAM)
+    GL.draw(g.draw,TRIANGLES,0,(ui.data.len()/VERTEX_WORDS).to_i32())
+    ui.data.clear()
+}
+
+pub fn Ui.end(mut ui:Ui) needs { GL } {
+    ui.flush()
+    GL.enums(ui.g.disable,BLEND)
+}
+
+pub fn Ui.push(mut ui:Ui,c:Corner) {
+    for v in [c.x,c.y,c.u,c.v,c.w,c.h,c.radius,c.stroke] { ui.data.push(v.to_bits()) }
+    ui.data.push(c.ink.swap_bytes()) // red first in memory
+}
+
+pub fn Ui.quad(mut ui:Ui,a:Corner,b:Corner,c:Corner,d:Corner) needs { GL } {
+    if ui.data.len()/VERTEX_WORDS+6>UI_ROOM { ui.flush() }
+    for v in [a,b,c,a,c,d] { ui.push(v) }
+}
+
+pub fn Ui.box(mut ui:Ui,cx:f32,cy:f32,w:f32,h:f32,r:f32,stroke:f32,ink:u32) needs { GL } {
+    if !(w>0.0 && h>0.0) { return }
+    // One pixel around the shape holds its outside ramp.
+    let pad=1.0+0.5*stroke
+    let radius=std.num.max(0.0f32,std.num.min(r,std.num.min(w,h)))
+    let v=[Corner { x:cx,y:cy,w,h,radius,stroke,ink };4]
+    for i in 0u64..4u64 {
+        let u=if i==1 || i==2 { w+pad } else { -w-pad }
+        let t=if i>=2 { h+pad } else { -h-pad }
+        v[i].u=u
+        v[i].v=t
+        v[i].x+=u
+        v[i].y+=t
+    }
+    ui.quad(v[0],v[1],v[2],v[3])
+}
+
+pub fn Ui.rect(mut ui:Ui,x:f32,y:f32,w:f32,h:f32,radius:f32,ink:u32) needs { GL } {
+    let s=ui.scale
+    ui.box((x+w*0.5)*s,(y+h*0.5)*s,w*s*0.5,h*s*0.5,radius*s,0.0,ink)
+}
+
+pub fn Ui.outline(mut ui:Ui,x:f32,y:f32,w:f32,h:f32,radius:f32,stroke:f32,ink:u32) needs { GL } {
+    let s=ui.scale
+    ui.box((x+w*0.5)*s,(y+h*0.5)*s,w*s*0.5,h*s*0.5,radius*s,stroke*s,ink)
+}
+
+pub fn Ui.triangle(mut ui:Ui,x0:f32,y0:f32,x1:f32,y1:f32,x2:f32,y2:f32,ink:u32) needs { GL } {
+    if ui.data.len()/VERTEX_WORDS+3>UI_ROOM { ui.flush() }
+    let s=ui.scale
+    for p in [(x0,y0),(x1,y1),(x2,y2)] { ui.push(Corner { x:p.0*s,y:p.1*s,ink }) }
+}
+
+// Fades to clear in the middle (border) or towards the right.
+pub fn Ui.shade(mut ui:Ui,x:f32,y:f32,w:f32,h:f32,border:bool,ink:u32) needs { GL } {
+    if !(w>0.0 && h>0.0) { return }
+    let s=ui.scale
+    let a=Corner { x:x*s,y:y*s,u:-1.0,v:-1.0,w:if border { -4.0f32 } else { -5.0f32 },ink }
+    let right=(x+w)*s
+    let low=(y+h)*s
+    ui.quad(a,Corner { x:right,u:1.0,..a },Corner { x:right,u:1.0,y:low,v:1.0,..a },Corner { y:low,v:1.0,..a })
+}
+
+// The row of a character in GLYPHS. An unknown one is a visible question mark.
+priv fn glyph(face:Face,c:u32) -> u64 {
+    let i=31u64
+    if c>=32 && c<=126 { i=(c-32).to_u64() }
+    else if c>=160 && c<=255 { i=(95+c-160).to_u64() }
+    else { for k in 0u64..EXTRA_CODES.len() { if EXTRA_CODES[k]==c { i=191+k } } }
+    ((if face is .Bold { FONT_CHARS } else { 0u64 })+i)*7
+}
+
+priv fn measure(face:Face,size:f32,t:str) -> f32 {
+    let width=0.0f32
+    for c in t.chars() { width+=GLYPHS[glyph(face,c)+6].to_f32() }
+    width*size/(16*FONT_EM).to_f32()
+}
+
+pub fn Ui.label(mut ui:Ui,face:Face,x:f32,baseline:f32,size:f32,ink:u32,t:str) needs { GL } {
+    let k=ui.scale*size/FONT_EM.to_f32()
+    let pen=ui.scale*x
+    let y=(ui.scale*baseline).round()
+    for c in t.chars() {
+        let i=glyph(face,c)
+        let (gx,gy)=(GLYPHS[i].to_f32(),GLYPHS[i+1].to_f32())
+        let (w,h)=(GLYPHS[i+2].to_f32(),GLYPHS[i+3].to_f32())
+        if w>0.0 && h>0.0 {
+            // Two spare pixels on each side keep the filter inside the glyph.
+            let left=std.f32.fma(GLYPHS[i+4].to_f32()-2.0,k,pen)
+            let top=std.f32.fma(GLYPHS[i+5].to_f32()-2.0,k,y)
+            let right=left+(w+4.0)*k
+            let low=top+(h+4.0)*k
+            let a=Corner { x:left,y:top,u:(gx-2.0)/FONT_W.to_f32(),v:(gy-2.0)/FONT_H.to_f32(),w:-1.0,ink }
+            let u=(gx+w+2.0)/FONT_W.to_f32()
+            let v=(gy+h+2.0)/FONT_H.to_f32()
+            ui.quad(a,Corner { x:right,u,..a },Corner { x:right,u,y:low,v,..a },Corner { y:low,v,..a })
+        }
+        pen+=GLYPHS[i+6].to_f32()*k/16.0
+    }
+}

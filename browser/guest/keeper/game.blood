@@ -1,0 +1,205 @@
+namespace guest
+
+// Star Keeper. The four grid placements are the complete game setup.
+// The host binds the fox to id 1 and a star mesh to kind 3 (slot 2).
+priv const FOX: u32 = 1
+priv const STAR: u32 = 3
+priv const RADIUS: f64 = 1.2
+
+@repr(C)
+pub struct Game {
+    hero: u64 = 0
+    stars: [u64; 3] = [0u64; 3]
+    anchors: [Object; 3] = [Object {}; 3]
+    wave_start: u32 = 0
+    dash_end: u32 = 0
+    dash_ready: u32 = 0
+    facing_x: f64 = 0.0
+    facing_z: f64 = 1.0
+    streak: u32 = 0
+}
+
+priv fn gap(a: Object, b: Object) -> f64 {
+    let x = a.x-b.x
+    let z = a.z-b.z
+    x*x + z*z
+}
+
+// Authored positions open the game. Echo the formation across the court
+// on subsequent waves, leaving the scene's stable IDs and model bindings intact.
+priv fn spawn(mut s: State) {
+    for j in 0u64..3 {
+        let p = s.game.anchors[j]
+        if s.phase > 0 {
+            if s.phase == 1 { p.z = -p.z }
+            if (s.seed % 2 == 0) != (s.phase == 2) { p.x = -p.x }
+        }
+        p.scale = 0.7
+        p.y = 2.3
+        s.objects[s.game.stars[j]] = p
+    }
+}
+
+priv fn begin(mut s: State) -> bool {
+    if s.count != 4 { return false }
+    let stars = 0u64
+    for i in 0u64..4 {
+        let p = s.objects[i]
+        if p.x.abs() > 10.0 || p.z.abs() > 7.0 { return false }
+        for j in 0u64..i {
+            if gap(p, s.objects[j]) < 2.5*2.5 { return false }
+        }
+        if p.kind == FOX && p.id == 1 {
+            s.game.hero = i
+            s.objects[i].yaw = 0.0
+            s.objects[i].y = 0.0
+        } else if p.kind == STAR && p.id != 1 && stars < 3 {
+            // Stable ID order defines deadlines even if the scene is reordered.
+            let k = stars
+            while k > 0 && s.game.anchors[k-1].id > p.id {
+                s.game.stars[k] = s.game.stars[k-1]
+                s.game.anchors[k] = s.game.anchors[k-1]
+                k -= 1
+            }
+            s.game.stars[k] = i
+            s.game.anchors[k] = p
+            stars += 1
+        } else { return false }
+    }
+    if stars != 3 { return false }
+    s.health = 3
+    s.total = 6
+    spawn(mut s)
+    true
+}
+
+priv fn remaining(end: u32, tick: u32) -> f64 {
+    if end > tick { (end-tick).to_f64() * DT } else { 0.0 }
+}
+
+priv fn move_fox(mut s: State, key: Controls) {
+    let p = s.objects[s.game.hero]
+    let magnitude = (key.x*key.x + key.z*key.z).sqrt()
+    if magnitude > 0.08 && s.tick >= s.game.dash_end {
+        s.game.facing_x = key.x/magnitude
+        s.game.facing_z = key.z/magnitude
+    }
+    if key.dash_pressed && s.tick >= s.game.dash_ready {
+        s.game.dash_end = s.tick + 20
+        s.game.dash_ready = s.tick + 150
+        emit(mut s, 1, p)
+    }
+    let speed = if s.tick < s.game.dash_end { 18.0 }
+        else if magnitude > 0.08 { 5.6 * std.num.min(1.0, magnitude) } else { 0.0 }
+    let x = std.num.clamp(p.x + s.game.facing_x * speed * DT, -10.0, 10.0)
+    let z = std.num.clamp(p.z + s.game.facing_z * speed * DT, -7.0, 7.0)
+    if x != p.x || z != p.z { p.yaw = std.f64.atan2(x-p.x, z-p.z) }
+    p.x = x
+    p.z = z
+    s.objects[s.game.hero] = p
+    s.dash = remaining(s.game.dash_end, s.tick)
+    s.cooldown = remaining(s.game.dash_ready, s.tick)
+}
+
+priv fn lifetime(wave: u32, j: u32) -> u32 {
+    if wave == 0 { return 360 + j*240 }
+    if wave == 1 { return 272 + j*198 }
+    228 + j*182
+}
+
+priv fn update(mut s: State, key: Controls) {
+    move_fox(mut s, key)
+    if s.tick < s.game.wave_start { return }
+    if s.tick == s.game.wave_start { spawn(mut s) }
+    let age = s.tick - s.game.wave_start
+    let p = s.objects[s.game.hero]
+    let falling = false
+    for j in 0u64..3 {
+        let index = s.game.stars[j]
+        let star = s.objects[index]
+        if star.flags != 0 { continue }
+        let life = lifetime(s.phase, j.to_u32())
+        let left = life - age
+        let t = age.to_f64() / life.to_f64()
+        let angle = age.to_f64() * DT * 3.5
+        star.yaw = s.game.anchors[j].yaw + angle
+        // Gentle hover at release, accelerating down to an exact Y of zero.
+        star.y = (1.0-t) * (2.3*(1.0+t) + 0.13*(2.0*angle).sin())
+        if left == 0 {
+            s.health -= 1
+            s.game.streak = 0
+            star.flags = 1
+            emit(mut s, 3, star)
+            if s.health == 0 {
+                s.status = LOST
+                emit(mut s, 7, star)
+            }
+        } else if gap(star,p) <= RADIUS*RADIUS {
+            s.collected += 1
+            s.score += 100 + 50*left/life + 10*s.game.streak
+            if s.dash > 0.0 { s.score += 25 }
+            s.game.streak += 1
+            star.flags = 1
+            emit(mut s, 2, star)
+            if s.collected == s.total {
+                s.score += 100*s.health
+                s.status = WON
+                emit(mut s, 6, p)
+            }
+        } else { falling = true }
+        s.objects[index] = star
+        if s.status != 0 { return }
+    }
+    if !falling {
+        s.phase += 1
+        s.game.wave_start = s.tick + 48
+    }
+}
+
+priv fn fixture() -> [Object; 4] {
+    [Object { id: 1, kind: FOX, z: 3.0 }, Object { id: 2, kind: STAR, x: -4.0, z: 2.0 },
+     Object { id: 3, kind: STAR, z: -4.0 }, Object { id: 4, kind: STAR, x: 5.0, z: 1.0 }]
+}
+
+test "court roles, bounds and initial spacing" {
+    let s = State {}
+    let rows = fixture()
+    rows[0].id = 5
+    assert start(mut s, rows, 1) == 0
+    rows[0].id = 1
+    rows[2].kind = 2
+    assert start(mut s, rows, 1) == 0
+    rows[2].kind = STAR
+    rows[1].x = 11.0
+    assert start(mut s, rows, 1) == 0
+    rows[1].x = 0.0
+    assert start(mut s, rows, 1) == 0
+    assert start(mut s, fixture(), 1) == 1
+    assert s.total == 6 && s.health == 3 && s.objects[2].scale == 0.7
+}
+
+test "drop deadlines and terminal freeze" {
+    let s = State {}
+    assert start(mut s, fixture(), 1) == 1
+    for i in 0..359 { assert step(mut s, 0.0, 0.0, 0, 0) == 1 }
+    assert s.health == 3 && s.objects[1].y > 0.0
+    assert step(mut s, 0.0, 0.0, 0, 0) == 1
+    assert s.health == 2 && s.events[0].code == 3 && s.events[0].y == 0.0
+    for i in 0..480 { assert step(mut s, 0.0, 0.0, 0, 0) == 1 }
+    assert s.tick == 840 && s.health == 0 && s.status == LOST
+    assert s.events[1].code == 7
+    assert step(mut s, 1.0, 0.0, 1, 0) == 1
+    assert s.tick == 840 && s.objects[0].x == 0.0
+}
+
+test "one tap, one dash, positive Z forward" {
+    let s = State {}
+    assert start(mut s, fixture(), 1) == 1
+    assert step(mut s, -1.0, 0.0, 1, 0) == 1
+    assert s.cooldown == 1.25 && s.dash > 0.0 && s.events[0].code == 1
+    assert (s.objects[0].yaw + std.f64.PI/2.0).abs() < 0.000001
+    for i in 0..39 { assert step(mut s, -1.0, 0.0, 1, 0) == 1 }
+    assert s.collected == 1 && s.score >= 100 && s.dash == 0.0
+    for i in 0..180 { assert step(mut s, -1.0, 0.0, 1, 0) == 1 }
+    assert s.objects[0].x == -10.0 && s.cooldown == 0.0
+}

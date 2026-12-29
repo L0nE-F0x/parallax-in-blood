@@ -1,0 +1,184 @@
+namespace playtest
+
+// Looking ahead with the real rules. The player tries short holds of the
+// controls on copies of the state and follows the most promising ones first.
+priv const HOLD_TICKS:u32 = 12
+priv const MAX_LEAVES:u64 = 400000
+
+@derive(Copy) priv struct Leaf { parent:u32, hold:Hold }
+
+priv struct Found { holds:Vec<Hold> = [], done:bool = false, looked:u64 = 0 }
+
+/// Hold something, with the edge of dash and jump at the start only.
+priv fn try_hold(mut s:play.State,h:Hold) -> u32 {
+    for n in 0u32..h.ticks {
+        let _=play.step(mut s,h.x,h.z,looking(s,h.x,h.z,if n<2 { h.keys } else { h.keys&play.ACTION }))
+        if s.status!=play.PLAYING { return n+1 }
+    }
+    h.ticks
+}
+
+priv fn stick(v:f64) -> i32 { std.num.clamp(if v<0.0 { (v*100.0-0.5).to_i32() } else { (v*100.0+0.5).to_i32() },-100,100) }
+
+/// Shoot and melee cost nothing while something to hit is around.
+priv fn fighting(s:play.State) -> u32 {
+    let kind=s.settings[8]
+    if kind!=play.BY_SHOT && kind!=play.BY_MELEE { return 0 }
+    let p=s.objects[s.player.to_u64()]
+    let range=if kind==play.BY_SHOT { s.settings[11].to_f64()/10.0 } else { 2.0 }
+    for i in 0u64..s.count.to_u64() {
+        if !play.here(s,i) || !play.beatable(s,i) { continue }
+        let near=if s.role[i]==play.WALL { std.num.min(range,2.5) } else { range }
+        if distance(s.objects[i].x-p.x,s.objects[i].z-p.z)<near+s.reach[i] { return play.ACTION }
+    }
+    0
+}
+
+/// Health, lives and falls that are certain, compared with an earlier state.
+priv fn harm_since(from:play.State,s:play.State) -> f64 {
+    let n=(s.hurt_total-from.hurt_total).to_f64()+(s.deaths-from.deaths).to_f64()*3.0
+    if s.status==play.LOST { n+=50.0 }
+    if doomed(s) { n+=if s.health<=1 { 4.0 } else { 1.0 } }
+    if from.shield>0 && s.shield==0 && s.tick<from.tick+from.shield { n+=0.4 }
+    n
+}
+
+/// Everything worth trying from here.
+priv fn choices(t:Terrain,s:play.State,style:Style,wide:bool) -> Vec<Hold> {
+    let out:Vec<Hold> = []
+    let keys=fighting(s)
+    // Short steps on platforms, where the edge matters.
+    let ticks=if wide && s.settings[6]>0 && s.grounded==1 && s.support>0 { HOLD_TICKS/2 } else { HOLD_TICKS }
+    let control=s.settings[0]
+    let ways:Vec<(i32,i32)> = []
+    if lead(t,s) is .Some(w) { if w.0!=0.0 || w.1!=0.0 { ways.push((stick(w.0),stick(w.1))) } }
+    if control==0 { for w in [(100i32,0i32),(-100,0),(0,100),(0,-100),(71,71),(71,-71),(-71,71),(-71,-71)] { ways.push(w) } }
+    else { for x in [100i32,-100,50,-50] { ways.push((x,0)) } }
+    let can_jump=s.settings[6]>0 && (s.grounded==1 || s.tick<s.ledge_until)
+    let can_dash=(style.dashes || s.settings[8]==play.BY_DASH) && s.settings[3]>0 && s.settings[4]>0 && s.tick+6>=s.ready_dash
+    out.push(Hold { ticks:HOLD_TICKS,keys })
+    // Waiting for a platform, or on one.
+    if wide && s.grounded==1 { out.push(Hold { ticks:HOLD_TICKS*4,keys }) }
+    if can_jump { out.push(Hold { ticks:HOLD_TICKS,keys:keys|play.JUMP }) }
+    for i in 0u64..ways.len() {
+        let w=ways[i]
+        out.push(Hold { ticks,x:w.0,z:w.1,keys })
+        if can_jump { out.push(Hold { ticks:HOLD_TICKS,x:w.0,z:w.1,keys:keys|play.JUMP }) }
+        if can_dash && (wide || i<5) { out.push(Hold { ticks:HOLD_TICKS,x:w.0,z:w.1,keys:keys|play.DASH }) }
+    }
+    out
+}
+
+/// Two states that differ less than this are the same for planning.
+@overflow(wrap)
+priv fn likeness(s:play.State,from:u32,gain:i64) -> u64 {
+    let p=s.objects[s.player.to_u64()]
+    let h=1469598103934665603u64
+    let edge=s.settings[6]>0 && s.no_ground>0
+    let parts=[((p.x+2000.0)*2.5).to_i64(),((p.z+2000.0)*2.5).to_i64(),((p.y+100.0)*2.5).to_i64(),(s.vel_y*0.4+50.0).to_i64(),
+        // Without speed a run-up looks like standing still. Only jumps care.
+        if edge { (s.vel_x*0.4+100.5).to_i64() } else { 0i64 },if edge { (s.vel_z*0.4+100.5).to_i64() } else { 0i64 },
+        s.grounded.to_i64(),if s.tick<s.ready_dash { 1i64 } else { 0i64 },s.health.to_i64(),gain,((s.tick-from)/24).to_i64()]
+    for v in parts { h=(h^v.to_u64())*1099511628211 }
+    h
+}
+
+// States of opened leaves that are kept at once, 43 MB. The playtest tool runs
+// four games side by side.
+priv const KEPT:u64 = 1024
+
+/// The state of leaf `at`. Only opened leaves were kept, and of those only the
+/// latest. The others are played again from the nearest one that still is.
+priv fn state_of(mut p:Pilot,from:play.State,leaves:Vec<Leaf>,place:Vec<u32>,pool:Vec<play.State>,opened:u64,at:u64) -> play.State {
+    let way:Vec<u64> = []
+    let k=at
+    while k!=0 && (place[k]==FAR || place[k].to_u64()+KEPT<opened) {
+        way.push(k)
+        k=leaves[k].parent.to_u64()
+    }
+    let s=if k==0 { from.clone() } else { pool[place[k].to_u64()%KEPT].clone() }
+    for n in 0u64..way.len() { spend(mut p,try_hold(mut s,leaves[way[way.len()-1-n]].hold).to_u64()) }
+    s
+}
+
+/// Best first over short holds. `done` when something was achieved or the
+/// game was won. Otherwise the holds only lead closer, or there are none.
+/// After `enough` states anything that leads closer will do.
+priv fn search(mut p:Pilot,t:Terrain,from:play.State,enough:u64,most:u64,wide:bool) -> Found {
+    let speed=std.num.max(1.0,from.settings[1].to_f64()/10.0)
+    let start=to_go(t,from)
+    let had=achieved(from)
+    // A state is 41 KB, see state_of. `place` is the number of an opened leaf.
+    let pool:Vec<play.State> = []
+    let place:Vec<u32> = [0]
+    let count=0u64
+    let leaves:Vec<Leaf> = [Leaf { parent:FAR,hold:Hold {} }]
+    let heap:Vec<u64> = [0]
+    let seen:Set<u64> = []
+    let near=start
+    let near_leaf=0u64
+    let opened=0u64
+    let found=0u64
+    let last:Vec<Hold> = []
+    while opened<most && leaves.len()<MAX_LEAVES && p.work>0 {
+        if opened==enough && near_leaf>0 && start-near>1.0 { break }
+        let item=pop_heap(mut heap) ?? break
+        let at=item%4294967296
+        opened+=1
+        let here=state_of(mut p,from,leaves,place,pool,count,at)
+        if here.status==play.WON || (here.status==play.PLAYING && achieved(here)>had && !doomed(here)) {
+            if landing(here) is .Some(down) {
+                found=at
+                last=down
+                break
+            }
+        }
+        if here.status!=play.PLAYING { continue }
+        p.price=price_of(here)
+        let left=to_go(t,here)
+        let unhurt=harm_since(from,here)==0.0
+        if unhurt && here.grounded==1 && left<near-0.5 {
+            near=left
+            near_leaf=at
+            // Far enough for one thought.
+            if start-left>8.0 && start<9000.0 { return Found { holds:trail(leaves,at),looked:opened } }
+        }
+        place[at]=count.to_u32()
+        for h in choices(t,here,p.style,wide) {
+            let next=here.clone()
+            let used=try_hold(mut next,h)
+            spend(mut p,used.to_u64())
+            let gain=achieved(next)-had
+            if !seen.insert(likeness(next,from.tick,gain)) { continue }
+            let hurt=harm_since(from,next)
+            let ahead=if next.status==play.WON || gain>0 { -3.0 } else if next.down_until>0 { start } else { to_go(t,next) }
+            // The second, longer search does not mind waiting.
+            let cost=(next.tick-from.tick).to_f64()*(if wide { 0.25 } else { 1.0 })+ahead*156.0/speed+hurt*p.style.fear+1000.0
+            let id=leaves.len()
+            leaves.push(Leaf { parent:at.to_u32(),hold:Hold { ticks:used,x:h.x,z:h.z,keys:h.keys } })
+            place.push(FAR)
+            push_heap(mut heap,std.num.clamp(cost,0.0,4000000000.0).to_u64()*4294967296+id)
+        }
+        if pool.len()<KEPT { pool.push(move here) } else { pool[count%KEPT]=move here }
+        count+=1
+    }
+    if found>0 {
+        let holds=trail(leaves,found)
+        for h in last { holds.push(h) }
+        return Found { holds,done:true,looked:opened }
+    }
+    if near_leaf>0 && start-near>1.0 { return Found { holds:trail(leaves,near_leaf),looked:opened } }
+    Found { looked:opened }
+}
+
+priv fn trail(leaves:Vec<Leaf>,last:u64) -> Vec<Hold> {
+    let back:Vec<Hold> = []
+    let at=last
+    while leaves[at].parent!=FAR {
+        back.push(leaves[at].hold)
+        at=leaves[at].parent.to_u64()
+    }
+    let out:Vec<Hold> = []
+    for i in 0u64..back.len() { out.push(back[back.len()-1-i]) }
+    out
+}

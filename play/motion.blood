@@ -1,0 +1,399 @@
+namespace play
+
+// Everything that moves by itself, before the player. Movers only look at the
+// player's place at the end of the last tick.
+priv fn move_objects(mut s:State,mut near:Solids) {
+    gather(s,mut near)
+    refresh_flow(mut s,near)
+    let me=s.player.to_u64()
+    for i in 0u64..s.count.to_u64() {
+        let x=s.objects[i].x
+        let y=s.objects[i].y
+        let z=s.objects[i].z
+        s.step_x[i]=0.0
+        s.step_y[i]=0.0
+        s.step_z[i]=0.0
+        if i==me || s.role[i]==SHOT { continue }
+        if s.role[i]==DOOR { slide_door(mut s,i) }
+        if is(s.live[i],DYING) {
+            fade(mut s,i)
+            continue
+        }
+        if !present(s,i) { continue }
+        let jump=drive(mut s,near,i)
+        if cycles(s,i) { cycle_hazard(mut s,i) }
+        // These two set the height themselves, so an open door sinks from there.
+        if s.role[i]==DOOR && (s.motion[i]==BOB || s.motion[i]==FALL) { s.objects[i].y-=extra(s,i)*s.tall[i] }
+        if s.role[i]==CRATE && drop_crate(mut s,near,i) { jump=true }
+        // A wrap is a jump to the start, not a movement that hits or carries.
+        if !jump {
+            s.step_x[i]=s.objects[i].x-x
+            s.step_y[i]=s.objects[i].y-y
+            s.step_z[i]=s.objects[i].z-z
+        }
+    }
+    spread(mut s)
+    gather(s,mut near)
+}
+
+priv fn alive(s:State) -> bool { s.down_until==0 && s.status==PLAYING }
+
+priv fn cycles(s:State,i:u64) -> bool { s.role[i]==HAZARD && s.period[i]>0 && s.motion[i]!=FALL }
+
+/// Bodies that look where they go. Platforms, walls and hazards keep their yaw.
+priv fn faces(s:State,i:u64) -> bool {
+    s.role[i]==ENEMY || s.role[i]==ALLY || (s.motion[i]>=CHASE && s.motion[i]<=WANDER) || s.motion[i]==FOLLOW
+}
+
+priv fn look(mut s:State,i:u64,x:f64,z:f64,most:f64) {
+    if x==0.0 && z==0.0 { return }
+    s.objects[i].yaw=turn_toward(s.objects[i].yaw,atan2(x,z),most)
+    set_heading(mut s,i)
+}
+
+priv fn set_heading(mut s:State,i:u64) {
+    let (sin,cos)=sin_cos(s.objects[i].yaw/TURN)
+    s.sin_yaw[i]=sin
+    s.cos_yaw[i]=cos
+}
+
+/// Moves one object. True when it jumped to another place.
+priv fn drive(mut s:State,near:Solids,i:u64) -> bool {
+    if s.flash[i]>s.tick && s.role[i]==ENEMY && s.motion[i]!=STILL {
+        recoil(mut s,near,i)
+        return false
+    }
+    if is(s.live[i],FOLLOWING) {
+        escort(mut s,near,i)
+        return false
+    }
+    let motion=s.motion[i]
+    if motion==STILL || is(s.live[i],PULLED) { return false }
+    let speed=tenths(s.speed[i])
+    let range=tenths(s.range[i])
+    let from_x=s.objects[i].x
+    let from_z=s.objects[i].z
+    let jumped=false
+    if motion==PATROL || motion==SCROLL {
+        let (sin,cos)=sin_cos(s.angle[i].to_f64()/360.0)
+        s.phase_of[i]+=speed*DT
+        let span=if motion==PATROL { range*2.0 } else { range }
+        if s.phase_of[i]>=span {
+            s.phase_of[i]=limit(s.phase_of[i]-span,0.0,span)
+            jumped=motion==SCROLL
+        }
+        let d=if motion==PATROL && s.phase_of[i]>range { span-s.phase_of[i] } else { s.phase_of[i] }
+        s.objects[i].x=s.home_x[i]+sin*d
+        s.objects[i].z=s.home_z[i]+cos*d
+    } else if motion==ORBIT {
+        s.phase_of[i]=wrap_turn(s.phase_of[i]+speed*DT/(TURN*larger(0.1,range)))
+        let (sin,cos)=sin_cos(s.phase_of[i]+s.angle[i].to_f64()/360.0)
+        s.objects[i].x=s.home_x[i]+sin*range
+        s.objects[i].z=s.home_z[i]+cos*range
+        // The first tick jumps from the centre onto the circle.
+        jumped=distance(s.objects[i].x-from_x,s.objects[i].z-from_z)>speed*DT*2.0+0.001
+    } else if motion==SPIN {
+        let yaw=s.objects[i].yaw+s.speed[i].to_f64()/360.0*TURN*DT
+        s.objects[i].yaw=if yaw>TURN/2.0 { yaw-TURN } else { yaw }
+        set_heading(mut s,i)
+    } else if motion==BOB {
+        let rate=if s.speed[i]>0 { speed/larger(0.1,range*3.0) } else if is(s.live[i],STOPPED) { 0.0 } else { 0.4 }
+        s.phase_of[i]=wrap_turn(s.phase_of[i]+rate*DT)
+        let (_,cos)=sin_cos(s.phase_of[i])
+        s.objects[i].y=s.home_y[i]+range*0.5*(1.0-cos)
+    } else if motion==FALL {
+        fall(mut s,i)
+    } else if motion==TRACK {
+        let me=s.player.to_u64()
+        look(mut s,i,s.objects[me].x-from_x,s.objects[me].z-from_z,s.speed[i].to_f64()/360.0*TURN*DT)
+    } else {
+        hunt(mut s,near,i,speed,range)
+    }
+    if faces(s,i) && !jumped { look(mut s,i,s.objects[i].x-from_x,s.objects[i].z-from_z,0.12) }
+    jumped
+}
+
+/// Walk toward a point, sliding along solids.
+priv fn walk(mut s:State,near:Solids,i:u64,to_x:f64,to_z:f64,speed:f64) {
+    let x=s.objects[i].x
+    let z=s.objects[i].z
+    let d=distance(to_x-x,to_z-z)
+    if d<0.001 { return }
+    let r=smaller(s.reach[i],0.8)
+    // Fast walkers take several small steps, never longer than half a radius.
+    let whole=smaller(speed*DT,d)
+    let parts=(whole/(r*0.5)).to_i32()+1
+    let nx=(to_x-x)/d*whole/parts.to_f64()
+    let nz=(to_z-z)/d*whole/parts.to_f64()
+    for _ in 0i32..parts {
+        let (ax,az)=slide(s,near,x+nx,z+nz,r,s.objects[i].y,s.tall[i],i)
+        x=ax
+        z=az
+    }
+    s.objects[i].x=x
+    s.objects[i].z=z
+}
+
+/// Chase, flee, wander and follow.
+priv fn hunt(mut s:State,near:Solids,i:u64,speed:f64,range:f64) {
+    let me=s.player.to_u64()
+    let x=s.objects[i].x
+    let z=s.objects[i].z
+    let px=s.objects[me].x
+    let pz=s.objects[me].z
+    let gap=distance(px-x,pz-z)
+    let seen=alive(s) && gap<range
+    // Stop at arm's length instead of standing inside the player.
+    let arm_length=(s.reach[i]+s.reach[me])*0.8
+    if s.motion[i]==CHASE {
+        if !seen { walk(mut s,near,i,s.home_x[i],s.home_z[i],speed) }
+        else if gap>arm_length { walk(mut s,near,i,px,pz,speed) }
+    } else if s.motion[i]==FLEE {
+        if seen && gap>0.001 { walk(mut s,near,i,x+(x-px)/gap*2.0,z+(z-pz)/gap*2.0,speed) }
+    } else if s.motion[i]==FOLLOW {
+        if seen { path_to_player(mut s,near,i,speed,arm_length) }
+    } else {
+        // Emitters and switches need the timer themselves. They time the walk in phase_of.
+        let busy=s.role[i]==SPAWNER || s.role[i]==TURRET || s.role[i]==SWITCH
+        if busy { s.phase_of[i]=larger(0.0,s.phase_of[i]-DT) }
+        if if busy { s.phase_of[i]==0.0 } else { s.tick>=s.timer[i] } {
+            // A point inside the circle, without trigonometry.
+            let ax=0.0f64
+            let az=0.0f64
+            for _ in 0i32..4 {
+                ax=roll(mut s)*2.0-1.0
+                az=roll(mut s)*2.0-1.0
+                if squared(ax,az)<=1.0 { break }
+            }
+            s.aim_x[i]=s.home_x[i]+ax*range*0.7
+            s.aim_z[i]=s.home_z[i]+az*range*0.7
+            let wait=240+(roll(mut s)*240.0).to_u32()
+            if busy { s.phase_of[i]=wait.to_f64()*DT } else { s.timer[i]=s.tick+wait }
+        }
+        walk(mut s,near,i,s.aim_x[i],s.aim_z[i],speed)
+    }
+}
+
+/// Straight when nothing is in the way, otherwise along the flow field.
+priv fn path_to_player(mut s:State,near:Solids,i:u64,speed:f64,stop:f64) {
+    let me=s.player.to_u64()
+    let x=s.objects[i].x
+    let z=s.objects[i].z
+    let px=s.objects[me].x
+    let pz=s.objects[me].z
+    if distance(px-x,pz-z)<=stop { return }
+    let y=s.objects[i].y
+    if (s.tick+i.to_u32())%6==0 {
+        mark(mut s,i,DIRECT,clear_line(s,near,x,z,px,pz,smaller(s.reach[i],0.8),y,s.tall[i],i))
+    }
+    if !is(s.live[i],DIRECT) {
+        if next_step(s,x,z) is .Some(to) {
+            // Aim past the next cell when it is open, for a path without stops.
+            let far=next_step(s,to.0,to.1) ?? to
+            let open=clear_line(s,near,x,z,far.0,far.1,smaller(s.reach[i],0.45),y,s.tall[i],i)
+            if open { walk(mut s,near,i,far.0,far.1,speed) } else { walk(mut s,near,i,to.0,to.1,speed) }
+            return
+        }
+    }
+    walk(mut s,near,i,px,pz,speed)
+}
+
+/// Out of the way of a player who comes closer, to the side of the walk, so
+/// that it is not pushed along. Without a walk straight back.
+priv fn step_aside(mut s:State,near:Solids,i:u64,pace:f64) {
+    let me=s.player.to_u64()
+    let x=s.objects[i].x-s.objects[me].x
+    let z=s.objects[i].z-s.objects[me].z
+    let fast=larger(0.001,distance(s.vel_x,s.vel_z))
+    let ahead=if fast>0.5 { (x*s.vel_x+z*s.vel_z)/fast } else { 0.0 }
+    if ahead>0.0 {
+        x-=s.vel_x/fast*ahead
+        z-=s.vel_z/fast*ahead
+    }
+    let d=distance(x,z)
+    // Exactly in line there is no nearer side. Then it takes the player's right.
+    if d<0.05 {
+        x=0.0-s.face_z
+        z=s.face_x
+        d=1.0
+    }
+    walk(mut s,near,i,s.objects[i].x+x/d,s.objects[i].z+z/d,pace)
+}
+
+/// An ally stays a little behind the player and is a little faster.
+priv fn escort(mut s:State,near:Solids,i:u64) {
+    let from_x=s.objects[i].x
+    let from_z=s.objects[i].z
+    let me=s.player.to_u64()
+    let gap=distance(s.objects[me].x-from_x,s.objects[me].z-from_z)
+    let pace=tenths(s.settings[1])*(if gap>4.0 { 1.3 } else { 1.05 })
+    let room=s.reach[i]+s.reach[me]
+    let closing=(from_x-s.objects[me].x)*s.vel_x+(from_z-s.objects[me].z)*s.vel_z>0.0
+    if gap<room+(if closing { 0.5 } else { 0.1 }) {
+        step_aside(mut s,near,i,larger(2.0,pace)*1.25)
+    } else {
+        path_to_player(mut s,near,i,larger(2.0,pace),room+0.6)
+    }
+    look(mut s,i,s.objects[i].x-from_x,s.objects[i].z-from_z,0.12)
+}
+
+/// Knocked back for a moment, then on with it.
+priv fn recoil(mut s:State,near:Solids,i:u64) {
+    if s.motion[i]!=CHASE && s.motion[i]!=FOLLOW && s.motion[i]!=FLEE { return }
+    let (x,z)=slide(s,near,s.objects[i].x+s.aim_x[i]*DT,s.objects[i].z+s.aim_z[i]*DT,smaller(s.reach[i],0.8),
+        s.objects[i].y,s.tall[i],i)
+    s.objects[i].x=x
+    s.objects[i].z=z
+    s.aim_x[i]*=0.9
+    s.aim_z[i]*=0.9
+}
+
+/// Drops from its lift in `period`, faster and faster.
+priv fn fall(mut s:State,i:u64) {
+    if is(s.live[i],LANDED) {
+        if s.tick<s.timer[i] { return }
+        if s.parent[i]>0 {
+            release(mut s,i)
+        } else if has(s.flags[i],RESPAWNS) {
+            mark(mut s,i,LANDED,false)
+            s.phase_of[i]=0.0
+            s.objects[i].y=s.home_y[i]
+        }
+        return
+    }
+    let time=if s.period[i]>0 { tenths(s.period[i]) } else { 1.5 }
+    s.phase_of[i]=smaller(1.0,s.phase_of[i]+DT/time)
+    s.objects[i].y=s.home_y[i]*(1.0-s.phase_of[i]*s.phase_of[i])
+    if s.phase_of[i]>=1.0 {
+        mark(mut s,i,LANDED,true)
+        // A missed pickup waits a moment. Debris is soon gone.
+        s.timer[i]=s.tick+(if s.role[i]==HAZARD { 24u32 } else { 150u32 })
+        if s.role[i]==HAZARD { emit_at(mut s,E_LAND,i) }
+    }
+}
+
+/// How far spikes are out, how far a door is open, or how fast a crate falls.
+/// Most motions keep their place in phase_of. A wanderer leaves that free and
+/// needs aim_x for its target.
+priv fn extra(s:State,i:u64) -> f64 { if s.motion[i]==WANDER { s.phase_of[i] } else { s.aim_x[i] } }
+
+priv fn set_extra(mut s:State,i:u64,v:f64) {
+    if s.motion[i]==WANDER { s.phase_of[i]=v } else { s.aim_x[i]=v }
+}
+
+/// Spikes: up for the first half of the period, then down in the ground.
+/// `angle` shifts the cycle, so a row of them can run like a wave.
+priv fn cycle_hazard(mut s:State,i:u64) {
+    let whole=seconds(s.period[i])
+    let shift=(s.angle[i].to_u64()*whole.to_u64()/360).to_u32()
+    let up=(s.tick+shift)%whole<whole/2
+    let out=limit(if up { extra(s,i)+0.1 } else { extra(s,i)-0.1 },0.0,1.0)
+    set_extra(mut s,i,out)
+    s.objects[i].y=s.home_y[i]-(1.0-out)*s.tall[i]*0.97
+}
+
+/// An open door sinks. One still moving can be closed again.
+priv fn slide_door(mut s:State,i:u64) {
+    let target=if is(s.live[i],OPEN) { 1.0 } else { 0.0 }
+    let now=extra(s,i)
+    if now==target { return }
+    let next=limit(if target>0.5 { now+0.025 } else { now-0.025 },0.0,1.0)
+    set_extra(mut s,i,next)
+    s.objects[i].y=s.home_y[i]-next*s.tall[i]
+}
+
+/// Defeated things shrink away, which reads well with any model.
+priv fn fade(mut s:State,i:u64) {
+    if s.timer[i]>s.tick {
+        s.objects[i].scale=s.size[i]*limit((s.timer[i]-s.tick).to_f64()/30.0,0.01,1.0)
+        return
+    }
+    mark(mut s,i,DYING,false)
+    s.objects[i].scale=s.size[i]
+    vanish(mut s,i)
+}
+
+/// Take a used up thing out of the game, for now or for good.
+priv fn vanish(mut s:State,i:u64) {
+    mark(mut s,i,PRESENT,false)
+    if s.parent[i]>0 {
+        release(mut s,i)
+    } else if has(s.flags[i],RESPAWNS) {
+        mark(mut s,i,GONE,true)
+        s.timer[i]=s.tick+(if s.period[i]>0 { seconds(s.period[i]) } else { 600u32 })
+    }
+}
+
+/// Highest thing below a body's feet: (top, object index + 1 or LAND). A crate does not
+/// step up onto another, or two that overlap would climb each other for ever.
+priv fn floor_under(s:State,near:Solids,x:f64,z:f64,r:f64,feet:f64,skip:u64) -> (f64,u32) {
+    let top=if s.no_ground==1 { -1000.0 } else { 0.0 }
+    let on=0u32
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if k==skip { continue }
+        let t=s.objects[k].y+s.tall[k]
+        let up=if s.role[k]==CRATE && s.role[skip]==CRATE { larger(0.0,s.step_y[k])+0.02 } else { STEP_UP }
+        if t<=top || t>feet+up || !touches(s,k,x,z,r) { continue }
+        top=t
+        on=k.to_u32()+1
+    }
+    for b in blocks_in(near.land,x-r,z-r,x+r,z+r) {
+        let t=b.y+b.tall
+        if t<=top || t>feet+STEP_UP || !stands_in(b,x,z,r) { continue }
+        top=t
+        on=LAND
+    }
+    (top,on)
+}
+
+/// True when it fell out of the world and went back to its start.
+priv fn drop_crate(mut s:State,near:Solids,i:u64) -> bool {
+    let (top,_)=floor_under(s,near,s.objects[i].x,s.objects[i].z,0.1,s.objects[i].y,i)
+    if s.objects[i].y<=top {
+        s.objects[i].y=top
+        set_extra(mut s,i,0.0)
+        return false
+    }
+    let speed=smaller(20.0,extra(s,i)+tenths(s.settings[7])*DT)
+    set_extra(mut s,i,speed)
+    s.objects[i].y=larger(top,s.objects[i].y-speed*DT)
+    if s.objects[i].y>= -8.0 { return false }
+    restore(mut s,i)
+    true
+}
+
+/// Hunters that crowd the player push each other apart.
+priv fn spread(mut s:State) {
+    let list=[0u32;128]
+    let n=0u64
+    for i in 0u64..s.count.to_u64() {
+        let hunter=s.role[i]==ENEMY && (s.motion[i]==CHASE || s.motion[i]==FOLLOW)
+        if (hunter || is(s.live[i],FOLLOWING)) && present(s,i) {
+            list[n]=i.to_u32()
+            n+=1
+        }
+    }
+    for a in 0u64..n {
+        for b in a+1..n {
+            let i=list[a].to_u64()
+            let k=list[b].to_u64()
+            // A friend is no shield against hunters.
+            if s.role[i]!=s.role[k] { continue }
+            let dx=s.objects[k].x-s.objects[i].x
+            let dz=s.objects[k].z-s.objects[i].z
+            let far=(s.reach[i]+s.reach[k])*0.95
+            let gap=squared(dx,dz)
+            if gap>=far*far { continue }
+            let d=gap.sqrt()
+            // Two on the same spot part along X, by table order.
+            let nx=if d<0.001 { 1.0 } else { dx/d }
+            let nz=if d<0.001 { 0.0 } else { dz/d }
+            let push=(far-d)*0.25
+            s.objects[i].x-=nx*push
+            s.objects[i].z-=nz*push
+            s.objects[k].x+=nx*push
+            s.objects[k].z+=nz*push
+        }
+    }
+}

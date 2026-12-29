@@ -1,0 +1,213 @@
+namespace assets
+
+// Copy unmodified values verbatim. Keep original accessor, view, sampler and
+// node indices stable even when a source sampler drives multiple channels.
+priv fn pin_replace(doc:std.json.Cursor,keys:[str],values:[str]) -> str fails { std.json.Bad, Invalid, Unfit } {
+    rig_patch(doc,keys,values,false)?
+}
+
+priv fn rig_patch(doc:std.json.Cursor,keys:[str],values:[str],insert:bool) -> str fails { std.json.Bad, Invalid, Unfit } {
+    let out="{"
+    let fields=doc
+    let seen:Vec<bool> = Vec.filled(keys.len(),false)
+    let first=true
+    while fields.next_field()? is .Some(field) {
+        let key=field.key_str()?
+        if !first { out.push(",") }
+        first=false
+        out.push(std.json.encode(key))
+        out.push(":")
+        let index=for i in 0u64..keys.len() { if keys[i]==key { break i } } else { keys.len() }
+        if index==keys.len() { out.push_utf8(field.value.raw()?) ?? fail Invalid {} }
+        else {
+            if seen[index] { fail Unfit { why:"Repeated '$key' in the source GLB." } }
+            seen[index]=true
+            out.push(values[index])
+        }
+    }
+    for i in 0u64..seen.len() {
+        if seen[i] { continue }
+        if !insert { fail Invalid {} }
+        if !first { out.push(",") }
+        first=false
+        out.push(std.json.encode(keys[i]))
+        out.push(":")
+        out.push(values[i])
+    }
+    out.push("}")
+    out
+}
+
+priv fn pin_list(array:std.json.Cursor,mut out:str) -> u64 fails { std.json.Bad, Invalid } {
+    let list=array
+    let count=0u64
+    out.push("[")
+    while list.next_elem()? is .Some(row) {
+        if count!=0 { out.push(",") }
+        out.push_utf8(row.raw()?) ?? fail Invalid {}
+        count+=1
+    }
+    count
+}
+
+priv fn pin_animation(anim:std.json.Cursor,tracks:Vec<BoneKeys>,input:u64) -> str fails { std.json.Bad, Invalid, Unfit } {
+    let samplers=""
+    let first=pin_list(anim.field("samplers")?,mut samplers)?
+    if first+tracks.len()>MAX_LIMBS*3 { fail Unfit { why:"The animation has no space for additional rotation samplers." } }
+    for i in 0u64..tracks.len() {
+        samplers.push(",{\"input\":$input,\"output\":${input+1+i},\"interpolation\":\"LINEAR\"}")
+    }
+    samplers.push("]")
+    let channels="["
+    let found:Vec<bool> = Vec.filled(tracks.len(),false)
+    let list=anim.field("channels")?
+    let start=true
+    while list.next_elem()? is .Some(channel) {
+        if !start { channels.push(",") }
+        start=false
+        let target=channel.field("target")?
+        let at=tracks.len()
+        if target.field("path")?.as_str()?=="rotation" && target.get_field("node")? is .Some(node) {
+            let id=node.as_u64()?
+            for i in 0u64..tracks.len() { if tracks[i].node==id { at=i; break } }
+        }
+        if at==tracks.len() { channels.push_utf8(channel.raw()?) ?? fail Invalid {} }
+        else {
+            found[at]=true
+            channels.push(pin_replace(channel,["sampler"],["${first+at}"])?)
+        }
+    }
+    for i in 0u64..tracks.len() {
+        if !found[i] {
+            channels.push(",{\"sampler\":${first+i},\"target\":{\"node\":${tracks[i].node},\"path\":\"rotation\"}}")
+        }
+    }
+    channels.push("]")
+    pin_replace(anim,["channels","samplers"],[channels,samplers])?
+}
+
+priv enum MotionWrite {
+    ReplaceRotations { id:u64 }
+    AppendMotion { label:str, state:str, previous:Vec<str> }
+    AppendLayer { base:u64, label:str, state:str, previous:Vec<str> }
+}
+
+priv fn rig_object(parent:std.json.Cursor,key:str) -> std.json.Cursor fails { std.json.Bad, Unfit } {
+    let child=parent.get_field(key)? ?? return std.json.Cursor.new("{}")
+    if !(child.kind()? is .Object) { fail Unfit { why:"Cannot set a clip binding within non-object '$key'." } }
+    child
+}
+
+priv fn rig_binding(asset:std.json.Cursor,state:str,label:str,previous:Vec<str>) -> str fails { std.json.Bad, Invalid, Unfit } {
+    let extras=rig_object(asset,"extras")?
+    let parallax=rig_object(extras,"parallax")?
+    let clips=rig_object(parallax,"clips")?
+    let bound=rig_patch(clips,[state.clone()],[std.json.encode(label)],true)?
+    // A new clip can otherwise win an unrelated state by name, or remove
+    // the lone-clip fallback. Preserve each such old choice explicitly.
+    let updated=previous.clone()
+    updated.push(label.clone())
+    let before=match_clips(previous)
+    let after=match_clips(updated)
+    for i in 0u64..TAKES {
+        let key=state_name(i)
+        if key==state || before[i]==after[i] || clips.get_field(key)? is .Some { continue }
+        let choice=if before[i] is .Some(id) { std.json.encode(previous[id]) } else { "null" }
+        let saved=rig_patch(std.json.Cursor.new(bound),[key],[choice],true)?
+        bound=saved
+    }
+    let record=rig_patch(parallax,["clips"],[bound],true)?
+    let metadata=rig_patch(extras,["parallax"],[record],true)?
+    rig_patch(asset,["extras"],[metadata],true)?
+}
+
+priv fn new_motion(label:str,input:u64,tracks:Vec<BoneKeys>) -> str {
+    let channels="["
+    let samplers="["
+    for i in 0u64..tracks.len() {
+        if i>0 { channels.push(","); samplers.push(",") }
+        let path=if tracks[i].translation { "translation" } else { "rotation" }
+        samplers.push("{\"input\":$input,\"output\":${input+i+1},\"interpolation\":\"LINEAR\"}")
+        channels.push("{\"sampler\":$i,\"target\":{\"node\":${tracks[i].node},\"path\":\"$path\"}}")
+    }
+    "{\"name\":${std.json.encode(label)},\"samplers\":$samplers],\"channels\":$channels]}"
+}
+
+// Retargeting creates fresh channels. A layer shares the base clip's
+// original channel and sampler references for every unmasked track.
+priv struct MotionTables {
+    buffer:str
+    views:str
+    accessors:str
+}
+
+priv fn append_clip(doc:std.json.Cursor,move tables:MotionTables,label:str,state:str,previous:Vec<str>,motion:str) -> str
+    fails { std.json.Bad, Invalid, Unfit } {
+    let animations="["
+    if doc.get_field("animations")? is .Some(rows) {
+        animations=""
+        if pin_list(rows,mut animations)?>0 { animations.push(",") }
+    }
+    animations.push(motion)
+    animations.push("]")
+    let asset=rig_binding(doc.field("asset")?,state,label,previous)?
+    let values=["[${tables.buffer}]",move tables.views,move tables.accessors,animations,asset]
+    rig_patch(doc,["buffers","bufferViews","accessors","animations","asset"],values,true)?
+}
+
+priv fn write_tracks(doc:std.json.Cursor,bin:[u8],clip:Clip,tracks:Vec<BoneKeys>,action:MotionWrite) -> Vec<u8>
+    fails { std.json.Bad, Invalid, Unfit, GltfError } {
+    let views=""
+    let view=pin_list(doc.field("bufferViews")?,mut views)?
+    let accessors=""
+    let input=pin_list(doc.field("accessors")?,mut accessors)?
+    if std.num.max(view,input)+tracks.len()+1>65536 { fail Unfit { why:"No space for rotation data within the GLB table limits." } }
+    let ticks=clip_ticks(clip)
+    let count=ticks+1
+    let added=count*4
+    for track in tracks { added+=count*(if track.translation { 12u64 } else { 16u64 }) }
+    if 28+bin.len()+added>MAX_RIG_BYTES { fail Unfit { why:"Adding the animation would exceed 32 MiB." } }
+    let extra=std.bytes.Bytes.with_capacity(added)
+    let previous= -1.0f32
+    for tick in 0u64..=ticks {
+        let time=clip_time(clip,tick).to_f32()
+        if time<=previous { fail Unfit { why:"This clip's key times cannot represent distinct sample ticks." } }
+        previous=time
+        extra.push_u32_le(time.to_bits())
+    }
+    views.push(",{\"buffer\":0,\"byteOffset\":${bin.len()},\"byteLength\":${count*4}}")
+    accessors.push(",{\"bufferView\":$view,\"componentType\":5126,\"type\":\"SCALAR\",\"count\":$count,\"min\":[${clip.begin}],\"max\":[${clip.end}]}")
+    for i in 0u64..tracks.len() {
+        let width=if tracks[i].translation { 3u64 } else { 4u64 }
+        views.push(",{\"buffer\":0,\"byteOffset\":${bin.len()+extra.len()},\"byteLength\":${count*width*4}}")
+        accessors.push(",{\"bufferView\":${view+i+1},\"componentType\":5126,\"type\":\"VEC$width\",\"count\":$count}")
+        for q in tracks[i].values { for k in 0u64..width { extra.push_u32_le(q[k].to_f32().to_bits()) } }
+    }
+    views.push("]")
+    accessors.push("]")
+    let animations="["
+    let buffer=pin_replace(single(doc.field("buffers")?)?,["byteLength"],["${bin.len()+extra.len()}"])?
+    let text=match action {
+        .ReplaceRotations { id } => {
+            let list=doc.field("animations")?
+            let index=0u64
+            while list.next_elem()? is .Some(anim) {
+                if index!=0 { animations.push(",") }
+                if index==id { animations.push(pin_animation(anim,tracks,input)?) }
+                else { animations.push_utf8(anim.raw()?) ?? fail Invalid {} }
+                index+=1
+            }
+            animations.push("]")
+            pin_replace(doc,["buffers","bufferViews","accessors","animations"],["[$buffer]",views,accessors,animations])?
+        }
+        .AppendMotion { label,state,previous } => {
+            append_clip(doc,MotionTables { buffer,views,accessors },label,state,previous,new_motion(label,input,tracks))?
+        }
+        .AppendLayer { base,label,state,previous } => {
+            let masked=pin_animation(doc.field("animations")?.index(base)?,tracks,input)?
+            let motion=rig_patch(std.json.Cursor.new(masked),["name"],[std.json.encode(label)],true)?
+            append_clip(doc,MotionTables { buffer,views,accessors },label,state,previous,motion)?
+        }
+    }
+    gltf_binary(text,bin,extra.view_of())?
+}

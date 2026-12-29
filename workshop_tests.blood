@@ -1,0 +1,105 @@
+namespace parallax
+
+test "loading a layout is all or nothing, with bounded numeric fields" {
+    let scene=Layout {}
+    let settings=Settings {}
+    let twins="PARALLAX 1\n-9 5 1\n-218 1202 30 0\n-185 1252 12 105\n"
+    assert decode_layout(twins,mut scene,mut settings)
+    assert scene.count==2 && scene.items[1].yaw==105 && settings.exposure== -9
+    for invalid in ["", "PARALLAX 2\n0 0 0\n0 0 5 0", "PARALLAX 1\n0 0 0",
+                    "PARALLAX 1\n21 0 0\n0 0 1 0", "PARALLAX 1\n0 0 0\n100000000000000 0 5 0",
+                    "PARALLAX 1\n0 0 0\n0 0 5 1\n0 0 0 100", "PARALLAX 1\n0 0 0\n0 0 1 360"] {
+        assert !decode_layout(invalid,mut scene,mut settings)
+        assert encode_layout(scene,settings)==twins
+    }
+}
+
+test "editor changes include placement, selection, removal, limits and undo" {
+    let j=start_journey(Options { scene: COAST, edit: true, traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,2.0f32))
+    let before=encode_layout(j.editor.scene,j.settings)
+    assert command(mut j,'n') && j.editor.scene.count==2 && j.editor.scene.selected==1
+    assert command(mut j,'2') && command(mut j,'4') && command(mut j,129)
+    assert j.editor.scene.items[1].x== -247 && j.editor.scene.items[1].height==31
+    assert j.editor.scene.items[1].yaw==15 && prop_frame(j).len()==48
+    assert command(mut j,9) && j.editor.scene.selected==0
+    assert command(mut j,'x') && j.editor.scene.count==1
+    for _ in 0..5 { assert command(mut j,'z') }
+    assert encode_layout(j.editor.scene,j.settings)==before
+    // Redo restores undone edits in order and clears when a new edit occurs.
+    assert command(mut j,142) && j.editor.scene.count==2 && j.editor.scene.selected==1
+    assert command(mut j,142) && j.editor.scene.items[1].yaw==15
+    assert command(mut j,'3') && j.editor.redo.is_empty()
+    assert command(mut j,'z') && j.editor.scene.items[1].height==30
+    assert command(mut j,142) && j.editor.scene.items[1].height==29
+    for _ in 0..3 { assert command(mut j,'z') }
+    assert encode_layout(j.editor.scene,j.settings)==before
+    for _ in 0..20 { assert command(mut j,'n') }
+    assert j.editor.scene.count==16 && j.editor.status==5
+}
+
+test "pointer placement hits the first terrain patch and refuses water" {
+    let j=start_journey(Options { scene: COAST, edit: true, traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,2.0f32))
+    j.pilot.y=12.0
+    j.pilot.pitch= -std.f64.PI/4.0
+    point_at_land(mut j,0.0,0.0)
+    assert j.editor.scene.items[0].x==0 && j.editor.scene.items[0].z==1225
+    j.heights=Vec.filled(surface.SIDE*surface.SIDE,-5.0f32)
+    point_at_land(mut j,0.25,0.0)
+    assert j.editor.status==4 && j.editor.scene.items[0].x==0
+}
+
+test "actual scene persistence keeps the model separate and preserves prior data on bad input" {
+    provide { std.sys.Host } {
+        let path="bin/session-${std.perf.now_ns()}.pxs"
+        defer { let _=try std.sys.Fs.remove_tree(path) }
+        let j=start_journey(Options { scene: COAST, edit: true, traffic: 0 },Vec.filled(surface.SIDE*surface.SIDE,2.0f32))
+        assert command(mut j,'n') && command(mut j,'3') && command(mut j,'[')
+        assert write_layout(j,path)
+        assert command(mut j,'x') && command(mut j,']')
+        assert read_layout(mut j,path) && j.editor.scene.items[1].height==29
+        assert j.editor.scene.count==2 && j.settings.exposure== -1 && j.editor.undo.len()==0
+        assert command(mut j,'2') && write_layout(j,path)
+        assert read_layout(mut j,path) && j.editor.scene.items[0].yaw==15
+        let previous=encode_layout(j.editor.scene,j.settings)
+        j.heights=Vec.filled(surface.SIDE*surface.SIDE,-100.0f32)
+        assert !read_layout(mut j,path) && encode_layout(j.editor.scene,j.settings)==previous
+    }
+}
+
+test "flight can pause, reverse in the atmosphere and resume from the same pose" {
+    let j=start_journey(Options { scene: NERIS, traffic: 0 },[])
+    let orbit=j.viewer.camera
+    assert command(mut j,13) && j.passage.direction==1
+    let y=passage_position(j.passage,j.pilot).y
+    for _ in 0..15 {
+        advance_passage(mut j,0.25)
+        let next=passage_position(j.passage,j.pilot).y
+        assert next<y
+        y=next
+    }
+    assert island_weight(y)>0.0 && island_weight(y)<1.0
+    assert command(mut j,' ') && j.viewer.clock.paused
+    update(mut j,250000000,Vec.filled(8,0.0f32))
+    assert passage_position(j.passage,j.pilot).y==y
+    assert command(mut j,' ') && command(mut j,'p') && j.passage.direction== -1
+    assert passage_position(j.passage,j.pilot).y==y
+    advance_passage(mut j,5.0)
+    assert j.view==NERIS && j.viewer.camera.distance==orbit.distance && j.passage.direction==0
+    assert command(mut j,13)
+    advance_passage(mut j,DURATION)
+    assert j.view==COAST && j.passage.direction==0
+    assert passage_position(j.passage,j.pilot).y==j.pilot.y
+}
+
+test "the complete replay exercises editing, traffic, jump, fracture and both directions" {
+    provide { std.tasks.PoolTasks } {
+        let j=start_journey(Options { mode: .Replay, traffic: 64 },surface.map(42))
+        attach_props(mut j)
+        let motion=Vec.filled(8,0.0f32)
+        for i in 0u64..REPLAY_FRAMES {
+            assert playback_step(mut j,mut motion,i)
+            assert checkpoint(j,i)
+        }
+        assert engine.traffic_stats(j.traffic).crossings>0
+    }
+}

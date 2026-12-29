@@ -1,0 +1,103 @@
+namespace soundfile
+
+priv const HELP:str = """
+sound FILE.wav [effect|voice|music]
+  Measures a sound file of a project and prints JSON. Such a file has a 44 byte
+  header and 16 bit PCM, as the import writes it. loudness_db is the RMS of the
+  parts that are not silent. volume suits the built-in sounds. loop_jump is the
+  step from the end to the start in percent, and above 5 a loop may click.
+sound --effect PRESET PITCH MS SEED
+  Writes a mono 24 kHz WAV to stdout. Choose wood, metal, coin, glass,
+  splash, step, switch or thud. Pitch 60..160 percent, 60..1600 ms,
+  variation seed 1..65535.
+sound --listen source|VOLUME
+  Reads up to three seconds of project WAV from stdin. Writes a JSON line
+  measuring the result, then the WAV. VOLUME is 0 to 100 at player gain.
+"""
+
+priv const LISTEN_LIMIT:u64 = 576044   // three seconds at 48000 Hz, stereo
+
+/// Preserve channels and rate. Use exactly the samples of the native player
+/// before placement, pitch, resampling and mixing with other sounds.
+priv fn audition(mut bytes:Vec<u8>,level:str) -> Option<Measure> {
+    let form=wav(bytes.view_of(),bytes.len()) ?? return .None
+    if form.frames>3*form.rate.to_u64() { return .None }
+    if level!="source" {
+        let volume=std.num.parse_u64(level) ?? return .None
+        if volume>100 { return .None }
+        let gain=volume.to_f32()/100.0*CLIP_LEVEL
+        let samples:Vec<f32> = []
+        wav_samples(bytes[HEADER..bytes.len()],mut samples)
+        for i in 0u64..samples.len() {
+            let v=(samples[i]*gain*32768.0).round().to_i32()
+            let bits=if v<0 { v+65536 } else { v }
+            bytes[HEADER+2*i]=(bits&255).to_u8()
+            bytes[HEADER+2*i+1]=(bits>>8).to_u8()
+        }
+    }
+    measure(bytes.view_of())
+}
+
+// A private pipe, so the tool never reopens a file from the project.
+priv fn listen(level:str) -> u8 needs { std.sys.Stdio } {
+    let input=std.bytes.Bytes.new()
+    loop {
+        let n=std.sys.Stdio.read_in(mut input) ?? return 2
+        if n==0 { break }
+        if input.len()>LISTEN_LIMIT { return 2 }
+    }
+    let bytes=std.bytes.Bytes.into_vec(move input)
+    let m=audition(mut bytes,level) ?? {
+        std.sys.Stdio.eprintln("Expected up to three seconds of project WAV and source or a volume from 0 to 100.")
+        return 2
+    }
+    std.sys.Stdio.write_out(measure_json(m,false)) ?? return 2
+    std.sys.Stdio.write_out(bytes.view_of()) ?? return 2
+    0
+}
+
+priv fn tenths(v:f64) -> str {
+    let n=(v*10.0).round().to_i64()
+    let a=if n<0 { -n } else { n }
+    "${if n<0 { "-" } else { "" }}${a/10}.${a%10}"
+}
+
+/// `power` is a mean square. JSON has no word for minus infinity.
+priv fn decibels(power:f64) -> str {
+    if power<=0.0 { "null" } else { tenths(power.log10()*10.0) }
+}
+
+priv fn measure_json(m:Measure,music:bool) -> str {
+    let rate=m.form.rate.to_f64()
+    let ms=(rate/1000.0)
+    let peak=m.peak.to_f64()/32768.0
+    let bars=std.text.join(["$b" for b in m.bars],",")
+    let start=(m.silence_start.to_f64()/ms).round().to_i64()
+    let end=(m.silence_end.to_f64()/ms).round().to_i64()
+    std.text.join(["{\"seconds\":${tenths(m.form.frames.to_f64()/rate)}","\"rate\":${m.form.rate}","\"channels\":${m.form.channels}",
+        "\"peak_db\":${decibels(peak*peak)}","\"loudness_db\":${decibels(m.loudness)}","\"silence_start_ms\":$start",
+        "\"silence_end_ms\":$end","\"clipped\":${m.clipped}","\"loop_jump\":${(m.loop_jump*100+16384)/32768}",
+        "\"volume\":${volume_for(m,music)}","\"waveform\":[$bars]}\n"],",")
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args=std.os.args()
+    if args.len()==2 && args[0]=="--listen" { return listen(args[1]) }
+    if args.len()==5 && args[0]=="--effect" { return print_effect(args[1],args[2],args[3],args[4]) }
+    let known=args.len()==1 || (args.len()==2 && (args[1]=="effect" || args[1]=="voice" || args[1]=="music"))
+    if !known || args[0]=="--help" || args[0]=="-h" {
+        std.sys.Stdio.eprintln(HELP)
+        return if known { 0u8 } else { 2u8 }
+    }
+    let bytes=std.sys.Fs.read_regular_bounded(args[0],LONGEST) ?? {
+        std.sys.Stdio.eprintln("Cannot read the file, or it is longer than 600 s.")
+        return 2u8
+    }
+    let .Some(m)=measure(bytes.view_of()) else {
+        std.sys.Stdio.eprintln("This is not a sound file of a project. Import it with project_sound first.")
+        return 2u8
+    }
+    let out=measure_json(m,args.len()==2 && args[1]=="music")
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => { return 2u8 } }
+    0u8
+}
