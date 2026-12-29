@@ -43,8 +43,10 @@ Choose the compiler for the version of Parallax you have. Each source tree speci
 | Parallax build | Blood version | What you can try |
 | --- | --- | --- |
 | This checkout (`main`) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit scenes, review local agent proposals, playtest and export native players. |
-| [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Try the Meridian edit and export supported grid projects for the web. |
+| [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit Meridian or [try Keeper offline](https://parallaxinblood.com/docs/#keeper) with Python and Node.js. |
 | Private Studio preview shown above | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Follow the [scripted walkthrough](https://parallaxinblood.com/#studio). |
+
+The website archive includes browser export tools that are absent from this checkout. Use the [website kit](https://parallaxinblood.com/docs/#linux) for the Keeper walkthrough. Both versions can run the scripted review below.
 
 ### Build this checkout
 
@@ -62,7 +64,7 @@ PARALLAX_PROJECTS="$PWD/projects" \
 ./bin/parallax --hub
 ```
 
-1. In the Hub, press **N**, enter a new project name and press **Enter**. Click **Cube** to place it at the origin. Drag **Wall** onto the grid.
+1. Choose **Enter Parallax** if the welcome screen appears. In the Hub, press **N**, enter a new project name and press **Enter**. Click **Cube** to place it at the origin. Drag **Wall** onto the grid.
 2. Press **F5** to play. **Esc** takes you back to your camera, selection and unsaved edits. Select the wall and press **B** to frame it.
 3. Save with **Ctrl+S**. Choose **Build** to export a native player under your project’s `builds/` directory. Keep the folder together and launch `bin/<project-name>` inside it. The player needs the same platform, SDL3 and OpenGL 4.1+.
 
@@ -70,14 +72,16 @@ PARALLAX_PROJECTS="$PWD/projects" \
 
 **With your own agent.** Press **F2** then **C** in Studio to copy the proposal-only configuration. Add it to a client that supports the Model Context Protocol (MCP) over standard input and output. Reconnect, then follow the [first proposal](tools/MCP.md#propose-a-cube-from-the-editor). This connection lets an agent inspect a scene and propose edits. Check any separate shell and file permissions in your client.
 
-**Without a model account.** Run this scripted demo from the repository root after building. Use a fresh output directory each time. Two workers propose changes, one playtests a private copy, and both proposals stay pending.
+**Without a model account.** Review two scripted proposals in Quay. Scenery raises the lookout, and Lighting changes how the village looks in a storm. After building Studio, run these commands from the repository root. On a repeat run, change `crew` on both lines to a fresh name.
 
 ```sh
-python3 -I -B tools/team_demo.py bin/crew-example
-./bin/parallax --project bin/crew-example/library/Quay --fps 60
+python3 -IB tools/team_demo.py bin/crew &&
+./bin/parallax --project bin/crew/library/Quay --fps 60
 ```
 
-Press **F4**. Compare **1** Saved, **2** Proposed and **3** Difference, then read the operations and choose **Approve** or **Reject**. The demo saves `qa.json`, `profile.json` and `review.png` in `bin/crew-example/`.
+Press **F4** and use the arrow keys to find **Scenery**. Compare **1** Saved, **2** Proposed and **3** Difference. Approve the taller lookout, then reopen **F4**. Lighting now shows **rebased**. Reject it to keep the original light.
+
+The scripted playtest scored 500 points on a private copy before either decision. Inspect `qa.json`, `profile.json` and `review.png` in `bin/crew/`.
 
 ## Inside the engine
 

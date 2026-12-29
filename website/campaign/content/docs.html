@@ -4,6 +4,7 @@
       <a href="#linux">Build on Linux</a>
       <a href="#meridian">Edit Meridian</a>
       <a href="#connect">Connect an agent</a>
+      <a href="#quay">Try a scripted review</a>
       <a href="#test">Play and export</a>
       <a href="#dawn">Dawn · Private preview</a>
     </nav>
@@ -11,7 +12,7 @@
   </aside>
   <article>
     <h1>First steps<span>.</span></h1>
-    <p>Build the public kit on Linux. Clear the steps in Meridian with an agent, then try a playable game and test a change before you save it.</p>
+    <p>Build Studio to edit Meridian or <a href="#keeper">try a browser game</a> with just Python and Node.js. You can <a href="#quay">review two agents’ proposals</a> without a model account.</p>
     <h2 id="linux">Build on Linux</h2>
     <p>Use Linux x86-64 with GNU Make, Clang, Python 3.11 or newer, SDL3 and OpenGL 4.1 or newer. Install the development headers too. For web exports add Node.js 22.7 or newer.</p>
     <p>This archive specifies <a href="https://github.com/anomalyco/blood/releases/tag/v{{blood}}">Blood {{blood}}</a> in <code>workspace.blood</code>. Use that version even if a newer compiler is available. Keep the distribution together and add its executable folder to your <code>PATH</code>. Use a new directory outside any Git checkout. The compiler needs a writable cache outside Git.</p>
@@ -23,6 +24,7 @@
       <pre tabindex="0"><code id="commands">{{commands}}</code></pre>
     </div>
     <p>Choose <strong>Enter Parallax</strong> if the welcome screen appears. Press <kbd>N</kbd> to create a project or <kbd>F1</kbd> for a tour. The commands give this kit its own settings and project library.</p>
+    <p>Working from <a href="https://github.com/L0nE-F0x/parallax-in-blood#build-on-linux">GitHub</a>? Both versions support Studio and agent review. Use this website’s archive for the browser tools below.</p>
     <h2 id="meridian">Edit Meridian</h2>
     <p>The <a href="/#studio">scripted walkthrough</a> shows a private Studio preview built with Blood 0.0.26. Its Aperture layout puts the Outliner, Inspector and tool shelf over the scene. The public kit uses Blood {{blood}} and an earlier interface. You can make the same edit there.</p>
     <p>Meridian is a 20-object scene with three custom GLB models on a construction grid. The ZIP contains the saved scene before the spire moves.</p>
@@ -41,14 +43,28 @@
       <li>Set X to 4 yourself. Save and ask your agent to read back object #1. It should now report <strong>X&nbsp;4, Z&nbsp;3</strong>.</li>
     </ol>
     <p>See the <a href="/reference/agents/#propose-a-cube-from-the-editor">MCP guide</a> for the exact tool calls and the difference between worker, lead and author permissions.</p>
+    <h3 id="quay">Try a scripted review</h3>
+    <p>Two scripted agents propose changes to a village called Quay. One raises a lookout above the rooftops. The other changes the lighting. You decide which edits to keep.</p>
+    <p>After building Studio, run these commands from the folder that contains <code>tools</code> and <code>bin</code>. For another run, replace <code>crew</code> in both lines with a fresh name.</p>
+    <div class="terminal">
+      <div class="strip"><span>Linux terminal</span><button class="copy" data-copy="quay-command" hidden>{{copy}} <span>Copy</span></button></div>
+      <pre tabindex="0"><code id="quay-command">python3 -IB tools/team_demo.py bin/crew &amp;&amp;
+./bin/parallax --project bin/crew/library/Quay --fps 60</code></pre>
+    </div>
+    <p>The scripted playtest scored 500 points on a copy of Quay. The saved village still has its original lookout and lighting. See <code>bin/crew/qa.json</code> for the result.</p>
+    <p>Press <kbd>F4</kbd> and use the arrow keys to find <strong>Scenery</strong>. Compare <kbd>1</kbd> Saved, <kbd>2</kbd> Proposed and <kbd>3</kbd> Difference. Approve the taller lookout, then reopen <kbd>F4</kbd>. Lighting now says <strong>rebased</strong>. You can now review the lighting against the taller lookout. Reject it to keep the original light.</p>
     <h2 id="test">Play and export</h2>
     <p><strong>Walk through Meridian.</strong> Press <kbd>F5</kbd> to explore a copy of the scene. Press <kbd>Esc</kbd> to return to editing. Save, then choose <strong>Build</strong> to package the native scene as a Linux player. Keep its folder together. The player needs SDL3 and OpenGL 4.1 or newer.</p>
-    <p><strong>Try a game with rules.</strong> From the extracted <code>parallax</code> folder, create a <a href="/reference/browser/#start-with-a-playable-game">Keeper</a> project in the library your agent can read. If <code>Orbit</code> is taken, use a fresh name throughout.</p>
+    <h3 id="keeper">Try Keeper without building Studio</h3>
+    <p>Catch six falling stars before three hit the ground. The rules come precompiled. Install Python 3.11+ and Node.js 22.7+. We tested Chrome on Linux with WebGL 2.</p>
+    <p>Extract the <a href="/Parallax.tar.gz" download>website source kit</a> into a fresh folder. Run both lines inside <code>parallax</code>. If <code>projects/Orbit</code> or <code>Orbit.html</code> exists, use a fresh name throughout.</p>
     <div class="terminal">
       <div class="strip"><span>Linux terminal</span><button class="copy" data-copy="orbit-command" hidden>{{copy}} <span>Copy</span></button></div>
-      <pre tabindex="0"><code id="orbit-command">python3 -IB tools/px.py new projects/Orbit --template keeper</code></pre>
+      <pre tabindex="0"><code id="orbit-command">python3 -IB tools/px.py new projects/Orbit --template keeper &amp;&amp;
+python3 -IB tools/px.py web projects/Orbit --out Orbit.html</code></pre>
     </div>
-    <p>In the Hub, open <code>projects/Orbit/parallax.json</code>. Choose <strong>Browser → Play in browser</strong> to run Keeper’s rules. The native <strong>Build</strong> leaves those rules out. Press <kbd>Enter</kbd> in the browser to start. Catch six falling stars before three hit the ground.</p>
+    <p>Open <code>Orbit.html</code> in Chrome. Press <kbd>Enter</kbd> to start, move with <kbd>WASD</kbd> and dash with <kbd>Space</kbd>. The game works offline. This public sample still shows the original menu credits.</p>
+    <p><strong>Keep editing.</strong> In Studio, open <code>projects/Orbit/parallax.json</code> and choose <strong>Browser → Play in browser</strong>. The native <strong>Build</strong> leaves Keeper’s browser rules out.</p>
     <p><strong>Test a change.</strong> Enable <a href="/reference/agents/#inspect-browser-gameplay">browser preview</a> and reconnect. Ask your agent to inspect Orbit for the current revision and run the two previews in the guide. The first catches a star for 145 points. In the second, the agent moves the star in a private copy and the same key presses miss it. Your saved scene stays intact.</p>
     <p><strong>Export for the web.</strong> Open <strong>Browser</strong> in the tray. A plain grid like Meridian exports as an interactive 3D gallery. Choose a game template or <a href="/reference/browser/#write-your-own-rules">add browser rules</a> for gameplay. Export a standalone HTML file for offline play or a folder for a web host. Existing native gameplay needs a port.</p>
 
