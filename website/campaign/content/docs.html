@@ -6,6 +6,7 @@
       <a href="#connect">Connect an agent</a>
       <a href="#quay">Try a scripted review</a>
       <a href="#test">Play and export</a>
+      <a href="#prism">Prism · Private preview</a>
       <a href="#dawn">Dawn · Private preview</a>
     </nav>
     {{guides}}
@@ -42,7 +43,7 @@
       <li>Ask the agent to inspect Meridian and propose moving East Spire to X&nbsp;3. Leave the change pending. Open <kbd>F4</kbd> in Studio. Compare Saved, Proposed and Difference. Check the operation and click Approve if it’s right.</li>
       <li>Set X to 4 yourself. Save and ask your agent to read back object #1. It should now report <strong>X&nbsp;4, Z&nbsp;3</strong>.</li>
     </ol>
-    <p>See the <a href="/reference/agents/#propose-a-cube-from-the-editor">MCP guide</a> for the exact tool calls and the difference between worker, lead and author permissions.</p>
+    <p>See the <a href="/reference/agents/#propose-a-cube-from-the-editor">website kit’s MCP guide</a> for the exact tool calls and the difference between worker, lead and author permissions. The GitHub checkout supports review in Studio. The optional review lead connection and browser preview require the website kit.</p>
     <h3 id="quay">Try a scripted review</h3>
     <p>Two scripted agents propose changes to a village called Quay. One raises a lookout above the rooftops. The other changes the lighting. You decide which edits to keep.</p>
     <p>After building Studio, run these commands from the folder that contains <code>tools</code> and <code>bin</code>. For another run, replace <code>crew</code> in both lines with a fresh name.</p>
@@ -68,13 +69,27 @@ python3 -IB tools/px.py web projects/Orbit --out Orbit.html</code></pre>
     <p><strong>Test a change.</strong> Enable <a href="/reference/agents/#inspect-browser-gameplay">browser preview</a> and reconnect. Ask your agent to inspect Orbit for the current revision and run the two previews in the guide. The first catches a star for 145 points. In the second, the agent moves the star in a private copy and the same key presses miss it. Your saved scene stays intact.</p>
     <p><strong>Export for the web.</strong> Open <strong>Browser</strong> in the tray. A plain grid like Meridian exports as an interactive 3D gallery. Choose a game template or <a href="/reference/browser/#write-your-own-rules">add browser rules</a> for gameplay. Export a standalone HTML file for offline play or a folder for a web host. Existing native gameplay needs a port.</p>
 
+    <h2 id="prism">Prism · Private preview</h2>
+    <p>Prism is a private Linux build on Blood 0.0.26. The <a href="#linux">public kit</a> includes <a href="#quay">proposal review</a>. Shared scene history and the studies below are still in development.</p>
+    <h3>What happens when two edits disagree?</h3>
+    <p>We opened Studio and an agent connection on the same empty project library. In a scripted test, a worker proposed moving an object from X −2 to X 4. A trusted agent saved X 3. We then set X to 5 in Studio and saved.</p>
+    <p>The worker saw the move from X 3 to X 5 in History. Review flagged the old proposal as a conflict and kept the object at X 5.</p>
+    <p>In another test we swapped a rowboat model for a spire. History identified both objects that used it. We restored the rowboat without losing a separate one-metre move. That requires the original model file and a matching checksum.</p>
+    <h3>Testing the exported game</h3>
+    <p>We ran <em>Valley</em> and <em>Tideglass</em> as Linux x86-64 players and in desktop Chrome. We paused each game, reopened it and continued from the same moment. We also forced a browser graphics interruption. Valley’s scenery was back on the first frame after recovery.</p>
+    <h3 id="studies">Standalone browser studies</h3>
+    <p>These private experiments run separately from Studio. They test specific interactions that creators can’t yet build with the public editor.</p>
+    <p>In one study, a crate was still spinning when we left the pier. We saved at a lookout, closed the game and returned. The crate made contact at the same instant and settled in the same place as it did in uninterrupted play. In another, we had eight seconds to land a crate on a pad and let 12 workers cross safely.</p>
+    <p>Two later studies explore movement on water. We stepped through a scripted courier crossing to see when each boot left one moving platform and landed on the next. In a canal lock, we opened a gate, watched the water fill a dry basin and steered a boat to a mooring.</p>
+    <a class="text-link back" href="#keeper">Try Keeper with the public kit {{arrow}}</a>
+
     <h2 id="dawn">Dawn · Private preview</h2>
     <p>Dawn is a private Linux build on Blood 0.0.26. The <a href="#linux">public kit</a> doesn’t include Dawn’s Studio History, replay viewer or the two test games below.</p>
     <h3>Pick up where the agent left off</h3>
     <p>A trusted agent can work with Studio closed. Open the project later or switch on <strong>Follow</strong> to watch compatible saves arrive. Drafts stay private. Unsaved edits or conflicts pause Follow. A reviewer still decides which proposals to accept.</p>
     <p>In a scripted build of the railway game <em>Night Freight</em>, we saved seven stages. Comparing the finished level with the oldest snapshot showed 224 changes. Filtering <strong>Changes → History</strong> to one station, Summit Depot, narrowed that list to three.</p>
     <p>We moved the depot one metre in Studio and saved. Parallax rejected an agent edit based on the old revision. The agent read the latest save and changed the lamp colour. When we reopened the level, the lamp was blue and the depot was still in its new spot.</p>
-    <p>History compares objects by ID across saved MCP snapshots of a single level. It’s read-only and can’t show every manual edit or explain individual rule changes.</p>
+    <p>In this earlier build, History compares objects by ID across saved MCP snapshots of one level. It’s read-only and can’t show every manual edit or explain individual rule changes.</p>
     <h3>Find out what cost a heart</h3>
     <p>In <em>Tideglass</em>, the skiff needs two lanterns to open the gate. The replay traced the first hit on the east route to mine #12. At tick 91, health dropped from three hearts to two. The west route reached the gate with 100 points.</p>
     <p>For these grid games, an agent can compare inputs, inspect a frame, request a short sound sample and flag a moment for review. In Studio, <strong>Play clip</strong> shows the action at half speed without sound. Pressing <kbd>Esc</kbd> restores the camera and selection.</p>
