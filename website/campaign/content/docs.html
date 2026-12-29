@@ -5,12 +5,13 @@
       <a href="#meridian">Edit Meridian</a>
       <a href="#connect">Connect an agent</a>
       <a href="#test">Play and export</a>
+      <a href="#dawn">Dawn · Private preview</a>
     </nav>
     {{guides}}
   </aside>
   <article>
     <h1>First steps<span>.</span></h1>
-    <p>Start with the public source kit. Open Studio on Linux, try a change on the same scene you saw on the homepage and decide which tasks to give your agent.</p>
+    <p>Build the public kit on Linux. Clear the steps in Meridian with an agent, then try a playable game and test a change before you save it.</p>
     <h2 id="linux">Build on Linux</h2>
     <p>Use Linux x86-64 with GNU Make, Clang, Python 3.11 or newer, SDL3 and OpenGL 4.1 or newer. Install the development headers too. For web exports add Node.js 22.7 or newer.</p>
     <p>This archive specifies <a href="https://github.com/anomalyco/blood/releases/tag/v{{blood}}">Blood {{blood}}</a> in <code>workspace.blood</code>. Use that version even if a newer compiler is available. Keep the distribution together and add its executable folder to your <code>PATH</code>. Use a new directory outside any Git checkout. The compiler needs a writable cache outside Git.</p>
@@ -23,7 +24,7 @@
     </div>
     <p>Choose <strong>Enter Parallax</strong> if the welcome screen appears. Press <kbd>N</kbd> to create a project or <kbd>F1</kbd> for a tour. The commands give this kit its own settings and project library.</p>
     <h2 id="meridian">Edit Meridian</h2>
-    <p>The homepage shows a newer Studio interface in development. You can try the same edit in the public kit.</p>
+    <p>The <a href="/#studio">scripted walkthrough</a> shows a Studio preview built with Blood 0.0.25. The public kit uses Blood {{blood}} and supports the same edit.</p>
     <p>Meridian is a 20-object scene with three custom GLB models on a construction grid. The ZIP contains the saved scene before the spire moves.</p>
     <a class="btn" href="/assets/Meridian.zip" download>{{get}} Download Meridian (.zip)</a>
     <ol>
@@ -32,7 +33,7 @@
       <li>To move it yourself, press <kbd>Ctrl</kbd> + <kbd>T</kbd>, enter <strong>3</strong> and press <kbd>Enter</kbd>. Use <kbd>Ctrl</kbd> + <kbd>S</kbd> to save. To try the agent route instead, leave the spire at zero and continue below.</li>
     </ol>
     <h2 id="connect">Connect an agent</h2>
-    <p>Use a coding agent that supports a local MCP server over standard input and output. The kit provides the server. You bring your own client and model.</p>
+    <p>The kit includes a local Model Context Protocol (MCP) server. Use your own coding agent and model with a client that supports standard input and output.</p>
     <ol>
       <li>In Studio, press <kbd>F2</kbd> then <kbd>C</kbd>. Add the copied Parallax entry to your client’s MCP configuration. Restart the connection. The paths point to your local machine. Keep them private.</li>
       <li>The copied connection lets the agent read and propose. Check any separate shell and file permissions in the client too.</li>
@@ -41,7 +42,28 @@
     </ol>
     <p>See the <a href="/reference/agents/#propose-a-cube-from-the-editor">MCP guide</a> for the exact tool calls and the difference between worker, lead and author permissions.</p>
     <h2 id="test">Play and export</h2>
-    <p>Press <kbd>F5</kbd> to explore a copy of the grid. Press <kbd>Esc</kbd> to return to editing. Save, then choose <strong>Build</strong> to export a native player. Keep the entire output folder together.</p>
-    <p>For an interactive web view, open <strong>Browser</strong> in the tray. The default grid exports as a 3D gallery. Use the <a href="/reference/browser/">browser guide</a> to add gameplay rules, test in Chrome and choose a single HTML file or a folder. Native games require a port.</p>
+    <p><strong>Walk through Meridian.</strong> Press <kbd>F5</kbd> to explore a copy of the scene. Press <kbd>Esc</kbd> to return to editing. Save, then choose <strong>Build</strong> to export a Linux player. Keep its folder together. The player needs SDL3 and OpenGL 4.1 or newer.</p>
+    <p><strong>Try a game with rules.</strong> In <a href="/reference/browser/#start-with-a-playable-game">Keeper</a>, catch six falling stars before three hit the ground. Enable <a href="/reference/agents/#inspect-browser-gameplay">browser preview</a> to let your agent try the same moves twice. The first run catches a star. With a proposed change to its position, the player misses. Your saved scene stays intact.</p>
+    <p><strong>Export for the web.</strong> Open <strong>Browser</strong> in the tray. A plain grid like Meridian exports as an interactive 3D gallery. Choose a game template or <a href="/reference/browser/#write-your-own-rules">add browser rules</a> for gameplay. Export a standalone HTML file for offline play or a folder for a web host. Existing native gameplay needs a port.</p>
+
+    <h2 id="dawn">Dawn · Private preview</h2>
+    <p>Dawn is a private Linux build on Blood 0.0.26. The <a href="#linux">public kit</a> doesn’t include Dawn’s Studio History, replay viewer or the two test games below.</p>
+    <h3>Pick up where the agent left off</h3>
+    <p>A trusted agent can work with Studio closed. Open the project later or switch on <strong>Follow</strong> to watch compatible saves arrive. Drafts stay private. Unsaved edits or conflicts pause Follow. A reviewer still decides which proposals to accept.</p>
+    <p>In a scripted build of the railway game <em>Night Freight</em>, we saved seven stages. Comparing the finished level with the oldest snapshot showed 224 changes. Filtering <strong>Changes → History</strong> to one station, Summit Depot, narrowed that list to three.</p>
+    <p>We moved the depot one metre in Studio and saved. Parallax rejected an agent edit based on the old revision. The agent read the latest save and changed the lamp colour. When we reopened the level, the lamp was blue and the depot was still in its new spot.</p>
+    <p>History compares objects by ID across saved MCP snapshots of a single level. It’s read-only and can’t show every manual edit or explain individual rule changes.</p>
+    <h3>Find out what cost a heart</h3>
+    <p>In <em>Tideglass</em>, the skiff needs two lanterns to open the gate. The replay traced the first hit on the east route to mine #12. At tick 91, health dropped from three hearts to two. The west route reached the gate with 100 points.</p>
+    <p>For these grid games, an agent can compare inputs, inspect a frame, request a short sound sample and flag a moment for review. In Studio, <strong>Play clip</strong> shows the action at half speed without sound. Pressing <kbd>Esc</kbd> restores the camera and selection.</p>
+    <h3>Make an impact visible</h3>
+    <p>The skiff leaves a wake as it turns and throws spray on impact. Rain darkens the ground and cloud cover softens shadows. Game rules can trigger sparks, dust or a splash.</p>
+    <p><strong>Experiments.</strong> The skiff’s wake is a visual effect. We tested waves moving a float in a separate harbour lock and a character’s grip on a moving prop in an animation study. These experiments aren’t general tools in Studio.</p>
+    <h3>From a brief to a playtest</h3>
+    <p>Before the scripted build, we gave an agent a railway brief in an engineering rehearsal. Picking up the mail had to change the safe route home. The agent built a 100-point upper route and a risky 350-point shortcut.</p>
+    <p>During playtesting, the loss screen made a crash sound like a missed departure. The Dawn version gives different advice after a collision and a timeout.</p>
+    <h3>What ran offline</h3>
+    <p>We tested both games as native Linux x86-64 players with OpenGL and as standalone HTML files in desktop Chrome with WebGL 2. We checked wins, losses, restart and resume. Touch tests used emulation. Physical phones, Windows and macOS remain unverified.</p>
+    <a class="text-link back" href="#linux">Build the public kit {{out}}</a>
   </article>
 </div>
