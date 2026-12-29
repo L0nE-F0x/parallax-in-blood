@@ -91,6 +91,16 @@ def reference(key):
         for phrase in ('to copy the MCP settings.', 'copies a proposal-only MCP configuration.',
                        'library and <code>PARALLAX_PROPOSALS_ONLY=1</code>.'):
             article = article.replace(phrase, phrase + close)
+    if key == 'browser':
+        # The public scene viewer identifies its renderer in the desktop footer.
+        # Only games install the F3 counter overlay.
+        article = article.replace(
+            'Press F3 in the player to check the active renderer.',
+            'On desktop, the gallery shows the active renderer beside <strong>Scene Viewer</strong> in the footer.')
+        article = article.replace('Open <strong>F3</strong> for counters.',
+                                  'In games such as Keeper, press <strong>F3</strong> for renderer counters.')
+        article = article.replace('Check the actual backend in the overlay,',
+                                  'Check the active renderer in the footer or game overlay,')
     toc = legacy.split('On this page</div>',1)[1].split('<div class="label">More guides',1)[0]
     main = ('<div class="wrap reading"><aside><nav aria-label="On this page">'
             '<a href="/docs/">← First steps</a>'+toc+'</nav>{{guides}}</aside><article id="text">'

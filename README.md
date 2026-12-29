@@ -34,6 +34,8 @@ A spire blocks the steps to the sun. In this scripted walkthrough, a worker prop
 
 After approval, all 19 other objects stay put. Give the stairs one more metre of clearance in Studio and save. The agent can read back **X 4** on the same object.
 
+With the website kit, [export Meridian as an offline 3D gallery](https://parallaxinblood.com/docs/#gallery). Open the HTML file in Chrome and select **Court / East Spire #1** to check your saved position.
+
 [See all four steps](https://parallaxinblood.com/#studio) · [Open Meridian](https://parallaxinblood.com/docs/#meridian)
 
 [Download the website kit (.tar.gz)](https://parallaxinblood.com/Parallax.tar.gz)
@@ -72,6 +74,8 @@ PARALLAX_PROJECTS="$PWD/projects" \
 4. Check `PLAY.txt` for the executable name and controls. For `FirstLight`, run `./bin/firstlight`. Drag to look around, move with **WASD** and press **Esc** to quit.
 
 Keep the player folder together, including the notices. It needs Linux x86-64, SDL3 and OpenGL 4.1+. Before sharing your game, check the list of models and other items in `REVIEW.json`.
+
+The public Circuit, Salvage and Tempest players still show a studio credit when paused or complete. The website kit also shows it in browser galleries and game menus.
 
 ## Try agent review
 
