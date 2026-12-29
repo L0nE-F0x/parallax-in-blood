@@ -112,6 +112,8 @@ Rendering tests require an offscreen-capable OpenGL driver. See the [contributor
 
 Our goal is a general-purpose engine where an agent can take a brief, build a game, play it, fix what it finds and export a tested build. You can open the project in Studio at any point and keep working by hand. The [engineering roadmap](ROADMAP.md) tracks the work behind that goal.
 
+**Private automated trial.** In one run, a fresh agent used MCP to build a rooftop game, spot an invisible shortcut marker in playtest frames and fix it. It replayed the same moves to check the change. Separate tests won on both routes in the offline Linux and Chrome exports. The game is private. [Read how the trial worked](https://parallaxinblood.com/docs/#trial).
+
 **Private Studio preview.** In Prism, Studio and a connected agent share the history of saved scene edits. In one test, a worker proposed X 4. The object moved to X 5 in Studio before review. Parallax flagged the conflict and kept X 5. [Read the test notes](https://parallaxinblood.com/docs/#prism).
 
 **Standalone browser studies.** We also tested [moving cargo, crowds, foot placement and water](https://parallaxinblood.com/docs/#studies) in private browser experiments. These are separate from the Studio tools in this checkout.
