@@ -34,7 +34,9 @@ A spire blocks the steps to the sun. In this scripted walkthrough, a worker prop
 
 After approval, all 19 other objects stay put. Give the stairs one more metre of clearance in Studio and save. The agent can read back **X 4** on the same object.
 
-[See all four steps](https://parallaxinblood.com/#studio) · [Try the edit with the website’s source kit](https://parallaxinblood.com/docs/#meridian)
+[See all four steps](https://parallaxinblood.com/#studio) · [Open Meridian](https://parallaxinblood.com/docs/#meridian)
+
+[Download the website kit (.tar.gz)](https://parallaxinblood.com/Parallax.tar.gz)
 
 ## Build on Linux
 
@@ -46,7 +48,7 @@ Choose the compiler for the version of Parallax you have. Each source tree speci
 | [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit Meridian or [try Keeper offline](https://parallaxinblood.com/docs/#keeper) with Python and Node.js. |
 | Private Studio preview shown above | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Follow the [scripted walkthrough](https://parallaxinblood.com/#studio). |
 
-The website archive includes browser export tools that are absent from this checkout. Use the [website kit](https://parallaxinblood.com/docs/#linux) for the Keeper walkthrough. Both versions can run the scripted review below.
+Use the [website source kit](https://parallaxinblood.com/docs/#linux) for Meridian and Keeper. Both public builds use Blood 0.0.24, but Meridian’s ZIP uses scene format 5 and this checkout reads up to format 4. The website kit also includes the browser export tools. Both builds can run the [scripted Quay review](#try-agent-review).
 
 ### Build this checkout
 
@@ -73,7 +75,9 @@ Keep the player folder together, including the notices. It needs Linux x86-64, S
 
 ## Try agent review
 
-**With your own agent.** Press **F2** then **C** in Studio to copy the proposal-only configuration. Add it to a client that supports the Model Context Protocol (MCP) over standard input and output. Reconnect, then follow the [first proposal](tools/MCP.md#propose-a-cube-from-the-editor). This connection lets an agent inspect a scene and propose edits. Check any separate shell and file permissions in your client. This checkout uses Studio for review. The optional MCP review lead and browser preview tools are in the [website kit](https://parallaxinblood.com/docs/#connect).
+**With your own agent.** Press **F2** then **C** in Studio to copy the proposal-only configuration. Press **Esc** to close **Connect your agents** so **F4** can open review. Add the Parallax entry to a client that supports the Model Context Protocol (MCP) over standard input and output. Reconnect, then follow the [first proposal](tools/MCP.md#propose-a-cube-from-the-editor).
+
+This connection lets an agent inspect a scene and propose edits. Check any separate shell and file permissions in your client. This checkout uses Studio for review. The optional MCP review lead and browser preview tools are in the [website kit](https://parallaxinblood.com/docs/#connect).
 
 **Without a model account.** Review two scripted proposals in Quay. Scenery raises the lookout, and Lighting changes how the village looks in a storm. After building Studio, run these commands from the repository root. On a repeat run, change `crew` on both lines to a fresh name.
 
@@ -115,6 +119,8 @@ Our goal is a general-purpose engine where an agent can take a brief, build a ga
 **Private automated trial.** In one run, a fresh agent used MCP to build a rooftop game, spot an invisible shortcut marker in playtest frames and fix it. It replayed the same moves to check the change. Separate tests won on both routes in the offline Linux and Chrome exports. The game is private. [Read how the trial worked](https://parallaxinblood.com/docs/#trial).
 
 **Private Studio preview.** In Prism, Studio and a connected agent share the history of saved scene edits. In one test, a worker proposed X 4. The object moved to X 5 in Studio before review. Parallax flagged the conflict and kept X 5. [Read the test notes](https://parallaxinblood.com/docs/#prism).
+
+**Private replay test.** We played the same inputs through one streamed level with and without a rule that cleared a fallen rock. Both runs finished. Clearing the road raised the score from 20 to 40. [Trace the score change](https://parallaxinblood.com/docs/#compare).
 
 **Standalone browser studies.** We also tested [moving cargo, crowds, foot placement and water](https://parallaxinblood.com/docs/#studies) in private browser experiments. These are separate from the Studio tools in this checkout.
 

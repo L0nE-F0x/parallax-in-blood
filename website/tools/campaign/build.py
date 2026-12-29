@@ -83,6 +83,14 @@ def reference(key):
     legacy = (KIT/f'reference/{key}/index.html').read_text()
     article = legacy.split('<article id="text">',1)[1].split('</article>',1)[0]
     article = article[article.index('<h1>'):]
+    # The public kit leaves the connection dialog modal after Copy. Keep its
+    # archived guides intact while showing the missing step in the live guides.
+    if key in ('agents', 'editor'):
+        article = article.replace('<strong>Connect agents</strong>', '<strong>Connect your agents</strong>')
+        close = ' Press <strong>Esc</strong> to close <strong>Connect your agents</strong>.'
+        for phrase in ('to copy the MCP settings.', 'copies a proposal-only MCP configuration.',
+                       'library and <code>PARALLAX_PROPOSALS_ONLY=1</code>.'):
+            article = article.replace(phrase, phrase + close)
     toc = legacy.split('On this page</div>',1)[1].split('<div class="label">More guides',1)[0]
     main = ('<div class="wrap reading"><aside><nav aria-label="On this page">'
             '<a href="/docs/">← First steps</a>'+toc+'</nav>{{guides}}</aside><article id="text">'

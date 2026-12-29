@@ -7,6 +7,7 @@
       <a href="#quay">Try a scripted review</a>
       <a href="#test">Play and export</a>
       <a href="#trial">Private agent trial</a>
+      <a href="#compare">Private replay test</a>
       <a href="#prism">Prism · Private preview</a>
       <a href="#dawn">Dawn · Private preview</a>
     </nav>
@@ -26,10 +27,11 @@
       <pre tabindex="0"><code id="commands">{{commands}}</code></pre>
     </div>
     <p>Choose <strong>Enter Parallax</strong> if the welcome screen appears. Press <kbd>N</kbd> to create a project or <kbd>F1</kbd> for a tour. The commands give this kit its own settings and project library.</p>
-    <p>Working from <a href="https://github.com/L0nE-F0x/parallax-in-blood#build-on-linux">GitHub</a>? Both versions support Studio and agent review. Use this website’s archive for the browser tools below.</p>
+    <p>Working from <a href="https://github.com/L0nE-F0x/parallax-in-blood#build-on-linux">GitHub</a>? You can try the <a href="#quay">Quay review</a> in either build. Use this website’s source kit for Meridian and the browser tools.</p>
     <h2 id="meridian">Edit Meridian</h2>
     <p>The <a href="/#studio">scripted walkthrough</a> shows a private Studio preview built with Blood 0.0.26. Its Aperture layout puts the Outliner, Inspector and tool shelf over the scene. The public kit uses Blood {{blood}} and an earlier interface. You can make the same edit there.</p>
-    <p>Meridian is a 20-object scene with three custom GLB models on a construction grid. The ZIP contains the saved scene before the spire moves.</p>
+    <p>Build Studio from the <a href="#linux">website source kit</a> to open Meridian. The ZIP uses scene format 5. The GitHub checkout reads up to format 4. Both builds use the same compiler, Blood {{blood}}.</p>
+    <p>Meridian has 20 objects and three custom GLB models on a construction grid. The ZIP starts with the spire at X&nbsp;0.</p>
     <a class="btn" href="/assets/Meridian.zip" download>{{get}} <span>Download Meridian (.zip)</span></a>
     <ol>
       <li>Use a fresh library with no existing Meridian folder. Extract the ZIP into <code>projects</code>. You should now have <code>projects/Meridian/parallax.json</code>.</li>
@@ -37,12 +39,12 @@
       <li>To move it yourself, press <kbd>Ctrl</kbd> + <kbd>T</kbd>, enter <strong>3</strong> and press <kbd>Enter</kbd>. Use <kbd>Ctrl</kbd> + <kbd>S</kbd> to save. To try the agent route instead, leave the spire at zero and continue below.</li>
     </ol>
     <h2 id="connect">Connect an agent</h2>
-    <p>The kit includes a local Model Context Protocol (MCP) server. Use your own coding agent and model with a client that supports standard input and output.</p>
+    <p>Open <a href="#meridian">Meridian in the website kit</a> with East Spire at X&nbsp;0. Use your own coding agent with a client that supports the Model Context Protocol (MCP) over standard input and output.</p>
     <ol>
-      <li>In Studio, press <kbd>F2</kbd> then <kbd>C</kbd>. Add the copied Parallax entry to your client’s MCP configuration. Restart the connection. The paths point to your local machine. Keep them private.</li>
+      <li>In Studio, press <kbd>F2</kbd> then <kbd>C</kbd> to copy the settings. Press <kbd>Esc</kbd> to close <strong>Connect your agents</strong>. Add the Parallax entry to your client’s MCP configuration and reconnect. Keep the local paths private.</li>
       <li>The copied connection lets the agent read and propose. Check any separate shell and file permissions in the client too.</li>
-      <li>Ask the agent to inspect Meridian and propose moving East Spire to X&nbsp;3. Leave the change pending. Open <kbd>F4</kbd> in Studio. Compare Saved, Proposed and Difference. Check the operation and click Approve if it’s right.</li>
-      <li>Set X to 4 yourself. Save and ask your agent to read back object #1. It should now report <strong>X&nbsp;4, Z&nbsp;3</strong>.</li>
+      <li>Ask the agent to inspect Meridian and propose moving East Spire to X&nbsp;3. Leave the change pending. In Studio, press <kbd>F4</kbd>. Compare <kbd>1</kbd> Saved, <kbd>2</kbd> Proposed and <kbd>3</kbd> Difference. Check the operation and click Approve if it’s right.</li>
+      <li>Approval saves the spire at X&nbsp;3. With East Spire selected, press <kbd>Ctrl</kbd> + <kbd>T</kbd>, enter <strong>4</strong> and press <kbd>Enter</kbd>. Save with <kbd>Ctrl</kbd> + <kbd>S</kbd> and ask the agent to read back object #1. It should report <strong>X&nbsp;4, Z&nbsp;3</strong>.</li>
     </ol>
     <p>See the <a href="/reference/agents/#propose-a-cube-from-the-editor">website kit’s MCP guide</a> for the exact tool calls and the difference between worker, lead and author permissions. The GitHub checkout supports review in Studio. The optional review lead connection and browser preview require the website kit.</p>
     <h3 id="quay">Try a scripted review</h3>
@@ -78,6 +80,13 @@ python3 -IB tools/px.py web projects/Orbit --out Orbit.html</code></pre>
     <p>Looking at playtest frames, the agent noticed that players couldn’t see where to spend a charge. It added visible rings and replayed the same moves. An orange ring now marked the shortcut.</p>
     <p>In a separate automated review, we won both ways offline on Linux x86-64 and in Chrome. We also found a hint that sent us back to the vane one charge short. The game is still private.</p>
     <a class="text-link back" href="#quay">Try a scripted review with the public kit {{arrow}}</a>
+
+    <h2 id="compare">Did the edit change the score?</h2>
+    <p><strong>Private Studio preview.</strong> A fallen rock blocked a road. We added a rule to clear it after one second. Would the player score more points with the same controls?</p>
+    <p>In <strong>Changes → History</strong>, we selected the earlier scene and chose <strong>Compare play</strong>. Studio replayed the same recording in both versions of one streamed level. We checked the result through MCP too.</p>
+    <p>The rock disappeared at tick 120. The scores first differed at tick 282, when the player on the clear road earned 10 points. Both runs reached the finish. The original scored 20 and the revised version scored 40.</p>
+    <p>We then delayed the removal from 1 to 1.1 seconds. History caught the timing change. Both runs still scored 40.</p>
+    <p>This test used a private build on Blood 0.0.26. In the <a href="#keeper">public Keeper example</a>, you can try the same controls before and after moving a star.</p>
 
     <h2 id="prism">Prism · Private preview</h2>
     <p>Prism is a private Linux build on Blood 0.0.26. The <a href="#linux">public kit</a> includes <a href="#quay">proposal review</a>. Shared scene history and the studies below are still in development.</p>
