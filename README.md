@@ -10,6 +10,10 @@
 
 **Parallax is an open-source, AI-first 3D game engine written in [Blood](https://github.com/anomalyco/blood).** You and your coding agent work on the same editable project. Ask your agent to clear a path, review the change in Studio, then play the scene and adjust the spacing by hand.
 
+**[Get Parallax Studio Beta 1 for Linux x86-64](https://parallaxinblood.com/#start)** · [Installation and requirements](https://parallaxinblood.com/docs/#beta) · [Verify the download](https://parallaxinblood.com/docs/#verify-beta)
+
+Copy the setup prompt into your coding agent with your game idea, or install from a terminal. Choose whether the agent can edit games in your folder or only propose changes for review. Studio is optional. The standalone build needs glibc 2.43+, SDL3, OpenGL 4.1+ and Python 3.11+.
+
 [Website](https://parallaxinblood.com/) · [Build on Linux](#build-on-linux) · [Try agent review](#try-agent-review) · [Studio controls](STUDIO.md) · [MCP guide](tools/MCP.md)
 
 <picture>
@@ -18,7 +22,7 @@
   <img src="https://raw.githubusercontent.com/L0nE-F0x/parallax-in-blood/main/website/campaign/assets/studio-ink.webp?v=0c4b4115725a" width="100%" alt="East Spire is selected at X 4 in Meridian. The red steps to the split sun are clear.">
 </picture>
 
-*Both screenshots show Meridian in a private Studio preview with the Aperture layout and K Horizon controls. The public kit and `main` use the earlier interface. The banner is concept art.*
+*Both screenshots show Meridian in a private Studio preview with the Aperture layout and K Horizon controls. The earlier source kit and `main` use a different interface. The banner is concept art.*
 
 ## Clear the steps in Meridian
 
@@ -38,7 +42,7 @@ With the website kit, [export Meridian as an offline 3D gallery](https://paralla
 
 [See all four steps](https://parallaxinblood.com/#studio) · [Open Meridian](https://parallaxinblood.com/docs/#meridian)
 
-[Download the website kit (.tar.gz)](https://parallaxinblood.com/Parallax.tar.gz)
+[Download the earlier website source kit (.tar.gz)](https://parallaxinblood.com/Parallax.tar.gz)
 
 ## Build on Linux
 
@@ -46,11 +50,12 @@ Choose the compiler for the version of Parallax you have. Each source tree speci
 
 | Parallax build | Blood version | What you can try |
 | --- | --- | --- |
+| [Studio Beta 1](https://parallaxinblood.com/docs/#beta) | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Use the prebuilt Studio and project tools without installing Blood. Custom Blood code needs the matching compiler. |
 | This checkout (`main`) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit scenes, review local agent proposals, playtest and export native players. |
 | [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit Meridian or [try Keeper offline](https://parallaxinblood.com/docs/#keeper) with Python and Node.js. |
 | Private Studio preview shown above | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Follow the [scripted walkthrough](https://parallaxinblood.com/#studio). |
 
-Use the [website source kit](https://parallaxinblood.com/docs/#linux) for Meridian and Keeper. Both public builds use Blood 0.0.24, but Meridian’s ZIP uses scene format 5 and this checkout reads up to format 4. The website kit also includes the browser export tools. Both builds can run the [scripted Quay review](#try-agent-review).
+For the Meridian and Keeper walkthroughs, use the [website source kit](https://parallaxinblood.com/docs/#linux). The website kit and this checkout both use Blood 0.0.24. Meridian’s ZIP uses scene format 5, which opens in the website kit and Studio Beta 1. This checkout reads up to format 4. Both older builds can run the [scripted Quay review](#try-agent-review).
 
 ### Build this checkout
 
@@ -75,7 +80,7 @@ PARALLAX_PROJECTS="$PWD/projects" \
 
 Keep the player folder together, including the notices. It needs Linux x86-64, SDL3 and OpenGL 4.1+. Before sharing your game, check the list of models and other items in `REVIEW.json`.
 
-The public Circuit, Salvage and Tempest players still show a studio credit when paused or complete. The website kit also shows it in browser galleries and game menus.
+The Circuit, Salvage and Tempest players built from this checkout still show a studio credit when paused or complete. The website kit also shows it in browser galleries and game menus.
 
 ## Try agent review
 
