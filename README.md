@@ -12,7 +12,7 @@
 
 **[Get Parallax Studio Beta 1 for Linux x86-64](https://parallaxinblood.com/#start)** · [Installation and requirements](https://parallaxinblood.com/docs/#beta) · [Verify the download](https://parallaxinblood.com/docs/#verify-beta)
 
-Copy the setup prompt into your coding agent with your game idea, or install from a terminal. Choose whether the agent can edit games in your folder or only propose changes for review. Studio is optional. The standalone build needs glibc 2.43+, SDL3, OpenGL 4.1+ and Python 3.11+.
+Copy the setup prompt into your coding agent with your game idea, or install from a terminal. Choose whether the agent can edit games in your folder or only propose changes for review. Studio is optional. The standalone build needs an x86-64-v3 CPU with AVX2, glibc 2.43+, SDL3, OpenGL 4.1+ and Python 3.11+.
 
 [Website](https://parallaxinblood.com/) · [Build on Linux](#build-on-linux) · [Try agent review](#try-agent-review) · [Studio controls](STUDIO.md) · [MCP guide](tools/MCP.md)
 
