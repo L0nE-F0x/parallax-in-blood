@@ -71,6 +71,8 @@ class Document(HTMLParser):
 
 
 def check():
+    for version in build.RELEASES:
+        build.release_info(root/'releases'/version/build.PLATFORM, version)
     beta = build.release_info(root/build.RELEASE)
     for page in (root/'index.html', root/'docs/index.html'):
         markup = page.read_text(encoding='utf-8')
