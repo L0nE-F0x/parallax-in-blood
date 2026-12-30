@@ -1,5 +1,6 @@
 """Check the built navigation, fragments, notices, download and tour sources offline."""
 from html.parser import HTMLParser
+import html
 import json
 from pathlib import Path
 import re
@@ -70,6 +71,16 @@ class Document(HTMLParser):
 
 
 def check():
+    beta = build.release_info(root/build.RELEASE)
+    for page in (root/'index.html', root/'docs/index.html'):
+        markup = page.read_text(encoding='utf-8')
+        assert f'href="/{build.RELEASE.as_posix()}/Parallax.tar.gz"' in markup, page
+        assert beta['sha256'] in markup, page
+    for key in ('agent', 'command'):
+        actual = (root/'index.html').read_text(encoding='utf-8').split(f'<code id="direct-{key}">',1)[1].split('</code>',1)[0]
+        staged = (root/build.RELEASE/f'{key}.txt').read_bytes().decode('utf-8')
+        assert html.unescape(actual) + '\n' == staged, f'Check the {key} clipboard text'
+    print('Verified standalone release', beta['version'], beta['platform'], beta['sha256'])
     for page in root.rglob('*.html'):
         route = '/'+page.relative_to(root).as_posix().removesuffix('index.html')
         doc = Document(route)

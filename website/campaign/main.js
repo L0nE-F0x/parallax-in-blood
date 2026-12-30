@@ -189,6 +189,7 @@ if (studio) {
 all('[data-copy]').forEach(button => {
   const source = document.getElementById(button.dataset.copy);
   const label = button.querySelector('span');
+  const action = label.textContent;
   label.setAttribute('aria-live', 'polite');
   button.hidden = false;
   let reset;
@@ -202,7 +203,7 @@ all('[data-copy]').forEach(button => {
       label.textContent = 'Text selected';
     }
     clearTimeout(reset);
-    reset = setTimeout(() => { label.textContent = 'Copy'; }, 2400);
+    reset = setTimeout(() => { label.textContent = action; }, 2400);
   });
 });
 applySkin(root.dataset.skin);

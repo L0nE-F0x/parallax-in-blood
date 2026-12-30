@@ -1,9 +1,11 @@
 <div class="wrap reading">
   <aside>
     <nav aria-label="On this page">
-      <a href="#linux">Build on Linux</a>
+      <a href="#beta">Install Studio Beta 1</a>
+      <a href="#verify-beta">Verify the archive</a>
+      <a href="#linux">Build the source kit</a>
       <a href="#meridian">Edit Meridian</a>
-      <a href="#connect">Connect an agent</a>
+      <a href="#connect">Source kit agent setup</a>
       <a href="#quay">Try a scripted review</a>
       <a href="#test">Play and export</a>
       <a href="#trial">Private agent trial</a>
@@ -15,8 +17,33 @@
   </aside>
   <article>
     <h1>First steps<span>.</span></h1>
-    <p>Build Studio to edit Meridian or <a href="#keeper">try a browser game</a> with just Python and Node.js. You can <a href="#quay">review two agents’ proposals</a> without a model account.</p>
-    <h2 id="linux">Build on Linux</h2>
+    <p>Install the <a href="#beta">Linux beta</a> to make a game with your agent. With the earlier <a href="#linux">source kit</a>, you can edit Meridian or <a href="#keeper">try a browser game</a> with just Python and Node.js.</p>
+    <h2 id="beta">Install Parallax Studio Beta 1</h2>
+    <p>Choose <a href="/#start">Copy setup prompt</a> to continue in your coding agent. Include your game idea if you haven’t shared it yet. For an interactive install, choose <strong>Copy command</strong> instead and run it in a Linux terminal.</p>
+    <p><strong>Check your computer first.</strong> This build needs Linux x86-64, glibc 2.43 or newer, SDL 3, OpenGL 4.1 or newer and Python 3.11 or newer. Run <code>getconf GNU_LIBC_VERSION</code> to check glibc. For the installer you also need curl, sha256sum and OpenSSL with Ed25519 support.</p>
+    <ol>
+      <li>Review the install location before agreeing. Setup checks the signed release and installs under <code>~/.local/share/parallax-in-blood/</code>. It creates the launcher <code>~/.local/bin/parallax</code> and leaves your shell profile unchanged.</li>
+      <li>Choose your games folder. The default is <code>~/ParallaxGames</code>. Start with a fresh library or a backup of an existing game. <strong>Edit games</strong> allows the agent to create and save games throughout the folder. <strong>Propose changes</strong> requires a saved game and leaves approval to you in Studio with <kbd>F4</kbd>.</li>
+      <li>Open your client in that folder and review its trust, file and shell permissions. You can decline. Ask the agent to check its connection before it changes anything.</li>
+    </ol>
+    <p>To return, run <code>~/.local/bin/parallax start</code> or open Studio with <code>~/.local/bin/parallax studio</code>. If you chose a different folder, append <code>--folder "/absolute/path/to/games"</code> to both commands. Use the path shown at install if you changed the launcher location.</p>
+    <p>In Studio, press <kbd>F2</kbd>. Use the arrows to choose a client, <kbd>1</kbd> for edits or <kbd>2</kbd> for proposals. Press <kbd>V</kbd> to preview the prompt and <kbd>C</kbd> to copy it. Copying grants no access. The prompt can identify the last save. Unsaved edits stay in Studio.</p>
+    <details>
+      <summary>Check access or repair setup</summary>
+      <div>
+        <p>Ask the agent to call <code>project_list</code> with <code>{"include_access":true}</code> through its own Parallax connection. Compare the library ID, destination ID and role with setup. Look for <code>persistent</code> and check again after restarting the client. A <code>one-shot</code> result is temporary. For an existing game, check the saved revision with <code>project_inspect</code>.</p>
+        <p>Stop if anything differs. Check the selected client, actual folder and permissions. If a client file needs repair, keep a copy and review the reported changes before retrying setup. To keep proposal access, leave the role unchanged. Moving the games folder changes its destination ID.</p>
+      </div>
+    </details>
+    <p>Built-in games and desktop exports work without a compiler. Browser exports need Node.js 22.7 or newer. Browser previews also need Chrome or Chromium and Playwright. Custom Blood code and SDK builds require a separate <a href="https://github.com/anomalyco/blood/releases/tag/v0.0.26">Blood 0.0.26</a> compiler and development tools. See <code>parallax/tools/PACK.md</code> inside the package.</p>
+    <h3 id="verify-beta">Verify the standalone archive</h3>
+    <p><a class="btn" href="{{release}}/Parallax.tar.gz" download="{{betafile}}">{{get}} <span>Download Beta 1</span></a></p>
+    <p>Version <code>{{version}}</code> for Linux x86-64 · {{betabytes}} bytes. Run <code>sha256sum</code> on the file you downloaded. Continue only if its SHA-256 matches this value.</p>
+    <code class="digest">{{betadigest}}</code>
+    <p>Extract into a new directory and keep the entire <code>Parallax</code> folder together. Open a terminal inside that folder. Run <code>./start studio</code> to open the editor or <code>./start</code> to set up an agent. Both use <code>~/ParallaxGames</code> by default. The top-level README covers the standalone package.</p>
+    <p>Inspect the <a href="{{release}}/install.py">installer</a>, <a href="{{release}}/release.json">release manifest</a> and <a href="{{release}}/release.sig">Ed25519 signature</a>. The <a href="{{release}}/agent.txt">setup prompt</a> and <a href="{{release}}/command.txt">terminal command</a> are also available as plain text.</p>
+    <h2 id="linux">Build the earlier source kit on Linux</h2>
+    <p>The rest of this guide uses the source kit for the Meridian, Quay and Keeper exercises. It has an older Studio interface and different <kbd>F2</kbd> controls. For the standalone app, follow the <a href="#beta">beta instructions</a>.</p>
     <p>Use Linux x86-64 with GNU Make, Clang, Python 3.11 or newer, SDL3 and OpenGL 4.1 or newer. Install the development headers too. For web exports add Node.js 22.7 or newer.</p>
     <p>This archive specifies <a href="https://github.com/anomalyco/blood/releases/tag/v{{blood}}">Blood {{blood}}</a> in <code>workspace.blood</code>. Use that version even if a newer compiler is available. Keep the distribution together and add its executable folder to your <code>PATH</code>. Use a new directory outside any Git checkout. The compiler needs a writable cache outside Git.</p>
     <p><a class="btn primary" href="/Parallax.tar.gz" download>{{get}} <span>Download source</span></a></p>
@@ -38,7 +65,7 @@
       <li>In the Hub, choose <strong>Open</strong> and select that file. Find <strong>East Spire</strong> in the Court group. Press <kbd>B</kbd> to frame it.</li>
       <li>To move it yourself, press <kbd>Ctrl</kbd> + <kbd>T</kbd>, enter <strong>3</strong> and press <kbd>Enter</kbd>. Use <kbd>Ctrl</kbd> + <kbd>S</kbd> to save. To try the agent route instead, leave the spire at zero and continue below.</li>
     </ol>
-    <h2 id="connect">Connect an agent</h2>
+    <h2 id="connect">Connect an agent to the source kit</h2>
     <p>Open <a href="#meridian">Meridian in the website kit</a> with East Spire at X&nbsp;0. Use your own coding agent with a client that supports the Model Context Protocol (MCP) over standard input and output.</p>
     <ol>
       <li>In Studio, press <kbd>F2</kbd> then <kbd>C</kbd> to copy the settings. Press <kbd>Esc</kbd> to close <strong>Connect your agents</strong>. Add the Parallax entry to your client’s MCP configuration and reconnect. Keep the local paths private.</li>

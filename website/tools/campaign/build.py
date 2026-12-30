@@ -60,6 +60,24 @@ def release_info(folder):
 
 
 @cache
+def release_values():
+    folder = SRC/RELEASE
+    info = release_info(folder)
+    agent, command = ((folder/name).read_bytes().decode('utf-8').removesuffix('\n')
+                      for name in ('agent.txt', 'command.txt'))
+    if (any(c in agent + command for c in '\r\n\0') or
+            f'{ORIGIN}/{RELEASE.as_posix()}/install.py' not in command or
+            RELEASE_HASHES['install.py'] not in command or '--yes' in command or
+            command + ' --yes --install-only' not in agent):
+        raise ValueError('Check the installation instructions and consent flags')
+    return dict(release='/'+RELEASE.as_posix(), version=VERSION,
+                betafile=f'Parallax-Studio-{VERSION}-{PLATFORM}.tar.gz',
+                betadigest=info['sha256'], betabytes=f"{info['bytes']:,}",
+                betasize=f"{info['bytes']/1_000_000:.1f} MB",
+                directagent=html.escape(agent), directcommand=html.escape(command))
+
+
+@cache
 def kit_toolchain(archive):
     """Use the compiler specified by the archive visitors actually download."""
     with tarfile.open(archive, 'r:gz') as kit:
@@ -99,9 +117,9 @@ def build_page(url, key, content):
     links = ''.join(f'<a href="/reference/{key}/"'
                     + (' aria-current="page"' if url == f'/reference/{key}/' else '')
                     + f'>{label}</a>' for key,label in DOCS.items())
-    guides = '<nav aria-label="Reference"><strong>Public kit reference</strong>'+links+'</nav>'
+    guides = '<nav aria-label="Reference"><strong>Source kit reference</strong>'+links+'</nav>'
     logo = (ROOT/'brand/vectors/lockup-ink.svg').read_text().replace('#f5f5f3','currentColor')
-    values = dict(ICONS, metadata=metadata(url, key),
+    values = dict(ICONS, **release_values(), metadata=metadata(url, key),
                   guides=guides, logo=logo, digest=DIGEST, blood=kit_toolchain(KIT/'Parallax.tar.gz'),
                   commands=html.escape((SRC/'commands.txt').read_text().strip()),
                   proposal=html.escape((SRC/'proposal.json').read_text().strip()))
@@ -146,16 +164,13 @@ def reference(key):
 def build():
     if hashlib.sha256((KIT/'Parallax.tar.gz').read_bytes()).hexdigest()!=DIGEST:
         raise ValueError('The public kit changed. Check the commands, tour and docs against it first.')
+    release_values()
     if OUT.is_symlink() or (OUT.exists() and not (OUT/'.campaign').exists()):
         raise ValueError('Reserved output directory is occupied')
     if OUT.exists():
         shutil.rmtree(OUT)
     OUT.mkdir()
     (OUT/'.campaign').touch()
-    release_info(SRC/RELEASE)
-    (OUT/RELEASE).mkdir(parents=True)
-    for name in RELEASE_FILES:
-        shutil.copyfile(SRC/RELEASE/name, OUT/RELEASE/name)
     shutil.copytree(SRC/'assets', OUT/'assets')
     shutil.copytree(ROOT/'brand/fonts', OUT/'fonts')
     write('/main.css',(ROOT/'brand/tokens.css').read_text()+(SRC/'main.css').read_text())
@@ -163,6 +178,9 @@ def build():
         shutil.copyfile(SRC/name,OUT/name)
     shutil.copyfile(ROOT/'brand/vectors/mark.svg',OUT/'mark.svg')
     shutil.copyfile(KIT/'Parallax.tar.gz',OUT/'Parallax.tar.gz')
+    (OUT/RELEASE).mkdir(parents=True)
+    for name in RELEASE_FILES:
+        shutil.copyfile(SRC/RELEASE/name, OUT/RELEASE/name)
     (OUT/'reference').mkdir()
     (OUT/'media').mkdir()
     for name in ('MIT.txt','notices.txt'):
