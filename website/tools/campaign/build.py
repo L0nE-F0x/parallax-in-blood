@@ -16,12 +16,47 @@ DIGEST = '5aa24493043db82f7a367ce616e76934e59e326fff98f73981a6608fe5a7f12e'
 DOCS = {'editor':'Studio controls', 'agents':'Agent tools', 'browser':'Browser exports',
         'characters':'Character animation', 'levels':'Level loading'}
 ORIGIN = 'https://parallaxinblood.com'
+VERSION = '0.1.0-beta.1'
+PLATFORM = 'linux-x86_64'
+RELEASE = Path('releases')/VERSION/PLATFORM
+# Pin the reviewed installer, its messages and the externally signed manifest
+# together. The manifest carries the standalone archive's size and SHA-256.
+RELEASE_HASHES = {
+    'release.json': '1958ee938d91cd6f34f7ed0e9906526ddc3b50913513b8308ad340b896dde07d',
+    'release.sig': '1a2e4f2071176f806d3d862385fc8e24757fd84599e9c85d654b58ee1e54d3d2',
+    'install.py': '28c05a8f04636043c71e8536816396ccd1f939dc08bc0d314cc0e7de1a9396e4',
+    'agent.txt': 'a329f0eb1a982daea9206cd6b98b1d6d84bc7786268a1cba91289b2e37976e8c',
+    'command.txt': '609ca883c7d782ac9707e65ac38423755c5a129c2cd0c9c4de197dee4819c2a8',
+}
+RELEASE_FILES = (*RELEASE_HASHES, 'Parallax.tar.gz')
 CARDS = json.loads((SRC/'cards.json').read_text())
 METADATA = (SRC/'metadata.html').read_text().rstrip()
 LAYOUT = (SRC/'layout.html').read_text()
 ICONS = {name: f'<svg class="icon" aria-hidden="true"><use href="#{name}"/></svg>'
          for name in re.findall(r'<symbol id="([a-z]+)"', LAYOUT)}
 PAGES = []
+
+
+def release_info(folder):
+    """Validate the six files before including executable instructions in HTML."""
+    if folder.is_symlink() or {p.name for p in folder.iterdir()} != set(RELEASE_FILES):
+        raise ValueError(f'Unexpected release inventory in {folder}')
+    for name in RELEASE_FILES:
+        path = folder/name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'Expected a regular file for {name}')
+    for name, digest in RELEASE_HASHES.items():
+        with (folder/name).open('rb') as f:
+            if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                raise ValueError(f'Check the release pin for {name}')
+    info = json.loads((folder/'release.json').read_bytes())
+    archive = folder/'Parallax.tar.gz'
+    with archive.open('rb') as f:
+        digest = hashlib.file_digest(f, 'sha256').hexdigest()
+    if info != dict(schema=1, version=VERSION, platform=PLATFORM, archive=archive.name,
+                    bytes=archive.stat().st_size, sha256=digest):
+        raise ValueError('The standalone archive and its signed manifest disagree')
+    return info
 
 
 @cache
@@ -117,6 +152,10 @@ def build():
         shutil.rmtree(OUT)
     OUT.mkdir()
     (OUT/'.campaign').touch()
+    release_info(SRC/RELEASE)
+    (OUT/RELEASE).mkdir(parents=True)
+    for name in RELEASE_FILES:
+        shutil.copyfile(SRC/RELEASE/name, OUT/RELEASE/name)
     shutil.copytree(SRC/'assets', OUT/'assets')
     shutil.copytree(ROOT/'brand/fonts', OUT/'fonts')
     write('/main.css',(ROOT/'brand/tokens.css').read_text()+(SRC/'main.css').read_text())
