@@ -16,7 +16,7 @@ DIGEST = '5aa24493043db82f7a367ce616e76934e59e326fff98f73981a6608fe5a7f12e'
 DOCS = {'editor':'Studio controls', 'agents':'Agent tools', 'browser':'Browser exports',
         'characters':'Character animation', 'levels':'Level loading'}
 ORIGIN = 'https://parallaxinblood.com'
-VERSION = '0.1.0-beta.1'
+VERSION = '0.1.0-beta.2'
 PLATFORM = 'linux-x86_64'
 RELEASE = Path('releases')/VERSION/PLATFORM
 # Pin the reviewed installer, its messages and the externally signed manifest

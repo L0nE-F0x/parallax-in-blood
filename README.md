@@ -10,7 +10,7 @@
 
 **Parallax is an open-source, AI-first 3D game engine written in [Blood](https://github.com/anomalyco/blood).** You and your coding agent work on the same editable project. Ask your agent to clear a path, review the change in Studio, then play the scene and adjust the spacing by hand.
 
-**[Get Parallax Studio Beta 1 for Linux x86-64](https://parallaxinblood.com/#start)** · [Installation and requirements](https://parallaxinblood.com/docs/#beta) · [Verify the download](https://parallaxinblood.com/docs/#verify-beta)
+**[Get Parallax Studio Beta 2 for Linux x86-64](https://parallaxinblood.com/#start)** · [What’s new](https://parallaxinblood.com/docs/#new-beta) · [Come from Beta 1](https://parallaxinblood.com/docs/#from-beta-1) · [Installation and requirements](https://parallaxinblood.com/docs/#beta) · [Verify the download](https://parallaxinblood.com/docs/#verify-beta)
 
 Copy the setup prompt into your coding agent with your game idea, or install from a terminal. Choose whether the agent can edit games in your folder or only propose changes for review. Studio is optional. The standalone build needs an x86-64-v3 CPU with AVX2, glibc 2.43+, SDL3, OpenGL 4.1+ and Python 3.11+.
 
@@ -50,12 +50,13 @@ Choose the compiler for the version of Parallax you have. Each source tree speci
 
 | Parallax build | Blood version | What you can try |
 | --- | --- | --- |
-| [Studio Beta 1](https://parallaxinblood.com/docs/#beta) | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Use the prebuilt Studio and project tools without installing Blood. Custom Blood code needs the matching compiler. |
+| [Studio Beta 2](https://parallaxinblood.com/docs/#beta) | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Use the prebuilt Studio and project tools without installing Blood. Custom Blood code needs the matching compiler. |
+| [Beta 2 source](https://github.com/L0nE-F0x/parallax-in-blood/tree/engine-source) (`engine-source`) | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Read or build the exact source of Studio Beta 2. |
 | This checkout (`main`) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit scenes, review local agent proposals, playtest and export native players. |
 | [Website source kit](https://parallaxinblood.com/docs/#linux) | [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) | Edit Meridian or [try Keeper offline](https://parallaxinblood.com/docs/#keeper) with Python and Node.js. |
 | Private Studio preview shown above | [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) | Follow the [scripted walkthrough](https://parallaxinblood.com/#studio). |
 
-For the Meridian and Keeper walkthroughs, use the [website source kit](https://parallaxinblood.com/docs/#linux). The website kit and this checkout both use Blood 0.0.24. Meridian’s ZIP uses scene format 5, which opens in the website kit and Studio Beta 1. This checkout reads up to format 4. Both older builds can run the [scripted Quay review](#try-agent-review).
+For the Meridian and Keeper walkthroughs, use the [website source kit](https://parallaxinblood.com/docs/#linux). The website kit and this checkout both use Blood 0.0.24. Meridian’s ZIP uses scene format 5, which opens in the website kit and Studio Beta 2. This checkout reads up to format 4. Both older builds can run the [scripted Quay review](#try-agent-review).
 
 ### Build this checkout
 
