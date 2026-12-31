@@ -1,0 +1,71 @@
+namespace play
+
+// Sun, haze and tone as an author wants them, for one level. Applied to the
+// rows of looks() and weather_at(), so both players, Studio and the shadows
+// follow. Only drawn: no part of a state, a save or a digest.
+pub const AIR_USUAL:[i32;8] = [0,0,0,100,100,100,100,100]
+
+priv fn atmosphere_fields() -> Vec<Field> {
+    // Short notes: every agent reads them in the list of tools.
+    [whole("sun_turn",-180,180,0,"degrees","Clockwise from where the light puts it"),
+     whole("sun_height",0,85,0,"degrees","Above the horizon. 0 is as the light has it"),
+     whole("warmth",-100,100,0,"","Sunlight: gold, or blue below 0"),
+     whole("exposure",25,400,100,"",""),
+     whole("haze",0,400,100,"","Of fog"),
+     whole("shafts",0,300,100,"","Sunbeams in the haze"),
+     whole("bloom",0,300,100,"",""),
+     whole("saturation",0,200,100,"","")]
+}
+
+/// The row of a game, or the usual numbers.
+pub fn air_of(systems:Vec<Table>) -> [i32;8] {
+    let out=AIR_USUAL
+    for t in systems {
+        if t.kind!=ATMOSPHERE || t.rows.len()!=1 || t.rows[0].len()!=8 { continue }
+        for i in 0u64..8 { out[i]=t.rows[0][i] }
+    }
+    out
+}
+
+/// The same from the payload that a browser holds.
+pub fn atmosphere_of(payload:[u8]) -> [i32;8] {
+    let (doc,_)=unpack(payload) ?? return AIR_USUAL
+    air_of(doc.systems)
+}
+
+/// The light of a level with its atmosphere. The usual one changes nothing.
+pub fn aired(rows:[f32;60],a:[i32;8]) -> [f32;60] {
+    if a==AIR_USUAL { return rows }
+    let out=rows
+    let x=rows[4].to_f64()
+    let y=rows[5].to_f64()
+    let z=rows[6].to_f64()
+    if a[0]!=0 {
+        let (s,c)=sin_cos(a[0].to_f64()/360.0)
+        let across=x*c+z*s
+        z=z*c-x*s
+        x=across
+    }
+    if a[1]!=0 {
+        let flat=(x*x+z*z).sqrt()
+        if flat<0.001 { x=0.0; z=1.0; flat=1.0 }
+        // Lower than this a shadow has no end.
+        let (s,c)=sin_cos(larger(4.0,a[1].to_f64())/360.0)
+        x=x/flat*c
+        y=s
+        z=z/flat*c
+    }
+    out[4]=x.to_f32()
+    out[5]=y.to_f32()
+    out[6]=z.to_f32()
+    let k=a[2].to_f64()/100.0
+    let to=if k>0.0 { [1.16f64,0.92,0.46] } else { [0.72f64,0.96,1.4] }
+    for i in 0u64..3 { out[8+i]=(rows[8+i].to_f64()*toward(1.0,to[i],k.abs())).to_f32() }
+    out[11]=(rows[11].to_f64()*a[3].to_f64()/100.0).to_f32()
+    out[19]=(rows[19].to_f64()*a[4].to_f64()/100.0).to_f32()
+    out[58]=(rows[58].to_f64()*a[5].to_f64()/100.0).to_f32()
+    out[47]=(rows[47].to_f64()*a[6].to_f64()/100.0).to_f32()
+    // 0 would mean the classic look.
+    out[57]=(rows[57].to_f64()*larger(0.1,a[7].to_f64())/100.0).to_f32()
+    out
+}

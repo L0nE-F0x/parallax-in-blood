@@ -1,0 +1,186 @@
+namespace parallax
+
+// Optional systems in Studio. Everything here comes from the table in
+// play/systems.blood, so a new system can be edited without a line of its own:
+// one with a single row and lists are in the Game tab, and what belongs to a
+// placement is in its Behavior tab.
+priv const OF_SYSTEM:i32 = 4
+priv const S_SYSTEMS:i32 = 10
+
+/// `row` is a placement for a system that has one row for each, else a place in its list.
+priv fn system_field(kind:i32,column:u64,row:i32) -> Field { Field { group:OF_SYSTEM,index:kind*64+column.to_i32(),row } }
+
+priv fn system_of(f:Field) -> play.System { play.system(f.index/64) ?? play.System {} }
+priv fn system_column(f:Field) -> play.Field {
+    let s=system_of(f)
+    let k=(f.index%64).to_u64()
+    if k<s.fields.len() { s.fields[k].clone() } else { play.Field {} }
+}
+
+/// Where this row is: the table of the system and the row in it.
+priv fn system_row(g:Gameplay,kind:i32,row:i32) -> Option<(u64,u64)> {
+    for t in 0u64..g.systems.len() {
+        if g.systems[t].kind!=kind { continue }
+        if (play.system(kind) ?? return .None).key!="id" {
+            return if row>=0 && row.to_u64()<g.systems[t].rows.len() { .Some((t,row.to_u64())) } else { .None }
+        }
+        for r in 0u64..g.systems[t].rows.len() { if g.systems[t].rows[r][0]==row { return .Some((t,r)) } }
+    }
+    .None
+}
+
+priv fn system_rows(g:Gameplay,kind:i32) -> u64 {
+    for t in g.systems { if t.kind==kind { return t.rows.len() } }
+    0
+}
+
+priv fn system_value(g:Gameplay,f:Field) -> i32 {
+    let (t,r)=system_row(g,f.index/64,f.row) ?? return system_column(f).usual
+    g.systems[t].rows[r][(f.index%64).to_u64()]
+}
+
+priv fn game_system(mut j:Journey,f:Field,value:i32) -> bool {
+    let c=system_column(f)
+    if !game_editable(j) || c.name.is_empty() || value<c.low || value>c.high { return false }
+    if system_of(f).key=="id" && f.index%64==0 { return false }
+    if c.kind=="id" && value!=0 && !placement_exists(j.editor.scene,value) { return false }
+    let g=j.editor.scene.game.clone()
+    let kind=f.index/64
+    // The first change of the light makes its row, and the usual light needs none.
+    if kind==play.ATMOSPHERE && system_rows(g,kind)==0 {
+        if value==c.usual { return true }
+        let row:Vec<i32> = []
+        for v in play.AIR_USUAL { row.push(v) }
+        system_put(mut g,kind,move row)
+    }
+    let (t,r)=system_row(g,kind,f.row) ?? return false
+    g.systems[t].rows[r][(f.index%64).to_u64()]=value
+    if kind==play.ATMOSPHERE && play.air_of(g.systems)==play.AIR_USUAL { system_take(mut g,t,r) }
+    commit_game(mut j,move g)
+}
+
+/// A new row with the usual values. A placement has one row at most.
+priv fn game_system_add(mut j:Journey,kind:i32,id:i32) -> bool {
+    let s=play.system(kind) ?? return false
+    if !game_editable(j) || (s.key=="id" && (!placement_exists(j.editor.scene,id) || system_row(j.editor.scene.game,kind,id).is_some())) { return false }
+    let row:Vec<i32> = []
+    for f in s.fields { row.push(std.num.clamp(f.usual,f.low,f.high)) }
+    if s.key=="id" { row[0]=id }
+    let g=j.editor.scene.game.clone()
+    // A picture on the ground is mostly the newest model, for the first layer without one.
+    if kind==play.SOILS {
+        for t in g.systems { if t.kind==kind { for r in t.rows { if r[0]==row[0] && row[0]<s.fields[0].high { row[0]+=1 } } } }
+        row[1]=std.num.clamp(j.editor.slots-1,0i32,s.fields[1].high)
+    }
+    // The first number that no other effect has.
+    if kind==play.EFFECTS { while row[0]<s.fields[0].high && play.effect_row(g.systems,row[0]).is_some() { row[0]+=1 } }
+    system_put(mut g,kind,move row)
+    if system_rows(g,kind)>s.most { return false }
+    commit_game(mut j,move g)
+}
+
+/// Tables stay in the order of their numbers, and rows of placements in the order of their IDs.
+priv fn system_put(mut g:Gameplay,kind:i32,move row:Vec<i32>) {
+    let at=0u64
+    while at<g.systems.len() && g.systems[at].kind<kind { at+=1 }
+    if at==g.systems.len() || g.systems[at].kind!=kind { g.systems.insert(at,play.Table { kind }) ?? return }
+    let place=g.systems[at].rows.len()
+    if (play.system(kind) ?? return).key=="id" { while place>0 && g.systems[at].rows[place-1][0]>row[0] { place-=1 } }
+    g.systems[at].rows.insert(place,move row) ?? return
+}
+
+priv fn system_take(mut g:Gameplay,t:u64,r:u64) {
+    let _=g.systems[t].rows.remove(r) ?? return
+    if g.systems[t].rows.is_empty() { let _=g.systems.remove(t) ?? return }
+}
+
+priv fn game_system_drop(mut j:Journey,kind:i32,row:i32) -> bool {
+    if !game_editable(j) { return false }
+    let g=j.editor.scene.game.clone()
+    let (t,r)=system_row(g,kind,row) ?? return false
+    system_take(mut g,t,r)
+    commit_game(mut j,move g)
+}
+
+// ---- Rows ------------------------------------------------------------------
+
+priv fn system_fields(mut t:Sheet,j:Journey,kind:i32,row:i32) {
+    let s=play.system(kind) ?? return
+    for k in (if s.key=="id" { 1u64 } else { 0u64 })..s.fields.len() {
+        let f=system_field(kind,k,row)
+        if s.fields[k].kind=="bits" {
+            for bit in 0u64..s.fields[k].names.len() {
+                let flag=(1u32<<bit.to_u32()).to_i32()
+                let code=act(mut t,.Bit,f,flag)
+                toggle(mut t,title_case(s.fields[k].names[bit]),play.has(field_value(j,f),flag),code)
+            }
+        } else { field_row(mut t,j,f,title_case(s.fields[k].name)) }
+        if !s.fields[k].note.is_empty() { hint(mut t,"${s.fields[k].note}.") }
+    }
+}
+
+/// Sun, haze and tone, first on the page World. The scene keeps them as its row
+/// of the system atmosphere, which is what an agent writes too.
+priv fn light_page(mut t:Sheet,j:Journey) {
+    head(mut t,"Light")
+    for k in 0u64..play.AIR_USUAL.len() {
+        let f=system_field(play.ATMOSPHERE,k,0)
+        field_row(mut t,j,f,LIGHT_WORDS[k])
+        if k==1 { hint(mut t,"Usual leaves the sun where Darkness and the time of day put it.") }
+    }
+    if system_rows(j.editor.scene.game,play.ATMOSPHERE)>0 {
+        let usual=act(mut t,.System,Field { index:play.ATMOSPHERE },0)
+        press(mut t,"Reset light",false,usual)
+    }
+}
+priv const LIGHT_WORDS:[str;8] = ["Sun turned by","Sun height","Warmth","Exposure","Haze strength","Sunbeams","Bloom","Saturation"]
+
+/// The Systems page of the Game tab.
+priv fn system_page(mut t:Sheet,j:Journey) {
+    let g=j.editor.scene.game
+    for kind in 1i32..=play.SYSTEM_COUNT {
+        let s=play.system(kind) ?? continue
+        if s.key=="id" || kind==play.ATMOSPHERE { continue } // the light is on the page World
+        head(mut t,s.name)
+        hint(mut t,"${s.note}.")
+        let n=system_rows(g,kind)
+        if s.key.is_empty() {
+            let code=act(mut t,.System,Field { index:kind },if n==0 { 1i32 } else { 0i32 })
+            toggle(mut t,"Use ${s.name}",n>0,code)
+            if n>0 { system_fields(mut t,j,kind,0) }
+            continue
+        }
+        for r in 0i32..n.to_i32() {
+            let open=t.group==kind*1000+r
+            let card=act(mut t,.System,Field { index:kind,row:r },2)
+            put_row(mut t,[ROW_CARD,card,0,0,if open { 1i32 } else { 0i32 },-1],"${title_case(s.name)} ${r+1}","")
+            if !open { continue }
+            system_fields(mut t,j,kind,r)
+            let drop=act(mut t,.System,Field { index:kind,row:r },0)
+            press(mut t,"Remove ${s.name} ${r+1}",false,drop)
+        }
+        if n<s.most { let more=act(mut t,.System,Field { index:kind },1); press(mut t,"Add ${s.name}",false,more) }
+    }
+}
+
+/// What systems know about one placement, in its Behavior tab.
+priv fn system_parts(mut t:Sheet,j:Journey,id:i32) {
+    for kind in 1i32..=play.SYSTEM_COUNT {
+        let s=play.system(kind) ?? continue
+        if s.key!="id" { continue }
+        let on=system_row(j.editor.scene.game,kind,id).is_some()
+        head(mut t,s.name)
+        let code=act(mut t,.System,Field { index:kind,row:id },if on { 0i32 } else { 1i32 })
+        toggle(mut t,"Use ${s.name}",on,code)
+        if on { system_fields(mut t,j,kind,id) } else { hint(mut t,"${s.note}.") }
+    }
+}
+
+priv fn system_do(mut t:Sheet,mut j:Journey,f:Field,step:i32) -> str {
+    if step==2 { t.group=if t.group==f.index*1000+f.row { 0i32 } else { f.index*1000+f.row }; t.open=0; return "" }
+    t.open=0
+    if step==0 { t.group=0; return if game_system_drop(mut j,f.index,f.row) { "" } else { "Could not remove it." } }
+    if !game_system_add(mut j,f.index,f.row) { return "The scene has no room for another one." }
+    if (play.system(f.index) ?? return "").key=="index" { t.group=f.index*1000+system_rows(j.editor.scene.game,f.index).to_i32()-1 }
+    ""
+}

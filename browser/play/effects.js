@@ -26,6 +26,7 @@ export class Effects{
   #copy(to,from){
     for(const k of ['x','y','z','vx','vy','vz','age','life','from','to','r','g','b','a','pull','drag','turn','spin','shape','mode','light'])this[k][to]=this[k][from];
   }
+  low(){return 0;} // height of the land, see Game.low
   advance(dt){
     this.shake=Math.max(0,this.shake-dt*2.6);
     for(let i=0;i<this.count;){
@@ -34,7 +35,7 @@ export class Effects{
       const k=Math.exp(-this.drag[i]*dt);
       this.vx[i]*=k;this.vz[i]*=k;this.vy[i]=this.vy[i]*k-this.pull[i]*dt;
       this.x[i]+=this.vx[i]*dt;this.y[i]+=this.vy[i]*dt;this.z[i]+=this.vz[i]*dt;this.turn[i]+=this.spin[i]*dt;
-      if(this.y[i]<.03&&this.pull[i]>0&&this.mode[i]===0){this.y[i]=.03;this.vy[i]*=-.35;this.vx[i]*=.6;this.vz[i]*=.6;}
+      if(this.pull[i]>0&&this.mode[i]===0&&this.y[i]<.03+this.low(this.x[i],this.z[i])){this.y[i]=.03+this.low(this.x[i],this.z[i]);this.vy[i]*=-.35;this.vx[i]*=.6;this.vz[i]*=.6;}
       i++;
     }
   }

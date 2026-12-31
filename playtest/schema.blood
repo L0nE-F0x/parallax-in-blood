@@ -34,10 +34,25 @@ priv fn schema_json() -> str {
     out.push(",\"rules\":${fields(play.RULE_NAMES,play.RULE_LOW,play.RULE_HIGH,play.RULE_DEFAULT,play.RULE_KINDS,play.RULE_UNITS,0)}")
     out.push(",\"lamps\":${fields(play.LAMP_NAMES,play.LAMP_LOW,play.LAMP_HIGH,play.LAMP_DEFAULT,play.LAMP_KINDS,play.LAMP_UNITS,1)}")
     out.push(",\"roles\":${list(play.ROLES)},\"motions\":${list(play.MOTIONS)}")
-    out.push(",\"styles\":${list(STYLES)},\"events\":${list(play.EVENTS)},\"actions\":${list(play.ACTIONS)},\"burst_presets\":${list(play.BURST_PRESETS)},\"text_limits\":[")
+    out.push(",\"styles\":${list(STYLES)},\"events\":${list(play.EVENTS)},\"actions\":${list(play.ACTIONS)},\"burst_presets\":${list(play.burst_names())},\"text_limits\":[")
     for i in 0u64..play.MAX_TEXTS {
         if i>0 { out.push(",") }
         out.push("${play.text_limit(i)}")
+    }
+    out.push("],\"menu_words\":${list(play.MENU_NAMES)},\"text_set_size\":${play.TEXT_SET},\"systems\":[")
+    for kind in 1i32..=play.SYSTEM_COUNT {
+        let .Some(s)=play.system(kind) else { continue }
+        if kind>1 { out.push(",") }
+        out.push("{\"name\":${quote(s.name)},\"key\":${quote(s.key)},\"most\":${s.most},${if s.first<s.fields.len() { "\"first\":${s.first}," } else { "" }}\"note\":${quote(s.note)},\"fields\":[")
+        for i in 0u64..s.fields.len() {
+            let f=s.fields[i]
+            if i>0 { out.push(",") }
+            out.push("{\"name\":${quote(f.name)},\"low\":${f.low},\"high\":${f.high},\"default\":${if f.usual<f.low { "null" } else { "${f.usual}" }},\"kind\":${quote(f.kind)}")
+            if !f.names.is_empty() { out.push(",\"names\":${list(f.names)}") }
+            if !f.unit.is_empty() { out.push(",\"unit\":${quote(f.unit)}") }
+            out.push(",\"note\":${quote(f.note)}}")
+        }
+        out.push("]}")
     }
     out.push("]}\n")
     out

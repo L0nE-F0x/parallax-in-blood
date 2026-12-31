@@ -22,8 +22,10 @@ priv fn finish_note(mut m:ReplayMix,move row:str,result:str) {
 
 // Watch the previous active tickets. The existing mixer decides which
 // playing clip actually fades when a new one claims its place.
-priv fn launched(mut m:ReplayMix,mut row:str,code:i32,id:i32,pan:f32,near:f32,streak:i32) -> str {
+priv fn launched(mut m:ReplayMix,tick:u32,mut row:str,code:i32,id:i32,pan:f32,at:Option<Spot>,streak:i32) -> str {
     let active=m.sound.active
+    let near=1.0f32
+    if at is .Some(p) { if clip_file(m.clips,id) is .Some(i) { near=clip_near(p.metres,m.clips.files[i].near,m.clips.files[i].far) } }
     let tickets:[u32;16] = [0;16]
     let n=0u64
     if id>0 && !row.is_empty() {
@@ -31,11 +33,12 @@ priv fn launched(mut m:ReplayMix,mut row:str,code:i32,id:i32,pan:f32,near:f32,st
             if shot.to>0.0 && n<SHOTS { tickets[n]=shot.ticket; n+=1 }
         }
     }
-    let played=if code>0 { clip_cue(mut m.clips,code,pan,streak) } else { clip_start(mut m.clips,id,pan,near,1.0) }
+    let played=if code>0 { clip_cue(mut m.clips,code,pan,streak) } else if at is .Some(p) { clip_start_at(mut m.clips,id,p,tick) } else { clip_start(mut m.clips,id,pan,1.0,1.0) }
     if !played && code>0 { play_cue(mut m.sound,code,pan,streak) }
     if row.is_empty() { return "" }
     row.push(",\"pan\":$pan")
     if code==0 { row.push(",\"gain_by_distance\":$near") }
+    if at is .Some(p) { if p.dull>0.0 { row.push(",\"behind_walls\":${p.dull}") } }
     if !played {
         if id>0 { m.missing+=1 }
         if code==0 { return "unavailable" }
@@ -80,7 +83,7 @@ priv fn mix_cue(mut m:ReplayMix,h:PlayHost,code:i32,object:u32,pan:f32) {
     let sound=m.clips.cues[code.to_u64()]
     let note=request_note(mut m,h.state.tick,audio_cue(code),if code==17 { 0u32 } else { object },sound)
     if code==17 && !note.is_empty() { note.push(",\"text\":$object") }
-    let result=launched(mut m,mut note,code,sound,pan,1.0,h.state.streak.to_i32())
+    let result=launched(mut m,h.state.tick,mut note,code,sound,pan,.None,h.state.streak.to_i32())
     finish_note(mut m,move note,result)
 }
 
@@ -115,16 +118,9 @@ priv fn audio_loops(mut m:ReplayMix,h:PlayHost) {
         }
         m.loops=now
     }
-    for k in 0u64..play.MOST_LOOPS {
-        let slot=now[2+2*k]
-        if slot<=0 { continue }
-        let p=h.state.objects[slot.to_u64()-1]
-        let (pan,near)=from_here(h,p.x,p.y+surface.GRID_Y,p.z)
-        clips_place(mut m.clips,slot,pan,near)
-    }
 }
 
-priv fn audio_events(mut m:ReplayMix,h:PlayHost) {
+priv fn audio_events(mut m:ReplayMix,mut h:PlayHost) {
     let tick=h.state.tick
     let count=h.state.event_count.to_u64()
     if tick.to_u64()>=m.first && count==play.MAX_EVENTS { m.full_ticks+=1 }
@@ -138,12 +134,13 @@ priv fn audio_events(mut m:ReplayMix,h:PlayHost) {
                 finish_note(mut m,move note,"stop")
             } else if e.code==play.E_SOUND || e.code==play.E_SOUND_AT {
                 let at=e.code==play.E_SOUND_AT
-                let (pan,near)=if at { from_here(h,e.x,e.y+surface.GRID_Y,e.z) } else { (0.0f32,1.0f32) }
+                let spot:Option<Spot> = if at { .Some(spot_here(h,e.x,e.y+surface.GRID_Y,e.z)) } else { .None }
+                let pan=if spot is .Some(p) { p.pan } else { 0.0f32 }
                 let note=request_note(mut m,tick,if at { "play_at" } else { "play" },0,id)
                 if at && !note.is_empty() {
                     note.push(",\"at\":{\"x\":${e.x},\"y\":${e.y},\"z\":${e.z}}")
                 }
-                let result=launched(mut m,mut note,0,id,pan,near,1)
+                let result=launched(mut m,tick,mut note,0,id,pan,spot,1)
                 finish_note(mut m,move note,result)
             }
         }
@@ -155,5 +152,21 @@ priv fn audio_events(mut m:ReplayMix,h:PlayHost) {
             mix_cue(mut m,h,e.code.to_i32(),e.id,pan_of(h,e.x,e.z))
         }
     }
+    if h.has_story && play.light_tick(mut h.story,h.state,false)==play.THUNDER {
+        mix_cue(mut m,h,play.THUNDER.to_i32(),0,0.0)
+    }
     if play.clock_warning(h.doc.settings,h.state) { mix_cue(mut m,h,21,0,0.0) }
+    if m.only!=0 { return }
+    let now=play.sounds(h.state)
+    clips_music(mut m.clips,if now[0]==0 { h.doc.settings[42] } else { now[0] })
+    ears(mut h,mut m.clips)
+    // The reader makes these for a player. Here nothing waits for a frame.
+    for i in 0u64..m.clips.files.len() {
+        let kind=m.clips.files[i].bed
+        if kind<0 || m.clips.files[i].state!=0 { continue }
+        let all=soundfile.bed(kind)
+        m.clips.files[i].form=soundfile.bed_form(kind)
+        m.clips.files[i].head=all.slice(soundfile.HEADER,all.len())
+        m.clips.files[i].state=1
+    }
 }

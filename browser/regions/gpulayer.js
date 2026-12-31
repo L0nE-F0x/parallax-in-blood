@@ -1,8 +1,10 @@
 // WebGPU counterpart of shaders/regions.glsl. The game stage handles ground
 // and sky. Its models and the streamed scenery share lighting and shadow maps.
+import {WIND_STEPS} from './sway.js';
 import {RegionLayer,LODS,STRIDE,TRANSFORM,MOOD} from './layer.js';
 import {Visibility,meshBox,unavailable} from './visibility.js';
-import {playLighting} from '../play/wgsl.js';
+import {playLighting,lookOf,hills,hollows,wind} from '../play/wgsl.js';
+import {nearTargets,nearDepth} from '../play/radiance.js';
 
 const points=`
 struct Instance {
@@ -12,32 +14,87 @@ struct Instance {
 fn turned(p:vec3f,q:vec4f)->vec3f {
   return p+2.*cross(q.xyz,cross(q.xyz,p)+q.w*p);
 }
-fn placed(i:Instance,ground:f32)->vec3f {
-  return turned(i.point*i.place.w,i.spin)+i.place.xyz+vec3f(0,ground,0);
+// What bends in the wind, see shaders/regions.glsl: 1 a plant of a meadow, 2 and more a tree.
+fn kindOf(i:Instance)->f32 {return floor(i.mood.y*.5);}
+fn placed(i:Instance,ground:f32,gale:vec2f,near:f32)->vec3f {
+  var q=turned(i.point*i.place.w,i.spin);
+  if(kindOf(i)>1.5&&gale.y>0.){q+=(kindOf(i)-1.)*.1*near*swaying(q,i.place.xyz,i.place.w,gale);}
+  return q+i.place.xyz+vec3f(0,ground,0);
+}
+// Plants of a meadow also bend away from the hero.
+fn swayed(i:Instance,at:vec3f,gale:vec2f,hero:vec3f)->vec3f {
+  if(kindOf(i)!=1.){return at;}
+  let tip=i.point.y*i.point.y*i.place.w;
+  let push=i.place.xz-hero.xz;
+  let away=select(0.,(1.-smoothstep(.25,1.3,length(push)))*.45,hero.y-i.place.y<.6);
+  let to=(bending(i.place.xz,gale)+normalize(push+1e-3)*away)*tip;
+  return at+vec3f(to.x,0,to.y);
 }
 `;
-const shadow=points+`
-struct Cascade { light:mat4x4f, land:vec4f }
+// Factors for the alpha of the smaller copies, see coverage() in simplify.blood.
+const leaf=`
+struct Scenery {tint:vec4f, gloss:vec4f, glow:vec4f, cut:vec4f, cover:array<vec4f,3>}
+@group(1) @binding(0) var<uniform> paint:Scenery;
+@group(1) @binding(1) var pigment:texture_2d<f32>;
+@group(1) @binding(3) var repeatMap:sampler;
+fn leafAlpha(uv:vec2f,alpha:f32)->f32 {
+  let size=vec2f(textureDimensions(pigment));
+  let u=dpdx(uv)*size;let v=dpdy(uv)*size;
+  if(paint.cut.x==0.){return alpha;}
+  let a=dot(u,u);let b=dot(v,v);
+  let level=clamp(.5*log2(max(max(min(a,b),max(a,b)*paint.cut.y*paint.cut.y),1e-9)),0.,10.99);
+  let i=u32(level);
+  return alpha*mix(paint.cover[i>>2u][i&3u],paint.cover[(i+1u)>>2u][(i+1u)&3u],fract(level));
+}`;
+const LEVEL=new Float32Array(200);
+const shadow=wind+points+leaf+`
+struct Leaf {@builtin(position) position:vec4f, @location(0) tex:vec2f}
+@vertex fn leafCaster(i:Instance)->Leaf {
+  let p=tile.light*vec4f(placed(i,tile.land.w,tile.gale.xy,1.),1);
+  return Leaf(vec4f(p.xy,.5*(p.z+p.w),p.w),i.uv);
+}
+@fragment fn leafShadow(i:Leaf) {
+  if(leafAlpha(i.tex,textureSample(pigment,repeatMap,i.tex).a*paint.tint.a)<.4){discard;}
+}
+struct Cascade { light:mat4x4f, land:vec4f, hills:vec4f, beds:array<vec4f,50>, gale:vec4f }
 @group(0) @binding(0) var<uniform> tile:Cascade;
+@group(1) @binding(6) var heights:texture_2d<i32>;
+`+hills+`
+fn bed(i:i32)->vec4f {return tile.beds[i];}
+`+hollows+`
+struct LandShade {@builtin(position) position:vec4f, @location(0) world:vec2f}
+// Land with a shape throws a shadow as well, but none into its own hollows.
+@fragment fn risen(i:LandShade) {
+  bedNear(i.world,0.);
+  if(bedDeep(i.world)>.02){discard;}
+}
+@vertex fn rise(@builtin(vertex_index) index:u32,@builtin(instance_index) instance:u32)->LandShade {
+  let h=landMesh(index,instance,tile.hills);
+  let p=tile.light*vec4f(h.world.x,tile.land.w+h.shape.x,h.world.y,1);
+  return LandShade(vec4f(p.xy,.5*(p.z+p.w),p.w),h.world);
+}
+@vertex fn wipe(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+  return vec4f(f32(i&1u)*4.-1.,f32(i>>1u)*4.-1.,1.,1.);
+}
 @vertex fn caster(i:Instance)->@builtin(position) vec4f {
-  let p=tile.light*vec4f(placed(i,tile.land.w),1);
+  let p=tile.light*vec4f(placed(i,tile.land.w,tile.gale.xy,1.),1);
   return vec4f(p.xy,.5*(p.z+p.w),p.w);
 }`;
 
-export const sceneryShader=playLighting+points+`
-struct Scenery {tint:vec4f, gloss:vec4f}
-@group(1) @binding(0) var<uniform> paint:Scenery;
-@group(1) @binding(1) var pigment:texture_2d<f32>;
+export const sceneryShader=playLighting+points+leaf+`
 @group(1) @binding(2) var surface:texture_2d<f32>;
-@group(1) @binding(3) var repeatMap:sampler;
+@group(1) @binding(4) var glowMap:texture_2d<f32>;
+@group(1) @binding(5) var reliefMap:texture_2d<f32>;
 struct Vertex {
   @builtin(position) position:vec4f,
   @location(0) world:vec3f, @location(1) normal:vec3f, @location(2) tex:vec2f,
   @location(3) @interpolate(flat) mark:vec3f,
 }
 @vertex fn scenery(i:Instance)->Vertex {
-  let p=placed(i,frame.land.w);
-  return Vertex(clip(frame.camera*vec4f(p,1)),p,turned(i.facing,i.spin),i.uv,vec3f(i.mood,i.place.y));
+  // Far away it is less than a pixel, and stands still.
+  let near=1.-smoothstep(90.,150.,distance(i.place.xz,eye().xz));
+  let p=swayed(i,placed(i,frame.land.w,frame.gale.xy,near),frame.gale.xy,hero().xyz);
+  return Vertex(clip(frame.camera*vec4f(p,1)),p,turned(i.facing,i.spin),i.uv,vec3f(i.mood.x,i.mood.y-2.*kindOf(i),i.place.y));
 }
 fn sceneryCoverage(at:vec3f,fade:f32,alpha:f32,pixel:vec2f,front:bool){
   let grain=speckle(floor(pixel));
@@ -45,20 +102,48 @@ fn sceneryCoverage(at:vec3f,fade:f32,alpha:f32,pixel:vec2f,front:bool){
   if(select((grain<fade+2.),(grain>=fade),fade>=0.)||alpha<.4){discard;}
   if(opened(at,pixel,!front)){discard;}
 }
-@fragment fn color(i:Vertex,@builtin(front_facing) front:bool)->@location(0) vec4f {
+// The relief of a material. shaders/regions.glsl describes it.
+fn bumped(at:vec3f,uv:vec2f,n:vec3f,detail:vec3f)->vec3f {
+  let dx=dpdx(at);let dy=dpdy(at);
+  let u=dpdx(uv);let v=dpdy(uv);
+  let det=u.x*v.y-u.y*v.x;
+  if(abs(det)<1e-13){return n;}
+  var t=(dx*v.y-dy*u.y)*sign(det);
+  t-=n*dot(t,n);
+  if(dot(t,t)<1e-18){return n;}
+  t=normalize(t);
+  var b=cross(n,t);
+  b*=sign(dot(b,(dy*u.x-dx*v.x)*sign(det)));
+  return normalize(mat3x3f(t,b,n)*detail);
+}
+fn scenerySurface(i:Vertex,front:bool)->Near {
   let pixel=pixelXY(i.position);
   let base=textureSample(pigment,repeatMap,i.tex)*paint.tint;
   let maps=textureSample(surface,repeatMap,i.tex).rgb;
+  let relief=textureSample(reliefMap,repeatMap,i.tex).xyz*2.-1.;
+  if(CINEMATIC&&paint.cut.x>0.){thin=.8;}
+  let shine=select(1.,1.8,CINEMATIC)*paint.glow.rgb*textureSample(glowMap,repeatMap,i.tex).rgb;
   let at=i.world-vec3f(0,frame.land.w,0);
-  sceneryCoverage(at,i.mark.x,base.a,pixel,front);
+  sceneryCoverage(at,i.mark.x,leafAlpha(i.tex,base.a),pixel,front);
   let v=normalize(eye()-at);
   let n=normalize(i.normal);
-  let facing=select(n,-n,dot(n,v)<0.);
+  var facing=select(n,-n,dot(n,v)<0.);
   let c=base.rgb*mix(vec3f(.86,.88,.82),vec3f(1.12,1.07,1.02),i.mark.y);
   let g=paint.gloss;
-  let lit=surfaceLight(at,facing,v,c,maps.g*g.x,maps.b*g.y,mix(1.,maps.r,g.z),i.mark.z,pixel,frame.land.w);
-  return finish(hazed(lit,at));
-}`;
+  var rough=maps.g*g.x;
+  if(g.w!=0.){
+    let spread=clamp(1./max(length(relief),.4)-1.03,0.,.5);
+    rough=pow(min(pow(rough,4.)+spread*min(g.w*g.w,1.),1.),.25);
+    facing=bumped(i.world,i.tex,facing,vec3f(relief.xy*g.w,relief.z));
+  }
+  let lit=surfaceLight(at,facing,v,c,rough,maps.b*g.y,mix(1.,maps.r,g.z),i.mark.z,pixel,frame.land.w);
+  return Near(vec4f(lit+shine,0.),vec4f(facing*.5+.5,1.));
+}
+@fragment fn color(i:Vertex,@builtin(front_facing) front:bool)->@location(0) vec4f {
+  gather(i.position);
+  return finish(hazed(scenerySurface(i,front).light.rgb,i.world-vec3f(0,frame.land.w,0)));
+}
+@fragment fn colorNear(i:Vertex,@builtin(front_facing) front:bool)->Near {return scenerySurface(i,front);}`;
 
 export const sceneryLayout=[
   {arrayStride:32,attributes:[
@@ -82,20 +167,39 @@ export class GPURegionLayer extends RegionLayer {
     const visibility=GPUShaderStage.FRAGMENT;
     this.material=d.createBindGroupLayout({entries:[
       {binding:0,visibility,buffer:{}},{binding:1,visibility,texture:{}},
-      {binding:2,visibility,texture:{}},{binding:3,visibility,sampler:{}}
+      {binding:2,visibility,texture:{}},{binding:3,visibility,sampler:{}},{binding:4,visibility,texture:{}},{binding:5,visibility,texture:{}}
     ]});
     const depthStencil={format:'depth24plus',depthWriteEnabled:true,depthCompare:'less-equal'};
-    const module=d.createShaderModule({label:'Streamed scenery',code:sceneryShader});
+    const module=d.createShaderModule({label:'Streamed scenery',code:lookOf(sceneryShader,this.gl.cinematic)});
     this.objects=d.createRenderPipeline({
       label:'Streamed scenery',layout:d.createPipelineLayout({bindGroupLayouts:[frameLayout,this.material]}),
       vertex:{module,entryPoint:'scenery',buffers:sceneryLayout},fragment:{module,entryPoint:'color',targets:[{format}]},
       depthStencil,multisample:{count:samples}
     });
-    this.casters=d.createRenderPipeline({
-      label:'Scenery shadows',layout:'auto',
-      vertex:{module:d.createShaderModule({code:shadow}),entryPoint:'caster',buffers:sceneryLayout},
+    this.nearObjects=this.gl.light?d.createRenderPipeline({
+      label:'Streamed scenery near',layout:d.createPipelineLayout({bindGroupLayouts:[frameLayout,this.material]}),
+      vertex:{module,entryPoint:'scenery',buffers:sceneryLayout},
+      fragment:{module,entryPoint:'colorNear',targets:nearTargets,constants:{coarse:1}},depthStencil:{...depthStencil,format:nearDepth}
+    }):null;
+    const tile=d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.VERTEX|GPUShaderStage.FRAGMENT,buffer:{}}]});
+    const casting=d.createShaderModule({label:'Scenery shadows',code:shadow});
+    const caster=(label,groups,vertex,fragment)=>d.createRenderPipeline({
+      label,layout:d.createPipelineLayout({bindGroupLayouts:groups}),
+      vertex:{module:casting,entryPoint:vertex,buffers:sceneryLayout},
+      ...(fragment&&{fragment:{module:casting,entryPoint:fragment,targets:[]}}),
       depthStencil:{...depthStencil,depthBias:3,depthBiasSlopeScale:1.75}
     });
+    this.casters=caster('Scenery shadows',[tile],'caster');
+    // Empties one tile and leaves the other.
+    this.wipe=d.createRenderPipeline({label:'Empty shadows',layout:d.createPipelineLayout({bindGroupLayouts:[tile]}),
+      vertex:{module:casting,entryPoint:'wipe'},depthStencil:{...depthStencil,depthCompare:'always'}});
+    this.leafCasters=caster('Leaf shadows',[tile,this.material],'leafCaster','leafShadow');
+    if(this.rules.span){
+      const relief=d.createBindGroupLayout({entries:[{binding:6,visibility:GPUShaderStage.VERTEX,texture:{sampleType:'sint'}}]});
+      this.rise=d.createRenderPipeline({label:'Land shadows',layout:d.createPipelineLayout({bindGroupLayouts:[tile,relief]}),
+        vertex:{module:casting,entryPoint:'rise'},fragment:{module:casting,entryPoint:'risen',targets:[]},primitive:{topology:'triangle-strip'},depthStencil:{...depthStencil,depthBias:3,depthBiasSlopeScale:1.75}});
+      this.reliefLayout=relief;
+    }
     this.side=this.low||d.limits.maxTextureDimension2D<4096?1024:2048;
     this.depth=d.createTexture({size:[this.side*2,this.side],format:'depth24plus',
       usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.RENDER_ATTACHMENT});
@@ -105,8 +209,9 @@ export class GPURegionLayer extends RegionLayer {
     this.white=this.solid([255,255,255,255]);
     this.map=this.solid([0,128,0,20]);
     this.groundView=this.map.createView();
+    this.buildRelief();
     this.kinds=[];this.camera=null;this.castRevision=undefined;this.settled='';
-    this.stats.bytes=this.side*this.side*8+8;
+    this.stats.bytes=this.side*this.side*8+8+(this.rules.span??0)**2*2;
     // Rules.most bounds both culls. Shadow casters and visible instances
     // coexist because the queue may execute both passes after both writes.
     const B=GPUBufferUsage;
@@ -119,12 +224,23 @@ export class GPURegionLayer extends RegionLayer {
     this.shadowFilters=[];this.shadowCapacity=0;this.shadowInfo=null;
     this.stats.bytes+=this.projector?.bytes??0;
     this.tiles=[0,1].map(()=>{
-      const buffer=this.buffer(80,GPUBufferUsage.UNIFORM);
-      const group=d.createBindGroup({layout:this.casters.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+      const buffer=this.buffer(912,GPUBufferUsage.UNIFORM);
+      const group=d.createBindGroup({layout:tile,entries:[{binding:0,resource:{buffer}}]});
       return {buffer,group};
     });
-    this.stats.bytes+=2*(this.rules.most*STRIDE+80);
+    this.stats.bytes+=2*(this.rules.most*STRIDE+912);
     if(this.image)this.setGround(this.image);
+  }
+  buildRelief(){
+    const {device:d}=this.gl,n=this.rules.span;
+    this.risen=new Set();
+    if(!n)return;
+    this.heights=d.createTexture({label:'Heights',size:[n,n],format:'r16sint',usage:GPUTextureUsage.TEXTURE_BINDING|GPUTextureUsage.COPY_DST});
+    this.heightsView=this.heights.createView();
+    this.reliefGroup=d.createBindGroup({layout:this.reliefLayout,entries:[{binding:6,resource:this.heightsView}]});
+  }
+  sendRelief(x,z,tile){
+    this.gl.device.queue.writeTexture({texture:this.heights,origin:[x*64,z*64]},tile,{bytesPerRow:128},[64,64]);
   }
   buffer(size,usage){
     return this.gl.device.createBuffer({size,usage:usage|GPUBufferUsage.COPY_DST});
@@ -141,13 +257,12 @@ export class GPURegionLayer extends RegionLayer {
     return texture;
   }
   setGround(image){
-    const {minX,minZ,maxX}=this.rules.info;
     const map=this.picture(image,false);
     this.stats.bytes-=textureBytes(this.map);
-    this.image=image;
+    this.image=image;this.rules.setGround(image);
     this.map.destroy();this.map=map;
     this.groundView=map.createView();
-    this.land.set([minX*128-64,minZ*128-64,(maxX-minX+1)*128,this.ground]);
+    this.land.set([...this.rules.pictured(image),this.ground]);
   }
   mesh(vertices,indices){
     const box=this.projector?meshBox(vertices):null;
@@ -157,17 +272,20 @@ export class GPURegionLayer extends RegionLayer {
     queue.writeBuffer(v,0,vertices);queue.writeBuffer(e,0,indices);
     return {v,e,count:indices.length,box};
   }
+  // One uniform buffer for all materials of the model.
   prepareMaterial(k){
-    const {device:d,sampler}=this.gl,f=k.factors;
-    k.uniform=this.buffer(32,GPUBufferUsage.UNIFORM);
-    d.queue.writeBuffer(k.uniform,0,new Float32Array([f[0],f[1],f[2],f[3],f[4],f[5],f[7],0]));
-    k.bytes+=32;this.stats.bytes+=32;
-    k.group=d.createBindGroup({layout:this.material,entries:[
-      {binding:0,resource:{buffer:k.uniform}},
-      {binding:1,resource:(k.maps[0]??this.white).createView()},
-      {binding:2,resource:(k.maps[1]??this.white).createView()},
-      {binding:3,resource:sampler}
-    ]});
+    const {device:d,sampler}=this.gl,size=256*(k.paints.length-1)+112;
+    k.uniform=this.buffer(size,GPUBufferUsage.UNIFORM);
+    k.bytes+=size;this.stats.bytes+=size;
+    k.paints.forEach((m,i)=>{
+      d.queue.writeBuffer(k.uniform,i*256,new Float32Array([...m.tint,...m.gloss,...m.glow,m.holes?1:0,.25,0,0,...m.cover]));
+      const view=kind=>(m.maps[kind]??this.white).createView();
+      m.group=d.createBindGroup({layout:this.material,entries:[
+        {binding:0,resource:{buffer:k.uniform,offset:i*256,size:112}},
+        {binding:1,resource:view(0)},{binding:2,resource:view(2)},
+        {binding:3,resource:sampler},{binding:4,resource:view(3)},{binding:5,resource:view(1)}
+      ]});
+    });
   }
   release(slot){
     const k=this.kinds[slot];
@@ -178,6 +296,7 @@ export class GPURegionLayer extends RegionLayer {
     this.stats.bytes-=k.bytes;
     delete this.kinds[slot];
   }
+  retire(maps,uniform){for(const m of maps)m?.destroy();uniform?.destroy();}
   castGPU(encoder,view,projection,frame,sample,tick){
     this.redrawn=false;
     this.stats.shadowVisibilityBytes=0;
@@ -211,36 +330,44 @@ export class GPURegionLayer extends RegionLayer {
     for(const filter of this.shadowFilters)filter.dispatch(pass);
     pass.end();
   }
-  drawShadows({encoder,sample,tick},runs,lights,candidates){
+  drawShadows({encoder,sample,tick},runs,lights,candidates,tiles=3){
     const {queue}=this.gl.device,mode=this.stats.shadowCullMode;
     const refine=mode==='gpu'&&candidates>0;
     if(refine)this.filterShadows(encoder,sample,runs,lights,candidates);
     const before=this.stats.triangles;
     const pass=encoder.beginRenderPass({label:'Near and far scenery',timestampWrites:sample?.stamp('land'),colorAttachments:[],
-      depthStencilAttachment:{view:this.shadowView,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'store'}});
-    pass.setPipeline(this.casters);
+      depthStencilAttachment:{view:this.shadowView,depthLoadOp:tiles===3?'clear':'load',...(tiles===3&&{depthClearValue:1}),depthStoreOp:'store'}});
     for(let i=0;i<2;i++){
+      if(!(tiles&1<<i))continue;
       const {buffer,group}=this.tiles[i];
       queue.writeBuffer(buffer,0,lights,i*16,16);queue.writeBuffer(buffer,64,this.land);
+      if(this.hilly){queue.writeBuffer(buffer,80,new Float32Array(this.around()));queue.writeBuffer(buffer,96,this.beds??LEVEL);}
+      // Trees move in the near tile alone. The far one is drawn too seldom.
+      queue.writeBuffer(buffer,896,new Float32Array([this.breath/WIND_STEPS,i||this.low?0:this.wind,0,0]));
       pass.setViewport(this.side*i,0,this.side,this.side,0,1);
-      pass.setBindGroup(0,group);
+      if(tiles!==3){pass.setPipeline(this.wipe);pass.setBindGroup(0,group);pass.draw(3);}
+      pass.setPipeline(this.casters);pass.setBindGroup(0,group);
       if(candidates)this.paintRuns(pass,runs,1,refine?this.shadowFilters[i]:null);
+      if(this.hilly){
+        pass.setPipeline(this.rise);pass.setBindGroup(1,this.reliefGroup);pass.draw(...this.swath);
+        this.stats.draws++;this.stats.triangles+=104*this.blocks**2;
+      }
     }
     pass.end();
     this.shadowInfo={mode,tick,candidates,triangles:(this.stats.triangles-before)/2};
     this.redrawn=true;
   }
-  paintGPU(pass){
+  paintGPU(pass,near=null){
     if(this.lost||!this.camera)return;
-    pass.setPipeline(this.objects);
-    pass.setBindGroup(0,this.gl.sceneGroup);
+    pass.setPipeline(near?this.nearObjects:this.objects);
+    pass.setBindGroup(0,near??this.gl.sceneGroup);
     this.paintRuns(pass,this.runs,0,this.projector);
   }
   paintRuns(pass,runs,which,refine,pickRows=null){
     const cache=this.instances[which];
     if(!cache)return;
     const offset=cache.capacity*TRANSFORM;
-    let command=0;
+    let command=0,leaves=false;
     if(!refine){
       pass.setVertexBuffer(1,this.buffers[which],0,offset);
       pass.setVertexBuffer(2,this.buffers[which],offset,cache.capacity*MOOD);
@@ -249,17 +376,21 @@ export class GPURegionLayer extends RegionLayer {
       const first=runs[i*2],count=runs[i*2+1],k=count&&this.kinds[i/LODS|0];
       if(!k?.ready)continue;
       const part=k.parts[i%LODS];
-      if(!which)pass.setBindGroup(1,k.group);
       pass.setVertexBuffer(0,part.v);pass.setIndexBuffer(part.e,'uint32');
       if(pickRows)pass.setVertexBuffer(3,pickRows,refine?first*4:0);
       if(refine){
         pass.setVertexBuffer(1,refine.data,first*TRANSFORM,count*TRANSFORM);
         pass.setVertexBuffer(2,refine.data,offset+first*MOOD,count*MOOD);
-        pass.drawIndexedIndirect(refine.commands,command++*20);
-      }else pass.drawIndexed(part.count,count,0,0,first);
-      // Counts here are upper bounds for an indirect pass. Only an explicit
-      // replay inspection reads the actual submitted triangle count back.
-      if(!pickRows){this.stats.draws++;this.stats.triangles+=part.count/3*count;}
+      }
+      for(const {first:at,count:n,paint} of k.draws[which][i%LODS]){
+        if(which&&leaves!==!!paint)pass.setPipeline((leaves=!!paint)?this.leafCasters:this.casters);
+        if(paint)pass.setBindGroup(1,paint.group);
+        if(refine)pass.drawIndexedIndirect(refine.commands,command++*20);
+        else pass.drawIndexed(n,count,at,0,first);
+        // Counts here are upper bounds for an indirect pass. Only an explicit
+        // replay inspection reads the actual submitted triangle count back.
+        if(!pickRows){this.stats.draws++;this.stats.triangles+=n/3*count;}
+      }
     }
   }
   dispose(){
@@ -267,7 +398,7 @@ export class GPURegionLayer extends RegionLayer {
     this.releaseFilters();
     this.projector?.dispose();
     this.kinds.forEach((_,slot)=>this.release(slot));
-    for(const t of [this.white,this.map,this.depth,...this.buffers])t.destroy();
+    for(const t of [this.white,this.map,this.depth,this.heights,...this.buffers])t?.destroy();
     for(const tile of this.tiles)tile.buffer.destroy();
     this.stats.bytes=0;
     this.source.dispose();this.lost=true;

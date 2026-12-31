@@ -1,0 +1,58 @@
+namespace playtest
+
+// What the game sees at places where somebody wants to put something, see play/site.blood.
+//
+// Each line of the request is one question, in whole millimetres and thousandths of a degree:
+//   thing ID LENGTH WIDTH              the ground plan of a placement and the strip before it, two answers
+//   plot X Z HALF_X HALF_Z YAW TALL SKIP LENGTH WIDTH    the same for any rectangle. LENGTH 0 leaves the strip out
+priv const MOST_SITES:u64 = 2048
+
+priv fn site_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()!=3 { return usage() }
+    let payload=std.sys.Fs.read_regular_bounded(args[1],PAYLOAD_LIMIT) ?? return problem("Cannot read the payload.")
+    let raw=std.sys.Fs.read_regular_bounded(args[2],262144) ?? return problem("Cannot read the questions (limit 256 KiB).")
+    let land=land_for(payload.view_of(),worlds,1) ?? return .None
+    let s=play.State {}
+    if !play.start(mut s,payload,1) { return problem("The payload is not valid.") }
+    if !play.stand_on_land(mut s,land) { return problem("The land under the scene is missing.") }
+    let rows:Vec<str> = []
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        if line.is_empty() { continue }
+        let words=line.split(" ")
+        let n:Vec<i64> = []
+        for w in words[1..words.len()] {
+            let v=std.num.parse_i64(w) ?? return problem("A question has words that are no whole numbers.")
+            if v.abs()>2147483647 { return problem("A number of a question is out of range.") }
+            n.push(v)
+        }
+        if rows.len()>=MOST_SITES { return problem("There are more than $MOST_SITES questions.") }
+        let plot=play.Plot {}
+        let skip=0u32
+        let length=0.0f64
+        let width=0.0f64
+        if words[0]=="thing" && n.len()==3 && n[0]>0 {
+            skip=n[0].to_u32()
+            plot=play.plot_of(s,skip) ?? return problem("Placement ${n[0]} is not in this level.")
+            length=thousandth(n[1])
+            width=thousandth(n[2])
+        } else if words[0]=="plot" && n.len()==9 && n[2]>0 && n[3]>0 && n[5]>0 && n[6]>=0 {
+            plot=play.Plot { x:thousandth(n[0]),z:thousandth(n[1]),half_x:thousandth(n[2]),half_z:thousandth(n[3]),yaw:thousandth(n[4])*0.017453292519943295,tall:thousandth(n[5]) }
+            skip=n[6].to_u32()
+            length=thousandth(n[7])
+            width=thousandth(n[8])
+        } else { return problem("A question is \"thing ID LENGTH WIDTH\" or \"plot X Z HALF_X HALF_Z YAW TALL SKIP LENGTH WIDTH\".") }
+        if plot.half_x>200.0 || plot.half_z>200.0 || !(length>=0.0 && length<=200.0) || !(width>=0.0 && width<=200.0) { return problem("A site is at most 400 m long and wide.") }
+        let strip=if length>0.0 && width>0.0 { ",\"approach\":${site_json(play.site_at(s,land,play.plot_before(plot,length,width),skip))}" } else { "" }
+        rows.push("{\"half_x\":${plot.half_x},\"half_z\":${plot.half_z},\"footprint\":${site_json(play.site_at(s,land,plot,skip))}$strip}")
+    }
+    .Some("{\"sites\":[${std.text.join(rows,",")}]}\n")
+}
+
+priv fn thousandth(n:i64) -> f64 { n.to_f64()*0.001 }
+
+priv fn site_json(a:play.Site) -> str {
+    "{\"low\":${tidy(a.low)},\"high\":${tidy(a.high)},\"grade\":${tidy(a.grade)},\"deep\":${tidy(a.deep)},\"steep\":${a.grade>play.SITE_GRADE+1e-9},\"flooded\":${a.deep>play.SITE_DEEP},\"blocker\":${a.blocker},\"outside\":${a.outside},\"clear\":${play.site_is_clear(a)}}"
+}
+
+/// Thousandths are enough for a report.
+priv fn tidy(v:f64) -> f64 { (v*1000.0+(if v<0.0 { -0.5f64 } else { 0.5 })).trunc()/1000.0+0.0 }

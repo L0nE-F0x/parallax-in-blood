@@ -1,0 +1,183 @@
+namespace parallax
+
+// The shop and the bag of a playing game. While one is open the rules wait. The
+// screen only shows what play/offers.blood says, and a choice goes back into the
+// rules as the input of one tick. Browsers do the same in browser/play/shop.js.
+priv const MENU_SHOP:i32 = 6
+priv const KEY_BAG:i32 = 909
+// The press that opened the shop must not buy from it as well.
+priv const SHOP_HOLD:i32 = 20
+pub const SHOP_ROWS:u64 = 6
+// What h.buy holds besides an offer's number: the tick after it, without a choice.
+priv const SHOP_AFTER:i32 = -1
+
+priv fn shop_list(h:PlayHost) -> Vec<play.Offer> { play.offers(h.state,h.shop) }
+
+/// A screen that holds the game. Its picture stands still behind it.
+priv fn held_menu(menu:i32) -> bool { menu==MENU_PAUSED || menu==MENU_SHOP }
+
+/// Open the offers of a zone, or the bag for 0. The first thing within reach is chosen.
+pub fn shop_open(mut h:PlayHost,place:u32) -> bool {
+    if h.menu!=MENU_NONE || h.state.status!=play.PLAYING { return false }
+    let list=play.offers(h.state,place)
+    if list.is_empty() { return false }
+    h.menu=MENU_SHOP
+    h.shop=place
+    h.shop_first=0
+    h.shop_row=0
+    h.shop_return= -1
+    h.age=0
+    h.pending=0
+    h.buy=0
+    h.choice=for i in 0u64..list.len() { if list[i].state==play.OFFER_READY { break i.to_i32() } } else { list.len().to_i32() }
+    shop_follow(mut h,list.len())
+    h.cues.push((20,0.0,0))
+    true
+}
+
+pub fn shop_close(mut h:PlayHost) {
+    if h.menu!=MENU_SHOP { return }
+    h.menu=MENU_NONE
+    h.shop_return= -1
+    h.age=0
+    h.choice=0
+    h.pending=0
+    h.buy=0
+}
+
+// Close and text size are always available. Reserve one more button
+// for the language if needed. Each host has room for eight hit targets.
+priv fn shop_controls(h:PlayHost) -> i32 { if h.doc.two_languages() { 3 } else { 2 } }
+
+priv fn shop_capacity(h:PlayHost) -> u64 {
+    if h.large_text { 4u64 } else { 8u64-shop_controls(h).to_u64() }
+}
+
+priv fn shop_follow(mut h:PlayHost,count:u64) {
+    if h.choice<0 { return }
+    let rows=std.num.min(count,shop_capacity(h))
+    h.shop_first=std.num.min(h.shop_first,count-rows)
+    let at=h.choice.to_u64()
+    if at<count {
+        h.shop_row=h.choice
+        if at<h.shop_first { h.shop_first=at }
+        if at>=h.shop_first+rows { h.shop_first=at+1-rows }
+    }
+}
+
+/// The button on the screen that is chosen.
+priv fn shop_shown(h:PlayHost,count:u64) -> i32 {
+    let at=h.choice.to_u64()
+    if at>=count { (std.num.min(count,shop_capacity(h))+(at-count)).to_i32() } else { (at-h.shop_first).to_i32() }
+}
+
+priv fn shop_key(mut h:PlayHost,code:i32) {
+    if h.buy!=0 { return }
+    if code==KEY_BACK || code==KEY_BAG { shop_close(mut h); h.cues.push((20,0.0,0)); return }
+    let list=shop_list(h)
+    let count=list.len()
+    let rows=std.num.min(count,shop_capacity(h)).to_i32()
+    let controls=shop_controls(h)
+    let back=code==KEY_UP || code==KEY_LEFT
+    if back || code==KEY_DOWN || code==KEY_RIGHT {
+        let n=count.to_i32()+controls
+        h.choice=(h.choice+(if back { n-1 } else { 1i32 }))%n
+        shop_follow(mut h,count)
+        h.cues.push((20,0.0,0))
+        return
+    }
+    let over=code>=KEY_HOVER && code<KEY_HOVER+rows+controls
+    let press=code>=KEY_CHOOSE && code<KEY_CHOOSE+rows+controls
+    if over || press {
+        let k=code-(if over { KEY_HOVER } else { KEY_CHOOSE })
+        h.choice=if k>=rows { count.to_i32()+k-rows } else { h.shop_first.to_i32()+k }
+        if h.choice<count.to_i32() { h.shop_row=h.choice }
+        if over { return }
+    } else if code!=KEY_ACCEPT || h.age<SHOP_HOLD { return }
+    let at=h.choice.to_u64()
+    if at>count {
+        if at==count+1 { h.large_text= !h.large_text }
+        else { h.alternate= !h.alternate }
+        h.choice=h.shop_row
+        shop_follow(mut h,count)
+    } else if at==count { shop_close(mut h) }
+    else if list[at].state==play.OFFER_READY { h.buy=list[at].number; return }
+    h.cues.push((20,0.0,0))
+}
+
+/// The action key where something is for sale opens the shop and does nothing
+/// else. True when it did.
+priv fn shop_act(mut h:PlayHost,keys:u32) -> bool {
+    let acts=(keys&play.ACTION)!=0
+    let fresh=acts && !h.acted
+    h.acted=acts
+    if !fresh || h.menu!=MENU_NONE { return false }
+    let place=play.shop_here(h.state)
+    place>0 && shop_open(mut h,place)
+}
+
+/// After a purchase: the screen stays for the next one, unless the run ended or
+/// the player stands somewhere else now.
+priv fn shop_after(mut h:PlayHost) {
+    if h.state.status!=play.PLAYING || (h.shop>0 && play.shop_here(h.state)!=h.shop) { shop_close(mut h) }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+pub fn offer_label(text:str) -> (str,str) { play.offer_label(text) }
+
+/// Balance a long unbroken title or explanation across the desktop's
+/// two lines. The scene reader limits the entire source to 80 ASCII bytes.
+priv fn fit_choice(words:[str;4]) -> [str;4] {
+    if words[0].len()<=40 && words[1].len()<=44 { return words.clone() }
+    let full=if words[1].is_empty() { words[0].clone() } else { "${words[0]}: ${words[1]}" }
+    let cut=full.len()/2
+    for delta in 0u64..7 {
+        if full.byte(cut-delta)==32 { cut-=delta; break }
+        if full.byte(cut+delta)==32 { cut+=delta; break }
+    }
+    [full[0..cut].trim(),full[cut..].trim(),words[2].clone(),words[3].clone()]
+}
+
+/// Prompt in play or the open page. The first six numbers are the two
+/// prompts, rows, more above, more below and focus. Then six row states,
+/// the large text flag and whether to draw a language switch. A page adds
+/// four lines per row to the two titles and purse, then Close and language.
+priv fn shop_page(h:PlayHost) -> ([i32;14],str) {
+    let out=[0i32;14]
+    // On the title or pause screen only the destination language is sent.
+    // Games without zones or a bag get the same language selector.
+    if h.controls_open { return (out,"") }
+    if h.menu==MENU_TITLE || h.menu==MENU_PAUSED {
+        let name=h.doc.switch_to(h.alternate)
+        out[13]=on(!name.is_empty())
+        return (out,move name)
+    }
+    let playing=h.menu==MENU_NONE && h.state.status==play.PLAYING
+    let here=if h.menu==MENU_SHOP { h.shop } else if playing { play.shop_here(h.state) } else { 0 }
+    let bag=(playing || h.menu==MENU_SHOP) && play.has_bag(h.state)
+    out[0]=on(here>0)
+    out[1]=on(bag)
+    if here==0 && !bag { return (out,"") }
+    let menu=play.menu_at(h.state,here,h.alternate)
+    let title=h.doc.menu_title(menu)
+    let lines="$title\n${h.doc.caption(play.BAG_TEXT,h.alternate,"Bag")}\n"
+    if h.menu!=MENU_SHOP { return (out,move lines) }
+    if menu.paid || here==0 { lines.push(play.purse(h.doc,h.state,h.alternate)) }
+    let list=shop_list(h)
+    let rows=std.num.min(list.len()-h.shop_first,shop_capacity(h))
+    out[2]=rows.to_i32()
+    out[3]=on(h.shop_first>0)
+    out[4]=on(h.shop_first+rows<list.len())
+    out[5]=shop_shown(h,list.len())
+    for k in 0u64..rows {
+        let o=list[h.shop_first+k]
+        out[6+k]=o.state.to_i32()
+        for word in fit_choice(play.choice_words(h.doc,h.state,o,menu)) { lines.push("\n${word.replace("\n"," ")}") }
+    }
+    let other=h.doc.switch_to(h.alternate)
+    out[12]=on(h.large_text)
+    out[13]=on(!other.is_empty())
+    lines.push("\n${h.doc.caption(play.CLOSE_TEXT,h.alternate,"Close")}\n$other")
+    (out,move lines)
+}

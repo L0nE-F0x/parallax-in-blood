@@ -37,6 +37,15 @@ pub fn play_stage(values:[f32]) -> i32 {
     } }
 }
 
+@export("px_soils")
+pub fn soils(rows:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_soils(rows))
+    } }
+}
+
 @export("px_reduced_motion")
 pub fn reduced_motion() -> i32 {
     provide { std.Unsafe } { provide { host.Live } { if host.reduced_motion() { 1 } else { 0 } } }
@@ -48,6 +57,15 @@ pub fn play_sparks(values:[f32]) -> i32 {
         let p=host.take_player()
         defer host.give_player(move p)
         ok(p.set_sparks(values))
+    } }
+}
+
+@export("px_play_pool")
+pub fn play_pool(values:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_pool(values))
     } }
 }
 
@@ -69,6 +87,15 @@ pub fn play_spot(values:[f32],slot:i32,bearer:i32) -> i32 {
     } }
 }
 
+@export("px_play_shades")
+pub fn play_shades(values:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.set_shades(values)
+    } }
+}
+
 @export("px_spot_draws")
 pub fn spot_draws() -> i32 {
     provide { std.Unsafe } { provide { host.Live } {
@@ -84,6 +111,36 @@ pub fn play_hud(info:[i32],text:[u8]) -> i32 {
         let p=host.take_player()
         defer host.give_player(move p)
         ok(p.set_hud(info,text))
+    } }
+}
+
+@export("px_play_shop")
+pub fn play_shop(info:[i32],text:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_shop(info,text))
+    } }
+}
+
+@export("px_play_words")
+pub fn play_words(info:[i32],text:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.set_words(info,text))
+    } }
+}
+
+@export("px_key_name")
+pub fn key_name(code:i32,mut buf:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        let name=p.key_name(code)
+        if name.is_empty() || name.len()>buf.len() { return -1 }
+        for i in 0u64..name.len() { buf[i]=name.byte(i) }
+        name.len().to_i32()
     } }
 }
 
@@ -132,12 +189,58 @@ pub fn tints(rgb:[i32]) -> i32 {
     } }
 }
 
+@export("px_extras")
+pub fn extras(heads:[i32],models:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.extras(heads,models))
+    } }
+}
+
+@export("px_crowd_poses")
+pub fn crowd_poses(slot:i32,rows:[f32],ways:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.crowd_poses(slot,rows,ways))
+    } }
+}
+
 @export("px_actors")
 pub fn actors(values:[i32]) -> i32 {
     provide { std.Unsafe } { provide { host.Live } {
         let p=host.take_player()
         defer host.give_player(move p)
         ok(p.actors(values))
+    } }
+}
+
+@export("px_figures")
+pub fn figure_rows(pairs:[i32],rows:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.figures(pairs,rows))
+    } }
+}
+
+/// The letters of the game that starts now. Nothing for the built-in ones.
+@export("px_play_font")
+pub fn play_font(sheet:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        if p.play_font(sheet) { 1 } else { 0 }
+    } }
+}
+
+@export("px_title")
+pub fn title(text:[u8]) {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.set_title(std.text.from_utf8_slice(text) ?? "Parallax")
     } }
 }
 
@@ -219,6 +322,24 @@ pub fn prop_part(slot:i32,index:i32,first:i32,count:i32,albedo:[u8],normal:[u8],
         let p=host.take_player()
         defer host.give_player(move p)
         ok(p.part(slot,index,first,count,albedo,normal,orm,emissive,factors,same))
+    } }
+}
+
+@export("px_prop_holes")
+pub fn prop_holes(slot:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.holes(slot).to_i32()
+    } }
+}
+
+@export("px_sways")
+pub fn sways(values:[f32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.sways(values))
     } }
 }
 
@@ -334,6 +455,11 @@ pub fn label_asset(_index:i32,_path:[u8]) -> i32 { 0 }
 @export("px_telemetry")
 pub fn telemetry(_stats:[i32]) {}
 
+// The standalone player accepts project replays only. The fixed engine
+// benchmarks and their swap log require the full desktop host.
+@export("px_replay_end")
+pub fn replay_end(_frames:u64) -> i32 { -1 }
+
 // Large worlds.
 @export("px_region_open")
 pub fn region_open(quality:i32) -> i32 {
@@ -350,6 +476,15 @@ pub fn region_ground(pixels:[u8],side:i32,place:[f32]) -> i32 {
         let p=host.take_player()
         defer host.give_player(move p)
         ok(p.land_map(pixels,side,place))
+    } }
+}
+
+@export("px_region_relief")
+pub fn region_relief(rx:i32,rz:i32,heights:[i16]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.land_relief(rx,rz,heights))
     } }
 }
 
@@ -381,11 +516,20 @@ pub fn region_rows(slot:i32,which:i32,first:i32,rows:i32,pixels:[u8]) -> i32 {
 }
 
 @export("px_region_ready")
-pub fn region_ready(slot:i32,factors:[f32]) -> i32 {
+pub fn region_ready(slot:i32,paints:[f32]) -> i32 {
     provide { std.Unsafe } { provide { host.Live } {
         let p=host.take_player()
         defer host.give_player(move p)
-        ok(p.land_ready(slot,factors))
+        ok(p.land_ready(slot,paints))
+    } }
+}
+
+@export("px_region_weight")
+pub fn region_weight(slot:i32) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.land_weight(slot)
     } }
 }
 
@@ -403,7 +547,7 @@ pub fn region_frame(shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f3
     provide { std.Unsafe } { provide { host.Live } {
         let p=host.take_player()
         defer host.give_player(move p)
-        ok(p.land_frame(shown,runs,cast,cast_runs,lights))
+        p.land_frame(shown,runs,cast,cast_runs,lights)
     } }
 }
 
@@ -428,8 +572,8 @@ pub fn region_close() {
 
 // Runs on a worker, so it must not take the player.
 @export("px_region_decode")
-pub fn region_decode(data:[u8],shrink:i32,mut out:[u8],mut size:[i32]) -> i32 {
-    provide { std.Unsafe } { provide { host.Live } { ok(host.land_decode(data,shrink,mut out,mut size)) } }
+pub fn region_decode(data:[u8],shrink:i32,most:i32,mut out:[u8],mut size:[i32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } { ok(host.land_decode(data,shrink,most,mut out,mut size)) } }
 }
 
 // Studio dresses the scene that is being edited. Here only the empty call comes.
@@ -489,6 +633,24 @@ pub fn studio_click(_action:i32) -> i32 { -1 }
 
 @export("px_chosen")
 pub fn chosen(mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_far")
+pub fn far(_count:i32,_names:[u8]) -> i32 { 0 }
+
+@export("px_dropped")
+pub fn dropped(mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_world_edit")
+pub fn world_edit(_root:[u8],_scene:[u8],_wish:[u8],mut _buf:[u8]) -> i32 { -1 }
+
+@export("px_far_pick")
+pub fn far_pick(_shown:[i32],_spots:[f32],_name:[u8]) -> i32 { 0 }
+
+@export("px_brush")
+pub fn brush(_mode:i32,mut _at:[f32]) -> i32 { 0 }
+
+@export("px_ring")
+pub fn ring(_line:[f32],_ink:i32) {}
 
 @export("px_adopt")
 pub fn adopt(_source:[u8],_target:[u8],_character:[u8],mut _buf:[u8]) -> i32 { -1 }

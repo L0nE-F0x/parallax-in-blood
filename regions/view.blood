@@ -19,7 +19,7 @@ pub struct Camera {
     // An object of radius r fades out at r * detail metres. 220 is about seven
     // pixels on a 900 line view.
     pub detail:f64 = 220.0
-    pub ground:f64 = 0.0        // height of the ground plane
+    pub ground:f64 = 0.0        // height of the ground plane, from which land with a shape rises
     pub disc:u32 = 0            // 1 ignores the view direction, for shadows
     pub coarse:u32 = 0          // skip this many levels of detail
 }
@@ -69,6 +69,12 @@ priv fn note(mut scratch:[u32],mut n:u64,mut runs:[Run;1536],item:u64,batch:u64,
 /// two levels of detail fill one silhouette while they change over.
 /// Returns the number written. scratch needs two words for each of them.
 pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f32],mut runs:[Run;1536]) -> u32 {
+    cull_all(s,w,items,Lawn {},[],c,mut scratch,mut out,mut runs)
+}
+
+/// The same with what grows around the camera, see meadow.blood. In shadows
+/// the plants are left out, and their tone has 2 added when wind moves them.
+pub fn cull_all(s:Stream,w:World,items:[Item],l:Lawn,plants:[Plant],c:Camera,mut scratch:[u32],mut out:[f32],mut runs:[Run;1536]) -> u32 {
     for i in 0u64..BATCHES { runs[i]=Run {} }
     if !(c.sight>0.0 && c.sight<=10000.0 && c.detail>0.0) { return 0 }
     let planes=[side(c,c.right,1.0,c.tan_x),side(c,c.right,-1.0,c.tan_x),
@@ -106,7 +112,7 @@ pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f3
         let first=cell*CELL_ITEMS
         for i in first..first+r.count.to_u64() {
             let p=items[i]
-            if changed && hidden_item(s,row,p.id) { continue }
+            if changed && absent_item(s,r,row,p) { continue }
             let slot=p.slot.to_u64()
             // Without its model there is nothing to draw. The stream counts it.
             if !holds(s.live_set,slot) || p.flags&skipped!=0 { continue }
@@ -133,6 +139,16 @@ pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f3
             let blend=(edge-d)/(edge*0.12f32)
             let skip=c.coarse.to_u64()
             let level=std.num.min(2u64,lod+skip)
+            if c.disc==0 && s.veils.count!=0 {
+                let left=left_of(s.veils,i)
+                if left<0.004f32 { continue }
+                if left<1.0f32 {
+                    // One level of detail alone, or two patterns would show through each other.
+                    let one=if lod<2 && blend<0.5f32 { std.num.min(2u64,level+1) } else { level }
+                    note(mut scratch,mut n,mut runs,i,slot*LODS+one,std.num.min(fade,1.0f32)*left)
+                    continue
+                }
+            }
             if fade<1.0f32 || lod==2 || blend>=1.0f32 || level==2 {
                 note(mut scratch,mut n,mut runs,i,slot*LODS+level,std.num.min(fade,1.0f32))
             } else {
@@ -141,6 +157,53 @@ pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f3
             }
         }
     }
+    let each=l.each.to_u64()
+    if each>0 && c.disc==0 && plants.len()>=each*TILES {
+        let reach=std.num.min(l.reach.to_f32(),sight)
+        for i in 0u64..TILES {
+            let t=l.tiles[i]
+            if t.ready==0 || t.count==0 { continue }
+            let mx=(t.x.to_f32()+0.5f32)*TILE.to_f32()
+            let mz=(t.z.to_f32()+0.5f32)*TILE.to_f32()
+            let far=reach+TILE.to_f32()
+            if (mx-ex)*(mx-ex)+(mz-ez)*(mz-ez)>far*far { continue }
+            if !seen(planes,mx,ground+t.low+t.tall*0.5f32,mz,TILE.to_f32()*0.75f32+t.tall) { continue }
+            for j in i*each..i*each+t.count.to_u64() {
+                let p=plants[j]
+                let slot=p.slot.to_u64()
+                if !holds(s.live_set,slot) { continue }
+                let dx=p.x-ex
+                let dz=p.z-ez
+                let flat=(dx*dx+dz*dz).sqrt()
+                // Farther out fewer of them stand, and the last fade away.
+                let share=1.0f32-(flat/reach-0.3f32)/0.7f32
+                let fade=(share-p.rank.to_f32()/256.0f32)*6.0f32
+                if fade<=0.0f32 { continue }
+                let radius=p.height*size[slot]
+                if !seen(planes,p.x,ground+p.y+p.height*0.5f32,p.z,radius) { continue }
+                if n+2>limit { break }
+                let dy=p.y+p.height*0.5f32-ey
+                let d=(flat*flat+dy*dy).sqrt()
+                // Among so many others nobody looks at one alone.
+                let a=radius*detail*0.05f32
+                let b=radius*detail*0.16f32
+                let lod=if d<a { 0u64 } else if d<b { 1u64 } else { 2u64 }
+                let edge=if lod==0 { a } else { b }
+                let blend=(edge-d)/(edge*0.12f32)
+                let level=std.num.min(2u64,lod+c.coarse.to_u64())
+                if fade<1.0f32 || lod==2 || blend>=1.0f32 || level==2 {
+                    note(mut scratch,mut n,mut runs,items.len()+j,slot*LODS+level,std.num.min(fade,1.0f32))
+                } else {
+                    note(mut scratch,mut n,mut runs,items.len()+j,slot*LODS+level,blend)
+                    note(mut scratch,mut n,mut runs,items.len()+j,slot*LODS+level+1,blend-2.0f32)
+                }
+            }
+        }
+    }
+    // Whole twos above the tone: 1 is a plant of a meadow, 2 and more a model that
+    // bends in the wind by so many tenths, less one.
+    let bends=[0.0f32;512]
+    for i in 0u64..w.slots.to_u64() { if w.models[i].sway>0 { bends[i]=2.0f32+2.0f32*std.num.clamp((w.models[i].sway+5)/10,1u32,30u32).to_f32() } }
     let at=0u32
     let next=[0u32;1536]
     for i in 0u64..BATCHES {
@@ -151,16 +214,30 @@ pub fn cull(s:Stream,w:World,items:[Item],c:Camera,mut scratch:[u32],mut out:[f3
     for i in 0u64..n {
         let word=scratch[i*2]
         let batch=(word%2048).to_u64()
-        let p=items[(word/2048).to_u64()]
         let o=next[batch].to_u64()*STRIDE
         next[batch]+=1
+        if (word/2048).to_u64()>=items.len() {
+            let p=plants[(word/2048).to_u64()-items.len()]
+            out[o]=p.x
+            out[o+1]=p.y
+            out[o+2]=p.z
+            out[o+3]=p.height
+            out[o+4]=0.0f32
+            out[o+5]=p.sin
+            out[o+6]=0.0f32
+            out[o+7]=p.cos
+            out[o+8]=std.f32.from_bits(scratch[i*2+1])
+            out[o+9]=(p.tone/2).to_f32()/127.0f32+(if p.tone%2==1 { 2.0f32 } else { 0.0 })
+            continue
+        }
+        let p=items[(word/2048).to_u64()]
         out[o]=p.x.to_f32()*0.01f32
         out[o+1]=p.y.to_f32()*0.01f32
         out[o+2]=p.z.to_f32()*0.01f32
         out[o+3]=p.height.to_f32()*0.01f32
         for k in 0u64..4 { out[o+4+k]=p.spin[k] }
         out[o+8]=std.f32.from_bits(scratch[i*2+1])
-        out[o+9]=tone(p)
+        out[o+9]=tone(p)+bends[p.slot.to_u64()]
     }
     n.to_u32()
 }
@@ -172,10 +249,24 @@ priv fn tone(p:Item) -> f32 {
     ((h^(h>>15))%256).to_f32()/255.0f32
 }
 
+/// How far from the camera a thing can stand and still throw a shadow into the
+/// near tile: its middle, its corner and half its depth along the light.
+pub const NEAR_CASTERS:f64 = 206.0
+
+/// Which tiles of the shadow map moved: 0 none, 1 near, 2 far. When both did, the
+/// one that was not drawn last comes first, so neither waits longer than a frame.
+pub fn stale_tiles(drawn:[f32;32],now:[f32;32],last:u64) -> u64 {
+    let out=0u64
+    for i in 0u64..32 { if drawn[i]!=now[i] { out=out|(1u64<<(i/16).to_u32()) } }
+    if out==3 { if last==1 { 2 } else { 1 } } else { out }
+}
+
 /// Two shadow cameras for lights[2] in regions.glsl: 32 floats, near tile
 /// first. They move in whole steps, so a still result means the last shadow
 /// map is still right. map is the side of one tile in pixels.
-pub fn cascades(c:Camera,sun:[f64;3],map:f64) -> [f32;32] {
+pub fn cascades(c:Camera,sun:[f64;3],map:f64) -> [f32;32] { cascades_on(c,sun,map,[]) }
+/// The same over land with these heights, see relief_put.
+pub fn cascades_on(c:Camera,sun:[f64;3],map:f64,high:[i16]) -> [f32;32] {
     let out=[0.0f32;32]
     let flat=(sun[0]*sun[0]+sun[2]*sun[2]).sqrt()
     if !(flat>1e-6 && sun[1]>0.0 && map>=64.0) { return out }
@@ -186,6 +277,7 @@ pub fn cascades(c:Camera,sun:[f64;3],map:f64) -> [f32;32] {
         let radius=SHADOW[i]
         let reach=radius*0.62/ahead
         let at=[c.eye[0]+c.forward[0]*reach,c.ground,c.eye[2]+c.forward[2]*reach]
+        at[1]+=relief_at(high,at[0].to_f32(),at[2].to_f32()).to_f64()
         // A step is a whole number of texels and about a thirtieth of the tile.
         let texel=radius*2.0/map
         let stride=texel*(map/64.0).floor()

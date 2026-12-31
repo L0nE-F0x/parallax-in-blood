@@ -142,6 +142,14 @@ test "a plan names the step that is wrong and frames are title, end or different
     let steps:Vec<PlanStep> = []
     assert read_plan("{\"steps\":[{\"ticks\":60,\"z\":-100},{\"ticks\":3,\"x\":50,\"dash\":true,\"jump\":true}]}",mut steps).is_empty()
     assert steps.len()==2 && steps[1].until==63 && steps[1].buttons==(play.DASH|play.JUMP) && steps[0].z== -100
+    // An offer travels beside a look and never reads as one.
+    let bought:Vec<PlanStep> = []
+    assert read_plan("{\"steps\":[{\"ticks\":1,\"pick\":31},{\"ticks\":2,\"pick\":1,\"turn\":9,\"action\":true}]}",mut bought).is_empty()
+    assert bought[0].buttons==31u32<<3 && bought[1].buttons==(play.look_units(9,0)|play.ACTION|8u32)
+    for bad in ["0","32","1.5","true"] {
+        let none:Vec<PlanStep> = []
+        assert read_plan("{\"steps\":[{\"ticks\":1,\"pick\":$bad}]}",mut none).contains("pick from 1 to 31")
+    }
     for bad in [("{","JSON"),("{\"steps\":[]}","steps"),("{\"steps\":[{\"x\":1}]}","Step 1"),("{\"steps\":[{\"ticks\":0}]}","Step 1"),
                 ("{\"steps\":[{\"ticks\":1},{\"ticks\":1,\"x\":101}]}","Step 2"),("{\"steps\":[{\"ticks\":1,\"dash\":1}]}","step 1"),
                 ("{\"steps\":[{\"ticks\":72000},{\"ticks\":1}]}","longer"),("{\"steps\":[{\"ticks\":1.5}]}","Step 1")] {
@@ -305,16 +313,16 @@ test "keys, hearts and the dash meter follow what rules have given the player" {
 }
 
 test "the author's words go in turn to the counters on the screen, and none keeps the old ones" {
-    let own=counter_names("",[true,true,true],"Score")
+    let own=counter_names("",[true,true,true],"Collected","Defeated","Score")
     assert own[0]=="Collected" && own[1]=="Defeated" && own[2]=="Score"
-    assert counter_names("Pots",[true,false,false],"Score")[0]=="Pots" && counter_names("Pots",[false,false,true],"Score")[2]=="Pots"
-    let two=counter_names("Gems, Wolves",[true,true,false],"Score")
+    assert counter_names("Pots",[true,false,false],"Collected","Defeated","Score")[0]=="Pots" && counter_names("Pots",[false,false,true],"Collected","Defeated","Score")[2]=="Pots"
+    let two=counter_names("Gems, Wolves",[true,true,false],"Collected","Defeated","Score")
     assert two[0]=="Gems" && two[1]=="Wolves"
     // With levels the corner has the total, so the points of this one need another word.
-    assert counter_names("",[false,false,true],"This level")[2]=="This level" && counter_names("Pots",[false,false,true],"This level")[2]=="Pots"
+    assert counter_names("",[false,false,true],"Collected","Defeated","This level")[2]=="This level" && counter_names("Pots",[false,false,true],"Collected","Defeated","This level")[2]=="Pots"
     // A missing or empty name keeps its own word, and one too many is left out.
-    let gap=counter_names(" , Wolves,Pots,More",[true,true,true],"Score")
-    assert gap[0]=="Collected" && gap[1]=="Wolves" && gap[2]=="Pots" && counter_names("Gems",[true,true,false],"Score")[1]=="Defeated"
+    let gap=counter_names(" , Wolves,Pots,More",[true,true,true],"Collected","Defeated","Score")
+    assert gap[0]=="Collected" && gap[1]=="Wolves" && gap[2]=="Pots" && counter_names("Gems",[true,true,false],"Collected","Defeated","Score")[1]=="Defeated"
 }
 
 test "the goal line changes when the goal opens, and the screen gets twelve lines" {
@@ -344,8 +352,8 @@ test "a level is edited in the light it is played in" {
         let s=h.doc.settings
         s[40]=2
         let light=Settings { exposure:4,sun:7,cover:3 }
-        let rows=play_looks(s,light).rows
-        let seen=edit_stage(s,light,1.5)
+        let rows=play_looks(s,light,play.AIR_USUAL).rows
+        let seen=edit_stage(s,light,[],1.5)
         assert seen.len()==108 && seen[3]==1.5f32
         // Sun, fill, sky, ground colour and tone are those of the game. Only the mist and the far edge differ.
         for i in 4u64..40u64 { assert i==19 || i==35 || seen[i]==rows[i] }
@@ -460,5 +468,93 @@ test "title camera glides around the player, saves no pose and reaches the autho
         cut_to_game(mut h)
         assert h.blend==1.0 && h.blend_was==1.0
         assert host_camera(h,0.0,row)==host_camera(ref,0.0,still)
+    }
+}
+
+test "language switch on title and pause works without offers or changing the game" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.menu=MENU_TITLE
+        h.saved=true
+        h.studio=false
+        assert host_choices(h)==4 && shop_page(h).1==""
+        h.doc.texts=Vec.filled(play.MAX_TEXTS,"")
+        h.doc.texts[0]="Orchard"
+        h.doc.texts[1]="Find the fruit"
+        h.doc.texts[play.LANGUAGE_TEXT]="English"
+        h.doc.texts[play.TEXT_SET]="Kebun"
+        h.doc.texts[play.TEXT_SET+1]="Cari buah"
+        h.doc.texts[play.TEXT_SET+play.LANGUAGE_TEXT]="Indonesia"
+        let before=play.dump(h.state)
+        assert host_choices(h)==5 && shop_page(h).1=="Indonesia"
+        assert host_key(mut h,KEY_CHOOSE+3) is .Nothing
+        assert h.alternate && h.menu==MENU_TITLE && host_name(h)=="Kebun" && shop_page(h).1=="English"
+        assert host_key(mut h,KEY_CHOOSE) is .Continue
+        h.menu=MENU_NONE
+        h.parts=15
+        host_pause(mut h)
+        assert host_choices(h)==9 && shop_page(h).1=="English"
+        let volumes=h.volumes
+        assert host_key(mut h,KEY_UP) is .Nothing && h.choice==8
+        assert host_key(mut h,KEY_RIGHT) is .Nothing && h.choice==0 && h.volumes==volumes
+        assert host_key(mut h,KEY_CHOOSE+7) is .Nothing && !h.alternate
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.alternate
+        assert play.dump(h.state)==before && h.volumes==volumes && h.menu==MENU_PAUSED
+    }
+}
+
+test "direction uses the live camera and stays outside the middle of the view" {
+    let eye=[0.0f64;8]
+    let aspect=16.0/9.0
+    let none=[0i32;16]
+    assert guide_marker(eye,0.5,aspect,[0.0,0.0,-1.0],false)==none
+    assert guide_marker(eye,0.5,aspect,[0.0,0.0,-1.0],true)==none
+    assert guide_marker(eye,0.0,aspect,[1.0,0.0,1.0],false)==none
+    let right=guide_marker(eye,0.5,aspect,[9.0,0.0,-1.0],false)
+    let left=guide_marker(eye,0.5,aspect,[-9.0,0.0,-1.0],false)
+    assert right[0]>1200 && left[0]<80 && left[0]>0 && left[0]+right[0]==1280
+    assert right[1]==360 && right[0]>right[8] && right[8]>right[4]
+    let back=guide_marker(eye,0.5,aspect,[0.0,0.0,1.0],false)
+    assert back[0]==640 && back[1]>500 && back[1]<600
+    let high=guide_marker(eye,0.5,aspect,[0.0,8.0,-2.0],false)
+    assert high[0]==640 && high[1]<180 && high[1]>80
+    // Quarter turn. The old right-hand target now occupies the middle.
+    eye[3]=std.f64.PI*0.5
+    assert guide_marker(eye,0.5,aspect,[9.0,0.0,-1.0],false)==none
+    let small=guide_marker(eye,0.5,4.0/3.0,[1.0,2.0,3.0],true)
+    for i in 0u64..8 { assert small[2*i]>0 && small[2*i]<1280 && small[2*i+1]>0 && small[2*i+1]<960 }
+}
+
+test "story flashes pause with the desktop clock and thunder does not repeat on load" {
+    provide { std.sys.Host } {
+        let text=std.sys.Fs.read_text("play/samples/minimal.pxs") ?? { assert false; return }
+        let j=grid_fixture()
+        j.editor.slots=4
+        assert install_layout(mut j,text,true)
+        j.editor.scene.game.rules.push([1,0,0,play.LIGHT_START+4,0,5,0])
+        j.editor.scene.game.rules.push([1,0,0,play.FLASH,0,0,0])
+        let h=host_open_in(j,"Garden",false,"",[0u8;32]) ?? { assert false; return }
+        assert h.has_story && walk(mut h,1)
+        host_weather(mut h,j.settings)
+        let peak=h.looks.rows[11]
+        assert h.story.current==[0i32,4,0]
+        assert story_json(h).contains("\"flash\":1000")
+        h.story_calm=true
+        host_weather(mut h,j.settings)
+        assert peak==2.0*h.looks.rows[11]
+        h.menu=MENU_PAUSED
+        assert walk(mut h,32) && h.state.tick==1 && h.story.tick==1
+        h.menu=MENU_NONE
+        assert walk(mut h,23) && h.cues.is_empty()
+        let save=host_save(h)
+        assert walk(mut h,1) && h.cues.len()==1 && h.cues[0].0==25
+        assert host_load(mut h,save.view_of()) && walk(mut h,1) && h.cues.is_empty()
+        assert h.story.current==[0i32,4,400] && play.flash_amount(h.story,false)==0.0
+        assert walk(mut h,36)
+        host_weather(mut h,j.settings)
+        assert h.looks.lantern==1.0 && h.story.current[2]==1000
+        assert host_restart(mut h,1)
+        host_weather(mut h,j.settings)
+        assert h.story.current==[0i32,0,1000] && h.looks.lantern==0.0
     }
 }

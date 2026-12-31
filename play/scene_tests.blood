@@ -20,6 +20,52 @@ priv fn same_rows(a:Doc,b:Doc) -> bool {
     true
 }
 
+test "level drafts keep equipment IDs, names and tuning and clear absent links only" {
+    provide { std.sys.Host } {
+        let minimal=sample("minimal.pxs")?
+        let source=minimal.replace("\n1 1 0 0 ","\n1 1 0 2 ").replace("Hero -","Hero Crew")
+        source.push("@figure 1\n1 1 100 45 125 100 100 100 100 60 3\n")
+        let why=""
+        let plan=draft_level(source,false,[],mut why) ?? { assert false; return }
+        assert plan.kept==[1] && plan.omitted==[2,3] && plan.created.is_empty()
+        assert plan.text.contains("1 Hero Crew\n") && plan.cleared.len()==2
+        assert plan.cleared[0].field=="component.link" && plan.cleared[0].was==2
+        assert plan.cleared[1].field=="figure.look_at" && plan.cleared[1].was==3
+        let doc=parse(plan.text) ?? { assert false; return }
+        assert doc.components[0][3]==0 && doc.systems[0].rows[0][4]==125 && doc.systems[0].rows[0][10]==0
+        assert encode(doc,BOXES) is .Some
+        // In rich the attack fires placement 2. Also hold the other template.
+        let rich=sample("rich.pxs")?
+        let equipped=rich.replace("20 2 100 0 0 0 0 0 0 0 0\n","20 2 100 0 0 0 0 3 0 0 0\n")
+        let earlier=parse(equipped) ?? { assert false; return }
+        assert earlier.settings[44]==3 && faults(earlier).is_empty()
+        for starter in [false,true] {
+            let made=draft_level(equipped,starter,BOXES,mut why) ?? { assert false; return }
+            let after=parse(made.text) ?? { assert false; return }
+            assert made.kept.contains(1) && made.kept.contains(2) && made.kept.contains(3)
+            assert after.settings[9]==2 && after.settings[44]==3 && encode(after,BOXES) is .Some
+            assert after.rules.is_empty() && after.rule_ids.is_empty() && after.next_rule_id==1
+            assert after.text(0).is_empty() && made.text.contains("2 Bolt -")
+        }
+    }
+}
+
+test "level drafts bound goal creation and report missing inputs" {
+    provide { std.sys.Host } {
+        let text=sample("minimal.pxs")?
+        let why=""
+        let edge=text.replace("\n0 4 2 0 1 1 ","\n0 -1850 2 0 1 1 ")
+        let made=draft_level(edge,true,BOXES,mut why) ?? { assert false; return }
+        assert made.created==[4] && made.text.contains("\n0 3 2 5 ") && made.text.contains("\n0 -1842 2 0 2 4 ")
+        assert parse(made.text) is .Some
+        assert draft_level(text.replace("\n0 3 2 4 ","\n0 3 2 2147483647 "),true,BOXES,mut why) is .None
+        assert why.contains("goal")
+        assert draft_level(text,true,[10,20],mut why) is .None && why.contains("slot")
+        assert draft_level(text.replace("\n1 1 0 0 ","\n1 0 0 0 "),false,[],mut why) is .None && why.contains("player")
+        assert draft_level("PARALLAX 6\n",false,[],mut why) is .None && why.contains("cut short")
+    }
+}
+
 test "every sample gives the issue its index promises" {
     provide { std.sys.Host } {
         let text=sample("index.json")?
@@ -37,6 +83,7 @@ test "every sample gives the issue its index promises" {
                 // As bin/play check does it.
                 let issues=check(doc)
                 for i in check_placed(doc,BOXES) { issues.push(i.clone()) }
+                for i in unreached(doc,Brought {},issues).sure { issues.push(i.clone()) }
                 let rows=["{\"code\":\"${i.code}\",\"id\":${i.id}}" for i in issues]
                 if !rows.is_empty() { got="{\"ok\":false,\"issues\":[${std.text.join(rows,",")}]}" }
             } else {

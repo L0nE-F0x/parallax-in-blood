@@ -1,0 +1,91 @@
+namespace parallax
+
+// The volumes in the pause menu: music, effects, voices and ambience in steps
+// of ten percent. They belong to the person and not to a game, so one small
+// file beside the saves holds them for every game of this player.
+priv const VOLUME_ROWS:u64 = 4
+priv const VOLUME_FILE:str = "volumes.txt"
+
+/// Which of the four a game has at all, one bit each. A row for something that
+/// never sounds would only be in the way.
+priv fn volume_parts(h:PlayHost,clips:Clips) -> i32 {
+    let out=2|scene_parts(h.doc.settings,play.room_of(h.doc))
+    for l in h.levels { out|=scene_parts(l.scene.game.settings,play.room_of(game_doc(l.scene))) }
+    for f in clips.files { if f.kind==MUSIC { out|=1 } else if f.kind==VOICE { out|=4 } }
+    out
+}
+
+priv fn scene_parts(s:[i32;48],room:[i32;9]) -> i32 {
+    let airy=room[play.R_WIND]+room[play.R_RAIN]+room[play.R_WATER]+room[play.R_INSECTS]>0
+    (if s[38]>0 || s[42]>0 { 1i32 } else { 0i32 })|(if airy { 8i32 } else { 0i32 })
+}
+
+priv fn volume_rows(h:PlayHost) -> i32 {
+    let n=0i32
+    for i in 0i32..4 { n+=(h.parts>>i)&1 }
+    n
+}
+
+/// The part behind row `k` of the menu.
+priv fn volume_part(h:PlayHost,k:i32) -> Option<u64> {
+    let left=k
+    for i in 0u64..VOLUME_ROWS {
+        if (h.parts>>i.to_i32())&1==0 { continue }
+        if left==0 { return .Some(i) }
+        left-=1
+    }
+    .None
+}
+
+priv fn volume_set(mut h:PlayHost,row:i32,value:i32) {
+    let i=volume_part(h,row) ?? return
+    let v=std.num.clamp(value,0i32,10i32)
+    if v==h.volumes[i] { return }
+    h.volumes[i]=v
+    h.volumes_new=true
+    // The menu's own sound tells how loud effects are now.
+    if i==1 { h.cues.push((20,0.0,0)) }
+}
+
+priv fn volume_turn(mut h:PlayHost,row:i32,by:i32) { if volume_part(h,row) is .Some(i) { volume_set(mut h,row,h.volumes[i]+by) } }
+
+/// For the picture: four values of four bits, then the bits of the rows.
+priv fn volume_word(h:PlayHost) -> i32 {
+    h.volumes[0]|h.volumes[1]<<4|h.volumes[2]<<8|h.volumes[3]<<12|h.parts<<16
+}
+
+/// Half way on the slider sounds half as loud, which is a quarter of the signal.
+priv fn volume_faders(h:PlayHost) -> Faders {
+    let v=[0.0f32;4]
+    for i in 0u64..4 { v[i]=h.volumes[i].to_f32()*0.1; v[i]*=v[i] }
+    Faders { music:v[0],effects:v[1],voices:v[2],ambience:v[3] }
+}
+
+priv fn read_volumes(text:str) -> Option<[i32;4]> {
+    let words=text.trim().split(" ")
+    if words.len()!=4 { return .None }
+    let out=[0i32;4]
+    for i in 0u64..4 {
+        let n=std.num.parse_u64(words[i]) ?? return .None
+        if n>10 { return .None }
+        out[i]=n.to_i32()
+    }
+    .Some(out)
+}
+
+/// A file that is missing or strange changes nothing.
+priv fn volumes_look(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    let dir=play_folder() ?? return
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,VOLUME_FILE),64) ?? return
+    let text=std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) ?? return
+    if read_volumes(text) is .Some(v) { h.volumes=v }
+}
+
+/// Once the menu closes. What cannot be written still holds until the game ends.
+priv fn volumes_keep(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    if !h.volumes_new { return }
+    h.volumes_new=false
+    let dir=play_folder() ?? return
+    let v=h.volumes
+    let _=try std.sys.Fs.write_atomic(std.path.join(dir,VOLUME_FILE),"${v[0]} ${v[1]} ${v[2]} ${v[3]}\n")
+}

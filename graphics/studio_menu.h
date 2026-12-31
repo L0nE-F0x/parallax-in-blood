@@ -68,8 +68,10 @@ static void levels_head(float left,bool edit,float ox,float oy) {
     bool on=edit && *s.root,over=on && inside(ox+8,oy+99,w,50);
     if(over || s.menu==MENU_LEVELS) horizon_key(ox+8,oy+99,w,50,over,horizon_down(over),s.menu==MENU_LEVELS);
     cube(ox+17,oy+115,20,palette_ui->muted);
-    char where[40]="1 metre steps";
+    char where[48]="1 metre steps";
     if(levels.n) SDL_snprintf(where,sizeof where,"Level %d of %d",levels.at+1,levels.n);
+    if(levels.n && far_world.count) SDL_snprintf(where,sizeof where,"Level %d of %d, world + %d",levels.at+1,levels.n,far_world.count);
+    else if(far_world.count) SDL_snprintf(where,sizeof where,"+ %d in the large world",far_world.count);
     clipped(ox+48,oy+105,left-82,15,palette_ui->text,levels.n?levels.name[levels.at]:"Your level");
     label(ox+48,oy+127,13,palette_ui->muted,where);
     if(!on) return;
@@ -101,7 +103,12 @@ static int here_rows(MenuRow *r,bool idle) {
         r[n++]=(MenuRow){132,s.moves,"",idle && s.here && strcmp(s.moves,"Move here"),false};
         r[n++]=(MenuRow){NODES_PASTE_HERE,"Paste here","",idle && s.here && s.clip,false};
     }
-    if(any) {
+    if(far_on()) {
+        r[n++]=(MenuRow){'n',"Duplicate","",idle,false};
+        r[n++]=(MenuRow){'b',"Go to it","",idle,false};
+        r[n++]=(MenuRow){PLANTS_PAGE,"Plant more like this","",idle,false};
+        r[n++]=(MenuRow){'x',"Remove","",idle,false};
+    } else if(any) {
         r[n++]=(MenuRow){'n',"Duplicate","",idle && s.count+s.nactive<=PROP_LIMIT,false};
         r[n++]=(MenuRow){NODES_COPY,"Copy","",idle,false};
         r[n++]=(MenuRow){'b',"Go to it","",idle,false};

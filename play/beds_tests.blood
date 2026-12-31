@@ -1,0 +1,200 @@
+namespace play
+
+// A stream along x through a basin of 30 m x 12 m: 6 m wide, 1.2 m deep, the
+// water 0.2 m below the ground. The player stands on the bank.
+priv fn stream_doc(level:i32) -> Doc {
+    let d=world_of(0)
+    d.items[0].z=8
+    let basin=add(mut d,ZONE,0,0,0,1)
+    let r=wet_row(basin,PART_BASIN,level)
+    r[W_WIDTH]=300
+    r[W_LENGTH]=120
+    r[W_GRID]=10
+    d.systems=[Table { kind:WATER,rows:[move r] },Table { kind:BEDS,rows:[[0,-100,-10,60,12,40],[0,0,15,60,12,40],[0,100,-10,60,12,40]] }]
+    d
+}
+
+priv fn height_of(s:State,id:i32) -> f64 { s.objects[(placed_at(s,id)-1).to_u64()].y }
+priv fn said(d:Doc) -> str {
+    let out=""
+    for i in faults(d) { out.push(i.message) }
+    out
+}
+
+test "a bed is deep in the middle, level at its edge and flat beyond" {
+    let b=beds_of([[0,-100,0,60,12,0],[0,100,0,60,12,0],[3,300,0,80,20,0]])
+    assert b.count.to_u64()<=BED_NODES && close_to(hollow(b,0.0,0.0),1.2) && close_to(hollow(b,30.0,0.0),2.0)
+    assert hollow(b,0.0,3.01)==0.0 && hollow(b,20.0,0.0)==0.0
+    let was=hollow(b,0.0,0.0)
+    for i in 1i32..31 {
+        let now=hollow(b,0.0,i.to_f64()*0.1)
+        assert now<=was && was-now<0.09
+        was=now
+    }
+    // Rough banks wander, and never past the edges that a host is told.
+    let r=beds_of([[0,-100,0,60,12,100],[0,100,0,60,12,100]])
+    let least=9.0f64
+    let most=0.0f64
+    for i in -90i32..91 {
+        let z=0.0f64
+        while hollow(r,i.to_f64()*0.1,z)>0.0 { z+=0.02 }
+        least=smaller(least,z)
+        most=larger(most,z)
+    }
+    assert least>1.5 && least<2.8 && most>3.2 && most<r.high_z
+}
+
+test "a stream holds its water below the ground with shallow banks" {
+    let (s,_)=flood(stream_doc(-2))
+    let p=s.parts.water.pond[0]
+    let dry=0u32
+    let shallow=0u32
+    let deep=0u32
+    for k in p.first.to_u64()..pond_end(p) {
+        let h=s.parts.water.cells[k].h
+        if h==0.0 { dry+=1 } else if h<0.4 { shallow+=1 } else { deep+=1 }
+        assert h<=1.0001
+    }
+    assert dry>100 && shallow>20 && deep>50
+    let before=pond_volume(s.parts.water)
+    soak(mut s,600)
+    // Still water stays still over an uneven bed.
+    assert exact(s) && (pond_volume(s.parts.water)-before).abs()<0.0000001
+    for k in p.first.to_u64()..pond_end(p) { assert s.parts.water.cells[k].vx==0 && s.parts.water.cells[k].vz==0 }
+}
+
+test "the player walks down the bank, wades, swims by the depth here and walks out again" {
+    let d=stream_doc(-2)
+    d.systems[1].rows=[[0,-100,0,80,30,0],[0,100,0,80,30,0]]
+    let (s,_)=flood(d)
+    let least=0.0f64
+    let swam=false
+    let waded=false
+    for _ in 0i32..1500 {
+        let was=s.objects[0].y
+        assert step(mut s,0,-100,0)
+        let p=s.objects[0]
+        least=smaller(least,p.y)
+        assert p.y>=bed_at(s,p.x,p.z)-0.000001 && (p.y-was).abs()<0.2
+        if s.parts.water.swims==1 { swam=true; assert water_at(s,p.x,p.z).level-p.y>0.5*s.tall[0] }
+        else if p.y< -0.3 { waded=true }
+        if p.z< -8.0 { break }
+    }
+    assert waded && swam && least< -0.8
+    assert s.objects[0].z< -7.9 && s.objects[0].y==0.0 && s.grounded==1
+}
+
+test "things lie in a bed, a bridge spans it, and a crate floats at its water" {
+    let d=stream_doc(-2)
+    d.systems[1].rows=[[0,-100,0,60,12,0],[0,100,0,60,12,0]]
+    let stone=add(mut d,SCENERY,-3,0,0,1)
+    let bridge=add(mut d,PLATFORM,4,0,2,4)
+    let crate=add(mut d,CRATE,0,0,0,1)
+    let (s,_)=flood(d)
+    assert height_of(s,stone)< -0.9 && height_of(s,bridge)>= -0.4
+    soak(mut s,360)
+    let c=(placed_at(s,crate)-1).to_u64()
+    let w=water_at(s,s.objects[c].x,s.objects[c].z)
+    assert w.there && (w.level+0.2).abs()<0.03 && (s.objects[c].y+0.5-w.level).abs()<0.08
+}
+
+test "a stream runs from its source to its drain, and a save goes on to the same bytes" {
+    let d=stream_doc(-2)
+    let up=add(mut d,ZONE,-9,0,0,1)
+    let down=add(mut d,ZONE,9,0,0,1)
+    for (id,part) in [(up,PART_SOURCE),(down,PART_DRAIN)] {
+        let r=wet_row(id,part,if part==PART_SOURCE { 0 } else { -4 })
+        r[W_FLOW]=15
+        d.systems[0].rows.push(move r)
+    }
+    let (s,bytes)=flood(d)
+    soak(mut s,1200)
+    assert water_at(s,0.0,1.5).vx>0.1 && exact(s)
+    let saved=dump(s)
+    let t=State {}
+    assert load(mut t,saved,bytes)
+    soak(mut s,300)
+    soak(mut t,300)
+    assert digest(s)==digest(t)
+    t.parts.beds.node[1].deep+=0.1
+    assert !load(mut s,dump(t),bytes)
+}
+
+test "a crate drifts down a stream that is deep enough and never through its bank" {
+    let d=stream_doc(-2)
+    d.systems[1].rows=[[0,-120,-20,80,20,20],[0,0,20,80,20,20],[0,120,-20,80,20,20]]
+    let up=add(mut d,ZONE,-12,-2,0,4)
+    let down=add(mut d,ZONE,12,-2,0,4)
+    let crate=add(mut d,CRATE,-8,0,0,1)
+    for (id,part) in [(up,PART_SOURCE),(down,PART_DRAIN)] {
+        let r=wet_row(id,part,if part==PART_SOURCE { 0 } else { -4 })
+        r[W_FLOW]=27
+        d.systems[0].rows.push(move r)
+    }
+    let (s,_)=flood(d)
+    let i=(placed_at(s,crate)-1).to_u64()
+    for _ in 0i32..40 {
+        soak(mut s,120)
+        let o=s.objects[i]
+        assert o.y>bed_at(s,o.x,o.z)-0.05 && o.y<0.0
+    }
+    assert exact(s) && s.objects[i].x> -4.0
+}
+
+test "a loose ball rolls down into a dry bed and rests there" {
+    let d=world_of(0)
+    d.items[0].z=20
+    let ball=add(mut d,CRATE,2,0,0,1)
+    d.systems=[Table { kind:BODIES,rows:[[ball,40,60,0,1]] },Table { kind:BEDS,rows:[[0,-100,0,80,20,0],[0,100,0,80,20,0]] }]
+    // It starts on the slope of the bank.
+    d.items[(placed_at(flood(d).0,ball)-1).to_u64()].z=3
+    let (s,_)=flood(d)
+    soak(mut s,2400)
+    let i=(placed_at(s,ball)-1).to_u64()
+    let o=s.objects[i]
+    assert o.y< -1.5 && o.z.abs()<1.5 && o.y>bed_at(s,o.x,o.z)-0.1
+}
+
+test "beds that cannot work are refused with what to do about it" {
+    let d=stream_doc(-2)
+    d.settings[33]=5
+    assert said(d).contains("no ground to dig")
+    let e=stream_doc(-2)
+    e.systems[1].rows.push([0,100,-10,60,12,40])
+    assert said(e).contains("the same point")
+    assert said(stream_doc(-2)).is_empty()
+}
+
+test "a host gets the same bed in its own digits" {
+    let (s,_)=flood(stream_doc(-2))
+    let r=bed_rows(s,Land {})
+    let b=s.parts.beds.clone()
+    assert r[0]==b.count.to_f32() && r[4].to_f64()==b.low_x && (r[8]+0.2f32).abs()<0.001f32 && r[9]== -99.0f32
+    for i in 0u64..b.count.to_u64() {
+        assert r[16+4*i].to_f64()==b.node[i].x && r[18+4*i].to_f64()==b.node[i].half
+        let packed=r[19+4*i].to_f64()
+        assert (packed-(packed/8.0).floor()*8.0-b.node[i].deep).abs()<0.0002
+    }
+    // A scene without beds gives none.
+    let (t,_)=flood(tub_doc(10))
+    for v in bed_rows(t,Land {}) { assert v==0.0f32 }
+}
+
+test "a film left on the bank of a stream is not drawn above the water" {
+    let (s,_)=flood(stream_doc(-2))
+    let p=s.parts.water.pond[0]
+    let (wet,film)=(0i32,0i32)
+    for iz in 0i32..p.nz.to_i32() { for ix in 0i32..p.nx.to_i32() {
+        let k=pond_cell(p,ix,iz)
+        if s.parts.water.cells[k].h>0.2 { wet+=1; continue }
+        s.parts.water.cells[k].h=0.01
+        let low=false
+        for (dx,dz) in [(1i32,0i32),(-1,0),(0,1),(0,-1)] {
+            if !inside_pond(p,ix+dx,iz+dz) { continue }
+            let w=s.parts.water.cells[pond_cell(p,ix+dx,iz+dz)]
+            if w.h>0.2 && w.bed+w.h<s.parts.water.cells[k].bed { low=true }
+        }
+        if low { film+=1; assert !wet_cell(s,p,ix,iz) }
+    } }
+    assert wet>0 && film>0
+}

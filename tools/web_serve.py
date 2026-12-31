@@ -15,11 +15,11 @@ import webbrowser
 MANIFEST = "parallax-web.json"
 # 48 MiB of models, 256 MiB of sounds, and the player.
 BUDGET = 320 << 20
-ASSET = re.compile(r"assets/([0-9a-f]{64})\.(js|css|json|wasm|woff2|glb|svg|png|mp3|wav|bin)")
+ASSET = re.compile(r"assets/([0-9a-f]{64})\.(js|css|json|wasm|woff2|woff|ttf|otf|glb|svg|png|jpg|mp3|wav|bin)")
 MODULE = re.compile(r"runtime/([0-9a-f]{20})/([a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+\.js)")
 MIME = {"html": "text/html; charset=utf-8", "css": "text/css; charset=utf-8",
         "json": "application/json", "js": "text/javascript", "wasm": "application/wasm",
-        "woff2": "font/woff2", "svg": "image/svg+xml", "png": "image/png", "glb": "model/gltf-binary", "mp3": "audio/mpeg", "wav": "audio/wav",
+        "woff2": "font/woff2", "woff": "font/woff", "ttf": "font/ttf", "otf": "font/otf", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "glb": "model/gltf-binary", "mp3": "audio/mpeg", "wav": "audio/wav",
         "bin": "application/octet-stream"}
 
 
@@ -89,7 +89,12 @@ def check_scene(files, scene, expected=None):
     for item in assets:
         check(isinstance(item, dict), "Invalid scene asset")
         if "uri" in item:
-            resource(item["uri"], "glb")
+            resource(item["uri"], "bin" if isinstance(item["uri"], str) and item["uri"].endswith(".bin") else "glb")
+            pictures = item.get("sharp", [])
+            check(isinstance(pictures, list), "Invalid pictures of a model")
+            for row in pictures:
+                check(isinstance(row, dict) and type(row.get("image")) is int, "Invalid picture of a model")
+                resource(row.get("uri"), "png" if str(row.get("uri")).endswith(".png") else "jpg")
     heard = data.get("sounds", [])
     check(isinstance(heard, list), "Invalid sound list")
     for item in heard:

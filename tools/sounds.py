@@ -2,12 +2,15 @@
 
 The format is section 15 of PLAY.md."""
 import array
+import contextlib
 import hashlib
 import json
+import os
 import re
 import shutil
 import struct
 import subprocess
+import tempfile
 
 RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000)
 SECONDS = {"effect": 30, "voice": 120, "music": 600}
@@ -16,11 +19,13 @@ FILE_LIMIT = 44 + SECONDS["music"] * 48000 * 4
 PROJECT_LIMIT = 256 << 20
 ORIGINAL_LIMIT = 256 << 20
 CUES = ("dash", "collect", "hit", "defeat", "press", "win", "lose", "shoot", "jump", "land", "open", "checkpoint",
-        "key", "power", "spawn", "push", "respawn")
+        "key", "power", "spawn", "push", "respawn", "thunder", "buy")
 EFFECTS = ("wood", "metal", "coin", "glass", "splash", "step", "switch", "thud")
 ACTIONS = {30: "play", 31: "loop", 32: "stop", 33: "music"}
 FIELDS = {"id", "name", "file", "kind", "volume"}
-IMPORT = r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,119}\.(?:wav|mp3|ogg|WAV|MP3|OGG)"
+NEAR, FAR = 4, 40  # metres: full volume up to the first, silence from the second
+IMPORT = r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,119}\.(?:wav|mp3|ogg|flac|aiff?|m4a|WAV|MP3|OGG|FLAC|AIFF?|M4A)"
+ENDINGS = ("wav", "mp3", "ogg", "flac", "aiff", "m4a")     # of an original that is kept
 PATH = r"sounds/[a-z0-9_]{1,40}_([0-9a-f]{16})"
 HEADER = "<4sI4s4sIHHIIHH4sI"
 LISTEN_MS = 3000
@@ -42,8 +47,8 @@ def listing(doc):
         check(isinstance(rows, list) and 1 <= len(rows) <= MOST, f"sounds needs 1 to {MOST} entries, or leave the key out.")
     before, kinds = 0, {}
     for n, row in enumerate(rows, 1):
-        check(isinstance(row, dict) and FIELDS <= set(row) <= FIELDS | {"original"},
-              f"Sound {n} needs exactly id, name, file, kind and volume, and may have original.")
+        check(isinstance(row, dict) and FIELDS <= set(row) <= FIELDS | {"original", "near", "far"},
+              f"Sound {n} needs exactly id, name, file, kind and volume, and may have original, near and far.")
         check(whole(row["id"], 1, MOST), f"Sound {n}: id must be 1 to {MOST}.")
         check(row["id"] > before, f"Sound {n}: list the sounds by ascending id, each id once.")
         before = row["id"]
@@ -54,8 +59,10 @@ def listing(doc):
         check(whole(row["volume"], 0, 100), f"{called}: volume must be 0 to 100 percent.")
         check(isinstance(row["file"], str) and re.fullmatch(PATH + r"\.wav", row["file"]),
               f"{called}: file must be sounds/<name>_<16 hex digits>.wav, as project_sound writes it.")
-        check("original" not in row or isinstance(row["original"], str) and re.fullmatch(PATH + r"\.(wav|mp3|ogg)", row["original"]),
+        check("original" not in row or isinstance(row["original"], str) and re.fullmatch(PATH + rf"\.({'|'.join(ENDINGS)})", row["original"]),
               f"{called}: original must be a file in sounds, as project_sound writes it.")
+        check(whole(row.get("near", NEAR), 0, 399) and whole(row.get("far", FAR), 1, 400) and row.get("near", NEAR) < row.get("far", FAR),
+              f"{called}: near and far are whole metres up to 400, and near ({NEAR} if absent) is below far ({FAR}).")
         kinds[before] = row["kind"]
     check(isinstance(cues, dict) and set(cues) <= set(CUES), f"cues takes only {', '.join(CUES)}.")
     for cue, ident in cues.items():
@@ -141,11 +148,16 @@ def audition(program, row, mode, clip):
     return {**seen, "silent": seen["peak_db"] is None, "bytes": len(wav), "sha256": hashlib.sha256(wav).hexdigest()}, wav
 
 
+class TooLong(ValueError):
+    pass
+
+
 def in_time(called, kind, seconds):
     most = SECONDS[kind]
     longer = next((k for k, s in SECONDS.items() if s >= seconds), None)
-    check(seconds <= most, f"{called} has {seconds:.1f} s, and {kind} has at most {most} s."
-          + (f" Cut it, or import it as {longer}." if longer else " Cut it."))
+    if seconds > most:
+        raise TooLong(f"{called} has {seconds:.1f} s, and {kind} has at most {most} s."
+                      + (f" Cut it, or import it as {longer}." if longer else " Cut it."))
 
 
 def known(raw):
@@ -154,6 +166,12 @@ def known(raw):
         return "wav"
     if raw[:4] == b"OggS":
         return "ogg"
+    if raw[:4] == b"fLaC":
+        return "flac"
+    if raw[:4] == b"FORM" and raw[8:12] in (b"AIFF", b"AIFC"):
+        return "aiff"
+    if raw[4:8] == b"ftyp" and raw[8:12] in (b"M4A ", b"mp42", b"mp41", b"isom", b"iso2", b"dash"):
+        return "m4a"
     if raw[:3] == b"ID3" or len(raw) > 1 and raw[0] == 0xff and raw[1] & 0xe6 == 0xe2:  # Layer III
         return "mp3"
     return None
@@ -196,18 +214,28 @@ def samples(raw):
 
 def by_ffmpeg(tool, raw, form, seconds, *more):
     """The file as WAV. ffmpeg sees only the bytes, opens nothing and writes no more than `seconds`."""
-    run = subprocess.run([tool, "-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "pipe", "-f", form, "-i", "pipe:0",
-                          "-map", "0:a:0", "-t", str(seconds), *more, "-c:a", "pcm_s16le", "-bitexact", "-f", "wav", "pipe:1"],
-                         input=raw, capture_output=True, timeout=300)
+    with tempfile.TemporaryDirectory(prefix="px-sound-") if form == "m4a" else contextlib.nullcontext() as folder:
+        source = "pipe:0"
+        if folder:      # Its table of contents is often at the end, so ffmpeg has to jump about in it.
+            source = os.path.join(folder, "sound.m4a")
+            with open(source, "xb") as f:
+                f.write(raw)
+        run = subprocess.run([tool, "-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "pipe,file" if folder else "pipe", "-f", "mov" if folder else form,
+                              *(["-enable_drefs", "0", "-use_absolute_path", "0"] if folder else []), "-i", source,
+                              "-map", "0:a:0", "-t", str(seconds), *more, "-c:a", "pcm_s16le", "-bitexact", "-f", "wav", "pipe:1"],
+                             input=b"" if folder else raw, capture_output=True, timeout=300)
     if run.returncode or not run.stdout:
         said = re.sub(r"[^ -~]+", " ", run.stderr.decode("utf-8", "replace")).strip()
-        raise ValueError(f"ffmpeg could not read this {form.upper()} file" + (f": {said[:200]}" if said else "."))
+        said = re.sub(r"\[[^\]]* @ 0x[0-9a-f]+\] ?|Error opening input files?:? ?|file pipe:0\. ?", "", said).strip()
+        if re.fullmatch(r"(?:(?:End of file|Invalid data found when processing input|moov atom not found) ?)*", said):
+            raise ValueError(f"This {form.upper()} file is cut off or damaged. Export or download it again.")
+        raise ValueError(f"ffmpeg could not read this {form.upper()} file: {said[:200]}")
     return run.stdout
 
 
 def convert(raw, file, kind):
     """(the file in the one form, what was done to its samples or None)"""
-    form, want = known(raw), file.rpartition(".")[2].lower()
+    form, want = known(raw), {"aif": "aiff"}.get(end := file.rpartition(".")[2].lower(), end)
     if form != want:
         raise ValueError(f"{file} is not {'a' if want == 'wav' else 'an'} {want.upper()} file" + (
             f", its content is {form.upper()}. Rename it." if form else
@@ -223,6 +251,9 @@ def convert(raw, file, kind):
             # One second more than allowed is enough to notice that a file is too long.
             limit = SECONDS[kind] + 1
             out = by_ffmpeg(tool, raw, form, limit)
+            if form == "flac" and len(raw) > 26 and (whole := int.from_bytes(raw[18:26], "big") & (1 << 36) - 1):
+                rate, channels = struct.unpack_from("<I", out, 24)[0], struct.unpack_from("<H", out, 22)[0]
+                check((len(out) - 44) // (2 * channels) >= min(whole, limit * rate) - 1, f"{file} is cut off. Export or download it again.")
             channels, rate = struct.unpack_from("<HI", out, 22)
             if channels > 2 or rate not in RATES:
                 rate = next((r for r in RATES if r >= rate), RATES[-1])
@@ -268,19 +299,25 @@ def gapless(raw):
     return raw[at:at + 1].isalpha() and int.from_bytes(raw[at + 21:at + 23], "big") >> 4 > 0
 
 
-def named(raw):
-    """(sound, what names it, whether it plays as music) for every sound that a scene names, without knowing its tables."""
+def references(raw):
+    """(sound, rule index or None for soundtrack, action) for each scene reference."""
     lines = raw.decode("ascii").splitlines()
     if not lines or lines[0] != "PARALLAX 6":
         return
     placements, components, rules, *_ = map(int, lines[2].split())
     if music := int(lines[3].split()[42]):
-        yield music, "the setting soundtrack", "music"
+        yield music, None, "music"
     for i, line in enumerate(lines[4 + placements + components:][:rules]):
         row = [int(n) for n in line.split()]
         action = ACTIONS.get(row[3])
         if action and row[5] > 0:
-            yield row[5], f"rule {i}", action
+            yield row[5], i, action
+
+
+def named(raw):
+    """(sound, what names it, action) for every sound used by a scene."""
+    for ident, index, action in references(raw):
+        yield ident, "the setting soundtrack" if index is None else f"rule {index}", action
 
 
 def shipped(doc, scenes):

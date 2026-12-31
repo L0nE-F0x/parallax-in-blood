@@ -214,7 +214,9 @@ export function texture(file,info,images,budget,linear=false) {
   budget.encodedBytes+=length;
   check(budget.encodedBytes<=134217728&&width>0&&height>0&&width<=4096&&height<=4096&&budget.pixels<=16777216&&images.size<32,
     'image budget exceeded');
-  const item={data,width,height,mime:source.mimeType,formats:format};
+  // Only a PNG with a palette, or with alpha, can have holes. Its byte 25 says so.
+  const holes=source.mimeType==='image/png'&&data.getUint8(25)>2;
+  const item={data,width,height,mime:source.mimeType,formats:format,holes};
   images.set(tex.source,item);
   return item;
 }
@@ -239,7 +241,7 @@ function material(file,id,geo,images,budget,glow,surfaceMaps) {
   for(const map of maps)if(map!==undefined)at(file.doc.textures,dict(map)?map.index:-1,'texture');
   const glowing=!maps[2],finished=!maps[3];
   const color=values(p.baseColorFactor??[1,1,1,1],4,unit).slice(0,3);
-  const roughness=finished?p.roughnessFactor??.7:.7,metallic=finished?p.metallicFactor??0:0;
+  const roughness=finished?p.roughnessFactor??1:.7,metallic=finished?p.metallicFactor??0:0;
   const strength=ext.KHR_materials_emissive_strength?.emissiveStrength??1;
   check(unit(roughness)&&unit(metallic)&&real(strength)&&strength>=0,'invalid material factor');
   const factor=values(m.emissiveFactor??[0,0,0],3,unit).map(v=>v*strength);
@@ -335,22 +337,33 @@ export async function decodeImages(images) {
   const owned=[];
   const dispose=()=>{for(const map of owned)map.close();owned.length=0;};
   try{
-    for(const image of images.values()){
-      const map=await createImageBitmap(image.blob,
-        {premultiplyAlpha:'none',colorSpaceConversion:'none',imageOrientation:'none'});
-      owned.push(map);
-      check(map.width===image.width&&map.height===image.height,'image dimensions changed on decode');
+    // The browser decodes on several threads. Wait for all of them, also after
+    // a failure, so that every picture is owned and can be closed.
+    const list=[...images.values()];
+    const maps=await Promise.allSettled(list.map(async image=>createImageBitmap(image.blob,
+      {premultiplyAlpha:'none',colorSpaceConversion:'none',imageOrientation:'none'})));
+    for(const {value} of maps)if(value)owned.push(value);
+    for(const [i,{reason,value}] of maps.entries()){
+      if(!value)throw reason;
+      check(value.width===list[i].width&&value.height===list[i].height,'image dimensions changed on decode');
     }
     // Do not publish a half-decoded set on codec failure.
     let i=0;
     for(const image of images.values()){
-      for(const mat of image.materials)mat.map=owned[i];
+      for(const mat of image.materials){mat.map=owned[i];if(image.holes)mat.holes=true;}
       i++;
     }
   } catch(error) {
     dispose();
     throw new Error('GLB: image decode failed ('+error.message+')');
   }
+  // Another picture for the same image, once it is here. Gives back the one before.
+  dispose.swap=(source,map)=>{
+    const {materials}=images.get(source),old=materials[0].map;
+    for(const mat of materials)mat.map=map;
+    owned[owned.indexOf(old)]=map;
+    return old;
+  };
   return dispose;
 }
 

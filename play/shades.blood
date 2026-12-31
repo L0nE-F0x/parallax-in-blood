@@ -1,0 +1,134 @@
+namespace play
+
+// Which lamps throw shadows on the desktop, and the six cameras of each. The
+// choice is that of browser/play/lampshade.js. The hosts keep the maps and draw
+// one again only when something in its light has moved. Only drawn.
+
+/// So many lamps have a map at once.
+pub const SHADES:u64 = 4
+/// Numbers for each: its light from 1 or 0 for none, weight, near and reach,
+/// its place and the cosine of its cone (-2 shines all round), six matrices from
+/// the world of the casters, then the way it shines and a 0.
+pub const SHADE_ROW:u64 = 108
+/// Pixels along one side of a cube on high. Half of it on balanced.
+pub const SHADE_SIDE:u64 = 512
+
+// Right, up and forward of each side, as lampSide() in shaders/look.glsl.
+priv const SIDES:[[f64;9];6] = [
+    [0.0,0.0,1.0, 0.0,1.0,0.0, 1.0,0.0,0.0],[0.0,0.0,-1.0, 0.0,1.0,0.0, -1.0,0.0,0.0],
+    [1.0,0.0,0.0, 0.0,0.0,1.0, 0.0,1.0,0.0],[-1.0,0.0,0.0, 0.0,0.0,1.0, 0.0,-1.0,0.0],
+    [-1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0],[1.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,-1.0]]
+
+/// The lamp that each map holds, so that a lamp keeps its map.
+pub struct Shades { pub keys:[[f32;4];4] = [[0.0f32;4];4] }
+
+/// What one camera sees, wide enough for any corner of its picture.
+pub struct Sight {
+    pub eye:[f64;3] = [0.0;3]
+    pub ahead:[f64;3] = [0.0,0.0,1.0]
+    pub wide:f64 = 1.0 // tangent from the middle to a corner
+}
+
+priv fn in_sight(v:Sight,x:f64,y:f64,z:f64,reach:f64) -> bool {
+    let d=[x-v.eye[0],y-v.eye[1],z-v.eye[2]]
+    let along=d[0]*v.ahead[0]+d[1]*v.ahead[1]+d[2]*v.ahead[2]
+    let off=larger(0.0,d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-along*along).sqrt()
+    let slant=(1.0+v.wide*v.wide).sqrt()
+    off-along*v.wide<=reach*slant && along>= -reach
+}
+
+/// The rows for the hosts, or nothing. `lights` is what shine() gave, `skip`
+/// the light from 1 that has a map of its own, and `lift` how much higher the
+/// casters stand than the lights. By place alone, so a flame that flickers
+/// never swaps maps. The last ones fade before they leave.
+pub fn Shades.pick(mut s:Shades,lights:[f32],focus:[f64;3],v:Sight,most:u64,skip:u32,lift:f64) -> Vec<f32> {
+    let found:Vec<(f64,u64)> = []
+    for i in 0u64..lights.len()/12 {
+        let at=i*12
+        let reach=lights[at+3].to_f64()
+        if i+1==skip.to_u64() || reach<=0.0 || lights[at+4]+lights[at+5]+lights[at+6]<=0.0 { continue }
+        let (x,y,z)=(lights[at].to_f64(),lights[at+1].to_f64(),lights[at+2].to_f64())
+        if !in_sight(v,x,y,z,reach) { continue }
+        let gap=((x-focus[0])*(x-focus[0])+(y-focus[1])*(y-focus[1])+(z-focus[2])*(z-focus[2])).sqrt()
+        let mark=(reach/(reach+gap))*(reach/(reach+gap))
+        let k=found.len()
+        found.push((mark,i))
+        while k>0 && found[k-1].0<mark {
+            found[k]=found[k-1]
+            k-=1
+        }
+        found[k]=(mark,i)
+    }
+    let room=std.num.min(most,SHADES)
+    let next=if found.len()>room { found[room].0 } else { 0.0 }
+    let taken=[0u64;4]    // the light in each map, from 1
+    let weight=[0.0f64;4]
+    let waiting:Vec<(u64,f64)> = []
+    for k in 0u64..std.num.min(found.len(),room) {
+        let w=if next>0.0 { limit((found[k].0/next-1.0)/0.15,0.0,1.0) } else { 1.0 }
+        if w<=0.0 { continue }
+        let i=found[k].1
+        let kept=false
+        for j in 0u64..SHADES {
+            if kept || taken[j]>0 || !holds(s,j,lights,i) { continue }
+            taken[j]=i+1
+            weight[j]=w
+            kept=true
+        }
+        if !kept { waiting.push((i,w)) }
+    }
+    for (i,w) in waiting {
+        for j in 0u64..SHADES {
+            if taken[j]>0 { continue }
+            taken[j]=i+1
+            weight[j]=w
+            break
+        }
+    }
+    let out:Vec<f32> = Vec.with_capacity(SHADES*SHADE_ROW)
+    let any=false
+    for j in 0u64..SHADES {
+        if taken[j]==0 {
+            for _ in 0u64..SHADE_ROW { out.push(0.0) }
+            continue
+        }
+        any=true
+        let at=(taken[j]-1)*12
+        for k in 0u64..4u64 { s.keys[j][k]=lights[at+k] }
+        let reach=lights[at+3].to_f64()
+        let close=reach/160.0
+        let p=[lights[at].to_f64(),lights[at+1].to_f64()+lift,lights[at+2].to_f64()]
+        for n in [taken[j].to_f64(),weight[j],close,reach,p[0],p[1],p[2],lights[at+7].to_f64()] { out.push(n.to_f32()) }
+        for side in 0u64..6u64 { for n in lamp_camera(p,close,reach,side) { out.push(n) } }
+        for k in 8u64..11u64 { out.push(lights[at+k]) }
+        out.push(0.0)
+    }
+    if any { out } else { [] }
+}
+
+priv fn holds(s:Shades,j:u64,lights:[f32],i:u64) -> bool {
+    for k in 0u64..4u64 { if s.keys[j][k]!=lights[i*12+k] { return false } }
+    true
+}
+
+/// The camera of one side, a little wider than a quarter turn. Then the filter
+/// never reads past the edge of its picture.
+priv fn lamp_camera(p:[f64;3],close:f64,reach:f64,side:u64) -> [f32;16] {
+    let m=[0.0f32;16]
+    let s=SIDES[side]
+    let k=1.0-4.0/SHADE_SIDE.to_f64()*2.0
+    let a=(reach+close)/(reach-close)
+    let along=[0.0f64;3]
+    for i in 0u64..3u64 {
+        for j in 0u64..3u64 { along[i]+=s[i*3+j]*p[j] }
+        m[i*4]=(k*s[i]).to_f32()
+        m[i*4+1]=(k*s[3+i]).to_f32()
+        m[i*4+2]=(a*s[6+i]).to_f32()
+        m[i*4+3]=s[6+i].to_f32()
+    }
+    m[12]=(-k*along[0]).to_f32()
+    m[13]=(-k*along[1]).to_f32()
+    m[14]=(-2.0*reach*close/(reach-close)-a*along[2]).to_f32()
+    m[15]=(-along[2]).to_f32()
+    m
+}

@@ -1,0 +1,144 @@
+namespace parallax
+
+// The Levels page uses the same private stage, validation and publication
+// as project_prefab. No shell command or path comes from a group's label.
+priv const L_LINK:i32 = 12
+
+priv struct LinkPanel {
+    name:str = ""
+    source:i32 = 0
+    pivot:i32 = 0
+    count:i32 = 0
+    overrides:i32 = 0
+}
+
+priv fn link_panel_name(name:str) -> bool {
+    if name.len()==0 || name.len()>24 { return false }
+    for i in 0u64..name.len() {
+        let c=name.byte(i)
+        if c>=65 && c<=90 || c>=97 && c<=122 { continue }
+        if i==0 || !(c==45 || c==95 || c>=48 && c<=57) { return false }
+    }
+    true
+}
+
+priv fn link_panels(mut t:Sheet,raw:str) -> bool {
+    let doc=std.json.Value.parse(raw) ?? return false
+    let schema=doc.get_view("schema") ?? return false
+    if schema.as_i64()!=.Some(1i64) { return false }
+    let .Object { keys,values }=doc.get("sets") ?? .Null else { return false }
+    if keys.len()>32 { return false }
+    for i in 0u64..keys.len() {
+        if !link_panel_name(keys[i]) { return false }
+        let entry=values[i]
+        let file=level_word(entry,"file")
+        let ids=entry.get_view("ids") ?? return false
+        let pivot=(ids.at_view(0) ?? return false).as_i64() ?? return false
+        if pivot<1 || pivot>2147483646 { return false }
+        let panel=LinkPanel { name:keys[i].clone(),pivot:pivot.to_i32() }
+        for k in 0u64..t.levels.len() { if t.levels[k].scene==file { panel.source=k.to_i32()+1 } }
+        let members=entry.get_view("members") ?? return false
+        if members.len()>128 { return false }
+        panel.count=members.len().to_i32()
+        for j in 0u64..members.len() {
+            let row=members.at_view(j) ?? return false
+            let f=level_word(row,"file")
+            for k in 0u64..t.levels.len() { if t.levels[k].scene==f { t.linked[k]+=1 } }
+            let pins=row.get_view("pins") ?? return false
+            if pins.len()>0 { panel.overrides+=1 }
+        }
+        t.groups.push(move panel)
+    }
+    true
+}
+
+priv fn links_read(mut t:Sheet,p:Project) {
+    if t.link_manifest==p.manifest { return }
+    t.link_manifest=p.manifest.clone()
+    t.groups=[]
+    t.linked=[0i32;12]
+    t.link_error=false
+    let raw=link_metadata(p.manifest)
+    if !raw.is_empty() && !link_panels(mut t,raw) {
+        t.link_error=true
+        t.groups=[]
+        t.linked=[0i32;12]
+    }
+}
+
+priv fn link_page(mut t:Sheet) {
+    if t.link_error { hint(mut t,"The linked group list needs repair. Check the last update in Changes."); return }
+    if t.groups.is_empty() { return }
+    head(mut t,"Linked groups")
+    for i in 0u64..t.groups.len() {
+        let g=t.groups[i].clone()
+        if g.source==0 { hint(mut t,"${g.name} needs its source level. Restore the previous list."); continue }
+        let extra=if g.overrides==0 { "" } else { "  /  ${g.overrides} with local edits" }
+        hint(mut t,"Source ${g.pivot} on level ${g.source}  /  ${g.count} copies$extra")
+        if !(std.os.target() is .Windows) {
+            let code=act(mut t,.Level,Field { index:t.at,row:L_LINK },i.to_i32())
+            press(mut t,"Update ${g.name}",false,code)
+        }
+    }
+    hint(mut t,"Edit and save the source first. Review the affected copies before applying.")
+}
+
+priv fn link_scene_label(t:Sheet,k:u64) -> str {
+    let count=t.linked[k]
+    let here=k==t.at.to_u64()
+    if count==0 { return if here { "open now" } else { t.levels[k].scene.clone() } }
+    let shown=if count==1 { "1 linked copy" } else { "$count linked copies" }
+    if here { "open now  /  $shown" } else { shown }
+}
+
+priv fn link_take(mut p:Project,mut j:Journey,hash:str) -> bool needs { Desktop,std.sys.Fs } {
+    let next=project_text(p.root,"parallax.json",65536) ?? return false
+    if level_hash(next)!=hash { return false }
+    let read=parse_project(next) ?? return false
+    if !read.levels_problem.is_empty() || level_base_for_links(p.manifest)!=level_base_for_links(next) { return false }
+    let rows=level_rows(read)
+    if rows.len()!=level_rows(p).len() || p.at>=rows.len() { return false }
+    let file=rows[p.at].scene
+    let text=project_text(p.root,file,PROJECT_SCENE_BYTES) ?? return false
+    let (layout,settings)=validated_layout(j,text,true,p.slots) ?? return false
+    let replaced=p.scene!=file || p.original!=text
+    p.manifest=next.clone()
+    p.levels=read.levels.clone()
+    p.scenes=read_scenes(p)
+    if replaced {
+        level_display(mut p,mut j,file,text,move layout,settings)
+        draft_tell(p)
+    }
+    true
+}
+
+priv fn level_base_for_links(manifest:str) -> str { without(manifest,["levels","scene","prefabs"]) }
+
+priv fn link_update_from_sheet(mut p:Project,mut j:Journey,mut t:Sheet,w:LevelWish,answer:i32) -> str needs { Desktop,std.sys.Fs } {
+    if answer!=0 && answer!=1 { return "" }
+    if project_dirty(p,j) { return "This level has unsaved edits. Save or undo before updating copies." }
+    if !project_current(p) || !link_panel_name(w.text) { return "A saved level changed. Reload and preview again." }
+    let files:Vec<str> = if p.levels.is_empty() { [p.original.clone()] } else { p.scenes.clone() }
+    let hashes=std.text.join([std.json.encode(level_hash(s)) for s in files],",")
+    let wish="{\"prefab\":${std.json.encode(w.text)},\"revision\":${std.json.encode(w.revision)},\"manifest\":\"${level_hash(p.manifest)}\",\"scenes\":[$hashes]}"
+    let buf=Vec.filled(8192,0u8)
+    let n=Desktop.world_edit(p.root,p.scene,wish,mut buf.view_of_mut())
+    let missing="Cannot confirm the update. Check History and the installed project tools before retrying."
+    if n<=0 { return missing }
+    let response=std.json.Value.parse(std.text.from_utf8(buf.slice(0,n.to_u64())) ?? return missing) ?? return missing
+    if !json_true(response,"ok") { return level_word(response,"reason") }
+    if json_true(response,"unchanged") { return "All copies of ${w.text} are up to date." }
+    if answer==0 {
+        let confirm=w.clone()
+        confirm.revision=level_word(response,"revision")
+        if confirm.revision.len()!=64 { return missing }
+        let message=level_word(response,"message")
+        level_ask(mut t,confirm,1,["Update ${w.text}?","$message Restore previous list can undo this update.","Update copies","Cancel"])
+        return ""
+    }
+    if !link_take(mut p,mut j,level_word(response,"manifest")) { return "Update saved. Reload to see the latest project." }
+    t.rule= -1
+    t.open=0
+    Desktop.cut()
+    "Updated ${w.text}. Restore previous list can undo this update."
+}

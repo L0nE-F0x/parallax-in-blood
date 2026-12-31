@@ -12,9 +12,6 @@ priv const CODE_WORDS:u64 = 16384                // of a crash
 priv const CODE_FILES:u64 = 64                   // as in tools/game_code.py
 priv const CODE_BYTES:u64 = 1048576
 priv const CODE_PROGRAM:u64 = 67108864
-pub const CODE_LEVELS:str = "Own code works in a game with one level so far. Take out the other levels, or the folder game."
-
-pub const CODE_WORLD:str = "Own code does not work in a game inside a large world so far. Take out the folder game, or the large world."
 
 /// Holds the process. Whoever makes one closes it: `defer Code.close(move code)`.
 pub struct Code {
@@ -28,10 +25,18 @@ pub fn Code.close(move c:Code) needs { std.sys.Process } {
     Vec.drain_with(move child) { move x => x.abort() }
 }
 
-priv fn code_start(mut c:Code,program:str) -> bool needs { std.sys.Process } {
+/// Resolve only the world's own project folders. Each level can have
+/// a different world, or share one with a previously visited level.
+priv fn code_start(mut c:Code,program:str,root:str,h:PlayHost) -> bool needs { std.sys.Process } {
     code_end(mut c)
     let cmd=std.sys.command(program)
     cmd.args=["serve"]
+    if has_levels(h) {
+        for k in 0u64..h.levels.len() {
+            let world=h.levels[k].world
+            if !world.is_empty() { cmd.args.push("--world"); cmd.args.push("${k+1}=$root/$world") }
+        }
+    } else if !h.world.is_empty() { cmd.args.push("--world"); cmd.args.push("1=$root/${h.world}") }
     cmd.env=.Some([])
     let how=std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.Capture,own_group:false,reset_sigpipe:true }
     let one=try { std.sys.spawn_io(cmd,how)? } catch { std.sys.IoError { .. } => { c.problem="The program with the project's own code does not start."; return false } }
@@ -121,7 +126,7 @@ pub fn code_reason(words:str,killed:bool) -> str {
         if to>end+7 { place=words[at..to] }
     }
     let what=if words.contains("budget") { "A tick took too long: a loop without end, or more work than TICK_LIMIT allows." }
-        else if words.contains("stack overflow") { "The code calls itself without end, or too deeply." }
+        else if words.contains("stack overflow") { "The game used up its stack. Usually the code calls itself without end, or too deeply." }
         else if words.contains("bounds_check") || words.contains("out of bounds for") { "The code asked for a part of a list or text that is not there." }
         else if words.contains("division_by_zero") { "A whole number was divided by zero." }
         else if words.contains("integer_overflow") { "A whole number got too large or too small for its type." }
@@ -135,34 +140,81 @@ pub fn code_reason(words:str,killed:bool) -> str {
 /// Put the answer where the next host_restart, host_tick or host_load takes it.
 priv fn code_give(mut h:PlayHost,answer:Option<Vec<u8>>) -> bool {
     let body=answer ?? return false
-    let n=std.mem.size_of<play.State>()
+    if body.len()<play.PLAIN_STATE+8 { return false }
+    let n=body.len()-8
     let s=play.State {}
-    if body.len()!=n+8 || !play.take_dump(mut s,body.slice(0,n)) { return false }
+    if !play.take_dump(mut s,body.slice(0,n)) { return false }
     h.run=std.bytes.load_u64_le(body,n)
     h.given=[move s]
     true
 }
 
 /// From now on this program has the rules of the game. "" or why not.
-pub fn code_join(mut h:PlayHost,mut c:Code,program:str) -> str needs { std.sys.Process } {
-    if has_levels(h) { return CODE_LEVELS }
-    if !h.world.is_empty() { return CODE_WORLD }
-    if !code_start(mut c,program) { return c.problem.clone() }
+pub fn code_join(mut h:PlayHost,mut c:Code,root:str,program:str) -> str needs { std.sys.Process } {
+    if !code_start(mut c,program,root,h) { return c.problem.clone() }
+    // Game code can add points in a scene without any score rules.
+    h.points=true
     h.own=true
     if own_restart(mut h,mut c,1) { "" } else if c.problem.is_empty() { "The game could not start." } else { c.problem.clone() }
 }
 
 /// host_restart for every game.
 pub fn own_restart(mut h:PlayHost,mut c:Code,seed:u32) -> bool needs { std.sys.Process } {
-    if h.own && !code_give(mut h,code_ask(mut c,play.ASK_START,seed,0,0,h.payload)) { return false }
-    host_restart(mut h,seed)
+    if !h.own { return host_restart(mut h,seed) }
+    let answer=if has_levels(h) { code_ask(mut c,play.ASK_START,seed,0,h.first,h.file) }
+               else { code_ask(mut c,play.ASK_START,seed,0,0,h.payload) }
+    if !code_give(mut h,answer) || !host_restart(mut h,seed) { return false }
+    if has_levels(h) { h.back=code_ask(mut c,play.ASK_SAVE,0,0,0,[]) ?? return false }
+    true
+}
+
+/// Retry the level from its original entry, keeping any later checkpoint.
+priv fn own_again(mut h:PlayHost,mut c:Code,seed:u32) -> bool needs { std.sys.Process } {
+    if h.own && !code_give(mut h,code_ask(mut c,play.ASK_AGAIN,seed,0,0,[])) { return false }
+    h.begun=false
+    host_again(mut h,seed)
+}
+
+/// Continue from a checkpoint or the save prepared for the level card.
+priv fn own_back(mut h:PlayHost,mut c:Code) -> bool needs { std.sys.Process } {
+    if !h.own { return host_back(mut h) }
+    let data=h.back.clone()
+    if !own_load(mut h,mut c,data) { return false }
+    if h.state.tick==0 { h.intro=OPENING_HINT }
+    true
+}
+
+/// Keep the won level visible, including its digest, until Continue.
+priv fn own_ahead(mut h:PlayHost,mut c:Code) -> bool needs { std.sys.Process } {
+    let save=code_ask(mut c,play.ASK_AHEAD,0,0,0,[]) ?? return false
+    if save.is_empty() { return false }
+    h.back=move save
+    h.back_tick=0
+    h.begun=true
+    true
 }
 
 /// host_tick for every game.
 pub fn own_tick(mut h:PlayHost,mut c:Code,x:i32,z:i32,buttons:u32) -> bool needs { std.sys.Process } {
-    if h.own && h.menu==MENU_NONE && h.state.status==play.PLAYING &&
-       !code_give(mut h,code_ask(mut c,play.ASK_TICK,x.to_u32(),z.to_u32(),buttons,[])) { return false }
-    host_tick(mut h,x,z,buttons)
+    if !h.own { return host_tick(mut h,x,z,buttons) }
+    let running=h.menu==MENU_NONE && h.state.status==play.PLAYING
+    if running && !code_give(mut h,code_ask(mut c,play.ASK_TICK,x.to_u32(),z.to_u32(),buttons,[])) { return false }
+    if !host_tick(mut h,x,z,buttons) { return false }
+    if running && has_levels(h) {
+        if h.state.status==play.WON && !last_level(h) { return own_ahead(mut h,mut c) }
+        if h.checkpointed && h.state.status==play.PLAYING && h.state.tick==h.back_tick {
+            h.back=code_ask(mut c,play.ASK_SAVE,0,0,0,[]) ?? return false
+        }
+    }
+    true
+}
+
+/// The rules of one tick with own code, for a run without a picture.
+priv fn own_rules(mut h:PlayHost,mut c:Code,x:i32,z:i32,buttons:u32) -> bool needs { std.sys.Process } {
+    if !code_give(mut h,code_ask(mut c,play.ASK_TICK,x.to_u32(),z.to_u32(),buttons,[])) { return false }
+    h.state=h.given.pop() ?? return false
+    h.land.sync_scenery(h.state)
+    true
 }
 
 /// host_save for every game.
@@ -178,7 +230,9 @@ pub fn own_load(mut h:PlayHost,mut c:Code,data:[u8]) -> bool needs { std.sys.Pro
 
 /// host_probe for every game.
 pub fn own_probe(mut h:PlayHost,mut c:Code,data:[u8]) -> Option<(play.State,play.Place)> needs { std.sys.Process } {
+    let digest=h.run
     if h.own && !code_give(mut h,code_ask(mut c,play.ASK_LOAD,1,0,0,data)) { return .None }
+    h.run=digest
     let found=host_probe(h,data)
     h.given=[]
     found
@@ -237,8 +291,9 @@ priv fn code_program(root:str,mut program:str) -> str needs { Desktop,std.sys.Fs
 }
 
 /// Let the project's own code take part in an opened game, if there is any. An
-/// exported game brings its program along. "" or why it cannot be played.
-priv fn code_open(mut h:PlayHost,mut c:Code,root:str) -> str needs { Desktop,std.sys.Fs,std.sys.Process } {
+/// exported game brings its program along. `worlds` is the folder with its large
+/// world. "" or why it cannot be played.
+priv fn code_open(mut h:PlayHost,mut c:Code,root:str,worlds:str) -> str needs { Desktop,std.sys.Fs,std.sys.Process } {
     let program=""
     if packaged() {
         let path="${bin_dir() ?? ""}code${if std.os.target() is .Windows { ".exe" } else { "" }}"
@@ -248,7 +303,7 @@ priv fn code_open(mut h:PlayHost,mut c:Code,root:str) -> str needs { Desktop,std
         if !why.is_empty() { return why }
     }
     if program.is_empty() { code_end(mut c); return if h.own { NOT_BUILT } else { "" } }
-    code_join(mut h,mut c,program)
+    code_join(mut h,mut c,worlds,program)
 }
 
 /// A packaged executable uses only its own adjacent files.

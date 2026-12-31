@@ -5,8 +5,9 @@ python3 -IB tools/test_rig.py [NEW_EVIDENCE_DIRECTORY]
 """
 from array import array
 import json
-from math import acos, asin, degrees, dist
+from math import acos, asin, degrees, dist, sqrt
 from pathlib import Path
+from random import Random
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -651,8 +652,46 @@ def exercise_traverse(folder):
         print(name, "traverse", json.dumps(played))
 
 
+def exercise_reach(folder):
+    """Hands on points that an arm can reach, read back from the finished file by its own forward pass."""
+    folder.mkdir(parents=True, exist_ok=True)
+    dice, worst, count = Random(17), 0.0, 0
+    for name, sizes in (("usual", {}), ("lanky", {"arms": 1.6, "legs": 0.7}), ("stout", {"arms": 0.7, "width": 1.5, "head": 1.4})):
+        source = folder / f"{name}.glb"
+        source.write_bytes(make_character(kind="humanoid", name=name, proportions=sizes)[0])
+        for clip, ticks, holds in ((0, 384, 8), (1, 96, 4)):
+            contacts, slot = [], ticks // holds
+            for k in range(holds):
+                start, end = k*slot + 5, (k + 1)*slot - 5
+                poses = [{n["name"]: n for n in run("rig", source, clip, t)["nodes"]} for t in range(start, end + 1, 4)]
+                for side in "LR":
+                    chain = [poses[0][n + side] for n in ("arm", "fore", "hand")]
+                    long = sum(dist(a["position"], b["position"]) for a, b in zip(chain, chain[1:]))
+                    # In front and to the side of the shoulder, at 30 to 90 % of the arm in every tick of the hold.
+                    for _ in range(500):
+                        way = [(0.2 + dice.random())*(1 if side == "L" else -1), dice.uniform(-1, 1), dice.uniform(-0.2, 1)]
+                        size = dice.uniform(0.4, 0.85)*long/sqrt(sum(v*v for v in way))
+                        target = [a + b*size for a, b in zip(chain[0]["position"], way)]
+                        if all(0.3*long < dist(p["arm" + side]["position"], target) < 0.9*long for p in poses):
+                            break
+                    else:
+                        raise AssertionError((name, clip, k, "no point stays within reach"))
+                    pole = [chain[0]["position"][0]*1.5, chain[0]["position"][1] - long, -2*long]
+                    contacts.append(dict(chain=[n["id"] for n in chain], target=target, pole=pole, start=start, end=end, blend=4))
+            plan, out = folder / f"{name}-{clip}.json", folder / f"{name}-{clip}.glb"
+            plan.write_text(json.dumps(dict(schema=1, clip=clip, contacts=contacts)))
+            report = run("pin", source, plan, out)
+            for c, r in zip(contacts, report["contacts"]):
+                assert r["unreachable"] == 0 and r["after_max_m"] < 0.001, (name, clip, r)
+                nodes = {n["id"]: n["position"] for n in run("rig", out, clip, (c["start"] + c["end"])//2)["nodes"]}
+                worst, count = max(worst, dist(nodes[c["chain"][2]], c["target"]), r["after_max_m"]), count + 1
+    assert worst < 0.001, worst
+    print(f"reach {count} hand targets, worst error {worst*1000:.4f} mm on characters about 1 m tall")
+
+
 def check(folder):
     exercise_suits(folder)
+    exercise_reach(folder / "reach")
     exercise_stairs(folder / "stairs")
     exercise_traverse(folder / "traverse")
     exercise_relay(folder)

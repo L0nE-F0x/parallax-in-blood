@@ -1,0 +1,708 @@
+namespace play
+
+// Loose bodies: placements that fall, tip, roll, stack and can be pushed. Each
+// stays one of the 128 objects, so rules, templates, saves and hosts treat it
+// like any other. Who owns its place: this file, from the moment it is in the
+// game. The exact pose is in Loose. After each tick the object table gets an
+// upright box around it, which is what shots, triggers and walkers' paths see.
+// Whoever stands on a body or walks against it meets the exact shape.
+//
+// The solver is engine/rigid.blood. Here is only what a game adds: who takes
+// part, how strong the player is, and what is heard.
+priv const LOOSE_NEAR:f64 = 48.0        // m from the player in a large world. Others wait.
+priv const PLAYER_PUSH:f64 = 1200.0     // N, three times as much in a dash
+priv const PLAYER_KG:f64 = 80.0
+priv const SHOT_KICK:f64 = 20.0         // N·s
+priv const SWING_KICK:f64 = 90.0
+priv const HERE:u32 = 1                 // its pose is in use
+
+@repr(C) @derive(Copy)
+pub struct LooseBody {
+    pub center:[f64;3] = [0.0;3]
+    pub rotation:[f64;4] = [0.0,0.0,0.0,1.0]
+    pub velocity:[f64;3] = [0.0;3]
+    pub spin:[f64;3] = [0.0;3]
+    pub yaw:f64 = 0.0                   // at the start, also of things that are no bodies
+    pub quiet:u32 = 0
+    pub bits:u32 = 0
+    pub heard:u32 = 0                   // silent until this tick
+    pub kg:u32 = 0                      // 0: not a body
+    pub half:[u32;3] = [0;3]            // micrometres
+    pub look:u32 = 0                    // friction, then bounce·256 in hundredths, then shape·65536
+}
+
+@repr(C)
+pub struct Loose {
+    pub body:[LooseBody;128] = [LooseBody {};128]
+    pub solid:[u32;4] = [0;4]           // what else was solid in the last tick
+    pub memory:engine.RigidMemory = engine.RigidMemory {}
+}
+
+priv fn is_loose(s:State,i:u64) -> bool { is(s.parts.used,1u32<<BODIES.to_u32()) && s.parts.loose.body[i].kg>0 }
+priv fn is_ball(b:LooseBody) -> bool { (b.look>>16)==1 }
+priv fn half_of(b:LooseBody) -> [f64;3] { [b.half[0].to_f64()/1000000.0,b.half[1].to_f64()/1000000.0,b.half[2].to_f64()/1000000.0] }
+
+priv fn dot3(a:[f64;3],b:[f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn cross3(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]] }
+priv fn along3(a:[f64;3],b:[f64;3],k:f64) -> [f64;3] { [a[0]+b[0]*k,a[1]+b[1]*k,a[2]+b[2]*k] }
+
+/// The three axes of a rotation in the world.
+priv fn axes_of(q:[f64;4]) -> [[f64;3];3] {
+    let (x,y,z,w)=(q[0],q[1],q[2],q[3])
+    [[1.0-2.0*(y*y+z*z),2.0*(x*y+w*z),2.0*(x*z-w*y)],
+     [2.0*(x*y-w*z),1.0-2.0*(x*x+z*z),2.0*(y*z+w*x)],
+     [2.0*(x*z+w*y),2.0*(y*z-w*x),1.0-2.0*(x*x+y*y)]]
+}
+
+/// From its own axes to the world, and back.
+priv fn out_of(a:[[f64;3];3],v:[f64;3]) -> [f64;3] { along3(along3(along3([0.0;3],a[0],v[0]),a[1],v[1]),a[2],v[2]) }
+priv fn into(a:[[f64;3];3],v:[f64;3]) -> [f64;3] { [dot3(a[0],v),dot3(a[1],v),dot3(a[2],v)] }
+
+priv fn upright(yaw:f64) -> [f64;4] {
+    let (sin,cos)=sin_cos(yaw/TURN*0.5)
+    [0.0,sin,0.0,cos]
+}
+
+/// The upright box around a body. Its axis nearest to the vertical counts as up.
+priv fn hull_of(b:LooseBody) -> Block {
+    let h=half_of(b)
+    let c=b.center
+    if is_ball(b) { return Block { x:c[0],y:c[1]-h[1],z:c[2],half_x:h[1],half_z:h[1],reach:h[1],tall:2.0*h[1],round:true } }
+    let a=axes_of(b.rotation)
+    let up=if a[1][1].abs()>=0.7071 { 1u64 } else if a[0][1].abs()>a[2][1].abs() { 0u64 } else { 2u64 }
+    // Block's X runs along (cos, -sin) and its Z along (sin, cos).
+    let p=if up==0 { a[2] } else { a[0] }
+    let long=distance(p[0],p[2])
+    let (sin,cos)=if up==0 { (p[0]/long,p[2]/long) } else { (-p[2]/long,p[0]/long) }
+    let (hx,hy,hz)=(0.0f64,0.0f64,0.0f64)
+    for i in 0u64..3 {
+        hx+=(a[i][0]*cos-a[i][2]*sin).abs()*h[i]
+        hy+=a[i][1].abs()*h[i]
+        hz+=(a[i][0]*sin+a[i][2]*cos).abs()*h[i]
+    }
+    Block { x:c[0],y:c[1]-hy,z:c[2],half_x:hx,half_z:hz,reach:distance(hx,hz),tall:2.0*hy,sin,cos }
+}
+
+priv fn write_hull(mut s:State,i:u64) {
+    let b=hull_of(s.parts.loose.body[i])
+    s.objects[i].x=b.x
+    s.objects[i].y=b.y
+    s.objects[i].z=b.z
+    s.objects[i].yaw=atan2(b.sin,b.cos)
+    s.sin_yaw[i]=b.sin
+    s.cos_yaw[i]=b.cos
+    write_size(mut s,i,b)
+}
+
+priv fn write_size(mut s:State,i:u64,b:Block) {
+    s.half_x[i]=b.half_x
+    s.half_z[i]=b.half_z
+    s.reach[i]=b.reach
+    s.tall[i]=b.tall
+    mark(mut s,i,ROUND,b.round)
+}
+
+/// Stand it upright and still where the object table says.
+priv fn stand_loose(mut s:State,i:u64) {
+    let b=s.parts.loose.body[i]
+    if b.bits==0 && s.parent[i]>0 { b.yaw=s.objects[i].yaw }
+    let p=s.objects[i]
+    b.center=[p.x,p.y+half_of(b)[1],p.z]
+    b.rotation=upright(b.yaw)
+    b.velocity=[0.0;3]
+    b.spin=[0.0;3]
+    b.quiet=0
+    b.bits=HERE
+    s.parts.loose.body[i]=b
+    write_hull(mut s,i)
+}
+
+priv fn start_loose(mut s:State,t:Table) {
+    for i in 0u64..s.base.to_u64() { s.parts.loose.body[i].yaw=s.objects[i].yaw }
+    for r in t.rows {
+        for i in 0u64..s.base.to_u64() {
+            if s.objects[i].id!=r[0].to_u32() { continue }
+            let half=[s.half_x[i],s.tall[i]*0.5,s.half_z[i]]
+            // A ball is as wide as it is high.
+            if r[4]==1 { half=[half[1];3] }
+            let b=s.parts.loose.body[i]
+            b.kg=r[1].to_u32()
+            b.look=(r[2]+r[3]*256+r[4]*65536).to_u32()
+            for k in 0u64..3 { b.half[k]=larger(1000.0,half[k]*1000000.0+0.5).to_u32() }
+            s.parts.loose.body[i]=b
+            stand_loose(mut s,i)
+            if !present(s,i) { s.parts.loose.body[i].bits=0 }
+        }
+    }
+    for i in 0u64..s.base.to_u64() { if is_solid(s,i) && !is_loose(s,i) { bit_set(mut s.parts.loose.solid,i.to_u32(),true) } }
+}
+
+/// A copy has the body of its template. It is placed in the next tick, since
+/// whoever made the copy may still move it.
+priv fn copy_loose(mut s:State,i:u64,t:u64) {
+    let b=s.parts.loose.body[t]
+    s.parts.loose.body[i]=LooseBody { kg:b.kg,half:b.half,look:b.look }
+}
+
+/// The size that a body has while it stands upright.
+priv fn plain_size(mut s:State,i:u64,b:LooseBody) { write_size(mut s,i,hull_of(LooseBody { half:b.half,look:b.look })) }
+
+/// A copy leaves the table, which then holds what its template has.
+priv fn drop_loose(mut s:State,i:u64) {
+    if !is_loose(s,i) { return }
+    for k in 0u64..s.base.to_u64() {
+        if s.objects[k].id!=s.objects[i].source { continue }
+        let b=s.parts.loose.body[k]
+        plain_size(mut s,i,b)
+        break
+    }
+    s.parts.loose.body[i]=LooseBody {}
+}
+
+/// Speed of the point p of a body.
+priv fn speed_at(b:LooseBody,p:[f64;3]) -> [f64;3] { along3(b.velocity,cross3(b.spin,along3(p,b.center,-1.0)),1.0) }
+
+/// Hit a body at p with an impulse in N·s.
+priv fn knock(mut s:State,i:u64,p:[f64;3],push:[f64;3]) {
+    if !is_loose(s,i) || !is(s.parts.loose.body[i].bits,HERE) { return }
+    let b=s.parts.loose.body[i]
+    let h=half_of(b)
+    let kg=b.kg.to_f64()
+    b.velocity=along3(b.velocity,push,1.0/kg)
+    let turn=cross3(along3(p,b.center,-1.0),push)
+    let a=axes_of(b.rotation)
+    let l=into(a,turn)
+    for k in 0u64..3 {
+        let (u,v)=(h[(k+1)%3],h[(k+2)%3])
+        l[k]*=if is_ball(b) { 2.5/(kg*u*u) } else { 3.0/(kg*(u*u+v*v)) }
+    }
+    b.spin=along3(b.spin,out_of(a,l),1.0)
+    b.quiet=0
+    s.parts.loose.body[i]=b
+}
+
+/// A swing moves what it hits, once.
+priv fn swing_at_loose(mut s:State) {
+    if !uses(s,BODIES) { return }
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    for i in 0u64..s.count.to_u64() {
+        if !is_loose(s,i) || !present(s,i) || s.struck[i]==s.swing_from { continue }
+        if !overlaps(p.y,s.tall[me],s.objects[i].y,s.tall[i]) || !touches(s,i,p.x,p.z,s.reach[me]+1.2) { continue }
+        let c=s.parts.loose.body[i].center
+        let d=distance(c[0]-p.x,c[2]-p.z)
+        if d>0.001 && ((c[0]-p.x)*s.face_x+(c[2]-p.z)*s.face_z)/d<0.2 && !touches(s,i,p.x,p.z,s.reach[me]+0.2) { continue }
+        if !damageable(s,i) { s.struck[i]=s.swing_from }
+        let y=limit(p.y+s.tall[me]*0.6,s.objects[i].y,s.objects[i].y+s.tall[i])
+        knock(mut s,i,[c[0],y,c[2]],[s.face_x*SWING_KICK,0.0,s.face_z*SWING_KICK])
+    }
+}
+
+// ---- Standing on a body and walking against it -------------------------------
+
+/// Height of its surface above a point, if there is any.
+priv fn top_above(b:LooseBody,x:f64,z:f64) -> Option<f64> {
+    let h=half_of(b)
+    let from=[x-b.center[0],0.0,z-b.center[2]]
+    if is_ball(b) {
+        let q=h[1]*h[1]-squared(from[0],from[2])
+        return if q<0.0 { .None } else { .Some(b.center[1]+q.sqrt()) }
+    }
+    let a=axes_of(b.rotation)
+    let (low,high)=(-1000.0f64,1000.0f64)
+    for i in 0u64..3 {
+        let p=dot3(from,a[i])
+        let v=a[i][1]
+        if v.abs()<0.000000001 {
+            if p.abs()>h[i] { return .None }
+            continue
+        }
+        let (s,t)=((-h[i]-p)/v,(h[i]-p)/v)
+        low=larger(low,smaller(s,t))
+        high=smaller(high,larger(s,t))
+    }
+    if low>high { .None } else { .Some(b.center[1]+high) }
+}
+
+/// The surface that carries feet of radius r: under their middle, or else the
+/// highest near their edge.
+priv fn loose_top(s:State,i:u64,x:f64,z:f64,r:f64) -> Option<f64> {
+    let b=s.parts.loose.body[i]
+    if top_above(b,x,z) is .Some(y) { return .Some(y) }
+    let best:Option<f64> = .None
+    for d in [(1.0f64,0.0f64),(-1.0,0.0),(0.0,1.0),(0.0,-1.0)] {
+        if top_above(b,x+d.0*r*0.8,z+d.1*r*0.8) is .Some(y) { if y>(best ?? -100000.0) { best=.Some(y) } }
+    }
+    best
+}
+
+priv struct Outline {
+    x:[f64;40] = [0.0;40]
+    z:[f64;40] = [0.0;40]
+    n:u64 = 0
+}
+
+priv fn Outline.add(mut o:Outline,x:f64,z:f64) {
+    // In the order of x, then z, as the hull below wants them.
+    let k=o.n
+    while k>0 && (o.x[k-1]>x || (o.x[k-1]==x && o.z[k-1]>z)) {
+        o.x[k]=o.x[k-1]
+        o.z[k]=o.z[k-1]
+        k-=1
+    }
+    o.x[k]=x
+    o.z[k]=z
+    o.n+=1
+}
+
+/// The outline of the part of a box between two heights, seen from above.
+priv fn slab_of(b:LooseBody,low:f64,high:f64) -> Outline {
+    let h=half_of(b)
+    let a=axes_of(b.rotation)
+    let p=[[0.0f64;3];8]
+    for k in 0u64..8 {
+        p[k]=along3(b.center,out_of(a,[if k&1==0 { -h[0] } else { h[0] },if k&2==0 { -h[1] } else { h[1] },if k&4==0 { -h[2] } else { h[2] }]),1.0)
+    }
+    let all=Outline {}
+    for k in 0u64..8 {
+        if p[k][1]>=low && p[k][1]<=high { all.add(p[k][0],p[k][2]) }
+        for bit in [1u64,2,4] {
+            if k&bit!=0 { continue }
+            let (s,t)=(p[k],p[k|bit])
+            for y in [low,high] {
+                if (s[1]<y)==(t[1]<y) { continue }
+                let f=(y-s[1])/(t[1]-s[1])
+                all.add(s[0]+(t[0]-s[0])*f,s[2]+(t[2]-s[2])*f)
+            }
+        }
+    }
+    all
+}
+
+/// Turn left at q on the way from p to t?
+priv fn left_of(o:Outline,p:u64,q:u64,x:f64,z:f64) -> bool { (o.x[q]-o.x[p])*(z-o.z[p])-(o.z[q]-o.z[p])*(x-o.x[p])>0.0000000001 }
+
+priv fn around(all:Outline) -> Outline {
+    let o=Outline {}
+    for half in 0i32..2 {
+        let from=o.n
+        for i in 0u64..all.n {
+            let k=if half==0 { i } else { all.n-1-i }
+            while o.n>=from+2 && !left_of(o,o.n-2,o.n-1,all.x[k],all.z[k]) { o.n-=1 }
+            o.x[o.n]=all.x[k]
+            o.z[o.n]=all.z[k]
+            o.n+=1
+        }
+        // The last point of one half is the first of the other.
+        if o.n>from { o.n-=1 }
+    }
+    if o.n==0 && all.n>0 { o.x[0]=all.x[0]; o.z[0]=all.z[0]; o.n=1 }
+    o
+}
+
+/// way_out for the exact shape of a body between two heights.
+priv fn loose_out(b:LooseBody,x:f64,z:f64,r:f64,low:f64,high:f64) -> (f64,f64,f64) {
+    if is_ball(b) {
+        let h=half_of(b)[1]
+        let up=limit(b.center[1],low,high)-b.center[1]
+        if up.abs()>=h { return (0.0,0.0,0.0) }
+        return way_out(Block { x:b.center[0],z:b.center[2],reach:(h*h-up*up).sqrt(),round:true },x,z,r)
+    }
+    let o=around(slab_of(b,low,high))
+    if o.n==0 { return (0.0,0.0,0.0) }
+    let inside=o.n>=3
+    let (near,nx,nz)=(1000000.0f64,0.0f64,0.0f64)
+    let (least,ix,iz)=(1000000.0f64,0.0f64,0.0f64)
+    for k in 0u64..o.n {
+        let m=(k+1)%o.n
+        let (ex,ez)=(o.x[m]-o.x[k],o.z[m]-o.z[k])
+        let long=distance(ex,ez)
+        let (px,pz)=(x-o.x[k],z-o.z[k])
+        let f=if long<0.000000001 { 0.0 } else { limit((px*ex+pz*ez)/(long*long),0.0,1.0) }
+        let (gx,gz)=(px-ex*f,pz-ez*f)
+        let d=distance(gx,gz)
+        if d<near { near=d; nx=gx; nz=gz }
+        if long<0.000000001 { continue }
+        // Counterclockwise from +X to +Z, so outside is on the right.
+        let out=(px*ez-pz*ex)/long
+        if out>0.0 { inside=false }
+        if -out<least { least= -out; ix=ez/long; iz= -ex/long }
+    }
+    if inside { return (ix,iz,least+r) }
+    if near>=r || near<0.000000001 { return (0.0,0.0,0.0) }
+    (nx/near,nz/near,r-near)
+}
+
+/// Shortest way out of solid k for a walker between two heights.
+@inline priv fn way_past(s:State,k:u64,x:f64,z:f64,r:f64,low:f64,high:f64) -> (f64,f64,f64) {
+    if is_loose(s,k) { loose_out(s.parts.loose.body[k],x,z,r,low,high) } else { way_out(block_of(s,k),x,z,r) }
+}
+
+/// How far a floor that spins turns in a tick, in radians. One that turns to
+/// face the player takes nobody round: it would never get there.
+priv fn turn_of(s:State,k:u64) -> f64 {
+    if s.motion[k]!=SPIN || is_loose(s,k) || !present(s,k) || is(s.live[k],PULLED) { 0.0 } else { s.speed[k].to_f64()/360.0*TURN*DT }
+}
+
+/// The same for whoever stands on thing k: crates on it turn along.
+priv fn turn_under(s:State,near:Solids,k:u64) -> f64 {
+    let at=k
+    for _ in 0i32..8 {
+        if s.role[at]!=CRATE || is_loose(s,at) { return turn_of(s,at) }
+        let (top,on)=floor_under(s,near,s.objects[at].x,s.objects[at].z,0.1,s.objects[at].y,at)
+        if on==0 || on==LAND || top<s.objects[at].y-0.001 { return 0.0 }
+        at=(on-1).to_u64()
+    }
+    0.0
+}
+
+/// How far whoever stands on thing k is carried in this tick, when k turns by `turn`.
+priv fn carried(s:State,k:u64,turn:f64,x:f64,y:f64,z:f64) -> (f64,f64) {
+    if !is_loose(s,k) {
+        if turn==0.0 { return (s.step_x[k],s.step_z[k]) }
+        let (sin,cos)=sin_cos(turn/TURN)
+        // Seen from where k was, for it has already moved.
+        let (dx,dz)=(x-s.objects[k].x+s.step_x[k],z-s.objects[k].z+s.step_z[k])
+        return (s.step_x[k]+cos*dx+sin*dz-dx,s.step_z[k]+cos*dz-sin*dx-dz)
+    }
+    if s.step_x[k]==0.0 && s.step_y[k]==0.0 && s.step_z[k]==0.0 { return (0.0,0.0) }
+    let v=speed_at(s.parts.loose.body[k],[x,y,z])
+    (v[0]*DT,v[2]*DT)
+}
+
+// ---- One tick ------------------------------------------------------------------
+
+/// What does not answer to forces, as a thing for the solver.
+priv fn fixed_thing(b:Block,id:u32) -> engine.Rigid {
+    let t=engine.Rigid { kind:if b.round { engine.RIGID_POST } else { engine.RIGID_BOX } }
+    t.body.id=id
+    t.body.center=[b.x,b.y+b.tall*0.5,b.z]
+    t.body.size=if b.round { [2.0*b.reach,b.tall,2.0*b.reach] } else { [2.0*b.half_x,b.tall,2.0*b.half_z] }
+    // Half of the angle, without a function for angles.
+    let c=(larger(0.0,0.5+0.5*b.cos)).sqrt()
+    let q=if c>0.001 { [b.sin/(2.0*c),c] } else { [1.0f64,0.0] }
+    let k=1.0/(q[0]*q[0]+q[1]*q[1]).sqrt()
+    t.body.rotation=[0.0,q[0]*k,0.0,q[1]*k]
+    t.body.kg=0.0
+    t.body.friction=0.8
+    t
+}
+
+/// Something that moves by a plan has already done so. The solver wants it
+/// where the tick began and moves everything together, or what rides on it
+/// would be a tick behind: inside a lift that rises, above one that sinks.
+priv fn moved_thing(s:State,k:u64) -> engine.Rigid {
+    let b=block_of(s,k)
+    b.x-=s.step_x[k]
+    b.y-=s.step_y[k]
+    b.z-=s.step_z[k]
+    let turn=turn_of(s,k)
+    if turn!=0.0 {
+        let (sin,cos)=sin_cos((s.objects[k].yaw-turn)/TURN)
+        b.sin=sin
+        b.cos=cos
+    }
+    let t=fixed_thing(b,k.to_u32()+1)
+    t.body.velocity=[s.step_x[k]/DT,s.step_y[k]/DT,s.step_z[k]/DT]
+    t.body.spin=[0.0,turn/DT,0.0]
+    t
+}
+
+priv fn loose_thing(b:LooseBody,i:u64) -> engine.Rigid {
+    let h=half_of(b)
+    engine.Rigid {
+        body:engine.BoxBody { id:i.to_u32()+1,center:b.center,size:[2.0*h[0],2.0*h[1],2.0*h[2]],rotation:b.rotation,velocity:b.velocity,spin:b.spin,
+            kg:b.kg.to_f64(),friction:(b.look&255).to_f64()/100.0,bounce:((b.look>>8)&255).to_f64()/100.0 },
+        kind:if is_ball(b) { engine.RIGID_BALL } else { engine.RIGID_BOX },quiet:b.quiet,
+    }
+}
+
+/// Wake what lies within a hand's breadth of thing k.
+priv fn rouse_near(mut s:State,k:u64) {
+    if !uses(s,BODIES) { return }
+    let b=block_of(s,k)
+    for i in 0u64..s.count.to_u64() {
+        if !is_loose(s,i) || !overlaps(b.y-0.1,b.tall+0.2,s.objects[i].y,s.tall[i]) { continue }
+        if stands_in(b,s.objects[i].x,s.objects[i].z,s.reach[i]+0.1) { s.parts.loose.body[i].quiet=0 }
+    }
+}
+
+priv fn rouse_all(mut s:State) { if uses(s,BODIES) { for i in 0u64..128 { s.parts.loose.body[i].quiet=0 } } }
+
+/// Whoever walks pushes with limited strength toward where they want to go.
+priv fn walker(s:State,i:u64,vx:f64,vz:f64,most:f64) -> engine.Rigid {
+    let p=s.objects[i]
+    // What a step climbs is stood on and not pushed.
+    let tall=larger(0.1,s.tall[i]-STEP_UP)
+    let t=fixed_thing(Block { x:p.x,y:p.y+s.tall[i]-tall,z:p.z,reach:s.reach[i],tall,round:true },i.to_u32()+1)
+    t.body.friction=0.0
+    t.body.velocity=[vx,0.0,vz]
+    t.most=most
+    t
+}
+
+/// Buoyancy and the drag of the flow. The solver holds a force for a whole tick,
+/// and in that time water throws up what is light and lets it fall again. So the
+/// force is that of the place where the tick ends, and the water that has to move
+/// along makes the body slower to turn round, though no heavier.
+priv fn soak_loose(s:State,b:LooseBody,mut t:engine.Rigid) {
+    if !uses(s,WATER) { return }
+    let h=half_of(b)
+    let c=along3(b.center,b.velocity,DT)
+    let hull=Hull { x:c[0],y:c[1],z:c[2],hx:h[0],hy:h[1],hz:h[2],
+        vx:b.velocity[0],vy:b.velocity[1],vz:b.velocity[2],wx:b.spin[0],wy:b.spin[1],wz:b.spin[2] }
+    // A ball has no corners to turn into the water.
+    if !is_ball(b) {
+        let (q,w,k)=(b.rotation,b.spin,DT*0.5)
+        let x=q[0]+k*(w[0]*q[3]+w[1]*q[2]-w[2]*q[1])
+        let y=q[1]+k*(w[1]*q[3]+w[2]*q[0]-w[0]*q[2])
+        let z=q[2]+k*(w[2]*q[3]+w[0]*q[1]-w[1]*q[0])
+        let r=q[3]-k*(w[0]*q[0]+w[1]*q[1]+w[2]*q[2])
+        let n=1.0/(x*x+y*y+z*z+r*r).sqrt()
+        hull.qx=x*n
+        hull.qy=y*n
+        hull.qz=z*n
+        hull.qw=r*n
+    }
+    let w=water_force(s,hull)
+    if w.under<=0.0 { return }
+    // The part of the box that is body and under water. Of a ball it is a cap.
+    let fill=if is_ball(b) { 0.5235987755982988*w.under*(3.0-2.0*w.under) } else { 1.0 }
+    let g=tenths(s.settings[7])
+    let volume=8000.0*h[0]*h[1]*h[2]
+    let up=axes_of([hull.qx,hull.qy,hull.qz,hull.qw])
+    let high=2.0*(up[0][1].abs()*h[0]+up[1][1].abs()*h[1]+up[2][1].abs()*h[2])
+    let heavy=volume*fill*w.under*HEAVE*DT+2.0*volume/high*g*DT*DT
+    t.force=along3(t.force,[w.fx,w.fy+volume*w.under*(g-GRAVITY_WATER),w.fz],fill)
+    t.force[1]+=heavy*g
+    t.twist=along3(t.twist,[w.tx,w.ty,w.tz],fill)
+    t.body.kg+=heavy
+    t.quiet=0
+}
+
+/// Everything that can move by itself comes first, in the order of the table.
+priv struct LooseCast {
+    w:engine.RigidWorld = engine.RigidWorld {}
+    who:Vec<u64> = []           // object of each mover
+    at:[u64;128] = [1000;128]   // the thing of each object
+}
+
+priv fn loose_cast(mut s:State,near:Solids) -> LooseCast {
+    let c=LooseCast {}
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    let far:Vec<u64> = []
+    for i in 0u64..s.count.to_u64() {
+        if !is_loose(s,i) || !present(s,i) { continue }
+        if !near.land.is_empty() && distance(s.objects[i].x-p.x,s.objects[i].z-p.z)>LOOSE_NEAR { far.push(i); continue }
+        if s.grounded==1 && s.support==i.to_u32()+1 && (s.step_x[me]!=0.0 || s.step_y[me]!=0.0 || s.step_z[me]!=0.0) { s.parts.loose.body[i].quiet=0 }
+        let b=s.parts.loose.body[i]
+        let t=loose_thing(b,i)
+        if s.grounded==1 && s.support==i.to_u32()+1 && alive(s) {
+            // Light things would leave under the weight of a player.
+            t.force=[0.0,-smaller(PLAYER_KG,b.kg.to_f64()*4.0)*tenths(s.settings[7]),0.0]
+            t.twist=cross3(along3([p.x,p.y,p.z],b.center,-1.0),t.force)
+        }
+        soak_loose(s,b,mut t)
+        // Water is never quite still.
+        if t.quiet==0 { s.parts.loose.body[i].quiet=0 }
+        c.at[i]=c.who.len()
+        c.who.push(i)
+        c.w.things.push(t)
+    }
+    c.w.movers=c.who.len()
+    if c.w.movers==0 { return move c }
+    for i in far {
+        let t=loose_thing(s.parts.loose.body[i],i)
+        t.body.kg=0.0
+        t.body.velocity=[0.0;3]
+        t.body.spin=[0.0;3]
+        c.at[i]=c.w.things.len()
+        c.w.things.push(t)
+    }
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if is_loose(s,k) { continue }
+        c.at[k]=c.w.things.len()
+        c.w.things.push(moved_thing(s,k))
+    }
+    // The floor of a basin above the ground.
+    if uses(s,WATER) { for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        if p.floor<=0.0 { continue }
+        let (hx,hz)=(p.step*p.nx.to_f64()*0.5,p.step*p.nz.to_f64()*0.5)
+        c.w.things.push(fixed_thing(Block { x:p.x+hx,y:0.0,z:p.z+hz,half_x:hx,half_z:hz,reach:distance(hx,hz),tall:p.floor },200+n.to_u32()))
+    } }
+    if alive(s) {
+        let strong=PLAYER_PUSH*(if s.tick<s.dash_until { 3.0 } else { 1.0 })
+        c.w.things.push(walker(s,me,s.vel_x,s.vel_z,strong))
+    }
+    for i in 0u64..s.count.to_u64() {
+        if (s.role[i]==ENEMY || s.role[i]==ALLY) && present(s,i) && !is_solid(s,i) {
+            let t=walker(s,i,s.step_x[i]/DT,s.step_z[i]/DT,PLAYER_PUSH*0.5)
+            t.body.center[0]-=s.step_x[i]
+            t.body.center[2]-=s.step_z[i]
+            c.w.things.push(t)
+        }
+    }
+    if !near.land.is_empty() {
+        let seen:Vec<u32> = []
+        for i in c.who {
+            let (x,z,r)=(s.objects[i].x,s.objects[i].z,s.reach[i]+0.7)
+            for b in blocks_in(near.land,x-r,z-r,x+r,z+r) {
+                if !overlaps(b.y-0.7,b.tall+1.4,s.objects[i].y,s.tall[i]) || seen.contains(b.id) { continue }
+                seen.push(b.id)
+                // The solver only needs to know it again in the next tick.
+                c.w.things.push(fixed_thing(b,((b.id.to_u64()*2654435761>>8)&8388607).to_u32()+8388608))
+            }
+        }
+    }
+    move c
+}
+
+/// After everything that moves by a plan, before the player.
+priv fn move_bodies(mut s:State,mut near:Solids) {
+    if !uses(s,BODIES) { return }
+    for i in 0u64..s.count.to_u64() {
+        // What vanished may have carried or held something.
+        let solid=is_solid(s,i) && !is_loose(s,i)
+        if solid!=bit_in(s.parts.loose.solid,i.to_u32()) {
+            bit_set(mut s.parts.loose.solid,i.to_u32(),solid)
+            rouse_near(mut s,i)
+            rouse_tied(mut s,i)
+        }
+        if !is_loose(s,i) { continue }
+        s.step_x[i]=0.0
+        s.step_y[i]=0.0
+        s.step_z[i]=0.0
+        let here=is(s.parts.loose.body[i].bits,HERE)
+        if here && (s.live[i]&(PRESENT|DYING))==0 {
+            rouse_near(mut s,i)
+            rouse_tied(mut s,i)
+            let b=s.parts.loose.body[i]
+            plain_size(mut s,i,b)
+            s.parts.loose.body[i].bits=0
+            s.parts.loose.body[i].velocity=[0.0;3]
+            s.parts.loose.body[i].spin=[0.0;3]
+        } else if !here && present(s,i) { stand_loose(mut s,i) }
+    }
+    let c=loose_cast(mut s,near)
+    if c.w.movers==0 { return }
+    let ties=tie_joints(s,mut c)
+    c.w.gravity=tenths(s.settings[7])
+    c.w.ground=s.no_ground!=1
+    if uses(s,BEDS) || near.land.hills {
+        for n in 0u64..c.w.movers {
+            let at=c.w.things[n].body.center
+            c.w.under.push(floor_plane(s,near.land,at[0],at[2]))
+        }
+    }
+    let (x0,z0)=confine(s,-100000.0,-100000.0,0.0)
+    let (x1,z1)=confine(s,100000.0,100000.0,0.0)
+    c.w.walls=.Some([x0,x1,z0,z1])
+    engine.rigid_step(mut c.w,mut s.parts.loose.memory)
+    let loud=0i32
+    for n in 0u64..c.who.len() {
+        let i=c.who[n]
+        let t=c.w.things[n]
+        let was=s.parts.loose.body[i].quiet
+        s.parts.loose.body[i].quiet=t.quiet
+        if was>=engine.RIGID_QUIET && t.quiet>=engine.RIGID_QUIET { continue }
+        let (x,y,z)=(s.objects[i].x,s.objects[i].y,s.objects[i].z)
+        s.parts.loose.body[i].center=t.body.center
+        s.parts.loose.body[i].rotation=t.body.rotation
+        s.parts.loose.body[i].velocity=t.body.velocity
+        s.parts.loose.body[i].spin=t.body.spin
+        write_hull(mut s,i)
+        s.step_x[i]=s.objects[i].x-x
+        s.step_y[i]=s.objects[i].y-y
+        s.step_z[i]=s.objects[i].z-z
+        if t.struck>2.5 && s.tick>=s.parts.loose.body[i].heard && loud<4 {
+            loud+=1
+            s.parts.loose.body[i].heard=s.tick+30
+            emit_at(mut s,E_LAND,i)
+        }
+        if s.objects[i].y< -8.0+ground_at(near.land,s.objects[i].x,s.objects[i].z) {
+            if s.parent[i]>0 { release(mut s,i) } else { restore(mut s,i) }
+        }
+    }
+    keep_joints(mut s,c,ties)
+    gather(s,mut near)
+}
+
+/// Rows for the hosts: the exact pose of every body.
+priv fn loose_rows(s:State,mut e:Extras) {
+    for i in 0u64..s.count.to_u64() {
+        if !is_loose(s,i) || (s.live[i]&(PRESENT|DYING))==0 || !is(s.parts.loose.body[i].bits,HERE) { continue }
+        let b=s.parts.loose.body[i]
+        let foot=along3(b.center,axes_of(b.rotation)[1],-half_of(b)[1])
+        let me= -1.0-i.to_f64()
+        e.add([foot[0].to_f32(),foot[1].to_f32(),foot[2].to_f32(),b.rotation[0].to_f32(),b.rotation[1].to_f32(),b.rotation[2].to_f32(),b.rotation[3].to_f32(),
+            s.objects[i].scale.to_f32(),me.to_f32(),me.to_f32(),0.0,0.0])
+    }
+}
+
+// ---- Saves -----------------------------------------------------------------------
+
+priv fn visit_loose(mut t:Tape,mut l:Loose) {
+    for i in 0u64..128 {
+        t.reals(mut l.body[i].center)
+        t.reals(mut l.body[i].rotation)
+        t.reals(mut l.body[i].velocity)
+        t.reals(mut l.body[i].spin)
+        t.real(mut l.body[i].yaw)
+        t.word(mut l.body[i].quiet)
+        t.word(mut l.body[i].bits)
+        t.word(mut l.body[i].heard)
+        t.word(mut l.body[i].kg)
+        t.words(mut l.body[i].half)
+        t.word(mut l.body[i].look)
+    }
+    t.words(mut l.solid)
+    t.words(mut l.memory.keys)
+    t.words(mut l.memory.spots)
+    t.numbers(mut l.memory.push)
+}
+
+priv fn alike(a:f64,b:f64) -> bool { (a-b).abs()<0.000001 }
+priv fn all_within(v:[f64],most:f64) -> bool { for x in v { if !bounded(x,most) { return false } } ; true }
+
+/// The size of a body in the table: that of its pose, or of its template.
+/// `k` is where its placement is at tick 0.
+priv fn sound_loose_size(s:State,o:State,i:u64,k:u64) -> bool {
+    let b=s.parts.loose.body[i]
+    if !is(b.bits,HERE) {
+        let q=hull_of(LooseBody { half:o.parts.loose.body[k].half,look:o.parts.loose.body[k].look })
+        // At tick 0 it stood at its own yaw, which costs a last digit.
+        return alike(s.half_x[i],q.half_x) && alike(s.half_z[i],q.half_z) && alike(s.reach[i],q.reach) && alike(s.tall[i],q.tall)
+    }
+    let h=hull_of(b)
+    let p=s.objects[i]
+    h.x==p.x && h.y==p.y && h.z==p.z && h.half_x==s.half_x[i] && h.half_z==s.half_z[i] && h.reach==s.reach[i] && h.tall==s.tall[i] &&
+        h.sin==s.sin_yaw[i] && h.cos==s.cos_yaw[i]
+}
+
+priv fn sound_loose(s:State,o:State) -> bool {
+    for i in 0u64..128 {
+        let b=s.parts.loose.body[i]
+        let gone=i>=s.base.to_u64() && (s.live[i]&(PRESENT|DYING))==0
+        let k=if i<s.base.to_u64() { i } else if gone { 127u64 } else { origin_of(o,s.objects[i].source) ?? return false }
+        let q=if gone { LooseBody {} } else { o.parts.loose.body[k] }
+        if b.kg!=q.kg || b.half!=q.half || b.look!=q.look || b.bits>1 || b.quiet>engine.RIGID_QUIET || !soon(b.heard,s.tick) { return false }
+        if i<s.base.to_u64() && b.yaw!=q.yaw { return false }
+        if !bounded(b.yaw,3.1416) || !all_within(b.center,WORLD) || !all_within(b.velocity,FASTEST) || !all_within(b.spin,FASTEST) || !all_within(b.rotation,1.0001) { return false }
+        let one=b.rotation[0]*b.rotation[0]+b.rotation[1]*b.rotation[1]+b.rotation[2]*b.rotation[2]+b.rotation[3]*b.rotation[3]
+        if (one-1.0).abs()>0.0001 { return false }
+        if b.kg==0 && b.bits!=0 { return false }
+        if i<s.base.to_u64() && i>=o.count.to_u64() { return false }
+    }
+    // The memory is in ascending order and ends with nothing.
+    let last=0u32
+    for k in 0u64..768 {
+        let a=s.parts.loose.memory.keys[k]>>24
+        if s.parts.loose.memory.keys[k]==0 { last=1000; continue }
+        if a<last || a==0 || a>128 { return false }
+        last=a
+    }
+    true
+}

@@ -31,7 +31,7 @@ export function summarize(rows,samples){
   const costs={};
   for(const key of ['intervalMs','cpuMs','rulesMs','drawMs','streamMs','cullMs','bitmapPresentCpuMs','blitSubmitCpuMs'])
     costs[key]=distribution(rows,key);
-  for(const key of ['sceneMs','shadowMs','mainMs','landMs','shadowVisibilityMs','visibilityMs','effectsMs'])costs[key]=distribution(gpu,key);
+  for(const key of ['sceneMs','shadowMs','lampsMs','nearMs','gatherMs','mainMs','landMs','shadowVisibilityMs','visibilityMs','effectsMs'])costs[key]=distribution(gpu,key);
   const worst=rows.reduce((a,b)=>b.cpuMs>a.cpuMs?b:a);
   return {
     from:first.tick-2,to:last.tick,frames:rows.length,ticksPerFrame:2,

@@ -24,34 +24,154 @@ priv fn seen(r:gamerun.Run) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+// The large world of the game that is served. Squares are read when a tick asks
+// for them, so a game starts at once and a wide world stays on the disk.
+priv const SQUARES_KEPT:u64 = 512
+priv struct Ground { w:Vec<regions.World> = [], land:play.Land = play.Land {}, folder:str = "", hash:[u8;32] = [0u8;32] }
+
+/// The world of this payload. "" or why not.
+priv fn enter_ground(mut g:Ground,payload:[u8],worlds:Vec<Place>,level:u32) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let need=play.world_hash(payload)
+    if g.hash==need && g.folder==folder_of(worlds,level) { return "" }
+    if need==[0u8;32] { g=Ground {}; return "" }
+    let w=world_for(payload,worlds,level) ?? return "The large world of this game cannot be read, or it changed. Start the game again."
+    let land=if w.is_empty() { play.Land {} } else { squares.land_of(w[0]) }
+    g=Ground { land:move land,w:move w,folder:folder_of(worlds,level),hash:need }
+    ""
+}
+
+/// Read what the last call was missing. "" or why not.
+priv fn fetch(mut g:Ground) -> str needs { std.sys.Fs } {
+    let rows=g.land.wanted()
+    if rows.is_empty() || g.w.is_empty() { "The rules wait for nothing. Please report this." } else { read_squares(mut g.land,g.w[0],g.folder,rows) }
+}
+
+/// If a square is late, replay the opening against an untouched state.
+/// Score and scripted actions must be awarded once, regardless of I/O.
+priv fn enter_course(mut r:gamerun.Run,mut g:Ground,at:play.Place,file:Vec<u8>,seed:u32,worlds:Vec<Place>) -> str needs { std.sys.Fs,std.sys.Stdio } {
+    let s=play.State {}
+    if !play.enter_level(mut s,file,at,seed) { return "Level ${at.level} cannot start." }
+    let why=enter_ground(mut g,level_payload(file,at.level),worlds,at.level)
+    if !why.is_empty() { return why }
+    loop {
+        let code=gamerun.open_level(mut r,s.clone(),at,mut g.land)
+        if code==1 { return "" }
+        if code!=play.WAIT { return if r.problem.is_empty() { "The game cannot start." } else { r.problem.clone() } }
+        let problem=fetch(mut g)
+        if !problem.is_empty() { return problem }
+    }
+}
+
+/// The game that is served.
+priv struct Served {
+    r:gamerun.Run
+    g:Ground = Ground {}
+    payload:Vec<u8> = []
+    course:bool = false          // more than one level
+    at:play.Place = play.Place {}
+}
+
+// A State takes 380 KB, so every question has a function and a frame of its own.
+// In one large function all their copies would lie on the stack at the same time,
+// below the project's code. tools/test_code_tools.py plays with half a usual stack.
+
+@inline(never)
+priv fn serve_start(mut v:Served,move payload:Vec<u8>,seed:u32,level:u32,worlds:Vec<Place>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    v.payload=move payload
+    v.course=play.level_spans(v.payload).len()>1
+    v.at=play.Place { level:std.num.max(1u32,level) }
+    if v.course {
+        let why=play.levels_error(v.payload)
+        if !why.is_empty() { return why }
+        if !gamerun.preview(mut v.at,v.payload,seed) { return "This preview cannot start." }
+        return serve_again(mut v,seed,worlds)
+    }
+    let why=enter_ground(mut v.g,v.payload,worlds,1)
+    while why.is_empty() {
+        let code=gamerun.start_in(mut v.r,v.payload,seed,mut v.g.land)
+        if code==1 { return "" }
+        why=if code==play.WAIT { fetch(mut v.g) } else if v.r.problem.is_empty() { "The game cannot start." } else { v.r.problem.clone() }
+    }
+    why
+}
+
+/// The level of a campaign from its entry.
+@inline(never)
+priv fn serve_again(mut v:Served,seed:u32,worlds:Vec<Place>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    enter_course(mut v.r,mut v.g,v.at,v.payload,seed,worlds)
+}
+
+@inline(never)
+priv fn serve_tick(mut v:Served,x:i32,z:i32,buttons:u32) -> str needs { std.sys.Fs } {
+    loop {
+        let code=gamerun.step_in(mut v.r,x,z,buttons,mut v.g.land)
+        if code==1 { break }
+        let why=if code==play.WAIT { fetch(mut v.g) } else if v.r.problem.is_empty() { "The game stopped." } else { v.r.problem.clone() }
+        if !why.is_empty() { return why }
+    }
+    if v.r.w.tick()%120==0 { v.g.land.trim(SQUARES_KEPT) }
+    ""
+}
+
+/// A save at the start of the next level. The won one stays as it is.
+@inline(never)
+priv fn serve_ahead(v:Served,worlds:Vec<Place>,mut save:Vec<u8>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if v.r.w.state().status!=play.WON || v.at.level.to_u64()>=play.level_spans(v.payload).len() { return "There is no next level yet." }
+    let place=gamerun.onward(v.at,v.r)
+    let next=gamerun.Run.new()
+    let ground=Ground {}
+    let why=enter_course(mut next,mut ground,place,v.payload,v.r.w.state().seed,worlds)
+    if why.is_empty() { save=gamerun.write_course(next,place,v.payload) }
+    why
+}
+
+/// Go on with this save, or with `look` only show it.
+@inline(never)
+priv fn serve_load(mut v:Served,file:[u8],look:bool,worlds:Vec<Place>,mut body:Vec<u8>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let next=gamerun.Run.new()
+    let place=play.Place {}
+    if v.course {
+        let why=gamerun.read_course(mut next,mut place,file,v.payload)
+        if !why.is_empty() { return why }
+    } else if !gamerun.read_save(mut next,file,v.payload) { return gamerun.save_error(file,v.payload) }
+    if next.w.state().status!=play.PLAYING { return "This run has already ended." }
+    if v.course && !look {
+        let why=enter_ground(mut v.g,level_payload(v.payload,place.level),worlds,place.level)
+        if !why.is_empty() { return why }
+    }
+    body=seen(next)
+    if look { return "" }
+    v.r=move next
+    if v.course { v.at=move place }
+    ""
+}
+
 /// `play serve`, see play/wire.blood. Until whoever asks closes the pipe.
-priv fn serve() needs { std.sys.Stdio } {
-    let r=gamerun.Run.new()
-    let payload:Vec<u8> = []
+priv fn serve(worlds:Vec<Place>) needs { std.sys.Fs, std.sys.Stdio } {
+    let v=Served { r:gamerun.Run.new() }
     let box=std.bytes.Bytes.new()
     loop {
         let q=take(mut box,16) ?? return
         let (what,a,b,c)=(std.bytes.load_u32_le(q,0),std.bytes.load_u32_le(q,4),std.bytes.load_u32_le(q,8),std.bytes.load_u32_le(q,12))
         let more:Vec<u8> = []
         if what==play.ASK_START || what==play.ASK_LOAD {
-            if b>play.WIRE_MOST { return }
+            if b>(if what==play.ASK_START { play.WIRE_GAME } else { play.WIRE_MOST }) { return }
             more=take(mut box,b.to_u64()) ?? return
         }
         let body:Vec<u8> = []
         let why=""
-        if what==play.ASK_START {
-            payload=move more
-            if gamerun.start(mut r,payload,a) { body=seen(r) }
-            else { why=if r.problem.is_empty() { "The game cannot start." } else { r.problem.clone() } }
-        } else if what==play.ASK_TICK {
-            if gamerun.step(mut r,a.to_i32(),b.to_i32(),c) { body=seen(r) } else { why=r.problem.clone() }
-        } else if what==play.ASK_SAVE {
-            body=gamerun.write_save(r,payload)
-        } else if what==play.ASK_LOAD {
-            let next=gamerun.Run.new()
-            if gamerun.read_save(mut next,more,payload) { body=seen(next); if a==0 { r=move next } }
-            else { why=gamerun.save_error(more,payload) }
-        } else { return }
+        if what==play.ASK_LOAD { why=serve_load(mut v,more,a!=0,worlds,mut body) }
+        else if what==play.ASK_AHEAD && v.course { why=serve_ahead(v,worlds,mut body) }
+        else if what==play.ASK_SAVE {
+            body=if v.course { gamerun.write_course(v.r,v.at,v.payload) } else { gamerun.write_save(v.r,v.payload) }
+            if body.is_empty() { why="The game could not save its state." }
+        } else {
+            if what==play.ASK_START { why=serve_start(mut v,move more,a,c,worlds) }
+            else if what==play.ASK_AGAIN && v.course { why=serve_again(mut v,a,worlds) }
+            else if what==play.ASK_TICK { why=serve_tick(mut v,a.to_i32(),b.to_i32(),c) }
+            else { return }
+            if why.is_empty() { body=seen(v.r) }
+        }
         if !answer(why.is_empty(),if why.is_empty() { body } else { std.bytes.of_str(why) }) { return }
     }
 }

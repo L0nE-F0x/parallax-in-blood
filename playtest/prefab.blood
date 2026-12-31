@@ -1,0 +1,113 @@
+namespace playtest
+
+// The document contains values only. The sole host path is the scene
+// argument. An agent never supplies or receives either private filename.
+priv fn prefab_keys(v:std.json.Value,allowed:Vec<str>) -> bool {
+    let .Object { keys,.. }=v else { return false }
+    if keys.len()!=allowed.len() { return false }
+    for key in allowed { if v.get_first_view(key).is_none() { return false } }
+    true
+}
+
+priv fn prefab_ids(v:std.json.Value,max:u64) -> Option<Vec<i32>> {
+    let .List { items }=v else { return .None }
+    if items.len()>max { return .None }
+    let out:Vec<i32> = []
+    for i in 0u64..items.len() { out.push((whole(items[i],1,2147483646) ?? return .None).to_i32()) }
+    .Some(move out)
+}
+
+priv fn prefab_member(v:std.json.Value) -> Option<play.PrefabMember> {
+    if !prefab_keys(v,["key","x","z","ids","rules","pins","reset"]) { return .None }
+    let m=play.PrefabMember {
+        key:(whole(v.get("key") ?? .Null,1,2147483646) ?? return .None).to_i32(),
+        x:(whole(v.get("x") ?? .Null,-1850,1850) ?? return .None).to_i32(),
+        z:(whole(v.get("z") ?? .Null,-1850,1850) ?? return .None).to_i32(),
+        ids:prefab_ids(v.get("ids") ?? .Null,32) ?? return .None,
+        rules:prefab_ids(v.get("rules") ?? .Null,16) ?? return .None,
+        reset:(v.get("reset") ?? .Null).as_bool() ?? return .None
+    }
+    let .List { items }=v.get("pins") ?? .Null else { return .None }
+    if items.len()>128 { return .None }
+    for i in 0u64..items.len() { m.pins.push(items[i].as_str() ?? return .None) }
+    .Some(move m)
+}
+
+priv fn prefab_summary(r:play.PrefabResult) -> str {
+    let m=r.member
+    let out="{\"key\":${m.key},\"x\":${m.x},\"z\":${m.z},\"created\":${r.created},\"changed\":${r.changed}"
+    out.push(",\"ids\":${ids_json(m.ids)},\"rules\":${ids_json(m.rules)}")
+    out.push(",\"pins\":[${std.text.join([quote(k) for k in m.pins],",")}]")
+    out.push(",\"fields\":[${std.text.join([quote(k) for k in r.fields],",")}]}")
+    out
+}
+
+priv fn prefab_site(v:std.json.Value) -> Option<play.PrefabSite> {
+    if !prefab_keys(v,["scene","key","ids","rules"]) { return .None }
+    .Some(play.PrefabSite {
+        scene:(whole(v.get("scene") ?? .Null,1,160) ?? return .None).to_i32(),
+        key:(whole(v.get("key") ?? .Null,0,2147483646) ?? return .None).to_i32(),
+        ids:prefab_ids(v.get("ids") ?? .Null,32) ?? return .None,
+        rules:prefab_ids(v.get("rules") ?? .Null,16) ?? return .None
+    })
+}
+
+priv fn prefab_order_command(req:std.json.Value) -> Option<str> needs { std.sys.Stdio } {
+    let start=(req.get("start") ?? .Null).as_str() ?? return problem("Give a source name.")
+    let .List { items }=req.get("groups") ?? .Null else { return problem("Give an array of groups.") }
+    if items.len()>32 { return problem("A project holds 32 linked groups.") }
+    let groups:Vec<play.PrefabGroup> = []
+    let total=0u64
+    for i in 0u64..items.len() {
+        let obj=items[i]
+        if !prefab_keys(obj,["name","source","copies"]) { return problem("Give the name, source and copies.") }
+        let name=(obj.get("name") ?? .Null).as_str() ?? return problem("Give a group name.")
+        let site=prefab_site(obj.get("source") ?? .Null) ?? return problem("Invalid source in $name.")
+        let .List { items:rows }=obj.get("copies") ?? .Null else { return problem("Give copies as an array.") }
+        total+=rows.len()
+        if total>128 { return problem("A project holds 128 copies.") }
+        let group=play.PrefabGroup { name,source:move site }
+        for k in 0u64..rows.len() { group.copies.push(prefab_site(rows[k]) ?? return problem("Invalid linked copy.")) }
+        groups.push(move group)
+    }
+    let why=""
+    let order=play.prefab_order(groups,start,mut why) ?? return problem(why)
+    .Some("{\"order\":[${std.text.join([quote(s) for s in order],",")}]}\n")
+}
+
+priv fn prefab_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()!=3 { return usage() }
+    let text=read_scene(args[1]) ?? return .None
+    let bytes=std.sys.Fs.read_regular_bounded(args[2],262144) ?? return problem("Expected a link request of at most 256 KiB.")
+    let req=try { std.json.decode_bytes<std.json.Value>(bytes)? } catch {
+        std.json.Bad { .. } => { return problem("The link request is not valid JSON.") }
+    }
+    let why=""
+    if prefab_keys(req,["start","groups"]) { return prefab_order_command(req) }
+    if prefab_keys(req,["file","links"]) {
+        let file=(req.get("file") ?? .Null).as_str() ?? return problem("Give a scene label.")
+        let links=req.get("links") ?? return problem("Give the link map.")
+        let doc=play.parse(text) ?? return problem("Cannot read this linked scene.")
+        let issue=play.prefab_refs(links.encode(),file,doc)
+        if !issue.is_empty() { return problem(issue) }
+        return .Some("{\"valid\":true}\n")
+    }
+    if prefab_keys(req,["ids","rules"]) {
+        let ids=prefab_ids(req.get("ids") ?? .Null,32) ?? return problem("Choose up to 32 positive placement IDs.")
+        let rules=prefab_ids(req.get("rules") ?? .Null,16) ?? return problem("Choose up to 16 positive rule IDs.")
+        let saved=play.prefab_capture(text,ids,rules,mut why) ?? return problem(why)
+        return .Some("{\"base\":${quote(saved)}}\n")
+    }
+    if !prefab_keys(req,["before","after","members"]) { return problem("Give ids and rules, or before, after and members.") }
+    let before=(req.get("before") ?? .Null).as_str() ?? return problem("Give the previous linked source.")
+    let after=(req.get("after") ?? .Null).as_str() ?? return problem("Give the updated linked source.")
+    let .List { items }=req.get("members") ?? .Null else { return problem("Give an array of copies.") }
+    if items.len()==0 || items.len()>128 { return problem("Give 1 to 128 copies in a level.") }
+    let copies:Vec<play.PrefabMember> = []
+    for i in 0u64..items.len() {
+        copies.push(prefab_member(items[i]) ?? return problem("Copy entry ${i+1} needs key, x, z, ids, rules, pins and reset."))
+    }
+    let edit=play.prefab_level(text,before,after,copies,mut why) ?? return problem(why)
+    let summaries=std.text.join([prefab_summary(r) for r in edit.members],",")
+    .Some("{\"text\":${quote(edit.text)},\"members\":[$summaries]}\n")
+}

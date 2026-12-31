@@ -1,0 +1,133 @@
+namespace figures
+
+// From one clip to another without a jump. The new clip plays at once, and what
+// it lacks of the old pose goes along as a turn of each joint against its
+// parent. That difference starts with the speed the old movement had and dies
+// away, so arms swing out where a cross-fade would stop them in the air.
+// Nothing is kept from tick to tick but the difference and its age.
+priv const SHIFTS:[f64;9] = [26.0,20.0,12.0,8.0,22.0,10.0,11.0,12.0,20.0]
+priv const SHIFT:u64 = 12           // turn, speed of the turn, place, speed of the place
+priv const MOST_SPIN:f64 = 0.12     // radians a tick
+
+/// The turn of a joint that may also be scaled or mirrored.
+priv fn turn_in(rows:[f32],at:u64) -> [f64;4] {
+    let m=load_pose(rows,at)
+    let side=if m[0]*(m[5]*m[10]-m[6]*m[9])-m[1]*(m[4]*m[10]-m[6]*m[8])+m[2]*(m[4]*m[9]-m[5]*m[8])<0.0 { -1.0f64 } else { 1.0f64 }
+    for c in 0u64..3 {
+        let k=side/higher(1e-9,(m[c]*m[c]+m[4+c]*m[4+c]+m[8+c]*m[8+c]).sqrt())
+        m[c]*=k; m[4+c]*=k; m[8+c]*=k
+    }
+    posed_turn(m)
+}
+
+priv fn back_turn(q:[f64;4]) -> [f64;4] { [-q[0],-q[1],-q[2],q[3]] }
+priv fn turn_by(q:[f64;4],v:[f64;3]) -> [f64;3] {
+    let u=[q[0],q[1],q[2]]
+    let t=cross3(u,v)
+    plus(plus(v,t,2.0*q[3]),cross3(u,t),2.0)
+}
+
+/// Axis times angle, the short way round, and back.
+priv fn spin_of(q:[f64;4]) -> [f64;3] {
+    let s=if q[3]<0.0 { -1.0f64 } else { 1.0f64 }
+    let far=(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]).sqrt()
+    if far<1e-9 { return [0.0;3] }
+    let k=2.0*play.atan2(far,q[3]*s)*s/far
+    [q[0]*k,q[1]*k,q[2]*k]
+}
+priv fn turn_from(v:[f64;3]) -> [f64;4] {
+    let far=length3(v)
+    if far<1e-9 { return [0.0,0.0,0.0,1.0] }
+    let (s,c)=turned(far*0.5)
+    [v[0]*s/far,v[1]*s/far,v[2]*s/far,c]
+}
+
+/// The turn of every joint against its parent, and where joints without one are.
+priv fn joints_of(m:Model,rows:[f32]) -> (Vec<[f64;4]>,Vec<[f64;3]>) {
+    let whole:Vec<[f64;4]> = [turn_in(rows,j*12) for j in 0u64..m.joints]
+    let own:Vec<[f64;4]> = []
+    let at:Vec<[f64;3]> = []
+    for j in 0u64..m.joints {
+        let up=m.parents[j]
+        own.push(if up<0 { whole[j] } else { after(back_turn(whole[up.to_u64()]),whole[j]) })
+        at.push(if up<0 { carry3(load_pose(rows,j*12),m.bind[j]) } else { [0.0;3] })
+    }
+    (move own,move at)
+}
+
+/// The difference between two running poses, each given now and a tick ago.
+priv fn shift_between(m:Model,old:[f32],old_was:[f32],now:[f32],next:[f32]) -> Vec<f32> {
+    let (a,pa)=joints_of(m,old)
+    let (b,pb)=joints_of(m,old_was)
+    let (c,pc)=joints_of(m,now)
+    let (d,pd)=joints_of(m,next)
+    let out:Vec<f32> = Vec.with_capacity(m.joints*SHIFT)
+    for j in 0u64..m.joints {
+        let gap=spin_of(after(a[j],back_turn(c[j])))
+        let go=less(spin_of(after(a[j],back_turn(b[j]))),spin_of(after(d[j],back_turn(c[j]))))
+        let fast=length3(go)
+        if fast>MOST_SPIN { go=plus([0.0;3],go,MOST_SPIN/fast) }
+        let place=less(pa[j],pc[j])
+        let step=less(less(pa[j],pb[j]),less(pd[j],pc[j]))
+        let far=length3(step)
+        if far>0.02 { step=plus([0.0;3],step,0.02/far) }
+        for v in gap { out.push(v.to_f32()) }
+        for v in go { out.push(v.to_f32()) }
+        for v in place { out.push(v.to_f32()) }
+        for v in step { out.push(v.to_f32()) }
+    }
+    out
+}
+
+/// Add what is left of a difference after `at` of its `lasts` ticks.
+priv fn shift_pose(m:Model,shift:[f32],at:f64,lasts:f64,mut rows:[f32]) {
+    if at>=lasts || shift.len()!=m.joints*SHIFT { return }
+    let u=at/lasts
+    let c=u*u*u
+    // Place, speed and force are 0 at the end, and place and speed go on at the start.
+    let a=1.0-c*(10.0-u*(15.0-6.0*u))
+    let b=lasts*(u-c*(6.0-u*(8.0-3.0*u)))
+    let moves:Vec<[f64;12]> = Vec.filled(m.joints,whole_pose())
+    let any:Vec<bool> = Vec.filled(m.joints,false)
+    for j in m.body.order {
+        let up=m.parents[j]
+        let k=j*SHIFT
+        let v=[0.0f64;3]
+        for r in 0u64..3 { v[r]=shift[k+r].to_f64()*a+shift[k+3+r].to_f64()*b }
+        let small=dot3(v,v)<1e-7
+        if up>=0 {
+            any[j]=any[up.to_u64()]
+            moves[j]=moves[up.to_u64()]
+            if small { continue }
+        }
+        let mine=load_pose(rows,j*12)
+        let d=[0.0f64;3]
+        if up<0 { for r in 0u64..3 { d[r]=shift[k+6+r].to_f64()*a+shift[k+9+r].to_f64()*b } }
+        else { v=turn_by(turn_in(rows,up.to_u64()*12),v) }
+        moves[j]=chain(moves[j],turn_at(turn_from(v),carry3(mine,m.bind[j]),d))
+        any[j]=true
+    }
+    for j in 0u64..m.joints { if any[j] { store_pose(mut rows,j*12,chain(moves[j],load_pose(rows,j*12))) } }
+}
+
+/// Loops of a clip whose end is not its start would jump once a round.
+priv fn close_loops(mut m:Model) {
+    let n=m.joints*12
+    for t in 0u64..TAKES {
+        let k=m.takes[t]
+        if (k.mode!=LOOP && k.mode!=STRIDE) || k.steps<8 { continue }
+        let again=false
+        for u in 0u64..t { if m.takes[u].first==k.first { again=true } }
+        if again { continue }
+        let (a,b)=(k.first*n,(k.first+k.steps)*n)
+        let most=0.0f64
+        for i in 0u64..n { most=higher(most,(m.frames[a+i]-m.frames[b+i]).to_f64().abs()) }
+        if most<0.0005 || most>0.7 { continue }
+        let gap:Vec<f32> = [m.frames[a+i]-m.frames[b+i] for i in 0u64..n]
+        let from=k.steps-std.num.min(k.steps/4,20u64)
+        for f in from+1..=k.steps {
+            let w=soft((f-from).to_f64()/(k.steps-from).to_f64()).to_f32()
+            for i in 0u64..n { m.frames[(k.first+f)*n+i]=m.frames[(k.first+f)*n+i]+gap[i]*w }
+        }
+    }
+}

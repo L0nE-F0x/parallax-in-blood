@@ -40,8 +40,10 @@ bool geometry_place(Geometry *g,const float *matrices,GLsizei instances) {
     glBindBuffer(GL_ARRAY_BUFFER,g->matrices);
     size_t need=(size_t)instances;
     if(need>g->matrix_cap) {
-        g->matrix_cap=need;
-        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(need*16u*sizeof(float)),matrices,GL_DYNAMIC_DRAW);
+        // A growing crowd must not get a new buffer in every frame.
+        while(g->matrix_cap<need) g->matrix_cap*=2;
+        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(g->matrix_cap*16u*sizeof(float)),NULL,GL_DYNAMIC_DRAW);
+        glBufferSubData(GL_ARRAY_BUFFER,0,(GLsizeiptr)(need*16u*sizeof(float)),matrices);
     } else {
         glBufferSubData(GL_ARRAY_BUFFER,0,(GLsizeiptr)(need*16u*sizeof(float)),matrices);
     }

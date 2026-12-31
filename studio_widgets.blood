@@ -230,12 +230,13 @@ pub fn shelf_confirm(d:Docks,slot:i32,slots:i32,placed:[i32],old:[u8],file:[u8],
     p.begin(0.0,0.0)
     if slot<0 || slot>slots || slot>=MAX_SLOTS || slots>MAX_SLOTS || placed.len()>MAX_PLACEMENTS { return }
     let append=slot==slots
+    let picture=is_picture(widget_text(file))
     let n=0i32
     for v in placed { if v==slot { n+=1 } }
     let x=d.width/2.0-246.0
     let y=d.height/2.0-125.0
     p.box(x,y,492.0,250.0,9.0,PANEL)
-    p.words(BOLD,x+24.0,y+19.0,20.0,TEXT,if append { "Add model to slot $slot?" } else { "Replace model in slot $slot?" })
+    p.words(BOLD,x+24.0,y+19.0,20.0,TEXT,if append { "Add a model?" } else if picture { "Use as texture on ${widget_text(old)}?" } else { "Replace the model ${widget_text(old)}?" })
     p.words(MONO,x+24.0,y+61.0,12.0,MUTED,"CURRENT")
     p.add(Widget { kind:CLIPPED,x:x+112.0,y:y+56.0,w:352.0,size:16.0,ink:TEXT },
           if append { "Empty slot" } else { widget_text(old) })
@@ -243,12 +244,12 @@ pub fn shelf_confirm(d:Docks,slot:i32,slots:i32,placed:[i32],old:[u8],file:[u8],
     p.add(Widget { kind:CLIPPED,x:x+112.0,y:y+82.0,w:352.0,size:16.0,ink:ACCENT },widget_text(file))
     let where=if n==1 { "1 object in this level." } else { "$n objects in this level." }
     p.words(PLAIN,x+24.0,y+119.0,15.0,TEXT,if append { "Add a model without placing it in the scene." }
-            else { "$where All levels will use the new file." })
+            else { if picture { "$where The picture goes onto all of them." } else { "$where All levels will use the new file." } })
     p.words(PLAIN,x+24.0,y+145.0,14.0,WARNING,if external!=0 { "The project changed on disk. Cancel and reload first." }
-            else { "Import saves immediately. Undo excludes model files." })
+            else if append { "Import saves immediately." } else { "Import saves immediately. Undo brings the old file back." })
     p.add(Widget { kind:BUTTON,x:x+24.0,y:y+186.0,w:213.0,h:42.0,action:232 },"Cancel   Esc")
     p.add(Widget { kind:PRIMARY,x:x+255.0,y:y+186.0,w:213.0,h:42.0,action:if external!=0 { 0i32 } else { 233i32 } },
-          if external!=0 { "Reload required" } else if append { "Add model   Enter" } else { "Replace   Enter" })
+          if external!=0 { "Reload required" } else if append { "Add model   Enter" } else if picture { "Use as texture   Enter" } else { "Replace   Enter" })
 }
 
 // The adapter only copies one page. The same actions and layout are available

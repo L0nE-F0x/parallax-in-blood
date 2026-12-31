@@ -32,6 +32,12 @@ void SDLCALL SDL_ShowOpenFileDialog(SDL_DialogFileCallback callback,void *data,S
     const char *files[]={SDL_getenv("PX_PLAY_FILE"),NULL};
     callback(data,files,0);
 }
+// PX_PLAY_DISPLAY=2 is a display that asks for everything twice as large.
+float SDLCALL SDL_GetWindowDisplayScale(SDL_Window *window) {
+    const char *scale=SDL_getenv("PX_PLAY_DISPLAY");
+    (void)window;
+    return scale?(float)atof(scale):1;
+}
 static bool script_present(SDL_Window *window);
 // Pushed key events do not reach SDL's own table of held keys.
 static bool script_keys[SDL_SCANCODE_COUNT];
@@ -57,6 +63,7 @@ int px_studio_state(int what); // 0 unsaved, 1 undo steps, 2 objects, 3 typing, 
 int px_sheet_control(int i,bool show);
 // studio.c includes the sheet, so ask it for the code behind a visible name.
 int px_sheet_code(const char *name,int part);
+int px_sheet_find(const char *name,int part); // without bringing it into view
 const char *px_studio_title(int slot);
 float studio_size(int w,int h,int tall,float display,int percent);
 static int clicked;
@@ -71,6 +78,8 @@ static int wanted;
 static int moved=-1,drag_x,drag_y,drag_dx,drag_dy;
 static char until[64];
 static int until_value,reach,reach_by;
+static int tab_to,tabs;         // Tab until this control has the highlight
+static bool tab_back;
 
 static void fail(const char *why) {
     fprintf(stderr,"Play flow line %d failed | %s\n",line_number,why);
@@ -119,6 +128,10 @@ static int field(const char *name) {
     if(!strcmp(name,"selected")) return px_studio_state(36);
     if(!strcmp(name,"source")) return px_studio_state(37);
     if(!strcmp(name,"invitation")) return px_studio_state(38);
+    if(!strcmp(name,"far")) return px_studio_state(40);
+    if(!strcmp(name,"things")) return px_studio_state(41);
+    if(!strcmp(name,"world")) return px_studio_state(42);
+    if(!strcmp(name,"brush")) return px_studio_state(43);
     if(!strcmp(name,"focused")) return px_studio_state(22);
     if(!strcmp(name,"first")) return px_studio_state(23);
     if(!strcmp(name,"faults")) return px_studio_state(6);
@@ -158,6 +171,14 @@ static int field(const char *name) {
     if(!strcmp(name,"pressed")) return play.info[P_PRESSED];
     if(!strcmp(name,"dash")) return play.info[P_DASH];
     if(!strcmp(name,"muted")) return play.info[P_MUTED];
+    if(!strcmp(name,"near")) return play.shop[0];
+    if(!strcmp(name,"wares")) return play.shop[2];
+    if(!strcmp(name,"choice_ready")) return play.shop[2]>0 && play.info[P_AGE]>=22; // fade finished, past SHOP_HOLD
+    if(!strcmp(name,"choice")) return play.info[P_CHOICE];
+    if(!strcmp(name,"keys")) return play.keys[0];
+    if(!strcmp(name,"asks")) return play.keys[1];
+    if(!strcmp(name,"captions")) { int k=0; for(int i=0;i<3;i++) k+=!!*play.line[PLAY_HEARD+i]; return k; }
+    if(!strcmp(name,"stock")) return play.info[P_STOCK]*100+play.info[P_STOCK+1]*10+play.info[P_STOCK+2];
     if(!strcmp(name,"count")) return app.editor[1];
     fail("unknown field");
     return 0;
@@ -234,6 +255,21 @@ static void run_line(char *line) {
         wanted=code; frames_left=2;
     }
     else if(!strcmp(word,"said")) { if(px_sheet_code(line+n,4)<0) fail("the sheet does not say that"); }
+    else if(!strcmp(word,"line")) {
+        // A line that the menus were given, see px_play_words. "line 4 Paused"
+        const int i=atoi(a);
+        const char *want=strchr(line+n,' ');
+        if(i<0 || i>=PLAY_LINES || strcmp(want?want+1:"",play.line[i])) { fprintf(stderr,"line %d is \"%s\"\n",i,play.line[i]); fail("wrong words"); }
+    }
+    // `resize W H`: the person changes the window.
+    else if(!strcmp(word,"resize")) { if(!SDL_SetWindowSize(app.window,atoi(a),atoi(b))) fail(SDL_GetError()); }
+    // `tab CODE` and `tabrow NAME`, `tabless`, `tabmore`, `tabfield`: with the keyboard alone, like a person. `back CODE` goes the other way.
+    else if(!strcmp(word,"tab") || !strcmp(word,"back")) { tab_to=atoi(a); tabs=0; tab_back=*word=='b'; }
+    else if(!strcmp(word,"tabrow") || !strcmp(word,"tabless") || !strcmp(word,"tabmore") || !strcmp(word,"tabfield")) {
+        int code=px_sheet_find(line+n,word[3]=='l'?1:word[3]=='m'?2:word[3]=='f'?3:0);
+        if(code<=0) fail("no such control in the sheet");
+        tab_to=code; tabs=0; tab_back=false;
+    }
     else if(!strcmp(word,"unsaid")) { if(px_sheet_code(line+n,4)>=0) fail("the sheet should not say that"); }
     // `measure W H SCREEN DISPLAY PERCENT WANT`: the size on a display that is not here.
     else if(!strcmp(word,"measure")) {
@@ -452,6 +488,12 @@ static bool script_present(SDL_Window *window) {
         if(c==reach) reach=0;
         else if(++waited>64 || (clicked=px_studio_click(reach_by))<0) fail("the button never shows up");
         frames_left=2;
+    }
+    else if(tab_to) {
+        int at=px_studio_state(22);
+        if(at==tab_to) { fprintf(stderr,"%d tabs to %d\n",tabs,at); tab_to=0; }
+        else if(++tabs>300) fail("Tab never gets there");
+        else { press("Tab",(at?0:SDL_KMOD_CTRL)|(tab_back?SDL_KMOD_SHIFT:0),3); frames_left=1; }
     }
     else if(wanted) {
         clicked=px_studio_click(wanted);

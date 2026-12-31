@@ -4,6 +4,12 @@ namespace play
 // audio/damage queue, write a position back, or advance the game's RNG.
 pub const PARTICLE_BURST:i32 = 34
 pub const BURST_PRESETS:[str;9] = ["sparks","sparks_small","sparks_large","dust","dust_small","dust_large","water_splash","water_splash_small","water_splash_large"]
+/// What a rule can start, in the order of its value: the presets, then the rows of `effects`.
+pub fn burst_names() -> Vec<str> {
+    let out=words(BURST_PRESETS)
+    for i in 1u64..=EFFECT_MOST { out.push("effect_$i") }
+    out
+}
 pub const BURST_LAYERS:u64 = 3
 pub const BURST_ROWS:u64 = 72
 pub const BURST_WIDTH:u64 = 10
@@ -18,6 +24,31 @@ pub struct Emission {
     pub x:f64 = 0.0
     pub y:f64 = 0.0
     pub z:f64 = 0.0
+    pub reach:f64 = 9.0                  // the widest ring that fits the water here
+    pub top:f64 = 0.0                    // where a ring lies
+}
+
+// A ring on water stays on it: how far the nearest bank is, and how high the
+// water stands. A splash far from any water keeps its whole ring.
+priv fn afloat(s:State,mut e:Emission) {
+    e.top=e.y
+    if e.preset/3!=2 || !uses(s,WATER) { return }
+    let near=false
+    let shore=3.2f64
+    for i in 0u64..12 {
+        let angle=i.to_f64()*std.f64.PI/6.0
+        let (dx,dz)=(angle.cos(),angle.sin())
+        for k in 0u64..9 {
+            let d=k.to_f64()*0.4
+            let w=water_at(s,e.x+dx*d,e.z+dz*d)
+            if w.there && w.level>w.bed+0.03 { near=true }
+            else { shore=smaller(shore,larger(d-0.2,0.0)) }
+        }
+    }
+    if !near { return }
+    let here=water_at(s,e.x,e.z)
+    if here.there { e.top=larger(e.y,here.level) }
+    e.reach=larger(shore,0.3)
 }
 
 /// Visual history is reset on load. The counts of fired rules come from
@@ -61,6 +92,7 @@ pub fn burst_tick(mut t:BurstTrack,s:State,reset:bool) {
         t.seen[i]=s.seen[i]
         let target=rule(s,i,4)
         let value=rule(s,i,5)
+        if value>=OWN_EFFECT { continue }    // see effects.blood
         let index=if target>0 { (target-1).to_u64() } else { s.player.to_u64() }
         if used==BURST_LAYERS || index>=s.base.to_u64() || index>=128 || target<0 || !within(value,0,8) {
             t.dropped+=1
@@ -70,6 +102,7 @@ pub fn burst_tick(mut t:BurstTrack,s:State,reset:bool) {
         let seed=s.seed^s.tick^(i.to_u32()<<16)^obj.id^0x39d802b7u32
         t.layers[used]=Emission { rule:i.to_u32(),tick:s.tick,preset:value,object:obj.id,
             seed:if seed==0 { 1u32 } else { seed },x:obj.x,y:obj.y,z:obj.z }
+        afloat(s,mut t.layers[used])
         used+=1
         t.added+=1
     }
@@ -132,14 +165,14 @@ priv fn emit_layer(e:Emission,tick:u32,calm:bool,mut out:[f32]) -> u64 {
     let age=tick-e.tick
     let style=e.preset/3
     let scale=[1.0f64,0.66,1.48][(e.preset%3).to_u64()]
-    let ground=e.y+0.04
+    let ground=(if style==2 { e.top } else { e.y })+0.04
     let amber=[1.55f64,0.49,0.045]
     let clay=[0.51f64,0.31,0.16]
     let water=[0.30f64,0.86,1.0]
     if calm {
         if age>=30 { return 0 }
         let ink=if style==0 { amber } else if style==1 { clay } else { water }
-        particle(mut out,0,e.x,ground,e.z,0.93*scale+0.35,ink,0.72*(1.0-age.to_f64()/30.0),3,0.0)
+        particle(mut out,0,e.x,ground,e.z,smaller(0.93*scale+0.35,e.reach),ink,0.72*(1.0-age.to_f64()/30.0),3,0.0)
         return 1
     }
     let t=age.to_f64()/120.0
@@ -159,7 +192,7 @@ priv fn emit_layer(e:Emission,tick:u32,calm:bool,mut out:[f32]) -> u64 {
                      rows[k+3].to_f64(),ink,rows[k+4].to_f64(),if rows[k+6]>0.0 { 3i32 } else { 2i32 },0.0)
             used+=1
         }
-        particle(mut out,used,e.x,ground,e.z,scale*(0.62+2.55*u*(2.0-u)),water,0.76*fade,3,0.0)
+        particle(mut out,used,e.x,ground,e.z,smaller(scale*(0.62+2.55*u*(2.0-u)),e.reach),water,0.76*fade,3,0.0)
         return used+1
     }
     let count=if style==1 { 15u64 } else { 24u64 }

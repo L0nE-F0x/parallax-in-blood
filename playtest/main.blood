@@ -4,15 +4,20 @@ namespace playtest
 // problems on stderr. Exit 0 means the command ran, 2 that it could not.
 priv const HELP:str = """
 play schema
-play check SCENE... MODEL.glb...
+play guard-web MODULE OUT                        Limit a linked custom player before export.
+play draft player|starter SCENE [MODEL.glb...]    Starter needs models in slot order.
+play prefab SCENE REQUEST.json                    Inspect or plan linked copies in memory.
+play check SCENE... MODEL.glb... [--with-code]   Account for project hooks without running code.
 play pack SCENE... MODEL.glb... --out FILE
 play stick PLAN.json                 Print a separate plan for world-aligned stick percentages.
 play replay PAYLOAD PLAN.json [--seed N] [--trace N] [--save-at TICK --state FILE] [--resume FILE]
-play inspect PAYLOAD PLAN.json [--guidance SCENE] [--seed N] [--from TICK] [--count 1..8] [--compare OTHER.json | --resume FILE]
+play inspect PAYLOAD PLAN.json [--guidance SCENE] [--seed N] [--from TICK] [--count 1..8] [--compare OTHER.json [--marks 1..4096] | --resume FILE]
 play pilot PAYLOAD [--style expert|careful|reckless|idle|stand|random] [--seed N] [--seeds COUNT] [--ticks MAX] [--plan-out FILE] [--resume FILE]
+play site PAYLOAD QUESTIONS.txt     Ground, water and what is in the way at places, see playtest/site.blood.
+play figures PAYLOAD PLAN.json MODEL.glb... Legs found in each model, and one digest a tick of all drawn joints.
   Models are GLB files in slot order. Every used slot needs one.
   More than one scene makes a game with levels, in this order. There --save-at is LEVEL-TICK, such as 2-600.
-  A scene inside a large world also needs --world LEVEL=FOLDER, such as --world 1=Game/scene.world. pilot does not know large worlds yet.
+  A scene inside a large world also needs --world LEVEL=FOLDER, such as --world 1=Game/scene.world.
 """
 priv const SCENE_LIMIT:u64 = 65536
 priv const PAYLOAD_LIMIT:u64 = 786492
@@ -25,21 +30,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
         std.sys.Stdio.eprintln(HELP)
         return if args.is_empty() { 2u8 } else { 0u8 }
     }
-    if args[0]=="serve" && args.len()==1 {
-        serve()
-        return 0
-    }
     let worlds=take_worlds(mut args) ?? return 2
     if args.is_empty() { return 2 }
+    if args[0]=="serve" && args.len()==1 {
+        serve(worlds)
+        return 0
+    }
     let result:Option<str> = match args[0] {
         "schema" => if args.len()==1 { Option.Some(schema_json()) } else { usage() }
+        "draft" => if worlds.is_empty() { draft_command(args) } else { usage() }
+        "guard-web" => if worlds.is_empty() { wasm_command(args) } else { usage() }
+        "prefab" => if worlds.is_empty() { prefab_command(args) } else { usage() }
         "check" => check_command(args,worlds)
         "pack" => pack_command(args,worlds)
         "stick" => if args.len()==2 && worlds.is_empty() { stick_command(args[1]) } else { usage() }
         "replay" => replay_command(args,worlds)
         "inspect" => inspect_command(args,worlds)
-        "pilot" => pilot_command(args)
+        "pilot" => pilot_command(args,worlds)
         "trace" => trace_command(args,worlds)
+        "figures" => figures_command(args,worlds)
+        "site" => site_command(args,worlds)
         _ => usage()
     }
     // Whoever returned nothing has already said why.
@@ -67,7 +77,15 @@ priv fn check_json(issues:Vec<play.Issue>,warnings:Vec<play.Issue>) -> str {
 }
 
 priv fn issue_rows(list:Vec<play.Issue>) -> str {
-    std.text.join(["{\"code\":${quote(i.code)},\"id\":${i.id},\"message\":${quote(i.message)}}" for i in list],",")
+    let rows:Vec<str> = []
+    for i in list {
+        let text="{\"code\":${quote(i.code)},\"id\":${i.id},\"message\":${quote(i.message)}"
+        if i.rule>=0 { text.push(",\"rule\":${i.rule}") }
+        if i.verify_code { text.push(",\"verify_code\":true") }
+        text.push("}")
+        rows.push(move text)
+    }
+    std.text.join(rows,",")
 }
 
 priv fn read_scene(path:str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -108,11 +126,11 @@ priv fn model_extents(m:assets.Model) -> [i32;2] {
 }
 
 // The scene's own problems first. A model for every used slot comes after.
-priv fn inspect(text:str,extents:[i32],worlds:Vec<Place>,level:u32) -> Option<(Vec<play.Issue>,Vec<play.Issue>,Option<Vec<u8>>)> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn inspect(text:str,extents:[i32],worlds:Vec<Place>,level:u32,own:bool) -> Option<(Vec<play.Issue>,Vec<play.Issue>,Option<Vec<u8>>)> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(doc)=play.parse(text) else {
         return .Some(([play.Issue { code:"format",message:play.parse_error(text) }],[],.None))
     }
-    let issues=play.check(doc)
+    let issues=play.check_for(doc,own)
     let (world,target)=bind_world(doc,worlds,level) ?? return .None
     if target is .Some(problem) {
         if issues.len()<40 { issues.push(problem.clone()) }
@@ -126,16 +144,44 @@ priv fn inspect(text:str,extents:[i32],worlds:Vec<Place>,level:u32) -> Option<(V
         }
     }
     if issues.len()<40 { for issue in play.check_placed(doc,extents) { issues.push(issue.clone()) } }
-    .Some((move issues,play.warnings(doc,extents),play.encode_in(doc,extents,world)))
+    .Some((move issues,play.warnings_for(doc,extents,own),play.encode_in(doc,extents,world)))
+}
+
+priv fn draft_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len()<3 || args.len()>3+play.MAX_SLOTS { return usage() }
+    let starter=args[1]=="starter"
+    if (starter && args.len()==3) || (!starter && (args[1]!="player" || args.len()!=3)) { return usage() }
+    let text=read_scene(args[2]) ?? return .None
+    let extents=read_extents(args[3..args.len()]) ?? return .None
+    let why=""
+    let plan=play.draft_level(text,starter,extents,mut why) ?? return problem(why)
+    let kept=std.text.join(["$id" for id in plan.kept],",")
+    let omitted=std.text.join(["$id" for id in plan.omitted],",")
+    let created=std.text.join(["$id" for id in plan.created],",")
+    let cleared=std.text.join(["{\"id\":${c.id},\"field\":${quote(c.field)},\"was\":${c.was}}" for c in plan.cleared],",")
+    .Some("{\"text\":${quote(plan.text)},\"layout\":${quote(args[1])},\"kept\":[$kept],\"omitted\":[$omitted],\"created\":[$created],\"cleared\":[$cleared]}\n")
 }
 
 priv fn check_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     if args.len()<2 { return usage() }
-    if scenes_in(args)>1 { return check_levels(args,args.len(),worlds) }
+    let flag=args[args.len()-1]=="--with-code"
+    let own=flag || gamerun.OWN_CODE
+    let end=if flag { args.len()-1 } else { args.len() }
+    if end<2 { return usage() }
+    if scenes_in(args)>1 { return check_levels(args,end,worlds,own) }
     let text=read_scene(args[1]) ?? return .None
-    let extents=read_extents(args[2..args.len()]) ?? return .None
-    let (issues,warnings,_)=inspect(text,extents,worlds,1) ?? return .None
+    let extents=read_extents(args[2..end]) ?? return .None
+    let (issues,warnings,_)=inspect(text,extents,worlds,1,own) ?? return .None
+    if !own && play.parse(text) is .Some(doc) { add_unreached(mut issues,mut warnings,doc,play.Brought {}) }
     .Some(check_json(issues,warnings))
+}
+
+/// Only `check` tells this. A payload can still be packed, because the project
+/// may have code of its own, which this program does not know.
+priv fn add_unreached(mut issues:Vec<play.Issue>,mut warnings:Vec<play.Issue>,doc:play.Doc,brought:play.Brought) {
+    let u=play.unreached(doc,brought,issues)
+    for i in u.sure { issues.push(i.clone()) }
+    for i in u.doubts { warnings.push(i.clone()) }
 }
 
 priv fn pack_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
@@ -144,7 +190,7 @@ priv fn pack_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std
     if scenes_in(args)>1 { return pack_levels(args,n-2,worlds) }
     let text=read_scene(args[1]) ?? return .None
     let extents=read_extents(args[2..n-2]) ?? return .None
-    let (issues,warnings,payload)=inspect(text,extents,worlds,1) ?? return .None
+    let (issues,warnings,payload)=inspect(text,extents,worlds,1,gamerun.OWN_CODE) ?? return .None
     let .Some(bytes)=payload else {
         std.sys.Stdio.eprintln(check_json(issues,warnings))
         return problem("The scene cannot run, so nothing was written.")

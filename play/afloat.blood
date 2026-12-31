@@ -1,0 +1,330 @@
+namespace play
+
+// What water does to bodies: things that float, sink and drift, and a player
+// who wades and swims. `water_force` answers for a box in any pose, so loose
+// bodies with a rotation can use the same water.
+priv const SAIL_MOST:f64 = 20.0          // m/s
+priv const SAMPLES:i32 = 4               // along each side of a box, 64 in all
+priv const DRAG:f64 = 2.5                // how fast a body takes on the flow, in 1/s for each kg of water that it displaces
+priv const HEAVE:f64 = 5.0               // the same up and down
+priv const RIDER:f64 = 70.0              // kg of a player on a raft
+priv const BOAT_STEP:f64 = 0.1           // what a floating thing slides over
+
+/// A box: its middle, half sizes along its own axes, rotation as a unit
+/// quaternion, velocity in m/s and spin in rad/s, all in world axes.
+@derive(Copy)
+pub struct Hull {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub hx:f64 = 0.5
+    pub hy:f64 = 0.5
+    pub hz:f64 = 0.5
+    pub qx:f64 = 0.0
+    pub qy:f64 = 0.0
+    pub qz:f64 = 0.0
+    pub qw:f64 = 1.0
+    pub vx:f64 = 0.0
+    pub vy:f64 = 0.0
+    pub vz:f64 = 0.0
+    pub wx:f64 = 0.0
+    pub wy:f64 = 0.0
+    pub wz:f64 = 0.0
+}
+
+/// Newtons through the middle of the box and newton metres about it: buoyancy
+/// under 9.81 m/s² and the drag of the flow. Gravity is not in it.
+@derive(Copy)
+pub struct Lift {
+    pub fx:f64 = 0.0
+    pub fy:f64 = 0.0
+    pub fz:f64 = 0.0
+    pub tx:f64 = 0.0
+    pub ty:f64 = 0.0
+    pub tz:f64 = 0.0
+    pub under:f64 = 0.0                  // 0 dry to 1 under water
+}
+
+/// 64 equal parts of a box by their middles. Each counts as a flat slab as
+/// high as its shadow, so the lift of an upright box is exact.
+priv struct Slabs {
+    at:[[f64;3];64] = [[0.0;3];64]
+    high:f64 = 0.0                       // half of it
+    volume:f64 = 0.0
+}
+
+priv fn slabs_of(b:Hull) -> Slabs {
+    // The axes of the box in the world.
+    let ux=[1.0-2.0*(b.qy*b.qy+b.qz*b.qz),2.0*(b.qx*b.qy+b.qz*b.qw),2.0*(b.qx*b.qz-b.qy*b.qw)]
+    let uy=[2.0*(b.qx*b.qy-b.qz*b.qw),1.0-2.0*(b.qx*b.qx+b.qz*b.qz),2.0*(b.qy*b.qz+b.qx*b.qw)]
+    let uz=[2.0*(b.qx*b.qz+b.qy*b.qw),2.0*(b.qy*b.qz-b.qx*b.qw),1.0-2.0*(b.qx*b.qx+b.qy*b.qy)]
+    let out=Slabs { high:(ux[1].abs()*b.hx+uy[1].abs()*b.hy+uz[1].abs()*b.hz)/SAMPLES.to_f64(),volume:8.0*b.hx*b.hy*b.hz/64.0 }
+    for n in 0i32..64 {
+        let lx=b.hx*(((n%4)*2-3).to_f64()/4.0)
+        let ly=b.hy*(((n/4%4)*2-3).to_f64()/4.0)
+        let lz=b.hz*(((n/16)*2-3).to_f64()/4.0)
+        out.at[n.to_u64()]=[b.x+ux[0]*lx+uy[0]*ly+uz[0]*lz,b.y+ux[1]*lx+uy[1]*ly+uz[1]*lz,b.z+ux[2]*lx+uy[2]*ly+uz[2]*lz]
+    }
+    out
+}
+
+/// The column under a slab and how much of the slab is in its water, 0 to 1.
+priv fn soaked(s:State,at:[f64;3],high:f64) -> (u64,f64) {
+    let p=s.parts.water.pond[pond_at(s,at[0],at[2]) ?? return (0,0.0)]
+    let k=cell_in(p,at[0],at[2])
+    let c=column(s.parts.water,k)
+    if c.h<=BASIN_DRY { return (k,0.0) }
+    let low=at[1]-high
+    let wet=limit(c.bed+c.h-low,0.0,2.0*high)-limit(c.bed-low,0.0,2.0*high)
+    (k,wet/(2.0*high))
+}
+
+/// Force and torque of the water on a box at this pose. It changes nothing.
+/// Multiply by the length of the tick for an impulse. All zero where no water is.
+pub fn water_force(s:State,b:Hull) -> Lift {
+    let out=Lift {}
+    if !uses(s,WATER) || !(b.hx>0.0 && b.hy>0.0 && b.hz>0.0) || !place_fits(b.x,b.y,b.z) { return out }
+    let slabs=slabs_of(b)
+    for at in slabs.at {
+        let (k,part)=soaked(s,at,slabs.high)
+        if part<=0.0 { continue }
+        let c=column(s.parts.water,k)
+        let kg=1000.0*part*slabs.volume
+        let (rx,ry,rz)=(at[0]-b.x,at[1]-b.y,at[2]-b.z)
+        let fx=kg*DRAG*(c.vx-b.vx-b.wy*rz+b.wz*ry)
+        let fy=kg*(GRAVITY_WATER-HEAVE*(b.vy+b.wz*rx-b.wx*rz))
+        let fz=kg*DRAG*(c.vz-b.vz-b.wx*ry+b.wy*rx)
+        out.fx+=fx
+        out.fy+=fy
+        out.fz+=fz
+        out.tx+=ry*fz-rz*fy
+        out.ty+=rz*fx-rx*fz
+        out.tz+=rx*fy-ry*fx
+        out.under+=part/64.0
+    }
+    out
+}
+
+/// The other half of the drag: the flow loses what the box has gained in this
+/// tick, so something that is held slows the water. Call it once after water_force.
+pub fn water_push(mut s:State,b:Hull) {
+    if !uses(s,WATER) || !(b.hx>0.0 && b.hy>0.0 && b.hz>0.0) || !place_fits(b.x,b.y,b.z) { return }
+    let slabs=slabs_of(b)
+    for at in slabs.at {
+        let (k,part)=soaked(s,at,slabs.high)
+        if part<=0.0 { continue }
+        let c=column(s.parts.water,k)
+        if c.h<=BASIN_DRY { continue }
+        let p=s.parts.water.pond[pond_at(s,at[0],at[2]) ?? continue]
+        let (rx,ry,rz)=(at[0]-b.x,at[1]-b.y,at[2]-b.z)
+        // Never more than the whole difference, however thin the water is.
+        let share=smaller(1.0,DRAG*DT*part*slabs.volume/(c.h*p.step*p.step))
+        let vx=c.vx+(b.vx+b.wy*rz-b.wz*ry-c.vx)*share
+        let vz=c.vz+(b.vz+b.wx*ry-b.wy*rx-c.vz)*share
+        let fast=distance(vx,vz)
+        let keep=if fast>BASIN_SPEED { BASIN_SPEED/fast } else { 1.0 }
+        put_flow(mut s.parts.water.cells[k],vx*keep,vz*keep)
+    }
+}
+
+// ---- Crates and platforms --------------------------------------------------
+
+/// Its weight in parts of the same volume of water, 0 for what does not float
+/// or sink: every crate, and a platform with a row of its own. A copy is as
+/// heavy as its template.
+priv fn weight_of(s:State,i:u64) -> (f64,bool) {
+    if s.role[i]!=CRATE && s.role[i]!=PLATFORM { return (0.0,false) }
+    for n in 0u64..s.parts.water.works.to_u64() {
+        let w=s.parts.water.work[n]
+        if w.part==PART_FLOAT && s.objects[(w.who-1).to_u64()].id==s.objects[i].source { return (w.weight.to_f64()/100.0,w.moored==1) }
+    }
+    if s.role[i]==CRATE { (0.5,false) } else { (0.0,false) }
+}
+
+/// Water moves this thing.
+priv fn sails(s:State,i:u64) -> bool { uses(s,WATER) && !is_loose(s,i) && weight_of(s,i).0>0.0 }
+
+/// It comes up again or rolls away, so it holds no water back.
+priv fn lighter(s:State,i:u64) -> bool {
+    if is_loose(s,i) { return true }
+    let (w,_)=weight_of(s,i)
+    w>0.0 && w<1.0
+}
+
+/// Would thing i at this place stand in something that it does not touch now?
+priv fn bumps(s:State,near:Solids,i:u64,x:f64,y:f64,z:f64,crates:bool) -> bool {
+    let was=block_of(s,i)
+    let b=block_of(s,i)
+    b.x=x
+    b.y=y
+    b.z=z
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if k==i || one_way(s,k) || (!crates && s.role[k]==CRATE) { continue }
+        let c=block_of(s,k)
+        if !overlaps(y+BOAT_STEP,b.tall-BOAT_STEP,c.y,c.tall) || !shapes_touch(b,c) { continue }
+        if !overlaps(was.y+BOAT_STEP,was.tall-BOAT_STEP,c.y,c.tall) || !shapes_touch(was,c) { return true }
+    }
+    // The edge of the play area stops what goes farther out, not what rises there.
+    let r=smaller(b.half_x,b.half_z)
+    let (bx,bz)=confine(s,x,z,r)
+    let (wx,wz)=confine(s,was.x,was.z,r)
+    distance(bx-x,bz-z)>distance(wx-was.x,wz-was.z) || wedged(near.land,b)
+}
+
+/// Would it float out over the edge of its basin?
+priv fn leaves(s:State,i:u64,x:f64,z:f64) -> bool {
+    let p=s.parts.water.pond[pond_at(s,s.objects[i].x,s.objects[i].z) ?? return false]
+    let r=smaller(s.half_x[i],s.half_z[i])
+    (x<s.objects[i].x && x-r<p.x) || (x>s.objects[i].x && x+r>p.x+p.step*p.nx.to_f64()) ||
+        (z<s.objects[i].z && z-r<p.z) || (z>s.objects[i].z && z+r>p.z+p.step*p.nz.to_f64())
+}
+
+/// Tick 0: what floats lies at its height in the water already, with what
+/// stands on it, or every game would begin with crates coming up.
+priv fn set_afloat(mut s:State) {
+    let done=[false;128]
+    for _ in 0u32..s.count {
+        // The lowest first, because it takes others along.
+        let i=128u64
+        for k in 0u64..s.count.to_u64() {
+            if !done[k] && (i==128 || s.objects[k].y<s.objects[i].y) { i=k }
+        }
+        done[i]=true
+        if !present(s,i) || is_loose(s,i) || !lighter(s,i) { continue }
+        let w=water_at(s,s.objects[i].x,s.objects[i].z)
+        let up=w.level-weight_of(s,i).0*s.tall[i]-s.objects[i].y
+        if !w.there || up<=0.0 { continue }
+        let top=s.objects[i].y+s.tall[i]
+        let below=block_of(s,i)
+        for k in 0u64..s.count.to_u64() {
+            if k==i || !present(s,k) || (s.role[k]!=CRATE && s.role[k]!=PLAYER) || (s.objects[k].y-top).abs()>0.05 { continue }
+            if shapes_touch(block_of(s,k),below) { s.objects[k].y+=up }
+        }
+        s.objects[i].y+=up
+    }
+}
+
+/// One tick of a crate or platform in a scene with water, dry or not. True
+/// when it fell out of the world and went back to its start.
+priv fn sail(mut s:State,near:Solids,i:u64) -> bool {
+    if s.role[i]==CRATE { swept_along(mut s,near,i) }
+    let p=s.objects[i]
+    let (weight,moored)=weight_of(s,i)
+    let tall=s.tall[i]
+    // Half of the turn, without another table of sines.
+    let half=(larger(0.0,1.0-s.cos_yaw[i])*0.5).sqrt()
+    let b=Hull { x:p.x,y:p.y+tall*0.5,z:p.z,hx:s.half_x[i],hy:tall*0.5,hz:s.half_z[i],
+                 qy:if s.sin_yaw[i]<0.0 { -half } else { half },qw:(larger(0.0,1.0+s.cos_yaw[i])*0.5).sqrt(),
+                 vx:s.parts.water.sail_x[i],vy:s.parts.water.sail_y[i],vz:s.parts.water.sail_z[i] }
+    // Crates that stand on it add their weight and go along.
+    let load=[0u32;128]
+    let some=0u64
+    let own=8000.0*weight*b.hx*b.hy*b.hz
+    let kg=own+(if s.grounded==1 && s.support==i.to_u32()+1 { RIDER } else { 0.0 })
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if k==i || s.role[k]!=CRATE || (s.objects[k].y-p.y-tall).abs()>0.03 || !shapes_touch(block_of(s,k),block_of(s,i)) { continue }
+        load[some]=k.to_u32()
+        some+=1
+        kg+=8000.0*weight_of(s,k).0*s.half_x[k]*s.half_z[k]*s.tall[k]*0.5
+    }
+    let f=water_force(s,b)
+    let (vx,vy,vz)=(b.vx,b.vy,b.vz)
+    if f.under>0.0 {
+        water_push(mut s,b)
+        vx+=f.fx/kg*DT
+        vy+=(f.fy/kg-GRAVITY_WATER)*DT
+        vz+=f.fz/kg*DT
+    } else { vy-=tenths(s.settings[7])*DT }
+    if moored { vx=0.0; vz=0.0 }
+    vx=limit(vx,-BASIN_SPEED,BASIN_SPEED)
+    vy=limit(vy,-SAIL_MOST,SAIL_MOST)
+    vz=limit(vz,-BASIN_SPEED,BASIN_SPEED)
+
+    // Each axis by itself, so it slides along a wall.
+    if vx!=0.0 {
+        if leaves(s,i,p.x+vx*DT,p.z) || bumps(s,near,i,p.x+vx*DT,p.y,p.z,true) { vx=0.0 } else { s.objects[i].x+=vx*DT }
+    }
+    if vz!=0.0 {
+        if leaves(s,i,s.objects[i].x,p.z+vz*DT) || bumps(s,near,i,s.objects[i].x,p.y,p.z+vz*DT,true) { vz=0.0 } else { s.objects[i].z+=vz*DT }
+    }
+    let y=p.y+vy*DT
+    if vy>0.0 && bumps(s,near,i,s.objects[i].x,y,s.objects[i].z,false) {
+        vy=0.0
+        y=p.y
+    }
+    let (top,on)=floor_under(s,near,s.objects[i].x,s.objects[i].z,0.1,p.y,i)
+    let stands=y<=top
+    if stands {
+        y=top
+        vy=0.0
+        // On the ground it soon stands still, unless the water is stronger.
+        vx*=0.85
+        vz*=0.85
+    }
+    s.objects[i].y=y
+    // A crate goes along with a floor that moves by itself. A raft takes its load along below.
+    if stands && s.role[i]==CRATE && on>0 && on!=LAND && !sails(s,(on-1).to_u64()) { ride(mut s,near,i,(on-1).to_u64()) }
+    for n in 0u64..some {
+        let k=load[n].to_u64()
+        let (kx,kz)=(s.objects[k].x+s.objects[i].x-p.x,s.objects[k].z+s.objects[i].z-p.z)
+        if (kx!=s.objects[k].x || kz!=s.objects[k].z) && !bumps(s,near,k,kx,s.objects[k].y,kz,true) {
+            s.objects[k].x=kx
+            s.objects[k].z=kz
+        }
+    }
+    let lost=y< -8.0
+    if lost {
+        restore(mut s,i)
+        vx=0.0
+        vy=0.0
+        vz=0.0
+    }
+    s.parts.water.sail_x[i]=vx
+    s.parts.water.sail_y[i]=vy
+    s.parts.water.sail_z[i]=vz
+    lost
+}
+
+// ---- The player ------------------------------------------------------------
+
+priv const SWIM:f64 = 0.72               // how much of a swimmer is under water
+priv const REACH_OUT:f64 = 0.1           // a swimmer climbs onto what is not much higher than the water
+
+/// How the player is in the water at the start of a tick.
+@derive(Copy)
+priv struct Wade {
+    deep:f64 = 0.0                       // part of the body under water, 0 to 1
+    pace:f64 = 1.0                       // of the speed on land
+    dx:f64 = 0.0                         // what the flow carries along in this tick
+    dz:f64 = 0.0
+    lift:f64 = 0.0                       // how much higher than the feet a swimmer gets hold of something
+}
+
+priv fn wade(s:State,me:u64) -> Wade {
+    if !uses(s,WATER) { return Wade {} }
+    let p=s.objects[me]
+    let w=water_at(s,p.x,p.z)
+    if !w.there || w.level<=p.y { return Wade {} }
+    let deep=smaller(1.0,(w.level-p.y)/s.tall[me])
+    // Shallow water pulls at the ankles, deep water takes a swimmer along.
+    let hold=limit((deep-0.1)/0.45,0.0,1.0)
+    Wade { deep,pace:1.0-0.45*smaller(1.0,deep/0.6),dx:w.vx*hold*DT,dz:w.vz*hold*DT,
+           lift:if s.grounded==0 && deep>0.05 { larger(0.0,w.level-REACH_OUT-p.y) } else { 0.0 } }
+}
+
+/// The height after one tick in deep water, from the speed before gravity.
+priv fn paddle(mut s:State,w:Wade,y:f64,rise:f64,gravity:f64) -> f64 {
+    let up=rise+gravity*(w.deep/SWIM-1.0)*DT
+    // Water slows a fall and a bob, and lets a jump out of it go.
+    s.vel_y=limit(up*(1.0-(if up<0.0 || w.deep>SWIM { 5.0 } else { 1.5 })*w.deep*DT),-40.0,40.0)
+    y+s.vel_y*DT
+}
+
+/// The floor of a basin carries like the ground.
+priv fn basin_floor(s:State,l:Land,x:f64,z:f64,feet:f64) -> f64 {
+    let n=pond_at(s,x,z) ?? return -1000.0
+    let y=s.parts.water.pond[n].floor
+    if y<=feet+STEP_UP && (y>0.0 || (!uses(s,BEDS) && !l.hills)) { y } else { -1000.0 }
+}

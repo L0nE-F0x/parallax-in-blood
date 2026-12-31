@@ -1,0 +1,299 @@
+namespace play
+
+// What moves and what rides on it: floors that go, lift, circle and turn, the
+// things and the player on them, and turned cargo that is struck between walls.
+priv const DECK:[i32;8] = [5000,5000,2500,2000,40000,40000,3500,3500]
+
+/// The lowest corner of a body, or the feet of anything else.
+priv fn sole_of(s:State,i:u64) -> f64 {
+    if !is_loose(s,i) { return s.objects[i].y }
+    let b=s.parts.loose.body[i]
+    let h=half_of(b)
+    if is_ball(b) { return b.center[1]-h[1] }
+    let a=axes_of(b.rotation)
+    b.center[1]-a[0][1].abs()*h[0]-a[1][1].abs()*h[1]-a[2][1].abs()*h[2]
+}
+
+/// The player, a crate, a loose box askew and a crate on a crate on a deck of
+/// 8 m, two metres up. Out: the most that each of them moved on it from second
+/// 2 to 8, how far its sole got from the deck, and how far it turned on it.
+priv fn riders(motion:i32,speed:i32,range:i32) -> [[f64;3];4] {
+    let d=world_of(0)
+    d.settings[21]=0
+    d.settings[22]=0
+    let deck=add(mut d,PLATFORM,0,0,2,1)
+    put(mut d,deck,2,motion)
+    put(mut d,deck,5,speed)
+    put(mut d,deck,6,range)
+    put(mut d,deck,13,20)
+    for at in [(2i32,0i32,30i32),(0,-2,30),(0,2,30),(0,2,40)] {
+        let c=add(mut d,CRATE,at.0,at.1,0,1)
+        put(mut d,c,13,at.2)
+        d.items[(c-1).to_u64()].yaw=20
+    }
+    d.systems=[Table { kind:BODIES,rows:[body_row(4,30,0)] }]
+    let s=State {}
+    assert start(mut s,encode(d,DECK) ?? [],1)
+    s.objects[0].x= -2.0
+    s.objects[0].y=3.0
+    let _=hold(mut s,1,0,0,0)
+    if motion==ORBIT {
+        // It has jumped onto its circle, and here everybody goes with it.
+        let (x,z)=(s.objects[1].x,s.objects[1].z)
+        for i in [0u64,2,3,4,5] { s.objects[i].x+=x; s.objects[i].z+=z }
+        s.parts.loose.body[3].center[0]+=x
+        s.parts.loose.body[3].center[2]+=z
+    }
+    let who=[0u64,2,3,5]
+    let from=[[0.0f64;3];4]
+    let out=[[0.0f64;3];4]
+    for t in 1i32..960 {
+        let _=hold(mut s,1,0,0,0)
+        if t<240 { continue }
+        let p=s.objects[1]
+        for n in 0u64..4 {
+            let q=s.objects[who[n]]
+            let (dx,dz)=(q.x-p.x,q.z-p.z)
+            // As seen by somebody who stands on the deck.
+            let (u,v)=(s.cos_yaw[1]*dx-s.sin_yaw[1]*dz,s.sin_yaw[1]*dx+s.cos_yaw[1]*dz)
+            if t==240 { from[n]=[u,v,q.yaw-p.yaw] }
+            let turn=wrap_turn((q.yaw-p.yaw-from[n][2])/TURN)
+            let high=sole_of(s,who[n])-p.y-s.tall[1]-(if n==3 { 1.0 } else { 0.0 })
+            let seen=[distance(u-from[n][0],v-from[n][1]),high.abs(),(if turn>0.5 { 1.0-turn } else { turn })*360.0]
+            for k in 0u64..3 { if seen[k]>out[n][k] { out[n][k]=seen[k] } }
+        }
+    }
+    out
+}
+
+test "whoever stands on a floor that moves stays where they are on it, whatever they are" {
+    // Loose things hold on by friction, which gives way at 17 m/s². Everything here asks for less.
+    for m in [(PATROL,20i32,1000i32),(PATROL,60,1000),(SCROLL,30,1000),(ORBIT,20,40),(ORBIT,60,40),(BOB,20,40),(BOB,60,40),(SPIN,30,0),(SPIN,90,0)] {
+        let far=riders(m.0,m.1,m.2)
+        for n in 0u64..4 {
+            let most=if n==2 { 0.04 } else { 0.001 }
+            assert far[n][0]<most && far[n][1]<0.002 && far[n][2]<(if n==2 { 2.0 } else { 0.01 })
+        }
+    }
+}
+
+test "loose cargo gives way when friction cannot hold it, and at a turn of the way it slides" {
+    // 10 m/s on a circle of 4 m is 25 m/s². The others are carried.
+    let far=riders(ORBIT,100,40)
+    assert far[0][0]<0.001 && far[1][0]<0.001 && far[3][0]<0.001 && far[2][0]>1.0
+    // 2 m/s back and forth over 6 m: 4 m/s to lose, half a metre to do it.
+    let there=riders(PATROL,20,60)
+    assert there[1][0]<0.001 && there[2][0]>0.2 && there[2][0]<0.6 && there[2][1]<0.002
+}
+
+test "a crate rides up to a wall and stays there while the floor goes on, and falls off its end" {
+    let d=world_of(0)
+    let deck=add(mut d,PLATFORM,0,0,2,1)
+    put(mut d,deck,2,PATROL)
+    put(mut d,deck,5,20)
+    put(mut d,deck,6,200)
+    put(mut d,deck,7,90)
+    let crate=add(mut d,CRATE,0,0,0,1)
+    put(mut d,crate,13,10)
+    let wall=add(mut d,WALL,3,0,0,1)
+    put(mut d,wall,13,10)
+    let s=State {}
+    assert start(mut s,encode(d,DECK) ?? [],1)
+    s.objects[0].x= -20.0
+    let _=hold(mut s,120,0,0,0)
+    assert near_to(s.objects[2].x,2.0,0.03) && near_to(s.objects[2].y,1.0,0.001) && !shapes_touch(block_of(s,2),block_of(s,3))
+    // Crates have a play of 3 cm on every side.
+    let _=hold(mut s,120,0,0,0)
+    assert near_to(s.objects[2].x,2.0,0.061) && near_to(s.objects[2].y,1.0,0.001)
+    // The end of the deck passes by after 6 m.
+    let _=hold(mut s,240,0,0,0)
+    assert near_to(s.objects[2].x,2.0,0.061) && s.objects[2].y==0.0
+}
+
+test "a wall that moves pushes a crate before it, over the ground and into a corner, and leaves it there" {
+    for speed in [20i32,200,500] {
+        let d=world_of(0)
+        let wall=add(mut d,WALL,-10,0,2,1)
+        put(mut d,wall,2,PATROL)
+        put(mut d,wall,5,speed)
+        put(mut d,wall,6,100)
+        put(mut d,wall,7,90)
+        let crate=add(mut d,CRATE,-4,0,0,1)
+        let s=State {}
+        assert start(mut s,encode(d,DECK) ?? [],1)
+        s.objects[0].z= -20.0
+        let ticks=1190*20/speed
+        for _ in 0i32..ticks {
+            let _=hold(mut s,1,0,0,0)
+            assert !shapes_touch(block_of(s,1),block_of(s,2)) || s.step_x[1]<0.0
+        }
+        // The deck of 8 m went from -10 to 0 and stands before its crate.
+        assert s.objects[2].x>4.3 && s.objects[2].x<4.6+tenths(speed)*DT
+        let _=crate
+    }
+}
+
+test "a save in the middle of a ride goes on to the same bits" {
+    for motion in [PATROL,ORBIT,BOB,SPIN] {
+        let d=world_of(0)
+        let deck=add(mut d,PLATFORM,0,0,2,1)
+        put(mut d,deck,2,motion)
+        put(mut d,deck,5,40)
+        put(mut d,deck,6,30)
+        for x in [1i32,2] {
+            let c=add(mut d,CRATE,x,x-3,0,1)
+            put(mut d,c,13,10)
+        }
+        d.systems=[Table { kind:BODIES,rows:[body_row(4,30,0)] }]
+        let bytes=encode(d,DECK) ?? []
+        let s=State {}
+        assert start(mut s,bytes,1)
+        s.objects[0].y=1.0
+        let _=hold(mut s,77,0,0,0)
+        let back=State {}
+        assert load(mut back,dump(s),bytes)
+        let _=hold(mut s,200,30,-20,0)
+        let _=hold(mut back,200,30,-20,0)
+        assert digest(s)==digest(back)
+    }
+}
+
+// Slot 0 a cube of 1 m, 1 the player, 2 a wall 80 m wide and 0.1 m thick at a
+// height of 10 m, 3 a plank of 2 m and 0.2 m, 4 a beam of 8 m and 0.3 m.
+priv const FAST:[i32;10] = [5000,5000,2500,2000,40000,50,10000,1000,40000,1500]
+
+priv struct Lot { at:u64 }
+priv fn Lot.of(mut d:Lot,a:f64,b:f64) -> f64 {
+    d.at=d.at.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    a+(b-a)*((d.at>>33)&0xffffffu64).to_f64()/16777216.0
+}
+
+/// striker: 0 a wall of 0.1 m, 1 a beam that spins, 2 a loose ball of 200 kg, 3 the player in a dash.
+/// Out: how many got through the wall, how many through the striker, how deep the
+/// deepest corner was in the wall in the last half second, and how many went wild.
+priv fn blows(striker:i32,speed:i32,tries:i32,seed:u64) -> (i32,i32,f64,i32) {
+    let lots=Lot { at:seed }
+    let (through,past,deep,odd)=(0i32,0i32,0.0f64,0i32)
+    for n in 0i32..tries {
+        let d=world_of(0)
+        d.settings[21]=0
+        d.settings[22]=0
+        let yaw=lots.of(0.0,360.0).to_i32()
+        let wall=add(mut d,WALL,0,0,2,10)
+        d.items[(wall-1).to_u64()].yaw=yaw
+        let kind=n%3
+        let cargo=add(mut d,CRATE,30,30,if kind==1 { 3 } else { 0 },1)
+        let rows:Vec<Vec<i32>> = []
+        rows.push(body_row(cargo,lots.of(5.0,200.0).to_i32(),if kind==2 { 1 } else { 0 }))
+        let other=0i32
+        let run=8.0f64
+        if striker==0 {
+            other=add(mut d,WALL,-30,30,2,10)
+            d.items[(other-1).to_u64()].yaw=yaw
+            put(mut d,other,2,PATROL)
+            put(mut d,other,5,speed)
+            put(mut d,other,6,55)
+            put(mut d,other,7,(yaw+180)%360)
+        } else if striker==1 {
+            other=add(mut d,WALL,-30,30,4,1)
+            put(mut d,other,2,SPIN)
+            put(mut d,other,5,speed)
+        } else if striker==2 {
+            other=add(mut d,CRATE,-30,30,0,1)
+            rows.push(body_row(other,200,1))
+        } else {
+            d.settings[3]=speed
+            d.settings[4]=60
+        }
+        d.systems=[Table { kind:BODIES,rows:move rows }]
+        let s=State {}
+        assert start(mut s,encode(d,FAST) ?? [],1)
+        let _=hold(mut s,1,0,0,0)
+        let c=(cargo-1).to_u64()
+        let (sin,cos)=sin_cos(yaw.to_f64()/360.0)
+        let far=lots.of(1.3,2.2)
+        let up=lots.of(1.2,2.0)
+        s.parts.loose.body[c].center=[sin*far,up,cos*far]
+        let q=[lots.of(-1.0,1.0),lots.of(-1.0,1.0),lots.of(-1.0,1.0),lots.of(-1.0,1.0)]
+        let k=1.0/(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]+1e-9).sqrt()
+        s.parts.loose.body[c].rotation=[q[0]*k,q[1]*k,q[2]*k,q[3]*k]
+        s.parts.loose.body[c].quiet=0
+        write_hull(mut s,c)
+        let me=s.player.to_u64()
+        let o=(std.num.max(other,1)-1).to_u64()
+        if striker==0 {
+            s.home_x[o]=sin*run
+            s.home_z[o]=cos*run
+            s.objects[o].x=sin*run
+            s.objects[o].z=cos*run
+            s.phase_of[o]=0.0
+        } else if striker==1 {
+            // Its tip just clears the wall.
+            s.objects[o].x=sin*4.3+cos*lots.of(-2.0,2.0)
+            s.objects[o].z=cos*4.3-sin*lots.of(-2.0,2.0)
+            s.objects[o].y=1.0
+        } else if striker==2 {
+            s.parts.loose.body[o].center=[sin*run,up+lots.of(-0.3,0.3),cos*run]
+            s.parts.loose.body[o].velocity=[-sin*tenths(speed),0.0,-cos*tenths(speed)]
+            s.parts.loose.body[o].quiet=0
+            write_hull(mut s,o)
+        } else {
+            s.objects[me].x=sin*6.0
+            s.objects[me].z=cos*6.0
+            s.face_x= -sin
+            s.face_z= -cos
+        }
+        let gone=false
+        let behind=false
+        let bad=false
+        for t in 0i32..180 {
+            let _=hold(mut s,1,0,0,if striker==3 && t%70==0 { DASH } else { 0 })
+            let b=s.parts.loose.body[c]
+            if !all_within(b.center,100000.0) || !all_within(b.velocity,81.0) { bad=true; break }
+            if b.center[0]*sin+b.center[2]*cos<0.0 { gone=true; break }
+            if striker==0 && b.center[0]*sin+b.center[2]*cos>s.objects[o].x*sin+s.objects[o].z*cos { behind=true }
+            if t<120 { continue }
+            let h=half_of(b)
+            let a=axes_of(b.rotation)
+            let reach=if is_ball(b) { h[1] } else {
+                (a[0][0]*sin+a[0][2]*cos).abs()*h[0]+(a[1][0]*sin+a[1][2]*cos).abs()*h[1]+(a[2][0]*sin+a[2][2]*cos).abs()*h[2] }
+            let into=reach+0.05-b.center[0]*sin-b.center[2]*cos
+            if into>deep { deep=into }
+        }
+        if gone { through+=1 }
+        if behind { past+=1 }
+        if bad { odd+=1 }
+    }
+    (through,past,deep,odd)
+}
+
+test "turned cargo between walls that stand askew: struck at any speed it stays between them and rests on the wall" {
+    for (striker,speeds) in [(0i32,[50i32,500]),(1,[180,500]),(2,[200,790]),(3,[200,500])] {
+        for v in speeds {
+            let (through,past,deep,odd)=blows(striker,v,90,17)
+            assert through==0 && past==0 && odd==0 && deep<0.035
+        }
+    }
+}
+
+test "a lift takes a crate up to the ceiling and not through it" {
+    for speed in [10i32,40] {
+        let d=world_of(0)
+        let lift=add(mut d,PLATFORM,0,0,2,1)
+        put(mut d,lift,2,BOB)
+        put(mut d,lift,5,speed)
+        put(mut d,lift,6,40)
+        let roof=add(mut d,WALL,0,0,2,1)
+        put(mut d,roof,13,30)
+        for y in [10i32,20] { let c=add(mut d,CRATE,2,0,0,1); if y==20 { d.items[(c-1).to_u64()].x= -2 }; put(mut d,c,13,10) }
+        let s=State {}
+        assert start(mut s,encode(d,DECK) ?? [],1)
+        s.objects[0].x= -20.0
+        let high=0.0f64
+        for _ in 0i32..1200 {
+            let _=hold(mut s,1,0,0,0)
+            for i in 3u64..5 { high=larger(high,s.objects[i].y); assert s.objects[i].y+s.tall[i]<=3.0+0.001 }
+        }
+        assert high>1.95
+    }
+}

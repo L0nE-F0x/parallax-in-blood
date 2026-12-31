@@ -34,6 +34,7 @@ typedef struct {
     int part_count;
     size_t texture_bytes, floats;
     float radius;
+    unsigned holes;             // parts whose picture has holes, one bit each
     Rig rig;
     Preview preview;
     float low[3],high[3];       // bounds, for the picture in Studio
@@ -78,9 +79,67 @@ static GLuint tints[PROP_LIMIT];
 static size_t tint_count;
 int px_tints(const int *rgb,size_t n) {
     if(n>PROP_LIMIT || (n && !rgb)) return -1;
-    for(size_t i=0;i<n;i++) if(rgb[i]<-1 || rgb[i]>0x2ffffff) return -1;
+    for(size_t i=0;i<n;i++) if(rgb[i]<-1 || (rgb[i]>=0 && (rgb[i]>>24&3)==3)) return -1; // the tag, see veiled in look.glsl
     for(size_t i=0;i<n;i++) tints[i]=rgb[i]<0?0xffffffu:(GLuint)rgb[i];
     tint_count=n;
+    return 0;
+}
+
+// Rows beyond the placements: loose bodies, ropes, crowds. A matrix has no use
+// for its bottom row, so each carries its look there and needs no table.
+typedef struct { int slot; float matrix[16]; } Extra;
+static Extra extras[EXTRA_LIMIT];
+static size_t extra_count;
+static bool extras_changed;
+static unsigned extra_slots,rested; // slots in use, and those with a rest pose
+static GLuint joint_map; // One row of joint matrices per skinned object. Slots own consecutive rows.
+static int sheet_room;   // sheets that fit behind them
+static int sheet_at[24],sheets;     // first row of the poses that a crowd shares, 0 for none
+static unsigned sheeted;            // those that are on the GPU
+int px_extras(const int *heads,size_t nh,const float *models,size_t nm) {
+    size_t n=nh/2;
+    if(nh%2 || n>EXTRA_LIMIT || nm!=n*16 || (n && (!heads || !models))) return -1;
+    for(size_t i=0;i<n;i++)
+        if(!(models[16*i+7]>=0 && models[16*i+7]<16) || (unsigned)heads[2*i]>=PROP_SLOTS || !assets[heads[2*i]].mesh.count || heads[2*i+1]<-1 || heads[2*i+1]>0x2ffffff) return -1;
+    for(size_t i=0;i<nm;i++) if(!isfinite(models[i])) return -1;
+    if(n!=extra_count) extras_changed=true;
+    extra_slots=0;
+    for(size_t i=0;i<n;i++) {
+        Extra e={.slot=heads[2*i]};
+        int rgb=heads[2*i+1]<0?0xffffff:heads[2*i+1];
+        memcpy(e.matrix,models+16*i,sizeof e.matrix);
+        const Rig *rig=&assets[e.slot].rig;
+        const float look[4]={e.matrix[3],e.matrix[7],e.matrix[11],e.matrix[15]};
+        e.matrix[3]=(float)(rgb&0xffffff)+1.f;
+        e.matrix[7]=(float)(rgb>>24);
+        e.matrix[11]=(float)(PROP_LIMIT+e.slot);
+        e.matrix[15]=1.f;
+        if(rig->frames && ((int)look[1]&3)) {
+            if(!sheet_at[e.slot] && (sheets+2)*SHEET<=SHEET_FAR) sheet_at[e.slot]=SHEET*++sheets;
+            if(sheet_at[e.slot]) e.matrix[11]=(float)gait_code(rig,sheet_at[e.slot],look);
+        }
+        if(memcmp(&extras[i],&e,sizeof e)) { extras[i]=e; extras_changed=true; }
+        extra_slots|=1u<<e.slot;
+    }
+    extra_count=n;
+    return 0;
+}
+
+// Poses for the crowds of a model instead of its clips, or none for those.
+int px_crowd_poses(int slot,const float *rows,size_t nr,const float *ways,size_t nw) {
+    if((unsigned)slot>=PROP_SLOTS) return -1;
+    Rig *rig=&assets[slot].rig;
+    float *copy=NULL;
+    if(nr) {
+        if(!rig->frames || nr!=(size_t)SHEET*rig->joints*12 || nw!=2 || !rows || !ways || !(ways[0]>0) || !(ways[1]>0) || !isfinite(ways[0]) || !isfinite(ways[1])) return -1;
+        for(size_t i=0;i<nr;i++) if(!isfinite(rows[i])) return -1;
+        if(!(copy=malloc(nr*sizeof *copy))) return -1;
+        memcpy(copy,rows,nr*sizeof *copy);
+        memcpy(rig->ways,ways,sizeof rig->ways);
+    }
+    if(copy || rig->crowd) { sheeted&=~(1u<<slot); extras_changed=true; }
+    free(rig->crowd);
+    rig->crowd=copy;
     return 0;
 }
 
@@ -102,6 +161,33 @@ static int placement(int id,size_t hint) {
     return -1;
 }
 
+// Figures of the next picture, see px_figures. Offsets into figure_rows.
+static float figure_rows[PROP_LIMIT*RIG_JOINTS*12];
+static struct { int id,joints; size_t at; } figures[PROP_LIMIT];
+static int figure_count;
+int px_figures(const int *v,size_t n,const float *rows,size_t nr) {
+    if(n%2 || n>PROP_LIMIT*2 || (n && (!v || !rows)) || nr>sizeof figure_rows/sizeof *figure_rows) return -1;
+    size_t need=0;
+    for(size_t i=0;i<n;i+=2) {
+        if(v[i]<1 || v[i+1]<1 || v[i+1]>RIG_JOINTS) return -1;
+        need+=(size_t)v[i+1]*12;
+    }
+    if(need!=nr) return -1;
+    for(size_t i=0;i<nr;i++) if(!isfinite(rows[i])) return -1;
+    if(n || figure_count) poses_changed=true;
+    figure_count=(int)(n/2);
+    if(!n) return 0;
+    memcpy(figure_rows,rows,nr*sizeof *rows);
+    for(size_t i=0,at=0;i<n;at+=(size_t)v[i+1]*12,i+=2) {
+        figures[i/2].id=v[i]; figures[i/2].joints=v[i+1]; figures[i/2].at=at;
+    }
+    return 0;
+}
+static const float *figure_pose(int id,int joints) {
+    for(int i=0;i<figure_count;i++) if(figures[i].id==id && figures[i].joints==joints) return figure_rows+figures[i].at;
+    return NULL;
+}
+
 int px_actors(const int *v,size_t n) {
     if(n%4 || n>PROP_LIMIT*4 || (n && !v)) return -1;
     int slot[PROP_LIMIT];
@@ -117,7 +203,7 @@ int px_actors(const int *v,size_t n) {
     for(int i=0;i<PROP_SLOTS;i++) rigs[i]=assets[i].rig.frames?&assets[i].rig:NULL;
     posing=n>0;
     poses_changed=true;
-    if(!n) { cast_clear(&cast); return 0; }
+    if(!n) { cast_clear(&cast); figure_count=0; return 0; }
     return cast_update(&cast,v,slot,height,n/4,rigs)?0:-1;
 }
 
@@ -136,10 +222,21 @@ static struct {
     bool cast;
     float space[32];
 } spot;
+// Shadows of up to four lamps in one map: a row for each, six sides of a cube
+// in a row. play/shades.blood chooses the lamps and makes the matrices.
+enum { SHADES=4, SHADE_ROW=108, SHADE_UNIT=20 };   // regions.h has 16 to 19 and 21
+static struct {
+    GLuint map, frame;
+    int side;
+    bool on, failed;
+    float rows[SHADES*SHADE_ROW], drawn[SHADES][SHADE_ROW-4]; // place and matrices of the last picture
+    unsigned long long sum[SHADES][6]; // what each side shows, 0 when something in it moved
+} shades;
 static float lamp_rows[48*4];
 static int lamp_total;
 void prop_lamps(const float *v,int count) {
     spot.slot=spot.draws=0;
+    shades.on=false;
     lamp_total=count;
     if(count) memcpy(lamp_rows,v,(size_t)count*12*sizeof *v);
 }
@@ -150,6 +247,22 @@ void prop_view(float lens,const float *sun) {
     view_lens=isfinite(lens) && lens>.05f && lens<5.f && sun?lens:0.f;
     if(view_lens>0.f) memcpy(view_sun,sun,sizeof view_sun);
 }
+static float gale[2],sways[PROP_SLOTS];
+static bool blown;              // does a slot in use sway, and has the wind moved on?
+void prop_wind(float seconds,float strength) {
+    float step=floorf(seconds*WIND_STEPS);
+    if(step!=floorf(gale[0]*WIND_STEPS) || strength!=gale[1]) blown=true;
+    gale[0]=seconds;
+    gale[1]=strength;
+}
+const float *prop_gale(void) { return gale; }
+// How far the wind bends each model of the scene, 1 as usual.
+int px_sways(const float *v,size_t n) {
+    if(n!=PROP_SLOTS || !v) return -1;
+    for(size_t i=0;i<n;i++) if(!(v[i]>=0.f && v[i]<=3.f)) return -1;
+    if(memcmp(sways,v,sizeof sways)) { memcpy(sways,v,sizeof sways); blown=true; }
+    return 0;
+}
 int prop_slot_at(size_t i) { return i<PROP_LIMIT ? requested[i] : -1; }
 int prop_id_at(size_t i) { return i<PROP_LIMIT ? ids[i] : -1; }
 int prop_override(int slot,int index) {
@@ -157,8 +270,6 @@ int prop_override(int slot,int index) {
 }
 static int resolution;
 static GLuint material,shadow,target,depth;
-// One row of joint matrices per skinned object. Slots own consecutive rows.
-static GLuint joint_map;
 static int joint_rows[PROP_SLOTS];
 static float saved[(PROP_LIMIT+1)*16], footprints[PROP_LIMIT*4];
 static size_t savedCount;
@@ -175,14 +286,14 @@ static struct {
     GLint overrides, mat_baseFactor, mat_surfaceFactor, mat_emission;
     GLint mat_biome, mat_connected, mat_worldEyeX, mat_cover;
     GLint sh_lightSpace, sh_textured, sh_alphaFactor, sh_omit;
-    GLint rig, sh_rig;
+    GLint rig, sh_rig, gale, sway, sh_gale, sh_sway;
 } prop_loc;
 static int atmo_biome, atmo_connected;
 static float atmo_worldEyeX, atmo_cover = 0.8f;
 
 typedef struct {
     GLuint prog;
-    GLint spotSlot, spotSpace, spotDepth;
+    GLint spotSlot, spotSpace, spotDepth, shades, lampDepth, soils;
     GLint bulbCount, bulbs, sweep, lightSpace, propCount, footprints, lampCount, lampCenters, landOn, landLights, land;
 } ReceiverCache;
 enum { RECEIVERS=16 };
@@ -203,6 +314,9 @@ static ReceiverCache *find_receiver(GLuint id) {
         r->spotSlot = glGetUniformLocation(id, "spotSlot");
         r->spotDepth = glGetUniformLocation(id, "spotDepth");
         r->spotSpace = glGetUniformLocation(id, "spotSpace");
+        r->shades = glGetUniformLocation(id, "shades");
+        r->lampDepth = glGetUniformLocation(id, "lampDepth");
+        r->soils = glGetUniformLocation(id, "soils");
         r->lampCount = glGetUniformLocation(id, "lampCount");
         r->lampCenters = glGetUniformLocation(id, "lampCenters");
         r->propCount = glGetUniformLocation(id, "propCount");
@@ -223,10 +337,14 @@ void prop_forget_receiver(GLuint id) {
 }
 
 void prop_close(void) {
-    for(int i=0;i<PROP_SLOTS;i++) { free(assets[i].rig.frames); free(pending[i].rig.frames); }
+    for(int i=0;i<PROP_SLOTS;i++) { free(assets[i].rig.frames); free(assets[i].rig.crowd); free(pending[i].rig.frames); free(pending[i].rig.crowd); }
     memset(assets, 0, sizeof(assets));
     memset(pending, 0, sizeof(pending));
     cast_clear(&cast);
+    extra_count=0;
+    extra_slots=rested=sheeted=0;
+    memset(sheet_at,0,sizeof sheet_at);
+    sheets=sheet_room=0;
     height_count=0;
     posing=poses_changed=false;
     joint_map=0;
@@ -235,6 +353,7 @@ void prop_close(void) {
     memset(recv_cache, 0, sizeof(recv_cache));
     recv_count = 0;
     material = shadow = target = depth = 0;
+    memset(&shades,0,sizeof shades);
     memset(&spot,0,sizeof spot);
     picture_program=0;
     picture_tried=false;
@@ -251,6 +370,26 @@ void prop_close(void) {
     for(int i=0;i<PROP_SLOTS*2;i++) overrides[i]=-1;
     wasMoving = false;
     filtering = 1.f;
+}
+
+static void joint_storage(int rows) {
+    glGenTextures(1,&joint_map);
+    glBindTexture(GL_TEXTURE_2D,joint_map);
+    px_tex_storage_2d(GL_TEXTURE_2D,1,GL_RGBA32F,RIG_JOINTS*3,rows);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+}
+
+// Only a game with crowds pays for the sheets.
+static void sheet_storage(void) {
+    if(sheets<=sheet_room) return;
+    sheet_room=sheets;
+    glActiveTexture(GL_TEXTURE0+JOINT_UNIT);
+    glDeleteTextures(1,&joint_map);
+    joint_storage(SHEET*(sheets+1));
+    glActiveTexture(GL_TEXTURE0);
+    rested=sheeted=0;
+    poses_changed=true;
 }
 
 int prop_init(int quality, GLuint (*build)(const char *,const char *)) {
@@ -295,16 +434,16 @@ int prop_init(int quality, GLuint (*build)(const char *,const char *)) {
     prop_loc.mat_cover = glGetUniformLocation(material, "cover");
     prop_loc.rig = glGetUniformLocation(material,"rig");
     prop_loc.sh_rig = glGetUniformLocation(shadow,"rig");
+    prop_loc.gale = glGetUniformLocation(material,"gale");
+    prop_loc.sway = glGetUniformLocation(material,"sway");
+    prop_loc.sh_gale = glGetUniformLocation(shadow,"gale");
+    prop_loc.sh_sway = glGetUniformLocation(shadow,"sway");
     glUseProgram(material);
     glUniform1i(glGetUniformLocation(material,"joints"),JOINT_UNIT);
     glUseProgram(shadow);
     glUniform1i(glGetUniformLocation(shadow,"joints"),JOINT_UNIT);
     glUseProgram(0);
-    glGenTextures(1,&joint_map);
-    glBindTexture(GL_TEXTURE_2D,joint_map);
-    px_tex_storage_2d(GL_TEXTURE_2D,1,GL_RGBA32F,RIG_JOINTS*3,PROP_LIMIT);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    joint_storage(PROP_LIMIT+PROP_SLOTS);
     prop_loc.sh_omit = glGetUniformLocation(shadow, "omit");
     prop_loc.sh_lightSpace = glGetUniformLocation(shadow, "lightSpace");
     prop_loc.sh_textured = glGetUniformLocation(shadow, "textured");
@@ -428,11 +567,13 @@ static void release_asset(Asset *a) {
     // Parts may share a map. GL ignores a name that is already gone.
     for(int i=0;i<a->part_count;i++) glDeleteTextures(4,a->parts[i].maps);
     free(a->rig.frames);
+    free(a->rig.crowd);
     *a=(Asset){0};
 }
 
 // One synchronous Blood transaction per GL context. No frame is drawn until
 // all geometry, maps and the project manifest are ready. Abort needs no disk IO.
+static unsigned asset_changes;   // of what the slots hold, see soils.h
 void px_finish_assets(int commit) {
     bool first=!assets[0].mesh.count;
     bool retained[PROP_SLOTS]={false};
@@ -449,6 +590,7 @@ void px_finish_assets(int commit) {
         // A project reload may drop slots after an agent reverts the manifest.
         for(int i=0;i<PROP_SLOTS;i++) if(!retained[i] && assets[i].mesh.count) release_asset(&assets[i]);
     }
+    if(commit) { rested=sheeted=0; asset_changes++; }
     staging=complete_set=false;
     if(commit && first && assets[0].mesh.count) prop_warmup();
 }
@@ -493,6 +635,7 @@ static int upload(Asset *asset,Part *part,size_t budget,int i,const unsigned cha
         return -1;
     }
     asset->texture_bytes+=bytes;
+    if(!i && p) for(size_t k=0;k<(size_t)w*h;k++) if((float)p[k*4+3]*part->factors[3]<.4f*255.f) { asset->holes|=1u<<(part-asset->parts); break; }
     glBindTexture(GL_TEXTURE_2D,part->maps[i]);
     glTexImage2D(GL_TEXTURE_2D,0,(i==0 || i==3)?GL_SRGB8_ALPHA8:GL_RGBA8,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,p?p:fallback[i]);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
@@ -532,12 +675,17 @@ int px_prop(int slot,float radius,const float *v,size_t nv,const unsigned *tri,s
     bool first=!assets[0].mesh.count;
     release_asset(&assets[slot]);
     assets[slot]=next;
+    asset_changes++;
     savedCount=0;
     if (slot==0 && first) prop_warmup();
     return 0;
 }
 
+static Asset *fresh(int slot);
+/// Which parts of the model that was last given to this slot are pictures with holes.
+int px_prop_holes(int slot) { const Asset *a=fresh(slot); return a?(int)a->holes:0; }
 static Asset *fresh(int slot) {
+    asset_changes++;
     if((unsigned)slot>=PROP_SLOTS) return NULL;
     Asset *a=staging && pending[slot].mesh.count?&pending[slot]:&assets[slot];
     return a->mesh.count?a:NULL;
@@ -597,6 +745,7 @@ int px_skin(int slot,int joints,int shown,const float *bind,size_t nv,const unsi
     a->rig=(Rig){.joints=joints,.samples=(int)(nf/((size_t)joints*12)),.frames=copy};
     for(int i=0;i<RIG_TAKES;i++) a->rig.takes[i]=(Take){takes[i*4],takes[i*4+1],takes[i*4+2],takes[i*4+3],strides[i]};
     a->preview=(Preview){.shown=shown,.playing=-1};
+    rested=sheeted=0;
     poses_changed=true;
     return 0;
 }
@@ -650,7 +799,9 @@ static bool pose_objects(const float *models,size_t count) {
             if(requested[i]!=slot) continue;
             float *out=rows+size*used++;
             const Performer *p=posing?cast_find(&cast,ids[i],(int)i):NULL;
-            if(p && p->slot==slot) actor_pose(p,&a->rig,out);
+            const float *own=p?figure_pose(ids[i],a->rig.joints):NULL;
+            if(own) memcpy(out,own,size*sizeof(float));
+            else if(p && p->slot==slot) actor_pose(p,&a->rig,out);
             else if(used>1 && !posing) memcpy(out,rows,size*sizeof(float));
             else {
                 const Preview *v=&a->preview;
@@ -666,6 +817,36 @@ static bool pose_objects(const float *models,size_t count) {
     }
     glActiveTexture(GL_TEXTURE0);
     return any;
+}
+
+// An extra row of a figure stands at rest, in the rows behind the placements.
+static void rest_extras(void) {
+    static float rest[RIG_JOINTS*12];
+    for(int slot=0;slot<PROP_SLOTS;slot++) {
+        const Rig *rig=&assets[slot].rig;
+        if(!(extra_slots&~rested&1u<<slot) || !rig->frames) continue;
+        rig_sample(rig,CLIP_IDLE,0.,rest);
+        glActiveTexture(GL_TEXTURE0+JOINT_UNIT);
+        glBindTexture(GL_TEXTURE_2D,joint_map);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,PROP_LIMIT+slot,rig->joints*3,1,GL_RGBA,GL_FLOAT,rest);
+        glActiveTexture(GL_TEXTURE0);
+        rested|=1u<<slot;
+    }
+}
+
+static void fill_sheets(void) {
+    static float poses[SHEET*RIG_JOINTS*12];
+    for(int slot=0;slot<PROP_SLOTS;slot++) {
+        const Rig *rig=&assets[slot].rig;
+        if(!sheet_at[slot] || sheeted&1u<<slot || !rig->frames) continue;
+        for(int i=0;i<SHEET;i++) sheet_pose(rig,i,poses+(size_t)i*rig->joints*12);
+        glActiveTexture(GL_TEXTURE0+JOINT_UNIT);
+        glBindTexture(GL_TEXTURE_2D,joint_map);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,sheet_at[slot],rig->joints*3,SHEET,GL_RGBA,GL_FLOAT,poses);
+        glActiveTexture(GL_TEXTURE0);
+        sheeted|=1u<<slot;
+        savedCount=0;
+    }
 }
 
 int px_cube(const float *vertices,size_t nv,const unsigned *indices,size_t ni) {
@@ -720,9 +901,192 @@ int px_play_spot(const float *v,size_t n,int slot,int bearer) {
 }
 int px_spot_draws(void) { return spot.draws; }
 
+// Without values only the answer: how many lamps may have shadows now.
+int px_play_shades(const float *v,size_t n) {
+    if(n && (n!=SHADES*SHADE_ROW || !v)) return -1;
+    for(size_t i=0;i<n;i++) if(!isfinite(v[i])) return -1;
+    shades.on=n>0;
+    if(n) memcpy(shades.rows,v,sizeof shades.rows);
+    if(!staged || stage[43]<=0.f || shades.failed) return 0;
+    return resolution>=2048?SHADES:resolution>1024?SHADES/2:0;
+}
+
+static bool shade_storage(void) {
+    if(shades.map) return true;
+    if(shades.failed) return false;
+    shades.side=resolution>=2048?512:256;
+    glGenTextures(1,&shades.map);
+    glActiveTexture(GL_TEXTURE0+SHADE_UNIT);
+    glBindTexture(GL_TEXTURE_2D,shades.map);
+    px_tex_storage_2d(GL_TEXTURE_2D,1,GL_DEPTH_COMPONENT24,shades.side*6,shades.side*SHADES);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_COMPARE_MODE,GL_COMPARE_REF_TO_TEXTURE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_COMPARE_FUNC,GL_LEQUAL);
+    glActiveTexture(GL_TEXTURE0);
+    glGenFramebuffers(1,&shades.frame);
+    glBindFramebuffer(GL_FRAMEBUFFER,shades.frame);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,shades.map,0);
+    glDrawBuffer(GL_NONE);
+    glReadBuffer(GL_NONE);
+    if(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE && glGetError()==GL_NO_ERROR) return true;
+    glDeleteFramebuffers(1,&shades.frame);
+    glDeleteTextures(1,&shades.map);
+    shades.map=shades.frame=0;
+    shades.failed=true;
+    return false;
+}
+
+// The sides of a lamp that a model stands in, one bit each. What holds the
+// lamp inside itself, as a lantern does, throws no shadow.
+static unsigned lit_sides(const Asset *a,const float *m,const float *row) {
+    const float *lamp=row+4,*way=row+104,reach=row[3],edge=row[7];
+    float d[3],mid[3],size=0.f,gap=0.f;
+    bool inside=true;
+    for(int k=0;k<3;k++) d[k]=lamp[k]-m[12+k];
+    for(int k=0;k<3;k++) {
+        const float *c=m+4*k;
+        float l=c[0]*c[0]+c[1]*c[1]+c[2]*c[2],wide=a->high[k]-a->low[k],room=.08f*wide+1e-4f;
+        float at=l>0.f?(c[0]*d[0]+c[1]*d[1]+c[2]*d[2])/l:INFINITY;
+        if(at<a->low[k]-room || at>a->high[k]+room) inside=false;
+        size=fmaxf(size,l);
+        gap+=wide*wide;
+    }
+    if(inside) return 0;
+    float r=.5f*sqrtf(gap*size)*1.15f,far=0.f;
+    for(int k=0;k<3;k++) {
+        mid[k]=-d[k];
+        for(int j=0;j<3;j++) mid[k]+=m[4*j+k]*.5f*(a->low[j]+a->high[j]);
+        far+=mid[k]*mid[k];
+    }
+    if(sqrtf(far)>reach+r) return 0;
+    if(edge>0.f) { // a cone needs only what stands in it
+        float along=mid[0]*way[0]+mid[1]*way[1]+mid[2]*way[2],off=sqrtf(fmaxf(0.f,far-along*along));
+        if(off*edge-along*sqrtf(fmaxf(0.f,1.f-edge*edge))>r) return 0;
+    }
+    unsigned sides=0;
+    for(int k=0;k<6;k++) {
+        int f=k/2;
+        float ahead=k&1?-mid[f]:mid[f];
+        if(ahead>-r && fabsf(mid[(f+1)%3])-ahead<r*1.45f && fabsf(mid[(f+2)%3])-ahead<r*1.45f) sides|=1u<<k;
+    }
+    return sides;
+}
+
+static unsigned long long mixed(unsigned long long h,const void *data,size_t n) {
+    for(const unsigned char *p=data,*end=p+n;p<end;p+=4) {
+        unsigned w;
+        memcpy(&w,p,4);
+        h=(h^w)*0x100000001b3ull;
+        h^=h>>29;
+    }
+    return h;
+}
+
+// Models of one lamp. Draws the sides in `draw`. Without any it fills `sums`
+// with what each side would show, as a number, or 0 when somebody in it moves.
+static void shade_models(const float *models,size_t count,const float *row,int layer,bool posed,unsigned draw,unsigned long long *sums) {
+    static float near[(PROP_LIMIT+EXTRA_LIMIT)*16];
+    unsigned moving=0;
+    if(!draw) for(int k=0;k<6;k++) sums[k]=0xcbf29ce484222325ull;
+    for(int slot=0;slot<PROP_SLOTS;slot++) {
+        const Asset *a=&assets[slot];
+        if(!a->mesh.count) continue;
+        bool bones=a->rig.frames!=NULL;
+        int used=0,last=0;
+        unsigned sides=0;
+        for(size_t i=0;i<count+extra_count;i++) {
+            bool extra=i>=count;
+            if((extra?extras[i-count].slot:(int)slots[i])!=slot) continue;
+            const float *m=extra?extras[i-count].matrix:models+i*16;
+            unsigned own=lit_sides(a,m,row);
+            if(!draw) {
+                if(bones && posed) moving|=own;
+                unsigned place[2]={(unsigned)slot,(unsigned)i};
+                for(int k=0;k<6;k++) if(own&1u<<k) sums[k]=mixed(mixed(sums[k],place,sizeof place),m,16*sizeof *m);
+                continue;
+            }
+            own&=draw;
+            sides|=own;
+            // The rows of a rig belong to places in this list, so one that is
+            // left out stays as a point.
+            if(own) memcpy(near+16*used,m,16*sizeof *m);
+            else if(bones && !extra) memset(near+16*used,0,16*sizeof *m);
+            else continue;
+            used++;
+            if(own) last=used;
+        }
+        if(!last) continue;
+        glUniform1i(prop_loc.sh_rig,bones?joint_rows[slot]:-1);
+        if(bones) { glActiveTexture(GL_TEXTURE0+JOINT_UNIT); glBindTexture(GL_TEXTURE_2D,joint_map); }
+        if(!geometry_place(&assets[slot].mesh,near,last)) continue;
+        glActiveTexture(GL_TEXTURE3);
+        for(int side=0;side<6;side++) if(sides&1u<<side) {
+            glViewport(side*shades.side,layer*shades.side,shades.side,shades.side);
+            glUniformMatrix4fv(prop_loc.sh_lightSpace,1,GL_FALSE,row+8+16*side);
+            for(int k=0;k<a->part_count;k++) {
+                const Part *part=&a->parts[k];
+                glUniform1f(prop_loc.sh_alphaFactor,part->factors[3]);
+                glBindTexture(GL_TEXTURE_2D,part->maps[0]);
+                geometry_range(&a->mesh,part->first,part->count,last);
+            }
+        }
+        glActiveTexture(GL_TEXTURE0);
+    }
+    if(!draw) for(int k=0;k<6;k++) sums[k]=moving&1u<<k?0:sums[k]|1;
+}
+
+static void cast_shades(const float *models,size_t count,bool posed) {
+    if(!shades.on) return;
+    GLint fbo,viewport[4];
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING,&fbo);
+    glGetIntegerv(GL_VIEWPORT,viewport);
+    if(!shade_storage()) { shades.on=false; glBindFramebuffer(GL_FRAMEBUFFER,fbo); return; }
+    bool open=false;
+    for(int i=0;i<SHADES;i++) {
+        const float *row=shades.rows+i*SHADE_ROW;
+        if(row[0]<=0.f) continue;
+        unsigned long long sums[6];
+        unsigned stale=0;
+        shade_models(models,count,row,i,posed,0,sums);
+        bool same=!memcmp(row+4,shades.drawn[i],sizeof shades.drawn[i]);
+        for(int k=0;k<6;k++) if(!same || !sums[k] || sums[k]!=shades.sum[i][k]) stale|=1u<<k;
+        if(!stale) continue;
+        memcpy(shades.sum[i],sums,sizeof sums);
+        memcpy(shades.drawn[i],row+4,sizeof shades.drawn[i]);
+        if(!open) {
+            open=true;
+            glBindFramebuffer(GL_FRAMEBUFFER,shades.frame);
+            glEnable(GL_DEPTH_TEST);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(1.5f,2.f);
+            glUseProgram(shadow);
+            glUniform1i(prop_loc.sh_textured,1);
+            glUniform1i(prop_loc.sh_omit,0);
+        }
+        glEnable(GL_SCISSOR_TEST);
+        for(int k=0;k<6;k++) if(stale&1u<<k) {
+            glScissor(k*shades.side,i*shades.side,shades.side,shades.side);
+            glClear(GL_DEPTH_BUFFER_BIT);
+        }
+        glDisable(GL_SCISSOR_TEST);
+        shade_models(models,count,row,i,posed,stale,NULL);
+    }
+    if(open) {
+        glUniform1i(prop_loc.sh_rig,-1);
+        glUniform1i(prop_loc.sh_textured,0);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glDisable(GL_DEPTH_TEST);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+    glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+}
+
 static void draw_models(const float *models,size_t count,int selected,bool depth_pass,bool local){
     for(unsigned slot=0;slot<PROP_SLOTS;slot++){
-        float transforms[PROP_LIMIT*16];
+        static float transforms[(PROP_LIMIT+EXTRA_LIMIT)*16];
         // gl_InstanceID is local to this slot. Repack the editor selection
         // with the matrices, keeping a single instanced draw per mesh.
         _Static_assert(PROP_LIMIT==128,"one uvec4 selection mask");
@@ -736,16 +1100,20 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
             dye[used]=i<tint_count?tints[i]:0xffffffu;
             used++;
         }
+        const int placed=used;
+        if(extra_slots&1u<<slot) for(size_t i=0;i<extra_count;i++)
+            if(extras[i].slot==(int)slot) memcpy(transforms+16*used++,extras[i].matrix,sizeof extras[i].matrix);
         if(!used || (used==1 && omit)) continue;
         if(depth_pass) glUniform1i(prop_loc.sh_omit,omit);
         const Asset *a=&assets[slot];
         glUniform1i(depth_pass?prop_loc.sh_rig:prop_loc.rig,a->rig.frames?joint_rows[slot]:-1);
+        glUniform1f(depth_pass?prop_loc.sh_sway:prop_loc.sway,view_lens>0.f && !a->rig.frames?sways[slot]:0.f);
         if(a->rig.frames) { glActiveTexture(GL_TEXTURE0+JOINT_UNIT); glBindTexture(GL_TEXTURE_2D,joint_map); }
         if(!depth_pass) {
             glUniform2f(prop_loc.overrides,overrides[slot*2]*.1f,overrides[slot*2+1]*.1f);
             glUniform4uiv(prop_loc.mat_selected,1,active);
-            for(int i=used;i&3;i++) dye[i]=0xffffffu;
-            glUniform4uiv(prop_loc.tints,(used+3)/4,dye);
+            for(int i=placed;i&3;i++) dye[i]=0xffffffu;
+            if(placed) glUniform4uiv(prop_loc.tints,(placed+3)/4,dye);
         }
         if(!geometry_place(&assets[slot].mesh,transforms,used)) continue;
         for(int k=0;k<a->part_count;k++) {
@@ -767,6 +1135,7 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
         glActiveTexture(GL_TEXTURE0);
     }
     glUniform1i(depth_pass?prop_loc.sh_rig:prop_loc.rig,-1);
+    glUniform1f(depth_pass?prop_loc.sh_sway:prop_loc.sway,0.f);
 }
 
 int prop_draw(const float *eye,const float *models,size_t n,float sun,
@@ -784,6 +1153,7 @@ int prop_draw(const float *eye,const float *models,size_t n,float sun,
     glUniform3fv(prop_loc.mat_eye,1,eye);
     glUniform1f(prop_loc.mat_aspect,aspect);
     glUniform1f(prop_loc.mat_seconds,seconds);
+    glUniform2f(prop_loc.gale,gale[0],gale[1]);
     if(view_lens>0.f) glUniform3fv(prop_loc.mat_sun,1,view_sun);
     else glUniform3f(prop_loc.mat_sun,.247f, .025f+.30f*sun+1.40f*sun*sun*sun,-1.f);
     if(prop_loc.mat_biome>=0) glUniform1i(prop_loc.mat_biome,atmo_biome);
@@ -829,10 +1199,22 @@ int prop_shadow(const float *batch,size_t n,unsigned mask,const float *motion,si
     for(size_t i=0;i<count;i++) if(!assets[requested[i]].mesh.count) return -1;
     if(nm%16 || nm>16*512) return -1;
     static size_t posed;
-    if((poses_changed || !savedCount || posed!=count || memcmp(slots,requested,count)) && pose_objects(batch+16,count)) savedCount=0;
+    sheet_storage();
+    bool acted=(poses_changed || !savedCount || posed!=count || memcmp(slots,requested,count)) && pose_objects(batch+16,count);
+    if(acted) savedCount=0;
     poses_changed=false;
     posed=count;
-    if(!memcmp(slots,requested,count) && nm==0 && !wasMoving && n==savedCount && memcmp(batch,saved,n*sizeof(float))==0) return 0;
+    if(extra_slots&~rested) { rest_extras(); savedCount=0; }
+    fill_sheets();
+    if(extras_changed) savedCount=0;
+    if(blown && view_lens>0.f) for(size_t i=0;i<count+extra_count;i++)
+        if(sways[i<count?requested[i]:extras[i-count].slot]>0.f) { savedCount=0; break; }
+    blown=false;
+    extras_changed=false;
+    if(!memcmp(slots,requested,count) && nm==0 && !wasMoving && n==savedCount && memcmp(batch,saved,n*sizeof(float))==0) {
+        cast_shades(batch+16,count,acted);
+        return glGetError()==GL_NO_ERROR?0:-1;
+    }
     memcpy(slots,requested,count);
     wasMoving=nm>0;
     lampCount=0;
@@ -861,6 +1243,7 @@ int prop_shadow(const float *batch,size_t n,unsigned mask,const float *motion,si
     glPolygonOffset(1.75f,3.f);
     glUseProgram(shadow);
     glUniformMatrix4fv(prop_loc.sh_lightSpace,1,GL_FALSE,batch);
+    glUniform2f(prop_loc.sh_gale,floorf(gale[0]*WIND_STEPS)/WIND_STEPS,gale[1]);
     glUniform1i(prop_loc.sh_textured,1);
     draw_models(batch+16,n/16-1,-1,true,false);
     glUniform1i(prop_loc.sh_textured,0);
@@ -881,6 +1264,7 @@ int prop_shadow(const float *batch,size_t n,unsigned mask,const float *motion,si
     glDisable(GL_DEPTH_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER,fbo);
     glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
+    cast_shades(batch+16,count,acted);
     return glGetError()==GL_NO_ERROR?0:-1;
 }
 
@@ -901,9 +1285,11 @@ void prop_atmosphere(int biome, int connected, float worldEyeX, float cover) {
     atmo_cover = cover;
 }
 
+#include "soils.h"
 void prop_receiver(GLuint id) {
     ReceiverCache *r = find_receiver(id);
     if (!r) return;
+    if(r->soils>=0) soil_light(id,r->soils);
     if(r->spotSlot>=0) {
         glUniform1i(r->spotSlot,spot.slot);
         glUniform1i(r->spotDepth,spot.slot?15:6);
@@ -911,6 +1297,17 @@ void prop_receiver(GLuint id) {
             glUniformMatrix4fv(r->spotSpace,1,GL_FALSE,spot.space);
             glActiveTexture(GL_TEXTURE15);
             glBindTexture(GL_TEXTURE_2D,spot.map);
+            glActiveTexture(GL_TEXTURE0);
+        }
+    }
+    if(r->shades>=0) {
+        float rows[SHADES*4]={0};
+        if(shades.on) for(int i=0;i<SHADES;i++) memcpy(rows+4*i,shades.rows+i*SHADE_ROW,4*sizeof *rows);
+        glUniform4fv(r->shades,SHADES,rows);
+        glUniform1i(r->lampDepth,SHADE_UNIT);
+        if(shades.on) {
+            glActiveTexture(GL_TEXTURE0+SHADE_UNIT);
+            glBindTexture(GL_TEXTURE_2D,shades.map);
             glActiveTexture(GL_TEXTURE0);
         }
     }

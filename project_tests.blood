@@ -560,6 +560,19 @@ test "grid Vista stays fixed across edits while Hero and opening a project frame
     assert j.pilot.x==fixed.x && j.pilot.y==fixed.y && j.pilot.z==fixed.z
 }
 
+test "a level on the grid may stand in a valley, and beside an island is still the sea" {
+    let j=grid_fixture()
+    // A brook bed, 3 m below the ground of the level.
+    for i in 0u64..j.heights.len() { j.heights[i]= -2.0f32 }
+    let text=encode_project_scene(Layout { count:1,next_id:2 },j.settings,2)
+    assert validated_layout(j,text,true,2) is .Some
+    assert dry(j,0,0) && dry(j,-1850,1850) && !dry(j,9000,0)
+    let island=j.islands.stream.active
+    j.islands.stream.active=surface.ASTER
+    assert validated_layout(j,text,true,2) is .None && !dry(j,0,0)
+    j.islands.stream.active=island
+}
+
 test "grid palette clicks and viewport drops anchor blocks on the visible plane with one undo step" {
     let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
     let j=grid_fixture()
@@ -834,7 +847,9 @@ test "scene nodes group movement and handle previews are atomic with direct keys
     assert !project_drag(mut drag,mut j,210,0,1840) && encode_project_scene(j.editor.scene,j.settings,8)==text
     assert j.editor.undo.len()==before && j.editor.redo.len()==1
     // Submerge a single terrain vertex under the second member's destination.
+    // On the grid that is low land. Beside an island it is the sea.
     j.heights[1024+1024*surface.SIDE]=0.0
+    j.islands.stream.active=surface.ASTER
     assert !project_transform_group(mut j,-12,-6,0) && encode_project_scene(j.editor.scene,j.settings,8)==text
     assert project_rename(mut j,"Hub") && j.editor.redo.len()==1
 }

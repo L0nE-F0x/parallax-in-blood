@@ -12,7 +12,7 @@ tar -xzf /path/to/Parallax-Studio-linux-x86_64.tar.gz
 
 The launcher opens the Project Hub. On first launch choose **Enter Parallax** on the Welcome screen. Set `PARALLAX_SKIP_WELCOME=1` to go straight to the project list. An agent can use the same launcher as its local stdio MCP command with the single argument `--mcp`. See [MCP roles and tools](MCP.md) before granting write access. The launcher leaves client configuration and system packages alone.
 
-Settings live in `$PARALLAX_HOME`, which defaults to `$XDG_DATA_HOME/Parallax` or `$HOME/.local/share/Parallax`. Both entry points use `$PARALLAX_PROJECTS`, defaulting to `$PARALLAX_HOME/Projects`. The launcher creates missing directories. Use absolute writable paths without symlinks. Set both variables in Studio's environment and the agent client to use a different library. Back up that library separately.
+Settings live in `$PARALLAX_HOME`, which defaults to `$XDG_DATA_HOME/Parallax` or `$HOME/.local/share/Parallax`. Both entry points use `$PARALLAX_PROJECTS`, defaulting to `$PARALLAX_HOME/Projects`. The Parallax launcher creates missing directories. The separate `./start studio` route uses the Direct library described in [first steps](../ONBOARDING.md). Use absolute writable paths without symlinks. Set both variables in Studio's environment and the agent client to use a different library. Back up that library separately.
 
 | Capability | Requirements on the target machine |
 | --- | --- |
@@ -21,7 +21,7 @@ Settings live in `$PARALLAX_HOME`, which defaults to `$XDG_DATA_HOME/Parallax` o
 | Browser export and inspection | Node.js 22.7+ for local export validation. Browser captures also need sandboxed Chrome or Chromium, Playwright for Node and working graphics. [Browser setup](MCP.md) describes the environment variables. |
 | Trusted [game code](../GAMECODE.md) | Blood 0.0.26 with its standard store, Clang 16+, native development libraries and linker. WebAssembly builds also need `wasm-ld` from LLD. The compiler edition includes Blood. The other tools are system dependencies. |
 
-`Parallax/BUILD.json` records the engine and compiler pins, source kit digest, optional compiler archive digest, direct shared libraries and highest glibc symbol version required by each of the seven programs. Check these before moving a build to an older distribution. For example, a build here with glibc 2.44 and SDL 3.4.22 requires glibc 2.43 for Studio and 2.42 for the helpers. Consult the actual archive for your build.
+`Parallax/BUILD.json` records the engine and compiler pins, source kit digest, optional compiler archive digest, direct shared libraries and highest glibc symbol version required by each of the eight programs. Check these before moving a build to an older distribution. For example, a build here with glibc 2.44 and SDL 3.4.22 requires glibc 2.43 for Studio and 2.42 for the helpers. Consult the actual archive for your build.
 
 ## Make a local Studio archive
 
@@ -42,9 +42,11 @@ python3 -I -B tools/pack_studio.py --compiler "$PX_BLOOD_ARCHIVE"
 PARALLAX_STUDIO_GL_TEST=1 PARALLAX_STUDIO_NODE_TEST=1 python3 -I -B tools/test_pack_studio.py -v
 ```
 
+`--playwright "/path/to/node_modules/playwright"` also ships Playwright with its licence and notices in `Parallax/browser-preview/`. Then an agent sees web pages without an installation. It still needs Node.js and Chrome or Chromium.
+
 The test uses temporary libraries and paths containing spaces. The GL option exercises the extracted Hub, MCP project creation, editor and desktop export. Adding the Node option compares the exported browser replay digest with the desktop result. Setting `PX_BLOOD_ARCHIVE` checks the compiler edition too.
 
-Both editions package the [reviewed file list](pack.py) plus `bin/{parallax,forge,survey,play,character,sound,player}`, the launcher, notices, build report and checksums. The source kit and its [licenses](../THIRD_PARTY_LICENSES.md) are under `Parallax/parallax/`. The smaller edition keeps Blood notices in `Parallax/Blood-0.0.26/`. No other files from the working tree's `bin/` directory are collected. The packer replaces a regular output only after completing the new archive. Repacking identical inputs with the same packaging tools produces the same bytes. These local archives are unsigned. Keep the outer digest independently and use the [signed release tools](../PORTABILITY.md) for trusted updates.
+Both editions package the [reviewed file list](pack.py) plus `bin/{parallax,forge,survey,play,character,sound,picture,player}`, the launcher, notices, build report and checksums. The source kit and its [licenses](../THIRD_PARTY_LICENSES.md) are under `Parallax/parallax/`. The smaller edition keeps Blood notices in `Parallax/Blood-0.0.26/`. No other files from the working tree's `bin/` directory are collected. The packer replaces a regular output only after completing the new archive. Repacking identical inputs with the same packaging tools produces the same bytes. These local archives are unsigned. Keep the outer digest independently and use the [signed release tools](../PORTABILITY.md) for trusted updates.
 
 ## Make a source kit
 
@@ -56,7 +58,7 @@ It excludes personal imports, other layouts, editor saves, build products, model
 
 ## Rebuild from a clean extraction
 
-Blood 0.0.26 warns about optimized builds with Clang 23.1.5. The Linux preview was built with Clang 22.1.8. On a system with several versions, set `BLOOD_CC` to the absolute path of the chosen Clang driver and put that same driver first on `PATH` for the C checks. Keep the driver version fixed for byte comparisons of native and Wasm builds.
+Blood 0.0.26 warns about optimized builds with Clang 23.1.5. Linux Beta 2 was built with Clang 22.1.8. On a system with several versions, set `BLOOD_CC` to the absolute path of the chosen Clang driver and put that same driver first on `PATH` for the C checks. Keep the driver version fixed for byte comparisons of native and Wasm builds.
 
 Use an empty destination. The Linux build needs Blood 0.0.26 with its matching standard library, GNU Make, Clang, SDL3, OpenGL 4.1 or later and the corresponding development headers. The archive does not bundle the compiler. Point `CACHE` to a writable directory **outside the entire Git checkout**. Blood refuses a cache inside a checkout, including one under `bin/`. Replace both paths with your own.
 

@@ -4,8 +4,8 @@ test "inspection names fields across the exact save layout including the last re
     let a=begin(world_of(0))
     let b=a.clone()
     assert first_difference(a,b).is_none()
-    let size=std.mem.size_of<State>()
-    assert state_field(size).at==size && state_field(size).field.is_empty()
+    let size=PLAIN_STATE
+    assert state_field(PLAIN_STATE).at==PLAIN_STATE && state_field(PLAIN_STATE).field.is_empty()
     b.reserve[15]=1
     let late=first_difference(a,b) ?? { assert false; return }
     assert late.field=="reserve[15]" && late.offset==size-4 && late.left=="0" && late.right=="1"
@@ -86,7 +86,7 @@ test "inspection reports the spawned contact separately from its template" {
     put(mut d,nest,3,imp)
     put(mut d,nest,9,1)
     let s=begin(d)
-    assert spawn_from(mut s,2)
+    assert spawn_from(mut s,Land {},2)
     let land=Land {}
     let log=HitLog { inspect_contacts:true }
     assert step_observed(mut s,0,0,0,mut land,mut log)==1
@@ -170,4 +170,72 @@ test "inspection never changes the digest over six existing games" {
             }
         }
     }
+}
+
+test "obstruction reports actual overlap and unmet links without changing the step" {
+    for lane in [0i32,1i32] {
+        let d=world_of(0)
+        d.settings[0]=lane
+        let key=add(mut d,KEY,0,0,3,1)
+        put(mut d,key,3,87)
+        let plate=add(mut d,SWITCH,-7,0,1,1)
+        put(mut d,plate,3,87)
+        let zone=add(mut d,ZONE,-8,0,1,1)
+        put(mut d,zone,3,87)
+        let _=add(mut d,DOOR,if lane==1 { 4 } else { 0 },if lane==1 { 0 } else { -4 },0,2)
+        d.items[4].id=87
+        d.components[4][0]=87
+        when(mut d,4,plate,0,1,87,0,0)
+        let s=begin(d)
+        let normal=s.clone()
+        let land=Land {}
+        let log=HitLog { inspect_contacts:true }
+        let x=if lane==1 { 100i32 } else { 0i32 }
+        let z=if lane==1 { 0i32 } else { -100i32 }
+        for i in 0u32..120 {
+            assert step_observed(mut s,x,z,0,mut land,mut log)==1
+            assert step(mut normal,x,z,0)
+            if i==1 { assert log.solids.is_empty() }
+        }
+        assert first_difference(normal,s).is_none() && digest(normal)==digest(s)
+        assert log.solids.len()==1 && log.solids[0].id==87 && !log.solids[0].opening
+        if lane==1 { assert log.solids[0].dx<0.0 } else { assert log.solids[0].dz>0.0 }
+        let path=door_path(s,87) ?? { assert false; return }
+        assert !path.open && path.solid && path.linked==2 && path.ready==1
+        assert path.links[0].id==plate.to_u32() && !path.links[0].ready && path.links[1].ready
+        assert path.rules.len()==1 && path.rules[0].event==4 && path.rules[0].subject==plate.to_u32() && path.rules[0].times==0
+        assert path.zones.len()==1 && path.zones[0]==zone.to_u32()
+        assert door_path(s,1).is_none() && door_path(s,0).is_none()
+        set_door(mut s,4,true)
+        assert step_observed(mut s,x,z,0,mut land,mut log)==1
+        assert !log.solids.is_empty() && log.solids[0].opening
+        for _ in 0u32..42 { assert step_observed(mut s,x,z,0,mut land,mut log)==1 }
+        assert log.solids.is_empty()
+    }
+}
+
+test "obstruction caps the report but counts every link and clears streaming contacts" {
+    let d=world_of(0)
+    let door=add(mut d,DOOR,8,0,0,2)
+    for i in 0i32..11 {
+        let key=add(mut d,KEY,if i==10 { 12 } else { 0 },0,3,1)
+        put(mut d,key,3,door)
+    }
+    let s=begin(d)
+    assert step(mut s,0,0,0)
+    let path=door_path(s,door.to_u32()) ?? { assert false; return }
+    assert path.ready==10 && path.linked==11 && path.links.len()==8
+    assert !path.links[0].ready && path.links[0].id==13
+    let log=HitLog { inspect_contacts:true }
+    for id in 10u32..20 {
+        note_obstruction(mut log,s,MAX_OBJECTS,id,0.2,0.0)
+    }
+    note_obstruction(mut log,s,MAX_OBJECTS,10,0.1,0.0)
+    assert log.solids.len()==8 && log.solids_more==2 && log.solids[0].streamed
+    assert near_to(log.solids[0].dx,0.3,0.00001)
+    clear_hits(mut log)
+    assert log.solids.is_empty() && log.solids_more==0
+    log.inspect_contacts=false
+    note_obstruction(mut log,s,1,0,1.0,0.0)
+    assert log.solids.is_empty()
 }

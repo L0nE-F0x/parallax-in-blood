@@ -1,0 +1,43 @@
+namespace play
+
+// The creator's own pictures on the ground: one for grass, woods, paths and
+// steep land, each the material of a model of the project. A picture that comes
+// in through imports/ is such a model. Only drawn: no part of a state, a save
+// or a digest.
+pub const SOIL_LAYERS:u64 = 4
+pub const SOIL_ROW:u64 = 8      // numbers for each layer in soil_rows
+
+priv fn soil_system() -> System {
+    System { name:"ground",key:"index",most:SOIL_LAYERS,
+        note:"Your own pictures on the ground. Only drawn",
+        fields:[Field { name:"layer",kind:"enum",high:3,names:["grass","woods","path","steep"],note:"woods, path, steep: large worlds" },
+                whole("slot",0,23,0,"","Model with the picture"),
+                whole("size",10,10000,200,"cm","Of one picture"),
+                whole("strength",0,100,100,"%",""),
+                Field { name:"tint",kind:"colour",high:0xffffff,usual:0xffffff,note:"" },
+                yes_no("vary",1,"Hides the repeat")] }
+}
+
+/// The layers of a scene in order, SOIL_ROW numbers for each: layer, slot, pictures
+/// per metre, strength 0 to 1, the tint as light, 1 to vary. A later row wins.
+pub fn soil_rows(systems:Vec<Table>) -> Vec<f32> {
+    let out:Vec<f32> = []
+    for t in systems {
+        if t.kind!=SOILS { continue }
+        for layer in 0i32..SOIL_LAYERS.to_i32() {
+            let found:Option<u64> = .None
+            for i in 0u64..t.rows.len() { if t.rows[i][0]==layer && t.rows[i][3]>0 { found=.Some(i) } }
+            let at=found ?? continue
+            let r=t.rows[at]
+            for v in [layer.to_f64(),r[1].to_f64(),100.0/r[2].to_f64(),r[3].to_f64()*0.01] { out.push(v.to_f32()) }
+            for v in colour(r[4]) { out.push(v.to_f32()) }
+            out.push(if r[5]!=0 { 1.0f32 } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// The same from a payload, for hosts without the scene.
+pub fn soils_in(payload:[u8]) -> Vec<f32> {
+    if unpack(payload) is .Some(pair) { soil_rows(pair.0.systems) } else { [] }
+}

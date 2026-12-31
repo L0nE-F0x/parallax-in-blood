@@ -26,6 +26,8 @@ PX = shlex.join(["python3", "-I", "-B", str(ROOT / "tools/px.py"), "connect"])
 NAME = "parallax"
 SLOW = 600  # Seconds. An export plays its proof several times, and some clients stop a tool after one minute.
 ROLES = {"author": {}, "worker": {"PARALLAX_PROPOSALS_ONLY": "1"}, "lead": {"PARALLAX_REVIEW_LEAD": "1"}}
+ROLE_FLAGS = {flag for flags in ROLES.values() for flag in flags}
+MANAGED = {"PARALLAX_CLIENT", "PARALLAX_LIBRARY_ID", "PARALLAX_DESTINATION_ID"}
 # Many clients start a server with a short list of variables. These would be lost, so the entry carries them.
 KEEP = ("PARALLAX_CHROME", "PARALLAX_PLAYWRIGHT", "PARALLAX_PREVIEW_VULKAN", "DRI_PRIME", "__NV_PRIME_RENDER_OFFLOAD",
         "__GLX_VENDOR_LIBRARY_NAME", "__VK_LAYER_NV_optimus", "__EGL_VENDOR_LIBRARY_FILENAMES",
@@ -88,7 +90,7 @@ CLIENTS = {
     "opencode": {
         "name": "OpenCode", "source": "https://opencode.ai/docs/mcp-servers/",
         "home": (".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"),
-        "folder": ("opencode.json", "opencode.jsonc"), "keys": ("mcp", "servers"),
+        "folder": ("opencode.json", "opencode.jsonc"), "keys": ("mcp", "servers"), "env_field": "environment",
         "entry": lambda s: {"type": "local", "command": [s["command"], *s["args"]], "environment": s["env"]},
         "note": "This is the format of OpenCode 2."},
     "goose": {
@@ -230,14 +232,13 @@ def with_entry(doc, keys, entry):
 
 
 def merged(old, entry):
-    """Keep what a person added to our entry, such as a tool filter. Drop the old role."""
+    """Keep custom settings, setup bindings and explicit off flags. The caller resolved the role."""
     if not isinstance(old, dict):
         return entry
     entry = {**old, **entry}
     for key in ("env", "environment"):
         if key in entry and isinstance(old.get(key), dict):
-            roles = {k for role in ROLES.values() for k in role}
-            entry[key] = {**{k: v for k, v in old[key].items() if k not in roles}, **entry[key]}
+            entry[key] = {**{k: v for k, v in old[key].items() if k not in ROLE_FLAGS or v == "0"}, **entry[key]}
     return entry
 
 
@@ -247,7 +248,25 @@ def lookup(doc, keys):
     return doc
 
 
-def edit_json(text, keys, entry):
+def entry_role(entry):
+    """Read the local role without letting malformed settings turn into author access."""
+    if entry is None:
+        return None
+    check(isinstance(entry, dict), "the parallax entry must be an object")
+    check(not ({"env", "environment"} <= entry.keys() or "envs" in entry or ROLE_FLAGS & entry.keys()),
+          "the parallax entry has ambiguous environment settings")
+    env = entry.get("env", entry.get("environment", {}))
+    check(isinstance(env, dict) and all(isinstance(k, str) and k and "=" not in k and "\0" not in k
+                                        and isinstance(v, str) and "\0" not in v for k, v in env.items()),
+          "the parallax environment must map variable names to strings")
+    for flag in ROLE_FLAGS:
+        check(env.get(flag, "0") in ("0", "1"), f'{flag} must be "0" or "1"')
+    active = [role for role, fields in ROLES.items() if fields and fields.items() <= env.items()]
+    check(len(active) < 2, "the parallax entry requests both worker and review lead access")
+    return active[0] if active else "author"
+
+
+def read_json(text):
     if not text.strip("\ufeff \t\r\n"):
         text = "{}\n"
     try:
@@ -255,6 +274,33 @@ def edit_json(text, keys, entry):
         check(isinstance(doc, dict), "")
     except (ValueError, IndexError, RecursionError) as error:
         raise ValueError("this is not a JSON object that px can read") from error
+    return text, doc, values, objects
+
+
+def read_toml(text):
+    try:
+        return tomllib.loads(text)
+    except (ValueError, RecursionError) as error:
+        raise ValueError("this is not TOML that px can read") from error
+
+
+def saved_entry(client, text):
+    """Return the validated parallax entry, or None only when its key is absent."""
+    check(client.get("format") != "yaml", "px cannot read YAML settings")
+    node = read_toml(text) if client.get("format") == "toml" else read_json(text)[1]
+    for key in (*client["keys"], NAME):
+        if key not in node:
+            return None
+        node = node[key]
+        check(isinstance(node, dict), f'"{key}" must be an object')
+    check(not ({"env", "environment"} - {client.get("env_field", "env")}) & node.keys(),
+          f'check the environment field for {client["name"]}')
+    entry_role(node)
+    return node
+
+
+def edit_json(text, keys, entry):
+    text, doc, values, objects = read_json(text)
     entry = merged(lookup(doc, keys), entry)
     want = with_entry(doc, keys, entry)
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -287,10 +333,7 @@ def edit_json(text, keys, entry):
 
 
 def edit_toml(text, keys, entry):
-    try:
-        doc = tomllib.loads(text)
-    except (ValueError, RecursionError) as error:
-        raise ValueError("this is not TOML that px can read") from error
+    doc = read_toml(text)
     entry = merged(lookup(doc, keys), entry)
     want = with_entry(doc, keys, entry)
     newline = "\r\n" if "\r\n" in text else "\n"
@@ -323,8 +366,11 @@ def edit_toml(text, keys, entry):
     return "".join(out[:place]) + block + "".join(out[place:]), want
 
 
-def edited(client, text, server):
+def edited(client, text, server, *, preserve_role=False):
     """The new text, checked by reading it back. An entry that is right already changes nothing."""
+    before = saved_entry(client, text)
+    if preserve_role and before is not None:
+        server = server_entry(server["env"]["PARALLAX_PROJECTS"], entry_role(before))
     keys, entry = (*client["keys"], NAME), client["entry"](server)
     is_toml = client.get("format") == "toml"
     new, want = (edit_toml if is_toml else edit_json)(text, keys, entry)
@@ -333,11 +379,8 @@ def edited(client, text, server):
     except (ValueError, IndexError, RecursionError):
         got = None
     check(got == want, "its layout is unusual, so px cannot change it safely")
-    try:
-        before = tomllib.loads(text) if is_toml else parse(text)[0]
-    except (ValueError, IndexError):
-        before = {}
-    return (text if before == want else new), lookup(before, keys), lookup(want, keys)
+    after = lookup(want, keys)
+    return (text if before == after else new), before, after
 
 
 def current(path):
@@ -358,13 +401,14 @@ def create(path, data, mode):
         os.fsync(f.fileno())
 
 
-def save(path, old, new):
+def save(path, old, new, keep=True):
     """Keep a copy, then replace the file in one step."""
     mode, backup = 0o600, None
     if old is None:
         path.parent.mkdir(parents=True, exist_ok=True)
     else:
         mode = stat.S_IMODE(path.stat().st_mode)
+    if old is not None and keep:
         backup = path.with_name(f"{path.name}.before-parallax-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}")
         create(backup, old, mode)
     staged = path.with_name(f".{path.name}.parallax-{secrets.token_hex(6)}")
@@ -394,10 +438,10 @@ def target(client, folder, config):
     return path.resolve()  # A settings file is often a link into a folder of dotfiles. Change the file behind it.
 
 
-def write(key, server, folder=None, config=None, yes=False, ask=None):
+def write(key, server, folder=None, config=None, yes=False, ask=None, *, preserve_role=False):
     client = CLIENTS[key]
     print(f"{client['name']}\n")
-    if client.get("command"):
+    if client.get("command") and not folder and not config:
         print("Its own command:\n\n  " + shlex.join(client["command"](server)) + "\n")
     if client.get("format") == "yaml":
         raise ValueError(f"{client['name']} keeps its settings in YAML, and px does not edit YAML. "
@@ -408,10 +452,21 @@ def write(key, server, folder=None, config=None, yes=False, ask=None):
     old = current(path)
     try:
         text = (old or b"").decode("utf-8")
-        new, before, after = edited(client, text, server)
+        new, before, after = edited(client, text, server, preserve_role=preserve_role)
+        env = (before or {}).get(client.get("env_field", "env"), {})
+        managed = bool(MANAGED & env.keys())
+        if managed:
+            projects = server["env"]["PARALLAX_PROJECTS"]
+            setup = shlex.join(["./start", "--agent", "--client", key, "--folder", projects])
+            check(env.get("PARALLAX_CLIENT") == key and all(env.get(k) for k in MANAGED),
+                  f"the saved setup is incomplete or for another client. Check the folder and run {setup}")
+            check(env.get("PARALLAX_PROJECTS") == projects,
+                  f"this entry belongs to another games folder. Set up the new folder with {setup}")
+            previous, requested = entry_role(before), entry_role(after)
+            check(requested != "lead" or previous == "lead",
+                  "use a separate manual connection for a review lead. Keep this setup for editing or proposing")
     except ValueError as error:  # Includes bad UTF-8.
-        raise ValueError(f"{path} was not changed: {error}. Add this by hand:\n\n"
-                         + snippet(client, client["entry"](server))) from error
+        raise ValueError(f"{path} was not changed: {error}. Check the settings and try again.") from error
     if old is not None and new == text:
         print(f"{path} already has this entry. Nothing to change.")
         return 0
@@ -422,13 +477,21 @@ def write(key, server, folder=None, config=None, yes=False, ask=None):
         print(f"This is added to {path}" + (", a new file" if old is None else "") + "\n")
     print(snippet(client, after) + "\n\nEverything else in the file stays as it is.")
     if not yes:
-        answer = (ask or input)("Write it? [y/N] ") if ask or sys.stdin.isatty() else ""
+        interactive = ask or (sys.stdin.isatty() and sys.stdout.isatty())
+        try:
+            answer = (ask or input)("Write it? [y/N] ") if interactive else ""
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
         if answer.strip().lower() not in ("y", "yes"):
-            print("Nothing was written." + ("" if ask or sys.stdin.isatty() else " Add --yes to write it."))
+            print("Nothing was written." + ("" if interactive else " Add --yes to write it."))
             return 1
     backup = save(path, old, new.encode("utf-8"))
-    print("Written. " + (f"The file as it was: {backup}\n" if backup else "")
-          + f"Restart {client['name']} and ask it to call project_list.")
+    print("Written." + (f" The file as it was: {backup}" if backup else ""))
+    if managed and requested != previous:
+        upgrade = " --allow-upgrade" if requested == "author" and previous == "worker" else ""
+        print(f"Access changed. Before using this entry, confirm the new access with {setup} --role {requested}{upgrade}")
+    else:
+        print(f"Restart {client['name']} and ask it to call project_list.")
     return 0
 
 
@@ -546,7 +609,7 @@ def browser_needs():
         version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=20).stdout.strip()
     numbers = [int(n) for n in re.findall(r"\d+", version)[:2]]
     if numbers < [22, 7]:
-        needs.append("Node.js 22.7 or newer" + (f" (this is {version})" if version else ""))
+        needs.append("Node.js 22.7 or newer, which exporting a web page needs too" + (f" (this is {version})" if version else ""))
     chrome = os.environ.get("PARALLAX_CHROME") or next(filter(None, map(shutil.which, web_inspect.CHROMES)), None)
     if not chrome or not os.access(chrome, os.X_OK):
         needs.append("Chrome or Chromium. If it is installed, set PARALLAX_CHROME to its full path")
@@ -618,9 +681,9 @@ def trial(server):
                           lambda: replay("browser"), needs)
 
 
-def try_it(server):
+def report(server):
+    """Print each part as it is tried. True if an agent can make games."""
     good, without = True, []
-    print("Starting the server the way a client does.\n")
     for works, needed, title, words in trial(server):
         state = "works" if works else "missing" if needed else "optional"
         print(f"{state:9}{title:16} {words}", flush=True)
@@ -628,7 +691,13 @@ def try_it(server):
         without += [title.lower()] if state == "optional" else []
     if good and without:
         print(f"\nWithout the {' and the '.join(without)} everything else works.")
-    print(f"\nReady. Connect a client with: {PX}" if good else
+    return good
+
+
+def try_it(server):
+    print("Starting the server the way a client does.\n")
+    good = report(server)
+    print(f"\nEngine checked. Connect a client with {PX}" if good else
           "\nAn agent cannot make games here yet. Fix the first line marked missing.")
     return 0 if good else 1
 
@@ -639,9 +708,9 @@ def run(args):
         check(key in CLIENTS, f"Unknown client {key}. px knows: " + ", ".join(CLIENTS))
     check(args.write or not (args.folder or args.config or args.yes), "--folder, --config and --yes belong to --write CLIENT.")
     check(sum(map(bool, (args.client, args.write, args.check))) <= 1, "Use one of CLIENT, --write CLIENT or --check.")
-    server = server_entry(args.projects, args.role)
+    server = server_entry(args.projects, args.role or "author")
     if args.check:
         return try_it(server)
     if args.write:
-        return write(args.write, server, args.folder, args.config, args.yes)
+        return write(args.write, server, args.folder, args.config, args.yes, preserve_role=args.role is None)
     return show([args.client] if args.client else list(CLIENTS), server)

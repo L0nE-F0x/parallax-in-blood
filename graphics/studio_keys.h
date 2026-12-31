@@ -297,13 +297,13 @@ static int shortcut(Chord c,int where) {
         for(int i=0;i<SHORTCUTS;i++) {
             const Shortcut *r=&shortcuts[i];
             if((r->where&where) && (same_chord(bound[i].now[0],want) || same_chord(bound[i].now[1],want))) {
-                if(needs_met(r->needs)) return r->action;
+                if(needs_met(r->needs) || (far_on() && r->action==EXACT_X)) return r->action;
                 refused=r->needs;
             }
         }
         // Ctrl+G without an object must not turn into G, which is the grid.
         if(refused) {
-            if(refused==NEEDS_OBJECT && s.count) notice("Click an object first. Then this key works on it.");
+            if(refused==NEEDS_OBJECT && s.count) notice(far_on()?"This key works on the level only. Things of the large world move, turn, grow and copy.":"Click an object first. Then this key works on it.");
             return 0;
         }
     }

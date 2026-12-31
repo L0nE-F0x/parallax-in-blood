@@ -1,0 +1,299 @@
+namespace parallax
+
+// The page with the keys, and the words that say what is heard. Both belong to
+// the person and not to a game, so one small file beside the volumes holds them
+// for every game. A key is an SDL scancode, so it is a place on the keyboard.
+// browser/play/controls.js keeps the same page and rules for browsers.
+// Drawn over the title or the pause menu, which stays the menu of the host.
+priv const MENU_CONTROLS:i32 = 7
+priv const CONTROLS_FILE:str = "controls.txt"
+
+// Codes of graphics/play_screen.h for this page: a button, one under the
+// pointer, a key and a pad button that were pressed for the open row.
+priv const KEY_PICK:i32 = 20000
+priv const KEY_OVER:i32 = 20100
+priv const KEY_TAKEN:i32 = 20200
+priv const PAD_TAKEN:i32 = 20800
+
+// Actions, in the order of the file. The last four have a pad button too.
+priv const KEYS:u64 = 8
+priv const PADS:u64 = 4
+priv const A_FORWARD:u64 = 0
+priv const A_LEFT:u64 = 1
+priv const A_BACK:u64 = 2
+priv const A_RIGHT:u64 = 3
+priv const A_MAIN:u64 = 4
+priv const A_DASH:u64 = 5
+priv const A_ATTACK:u64 = 6
+priv const A_BAG:u64 = 7
+// W A S D, Space, left Shift, E and B. On a pad A, B, X and Y.
+priv const USUAL_KEYS:[i32;8] = [26,4,22,7,44,225,8,5]
+priv const USUAL_PADS:[i32;4] = [0,1,2,3]
+// Escape, Enter, Tab and the arrows always work the menus. P, M, R and F have
+// their own work. Function and system keys belong to the desktop.
+priv const FIXED_KEYS:[i32;12] = [41,40,88,43,79,80,81,82,19,16,21,9]
+priv const PAD_NAMES:[str;11] = ["A","B","X","Y","","","","","","LB","RB"]
+
+pub struct Binding {
+    pub keys:[i32;8] = USUAL_KEYS
+    pub pads:[i32;4] = USUAL_PADS
+    pub captions:bool = false
+    pub fresh:bool = false             // to be written
+}
+
+priv fn key_free(code:i32) -> bool {
+    if code<4 || code>231 || (code>=58 && code<=69) || code==227 || code==231 { return false }
+    for k in FIXED_KEYS { if k==code { return false } }
+    true
+}
+priv fn pad_free(button:i32) -> bool { button>=0 && button<11 && !PAD_NAMES[button.to_u64()].is_empty() }
+
+/// Give an action another key. Who had it gets the old one, so no action is ever without.
+pub fn Binding.take_key(mut b:Binding,action:u64,code:i32) -> bool {
+    if action>=KEYS || !key_free(code) { return false }
+    for i in 0u64..KEYS { if b.keys[i]==code { b.keys[i]=b.keys[action] } }
+    b.keys[action]=code
+    b.fresh=true
+    true
+}
+pub fn Binding.take_pad(mut b:Binding,action:u64,button:i32) -> bool {
+    if action<A_MAIN || action>=KEYS || !pad_free(button) { return false }
+    let at=action-A_MAIN
+    for i in 0u64..PADS { if b.pads[i]==button { b.pads[i]=b.pads[at] } }
+    b.pads[at]=button
+    b.fresh=true
+    true
+}
+
+/// `1`, eight keys, four buttons and whether sounds are written. Two actions on one key are no file of ours.
+pub fn read_controls(text:str) -> Option<Binding> {
+    let words=text.trim().split(" ")
+    if words.len()!=14 || words[0]!="1" { return .None }
+    let n=[0i32;13]
+    for i in 0u64..13 { n[i]=(std.num.parse_u64(words[i+1]) ?? return .None).to_i32() }
+    let b=Binding {}
+    for i in 0u64..KEYS {
+        if !key_free(n[i]) { return .None }
+        for k in 0u64..i { if n[k]==n[i] { return .None } }
+        b.keys[i]=n[i]
+    }
+    for i in 0u64..PADS {
+        if !pad_free(n[KEYS+i]) { return .None }
+        for k in 0u64..i { if n[KEYS+k]==n[KEYS+i] { return .None } }
+        b.pads[i]=n[KEYS+i]
+    }
+    if n[12]>1 { return .None }
+    b.captions=n[12]==1
+    .Some(move b)
+}
+pub fn Binding.line(b:Binding) -> str {
+    let out="1"
+    for k in b.keys { out.push(" $k") }
+    for k in b.pads { out.push(" $k") }
+    out.push(if b.captions { " 1\n" } else { " 0\n" })
+    out
+}
+
+/// A file that is missing or strange changes nothing.
+priv fn controls_look(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    let dir=play_folder() ?? return
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir,CONTROLS_FILE),128) ?? return
+    let text=std.text.from_utf8(std.bytes.Bytes.into_vec(move bytes)) ?? return
+    if read_controls(text) is .Some(b) { h.binding=move b }
+}
+
+/// Once the page closes. What cannot be written still holds until the game ends.
+priv fn controls_keep(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
+    if !h.binding.fresh { return }
+    h.binding.fresh=false
+    let dir=play_folder() ?? return
+    let _=try std.sys.Fs.write_atomic(std.path.join(dir,CONTROLS_FILE),h.binding.line())
+}
+
+// ---- The page --------------------------------------------------------------
+
+/// The actions that this game has, in the order of the page.
+priv fn control_rows(h:PlayHost) -> Vec<u64> {
+    let s=host_now(h)
+    let out:Vec<u64> = if s[0]!=0 { [A_LEFT,A_RIGHT] } else { [A_FORWARD,A_BACK,A_LEFT,A_RIGHT] }
+    if has_jump(s) || has_dash(s) || has_act(s) { out.push(A_MAIN) }
+    if has_jump(s) && has_dash(s) { out.push(A_DASH) }
+    if (has_act(s) && (has_jump(s) || has_dash(s))) || opens_offers(h) { out.push(A_ATTACK) }
+    if play.has_bag(h.state) { out.push(A_BAG) }
+    out
+}
+
+// A shop or a choice opens with the action key, also in a game without attacks.
+priv fn opens_offers(h:PlayHost) -> bool {
+    for r in h.doc.rules { if play.offer_event(r[0]) && r[1]>0 { return true } }
+    false
+}
+
+priv fn word(h:PlayHost,i:u64) -> str {
+    let own=h.doc.own_word(i,h.alternate)
+    if own.is_empty() && has_levels(h) {
+        let g=h.levels[0].scene.game
+        if h.alternate { own=text_at(g,play.menu_slot(i,true)).trim().clone() }
+        if own.is_empty() { own=text_at(g,play.menu_slot(i,false)).trim().clone() }
+    }
+    if own.is_empty() { play.MENU_DEFAULTS[i].clone() } else { own }
+}
+
+priv fn action_word(h:PlayHost,action:u64) -> str {
+    let s=host_now(h)
+    word(h,match action {
+        0 => play.WORD_FORWARD, 1 => play.WORD_LEFT, 2 => play.WORD_BACK, 3 => play.WORD_RIGHT,
+        4 => if has_jump(s) { play.WORD_JUMP } else if has_dash(s) { play.WORD_DASH } else { play.WORD_ATTACK },
+        5 => play.WORD_DASH,
+        6 => if has_act(s) { play.WORD_ATTACK } else { play.WORD_USE },
+        _ => return h.doc.caption(play.BAG_TEXT,h.alternate,"Bag"),
+    })
+}
+
+/// The rows of actions, then captions, the usual keys and Done.
+priv fn controls_choices(h:PlayHost) -> i32 { control_rows(h).len().to_i32()+3 }
+
+priv fn controls_open(mut h:PlayHost) {
+    h.controls_open=true
+    h.controls_back=h.choice
+    h.choice=0
+    h.asked= -1
+}
+priv fn controls_close(mut h:PlayHost) {
+    h.controls_open=false
+    h.choice=h.controls_back
+    h.asked= -1
+}
+
+priv fn controls_key(mut h:PlayHost,key:i32) {
+    let rows=control_rows(h)
+    let n=controls_choices(h)
+    if h.asked>=0 {
+        let action=h.asked.to_u64()
+        let took=if key>=KEY_TAKEN && key<KEY_TAKEN+512 { h.binding.take_key(action,key-KEY_TAKEN) }
+            else if key>=PAD_TAKEN && key<PAD_TAKEN+32 { h.binding.take_pad(action,key-PAD_TAKEN) }
+            else { key==KEY_BACK || key==KEY_PAUSE || (key>=KEY_PICK && key<KEY_PICK+n) }
+        // A key that cannot be taken leaves the question open.
+        if !took { return }
+        h.asked= -1
+        h.cues.push((20,0.0,0))
+        if key<KEY_PICK || key>=KEY_OVER { return }
+    }
+    if key==KEY_BACK || key==KEY_PAUSE { controls_close(mut h); h.cues.push((20,0.0,0)); return }
+    if key==KEY_UP || key==KEY_LEFT || key==KEY_DOWN || key==KEY_RIGHT {
+        h.choice=(h.choice+(if key==KEY_UP || key==KEY_LEFT { n-1 } else { 1i32 }))%n
+        h.cues.push((20,0.0,0))
+        return
+    }
+    if key>=KEY_OVER && key<KEY_OVER+n { h.choice=key-KEY_OVER; return }
+    if key>=KEY_PICK && key<KEY_PICK+n { h.choice=key-KEY_PICK } else if key!=KEY_ACCEPT { return }
+    let at=h.choice.to_u64()
+    h.cues.push((20,0.0,0))
+    if at<rows.len() { h.asked=rows[at].to_i32(); return }
+    match at-rows.len() {
+        0 => { h.binding.captions= !h.binding.captions; h.binding.fresh=true; h.heard=[] }
+        1 => { h.binding=Binding { captions:h.binding.captions,fresh:true } }
+        _ => { controls_close(mut h) }
+    }
+}
+
+// ---- Words for sounds ------------------------------------------------------
+
+pub struct Said { text:str, side:i32, left:i32 }
+priv const HEARD_TICKS:i32 = 300
+priv const HEARD_MOST:u64 = 3
+
+/// Something was heard. The same again only stays longer.
+priv fn hear(mut h:PlayHost,text:str,pan:f32) {
+    if !h.binding.captions || text.is_empty() { return }
+    let side=if pan< -0.2 { -1i32 } else if pan>0.2 { 1i32 } else { 0i32 }
+    for i in 0u64..h.heard.len() {
+        if h.heard[i].text==text { h.heard[i].side=side; h.heard[i].left=HEARD_TICKS; return }
+    }
+    if h.heard.len()==HEARD_MOST { let _=h.heard.remove(0) ?? return }
+    h.heard.push(Said { text:text.clone(),side,left:HEARD_TICKS })
+}
+
+/// The built-in sounds that tell something. What a file replaced or silenced is told by its rule.
+priv fn heard_cue(mut h:PlayHost,code:i32,own:bool,pan:f32) {
+    let i=match code {
+        3 => { if !own { return }; play.WORD_HEARD_HIT }
+        4 => play.WORD_HEARD_DEFEAT,
+        5 => play.WORD_HEARD_SWITCH,
+        8 => { if own { return }; play.WORD_HEARD_SHOT }
+        11 => play.WORD_HEARD_DOOR,
+        12 => play.WORD_HEARD_CHECKPOINT,
+        13 => play.WORD_HEARD_KEY,
+        14 => play.WORD_HEARD_POWER,
+        15 => play.WORD_HEARD_SPAWN,
+        18 => play.WORD_HEARD_PUSH,
+        _ => { if code!=play.THUNDER.to_i32() { return }; play.WORD_HEARD_THUNDER }
+    }
+    let text=word(h,i)
+    hear(mut h,text,pan)
+}
+
+/// What a sound file is called: "sounds/Old_bell.wav" is "Old bell".
+pub fn sound_words(path:str) -> str {
+    let parts=path.split("/")
+    let name=parts[parts.len()-1].clone()
+    let end=name.len()
+    for i in 0u64..name.len() { if name.byte(i)==46 { end=i } }
+    let out=name[0..end].clone().replace("_"," ").replace("-"," ")
+    out.trim().clone()
+}
+
+priv fn heard_tick(mut h:PlayHost) {
+    for i in 0u64..h.heard.len() { h.heard[i].left-=1 }
+    let i=0u64
+    while i<h.heard.len() { if h.heard[i].left<=0 { let _=h.heard.remove(i) ?? break } else { i+=1 } }
+}
+
+// ---- For the picture -------------------------------------------------------
+
+priv fn key_label(code:i32) -> str needs { Desktop } {
+    let buf=Vec.filled(48,0u8)
+    let n=Desktop.key_name(code,mut buf.view_of_mut())
+    if n<=0 { return "Key $code" }
+    std.text.from_utf8(buf.slice(0,n.to_u64())) ?? "Key $code"
+}
+
+/// The menu words, the labels of keys and pad buttons, three captions and the
+/// rows of the page, a line for each. Numbers: rows, the asked row or -1, the
+/// keys and the pad buttons. See px_play_words in graphics/play_screen.h.
+priv fn words_page(mut h:PlayHost) -> ([i32;14],str) needs { Desktop } {
+    if h.labels.is_empty() || h.labelled!=h.binding.line() {
+        h.labelled=h.binding.line()
+        h.labels=[key_label(k) for k in h.binding.keys]
+    }
+    let lines=""
+    for i in 0u64..play.MENU_WORDS { lines.push(word(h,i)); lines.push("\n") }
+    let k=h.labels
+    let short=true
+    for i in 0u64..4 { if k[i].len()!=1 { short=false } }
+    let gap=if short { "" } else { " " }
+    lines.push("${k[A_FORWARD]}$gap${k[A_LEFT]}$gap${k[A_BACK]}$gap${k[A_RIGHT]}\n${k[A_LEFT]} ${k[A_RIGHT]}")
+    for i in A_MAIN..KEYS { lines.push("\n${k[i]}") }
+    for b in h.binding.pads { lines.push("\n${PAD_NAMES[b.to_u64()]}") }
+    for i in 0u64..HEARD_MOST {
+        lines.push("\n")
+        if h.menu==MENU_NONE && i<h.heard.len() { lines.push("${["<","=",">"][(h.heard[i].side+1).to_u64()]}${h.heard[i].text}") }
+    }
+    let out=[0i32;14]
+    out[1]= -1
+    if h.controls_open {
+        let rows=control_rows(h)
+        out[0]=controls_choices(h)
+        for i in 0u64..rows.len() {
+            let a=rows[i]
+            if h.asked==a.to_i32() { out[1]=i.to_i32() }
+            let pad=if a>=A_MAIN { PAD_NAMES[h.binding.pads[a-A_MAIN].to_u64()].clone() } else { "" }
+            lines.push("\n${action_word(h,a)}\n${k[a]}\n$pad")
+        }
+        let shown=word(h,if h.binding.captions { play.WORD_ON } else { play.WORD_OFF })
+        lines.push("\n${word(h,play.WORD_CAPTIONS)}\n$shown\n\n${word(h,play.WORD_STANDARD_KEYS)}\n\n\n${word(h,play.WORD_DONE)}\n\n")
+    }
+    for i in 0u64..KEYS { out[2+i]=h.binding.keys[i] }
+    for i in 0u64..PADS { out[10+i]=h.binding.pads[i] }
+    (out,move lines)
+}

@@ -5,7 +5,12 @@ namespace play
 pub const MAX_OBJECTS:u64 = 128
 pub const MAX_EVENTS:u64 = 32
 pub const MAX_RULES:u64 = 64
-pub const MAX_TEXTS:u64 = 41
+// Host words have two parallel sets. No text or language setting enters State.
+pub const TEXT_SET:u64 = 50
+// Then the words of the menus in pairs, see menu_words.blood.
+pub const MENU_TEXT:u64 = 100
+pub const MENU_WORDS:u64 = 70
+pub const MAX_TEXTS:u64 = MENU_TEXT+2*MENU_WORDS
 pub const MAX_SLOTS:u64 = 24
 pub const SETTINGS:u64 = 48
 pub const COLUMNS:u64 = 15
@@ -180,7 +185,10 @@ pub struct State {
     pub loops:[u32;8] = [0;8]
     pub by_look:u32 = 0              // 1 in first person: attacks go where the player looks
     pub inventory:[u32;4] = [0;4]   // persistent A..D, counts in 0..9999
-    pub reserve:[u32;16] = [0;16]     // footstep micrometres and side at 0..1, otherwise zero
+    // 0..1 footstep micrometres and side, 2 on hilly land, 3..6 lighting, 7 last accepted flash
+    // (previous, target, start tick, duration in ticks). The rest stay zero.
+    pub reserve:[u32;16] = [0;16]
+    pub parts:Parts = Parts {}        // optional systems, see parts.blood
 }
 
 // Bits of `live`.
@@ -190,13 +198,14 @@ priv const INSIDE:u32 = 4      // the player touched it last tick
 priv const OPEN:u32 = 8        // open door, pressed switch, reached checkpoint
 priv const FOLLOWING:u32 = 16
 priv const DIRECT:u32 = 32     // a straight line to the player is free
-priv const ROUND:u32 = 64      // circle contact, else a turned box
+pub const ROUND:u32 = 64      // circle contact, else a turned box
 priv const HOSTILE:u32 = 128   // a shot that hurts the player
 priv const COUNTED:u32 = 256   // already counted toward the win
 priv const PULLED:u32 = 512    // caught by the magnet
 priv const LANDED:u32 = 1024
 priv const GONE:u32 = 2048     // used up, comes back at `timer`
 priv const STOPPED:u32 = 4096  // bobs, and a rule has set its speed to 0. A plain 0 is the usual speed
+priv const ALOFT:u32 = 8192    // on hilly land: its lift is above 0
 
 // Limits that step keeps and load checks. Both use these names, because a game
 // must always be able to load what it saved.
@@ -209,7 +218,7 @@ priv fn longest_wait() -> u32 { (COLUMN_HIGH[6]*120).to_u32()+2 }
 
 priv fn in_world(v:f64) -> f64 { limit(v,-WORLD,WORLD) }
 
-priv const HIDDEN:u32 = 1
+pub const HIDDEN:u32 = 1
 priv const SPAWN_ID:u32 = 0x40000000
 priv const DT:f64 = 0.008333333333333333
 
@@ -232,6 +241,8 @@ priv const E_SPARK:u32 = 16
 priv const E_MESSAGE:u32 = 17
 priv const E_PUSH:u32 = 18
 priv const E_RESPAWN:u32 = 19
+// 20 and 21 are cues of the hosts, 22 to 24 sound files, 25 is kept for a flash of light.
+priv const E_BUY:u32 = 26
 
 @inline priv fn is(bits:u32,flag:u32) -> bool { (bits&flag)!=0 }
 

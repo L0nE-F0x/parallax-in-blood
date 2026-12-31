@@ -1,8 +1,8 @@
 # Hear a replay
 
-Use `project_replay` to listen to a decision, impact or missed cue in a data-only game. The result is a stereo WAV and an `audio` report with the same final tick and digest as the ordinary replay. You can hear it without opening a window, attaching a GPU or choosing an audio device.
+Use `project_replay` to listen to a decision, impact or missed cue in a data-only game, large worlds included. The result is a stereo WAV and an `audio` report with the same final tick and digest as the ordinary replay. You can hear it without opening a window, attaching a GPU or choosing an audio device.
 
-This renders the native player's built-in effects, project effect overrides, triggered effects, voices and loops. The soundtrack, menu actions and live device buffering are outside the preview. Browser players use a different Web Audio synthesizer, panning law and retrigger policy. To check a browser mix, [play the export](#check-the-browser-export).
+This renders the final mix of the native player: built-in effects, project effect overrides, triggered effects, voices, loops, music, ambience and the echo of the room. The music starts with the run, as if the player pressed Start at once. Menu actions, volumes from the pause menu and live device buffering are outside the preview. Browser players use a different Web Audio synthesizer, panning law and retrigger policy. To check a browser mix, [play the export](#check-the-browser-export).
 
 ## Try one change
 
@@ -24,20 +24,26 @@ In `project_replay` try an edit that moves the hazard into the player's path. Th
 }
 ```
 
-Listen for an impact. In `audio.events` look for a hit at tick 1 from Thorns #5. The event is due at frame 200. The next mix block begins at frame 256. Compare `audio.onset_frame` with both. Remove `cue` for the complete effects and voice mix. To check whether the hit actually took health, use [tick inspection](INSPECT.md) on the same run. To see the impact too, use `"include_image":true` and `"moments":["1"]`. Each event supplies a `moment` for this purpose.
+Listen for an impact. In `audio.events` look for a hit at tick 1 from Thorns #5. The event is due at frame 400. The next mix block begins at frame 512. Compare `audio.onset_frame` with both. Remove `cue` for the complete mix. To check whether the hit actually took health, use [tick inspection](INSPECT.md) on the same run. To see the impact too, use `"include_image":true` and `"moments":["1"]`. Each event supplies a `moment` for this purpose.
 
-* `from` starts at an absolute tick, default 0. Pick a tick through the last played tick. A plan contains at most 72,000 ticks. A game with several grid levels needs a single `level`. Custom Blood code and streamed worlds do not support this preview.
+* `from` starts at an absolute tick, default 0. Pick a tick through the last played tick. A plan contains at most 72,000 ticks. A game with several grid levels needs a single `level`. In a large world the squares are read as the rules ask for them. Custom Blood code does not support this preview.
 * `ticks` is the clip length from 1 to 360, default 120. A second is 120 ticks. The mix plays out the requested length even after the plan or game ends. Effects can decay and loops keep running at their last position. No more simulation ticks or events are invented.
-* Optional `cue` solos one type for the entire replay. Use `dash`, `collect`, `hit`, `defeat`, `press`, `win`, `lose`, `shoot`, `jump`, `land`, `open`, `checkpoint`, `key`, `power`, `spawn`, `push`, `respawn`, `spark`, `message` or `clock`. A solo excludes rule sounds and other cues, so voice allocation can change. The last three are built in and have no project override.
+* Optional `cue` solos one type for the entire replay. Use `dash`, `collect`, `hit`, `defeat`, `press`, `win`, `lose`, `shoot`, `jump`, `land`, `open`, `checkpoint`, `key`, `power`, `spawn`, `push`, `respawn`, `spark`, `message` or `clock`. A solo excludes rule sounds, other cues, music and ambience, so voice allocation can change. The last three are built in and have no project override.
 * The preview uses the same packed payload, seed and controls as the replay. A pilot's recorded plan also works. Imported files use the project's authenticated WAV, including when an export would stream a compressed original. No path, URL or output file is accepted from a client.
 
 ## Read the evidence
 
-`from` and `ticks` define the mix interval. `run_ticks` and `digest` refer to the complete underlying simulation. `sha256` identifies the returned WAV. The file holds 24,000 frames per second, two signed 16-bit samples per frame, at most 288,044 bytes.
+`from` and `ticks` define the mix interval. `run_ticks` and `digest` refer to the complete underlying simulation. `sha256` identifies the returned WAV. The file holds 48,000 frames per second, two signed 16-bit samples per frame, at most 576,044 bytes.
 
 * `events` shows the first 23 requests and the latest, up to 24 total. `requests` counts the requests in the interval, `events_more` counts omitted entries. Each entry has an absolute `tick`, an event, its due `frame` in the clip, its scheduled `mix_frame` and the mixer `result`. ID, name, role, sound ID, sound name, position, pan, distance gain and rule text appear when available. `id` refers to a game object, `sound` to a sound asset. A message's `text` number is separate.
 * `onset_frame`, `onset_tick` and `onset_ms` mark the first channel sample above 33 PCM units, about −60 dBFS. They are absent below the threshold. `peak_frame` and `peak_tick` locate the first highest absolute sample, `peak_pcm` reports its magnitude and `peak_db` its level in dBFS. `silent` indicates exact digital silence. On silence, `silence` suggests what to check. An already playing sound can put onset before the first request in this window. Solo one cue to investigate.
-* `peak_before_clamp` measures the combined effect and file signals before 16-bit conversion, where 1 is full scale. `clipped` counts out-of-range channel samples. Compare the solo and full mix before changing a volume.
+* `parts` gives the level of `music`, `effects` (files and loops), `voices` and `ambience` in dBFS RMS over the whole
+  window, null when silent. Built-in effects are in `builtin`, and the echo is in neither.
+* `voice_blocks` counts the blocks of 10.7 ms with a voice, `voice_covered` those in which everything else together is
+  louder, `first_covered_tick` the first. Then lower the music, raise the voice, or lower `duck` in the room.
+* `peak_before_limit` measures the sum of all signals before the limiter, where 1 is full scale. The limiter holds the
+  mix at 0.95 and never clips. `limited_db` is the most it turned the whole mix down, `limited_blocks` counts the blocks
+  in which it worked and `first_limited_tick` names the first. Below −3 dB something is too loud. Compare the solo and full mix before changing a volume.
 * `muted` counts deliberate zero mappings and zero file volumes. A missing cue override uses the built-in effect and reports `fallback`. A missing rule sound stays silent. `unavailable` counts these unavailable sources. Invalid content, changed hashes and redirected files fail the preview.
 * `layers_dropped` counts built-in layers rejected at the 24-layer limit. At 16 simultaneous imported effects and voices the player fades an older effect. A new voice interrupts the previous voice. `effects_replaced` and `voices_interrupted` count those fades. Affected rows name the displaced sound ID. `full_event_ticks` counts full 32-event queues. A full queue can hide further requests, so the count is a warning.
 * `carried_voices` describes sounds already active around the start of the window. `deferred` counts requests scheduled beyond the last output frame. Extend the window to hear them.
@@ -46,18 +52,15 @@ Listen for an impact. In `audio.events` look for a hit at tick 1 from Thorns #5.
 
 Start with the complete mix, omitting `cue`. Check `stereo[0]` for the left
 channel and `stereo[1]` for the right. Each reports `peak_pcm` and `rms_pcm`
-in 16-bit sample units after clamping, and `clipped` as the number of
-out-of-range samples before clamping. On overload `first_clip_frame`
-gives the first affected stereo frame in the excerpt. Use
-`first_clip_tick` to inspect that absolute tick in the replay.
+in 16-bit sample units of the finished mix.
 
-The native mixer contributes two signals before the output clamp.
-`builtin` contains synthesized cues. `files` contains the combined project
-effects, loops and speech after their shared soft limiter. Each reports
+The native mixer adds two signals before its limiter.
+`builtin` contains synthesized cues. `files` contains everything else: project
+effects, loops, speech, music, ambience and echo. Each reports
 `rms` relative to full scale across both channels and the whole window,
 including silence. A file replacing a built-in hit appears in `files`.
 
-* `overlap_ticks` counts the 200-frame ticks where both signals reach
+* `overlap_ticks` counts the 400-frame ticks where both signals reach
   0.001 RMS (−60 dBFS). A block can cross a tick boundary.
 * Each signal's `quiet_ticks` counts those overlapping ticks where its
   RMS is at most a quarter of the other's, about 12 dB lower. When
@@ -75,9 +78,9 @@ native WAV even when the replay also requests a browser frame.
 
 ## Timing and limits
 
-Each tick occupies 200 frames. Native mixing runs in 256-frame blocks on the absolute timeline. A request starts on the first block boundary at or after its tick, up to 255 frames later. The actual onset also depends on the waveform. The mixer reconstructs the prefix from tick zero so adjacent pages agree, including inside a decay or a loop. The timing describes offline rendering. Live scheduling and device latency vary.
+Each tick occupies 400 frames. Native mixing runs in 512-frame blocks on the absolute timeline. A request starts on the first block boundary at or after its tick, up to 511 frames later. The actual onset also depends on the waveform. The mixer reconstructs the prefix from tick zero so adjacent pages agree, including inside a decay or a loop. The timing describes offline rendering. Live scheduling and device latency vary.
 
-The preview stages at most 32 MiB of referenced effects and voices. Each mixed block costs 256 times the sum of one, the active built-in layer count and three times the imported voice and loop count. The prefix and window together have a budget of 24 million of these units. The helper also imposes a 20 second subprocess limit. If the mix exceeds a limit, select a single cue or start earlier. Failed previews return no partial clip and write no project data.
+The preview stages at most 32 MiB of referenced effects and voices, and 128 MiB of music. Each mixed block of 10.7 ms costs 256 times the sum of one, the active built-in layer count and three times the count of voices, loops, music and ambience. The prefix and window together have a budget of 240 million of these units: ten minutes with music, three beds and a loop take about 3 seconds. The helper also imposes a 20 second subprocess limit. If the mix exceeds a limit, select a single cue or start earlier. Failed previews return no partial clip and write no project data.
 
 The SDK helper calls `bin/parallax --replay-audio ROOT SEED FROM TICKS all|CUE` on its private input folder. This command reads only its staged `game.bin`, `plan.json`, sound entries in `parallax.json` and their local WAVs. Its private stdout is a single JSON line followed by WAV bytes. An exported player rejects this SDK command.
 
@@ -102,8 +105,8 @@ These fixtures allow a 26 ms difference in built-in onset, 21 ms for a decoded e
 
 ## Live desktop playback during a slow frame
 
-The desktop mixer writes interleaved stereo in blocks of 256 frames at
-24 kHz. It measures how many source frames SDL consumed between refills.
+The desktop mixer writes interleaved stereo in blocks of 512 frames at
+48 kHz. It measures how many source frames SDL consumed between refills.
 The ordinary target is seven blocks (74.7 ms). When the last draw nearly
 exhausted that reserve, it keeps up to fourteen blocks (149.3 ms) with a
 partial-block overshoot below 10.7 ms. The target drops by one block for

@@ -1,0 +1,19 @@
+namespace pixels
+
+priv fn wavy(w:u64,h:u64) -> Vec<u8> {
+    let out:Vec<u8> = []
+    for y in 0u64..h { for x in 0u64..w { out.push_bytes([(x*7%256).to_u8(),(y*5%256).to_u8(),((x+y)*3%256).to_u8(),if (x/5+y/7)%3==0 { 0u8 } else { 255u8 }]) } }
+    out
+}
+
+test "a jpeg has its marks, its size and the same bytes again" {
+    let px=wavy(37,21)
+    for map in [false,true] { for half in [false,true] {
+        let a=jpeg(px.view_of(),37,21,4,Style { quality:90,map,half })
+        let b=jpeg(px.view_of(),37,21,4,Style { quality:90,map,half })
+        assert a==b
+        assert a[0]==255 && a[1]==0xd8 && a[a.len()-2]==255 && a[a.len()-1]==0xd9
+    } }
+    assert jpeg(px.view_of(),0,21,4,Style {}).is_empty()
+    assert jpeg(px.view_of(),370,21,4,Style {}).is_empty()
+}

@@ -59,23 +59,23 @@ priv fn water_face(a:Column,b:Column,mut sum:[WaterSum],i:u64,j:u64,along_x:bool
     }
 }
 
-priv fn water_advance(mut b:Basin,mut sum:[WaterSum],k:f64) -> f64 {
-    let width=b.nx.to_u64()
-    let rows=b.nz.to_u64()
+/// The first `width` times `rows` columns, for a Basin of its own and for a pond
+/// of a game. Returns the greatest depth.
+priv fn water_advance(mut cells:[Column],width:u64,rows:u64,mut sum:[WaterSum],k:f64,mut clamped:u32) -> f64 {
     let count=width*rows
     for i in 0u64..count {
-        let c=b.cells[i]
+        let c=cells[i]
         sum[i]=WaterSum { h:c.h,x:c.h*c.vx,z:c.h*c.vz }
     }
     for z in 0u64..rows {
         for x in 0u64..width {
             let i=z*width+x
-            let a=b.cells[i]
+            let a=cells[i]
             if x==0 { reflect_water(a,mut sum[i],true,-1.0,k) }
             if z==0 { reflect_water(a,mut sum[i],false,-1.0,k) }
-            if x+1<width { water_face(a,b.cells[i+1],mut sum,i,i+1,true,k) }
+            if x+1<width { water_face(a,cells[i+1],mut sum,i,i+1,true,k) }
             else { reflect_water(a,mut sum[i],true,1.0,k) }
-            if z+1<rows { water_face(a,b.cells[i+width],mut sum,i,i+width,false,k) }
+            if z+1<rows { water_face(a,cells[i+width],mut sum,i,i+width,false,k) }
             else { reflect_water(a,mut sum[i],false,1.0,k) }
         }
     }
@@ -84,11 +84,11 @@ priv fn water_advance(mut b:Basin,mut sum:[WaterSum],k:f64) -> f64 {
         let n=sum[i]
         let h=std.num.max(0.0,n.h)
         peak=std.num.max(peak,h)
-        b.cells[i].h=h
+        cells[i].h=h
         // Keep thin films in the volume. Drop only their unresolved momentum.
         if h<=BASIN_DRY {
-            b.cells[i].vx=0.0
-            b.cells[i].vz=0.0
+            cells[i].vx=0.0
+            cells[i].vz=0.0
             continue
         }
         let x=n.x/h
@@ -98,10 +98,10 @@ priv fn water_advance(mut b:Basin,mut sum:[WaterSum],k:f64) -> f64 {
             let scale=BASIN_SPEED/sq.sqrt()
             x*=scale
             z*=scale
-            b.clamped+=1
+            clamped+=1
         }
-        b.cells[i].vx=x
-        b.cells[i].vz=z
+        cells[i].vx=x
+        cells[i].vz=z
     }
     peak
 }
@@ -122,7 +122,7 @@ pub fn basin_step(mut b:Basin) -> bool {
     while remaining>0.0 && b.substeps<25 {
         let limit=0.4*b.spacing/(BASIN_SPEED+(GRAVITY_WATER*peak).sqrt())
         let dt=std.num.min(remaining,limit)
-        if peak>0.0 { peak=water_advance(mut b,mut sum,dt/b.spacing) }
+        if peak>0.0 { peak=water_advance(mut b.cells,b.nx.to_u64(),b.nz.to_u64(),mut sum,dt/b.spacing,mut b.clamped) }
         remaining-=dt
         b.substeps+=1
     }

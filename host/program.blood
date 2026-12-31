@@ -1,11 +1,11 @@
 namespace host
 
 // The engine's own GLSL files, compiled and linked as desktop.c does it.
-priv const SAMPLERS:[(std.ffi.CStr,i32);21] = [
+priv const SAMPLERS:[(std.ffi.CStr,i32);24] = [
     (c"clouds",0),(c"galaxy",0),(c"atlas",0),(c"image",0),(c"hud",1),(c"previous",2),(c"accumulation",4),
     (c"treeShadow",11),(c"albedoMap",3),(c"sceneDepth",3),(c"detailMap",4),(c"surfaceMap",5),(c"shadowMap",6),
     (c"island",7),(c"emissionMap",8),(c"horizons",9),(c"nearby",10),(c"priorTransforms",13),(c"joints",14),
-    (c"landShadow",LAND_SHADOW),(c"groundMap",LAND_MAP),
+    (c"landShadow",LAND_SHADOW),(c"groundMap",LAND_MAP),(c"heightMap",LAND_HEIGHTS),(c"nearLight",9),(c"blaze",10),
 ]
 
 // What every program is built for.
@@ -13,6 +13,7 @@ pub struct Look {
     folder:str = ""
     quality:i32 = 2
     cinematic:bool = false
+    soils:bool = false     // the ground shows pictures, see host/soils.blood
 }
 
 priv fn info_log(read:u64,id:u32) -> str needs { GL } {
@@ -24,14 +25,21 @@ priv fn info_log(read:u64,id:u32) -> str needs { GL } {
 
 // A line `#include look.glsl a b` brings in the text that the browser draws
 // games with too: its first part, then the parts named `//# a` and `//# b`.
-priv fn with_look(folder:str,move text:str) -> Option<str> needs { std.sys.Fs } {
+priv fn with_look(look:Look,move text:str) -> Option<str> needs { std.sys.Fs } {
+    if text.contains("#include wind.glsl") {
+        let wind=std.sys.Fs.read_regular_bounded(std.path.join(look.folder,"wind.glsl"),65536) ?? return .None
+        let breeze=wind.to_str() ?? return .None
+        // A wind that names itself would never end.
+        if breeze.contains("#include wind.glsl") { return .None }
+        return with_look(look,text.replace("#include wind.glsl",breeze))
+    }
     let mark="#include look.glsl"
     let at=text.find(mark) ?? return .Some(move text)
-    let raw=std.sys.Fs.read_regular_bounded(std.path.join(folder,"look.glsl"),1048576) ?? return .None
+    let raw=std.sys.Fs.read_regular_bounded(std.path.join(look.folder,"look.glsl"),1048576) ?? return .None
     let parts=(raw.to_str() ?? return .None).split("\n//# ")
     let rest=text[at+mark.len()..text.len()]
     let end=rest.find("\n") ?? return .None
-    let out="${text[0..at]}${parts[0]}\n"
+    let out="${text[0..at]}${if look.cinematic { "" } else { "#define CLASSIC\n" }}${if look.soils { "#define SOILS\n" } else { "" }}${parts[0]}\n"
     let names=rest[0..end].clone()
     for name in names.split(" ") {
         if name.is_empty() { continue }
@@ -47,12 +55,12 @@ priv fn with_look(folder:str,move text:str) -> Option<str> needs { std.sys.Fs } 
     .Some(move out)
 }
 
-priv fn shader(g:Gl,folder:str,name:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } { staged(g,folder,name,"",kind)? }
+priv fn shader(g:Gl,look:Look,name:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } { staged(g,look,name,"",kind)? }
 
 // `head` comes before the text of the file, for one that holds several stages.
-priv fn staged(g:Gl,folder:str,name:str,head:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } {
-    let text=std.sys.Fs.read_regular_bounded(std.path.join(folder,name),1048576) ?? fail Failure { why:"Cannot read shader $name" }
-    let whole=with_look(folder,"$head${text.to_str() ?? fail Failure { why:"Shader $name is not text" }}") ?? fail Failure { why:"Cannot read shader look.glsl" }
+priv fn staged(g:Gl,look:Look,name:str,head:str,kind:u32) -> u32 needs { GL,std.sys.Fs } fails { Failure } {
+    let text=std.sys.Fs.read_regular_bounded(std.path.join(look.folder,name),1048576) ?? fail Failure { why:"Cannot read shader $name" }
+    let whole=with_look(look,"$head${text.to_str() ?? fail Failure { why:"Shader $name is not text" }}") ?? fail Failure { why:"Cannot read shader look.glsl" }
     let id=GL.create_shader(g.create_shader,kind)
     provide { std.mem.Arena } {
         let source=std.ffi.CStr.from_bytes(std.bytes.of_str(whole).view_of()) ?? fail Failure { why:"Shader $name has a zero byte" }
@@ -73,7 +81,7 @@ priv fn program(g:Gl,look:Look,vertex:str,fragment:str) -> u32 needs { GL,std.sy
     let id=GL.create(g.create_program)
     let parts=[(vertex.clone(),VERTEX),(fragment.clone(),FRAGMENT),("lighting.frag",FRAGMENT)]
     for i in 0u64..(if fragment=="stage.frag" || fragment=="ground.frag" || fragment=="grass.frag" || fragment=="prop.frag" { 3u64 } else { 2u64 }) {
-        let part=shader(g,look.folder,parts[i].0,parts[i].1)?
+        let part=shader(g,look,parts[i].0,parts[i].1)?
         GL.enums2(g.attach,id,part)
         // Freed with the program.
         GL.enums(g.delete_shader,part)

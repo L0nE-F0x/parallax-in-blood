@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 // Render-thread only. Each successful begin requires one matching end.
 // Logical coordinates start at the top left. Colors are 0xRRGGBBAA.
@@ -34,6 +35,10 @@ typedef enum { UI_SANS, UI_BOLD, UI_MONO, UI_MONO_BOLD, UI_DISPLAY } UiFont;
 // Studio opts in around its own measurements and draws, after ui_init. Selection
 // persists across batches. UI_DISPLAY uppercases ASCII and falls back to UI_BOLD.
 void ui_studio_fonts(bool enable);
+// The font of a game, as tools/intake_font.py writes it. No bytes: the built-in one.
+// Only the display of the game draws with it, between ui_game_fonts(true) and (false).
+bool ui_game_sheet(const void *sheet,size_t size);
+void ui_game_fonts(bool enable);
 float ui_measure(UiFont face, float size, const char *text);
 void ui_label(UiFont face, float x, float baseline, float size, unsigned rgba, const char *text);
 // Large bold headings may use a pre-rendered mask. The ordinary atlas is the fallback.

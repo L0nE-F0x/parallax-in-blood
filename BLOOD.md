@@ -43,9 +43,9 @@ prior build. The counts and migration estimates below describe the earlier build
 
 ## Current player and asset work
 
-For an explicit Blood desktop export, build `bin/player` and ask
-`project_export` for `host=blood` on a grid game. See [MCP](tools/MCP.md#export-through-the-blood-desktop-player).
-An unavailable player is reported to the caller. The C host remains the default.
+Since 30 December 2026 `project_export` ships the Blood player for grid games on Linux when
+`bin/player` is built. See [MCP](tools/MCP.md#export-through-the-blood-desktop-player).
+`host=c` still chooses the C player, and islands always use it.
 
 `assets.gather_gltf` in `assets/gltf.blood` checks buffer boundaries and packs
 resolved data into a GLB without a window or device. The worker in
@@ -70,7 +70,7 @@ Lines without tests, package files and copied code (`stb_image.h`, the font tabl
 | Part | Lines | Can it move? | Evidence | Risk | Effort |
 | --- | ---: | --- | --- | --- | --- |
 | Sound output (`audio.c`) | 0 left | **Done.** `audio.blood` | Equal samples in every sound test. 0.1 µs slower per frame | Low | Done |
-| Game player: window, input, models, characters, effects, menus | about 3,100 | **Yes, built.** `host/` and `player/`, `make bin/player` | Pictures and sound of recorded and of live games are equal byte for byte. Same frame time | Medium: a second host to keep equal until the C one goes | Done for grid games. An export ships it with `--host blood`. C stays the default |
+| Game player: window, input, models, characters, effects, menus | about 3,100 | **Yes, built.** `host/` and `player/`, `make bin/player` | Pictures and sound of recorded and of live games are equal byte for byte. Same frame time | Medium: a second host to keep equal until the C one goes | Done for grid games. The tools export it by default |
 | Studio's panels (`graphics/studio*`, `team.h`, `welcome.h`, `picture.h`) | about 5,000 | Yes | They draw through the same text and shape calls that `host/ui.blood` already has | Medium: the largest part, and it still changes daily | Large |
 | Worlds and their passes (`land.c`, `scenery.c`, `storm.h`, `temporal.h` and others, and the rest of `desktop.c`) | about 2,600 | Yes | Same OpenGL calls as the player. The one hot loop, mip levels, was tried: Blood 383 to 475 µs, C 347 to 425 µs, and the last bits differed | Medium: pictures of all worlds must stay equal | Medium |
 | Large worlds (`graphics/regions.c`) | about 450 | **Yes, built.** `host/regions.blood` | Ten pictures of one world, at high and low quality, are equal byte for byte. Streaming and choice of detail were Blood before | Medium: two copies until the C host goes | Done |

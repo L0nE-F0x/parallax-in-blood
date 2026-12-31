@@ -53,6 +53,8 @@ pub struct View {
 pub struct Stream {
     pub changes:Changes = Changes {}
     pub gameplay:Changes = Changes {}  // derived from a play save, never part of PXRMOV01
+    pub away:[u32;512] = [0u32;512]    // things that the game draws now, by their number
+    pub away_rows:[u64;64] = [0u64;64]
     pub tick:u32 = 0
     pub cells:u32 = 0
     pub count:u32 = 0           // commands from the last step
@@ -81,6 +83,9 @@ pub struct Stream {
     pub model_tries:[u8;512] = [0u8;512]
     pub model_wait:[u32;512] = [0u32;512]
     pub model_idle:[u32;512] = [0u32;512]
+    pub fine:bool = false       // images may have 2,048 pixels, see fine_for
+    pub model_kib:[u32;512] = [0u32;512]    // what it takes, as counted in used
+    pub model_real:[u32;512] = [0u32;512]   // what it took the last time, 0 before that
     pub model_near:[u32;512] = [0u32;512]   // metres to the nearest square that wants it now
     pub state:[u8;4096] = [0u8;4096]
     pub tries:[u8;4096] = [0u8;4096]
@@ -89,6 +94,7 @@ pub struct Stream {
     pub wait:[u32;4096] = [0u32;4096]
     pub saved:u32 = 0           // unused time toward one indivisible PLACE
     pub motion:[f64;2] = [0.0;2] // previous velocity, for a sudden reversal
+    pub veils:Veils = Veils {}  // only the picture, see veil.blood
 }
 
 /// Start with an empty set. cells is the number of regions the host has room
@@ -103,12 +109,26 @@ pub fn begin(mut s:Stream,cells:u32,shrink:u32) -> bool {
 /// How often to halve the images of all models so that the busiest place of the
 /// world fits into the memory in KiB. least is the wish of the quality setting.
 pub fn shrink_for(w:World,sight:f64,memory:u32,least:u32) -> u32 {
+    let need=needs(w,sight)
+    let k=std.num.min(least,4u32)
+    // Some room stays for what reading ahead brings in.
+    while k<4 && need[k.to_u64()+1]*9/8>memory.to_u64() { k+=1 }
+    k
+}
+
+/// Whether there is even room for images of 2,048 pixels. The index counts them
+/// at half that side, so they take up to four times as much.
+pub fn fine_for(w:World,sight:f64,memory:u32) -> bool { needs(w,sight)[0]*9/8<=memory.to_u64() }
+
+// The most that any place needs, in KiB: with images of twice the usual side,
+// the usual one, half of it and so on.
+priv fn needs(w:World,sight:f64) -> [u64;6] {
     let far=(sight+OVERHANG.to_f64()).ceil().to_i32()
     let ring=far/SIZE+1
-    let need=[0u64;5]
+    let need=[0u64;6]
     for row in 0u64..w.regions.to_u64() {
         let r=w.rows[row]
-        let used=Slots {}
+        let used=w.grown
         let cells=0u64
         for rz in std.num.max(FIRST,r.rz-ring)..=std.num.min(LAST,r.rz+ring) {
             for rx in std.num.max(FIRST,r.rx-ring)..=std.num.min(LAST,r.rx+ring) {
@@ -125,16 +145,13 @@ pub fn shrink_for(w:World,sight:f64,memory:u32,least:u32) -> u32 {
         for i in 0u64..w.slots.to_u64() {
             if holds(used,i) { shapes+=w.models[i].kib.to_u64(); maps+=w.models[i].maps.to_u64() }
         }
-        for k in 0u64..5 { need[k]=std.num.max(need[k],shapes+(maps>>(2*k.to_u32()))) }
+        for k in 0u64..6 { need[k]=std.num.max(need[k],shapes+(maps*4>>(2*k.to_u32()))) }
     }
-    let k=std.num.min(least,4u32)
-    // Some room stays for what reading ahead brings in.
-    while k<4 && need[k.to_u64()]*9/8>memory.to_u64() { k+=1 }
-    k
+    need
 }
 
 /// Graphics memory of a model in KiB.
-pub fn weight(s:Stream,m:Model) -> u32 { m.kib+(m.maps>>(s.shrink*2)) }
+pub fn weight(s:Stream,m:Model) -> u32 { m.kib+(if s.fine { m.maps*4 } else { m.maps>>(s.shrink*2) }) }
 
 pub const SPEED_LIMIT:f64 = 1000.0
 
@@ -264,10 +281,11 @@ priv fn worst(s:Stream,w:World,v:View,flying:bool) -> Pick {
 }
 
 /// One decision per frame. Read s.commands[0..s.count] and carry them out in
-/// order. Returns false, with no commands, for a view outside the limits.
+/// order. Returns false, with no commands, for a view outside the limits. A
+/// world without a square is open land, and only an index not read has no models.
 pub fn step(mut s:Stream,w:World,view:View) -> bool {
     s.count=0
-    if check_view(view)!=OK || s.cells==0 || w.regions==0 { return false }
+    if check_view(view)!=OK || s.cells==0 || w.slots==0 { return false }
     // Just after reversing, keep the forecast inside the ordinary preload
     // margin (128 m minus the 32 m ahead allowance). Still prioritize the
     // path and every nearby solid. A second consistent frame gets full lead.
@@ -309,7 +327,8 @@ pub fn step(mut s:Stream,w:World,view:View) -> bool {
     let fresh_n=0u64
     let waiting_n=0u64
     let clear=v.sight
-    for i in 0u64..w.slots.to_u64() { s.model_near[i]=NOWHERE }
+    // Meadows grow around every camera.
+    for i in 0u64..w.slots.to_u64() { s.model_near[i]=if w.meadows>0 && holds(w.grown,i) { 0u32 } else { NOWHERE } }
     let x0=FIRST
     let x1=LAST
     let z0=FIRST
@@ -356,6 +375,8 @@ pub fn step(mut s:Stream,w:World,view:View) -> bool {
     s.clear=clear.to_u32()
     for slot in 0u64..w.slots.to_u64() {
         if s.model_near[slot]!=NOWHERE && s.model_tries[slot]>=TROUBLE { s.dead+=1 }
+        // The first picture waits for the meadows too, unless a model is broken.
+        else if w.meadows>0 && holds(w.grown,slot) && s.model[slot]!=LIVE { s.holes+=1; s.blocked+=1 }
     }
     // Decode in order of urgency within the time budget. Solids that the
     // player could touch are exempt, since the simulation waits for them.
@@ -430,8 +451,9 @@ priv fn free_cell(s:Stream) -> i32 {
     -1
 }
 
-priv fn drop_model(mut s:Stream,w:World,slot:u64) {
-    s.used-=weight(s,w.models[slot])
+priv fn drop_model(mut s:Stream,slot:u64) {
+    s.used-=s.model_kib[slot]
+    s.model_kib[slot]=0
     if s.model[slot]==LIVE { s.models_live-=1 } else { s.models_busy-=1 }
     take(mut s.live_set,slot)
     s.model[slot]=ABSENT
@@ -448,11 +470,11 @@ priv fn idle(mut s:Stream,w:World,v:View,held:Slots) {
         // Keep warm models for the return trip, but release unfinished
         // requests so a slow district cannot occupy every build slot.
         if s.model[slot]==LOADING {
-            if room(s) { drop_model(mut s,w,slot) }
+            if room(s) { drop_model(mut s,slot) }
             continue
         }
         s.model_idle[slot]+=1
-        if s.model_idle[slot]>IDLE && room(s) { drop_model(mut s,w,slot) }
+        if s.model_idle[slot]>IDLE && room(s) { drop_model(mut s,slot) }
     }
 }
 
@@ -469,15 +491,16 @@ priv fn models(mut s:Stream,w:World,v:View) {
     }
     for i in 0u64..n {
         let slot=next[i].row
-        let kib=weight(s,w.models[slot])
+        let kib=if s.model_real[slot]>0 { s.model_real[slot] } else { weight(s,w.models[slot]) }
         while s.used+kib>v.memory && s.count.to_u64()+2<=MAX_COMMANDS {
             let other=farthest(s,w)
             if other.score!=NOWHERE && other.score<s.model_near[slot]+MARGIN { break }
-            drop_model(mut s,w,other.row)
+            drop_model(mut s,other.row)
         }
         if s.used+kib>v.memory { s.starved+=1; return }
         if !room(s) || s.models_busy>=MAX_BUILDS && v.all==0 { return }
         s.used+=kib
+        s.model_kib[slot]=kib
         s.model[slot]=LOADING
         s.models_busy+=1
         send(mut s,MODEL_LOAD,slot,0,0)
@@ -550,8 +573,16 @@ priv fn fail_row(mut s:Stream,i:u64) {
 
 priv fn pause(tries:u8) -> u32 { 30*(1u32<<std.num.min(tries,3u8).to_u32()) }
 
-pub fn model_ready(mut s:Stream,slot:u32) -> bool {
+/// The model is on the GPU, where it takes this many KiB. The index only
+/// foretells that, and one of an earlier version did not count every picture. 0
+/// keeps its number.
+pub fn model_ready(mut s:Stream,slot:u32,kib:u32) -> bool {
     if slot.to_u64()>=MAX_SLOTS || s.model[slot.to_u64()]!=LOADING { return false }
+    if kib>0 {
+        s.used=s.used-s.model_kib[slot.to_u64()]+kib
+        s.model_kib[slot.to_u64()]=kib
+        s.model_real[slot.to_u64()]=kib
+    }
     s.model[slot.to_u64()]=LIVE
     s.model_tries[slot.to_u64()]=0
     s.models_live+=1
@@ -562,9 +593,10 @@ pub fn model_ready(mut s:Stream,slot:u32) -> bool {
 
 pub fn model_lost(mut s:Stream,w:World,slot:u32) -> bool {
     let i=slot.to_u64()
-    if i>=MAX_SLOTS || s.model[i]!=LOADING { return false }
+    if i>=w.slots.to_u64() || s.model[i]!=LOADING { return false }
     s.model[i]=FAILED
-    s.used-=weight(s,w.models[i])
+    s.used-=s.model_kib[i]
+    s.model_kib[i]=0
     s.models_busy-=1
     s.failures+=1
     s.model_tries[i]=std.num.min(s.model_tries[i]+1,TROUBLE)
@@ -614,7 +646,7 @@ pub fn rehearse(w:World,ticks:u64,delay:u32) -> u64 {
     for t in 0u64..ticks {
         let now=t.to_u32()+1
         for row in 0u64..w.regions.to_u64() { if due[row]==now { due[row]=0; let _=arrive(mut s,row.to_u32()) } }
-        for i in 0u64..MAX_SLOTS { if model_due[i]==now { model_due[i]=0; let _=model_ready(mut s,i.to_u32()) } }
+        for i in 0u64..MAX_SLOTS { if model_due[i]==now { model_due[i]=0; let _=model_ready(mut s,i.to_u32(),0) } }
         let (p,v,_)=tour(w,t,ticks)
         if !step(mut s,w,View { x:p[0],z:p[2],vx:v[0],vz:v[1],memory:65536 }) { return 0 }
         for i in 0u64..s.count.to_u64() {

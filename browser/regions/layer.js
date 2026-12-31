@@ -1,12 +1,23 @@
 // Streams a large world and draws it with WebGL 2. GPURegionLayer replaces the
 // graphics resources and draw calls while sharing streaming and Blood visibility.
+import {swayOf,WIND_STEPS} from './sway.js';
 import shader from './shader.js';
-import {LOAD,CANCEL,PLACE,DROP,MODEL_LOAD,MODEL_DROP} from './rules.js';
+import {soilUnits,soilRows} from '../play/soils.js';
+import {PAINT,LOAD,CANCEL,PLACE,DROP,MODEL_LOAD,MODEL_DROP} from './rules.js';
+// How far from the camera a thing can stand and still shade the near tile. regions/view.blood explains it.
+const NEAR_CASTERS=206;
 const HEAD='#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DShadow;\n#define WEB\n#define STAGE_';
-const PAIRS={object:['OBJECT_VERT','OBJECT_FRAG'],depth:['DEPTH_VERT','DEPTH_FRAG'],ground:['GROUND_VERT','GROUND_FRAG'],sky:['SKY_VERT','SKY_FRAG']};
+const PAIRS={object:['OBJECT_VERT','OBJECT_FRAG'],depth:['DEPTH_VERT','DEPTH_FRAG'],leaves:['CUT_VERT','CUT_FRAG'],ground:['GROUND_VERT','GROUND_FRAG'],sky:['SKY_VERT','SKY_FRAG']};
+// Land with a shape, and its shadow. Only a world that has hills builds them.
+const HILLY={hilly:['GROUND_VERT\n#define HILLS','GROUND_FRAG\n#define HILLS'],rise:['GROUND_VERT\n#define HILLS\n#define SHADE','DEPTH_FRAG']};
 // Blood emits ten words together. Camera motion often changes a fade
 // without changing the transform, so keep the two streams adjacent in
 // one buffer, with the second starting after the transform capacity.
+// The ground with streams and ponds, see the section bed of look.glsl. Built with the first of them.
+const HOLLOW={hollow:['GROUND_VERT','GROUND_FRAG\n#define BEDS']};
+// Both together. The land throws no shadow into its hollows.
+const DALE={dale:['GROUND_VERT\n#define HILLS','GROUND_FRAG\n#define HILLS\n#define BEDS'],sink:['GROUND_VERT\n#define HILLS\n#define SHADE','RISE_FRAG\n#define BEDS']};
+const early=new WeakMap();
 export const LODS=3,TRANSFORM=32,MOOD=8,STRIDE=TRANSFORM+MOOD;
 const MAX_ROWS=65536,MAX_SPANS=8;
 // Like regions.MAX_BUILDS. A canceled decoder still occupies a slot until
@@ -20,10 +31,46 @@ export const FRAME_FLOATS=128+16*12+4;
 const DAY=[-.4988,.7674,.4029,.7568,.9184,.8364,.697,1,.4062,.5041,.65,0,.1651,.1957,.136,0,.6939,.8632,1,20.55,
   .0782,.3278,.7454,.35,.0356,.7454,.6308,2,.1095,.2747,.0595,640,0,0,0,0];
 
+// The materials of a model: factors, pictures and the indices in each copy.
+export function paintsOf(rows,maps){
+  const out=[],next=Array(LODS).fill(0);
+  for(let at=0;at<rows.length;at+=PAINT){
+    const f=rows.subarray(at,at+PAINT),map=k=>f[11+k]<0?null:maps[f[11+k]];
+    const count=Array.from(f.subarray(15,15+LODS)),first=[...next];
+    count.forEach((n,i)=>{next[i]+=n;});
+    out.push({count,first,maps:[0,1,2,3].map(map),
+      tint:f.slice(0,4),gloss:[f[4],f[5],f[7],map(1)?f[6]:0],glow:[f[8],f[9],f[10],map(3)?1:0],holes:f[18]>0,cover:f.slice(20,32)});
+  }
+  return out;
+}
+
+// What to draw for a batch: draws[pass][copy] lists {first,count,paint}. Pass 0
+// is the picture. In pass 1, the shadows, only leaves need their material. The
+// others come first, and neighbours go at once.
+export function drawsOf({paints}){
+  const copies=Array.from({length:LODS},(_,i)=>i);
+  return [
+    copies.map(i=>paints.filter(m=>m.count[i]).map(m=>({first:m.first[i],count:m.count[i],paint:m}))),
+    copies.map(i=>{
+      const solid=[],leaves=[];
+      for(const m of paints)if(m.count[i]){
+        const last=solid.at(-1);
+        if(m.holes)leaves.push({first:m.first[i],count:m.count[i],paint:m});
+        else if(last&&last.first+last.count===m.first[i])last.count+=m.count[i];
+        else solid.push({first:m.first[i],count:m.count[i],paint:null});
+      }
+      return [...solid,...leaves];
+    })
+  ];
+}
+
 export class RegionLayer {
-  constructor(gl,rules,source,{low=false,ground=0,sight=640,memory=262144,all=false}={}){
+  constructor(gl,rules,source,{low=false,ground=0,sight=640,memory=262144,all=false,cinematic=false}={}){
+    this.cinematic=cinematic;
     Object.assign(this,{gl,rules,source,low,ground,sight,memory,all});
     this.sun=[0,1,0];
+    // The wind: its strength, what the scene decides about models, and who has leaves.
+    this.wind=1;this.gale=[0,0];this.sways=[];this.leafy=[];this.blows=false;
     this.detail=low?150:220;
     this.waiting=new Map();this.tickets=new Map();this.modelTickets=new Map();this.uploads=[];
     this.pending=[];this.decoding=0;
@@ -34,46 +81,61 @@ export class RegionLayer {
     this.source.bind(rules.rows);
     this.build();
   }
-  compile(kind,name){
-    const gl=this.gl,id=gl.createShader(kind);
-    gl.shaderSource(id,HEAD+name+'\n'+shader);gl.compileShader(id);
-    return id;
-  }
-  build(){
-    const gl=this.gl;
-    this.programs={};
-    // Compile everything before asking for a result, so drivers can work in parallel.
-    const made=Object.entries(PAIRS).map(([name,[v,f]])=>{
-      const id=gl.createProgram(),parts=[this.compile(gl.VERTEX_SHADER,v),this.compile(gl.FRAGMENT_SHADER,f)];
+  // Compile everything before asking for a result, so drivers can work in parallel.
+  static begin(gl,pairs,cinematic){
+    const compile=(kind,name)=>{
+      const id=gl.createShader(kind);
+      gl.shaderSource(id,HEAD+name+(cinematic?'\n':'\n#define CLASSIC\n')+shader);gl.compileShader(id);
+      return id;
+    };
+    return Object.entries(pairs).map(([name,[v,f]])=>{
+      const id=gl.createProgram(),parts=[compile(gl.VERTEX_SHADER,v),compile(gl.FRAGMENT_SHADER,f)];
       for(const p of parts)gl.attachShader(id,p);
       gl.linkProgram(id);
       return {name,id,parts};
     });
+  }
+  // The same before there is a layer, while the models of the game arrive.
+  static warm(gl,cinematic=false){early.set(gl,{cinematic,made:RegionLayer.begin(gl,PAIRS,cinematic)});}
+  link(pairs){
+    const gl=this.gl,ready=pairs===PAIRS&&early.get(gl);
+    if(ready)early.delete(gl);
+    const made=ready&&ready.cinematic===this.cinematic?ready.made:RegionLayer.begin(gl,pairs,this.cinematic);
     for(const {name,id,parts} of made){
       if(!gl.getProgramParameter(id,gl.LINK_STATUS)&&!gl.isContextLost()){
         const log=parts.map(p=>gl.getShaderInfoLog(p)).concat(gl.getProgramInfoLog(id)).filter(Boolean).join('\n');
         throw new Error(`The ${name} program did not build.\n${log}`);
       }
       const u={};
-      for(const key of ['light','rays','eye','land','landLights[0]','tint','gloss'])u[key]=gl.getUniformLocation(id,key);
+      for(const key of ['light','rays','eye','land','hills','landLights[0]','tint','gloss','glow','cut','cover[0]','beds[0]','gale','soils[0]','soilColour','soilRelief','soilMatter'])u[key]=gl.getUniformLocation(id,key);
       const block=gl.getUniformBlockIndex(id,'Frame');
       if(block!==gl.INVALID_INDEX)gl.uniformBlockBinding(id,block,0);
+      const shades=gl.getUniformBlockIndex(id,'Shades');
+      if(shades!==gl.INVALID_INDEX)gl.uniformBlockBinding(id,shades,1);
       gl.useProgram(id);
       // Units 1 and 2 belong to the game, see play/stage.js.
-      for(const [sampler,unit] of [['albedoMap',0],['shadowMap',1],['surfaceMap',3],['landShadow',4],['groundMap',5]]){
+      for(const [sampler,unit] of [['albedoMap',0],['shadowMap',1],['surfaceMap',3],['landShadow',4],['groundMap',5],['glowMap',8],['reliefMap',6],['heightMap',9],['lampDepth',10]]){
         const at=gl.getUniformLocation(id,sampler);if(at)gl.uniform1i(at,unit);
       }
+      soilUnits(gl,u);
       this.programs[name]={id,u};
       for(const p of parts)gl.deleteShader(p);
     }
     gl.useProgram(null);
+  }
+  build(){
+    const gl=this.gl;
+    this.programs={};
+    this.link(PAIRS);
     this.white=this.solid([255,255,255,255]);
     this.map=this.solid([0,128,0,20]);
     this.land=[0,0,1,this.ground];
     this.empty=gl.createVertexArray();
+    this.buildRelief();
     this.buffers=[gl.createBuffer(),gl.createBuffer()];
     this.kinds=[];
     this.side=this.low?1024:2048;
+    this.aniso=this.gl.getExtension('EXT_texture_filter_anisotropic');
     if(gl.getParameter(gl.MAX_TEXTURE_SIZE)<this.side*2)this.side=1024;
     this.depth=gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D,this.depth);
@@ -89,6 +151,49 @@ export class RegionLayer {
     this.lights=null;this.settled='';this.camera=null;this.block=null;
     if(this.image)this.setGround(this.image);
   }
+  // One texel for each line of heights, wrapped around every 2048 m.
+  buildRelief(){
+    const gl=this.gl,n=this.rules.span;
+    this.risen=new Set();
+    if(!n)return;
+    this.link(HILLY);
+    this.heights=gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D,this.heights);
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.R16I,n,n);
+    for(const k of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,k,gl.NEAREST);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+    this.stats.bytes+=n*n*2;
+  }
+  // Is any land with a shape here? A flat world never pays for it.
+  get hilly(){return this.risen?.size>0;}
+  relief(row,data){
+    if(!this.rules.span||!data&&!this.risen.has(row))return;
+    const tile=this.rules.relief(row,data);
+    if(!tile)return;
+    if(data&&tile.some(h=>h))this.risen.add(row);else this.risen.delete(row);
+    this.sendRelief(this.rules.rows[row].rx+64&15,this.rules.rows[row].rz+64&15,tile);
+  }
+  sendRelief(x,z,tile){
+    const gl=this.gl;
+    gl.bindTexture(gl.TEXTURE_2D,this.heights);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT,2);
+    gl.texSubImage2D(gl.TEXTURE_2D,0,x*64,z*64,64,64,gl.RED_INTEGER,gl.SHORT,tile);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT,4);
+    gl.bindTexture(gl.TEXTURE_2D,null);
+  }
+  // Cells in an eighth of a ring's half, see GROUND_VERT.
+  get blocks(){return this.low?16:32;}
+  // Vertices and instances of the land.
+  get swath(){return [2*(this.blocks+1),52*this.blocks];}
+  around(){return [this.camera.eye[0],this.camera.eye[2],this.blocks,1];}
+  swell(u){
+    const gl=this.gl,b=this.blocks;
+    gl.uniform4f(u.hills,...this.around());
+    gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_2D,this.heights);gl.activeTexture(gl.TEXTURE0);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,...this.swath);
+    this.stats.draws++;this.stats.triangles+=104*b*b;
+  }
   solid(rgba){
     const gl=this.gl,id=gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D,id);
@@ -97,11 +202,11 @@ export class RegionLayer {
   }
   // One small picture of roads, water and woods covers the whole world.
   setGround(image){
-    const gl=this.gl,{minX,minZ,maxX}=this.rules.info;
-    this.image=image;
+    const gl=this.gl;
+    this.image=image;this.rules.setGround(image);
     gl.deleteTexture(this.map);
     this.map=this.picture(image,false,false);
-    this.land=[minX*128-64,minZ*128-64,(maxX-minX+1)*128,this.ground];
+    this.land=[...this.rules.pictured(image),this.ground];
   }
   picture(image,srgb,repeat){
     const gl=this.gl,id=gl.createTexture();
@@ -112,6 +217,7 @@ export class RegionLayer {
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
     for(const axis of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,axis,repeat?gl.REPEAT:gl.CLAMP_TO_EDGE);
+    if(repeat&&this.aniso&&!this.low)gl.texParameterf(gl.TEXTURE_2D,this.aniso.TEXTURE_MAX_ANISOTROPY_EXT,4);
     this.stats.bytes+=image.width*image.height*16/3|0;
     return id;
   }
@@ -125,8 +231,9 @@ export class RegionLayer {
     for(const [kind,at,cell] of commands){
       if(kind===LOAD)this.read(at);
       else if(kind===CANCEL){this.tickets.delete(at);this.source.cancel(at);}
-      else if(kind===DROP)this.tickets.delete(at),this.waiting.delete(at);
+      else if(kind===DROP)this.tickets.delete(at),this.waiting.delete(at),this.relief(at,null);
       else if(kind===PLACE){
+        this.relief(at,this.waiting.get(at));
         const code=rules.place(at,cell,this.waiting.get(at));
         if(!code)this.heard?.(at,this.waiting.get(at));
         this.waiting.delete(at);
@@ -160,6 +267,42 @@ export class RegionLayer {
       this.rules.lost(row);
     });
   }
+  look(){return {shrink:this.rules.shrink,relief:!this.low,most:this.rules.fine?2048:1024,sharp:!!this.sharp};}
+  // The real pictures of the models that came with small ones, one model after
+  // the other. Models that come from now on have theirs at once.
+  async sharpen(){
+    if(this.sharp)return 0;
+    this.sharp=true;
+    let missing=0;
+    const rows=this.source.manifest.models.flatMap((m,slot)=>m?.sharp?[{slot,bytes:m.sharp.reduce((n,p)=>n+p.bytes,0)}]:[]);
+    for(const {slot} of rows.sort((a,b)=>a.bytes-b.bytes)){
+      const k=this.kinds[slot];
+      // What is not here yet, or on its way with small pictures, has its turn below.
+      if(!k&&!this.modelTickets.has(slot)&&!this.uploads.some(u=>u.slot===slot))continue;
+      try{
+        const model=await this.source.model(slot,this.look());
+        while(!this.lost&&this.uploads.some(u=>u.slot===slot))await new Promise(done=>requestAnimationFrame(done));
+        this.swap(slot,model);
+      }catch(error){missing++;console.warn('A sharp picture of the scenery did not come. '+error.message);}
+    }
+    return missing;
+  }
+  swap(slot,{images,paints}){
+    const k=this.kinds[slot];
+    if(this.lost||!k?.ready||k.sharp){for(const image of images)image?.close();return;}
+    const before=this.stats.bytes,{maps,uniform}=k;
+    k.maps=images.map((image,which)=>{
+      const map=image&&this.picture(image,which%4===0||which%4===3,true);
+      image?.close();return map;
+    });
+    k.paints=paintsOf(paints,k.maps);k.draws=drawsOf(k);
+    this.prepareMaterial?.(k);
+    k.bytes+=this.stats.bytes-before;
+    this.retire(maps,uniform);
+    // The shadows of leaves come from the new pictures.
+    this.castRevision=undefined;this.settled='';k.sharp=true;
+  }
+  retire(maps){for(const m of maps)if(m)this.gl.deleteTexture(m);}
   fetchModel(slot){
     this.modelTickets.set(slot,new AbortController());
     this.pending.push(slot);
@@ -169,10 +312,11 @@ export class RegionLayer {
     while(this.decoding<DECODERS&&this.pending.length){
       const slot=this.pending.shift(),ticket=this.modelTickets.get(slot);
       this.decoding++;
-      this.source.model(slot,this.rules.shrink,ticket.signal).then(model=>{
+      const look=this.look();
+      this.source.model(slot,look,ticket.signal).then(model=>{
         if(this.modelTickets.get(slot)!==ticket){for(const i of model.images)i?.close();return;}
         this.modelTickets.delete(slot);
-        this.uploads.push({slot,part:0,...model});
+        this.uploads.push({slot,part:0,sharp:!!look.sharp,...model});
       },error=>{
         if(this.modelTickets.get(slot)!==ticket)return;
         this.modelTickets.delete(slot);
@@ -192,25 +336,41 @@ export class RegionLayer {
     });
     this.release(slot);
   }
-  kind(slot){return this.kinds[slot]??={parts:[],maps:[null,null],bytes:0,ready:false};}
-  // Three meshes and two pictures, one piece at a time.
+  // rows: [slot, percent] of the scene, see play/sway.blood.
+  setSways(rows){this.sways=rows;this.bend();}
+  bend(){
+    this.blows=false;
+    for(let i=0;i<this.rules.info.slots;i++){
+      const percent=swayOf(this.sways,i,this.leafy[i]);
+      this.rules.setSway(i,percent);
+      if(percent)this.blows=true;
+    }
+  }
+  kind(slot){return this.kinds[slot]??={parts:[],maps:[],paints:[],bytes:0,ready:false};}
+  // Three meshes and then the pictures, one piece at a time.
   upload(){
     const u=this.uploads[0],k=this.kind(u.slot),before=this.stats.bytes;
+    while(u.part>=LODS&&u.part<LODS+u.images.length&&!u.images[u.part-LODS])u.part++;
     if(u.part<LODS){
       const {vertices,indices}=u.meshes[u.part];
       k.parts.push(this.mesh(vertices,indices));
       this.stats.bytes+=vertices.byteLength+indices.byteLength;
-    }else{
+    }else if(u.part<LODS+u.images.length){
       const which=u.part-LODS,image=u.images[which];
-      if(image){k.maps[which]=this.picture(image,which===0,true);image.close();u.images[which]=null;}
+      k.maps[which]=this.picture(image,which%4===0||which%4===3,true);image.close();u.images[which]=null;
     }
     k.bytes+=this.stats.bytes-before;
-    if(++u.part<LODS+2)return;
-    k.factors=u.factors;
+    if(++u.part<LODS+u.images.length)return;
+    k.paints=paintsOf(u.paints,k.maps);
+    k.draws=drawsOf(k);
+    this.rules.setMatter(u.slot,u.matter);
+    this.leafy[u.slot]=!!u.leafy;this.bend();
     this.prepareMaterial?.(k);
-    k.ready=true;
+    k.ready=true;k.sharp=u.sharp;
     this.uploads.shift();
-    this.rules.modelReady(u.slot);
+    // The rules keep room for the real pictures from the start.
+    const {most,shrink}=this.look(),later=u.sharp?0:(this.source.manifest.models[u.slot]?.sharp??[]).reduce((n,p)=>n+Math.min(most*most,p.width*p.height/4**shrink)*16/3,0);
+    this.rules.modelReady(u.slot,Math.ceil((k.bytes+later)/1024));
   }
   mesh(vertices,indices){
     const gl=this.gl,array=gl.createVertexArray(),v=gl.createBuffer(),e=gl.createBuffer();
@@ -249,7 +409,7 @@ export class RegionLayer {
     this.bind();this.paint();
     gl.depthFunc(gl.LESS);gl.depthMask(true);
     gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,null);gl.useProgram(null);
-    for(const unit of [5,4,3,0]){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,null);}
+    for(const unit of [9,8,6,5,4,3,0]){gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(gl.TEXTURE_2D,null);}
   }
   eyeOf(m){return [0,1,2].map(i=>-(m[12]*m[i*4]+m[13]*m[i*4+1]+m[14]*m[i*4+2]));}
   // Share exactly one camera, shadow cache policy and culling path on both APIs.
@@ -259,6 +419,7 @@ export class RegionLayer {
     this.stats.instanceBytes=this.stats.instanceFullBytes=this.stats.instanceWrites=0;
     if(this.lost||!this.count)return;
     for(let i=0;i<3;i++)this.sun[i]=frame[36+i];
+    this.gale=[frame[35],this.wind];
     // The rules measure from the camera, the haze from what it looks at.
     const away=Math.hypot(eye[0]-frame[72],eye[2]-frame[74]);
     const c=this.camera={eye,right:[m[0],m[4],m[8]],up:[m[1],m[5],m[9]],forward:[-m[2],-m[6],-m[10]],tanX,tanY,
@@ -266,6 +427,8 @@ export class RegionLayer {
     this.drawn=true;
     this.shadows(c,target);
     if(this.lost)return;
+    // Rows 11 and 18 of a game say where its player stands and for whom things open.
+    this.rules.cover(c,[frame[76],frame[77],frame[78],frame[107]],this.tick??0);
     const shown=this.rules.cull(c);
     this.runs=shown.runs.slice();this.stats.visible=shown.count;
     this.writeInstances(0,shown.data);
@@ -362,7 +525,19 @@ export class RegionLayer {
     const gl=this.gl;
     gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,this.depth);
     gl.activeTexture(gl.TEXTURE5);gl.bindTexture(gl.TEXTURE_2D,this.map);
+    if(this.hilly){gl.activeTexture(gl.TEXTURE9);gl.bindTexture(gl.TEXTURE_2D,this.heights);}
     gl.activeTexture(gl.TEXTURE0);
+  }
+  // Programs for streams are made with the first of them.
+  dig(){if(this.beds&&!this.programs.hollow)this.link(this.rules.span?{...HOLLOW,...DALE}:HOLLOW);}
+  // The same ground with pictures of the creator, also made with the first of them.
+  own(name){
+    const own=name+'Own';
+    if(!this.programs[own]){
+      const [v,f]={...PAIRS,...HILLY,...HOLLOW,...DALE}[name];
+      this.link({[own]:[v,f+'\n#define SOILS']});
+    }
+    return own;
   }
   // At last scenery, ground and sky, with the depth test on and nothing culled.
   paint(){
@@ -371,17 +546,21 @@ export class RegionLayer {
     this.use('object',eye);
     this.batches(this.runs,0,this.programs.object.u);
     gl.bindVertexArray(this.empty);
-    this.use('ground',eye);
-    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    this.dig();
+    const name=this.hilly?this.beds?'dale':'hilly':this.beds?'hollow':'ground',floor=this.use(this.soils?this.own(name):name,eye);
+    soilRows(gl,floor,this.soils);
+    if(this.beds)gl.uniform4fv(floor['beds[0]'],this.beds);
+    if(this.hilly)this.swell(floor);else gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
     const sky=this.use('sky',eye);
     gl.uniformMatrix3fv(sky.rays,false,[...right.map(v=>v*tanX),...up.map(v=>v*tanY),...forward]);
     gl.drawArrays(gl.TRIANGLES,0,3);
   }
-  use(name,eye,light){
+  use(name,eye,light,gale=this.gale){
     const gl=this.gl,{id,u}=this.programs[name];
     gl.useProgram(id);
     if(u.eye)gl.uniform3fv(u.eye,eye);
     if(u.land)gl.uniform4fv(u.land,this.land);
+    if(u.gale)gl.uniform2f(u.gale,...gale);
     if(u.light)gl.uniformMatrix4fv(u.light,false,light);
     if(u['landLights[0]']&&this.lights)gl.uniformMatrix4fv(u['landLights[0]'],false,this.lights);
     return u;
@@ -394,33 +573,56 @@ export class RegionLayer {
     if(this.low&&this.lights&&this.castRevision===revision&&this.age++<3)return;
     const lights=this.rules.cascades(c,this.sun,this.side),s=this.count;
     const settled=s?`${s.loads},${s.drops},${s.live},${s.modelsLive}`:'';
-    if(this.lights&&this.castRevision===revision&&settled===this.settled&&lights.every((v,i)=>v===this.lights[i]))return;
+    // The wind moves the shadows of trees nearby, some steps in a second.
+    const breath=Math.floor(this.gale[0]*WIND_STEPS),blown=!this.low&&this.blows&&this.wind>0&&breath!==this.breath;
+    if(!blown&&this.lights&&this.castRevision===revision&&settled===this.settled&&lights.every((v,i)=>v===this.lights[i]))return;
+    // Only the tile that moved, and never both in one frame unless what stands
+    // there changed. The other keeps its old matrix. As region_show does.
+    const old=this.lights,moved=i=>!old||lights.subarray(i*16,i*16+16).some((v,j)=>v!==old[i*16+j]);
+    let tiles=3;
+    if(old&&this.castRevision===revision&&settled===this.settled){
+      tiles=(moved(0)?1:0)|(moved(1)?2:0);
+      if(tiles===3)tiles=this.tile===1?2:1;
+      tiles||=1;
+      for(let i=0;i<2;i++)if(!(tiles&1<<i))lights.set(old.subarray(i*16,i*16+16),i*16);
+    }
     // A partial draw can have cleared either tile. Do not let a retry
     // accept the old map or throttle the new one on the low tier.
     this.lights=null;
+    if(tiles&1)this.breath=breath;
     // Haze can still be opening when the last region arrives. Match
     // region_show and include the casters that will be visible afterwards.
-    const cast=this.rules.cull({...c,sight:Math.min(this.sight,420),detail:c.detail*.5,disc:true,coarse:1}),runs=cast.runs.slice();
+    const cast=this.rules.cull({...c,sight:Math.min(this.sight,tiles===1?NEAR_CASTERS:420),detail:c.detail*.5,disc:true,coarse:1}),runs=cast.runs.slice();
     this.writeInstances(1,cast.data);
     if(this.lost)return;
-    this.drawShadows(target,runs,lights,cast.count);
+    this.drawShadows(target,runs,lights,cast.count,tiles);
     if(this.lost)return;
     this.castRevision=revision;
-    this.lights=lights;this.settled=settled;this.age=0;
+    this.lights=lights;this.settled=settled;this.tile=tiles;this.age=0;
   }
-  drawShadows(port,runs,lights){
+  drawShadows(port,runs,lights,_,tiles=3){
     const gl=this.gl;
     const target=gl.getParameter(gl.FRAMEBUFFER_BINDING);port??=gl.getParameter(gl.VIEWPORT)??[0,0,1,1];
     gl.activeTexture(gl.TEXTURE4);gl.bindTexture(gl.TEXTURE_2D,null);gl.activeTexture(gl.TEXTURE0);
     gl.bindFramebuffer(gl.FRAMEBUFFER,this.target);
     try{
-      gl.viewport(0,0,this.side*2,this.side);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1.75,3);
       for(let i=0;i<2;i++){
+        if(!(tiles&1<<i))continue;
         gl.viewport(this.side*i,0,this.side,this.side);
-        this.use('depth',[0,0,0],lights.subarray(i*16,i*16+16));
+        gl.scissor(this.side*i,0,this.side,this.side);gl.enable(gl.SCISSOR_TEST);
+        gl.clear(gl.DEPTH_BUFFER_BIT);gl.disable(gl.SCISSOR_TEST);
+        // Trees move in the near tile alone. The far one is drawn too seldom.
+        const gale=[this.breath/WIND_STEPS,i||this.low?0:this.wind];
+        this.use('depth',[0,0,0],lights.subarray(i*16,i*16+16),gale);
         this.batches(runs,1,null);
+        this.batches(runs,1,this.use('leaves',[0,0,0],lights.subarray(i*16,i*16+16),gale));
+        if(this.hilly){
+          this.dig();
+          const u=this.use(this.beds?'sink':'rise',[0,0,0],lights.subarray(i*16,i*16+16));
+          if(this.beds)gl.uniform4fv(u['beds[0]'],this.beds);
+          gl.bindVertexArray(this.empty);this.swell(u);
+        }
       }
     }finally{
       gl.disable(gl.POLYGON_OFFSET_FILL);
@@ -438,16 +640,27 @@ export class RegionLayer {
       gl.vertexAttribPointer(3,4,gl.FLOAT,false,TRANSFORM,first*TRANSFORM);
       gl.vertexAttribPointer(4,4,gl.FLOAT,false,TRANSFORM,first*TRANSFORM+16);
       gl.vertexAttribPointer(5,2,gl.FLOAT,false,MOOD,this.instances[which].capacity*TRANSFORM+first*MOOD);
-      if(u){
-        gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,k.maps[1]??this.white);
-        gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,k.maps[0]??this.white);
-        gl.uniform4fv(u.tint,k.factors.subarray(0,4));
-        gl.uniform4f(u.gloss,k.factors[4],k.factors[5],k.factors[7],0);
-      }
       if(picking)gl.uniform1ui(u.firstRow,first);
-      gl.drawElementsInstanced(gl.TRIANGLES,part.count,gl.UNSIGNED_INT,0,count);
-      if(!picking){this.stats.draws++;this.stats.triangles+=part.count/3*count;}
+      for(const {first:at,count:n,paint} of k.draws[which][i%LODS]){
+        // Shadows take two passes, one for each program.
+        if(which&&!paint!==!u)continue;
+        if(paint)this.paintWith(paint,u);
+        gl.drawElementsInstanced(gl.TRIANGLES,n,gl.UNSIGNED_INT,at*4,count);
+        if(!picking){this.stats.draws++;this.stats.triangles+=n/3*count;}
+      }
     }
+  }
+  paintWith(m,u){
+    const gl=this.gl;
+    gl.uniform4fv(u.tint,m.tint);
+    if(u.cut){gl.uniform4f(u.cut,m.holes?1:0,this.aniso&&!this.low?.25:1,0,0);if(m.holes)gl.uniform4fv(u['cover[0]'],m.cover);}
+    if(!u.gloss){gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.maps[0]??this.white);return;}
+    if(m.maps[1]){gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,m.maps[1]);}
+    if(m.maps[3]){gl.activeTexture(gl.TEXTURE8);gl.bindTexture(gl.TEXTURE_2D,m.maps[3]);}
+    gl.activeTexture(gl.TEXTURE3);gl.bindTexture(gl.TEXTURE_2D,m.maps[2]??this.white);
+    gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,m.maps[0]??this.white);
+    if(u.gloss)gl.uniform4fv(u.gloss,m.gloss);
+    if(u.glow)gl.uniform4fv(u.glow,m.glow);
   }
 
   // True when a circle and everything it can reach has its solids.
@@ -478,7 +691,7 @@ export class RegionLayer {
     this.forget();
     this.kinds.forEach((_,slot)=>this.release(slot));
     for(const {id} of Object.values(this.programs))gl.deleteProgram(id);
-    for(const t of [this.white,this.map,this.depth])gl.deleteTexture(t);
+    for(const t of [this.white,this.map,this.depth,this.heights])if(t)gl.deleteTexture(t);
     for(const b of this.buffers)gl.deleteBuffer(b);
     if(this.block)gl.deleteBuffer(this.block);
     gl.deleteFramebuffer(this.target);gl.deleteVertexArray(this.empty);

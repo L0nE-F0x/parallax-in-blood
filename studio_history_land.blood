@@ -38,20 +38,20 @@ priv fn history_land(folder:str,expected:str) -> Result<HistoryLand,str> needs {
 }
 
 priv fn history_from_index(folder:str,raw:str,expected:str) -> Result<HistoryLand,str> {
-    let w=regions.World {}
-    let code=regions.read_index(mut w,std.bytes.of_str(raw))
+    let w=regions.new_world()
+    let code=regions.read_index(mut w[0],std.bytes.of_str(raw))
     if code!=regions.OK { return .Err(regions.reason(code)) }
-    if expected!="${std.enc.hex_32(w.hash)}\n" {
+    if expected!="${std.enc.hex_32(w[0].hash)}\n" {
         return .Err("The world index differs. Compare two snapshots of the same world.")
     }
-    if w.regions.to_u64()>COMPARE_CELLS || w.placements>COMPARE_PLACEMENTS {
+    if w[0].regions.to_u64()>COMPARE_CELLS || w[0].placements>COMPARE_PLACEMENTS {
         return .Err("Compare play supports up to 512 squares and 32768 streamed placements.")
     }
     let bytes=0u64
-    for i in 0u64..w.regions.to_u64() { bytes+=w.rows[i].bytes.to_u64() }
+    for i in 0u64..w[0].regions.to_u64() { bytes+=w[0].rows[i].bytes.to_u64() }
     if bytes>COMPARE_INPUT { return .Err("Compare play supports up to 16 MiB of square files.") }
-    let stage=HistoryLand { folder:folder.clone(),solids:squares.land_of(w),bytes,index_bytes:raw.len() }
-    stage.index.push(move w)
+    let stage=HistoryLand { folder:folder.clone(),solids:squares.land_of(w[0]),bytes,index_bytes:raw.len() }
+    stage.index=move w
     .Ok(move stage)
 }
 
@@ -93,7 +93,7 @@ priv fn history_overlay(mut terrain:Vec<HistoryLand>,at:u64,raw:str,proof:str,fo
 // IDs alongside the ordinary hash check, without a second pass over files.
 priv fn history_targets(mut stage:HistoryLand,doc:play.Doc) -> bool {
     for r in doc.rules {
-        if r[3]!=play.REMOVE_SCENERY { continue }
+        if !play.world_action(r[3]) { continue }
         if stage.index.is_empty() || r[5]<0 || r[5]>=4096 || r[4]<1 || stage.targets.len()>=2*play.MAX_RULES { return false }
         let n=stage.index[0].at[r[5].to_u64()].to_u64()
         if n==0 { return false }
@@ -114,9 +114,11 @@ priv fn history_prepare(mut stage:HistoryLand,budget:u64,available:u64) -> i32 n
         let r=stage.index[0].rows[row]
         let file="${r.rx}_${r.rz}.pxs"
         let restored=false
+        let ground:Vec<i16> = []
         for cell in stage.cells {
             if cell.rx!=r.rx || cell.rz!=r.rz { continue }
             if regions.read_region(stage.index[0],row,std.bytes.of_str(cell.raw),mut items.view_of_mut())!=regions.OK { return -2 }
+            ground=regions.read_ground(std.bytes.of_str(cell.raw))
             restored=true
             break
         }
@@ -125,6 +127,7 @@ priv fn history_prepare(mut stage:HistoryLand,budget:u64,available:u64) -> i32 n
             let path=project_file(stage.folder,file) ?? return -2
             let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,regions.SCENE_BYTES) ?? return -2
             if regions.read_region(stage.index[0],row,bytes.view_of(),mut items.view_of_mut())!=regions.OK { return -2 }
+            ground=regions.read_ground(bytes.view_of())
             if invite_stamp(stage.folder,file)!=.Some(stamp.clone()) { return -2 }
             stage.stamps.push(SquareStamp { path:file.clone(),stamp:move stamp })
         }
@@ -139,7 +142,7 @@ priv fn history_prepare(mut stage:HistoryLand,budget:u64,available:u64) -> i32 n
         // At most 64 bin references (256 bytes) per block in Land.put.
         for i in 0u64..used { stage.blocks+=regions.bodies(stage.index[0],items[i]) }
         if stage.blocks>available { return -4 }
-        stage.solids.put(row,squares.blocks_of(stage.index[0],items.view_of()[0..used]))
+        squares.settle(mut stage.solids,stage.index[0],row,items.view_of()[0..used],ground.view_of())
         stage.next+=1
         if stage.next==count { return 1 }
     }
@@ -208,11 +211,14 @@ priv fn history_prepare_all(mut stages:Vec<HistoryLand>,budget:u64) -> i32 needs
     1
 }
 
+/// The scene file of a level: of the open one as the project names it.
+priv fn scene_of(p:Project,level:u64,open:bool) -> str { if open { p.scene.clone() } else { p.levels[level].scene.clone() } }
+
 priv fn history_grounds(p:Project,binding:str) -> Result<Vec<HistoryLand>,str> needs { std.sys.Fs } {
     let stages:Vec<HistoryLand> = []
     for i in 0u64..std.num.max(1u64,p.levels.len()) {
         let selected=p.levels.len()<2 || p.at==i
-        let scene=if selected { p.scene.clone() } else { p.levels[i].scene.clone() }
+        let scene=scene_of(p,i,selected)
         let folder=world_folder(scene)
         let index=square_stamp(p.root,"$folder/index.pxr") ?? return .Err("Cannot read the world index.")
         if index.is_empty() {
@@ -220,12 +226,13 @@ priv fn history_grounds(p:Project,binding:str) -> Result<Vec<HistoryLand>,str> n
             stages.push(HistoryLand {})
             continue
         }
-        let expected=if selected { binding.clone() } else {
+        let current=""
+        if !selected {
             // All other levels use the current files on both sides.
             let data=history_index(p.root,scene) ?? return .Err("Check the index of level ${i+1}.")
-            "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}\n"
+            current="${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}\n"
         }
-        let stage=match history_land(std.path.join(p.root,folder),expected) {
+        let stage=match history_land(std.path.join(p.root,folder),if selected { binding } else { current }) {
             .Ok(found) => found
             .Err(problem) => return .Err(move problem)
         }

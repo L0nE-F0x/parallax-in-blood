@@ -167,17 +167,64 @@ priv fn way_to(b:Body,from:[f64;3],to:[f64;3],r:f64) -> f64 {
 /// jump, and the picture opens softly around those.
 priv fn stops_camera(s:State,i:u64) -> bool {
     let role=s.role[i]
-    is_solid(s,i) && role!=CRATE && role!=ENEMY && role!=ALLY && s.reach[i]>0.35
+    is_solid(s,i) && role!=CRATE && role!=ENEMY && role!=ALLY && s.reach[i]>0.35 && !slender(s,i)
 }
 
-/// How far a ball of radius r gets from one point to another, 0 to 1.
-pub fn free_way(s:State,from:[f64;3],to:[f64;3],r:f64) -> f64 {
+/// Scenery with only a box around something tall, such as a tree: the camera
+/// passes through, and the thing goes out of the picture. See Block.slender.
+pub fn slender(s:State,i:u64) -> bool {
+    s.role[i]==SCENERY && !is(s.live[i],ROUND) && larger(s.half_x[i],s.half_z[i])<0.625*s.tall[i]
+}
+
+/// Everything solid of the large world that can stop the camera between two
+/// points, as far as it is loaded.
+priv fn land_between(land:Land,from:[f64;3],to:[f64;3],far:f64) -> Vec<Body> {
+    let out:Vec<Body> = []
+    if land.is_empty() { return out }
+    for b in blocks_seen(land,smaller(from[0],to[0])-far,smaller(from[2],to[2])-far,larger(from[0],to[0])+far,larger(from[2],to[2])+far) {
+        if b.reach<=0.35 || b.slender { continue }
+        out.push(Body { x:b.x,y:b.y,z:b.z,half_x:b.half_x,half_z:b.half_z,reach:b.reach,tall:b.tall,sin:b.sin,cos:b.cos,round:b.round })
+    }
+    out
+}
+
+/// How far a ball gets before it meets the land, looking every half metre.
+priv fn over_land(land:Land,from:[f64;3],to:[f64;3],r:f64) -> f64 {
+    let far=distance(distance(to[0]-from[0],to[1]-from[1]),to[2]-from[2])
+    let parts=std.num.max(1,std.num.min(48,(far*2.0).ceil().to_i32()))
+    let was=from[1]-r-ground_seen(land,from[0],from[2])
+    for k in 1i32..parts+1 {
+        let t=k.to_f64()/parts.to_f64()
+        let gap=from[1]+(to[1]-from[1])*t-r-ground_seen(land,from[0]+(to[0]-from[0])*t,from[2]+(to[2]-from[2])*t)
+        if gap<0.0 { return larger(0.0,(k.to_f64()-(if was>0.0 { gap/(gap-was) } else { 1.0 }))/parts.to_f64()) }
+        was=gap
+    }
+    1.0
+}
+
+/// free_way without the flat ground, which hilly land replaces.
+priv fn camera_way(s:State,land:Land,from:[f64;3],to:[f64;3],r:f64,early:f64) -> f64 {
+    if !land.hills { return free_way(s,from,to,r,early) }
+    let walls:Vec<Body> = [body_of(s,i) for i in 0u64..s.count.to_u64() if stops_camera(s,i)]
+    smaller(room_past(walls,from,to,r,early,false),over_land(land,from,to,r+early*0.3))
+}
+
+/// How far a ball of radius r gets from one point to another, 0 to 1. `early`
+/// makes the ball that much wider for what it does not touch at the start, so
+/// it feels a wall before the wall is in its way.
+pub fn free_way(s:State,from:[f64;3],to:[f64;3],r:f64,early:f64) -> f64 {
+    let walls:Vec<Body> = [body_of(s,i) for i in 0u64..s.count.to_u64() if stops_camera(s,i)]
+    room_past(walls,from,to,r,early,true)
+}
+
+priv fn room_past(walls:[Body],from:[f64;3],to:[f64;3],r:f64,early:f64,flat:bool) -> f64 {
     let out=1.0f64
-    for i in 0u64..s.count.to_u64() {
-        if stops_camera(s,i) { out=smaller(out,way_to(body_of(s,i),from,to,r)) }
+    for b in walls {
+        let way=way_to(b,from,to,r+early)
+        out=smaller(out,if early>0.0 && way<=0.0 { way_to(b,from,to,r) } else { way })
     }
     // The ground is a floor at 0, also below something that floats.
-    if to[1]<r && from[1]>to[1] { out=smaller(out,larger(0.0,(from[1]-r)/(from[1]-to[1]))) }
+    if flat && to[1]<r && from[1]>to[1] { out=smaller(out,larger(0.0,(from[1]-r)/(from[1]-to[1]))) }
     out
 }
 
@@ -191,19 +238,35 @@ priv fn stand_off(settings:[i32;48],g:Gaze,wide:f64) -> [f64;3] {
 // It looks over the shoulder, so the hero does not hide the way.
 priv const SHOULDER:f64 = 0.85
 
+// How much sooner the camera starts to come closer, in metres beside its way.
+priv const EARLY:f64 = 0.45
+
 /// Which part of its distance the camera has behind a player of this height
-/// whose feet are at `feet`: 1 with nothing in the way.
-pub fn camera_room(s:State,settings:[i32;48],g:Gaze,feet:[f64;3],tall:f64,wide:f64) -> f64 {
+/// whose feet are at `feet`: 1 with nothing in the way. The first number is as
+/// far as it can stand now, the second where it should be going, which is never
+/// farther: walk past a tree and the camera is close before the trunk is there.
+pub fn camera_room(s:State,land:Land,settings:[i32;48],g:Gaze,feet:[f64;3],tall:f64,wide:f64) -> (f64,f64) {
     let off=stand_off(settings,g,wide)
     let from=[feet[0],feet[1]+SHOULDER*tall,feet[2]]
     // Not wider than the player, or it would be stuck wherever they touch a wall.
     let r=smaller(0.25,s.reach[s.player.to_u64()]*0.8)
-    let way=free_way(s,from,[from[0]+off[0],from[1]+off[1],from[2]+off[2]],r)
-    larger(way,smaller(1.0,NEAREST/distance(distance(off[0],off[1]),off[2])))
+    let to=[from[0]+off[0],from[1]+off[1],from[2]+off[2]]
+    let far=distance(distance(off[0],off[1]),off[2])
+    let least=smaller(1.0,NEAREST/far)
+    // A trunk or a rock right behind the player goes away before the camera sits
+    // in their neck, see regions/veil.blood.
+    let near=smaller(1.0,larger(NEAREST,1.3*tall)/far)
+    let around=land_between(land,from,to,r+EARLY)
+    let now=smaller(larger(camera_way(s,land,from,to,r,0.0),least),larger(room_past(around,from,to,r,0.0,!land.hills),near))
+    (now,smaller(now,smaller(larger(camera_way(s,land,from,to,r,EARLY),least),larger(room_past(around,from,to,r,EARLY,!land.hills),near))))
 }
 
-/// One tick of the room: in at once, or a wall would be in the picture, and out slowly.
-pub fn ease_room(was:f64,want:f64) -> f64 { if want<was { want } else { was+(want-was)*0.045 } }
+/// One tick of the room: in quickly, out slowly, and never behind a wall, or it
+/// would be in the picture. `room` is what camera_room says.
+pub fn ease_room(was:f64,room:(f64,f64)) -> f64 {
+    let (now,want)=room
+    smaller(now,was+(want-was)*(if want<was { 0.16 } else { 0.045 }))
+}
 
 /// The camera of a player: how far above the feet it looks, and from there its
 /// height, its distance and its yaw, as the settings name them for one that

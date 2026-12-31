@@ -1,0 +1,200 @@
+namespace play
+
+test "story lighting leaves all shipped particle inventory and scenery actions in place" {
+    let names=["particle_burst","add_a","add_b","add_c","add_d","remove_scenery","restore_scenery",
+        "light_start","light_dawn","light_day","light_dusk","light_night","light_storm","light_danger","flash"]
+    assert RULE_HIGH[3]>=48 && ACTIONS.len()>=49
+    for i in 0u64..names.len() {
+        std.r#test.assert_eq("action ${34+i}",ACTIONS[34+i],names[i])
+    }
+    let d=world_of(0)
+    when(mut d,1,0,0,34,0,0,0)
+    when(mut d,1,0,0,35,0,7,0)
+    when(mut d,1,0,0,45,0,2,0)
+    when(mut d,9,0,3,41,0,0,0)
+    let s=begin(d)
+    let initial=s.settings
+    let t=BurstTrack {}
+    burst_tick(mut t,s,true)
+    assert hold(mut s,1,0,0,0).is_empty()
+    burst_tick(mut t,s,false)
+    assert t.added==1 && s.inventory[0]==7 && s.seen[2]==1
+    assert s.reserve[3]==0 && s.reserve[4]==4 && s.reserve[5]==1 && s.reserve[6]==24
+    let _=hold(mut s,35,0,0,0)
+    assert s.reserve[3]==4 && s.reserve[4]==0 && s.reserve[5]==36 && s.reserve[6]==0
+    assert s.inventory[0]==7 && s.settings==initial
+}
+
+test "a light transition resumes at its exact share and rejects damaged history" {
+    let d=world_of(0)
+    when(mut d,1,0,0,45,0,10,0)
+    when(mut d,9,0,8,42,0,4,0)
+    when(mut d,9,0,15,41,0,0,0)
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let s=begin(d)
+    let old=begin(world_of(0))
+    assert light(s)==[0i32,0,1000]
+    let _=hold(mut s,1,50,0,0)
+    assert light(s)==[0i32,4,0]
+    let _=hold(mut s,60,50,0,0)
+    assert light(s)==[0i32,4,500]
+    let file=write_save(s,bytes)
+    let resumed=State {}
+    assert read_save(mut resumed,file,bytes) && digest(resumed)==digest(s)
+    for _ in 0..119 {
+        let _=hold(mut s,1,50,0,0)
+        let _=hold(mut resumed,1,50,0,0)
+        assert light(s)==light(resumed)
+        if s.tick==96 { assert light(s)==[4i32,1,0] }
+        if s.tick==120 { assert light(s)==[4i32,1,500] }
+        if s.tick==144 { assert light(s)==[4i32,1,1000] }
+    }
+    assert light(s)==[1i32,0,1000] && digest(s)==digest(resumed)
+    let _=hold(mut old,180,50,0,0)
+    let a=s.objects[s.player.to_u64()]
+    let b=old.objects[old.player.to_u64()]
+    assert a.x==b.x && a.z==b.z && s.score==old.score && s.health==old.health
+    let saved=digest(resumed)
+    for pair in [[3u32,7],[3,3],[4,99],[5,181],[5,0],[6,11],[6,12],[7,1],[15,1]] {
+        let bad=s.clone()
+        bad.reserve[pair[0].to_u64()]=pair[1]
+        assert !load(mut resumed,dump(bad),bytes) && digest(resumed)==saved
+    }
+    assert enter(mut resumed,bytes,1,carry(s))
+    assert light(resumed)==[0i32,0,1000]
+}
+
+test "light rules validate whole scene targets and nonnegative durations" {
+    for action in LIGHT_START..=FLASH {
+        let d=sound_world(0)
+        when(mut d,1,0,0,action,0,0,0)
+        when(mut d,9,0,10,9,0,0,0)
+        let errors=std.text.join([it.code.clone() for it in check(d)]," ")
+        std.r#test.assert_eq("action $action got $errors",errors, "")
+        d.rules[0][4]=1
+        assert check(d)[0].code=="rule_target"
+        d.rules[0][4]=0
+        d.rules[0][5]= -1
+        assert check(d)[0].code=="range"
+        d.rules[0][5]=9999
+        assert check(d).is_empty()==(action!=FLASH)
+    }
+}
+
+test "danger is red on any ground, unlike the night it can follow" {
+    let off=[0i32;7]
+    for ground in [0x33506bi32,0x4c7a3d,0x8a8f98] {
+        let d=world_of(0)
+        d.settings[32]=ground
+        when(mut d,1,0,0,LIGHT_DANGER,0,0,0)
+        when(mut d,9,0,5,45,0,0,0)
+        let s=begin(d)
+        let track=LightTrack {}
+        assert light_tick(mut track,s,true)==0
+        let _=hold(mut s,1,0,0,0)
+        assert light_tick(mut track,s,false)==0
+        let red=story_frame(track,d.settings,0,6,0,off,false)
+        // Sun and sky as they fall on the ground. A blue floor may not turn the picture blue.
+        for at in [8u64,12] { assert red[at]*red[32]>1.05*red[at+2]*red[34] && red[at]>2.0*red[at+2] }
+        assert red[60]==1.0 && red[15]==1.0
+        let _=hold(mut s,60,0,0,0)
+        assert light_tick(mut track,s,false)==0
+        let night=story_frame(track,d.settings,0,6,0,off,false)
+        assert night[10]>night[8] && night[60]==1.0
+        for at in 4u64..7 { assert red[at]==night[at] }
+    }
+}
+
+test "interrupted looks ease from the preceding picture and weather keeps advancing" {
+    let d=world_of(0)
+    when(mut d,1,0,0,45,0,10,0)
+    when(mut d,9,0,5,42,0,4,0)
+    let s=begin(d)
+    let track=LightTrack {}
+    assert light_tick(mut track,s,true)==0
+    let off=[0i32;7]
+    let before=story_frame(track,d.settings,1,7,3,off,false)
+    let usual=looks(d.settings,1,7,3)
+    for k in 0u64..60 { assert before[k]==usual[k] }
+    let _=hold(mut s,59,0,0,0)
+    assert light_tick(mut track,s,false)==0
+    let partial=story_frame(track,d.settings,1,7,3,off,false)
+    assert partial[60]>0.48 && partial[60]<0.49 && partial[15]>0.48
+    let _=hold(mut s,1,0,0,0)
+    assert light_tick(mut track,s,false)==0
+    assert story_frame(track,d.settings,1,7,3,off,false)==partial
+    let _=hold(mut s,48,0,0,0)
+    assert light_tick(mut track,s,false)==0
+    let end=story_frame(track,d.settings,1,7,3,off,false)
+    let dawn=d.settings
+    dawn[40]=1
+    dawn[35]=0x4a5a8f
+    dawn[36]=0xf4b183
+    dawn[37]=30
+    let expected=looks(dawn,1,7,3)
+    for k in 0u64..60 { assert end[k]==expected[k] }
+    assert end[60]==0.0 && end[63]==0.0
+    let rain=[0i32,60,2,90,49,13,6]
+    let storm=story_frame(track,d.settings,1,7,3,rain,false)
+    assert storm[15]==expected[15] && storm[19]==expected[19]
+    assert storm[60]==0.0 && storm[61]==90.0 && storm[62]==1000.0 && storm[63]==3.0
+}
+
+test "lightning respects the one second limit and soft setting without spending an event" {
+    let d=world_of(0)
+    when(mut d,1,0,0,FLASH,0,0,0)
+    for n in [1i32,5,10,11] { when(mut d,9,0,n,FLASH,0,0,0) }
+    let s=begin(d)
+    let track=LightTrack {}
+    let off=[0i32;7]
+    assert light_tick(mut track,s,true)==0
+    let unlit=story_frame(track,d.settings,0,6,0,off,false)
+    for tick in 1u32..=160 {
+        assert hold(mut s,1,0,0,0).is_empty()
+        let sound=light_tick(mut track,s,false)
+        assert sound==(if tick==25 || tick==156 { THUNDER } else { 0u32 })
+        assert light_tick(mut track,s,false)==0
+        let calm=flash_amount(track,true)
+        let full=flash_amount(track,false)
+        assert calm>=0.0 && calm<=0.181 && full>=0.0 && full<=1.0
+        if tick==1 || tick==132 {
+            assert full==1.0 && calm==0.0
+            assert story_frame(track,d.settings,0,6,0,off,true)==unlit
+            let hard=story_frame(track,d.settings,0,6,0,off,false)
+            assert hard[11]==2.0*unlit[11]
+        }
+        if tick==31 { assert calm>0.17 && full==0.0 }
+        if tick>=61 && tick<132 { assert calm==0.0 && full==0.0 }
+    }
+    assert light_tick(mut track,s,true)==0 && flash_amount(track,true)==0.0
+    let _=hold(mut s,1,0,0,0)
+    assert light_tick(mut track,s,false)==0 && flash_amount(track,false)==0.0
+}
+
+test "resuming a storm keeps its flash cooldown without replaying thunder" {
+    let d=world_of(0)
+    when(mut d,1,0,0,FLASH,0,0,0)
+    when(mut d,9,0,3,FLASH,0,0,0)
+    when(mut d,9,0,11,FLASH,0,0,0)
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let s=begin(d)
+    let _=hold(mut s,24,0,0,0)
+    let saved=write_save(s,bytes)
+    let after=State {}
+    assert read_save(mut after,saved,bytes) && after.reserve[7]==1
+    let track=light_track()
+    assert light_tick(mut track,after,true)==0
+    while s.tick<156 {
+        let _=hold(mut s,1,0,0,0)
+        let _=hold(mut after,1,0,0,0)
+        let cue=light_tick(mut track,after,false)
+        assert cue==(if s.tick==156 { THUNDER } else { 0u32 })
+        if s.tick<132 { assert flash_amount(track,false)==0.0 && after.reserve[7]==1 }
+        if s.tick==132 { assert flash_amount(track,false)==1.0 && after.reserve[7]==132 }
+    }
+    assert digest(after)==digest(s)
+    for bad in [0u32,157] {
+        s.reserve[7]=bad
+        assert !read_save(mut after,write_save(s,bytes),bytes)
+    }
+}

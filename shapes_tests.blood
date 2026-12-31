@@ -1,0 +1,124 @@
+namespace parallax
+
+// A square sheet on the ground with a hole of the same shape in the middle:
+// the outline of a path around a garden, whose box covers all of it.
+priv fn frame_shape() -> Shape {
+    let v:Vec<f32> = []
+    for r in [1.0f32,0.8f32] { for (x,z) in [(-1.0f32,-1.0f32),(1.0,-1.0),(1.0,1.0),(-1.0,1.0)] {
+        for n in [x*r,0.0f32,z*r,0.0,1.0,0.0,x*0.5+0.5,z*0.5+0.5] { v.push(n) }
+    } }
+    let i:Vec<u32> = []
+    for k in 0u32..4 { let n=(k+1)%4; for c in [k,n,k+4,n,n+4,k+4] { i.push(c) } }
+    mesh_shape(v.view_of(),i.view_of())
+}
+
+/// An upright card, 1 wide and 1 high, that faces z.
+priv fn card_shape() -> Shape {
+    mesh_shape([-0.5f32,0.0,0.0,0.0,0.0,1.0,0.0,1.0, 0.5,0.0,0.0,0.0,0.0,1.0,1.0,1.0,
+                0.5,1.0,0.0,0.0,0.0,1.0,1.0,0.0, -0.5,1.0,0.0,0.0,0.0,1.0,0.0,0.0],[0u32,1,2,0,2,3])
+}
+
+test "a ray hits triangles, turned and scaled, from both sides, and never the box" {
+    let s=frame_shape()
+    let down=[0.0f64,-1.0,0.0]
+    assert shape_hit(s,turned_stand(0.0,1.0,0.0,0.0,10.0),[0.0,9.0,0.0],down,100.0) is .None
+    let .Some(t)=shape_hit(s,turned_stand(0.0,1.0,0.0,0.0,10.0),[9.0,9.0,0.0],down,100.0) else { assert false; return }
+    assert (t-8.0).abs()<1e-6
+    assert shape_hit(s,turned_stand(0.0,1.0,0.0,0.0,10.0),[9.0,9.0,0.0],down,7.0) is .None
+    assert shape_hit(s,turned_stand(0.0,1.0,0.0,0.0,10.0),[9.0,-3.0,0.0],[0.0,1.0,0.0],100.0) is .Some(_)
+    // Turned by 45 degrees the corner lies on the axis, 14 m out.
+    assert shape_hit(s,turned_stand(0.0,1.0,0.0,45.0,10.0),[13.5,9.0,0.0],down,100.0) is .Some(_)
+    assert shape_hit(s,turned_stand(0.0,1.0,0.0,45.0,10.0),[9.0,9.0,9.0],down,100.0) is .None
+    // The same stand as the picture: one unit along the x of the model.
+    let m=engine.trs_y(3.0f32,0.0f32,4.0f32,30.0*std.f64.PI/180.0,2.0f32)
+    let w=turned_stand(3.0,0.0,4.0,30.0,2.0)
+    for a in 0u64..3 { for k in 0u64..3 { assert (m[a*4+k].to_f64()-w.axes[a][k]*2.0).abs()<1e-6 } }
+    // And that of a thing in a square, whose quaternion says the same.
+    let (sin,cos)=(15.0*std.f64.PI/180.0).sin_cos()
+    let q=item_stand(regions.Item { x:300,z:400,height:200,spin:[0.0f32,sin.to_f32(),0.0,cos.to_f32()] },0.0)
+    for a in 0u64..3 { for k in 0u64..3 { assert (q.axes[a][k]-w.axes[a][k]).abs()<1e-6 } }
+}
+
+test "a click goes through the holes of a picture" {
+    let s=card_shape()
+    // The upper half of the picture is empty, one pixel of it is not.
+    let pixels=[if (i/4)<8 && i/4!=2 && i%4==3 { 20u8 } else { 255u8 } for i in 0u64..64]
+    s.cuts.push(Cut { first:0,past:6,width:4,height:4,holes:holes_of(pixels.view_of(),4,4,1.0f32) })
+    let at=turned_stand(0.0,0.0,0.0,0.0,2.0)
+    let ahead=[0.0f64,0.0,-1.0]
+    assert shape_hit(s,at,[0.5,0.5,5.0],ahead,100.0) is .Some(_)
+    assert shape_hit(s,at,[-0.5,1.5,5.0],ahead,100.0) is .None
+    assert shape_hit(s,at,[0.2,1.9,5.0],ahead,100.0) is .Some(_)
+    s.cuts[0].first=6
+    assert shape_hit(s,at,[-0.5,1.5,5.0],ahead,100.0) is .Some(_)
+    // Without a single hole there is nothing to keep.
+    assert holes_of(Vec.filled(64,255u8).view_of(),4,4,1.0f32).is_empty()
+    assert !may_have_holes([255u8,216u8]) && model_name("models/fir_far2_86ff73713591d64c.glb")=="Fir far2" && model_name("models/wall.glb")=="Wall"
+}
+
+test "a click near a path that spans the level selects nothing, and one on it selects it" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    j.editor.scene.count=1
+    j.editor.scene.items[0].x=0
+    j.editor.scene.items[0].z=0
+    j.editor.scene.items[0].yaw=0
+    j.editor.scene.items[0].height=40
+    let slot=j.editor.scene.items[0].slot.to_u64()
+    // The flat sheet lies one hair above the ground, as authors place it.
+    let sheet=frame_shape()
+    for i in 0u64..8 { sheet.corners[i*CORNER+1]=0.001f32 }
+    keep_shape(mut j.editor,slot,sheet)
+    j.editor.shapes[slot].high[1]=0.001f32
+    attach_props(mut j)
+    j.pilot.x=0.0
+    j.pilot.y=30.0
+    j.pilot.z=0.0
+    j.pilot.yaw=0.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    assert picked_node(j,0.0,0.0)== -1 && !project_pick(mut j,0.0,0.0)
+    j.pilot.x=36.0
+    assert picked_node(j,0.0,0.0)==0
+    // A few pixels beside it still count, more do not.
+    j.pilot.x=31.9
+    assert picked_node(j,0.0,0.0)==0
+    j.pilot.x=31.0
+    assert picked_node(j,0.0,0.0)== -1
+}
+
+test "a thing of the large world in front keeps what lies behind it from being selected" {
+    let w=regions.World {}
+    w.regions=1
+    w.rows[0].count=2
+    let s=regions.Stream {}
+    s.state[0]=regions.LIVE
+    s.cell[0]=2
+    let items=Vec.filled(2*regions.CELL_ITEMS,regions.Item {})
+    items[regions.CELL_ITEMS]=regions.Item { x:0,z:-500,height:200,id:7,slot:1 }
+    items[regions.CELL_ITEMS+1]=regions.Item { x:0,z:-900,height:200,id:8,slot:1 }
+    let shapes:Vec<Shape> = [Shape {},card_shape()]
+    let eye=[0.0f64,2.0,0.0]
+    let ahead=[0.0f64,0.0,-1.0]
+    let .Some(hit)=region_pick(w,s,items,shapes,1.0,eye,ahead,100.0) else { assert false; return }
+    assert hit.1.id==7 && (hit.0-5.0).abs()<1e-6
+    assert region_pick(w,s,items,shapes,1.0,eye,ahead,4.0) is .None
+    assert world_count(w)==2 && far_models(w,s,items)==[1i32]
+    items[regions.CELL_ITEMS].flags=regions.HIDDEN
+    let .Some(next)=region_pick(w,s,items,shapes,1.0,eye,ahead,100.0) else { assert false; return }
+    assert next.1.id==8
+    s.state[0]=regions.LOADING
+    assert region_pick(w,s,items,shapes,1.0,eye,ahead,100.0) is .None
+    // Then nothing is selected, and Remove has nothing to take.
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    assert project_select(mut j,0) && node_count(j.editor.scene)==1
+    project_pick_none(mut j)
+    let n=j.editor.scene.count
+    assert node_count(j.editor.scene)==0
+    let _=command(mut j,'x')
+    assert j.editor.scene.count==n && far_words(p,Under { far:true,id:7,slot:0 }).contains("#7 belongs to the large world")
+}

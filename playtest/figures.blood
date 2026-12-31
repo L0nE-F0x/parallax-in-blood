@@ -1,0 +1,54 @@
+namespace playtest
+
+// What characters with legs look like in a run, without a picture. A page
+// gives the same digests for the same payload, plan and models.
+priv fn read_figures(paths:[str],mut st:figures.Stage) -> Option<Vec<str>> needs { std.sys.Fs,std.sys.Stdio } {
+    let legs:Vec<str> = []
+    for i in 0u64..paths.len() {
+        let bytes=std.sys.Fs.read_regular_bounded(paths[i],MODEL_LIMIT) ?? { std.sys.Stdio.eprintln("Cannot read the model for slot $i."); return .None }
+        let .Some(m)=assets.decode(bytes.view_of()) else { std.sys.Stdio.eprintln("Slot $i is not a supported GLB."); return .None }
+        let k=m.skin.skeleton
+        let (bones,weights)=assets.influences(m.skin)
+        let (takes,strides)=assets.motion_table(m.skin)
+        let found=st.model(i,figures.read_model(figures.Bones { names:k.names.clone(),parents:k.parents.clone(),inverse:k.inverse.clone() },m.skin.bind.view_of(),
+            bones.view_of(),weights.view_of(),m.skin.frames.view_of(),takes.view_of(),strides.view_of(),assets.unclipped(m.skin)))
+        legs.push("$found")
+    }
+    .Some(move legs)
+}
+
+/// All figures of a tick at the place that the rules give, half way and at its end.
+priv fn figure_digest(mut st:figures.Stage,s:play.State,mut room:Vec<f32>) -> str {
+    let all=std.bytes.Bytes.new()
+    for i in 0u64..s.count.to_u64() {
+        let o=s.objects[i]
+        for part in [0.5f64,1.0] {
+            let n=st.pose(o.id,o.x,o.y,o.z,o.yaw,s.tall[i],part,mut room.view_of_mut()).to_u64()
+            for k in 0u64..n*12 { all.push_u32_le(room[k].to_bits()) }
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(all.view_of()))[0..16].clone()
+}
+
+priv fn figures_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len()<4 || args.len()>27 { return usage() }
+    let payload=read_payload(args[1]) ?? return .None
+    if play.level_spans(payload).len()>1 { return problem("Use one level.") }
+    let text=std.sys.Fs.read_regular_bounded(args[2],PLAN_LIMIT) ?? return problem("Cannot read the plan (limit 8 MiB).")
+    let plan=match read_plan(text) { .Fine { plan } => plan, .Wrong { why } => { return problem(why) } }
+    let st=figures.open(payload)
+    let legs=read_figures(args[3..args.len()],mut st) ?? return .None
+    let run=Run { s:begin(payload,1) ?? return .None }
+    let land=land_for(payload,worlds,1) ?? return .None
+    let room=Vec.filled(figures.MOST_JOINTS*12,0.0f32)
+    let rows:Vec<str> = []
+    st.tick(run.s,land,play.extras(run.s).view_of(),true)
+    rows.push(quote(figure_digest(mut st,run.s,mut room)))
+    for h in plan.steps { for _ in 0u32..h.ticks {
+        if ended(run) { break }
+        if !advance_in(mut run,mut land,h.x,h.z,h.keys) { return problem(refusal(run)) }
+        st.tick(run.s,land,play.extras(run.s).view_of(),false)
+        rows.push(quote(figure_digest(mut st,run.s,mut room)))
+    } }
+    .Some("{\"legs\":[${std.text.join(legs,",")}],\"ticks\":${run.s.tick},\"trace\":[${std.text.join(rows,",")}]}\n")
+}

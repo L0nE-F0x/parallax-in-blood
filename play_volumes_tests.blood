@@ -1,0 +1,29 @@
+namespace parallax
+
+test "volumes change with keys and slides, only for parts that a game has" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        h.menu=MENU_PAUSED
+        assert host_choices(h)==4
+        h.parts=1|2|8
+        assert host_choices(h)==7 && volume_word(h)==0xbaaaa
+        for _ in 0i32..3 { assert host_key(mut h,KEY_DOWN) is .Nothing }
+        assert h.choice==3 && host_key(mut h,KEY_LEFT) is .Nothing && h.volumes==[9,10,10,10] && h.volumes_new
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && host_key(mut h,KEY_RIGHT) is .Nothing && host_key(mut h,KEY_RIGHT) is .Nothing && h.volumes[0]==10
+        // The third row is ambience, since this game has no voices.
+        assert host_key(mut h,KEY_SLIDE+2*11+4) is .Nothing && h.choice==5 && h.volumes==[10,10,10,4]
+        assert host_key(mut h,KEY_SLIDE+3*11) is .Nothing && h.volumes==[10,10,10,4]
+        assert host_key(mut h,KEY_CHOOSE+4) is .Nothing && h.choice==4
+        let f=volume_faders(h)
+        assert f.music==1.0 && (f.ambience-0.16).abs()<0.0001
+        // On the buttons left and right move the choice as before.
+        h.choice=0
+        assert host_key(mut h,KEY_RIGHT) is .Nothing && h.choice==1 && host_key(mut h,KEY_LEFT) is .Nothing && h.choice==0
+        assert host_key(mut h,KEY_ACCEPT) is .Resume
+    }
+}
+
+test "the file of volumes is four numbers from 0 to 10" {
+    assert (read_volumes("0 5 10 7\n") ?? [1,1,1,1])==[0,5,10,7]
+    for bad in ["","1 2 3","1 2 3 4 5","1 2 3 11","1 2 3 -1","a b c d"] { assert read_volumes(bad) is .None }
+}

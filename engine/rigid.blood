@@ -1,0 +1,731 @@
+namespace engine
+
+// Loose bodies by the dozen, for games. The contact patches, rows, friction
+// disk and integration are those of bodies_contact.blood and bodies_step.blood.
+// What differs is the schedule. A box world of sixteen repeats its passes until
+// nothing changes and may refuse a step. Here a tick has a fixed cost: contacts
+// are found once, eight short steps follow, and the impulses of the last tick are
+// where the next one begins. So a pile is stiff after few passes, each pile
+// falls asleep by itself, and nothing can fail.
+pub const RIGID_BODIES:u64 = 128
+pub const RIGID_JOINTS:u64 = 64
+/// Ticks of rest after which a pile sleeps.
+pub const RIGID_QUIET:u32 = 60
+priv const RIGID_POINTS:u64 = 768
+priv const RIGID_STEPS:i32 = 8
+priv const RIGID_H:f64 = 1.0/960.0
+// The part of an overlap that is taken back in a second. More makes piles tremble.
+priv const RIGID_MEND:f64 = 12.0
+// A high pile would sway for ever on what the few passes leave over. So a box
+// that touches another loose body loses up to this part of its speed in a tick
+// while it is slower than 1 m/s. Tied bodies lose half below 0.4 m/s, and a
+// ball that rolls alone comes to rest below 0.15 m/s. What slides or swings
+// alone loses nothing.
+priv const RIGID_CALM:f64 = 0.08
+// Blocks at rest lean by a millimetre. An edge that is hardly better than a face
+// must not take its place: it touches at one point, and the block tips over it.
+priv const RIGID_EDGE:f64 = 0.002
+// A contact whose sides part faster than this, in m/s, carries nothing any more.
+priv const RIGID_PART:f64 = 0.25
+// Impulses are remembered in this part of 1 N·s.
+priv const RIGID_UNIT:f64 = 16384.0
+
+pub const RIGID_BOX:u32 = 0
+pub const RIGID_BALL:u32 = 1   // size is its diameter, three times
+pub const RIGID_POST:u32 = 2   // an upright cylinder that no body can move
+
+pub const JOINT_HINGE:u32 = 0
+pub const JOINT_PIN:u32 = 1
+pub const JOINT_ROPE:u32 = 2
+pub const JOINT_SPRING:u32 = 3
+
+/// `body.id` names a thing in the memory of contacts: 1 to 128 for what can
+/// move, up to 16777215 for others. With 0 kg it pushes at its own velocity.
+@derive(Copy)
+pub struct Rigid {
+    pub body:BoxBody = BoxBody {}
+    pub kind:u32 = 0
+    pub quiet:u32 = 0       // RIGID_QUIET when it sleeps
+    pub most:f64 = 1e300    // N that this thing can push another with
+    pub force:[f64;3] = [0.0;3]     // N in this tick, for one who stands on it
+    pub twist:[f64;3] = [0.0;3]     // N·m
+    pub struck:f64 = 0.0    // out: m/s of the hardest new blow in this tick
+    pub by:u64 = 0          // out: index + 1 of what it met there
+}
+
+/// Two bodies, or a body and something fixed. `b` may be the index
+/// `RigidWorld.things.len()`, which is the world. Points and axes are in the
+/// frames of a and b. Angles are those of a as seen from b.
+@derive(Copy)
+pub struct RigidJoint {
+    pub kind:u32 = 0
+    pub a:u64 = 0
+    pub b:u64 = 0
+    pub at:[f64;3] = [0.0;3]
+    pub to:[f64;3] = [0.0;3]
+    pub axis:[f64;3] = [0.0;3]
+    pub axis_b:[f64;3] = [0.0;3]
+    pub side:[f64;3] = [0.0;3]      // across the axis, at angle 0
+    pub side_b:[f64;3] = [0.0;3]
+    pub limited:bool = false
+    pub low:f64 = 0.0               // rad
+    pub high:f64 = 0.0
+    pub turn:f64 = 0.0              // rad/s that a motor wants
+    pub force:f64 = 0.0             // N·m that it has
+    pub length:f64 = 0.0
+    pub stiff:f64 = 0.0             // N/m
+    pub damp:f64 = 0.0              // N·s/m
+    pub push:[f64;7] = [0.0;7]      // impulses: three along, two across, motor, stop
+    pub strong:f64 = 0.0            // N that it holds. 0: any
+    pub load:f64 = 0.0              // out: N, the mean of the tick
+    pub torn:bool = false           // out: more than it holds
+}
+
+/// The impulses of the last tick, for contacts and in the order they were found.
+@repr(C)
+pub struct RigidMemory {
+    pub keys:[u32;768] = [0;768]
+    pub spots:[u32;768] = [0;768]   // where on the first body, in 1/127 of its half size
+    pub push:[i32;2304] = [0;2304]
+}
+
+/// Everything that takes part in one tick. Things that can move come first, in
+/// ascending order of their IDs.
+pub struct RigidWorld {
+    pub things:Vec<Rigid> = []
+    pub movers:u64 = 0
+    pub joints:Vec<RigidJoint> = []
+    pub gravity:f64 = 9.8
+    pub ground:bool = true
+    pub under:Vec<[f64;4]> = []      // for each mover its own plane instead: normal and distance
+    pub walls:Option<[f64;4]> = .None   // least and most x, least and most z
+    pub contacts:u64 = 0                // out
+}
+
+priv struct RigidPoint {
+    p:BodyPoint
+    key:u32
+    spot:u32
+    gap:f64
+    hit:f64      // speed at which they met
+    felt:bool    // it held something in this tick, even if they have parted since
+    bounce:f64
+}
+
+// The box around a thing, and how much further it may matter in this tick.
+@derive(Copy)
+priv struct RigidRoom { low:[f64;3], high:[f64;3], fat:f64 }
+
+priv fn rigid_frame(t:Rigid) -> BodyFrame {
+    let f=body_frame(t.body)
+    if t.kind==RIGID_BALL && f.inv_mass>0.0 {
+        let r=f.half[0]
+        f.inverse=[2.5*f.inv_mass/(r*r);3]
+    }
+    f
+}
+
+priv fn rigid_room(t:Rigid,f:BodyFrame) -> RigidRoom {
+    let c=t.body.center
+    let low=c
+    let high=c
+    for i in 0u64..3 {
+        let r=if t.kind==RIGID_BALL { f.half[0] } else {
+            (f.axes[0][i]*f.half[0]).abs()+(f.axes[1][i]*f.half[1]).abs()+(f.axes[2][i]*f.half[2]).abs()
+        }
+        low[i]=c[i]-r
+        high[i]=c[i]+r
+    }
+    let v=t.body.velocity
+    let turn=bd(t.body.spin,t.body.spin).sqrt()*bd(f.half,f.half).sqrt()
+    RigidRoom { low,high,fat:(bd(v,v).sqrt()+turn)/120.0+0.01 }
+}
+
+@inline
+priv fn rooms_meet(a:RigidRoom,b:RigidRoom,more:f64) -> bool {
+    let m=a.fat+b.fat+more
+    a.low[0]<b.high[0]+m && b.low[0]<a.high[0]+m && a.low[1]<b.high[1]+m && b.low[1]<a.high[1]+m &&
+        a.low[2]<b.high[2]+m && b.low[2]<a.high[2]+m
+}
+
+// Bodies that can touch belong together: they wake and sleep as one.
+priv fn root_of(mut group:[u64;128],i:u64) -> u64 {
+    let k=i
+    while group[k]!=k { group[k]=group[group[k]]; k=group[k] }
+    k
+}
+
+priv fn join_groups(mut group:[u64;128],a:u64,b:u64) {
+    let p=root_of(mut group,a)
+    let q=root_of(mut group,b)
+    if p<q { group[q]=p } else { group[p]=q }
+}
+
+/// A blow hands its speed on within the tick, but contacts are looked for only
+/// once. So whatever a fast thing can reach looks as far ahead as the blow may
+/// send it, and so on along a row. Else a light body that a heavy one strikes
+/// is behind the next wall before anything sees it. Bounce comes after the last
+/// step, so nothing gets faster than what struck it. A blow on a corner also
+/// turns a body: there it weighs a quarter.
+priv fn spread_blows(w:RigidWorld,mut rooms:Vec<RigidRoom>) {
+    for _ in 0i32..8 {
+        let more=false
+        for i in 0u64..rooms.len() {
+            if rooms[i].fat<0.03 { continue }
+            for j in 0u64..w.movers {
+                let far=blow_reach(w,rooms[i].fat,i,j)
+                if far<rooms[j].fat+0.001 || !rooms_meet(rooms[i],rooms[j],0.0) { continue }
+                rooms[j].fat=far
+                more=true
+            }
+            // Each joint once and not for every pair: a scene has up to 64.
+            for k in w.joints {
+                if k.a!=i && k.b!=i { continue }
+                let j=if k.a==i { k.b } else { k.a }
+                if j>=w.movers { continue }
+                let far=blow_reach(w,rooms[i].fat,i,j)
+                if far<rooms[j].fat+0.001 { continue }
+                rooms[j].fat=far
+                more=true
+            }
+        }
+        if !more { break }
+    }
+}
+
+/// How far ahead j looks when i, which looks `fat` ahead, strikes it.
+priv fn blow_reach(w:RigidWorld,fat:f64,i:u64,j:u64) -> f64 {
+    let kg=w.things[i].body.kg*4.0
+    0.01+(fat-0.01)*(if kg>0.0 { kg/(kg+w.things[j].body.kg) } else { 1.0 })
+}
+
+/// Where a point of the world is in a tick's time, seen from something that
+/// moves and turns about Y by a plan, as if that had stayed where it was.
+priv fn seen_from(b:BoxBody,p:[f64;3]) -> [f64;3] {
+    let d=sub3(sub3(p,b.center),scale3(b.velocity,1.0/120.0))
+    if b.spin[1]==0.0 { return plus3(b.center,d,1.0) }
+    let (sin,cos)=(b.spin[1]/120.0).sin_cos()
+    plus3(b.center,[cos*d[0]-sin*d[2],d[1],sin*d[0]+cos*d[2]],1.0)
+}
+
+/// And back.
+priv fn unseen_from(b:BoxBody,p:[f64;3]) -> [f64;3] {
+    let d=sub3(p,b.center)
+    let (sin,cos)=(b.spin[1]/120.0).sin_cos()
+    plus3(plus3(b.center,[cos*d[0]+sin*d[2],d[1],cos*d[2]-sin*d[0]],1.0),b.velocity,1.0/120.0)
+}
+
+/// On something that turns, where a point has to be meanwhile for its speed to
+/// lead to where the turn takes it. Its speed now leads outward along a line,
+/// so whatever rides would creep to the edge.
+priv fn halfway(b:BoxBody,s:[f64;3]) -> [f64;3] {
+    let half=b.spin[1]/240.0
+    if b.kg>0.0 || half==0.0 { return s }
+    let (sin,cos)=half.sin_cos()
+    let k=sin/half
+    [k*(cos*s[0]+sin*s[2]),s[1],k*(cos*s[2]-sin*s[0])]
+}
+
+/// The last word on walls: the middle of a body never gets into something
+/// fixed, however it is squeezed or whirled. Past the middle of a thin wall
+/// its contacts would push it out on the other side. A wall that moves counts
+/// with its way, one that pushes with limited strength does not.
+priv fn keep_out(w:RigidWorld,frames:Vec<BodyFrame>,rooms:Vec<RigidRoom>,from:[f64;3],mut b:BoxBody) {
+    for j in w.movers..w.things.len() {
+        let room=rooms[j]
+        let wall=w.things[j].body
+        let goes=moves(wall) && w.things[j].most>=1e300
+        let to=if goes { seen_from(wall,b.center) } else { b.center }
+        let clear=for k in 0u64..3 {
+            if (from[k]<room.low[k] && to[k]<room.low[k]) || (from[k]>room.high[k] && to[k]>room.high[k]) { break true }
+        } else { false }
+        if clear { continue }
+        let f=frames[j]
+        let post=w.things[j].kind==RIGID_POST
+        let d=sub3(from,wall.center)
+        let way=sub3(to,from)
+        // Where the way enters, as a part of it, and through which side.
+        let (enter,leave,face)=(-1.0f64,1.0f64,0.0f64)
+        let n=[0.0f64;3]
+        for k in 0u64..3 {
+            if post && k!=1 { continue }
+            let (at,by)=(bd(d,f.axes[k]),bd(way,f.axes[k]))
+            if by.abs()<1e-12 { if at.abs()>=f.half[k] { enter=2.0 }; continue }
+            let side=if by>0.0 { -1.0f64 } else { 1.0f64 }
+            let near=(side*f.half[k]-at)/by
+            if near>enter { enter=near; face=f.half[k]; n=scale3(f.axes[k],side) }
+            leave=std.num.min(leave,(-side*f.half[k]-at)/by)
+        }
+        if post {
+            let (a,m,c)=(way[0]*way[0]+way[2]*way[2],d[0]*way[0]+d[2]*way[2],d[0]*d[0]+d[2]*d[2]-f.half[0]*f.half[0])
+            let root=m*m-a*c
+            if a<1e-24 { if c>=0.0 { enter=2.0 } } else if root<=0.0 { enter=2.0 } else {
+                let near=(-m-root.sqrt())/a
+                if near>enter { enter=near; face=f.half[0]; n=scale3([d[0]+way[0]*near,0.0,d[2]+way[2]*near],1.0/f.half[0]) }
+                leave=std.num.min(leave,(-m+root.sqrt())/a)
+            }
+        }
+        // Less than 0: it was inside from the start, and may leave as it can.
+        if enter<0.0 || enter>=leave { continue }
+        to=plus3(to,n,face+0.0001-bd(sub3(to,wall.center),n))
+        b.center=if goes { unseen_from(wall,to) } else { to }
+        let away=if goes { bd(plus3(wall.velocity,bx(wall.spin,sub3(b.center,wall.center)),1.0),n) } else { 0.0 }
+        b.velocity=plus3(b.velocity,n,std.num.max(0.0,away-bd(b.velocity,n)))
+    }
+}
+
+priv fn moves(b:BoxBody) -> bool { bd(b.velocity,b.velocity)>0.0 || bd(b.spin,b.spin)>0.0 }
+
+/// Wake what an awake or moving neighbour can reach, and what that wakes.
+priv fn rouse_bodies(mut w:RigidWorld,rooms:Vec<RigidRoom>) {
+    let list:Vec<u64> = []
+    for j in 0u64..w.things.len() {
+        if j<w.movers { if w.things[j].quiet<RIGID_QUIET { list.push(j) } }
+        else if moves(w.things[j].body) { list.push(j) }
+    }
+    let at=0u64
+    while at<list.len() {
+        let j=list[at]
+        at+=1
+        for i in 0u64..w.movers {
+            if w.things[i].quiet<RIGID_QUIET { continue }
+            let tied=for k in w.joints { if (k.a==i && k.b==j) || (k.b==i && k.a==j) { break true } } else { false }
+            if tied || rooms_meet(rooms[i],rooms[j],0.0) {
+                w.things[i].quiet=0
+                list.push(i)
+            }
+        }
+    }
+}
+
+priv fn rigid_key(a:u32,b:u32) -> u32 { (a<<24)|(b&16777215) }
+
+// The number of a corner changes with the face that the patch is cut from, so
+// a contact is known by its place on the body.
+priv fn spot_of(f:BodyFrame,r:[f64;3]) -> u32 {
+    let out=0u32
+    for i in 0u64..3 {
+        let x=(bd(r,f.axes[i])/f.half[i]*100.0).floor()+127.0
+        out=(out<<8)|std.num.clamp(x,0.0,255.0).to_u32()
+    }
+    out
+}
+
+priv fn spots_apart(a:u32,b:u32) -> i32 {
+    let far=0i32
+    for i in 0u32..3 {
+        let d=((a>>(i*8))&255).to_i32()-((b>>(i*8))&255).to_i32()
+        far+=d*d
+    }
+    far
+}
+
+// Four points hold a face as well as eight: the deepest, the one farthest from
+// it, and the farthest on each side of the line between them.
+priv fn trim_patch(p:Patch,n:[f64;3]) -> Patch {
+    if p.count<=4 { return p.clone() }
+    let first=0u64
+    for k in 1u64..p.count { if p.gaps[k]<p.gaps[first]-0.0001 { first=k } }
+    let second=first
+    let best= -1.0f64
+    for k in 0u64..p.count {
+        let d=sub3(p.points[k],p.points[first])
+        if bd(d,d)>best+0.000001 { best=bd(d,d); second=k }
+    }
+    let line=bx(sub3(p.points[second],p.points[first]),n)
+    let (left,right)=(first,first)
+    let (far_l,far_r)=(0.000001f64,-0.000001f64)
+    for k in 0u64..p.count {
+        let d=bd(line,sub3(p.points[k],p.points[first]))
+        if d>far_l+0.000001 { far_l=d; left=k }
+        if d<far_r-0.000001 { far_r=d; right=k }
+    }
+    let out=Patch {}
+    for k in 0u64..p.count {
+        if k!=first && k!=second && k!=left && k!=right { continue }
+        out.points[out.count]=p.points[k]
+        out.gaps[out.count]=p.gaps[k]
+        out.count+=1
+    }
+    move out
+}
+
+// A cylinder that cannot move: its flat side is wherever the other thing is.
+priv fn facing_frame(f:BodyFrame,from:[f64;3],to:[f64;3]) -> BodyFrame {
+    let d=[to[0]-from[0],0.0,to[2]-from[2]]
+    let far=bd(d,d).sqrt()
+    let out=f
+    if far>1e-9 {
+        let e=scale3(d,1.0/far)
+        out.axes=[e,[0.0,1.0,0.0],[-e[2],0.0,e[0]]]
+    }
+    out
+}
+
+/// The nearest point of a box to a ball, as a patch. The normal points from
+/// the box to the ball.
+priv fn ball_patch(f:BodyFrame,c:[f64;3],ball:[f64;3],r:f64,margin:f64,mut n:[f64;3]) -> Patch {
+    let out=Patch {}
+    let d=sub3(ball,c)
+    let near=c
+    let inside=true
+    let least=1e300f64
+    let side=[0.0f64;3]
+    for i in 0u64..3 {
+        let at=bd(d,f.axes[i])
+        let held=std.num.clamp(at,-f.half[i],f.half[i])
+        if held!=at { inside=false }
+        near=plus3(near,f.axes[i],held)
+        if f.half[i]-at.abs()<least { least=f.half[i]-at.abs(); side=scale3(f.axes[i],if at<0.0 { -1.0 } else { 1.0 }) }
+    }
+    let gap= -least-r
+    if inside { n=side } else {
+        let e=sub3(ball,near)
+        let far=bd(e,e).sqrt()
+        gap=far-r
+        n=if far>1e-9 { scale3(e,1.0/far) } else { side }
+    }
+    if gap>margin { return move out }
+    out.points[0]=plus3(ball,n,-r-0.5*gap)
+    out.gaps[0]=gap
+    out.count=1
+    move out
+}
+
+/// Where two things touch or soon will. `n` points from a to b.
+priv fn rigid_patch(a:Rigid,b:Rigid,fa:BodyFrame,fb:BodyFrame,margin:f64,mut n:[f64;3]) -> Patch {
+    let (ca,cb)=(a.body.center,b.body.center)
+    if a.kind==RIGID_BALL && b.kind==RIGID_BALL {
+        let out=Patch {}
+        let d=sub3(cb,ca)
+        let far=bd(d,d).sqrt()
+        let gap=far-fa.half[0]-fb.half[0]
+        if gap>margin { return move out }
+        n=if far>1e-9 { scale3(d,1.0/far) } else { [0.0,1.0,0.0] }
+        out.points[0]=plus3(ca,n,fa.half[0]+0.5*gap)
+        out.gaps[0]=gap
+        out.count=1
+        return move out
+    }
+    let ga=if a.kind==RIGID_POST { facing_frame(fa,ca,cb) } else { fa }
+    let gb=if b.kind==RIGID_POST { facing_frame(fb,cb,ca) } else { fb }
+    if b.kind==RIGID_BALL { return ball_patch(ga,ca,cb,fb.half[0],margin,mut n) }
+    if a.kind==RIGID_BALL {
+        let out=ball_patch(gb,cb,ca,fa.half[0],margin,mut n)
+        n=scale3(n,-1.0)
+        return move out
+    }
+    let hit=box_axis(ga,gb,sub3(cb,ca),margin,RIGID_EDGE) ?? return Patch {}
+    n=hit.normal
+    trim_patch(box_patch(ga,gb,ca,cb,hit,margin),n)
+}
+
+// The impulses that this point had in the last tick. The memory is in the
+// order of the first ID, so only that part of it is searched. A ball turns
+// under its only point, which is why one point needs no place.
+priv fn remember(m:RigidMemory,first:[u32;130],a:u32,round:bool,mut p:RigidPoint) {
+    let best=768u64
+    let near=if round { 1000000i32 } else { 900i32 }
+    for k in first[a.to_u64()]..first[a.to_u64()+1] {
+        if m.keys[k.to_u64()]!=p.key { continue }
+        let far=spots_apart(m.spots[k.to_u64()],p.spot)
+        if far<near { near=far; best=k.to_u64() }
+    }
+    if best==768 { return }
+    p.p.push=m.push[best*3].to_f64()/RIGID_UNIT
+    p.p.x=m.push[best*3+1].to_f64()/RIGID_UNIT
+    p.p.y=m.push[best*3+2].to_f64()/RIGID_UNIT
+}
+
+priv fn rigid_point(boxes:Vec<BoxBody>,fa:BodyFrame,fb:BodyFrame,i:u64,j:u64,at:[f64;3],n:[f64;3],gap:f64,most:f64) -> RigidPoint {
+    let (a,b)=(boxes[i],boxes[j])
+    let edge=if n[0].abs()<0.7 { [1.0f64,0.0,0.0] } else { [0.0f64,1.0,0.0] }
+    let t=bx(n,edge)
+    let u=scale3(t,1.0/bd(t,t).sqrt())
+    let r=sub3(at,a.center)
+    let s=halfway(b,sub3(at,b.center))
+    RigidPoint {
+        p:BodyPoint { i,j,a:fa.inv_mass,b:fb.inv_mass,r,s,normal:body_row(fa,fb,r,s,n),u:body_row(fa,fb,r,s,u),v:body_row(fa,fb,r,s,bx(n,u)),
+            friction:(a.friction*b.friction).sqrt(),target:0.0,most },
+        key:0,spot:spot_of(fa,r),gap,hit:bd(n,relative_speed(a,b,r,s)),felt:false,bounce:std.num.max(a.bounce,b.bounce),
+    }
+}
+
+/// A flat side of the world: everything where n·x is less than `at` is solid.
+priv fn plane_points(boxes:Vec<BoxBody>,t:Rigid,f:BodyFrame,i:u64,world:u64,side:u32,n:[f64;3],at:f64,margin:f64,
+        mut out:Vec<RigidPoint>,m:RigidMemory,first:[u32;130]) {
+    let c=t.body.center
+    let gaps=[1e300f64;8]
+    let corner=[[0.0f64;3];8]
+    let count=8u64
+    if t.kind==RIGID_BALL {
+        count=1
+        gaps[0]=bd(n,c)-at-f.half[0]
+        corner[0]=plus3(c,n,-f.half[0])
+    } else {
+        for k in 0u64..8 {
+            let p=c
+            for q in 0u64..3 { p=plus3(p,f.axes[q],if (k>>q.to_u32())&1==0 { -f.half[q] } else { f.half[q] }) }
+            corner[k]=p
+            gaps[k]=bd(n,p)-at
+        }
+    }
+    // The four lowest corners, in their own order.
+    let taken=0u64
+    for k in 0u64..count {
+        if gaps[k]>margin { continue }
+        let lower=0u64
+        for q in 0u64..count { if gaps[q]<gaps[k] || (gaps[q]==gaps[k] && q<k) { lower+=1 } }
+        if lower>=4 || taken>=4 { continue }
+        taken+=1
+        let p=rigid_point(boxes,f,BodyFrame {},i,world,plus3(corner[k],n,-0.5*gaps[k]),scale3(n,-1.0),gaps[k],1e300)
+        p.key=rigid_key(t.body.id,side)
+        remember(m,first,t.body.id,t.kind==RIGID_BALL,mut p)
+        out.push(move p)
+    }
+}
+
+/// One tick of 1/120 s.
+pub fn rigid_step(mut w:RigidWorld,mut m:RigidMemory) {
+    let n=w.movers
+    let world=w.things.len()
+    let frames:Vec<BodyFrame> = Vec.with_capacity(world+1)
+    let rooms:Vec<RigidRoom> = Vec.with_capacity(world)
+    for i in 0u64..world {
+        w.things[i].struck=0.0
+        w.things[i].by=0
+        let f=rigid_frame(w.things[i])
+        rooms.push(rigid_room(w.things[i],f))
+        frames.push(f)
+    }
+    spread_blows(w,mut rooms)
+    rouse_bodies(mut w,rooms)
+    w.contacts=0
+    let busy=for i in 0u64..n { if w.things[i].quiet<RIGID_QUIET { break true } } else { false }
+    if !busy { return }
+
+    // The world itself is the last of the boxes.
+    let boxes:Vec<BoxBody> = Vec.with_capacity(world+1)
+    for t in w.things { boxes.push(t.body) }
+    boxes.push(BoxBody { kg:0.0,friction:0.8 })
+    frames.push(BodyFrame {})
+    let group=[0u64;128]
+    for i in 0u64..n { group[i]=i }
+    for j in w.joints { if j.a<n && j.b<n { join_groups(mut group,j.a,j.b) } }
+
+    let first=[0u32;130]
+    let known=0u64
+    while known<RIGID_POINTS && m.keys[known]!=0 { known+=1 }
+    let at=0u64
+    for a in 0u64..130 {
+        while at<known && (m.keys[at]>>24).to_u64()<a { at+=1 }
+        first[a]=at.to_u32()
+    }
+
+    let points:Vec<RigidPoint> = Vec.with_capacity(256)
+    for i in 0u64..n {
+        let a=w.things[i]
+        if a.quiet>=RIGID_QUIET { continue }
+        for j in i+1..world {
+            if !rooms_meet(rooms[i],rooms[j],0.02) { continue }
+            let b=w.things[j]
+            if j<n {
+                if b.quiet>=RIGID_QUIET { continue }
+                join_groups(mut group,i,j)
+            }
+            let tied=for k in w.joints { if (k.a==i && k.b==j) || (k.b==i && k.a==j) { break true } } else { false }
+            if tied { continue }
+            let normal=[0.0f64;3]
+            let patch=rigid_patch(a,b,frames[i],frames[j],rooms[i].fat+rooms[j].fat,mut normal)
+            for k in 0u64..patch.count {
+                let p=rigid_point(boxes,frames[i],frames[j],i,j,patch.points[k],normal,patch.gaps[k],b.most*RIGID_H/patch.count.to_f64())
+                p.key=rigid_key(a.body.id,b.body.id)
+                remember(m,first,a.body.id,a.kind==RIGID_BALL,mut p)
+                points.push(move p)
+            }
+        }
+        // Behind the 128 objects the numbers 129 to 133 are the sides of the world.
+        let fat=rooms[i].fat
+        if w.ground && w.under.is_empty() {
+            if rooms[i].low[1]<fat { plane_points(boxes,a,frames[i],i,world,129,[0.0,1.0,0.0],0.0,fat,mut points,m,first) }
+        } else if w.ground {
+            let p=w.under[i]
+            plane_points(boxes,a,frames[i],i,world,129,[p[0],p[1],p[2]],p[3],fat,mut points,m,first)
+        }
+        if w.walls is .Some(e) {
+            if rooms[i].low[0]<e[0]+fat { plane_points(boxes,a,frames[i],i,world,130,[1.0,0.0,0.0],e[0],fat,mut points,m,first) }
+            if rooms[i].high[0]>e[1]-fat { plane_points(boxes,a,frames[i],i,world,131,[-1.0,0.0,0.0],-e[1],fat,mut points,m,first) }
+            if rooms[i].low[2]<e[2]+fat { plane_points(boxes,a,frames[i],i,world,132,[0.0,0.0,1.0],e[2],fat,mut points,m,first) }
+            if rooms[i].high[2]>e[3]-fat { plane_points(boxes,a,frames[i],i,world,133,[0.0,0.0,-1.0],-e[3],fat,mut points,m,first) }
+        }
+    }
+    w.contacts=points.len()
+
+    // Sleeping things and those that only push do not answer to impulses.
+    let awake=[false;128]
+    for i in 0u64..n { awake[i]=w.things[i].quiet<RIGID_QUIET }
+    let none=[PinDrive {};1]
+    let h=RIGID_H
+    let held=[false;64]
+    for i in 0u64..w.joints.len() {
+        let j=w.joints[i]
+        held[i]=(j.a<n && awake[j.a]) || (j.b<n && awake[j.b])
+    }
+    let system=JointSystem {}
+    let pulled=[[0.0f64;3];64]
+    let long=[0.0f64;64]
+    for i in 0u64..w.joints.len() { long[i]=joint_long(boxes,w.joints[i]) }
+    direct_order(w.joints,frames,held,mut system)
+    for _ in 0i32..RIGID_STEPS {
+        for i in 0u64..n {
+            if !awake[i] { continue }
+            let b=boxes[i]
+            b.velocity[1]-=w.gravity*h
+            b.velocity=plus3(b.velocity,w.things[i].force,h*frames[i].inv_mass)
+            b.spin=plus3(b.spin,angular_delta(frames[i],w.things[i].twist),h)
+            b.velocity=scale3(b.velocity,1.0/(1.0+0.05*h))
+            b.spin=scale3(b.spin,1.0/(1.0+(if w.things[i].kind==RIGID_BALL { 0.6 } else { 0.3 })*h))
+            boxes[i]=b
+        }
+        for i in 0u64..w.joints.len() { if held[i] { joint_begin(mut boxes,frames,mut w.joints[i]) } }
+        direct_factor(boxes,frames,w.joints,mut system)
+        for i in 0u64..points.len() {
+            let p=points[i].p
+            apply_row(mut boxes,p.i,p.j,p.a,p.b,p.normal,p.push,none[0..0])
+            apply_row(mut boxes,p.i,p.j,p.a,p.b,p.u,p.x,none[0..0])
+            apply_row(mut boxes,p.i,p.j,p.a,p.b,p.v,p.y,none[0..0])
+        }
+        // With a correction of what overlaps, twice where joints and contacts
+        // have to agree, then without, so that it never stays as speed. Every
+        // other pass goes backwards, or errors would always travel one way.
+        for pass in (if w.joints.is_empty() { 1i32 } else { 0i32 })..3 {
+            let mend=pass<2
+            for i in 0u64..w.joints.len() { if held[i] { joint_solve(mut boxes,frames,mut w.joints[i],mend) } }
+            direct_solve(mut boxes,frames,mut w.joints,mut system,mend)
+            for o in 0u64..points.len() {
+                let i=if pass==1 { o } else { points.len()-1-o }
+                let gap=points[i].gap
+                points[i].p.target=if gap>0.0 { -gap/h } else if mend { std.num.clamp((-gap-0.0005)*RIGID_MEND,0.0,2.0) } else { 0.0 }
+                let was=points[i].p.push
+                let _=solve_body_point(mut boxes,mut points[i].p,none[0..0])
+                if mend || was-points[i].p.push<RIGID_PART*points[i].p.normal.mass { continue }
+                // What it still holds is left over from a blow. In the next steps that
+                // would throw something heavy back off something light.
+                points[i].felt=points[i].felt || points[i].p.push>0.0
+                points[i].p.push=0.0
+                points[i].p.x=0.0
+                points[i].p.y=0.0
+            }
+            if pass!=1 { continue }
+            for i in 0u64..n { if awake[i] { box_advance(mut boxes[i],h) } }
+            for i in 0u64..points.len() {
+                let p=points[i].p
+                points[i].gap+=h*bd(p.normal.e,relative_speed(boxes[p.i],boxes[p.j],p.r,p.s))
+            }
+        }
+        for i in 0u64..w.joints.len() { if held[i] { for k in 0u64..3 { pulled[i][k]+=w.joints[i].push[k] } } }
+    }
+    for i in 0u64..w.joints.len() { if held[i] { joint_load(boxes,mut w.joints[i],pulled[i],long[i]) } }
+    for i in 0u64..n { if awake[i] { keep_out(w,frames,rooms,w.things[i].body.center,mut boxes[i]) } }
+    // What met fast enough flies apart again.
+    for i in 0u64..points.len() {
+        let hit=points[i].hit
+        let p=points[i].p
+        if hit> -0.6 || (p.push<=0.0 && !points[i].felt) { continue }
+        for side in [(p.i,p.j),(p.j,p.i)] {
+            if side.0<n && -hit>w.things[side.0].struck { w.things[side.0].struck= -hit; w.things[side.0].by=side.1+1 }
+        }
+        if points[i].bounce<=0.0 { continue }
+        let speed=bd(p.normal.e,relative_speed(boxes[p.i],boxes[p.j],p.r,p.s))
+        let more=std.num.max(-p.push,(-hit*points[i].bounce-speed)*p.normal.mass)
+        apply_row(mut boxes,p.i,p.j,p.a,p.b,p.normal,more,none[0..0])
+    }
+
+    let calm=[0.0f64;128]
+    for j in w.joints { if j.a<n && j.b<n { calm[j.a]=0.4; calm[j.b]=0.4 } }
+    for p in points { if p.p.j<n && p.p.push>0.0 { calm[p.p.i]=1.0; calm[p.p.j]=1.0 } }
+    // A ball on one thing rolls. Between two it is part of a pile.
+    let (one,two)=([0u64;128],[false;128])
+    for p in points {
+        if p.p.push<=0.0 { continue }
+        for side in [(p.p.i,p.p.j+1),(p.p.j,p.p.i+1)] {
+            if side.0>=n { continue }
+            if one[side.0]==0 { one[side.0]=side.1 } else if one[side.0]!=side.1 { two[side.0]=true }
+        }
+    }
+    for i in 0u64..n { if w.things[i].kind==RIGID_BALL && !two[i] { calm[i]=0.15 } }
+    rigid_rest(mut w,boxes,mut group,calm)
+    rigid_keep(w,points,first,known,mut m)
+}
+
+/// Take the bodies back, and let a group sleep when all of it is at rest.
+priv fn rigid_rest(mut w:RigidWorld,boxes:Vec<BoxBody>,mut group:[u64;128],range:[f64;128]) {
+    let calm=[RIGID_QUIET;128]
+    for i in 0u64..w.movers {
+        if w.things[i].quiet>=RIGID_QUIET { continue }
+        let b=boxes[i]
+        let speed=bd(b.velocity,b.velocity)
+        let spin=bd(b.spin,b.spin)
+        let fast=speed.sqrt()+0.5*spin.sqrt()
+        if fast<range[i] {
+            let k=1.0-RIGID_CALM*(if range[i]==0.4 { 0.5 } else { 1.0 })*(1.0-fast/range[i])
+            b.velocity=scale3(b.velocity,k)
+            b.spin=scale3(b.spin,k)
+        }
+        if speed>6400.0 { b.velocity=scale3(b.velocity,80.0/speed.sqrt()) }
+        if spin>1600.0 { b.spin=scale3(b.spin,40.0/spin.sqrt()) }
+        w.things[i].body=b
+        // One twitch in a big pile only delays its sleep.
+        w.things[i].quiet=if speed<0.0064 && spin<0.0256 { w.things[i].quiet+1 } else if speed<0.0256 && spin<0.1 { w.things[i].quiet } else { 0 }
+        let r=root_of(mut group,i)
+        calm[r]=std.num.min(calm[r],w.things[i].quiet)
+    }
+    for i in 0u64..w.movers {
+        if w.things[i].quiet==0 { continue }
+        if calm[root_of(mut group,i)]>=RIGID_QUIET {
+            w.things[i].quiet=RIGID_QUIET
+            w.things[i].body.velocity=[0.0;3]
+            w.things[i].body.spin=[0.0;3]
+        } else { w.things[i].quiet=std.num.min(w.things[i].quiet,RIGID_QUIET-1) }
+    }
+}
+
+/// Write down the impulses. A sleeping body keeps those that it had.
+priv fn rigid_keep(w:RigidWorld,points:Vec<RigidPoint>,first:[u32;130],known:u64,mut m:RigidMemory) {
+    let old=RigidMemory { keys:m.keys,spots:m.spots,push:m.push }
+    let had=[false;256]
+    for p in points { had[(p.key>>24).to_u64()]=true }
+    let n=0u64
+    let at=0u64
+    for i in 0u64..w.movers {
+        let t=w.things[i]
+        let id=t.body.id
+        if had[id.to_u64()] {
+            while at<points.len() && (points[at].key>>24)<id { at+=1 }
+            while at<points.len() && (points[at].key>>24)==id {
+                let p=points[at].p
+                at+=1
+                if n>=RIGID_POINTS || p.push==0.0 { continue }
+                m.keys[n]=points[at-1].key
+                m.spots[n]=points[at-1].spot
+                for v in [(0u64,p.push),(1u64,p.x),(2u64,p.y)] {
+                    m.push[n*3+v.0]=std.num.clamp(v.1*RIGID_UNIT,-2000000000.0,2000000000.0).to_i32()
+                }
+                n+=1
+            }
+        } else if t.quiet>=RIGID_QUIET {
+            for k in first[id.to_u64()].to_u64()..first[id.to_u64()+1].to_u64() {
+                if n>=RIGID_POINTS { break }
+                m.keys[n]=old.keys[k]
+                m.spots[n]=old.spots[k]
+                for v in 0u64..3 { m.push[n*3+v]=old.push[k*3+v] }
+                n+=1
+            }
+        }
+    }
+    for k in n..std.num.max(n,known) {
+        m.keys[k]=0
+        m.spots[k]=0
+        for v in 0u64..3 { m.push[k*3+v]=0 }
+    }
+}

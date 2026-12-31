@@ -1,0 +1,168 @@
+namespace play
+
+priv fn link_test_site(key:i32,id:i32) -> PrefabSite { PrefabSite { scene:1,key,ids:[id],rules:[id+50] } }
+
+test "prefab graph visits a shared parent once and rejects partial selection and cycles" {
+    let why=""
+    let small=PrefabGroup { name:"Bolt",source:link_test_site(0,1),copies:[link_test_site(1,2),link_test_site(2,3)] }
+    let left=PrefabGroup { name:"Left",source:link_test_site(0,2),copies:[link_test_site(3,4)] }
+    let right=PrefabGroup { name:"Right",source:link_test_site(0,3),copies:[link_test_site(4,5)] }
+    let both=PrefabGroup { name:"Gate",source:PrefabSite { scene:1,ids:[4,5],rules:[54,55] } }
+    let groups:Vec<PrefabGroup> = [both,right,left,small]
+    let order=prefab_order(groups,"Bolt",mut why) ?? { assert false; return }
+    assert order==["Bolt","Right","Left","Gate"]
+    assert (prefab_order(groups,"Left",mut why) ?? [])==["Left","Gate"]
+    groups[0].source.rules=[54]
+    assert prefab_order(groups,"Bolt",mut why).is_none() && why.contains("rule #55")
+    groups[0].source.rules=[54,55]
+    groups[0].copies=[PrefabSite { scene:1,key:5,ids:[1,6],rules:[51,56] }]
+    assert prefab_order(groups,"Bolt",mut why).is_none() && why.contains("placement #6")
+    groups[0].copies[0].scene=2
+    assert prefab_order(groups,"Bolt",mut why).is_some()
+    let pair:Vec<PrefabGroup> = [groups[1].clone(),groups[2].clone()]
+    pair[0].copies[0]=link_test_site(7,2)
+    pair[1].copies[0]=link_test_site(8,3)
+    assert prefab_order(pair,"Left",mut why).is_none() && why.contains("cycle")
+}
+
+priv fn link_fixture() -> LinkScene {
+    let src=LinkScene {
+        names:["Hero","Plate","Sluice"],groups:["-","Lock/Trigger","Lock"],
+        look:Vec.filled(52,-1i32)
+    }
+    src.look[0]=1
+    src.look[1]=8
+    src.look[2]=6
+    src.look[3]=40
+    src.doc.items=[Item { id:1,x:0,z:8 },Item { id:2,x:0,z:7 },Item { id:8,x:1,z:4,height:3 }]
+    let plate=component(2,SWITCH)
+    plate[3]=8
+    src.doc.components=[component(1,PLAYER),plate,component(8,DOOR)]
+    src.doc.rule_ids=[9,2]
+    src.doc.rules=[[4,2,0,PLAY_SOUND,8,2,0],[ON_PHASE,2,0,1,8,0,0]]
+    src.doc.next_rule_id=31
+    let lamp=LAMP_DEFAULT
+    lamp[0]=8
+    src.doc.lamps=[lamp]
+    src.doc.texts=["Title","Open the gate"]
+    src
+}
+
+priv fn fixture_base(src:LinkScene) -> str {
+    let why=""
+    prefab_capture(link_write(src),[8,2],[9,2],mut why) ?? { assert false; "" }
+}
+
+test "prefab saves and recovery require the exact bound placement and rule IDs" {
+    let doc=link_fixture().doc
+    let source="{\"file\":\"outside\",\"ids\":[50],\"rules\":[]"
+    let copy="{\"file\":\"inside\",\"key\":17,\"ids\":[8],\"rules\":[9]}"
+    let links="{\"schema\":1,\"sets\":{\"Sluice\":$source,\"members\":[$copy]}}}"
+    assert prefab_refs(links,"inside",doc)==""
+    assert prefab_refs(links,"unrelated",doc)==""
+    assert prefab_refs(links,"outside",doc).contains("Sluice source needs placement #50")
+    doc.rule_ids[0]=5
+    assert prefab_refs(links,"inside",doc).contains("Sluice copy 17 needs rule #9")
+    doc.items[2].id=9
+    assert prefab_refs(links,"inside",doc).contains("copy 17 needs placement #8")
+    assert !prefab_refs("{}","inside",doc).is_empty()
+}
+
+test "prefab remaps a switch and a placed sound but leaves phase and sound numbers alone" {
+    let why=""
+    let s=link_fixture()
+    let text=link_write(s)
+    let base=fixture_base(s)
+    let out=prefab_level(text,base,base,[PrefabMember { key:1,x:10,z:0 },PrefabMember { key:2,x:20,z:4 }],mut why) ?? { assert false; return }
+    let result=link_scene(out.text,mut why) ?? { assert false; return }
+    assert why.is_empty() && out.members.len()==2 && out.members[0].created
+    assert result.look[3]==44 && result.look[0]==1 && result.doc.next_rule_id==35 && result.doc.rule_ids==[9,2,31,32,33,34]
+    assert result.doc.text(1)=="Open the gate" && result.names[3]=="Sluice" && result.groups[4]=="Link1/Lock/Trigger"
+    assert result.doc.items[3].x==10 && result.doc.items[4].x==9 && result.doc.items[4].z==3
+    assert result.doc.items[5].x==20 && result.doc.items[6].z==7
+    assert result.doc.components[4][0]==41 && result.doc.components[4][3]==40 && result.doc.components[6][3]==42
+    assert result.doc.rules[2]==[4,41,0,PLAY_SOUND,40,2,0] && result.doc.rules[5]==[ON_PHASE,2,0,1,42,0,0]
+    assert result.doc.lamps[1][0]==40 && result.doc.lamps[2][0]==42
+    assert out.members[1].member.ids==[42,43] && out.members[1].member.rules==[33,34]
+    assert link_write(s)==text
+}
+
+test "prefab follows stable rule IDs and keeps a local lock through matching values until reset" {
+    let why=""
+    let src=link_fixture()
+    let base=fixture_base(src)
+    let out=prefab_level(link_write(src),base,base,[PrefabMember { key:11,x:9 }],mut why) ?? { assert false; return }
+    let local=link_scene(out.text,mut why) ?? { assert false; return }
+    local.doc.items[3].height=7
+    local.doc.components[4][3]=8
+    local.names[4]="Spare"
+    let temp=local.doc.rules[2]
+    local.doc.rules[2]=local.doc.rules[3]
+    local.doc.rules[3]=temp
+    local.doc.rule_ids[2]=32
+    local.doc.rule_ids[3]=31
+    src.doc.items[2].height=7
+    src.doc.items[1].z=6
+    src.doc.lamps[0][3]=170
+    src.doc.rules[0][5]=3
+    let other=fixture_base(src)
+    let first=prefab_level(link_write(local),base,other,[out.members[0].member.clone()],mut why) ?? { assert false; return }
+    let one=first.members[0]
+    assert one.changed==3 && one.member.pins.len()==3
+    assert one.member.pins.contains("#40.height") && one.member.pins.contains("#41.component.link") && one.member.pins.contains("#41.name")
+    let d=parse(first.text) ?? { assert false; return }
+    assert d.items[3].height==7 && d.items[4].z==2 && d.components[4][3]==8 && d.lamps[1][3]==170
+    assert d.rules[3][5]==3 && d.rules[2][1]==2
+    src.doc.items[2].height=2
+    let next=fixture_base(src)
+    let second=prefab_level(first.text,other,next,[one.member.clone()],mut why) ?? { assert false; return }
+    assert second.members[0].changed==0 && second.text==first.text
+    let clear=second.members[0].member.clone()
+    clear.reset=true
+    let undo=prefab_level(second.text,next,next,[clear],mut why) ?? { assert false; return }
+    assert undo.members[0].member.pins.is_empty() && undo.members[0].changed==3
+    let restored=link_scene(undo.text,mut why) ?? { assert false; return }
+    assert restored.doc.items[3].height==2 && restored.doc.components[4][3]==40 && restored.names[4]=="Plate"
+}
+
+test "prefab refuses outside references, duplicate members, shape loss and capacity errors before returning a level" {
+    let why=""
+    let src=link_fixture()
+    let text=link_write(src)
+    let base=fixture_base(src)
+    assert prefab_capture(text,[2],[],mut why).is_none() && why.contains("#2.component.link") && why.contains("#8")
+    assert prefab_capture(text,[8],[9],mut why).is_none() && why.contains("Rule #9.subject") && why.contains("#2")
+    assert prefab_capture(text,[8,8],[],mut why).is_none()
+    assert prefab_capture(text,[1],[],mut why).is_none() && why.contains("player")
+    assert prefab_capture(text,[8],[4],mut why).is_none() && why.contains("rule #4")
+    let copy=PrefabMember { key:1,x:1 }
+    assert prefab_level(text,base,base,[copy.clone(),copy.clone()],mut why).is_none() && why.contains("unique")
+    assert prefab_level(text,base,base,[copy.clone(),PrefabMember { key:2,z:1850 }],mut why).is_none() && why.contains("outside")
+    let too_many=[PrefabMember { key:key,x:key } for key in 1i32..34]
+    assert prefab_level(text,base,base,too_many,mut why).is_none() && why.contains("64")
+    src.doc.lamps=[]
+    assert prefab_level(text,base,fixture_base(src),[copy.clone()],mut why).is_none() && why.contains("structure")
+    src.look[3]=2147483646
+    assert prefab_level(link_write(src),base,base,[copy.clone()],mut why).is_none() && why.contains("placements")
+    let broken=PrefabMember { key:3,ids:[20,2],rules:[9,2] }
+    assert prefab_level(text,base,base,[broken],mut why).is_none() && why.contains("#20")
+    assert link_write(link_fixture())==text
+}
+
+test "prefab remaps figure tracking and preserves a local stride" {
+    let s=link_fixture()
+    let look=[f.usual for f in figure_fields()]
+    look[0]=2
+    look[10]=8
+    s.doc.systems=[Table { kind:FIGURE,rows:[look] }]
+    let base=fixture_base(s)
+    let why=""
+    let made=prefab_level(link_write(s),base,base,[PrefabMember { key:3 }],mut why) ?? { assert false; return }
+    let row=link_scene(made.text,mut why) ?? { assert false; return }
+    assert row.doc.systems[0].rows[1][0]==41 && row.doc.systems[0].rows[1][10]==40
+    row.doc.systems[0].rows[1][4]=95
+    s.doc.systems[0].rows[0][4]=105
+    let result=prefab_level(link_write(row),base,fixture_base(s),[made.members[0].member.clone()],mut why) ?? { assert false; return }
+    assert result.members[0].member.pins.len()==1 && result.members[0].member.pins[0]=="#41.figure.stride"
+    assert result.text==link_write(row)
+}

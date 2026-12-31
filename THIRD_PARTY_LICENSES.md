@@ -31,9 +31,9 @@ Every model in the kit is made by a script in the kit. No downloaded model, no m
 | `browser/samples/fox-idle.glb` | [browser/skin/proxy.mjs](browser/skin/proxy.mjs), from `fox.glb` |
 | `tools/rigs/tinker.glb`, `tools/rigs/ray.glb` | [tools/rigs/make.py](tools/rigs/make.py), in Blender |
 
-Still open before external distribution: confirm the creator's terms for these samples and for models that people generate with the scripts.
+Keep the [Parallax MIT license](LICENSE) with the included procedural examples and starter assets. Check the terms of any additional assets you use in your own game.
 
-Tempest generates its beacon, lookout, houses and lamps in the local Forge. Mara, repair stations and the fleet use original procedural geometry in Blood. Confirm the terms for the engine and generated assets before distributing a player.
+Tempest generates its beacon, lookout, houses and lamps in the local Forge. Mara, repair stations and the fleet use original procedural geometry in Blood.
 
 Blank, Harbor, Circuit and Salvage projects copy the first two models. Each player lists the actual packaged model paths and digests in `REVIEW.json` for manual review. The scene player inherits whichever models the project references. Personal imports, model weights, project saves, checkpoints and recordings are excluded from the source manifest. For any public samples also review the original galaxy data and comparison harness described in the [README](README.md). Optional Blender, TripoSR, Python packages, OpenSSL, shader validators and FFmpeg are separate installations.
 
@@ -86,14 +86,12 @@ SOFTWARE.
 
 ```
 
-## Proposed terms for original engine code
-
-Draft for the creator's review only. This proposal has no effect until the creator chooses terms, identifies the rights holder and issues a license. Sample models, other content and third-party components require separate review. The MIT alternative for stb_image and the Blood notice above apply only to their respective components.
+## Parallax
 
 ```
 MIT License
 
-Copyright (c) [year] [Parallax rights holder]
+Copyright (c) 2026 L0nE-F0x
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

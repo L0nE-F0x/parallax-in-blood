@@ -4,7 +4,7 @@
 const HEADER=20, RUN=12, DRAW=5, ROW=40;
 const code=`
 struct Batch {
-  first:u32, count:u32, indices:u32, unused:u32,
+  first:u32, count:u32, draw:u32, draws:u32,
   center:vec4f, extent:vec4f,
 }
 struct View {
@@ -15,7 +15,7 @@ struct View {
 @group(0) @binding(0) var<storage,read> view:View;
 @group(0) @binding(1) var<storage,read> source:array<u32>;
 @group(0) @binding(2) var<storage,read_write> result:array<u32>;
-// Five words per indirect draw followed by the retained source row indices.
+// Five words per indirect draw, one for each material of a batch, followed by the retained source row indices.
 // The latter stay on-device until an explicit snapshot after presentation.
 @group(0) @binding(3) var<storage,read_write> commands:array<u32>;
 
@@ -78,13 +78,9 @@ fn refine(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) la
     workgroupBarrier();
   }
   if(lane==0u){
-    let i=group.x*5u;
-    commands[i]=b.indices;
-    commands[i+1u]=total;
-    commands[i+2u]=0u;
-    commands[i+3u]=0u;
-    // Zero firstInstance is portable. Move both vertex bindings instead.
-    commands[i+4u]=0u;
+    // The CPU wrote the other words. Its firstInstance is zero, which is
+    // portable. Both vertex bindings move instead.
+    for(var k=0u;k<b.draws;k++){commands[(b.draw+k)*5u+1u]=total;}
   }
 }
 `;
@@ -139,21 +135,37 @@ export class Visibility {
     try{
       this.table=buffer(this.words.byteLength,B.COPY_DST);
       this.data=buffer(rules.most*ROW,B.VERTEX);
-      this.commands=buffer((DRAW*rules.batches+rules.most)*4,B.INDIRECT|B.COPY_SRC);
-      this.group=device.createBindGroup({layout:this.pipeline.getBindGroupLayout(0),
-        entries:[this.table,source,this.data,this.commands].map((buffer,binding)=>({binding,resource:{buffer}}))});
+      this.source=source;this.most=rules.most;
+      this.reserve(rules.batches);
     }catch(error){this.dispose();throw error;}
+  }
+
+  // Models of several materials can need more draws than there are batches.
+  reserve(draws){
+    if(draws*DRAW<=(this.draws?.length??0))return 0;
+    const size=(DRAW*draws+this.most)*4,B=GPUBufferUsage;
+    const old=this.commands?.size??0;
+    this.commands?.destroy();
+    this.commands=this.device.createBuffer({size,usage:B.STORAGE|B.INDIRECT|B.COPY_SRC|B.COPY_DST});
+    this.draws=new Uint32Array(DRAW*draws);
+    this.bytes+=size-old;
+    this.group=this.device.createBindGroup({layout:this.pipeline.getBindGroupLayout(0),
+      entries:[this.table,this.source,this.data,this.commands].map((buffer,binding)=>({binding,resource:{buffer}}))});
+    return size-old;
   }
 
   // Return just the CPU->GPU control bytes. Instance uploads are accounted
   // separately by RegionLayer. No CPU wait or readback on the drawing path.
   prepare(layer,frame,which,runs,visible){
-    this.active=0;this.length=0;
+    this.active=this.length=this.start=0;
     if(!visible)return 0;
     const {ground}=layer,{words,floats}=this,capacity=layer.instances[which].capacity;
     floats.set(frame.subarray(0,16));floats[16]=ground;
     words[17]=capacity;
-    let next=HEADER,end=0;
+    let next=HEADER,end=0,draws=0;
+    for(let i=0;i<runs.length/2;i++)if(runs[i*2+1])draws+=layer.kinds[i/3|0]?.draws?.[which][i%3].length??0;
+    layer.stats.bytes+=this.reserve(draws);
+    draws=0;
     for(let i=0;i<runs.length/2;i++){
       const first=runs[i*2],count=runs[i*2+1];
       if(!count)continue;
@@ -161,16 +173,19 @@ export class Visibility {
         throw Error('Inconsistent region batch ranges.');
       const part=layer.kinds[i/3|0]?.parts[i%3];
       if(!part?.box)throw Error('Region model disappeared during a draw.');
-      words[next]=first;words[next+1]=count;words[next+2]=part.count;
+      const list=layer.kinds[i/3|0].draws[which][i%3];
+      words[next]=first;words[next+1]=count;words[next+2]=draws;words[next+3]=list.length;
+      for(const d of list)this.draws.set([d.count,0,d.first,0,0],DRAW*draws++);
       floats.set(part.box,next+4);next+=RUN;end+=count;
       this.active++;
     }
     if(end!==visible||visible>capacity||capacity*ROW>this.data.size)
       throw Error('Region visibility exceeds the instance buffer.');
-    words[18]=this.active*DRAW;
+    words[18]=this.start=draws*DRAW;
     this.length=words[18]+visible;
     this.device.queue.writeBuffer(this.table,0,words,0,next);
-    return next*4;
+    this.device.queue.writeBuffer(this.commands,0,this.draws,0,this.start);
+    return (next+this.start)*4;
   }
   dispatch(pass){
     pass.setPipeline(this.pipeline);pass.setBindGroup(0,this.group);
@@ -187,7 +202,7 @@ export class Visibility {
   // The compacted draw has different instance indices. Copy its row
   // mapping directly to the one-pixel replay pass, without reading it back.
   copyRows(encoder,out,count){
-    const first=this.active*DRAW;
+    const first=this.start;
     if(this.length!==first+count)throw Error('Region visibility changed. Seek again before picking.');
     encoder.copyBufferToBuffer(this.commands,first*4,out,0,count*4);
   }
@@ -195,7 +210,7 @@ export class Visibility {
   // Read at most 286 KiB, validate every indirect count and row, and release
   // mapped storage before returning the mask to the caller.
   async retained(countsOnly=false){
-    const start=this.active*DRAW,rows=this.length-start;
+    const start=this.start,rows=this.length-start;
     const keep=countsOnly?{submitted:0,culled:0,triangles:0,trianglesCulled:0}:new Uint8Array(rows);
     if(!rows)return keep;
     const d=this.device,B=GPUBufferUsage,size=(countsOnly?start:this.length)*4;
@@ -208,12 +223,14 @@ export class Visibility {
       try{
         const values=new Uint32Array(read.getMappedRange());
         for(let i=0;i<this.active;i++){
-          const offset=i*DRAW,at=HEADER+i*RUN,first=this.words[at],count=this.words[at+1];
-          const shown=values[offset+1];
-          if(values[offset]!==this.words[at+2]||shown>count||values[offset+2]||values[offset+3]||values[offset+4])
-            throw Error('Invalid indirect region draw.');
+          const at=HEADER+i*RUN,first=this.words[at],count=this.words[at+1];
+          const from=this.words[at+2]*DRAW,to=from+this.words[at+3]*DRAW,shown=values[from+1];
+          let tris=0;
+          for(let k=from;k<to;k++){
+            if(k%DRAW===0)tris+=values[k]/3;
+            if(k%DRAW===1?values[k]!==shown||shown>count:values[k]!==this.draws[k])throw Error('Invalid indirect region draw.');
+          }
           if(countsOnly){
-            const tris=values[offset]/3;
             keep.submitted+=shown;keep.culled+=count-shown;
             keep.triangles+=shown*tris;keep.trianglesCulled+=(count-shown)*tris;
             continue;
@@ -276,7 +293,7 @@ export async function inspectVisibility(layer,tick,id=0){
       const shown=!keep||!!keep[row];
       if(shown){result.submitted++;result.byLod[lod]++;result.triangles+=triangles;}
       else{result.culled++;result.trianglesCulled+=triangles;}
-      if(!ids)continue;
+      if(!ids||!ids[row])continue; // a plant of a meadow has no ID
       (shown?submitted:culled).add(ids[row]);
       if(ids[row]!==id)continue;
       if(shown)result.target.status='submitted';

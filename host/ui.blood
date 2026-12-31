@@ -15,6 +15,9 @@ pub struct Ui {
     array:u32 = 0
     buffer:u32 = 0
     atlas:u32 = 0
+    builtin:u32 = 0
+    own:Vec<i32> = []      // rows like GLYPHS, of the font of this game
+    tall:f32 = 928.0 // of the sheet
     projection:i32 = -1
     scale:f32 = 1.0
     data:Vec<u32> = []
@@ -49,8 +52,50 @@ priv fn open_ui(g:Gl,program:u32,atlas:[u8]) -> Option<Ui> needs { GL } {
         GL.enums(g.enable_attribute,a.0)
     }
     if ui.projection<0 || !clean(g) { return .None }
+    ui.builtin=ui.atlas
     .Some(move ui)
 }
+
+/// The font of a game, as tools/intake_font.py writes it. No bytes: the built-in one.
+pub fn Ui.game_sheet(mut ui:Ui,sheet:[u8]) -> bool needs { GL } {
+    let g=ui.g
+    if ui.atlas!=ui.builtin { GL.drop(g.delete_textures,1,[ui.atlas]) }
+    ui.atlas=ui.builtin
+    ui.own=[]
+    ui.tall=FONT_H.to_f32()
+    if sheet.is_empty() { return true }
+    let (own,high)=game_glyphs(sheet) ?? return false
+    let head=12+FONT_CHARS*20
+    ui.atlas=one(g.gen_textures)
+    GL.enums2(g.bind_texture,TEXTURE_2D,ui.atlas)
+    GL.image(g.image,TEXTURE_2D,0,R8.to_i32(),FONT_W,high,0,RED,BYTES,.Some(sheet[head..sheet.len()]))
+    for v in [(MAX_LEVEL,2i32),(MIN_FILTER,TRILINEAR),(MAG_FILTER,LINEAR),(WRAP_S,CLAMP),(WRAP_T,CLAMP)] {
+        GL.param(g.param,TEXTURE_2D,v.0,v.1)
+    }
+    GL.enums(g.mipmaps,TEXTURE_2D)
+    ui.own=move own
+    ui.tall=high.to_f32()
+    clean(g)
+}
+
+// The rows of both faces and the height of the sheet. The file is checked in full.
+priv fn game_glyphs(sheet:[u8]) -> Option<(Vec<i32>,i32)> {
+    let head=12+FONT_CHARS*20
+    if sheet.len()<head || sheet[0]!='P' || sheet[1]!='X' || sheet[2]!='F' || sheet[3]!='1' { return .None }
+    let high=half(sheet,10)
+    if half(sheet,8)!=FONT_CHARS.to_i32() || high<1 || high>2048 || sheet.len()!=head+FONT_W.to_u64()*high.to_u64() { return .None }
+    let own:Vec<i32> = []
+    for i in 0u64..FONT_CHARS*2 {
+        let at=12+i*10
+        let row=[half(sheet,at),half(sheet,at+2),sheet[at+4].to_i32(),sheet[at+5].to_i32(),small(sheet[at+6]),small(sheet[at+7]),half(sheet,at+8)]
+        if row[2]>0 && row[3]>0 && (row[0]<2 || row[1]<2 || row[0]+row[2]+2>FONT_W || row[1]+row[3]+2>high) { return .None }
+        for n in row { own.push(n) }
+    }
+    .Some((move own,high))
+}
+
+priv fn half(b:[u8],at:u64) -> i32 { b[at].to_i32()|(b[at+1].to_i32()<<8) }
+priv fn small(b:u8) -> i32 { if b>127 { b.to_i32()-256 } else { b.to_i32() } }
 
 // Draw over the finished picture in window pixels.
 pub fn Ui.begin(mut ui:Ui,w:i32,h:i32,scale:f32) needs { GL } {
@@ -143,9 +188,11 @@ priv fn glyph(face:Face,c:u32) -> u64 {
     ((if face is .Bold { FONT_CHARS } else { 0u64 })+i)*7
 }
 
-priv fn measure(face:Face,size:f32,t:str) -> f32 {
+pub fn Ui.row(ui:Ui,i:u64) -> i32 { if ui.own.is_empty() { GLYPHS[i].to_i32() } else { ui.own[i] } }
+
+pub fn Ui.measure(ui:Ui,face:Face,size:f32,t:str) -> f32 {
     let width=0.0f32
-    for c in t.chars() { width+=GLYPHS[glyph(face,c)+6].to_f32() }
+    for c in t.chars() { width+=ui.row(glyph(face,c)+6).to_f32() }
     width*size/(16*FONT_EM).to_f32()
 }
 
@@ -155,19 +202,19 @@ pub fn Ui.label(mut ui:Ui,face:Face,x:f32,baseline:f32,size:f32,ink:u32,t:str) n
     let y=(ui.scale*baseline).round()
     for c in t.chars() {
         let i=glyph(face,c)
-        let (gx,gy)=(GLYPHS[i].to_f32(),GLYPHS[i+1].to_f32())
-        let (w,h)=(GLYPHS[i+2].to_f32(),GLYPHS[i+3].to_f32())
+        let (gx,gy)=(ui.row(i).to_f32(),ui.row(i+1).to_f32())
+        let (w,h)=(ui.row(i+2).to_f32(),ui.row(i+3).to_f32())
         if w>0.0 && h>0.0 {
             // Two spare pixels on each side keep the filter inside the glyph.
-            let left=std.f32.fma(GLYPHS[i+4].to_f32()-2.0,k,pen)
-            let top=std.f32.fma(GLYPHS[i+5].to_f32()-2.0,k,y)
+            let left=std.f32.fma(ui.row(i+4).to_f32()-2.0,k,pen)
+            let top=std.f32.fma(ui.row(i+5).to_f32()-2.0,k,y)
             let right=left+(w+4.0)*k
             let low=top+(h+4.0)*k
-            let a=Corner { x:left,y:top,u:(gx-2.0)/FONT_W.to_f32(),v:(gy-2.0)/FONT_H.to_f32(),w:-1.0,ink }
+            let a=Corner { x:left,y:top,u:(gx-2.0)/FONT_W.to_f32(),v:(gy-2.0)/ui.tall,w:-1.0,ink }
             let u=(gx+w+2.0)/FONT_W.to_f32()
-            let v=(gy+h+2.0)/FONT_H.to_f32()
+            let v=(gy+h+2.0)/ui.tall
             ui.quad(a,Corner { x:right,u,..a },Corner { x:right,u,y:low,v,..a },Corner { y:low,v,..a })
         }
-        pen+=GLYPHS[i+6].to_f32()*k/16.0
+        pen+=ui.row(i+6).to_f32()*k/16.0
     }
 }

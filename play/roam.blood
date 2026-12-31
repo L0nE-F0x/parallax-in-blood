@@ -1,0 +1,408 @@
+namespace play
+
+// What a game remembers about its large world, and the things in the squares
+// that act. A scene has room for 128 objects and a world can hold 16,384 that
+// act. Those near the player are awake: copies of a template of the scene, in
+// the free places of the same table, so every rule, host and model treats them
+// like anything that a spawner made. The others cost one bit each.
+//
+// An actor is known by its number among all that act in the world. The index
+// of the world fixes the numbers, and the payload holds the hash of the index.
+pub const ACTORS:u32 = 16384
+pub const CLEARED:u64 = 128
+pub const REMEMBERED:u64 = 256          // changed actors, with place and health
+priv const SPOTS:u64 = REMEMBERED
+priv const SPARE_PLACES:u64 = 16        // of the table, for shots and spawners
+priv const SETTLED:f64 = 16.0           // metres past `wake` before it sleeps, so nothing flickers
+priv const COPIED:i32 = SOLID|ONCE|IMPORTANT    // flags that a copy has from its template
+
+/// How an actor was left, where that differs from the world.
+@repr(C) @derive(Copy)
+pub struct Spot {
+    pub who:u32 = 0                     // number + 1, or 0
+    pub life:i32 = 0
+    pub stamp:u32 = 0                   // tick at which it was left, see spare_spot
+    pub rank:u32 = 0                    // 1: its template is important
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+}
+
+@repr(C)
+pub struct Roam {
+    pub wake:u32 = 0                    // metres
+    pub keep:u32 = 0                    // 1: later levels in this world go on from here
+    pub awake:u32 = 0
+    pub unstick:u32 = 0                 // something came back, perhaps around the player
+    pub world:[u32;8] = [0;8]           // hash of the index
+    pub who:[u32;128] = [0;128]         // number + 1 of the actor in each place of the table
+    pub hits:[u32;64] = [0;64]          // for each rule about one actor, how often its event happened
+    // From here on it can move to the next level.
+    pub done:[u32;512] = [0;512]        // a bit for each actor that is gone for good
+    pub clear:u32 = 0
+    pub forgot:u32 = 0                  // how often a changed actor found no row or lost it to another
+    pub cleared:[u32;256] = [0;256]     // sorted pairs of square and ID that rules took away
+    pub spots:[Spot;256] = [Spot {};256]
+}
+
+priv fn visit_kept(mut t:Tape,mut r:Roam) {
+    t.words(mut r.done)
+    t.word(mut r.clear)
+    t.word(mut r.forgot)
+    t.words(mut r.cleared)
+    for i in 0u64..SPOTS {
+        t.word(mut r.spots[i].who)
+        t.number(mut r.spots[i].life)
+        t.word(mut r.spots[i].stamp)
+        t.word(mut r.spots[i].rank)
+        t.real(mut r.spots[i].x)
+        t.real(mut r.spots[i].y)
+        t.real(mut r.spots[i].z)
+    }
+}
+
+priv fn visit_roam(mut t:Tape,mut r:Roam) {
+    t.word(mut r.wake)
+    t.word(mut r.keep)
+    t.word(mut r.awake)
+    t.word(mut r.unstick)
+    t.words(mut r.world)
+    t.words(mut r.who)
+    t.words(mut r.hits)
+    visit_kept(mut t,mut r)
+}
+
+priv fn start_roam(mut s:State,row:[i32],hash:[u8;32]) {
+    s.parts.roam.wake=row[0].to_u32()
+    s.parts.roam.keep=row[1].to_u32()
+    for i in 0u64..8 { s.parts.roam.world[i]=std.bytes.load_u32_le(hash,i*4) }
+}
+
+/// Roles whose copies can stand in a square. The others need the scene: a
+/// door has its keys there, and a checkpoint or a goal its place.
+pub fn streams(role:i32) -> bool {
+    role==PICKUP || role==HAZARD || role==ENEMY || role==WALL || role==TURRET || role==POWER || role==CRATE || role==PLATFORM
+}
+
+/// The role of a template in a scene, or 0 when this ID is none.
+pub fn template_role(doc:Doc,id:i32) -> i32 {
+    if doc.find(id) is .Some(i) { if is_template(doc.components[i]) { return doc.components[i][1] } }
+    0
+}
+
+/// Can a rule wait for this event on one thing with this role?
+pub fn counts_or_breaks(event:i32,role:i32) -> bool { takes_part(event,role) }
+
+/// The place of a template that actors can copy.
+priv fn template_at(s:State,id:u32) -> Option<u64> {
+    for k in 0u64..s.base.to_u64() {
+        if s.objects[k].id==id { return if has(s.flags[k],TEMPLATE) && streams(s.role[k]) { .Some(k) } else { .None } }
+    }
+    .None
+}
+
+priv fn spot_of(r:Roam,who:u32) -> Option<u64> {
+    for k in 0u64..SPOTS { if r.spots[k].who==who { return .Some(k) } }
+    .None
+}
+
+/// Wake what comes near and put to sleep what stays behind. Everything here
+/// follows from the state and the world, never from what is loaded: a missing
+/// square takes the tick back, see step_in.
+priv fn roam(mut s:State,mut l:Land) {
+    if !uses(s,STREAMING) || l.is_empty() { return }
+    if s.parts.roam.unstick==1 {
+        s.parts.roam.unstick=0
+        stand_clear(mut s,l)
+    }
+    if s.tick%6!=1 { return }
+    let me=s.player.to_u64()
+    let (x,z)=(s.objects[me].x,s.objects[me].z)
+    let wake=s.parts.roam.wake.to_f64()
+    for i in s.base.to_u64()..s.count.to_u64() {
+        if s.parts.roam.who[i]==0 || is(s.live[i],DYING) || s.support==i.to_u32()+1 { continue }
+        if distance(s.objects[i].x-x,s.objects[i].z-z)>wake+SETTLED { rest(mut s,mut l,i) }
+    }
+    let found:Vec<(f64,Actor)> = []
+    for rz in square_at(z-wake)..=square_at(z+wake) {
+        for rx in square_at(x-wake)..=square_at(x+wake) {
+            let n=l.at[rz.to_u64()*SIDE+rx.to_u64()].to_u64()
+            if n==0 { continue }
+            let crew=crew_of(l,n-1) ?? continue
+            for a in crew {
+                let d=distance(a.x-x,a.z-z)
+                if d<=wake && !bit_in(l.away,a.number) && spot_of(s.parts.roam,a.number+1).is_none() { found.push((d,a)) }
+            }
+        }
+    }
+    // Whoever was led away sleeps where it was left, maybe squares from home.
+    for k in 0u64..SPOTS {
+        let p=s.parts.roam.spots[k]
+        if p.who==0 || bit_in(l.away,p.who-1) { continue }
+        let d=distance(p.x-x,p.z-z)
+        if d>wake { continue }
+        let n=square_of_actor(l,p.who-1) ?? continue
+        let crew=crew_of(l,n) ?? continue
+        for a in crew { if a.number+1==p.who { found.push((d,a)) } }
+    }
+    // The nearest first, so a crowded place never hides what stands in front.
+    found.sort_by(|a,b| if a.0<b.0 { std.Ordering.Less } else if a.0>b.0 { std.Ordering.Greater } else { a.1.number.cmp(b.1.number) })
+    let room=places_left(s)
+    for f in found {
+        if room<=SPARE_PLACES { break }
+        if rouse(mut s,mut l,f.1) { room-=1 }
+    }
+}
+
+priv fn places_left(s:State) -> u64 {
+    let n=MAX_OBJECTS-s.count.to_u64()
+    for i in s.base.to_u64()..s.count.to_u64() { if (s.live[i]&(PRESENT|DYING))==0 { n+=1 } }
+    n
+}
+
+priv fn rouse(mut s:State,mut l:Land,a:Actor) -> bool {
+    let t=template_at(s,a.template) ?? return false
+    // Its ID is the one in the world, so spawned things keep their count.
+    let next=s.next_id
+    let i=copy_template(mut s,t,t,a.x,a.y+s.home_y[t],a.z) ?? return false
+    s.next_id=next
+    s.objects[i].id=a.id
+    if l.hills && a.lift+s.home_y[t]>0.0 { mark(mut s,i,ALOFT,true) }
+    s.objects[i].yaw=a.yaw
+    set_heading(mut s,i)
+    s.parts.roam.who[i]=a.number+1
+    s.parts.roam.awake+=1
+    bit_set(mut l.away,a.number,true)
+    if spot_of(s.parts.roam,a.number+1) is .Some(k) {
+        let p=s.parts.roam.spots[k]
+        s.life[i]=std.num.min(p.life,s.full[i])
+        s.objects[i].x=p.x
+        s.objects[i].y=p.y
+        s.objects[i].z=p.z
+    }
+    true
+}
+
+/// Write down how an awake actor is. Only what differs from the world takes a row.
+priv fn jot(s:State,mut r:Roam,i:u64) {
+    let who=r.who[i]
+    let p=s.objects[i]
+    let path=has_path(s.motion[i]) || s.motion[i]==FALL
+    let moved= !path && (distance(p.x-s.home_x[i],p.z-s.home_z[i])>0.5 || (p.y-s.home_y[i]).abs()>0.5)
+    let row=spot_of(r,who)
+    if moved || s.life[i]<s.full[i] {
+        let rank=if has(s.flags[i],IMPORTANT) { 1u32 } else { 0 }
+        let k=row ?? spare_spot(mut r,rank) ?? return
+        r.spots[k]=Spot { who,life:s.life[i],stamp:s.tick,rank,x:if moved { p.x } else { s.home_x[i] },
+                                    y:if moved { p.y } else { s.home_y[i] },z:if moved { p.z } else { s.home_z[i] } }
+    } else if row is .Some(k) { r.spots[k]=Spot {} }
+}
+
+/// Asleep again.
+priv fn rest(mut s:State,mut l:Land,i:u64) {
+    let r=s.parts.roam.clone()
+    jot(s,mut r,i)
+    s.parts.roam=move r
+    let who=s.parts.roam.who[i]
+    s.parts.roam.who[i]=0
+    s.parts.roam.awake-=1
+    bit_set(mut l.away,who-1,false)
+    s.objects[i].id=SPAWN_ID
+    release(mut s,i)
+}
+
+/// A row for one more changed actor. When all are taken, one that is awake
+/// gives up its own: nothing is lost, because it is written down again when it
+/// goes to sleep. Otherwise something is from now on as the world has it, and
+/// that is counted: the one left longest ago, but an important one only for
+/// another important one. None if all here matter more than the new one.
+priv fn spare_spot(mut r:Roam,rank:u32) -> Option<u64> {
+    for k in 0u64..SPOTS { if r.spots[k].who==0 { return .Some(k) } }
+    let up=[0u32;512]
+    for who in r.who { if who>0 { bit_set(mut up,who-1,true) } }
+    for k in 0u64..SPOTS { if bit_in(up,r.spots[k].who-1) { return .Some(k) } }
+    r.forgot=bump(r.forgot)
+    let best:Option<u64> = .None
+    for k in 0u64..SPOTS {
+        let p=r.spots[k]
+        if p.rank>rank { continue }
+        if best is .Some(b) { if (p.rank,p.stamp)>=(r.spots[b].rank,r.spots[b].stamp) { continue } }
+        best=.Some(k)
+    }
+    best
+}
+
+/// A copy leaves the table. If it came from a square, it never comes back.
+priv fn retire(mut s:State,i:u64) {
+    let who=s.parts.roam.who[i]
+    if who==0 { return }
+    s.parts.roam.who[i]=0
+    s.parts.roam.awake-=1
+    s.objects[i].id=SPAWN_ID         // the place is a plain one again
+    forget_actor(mut s.parts.roam,who-1)
+}
+
+priv fn forget_actor(mut r:Roam,number:u32) {
+    bit_set(mut r.done,number,true)
+    if spot_of(r,number+1) is .Some(k) { r.spots[k]=Spot {} }
+}
+
+/// Rules may name one actor by the ID that it has in the world. Such a
+/// subject is stored as the negated ID, because it has no place in the table.
+priv fn notice(mut s:State,event:i32,i:u64) {
+    if s.parts.roam.who[i]==0 { return }
+    let id=s.objects[i].id.to_i32()
+    for r in 0u64..s.rule_count.to_u64() {
+        if rule(s,r,1)== -id && rule(s,r,0)==event { s.parts.roam.hits[r]=bump(s.parts.roam.hits[r]) }
+    }
+}
+
+/// A rule takes something out of the world or puts it back as it was.
+priv fn change_world(mut s:State,l:Land,square:u32,id:u32,gone:bool) {
+    s.flow_tick=0
+    rouse_all(mut s)
+    if !uses(s,STREAMING) { return }
+    if !gone { s.parts.roam.unstick=1 }
+    if !l.is_empty() && l.at[square.to_u64()]>0 {
+        // Without its square nobody knows whether it acts. Then the tick comes again.
+        let n=l.at[square.to_u64()].to_u64()-1
+        let crew=crew_of(l,n) ?? return
+        for a in crew {
+            if a.id!=id { continue }
+            if !gone {
+                bit_set(mut s.parts.roam.done,a.number,false)
+                return
+            }
+            for i in s.base.to_u64()..s.count.to_u64() {
+                if s.parts.roam.who[i]==a.number+1 { release(mut s,i) }
+            }
+            forget_actor(mut s.parts.roam,a.number)
+            return
+        }
+    }
+    clear_scenery(mut s.parts.roam,square,id,gone)
+}
+
+priv fn pair(r:Roam,k:u64) -> u64 { (r.cleared[2*k].to_u64()<<32)|r.cleared[2*k+1].to_u64() }
+
+priv fn clear_scenery(mut r:Roam,square:u32,id:u32,gone:bool) {
+    let key=(square.to_u64()<<32)|id.to_u64()
+    let n=r.clear.to_u64()
+    let at=for k in 0u64..n { if pair(r,k)>=key { break k } } else { n }
+    let here=at<n && pair(r,at)==key
+    if here==gone || (gone && n==CLEARED) { return }
+    if gone {
+        for k in 0u64..n-at { for w in 0u64..2 { r.cleared[2*(n-k)+w]=r.cleared[2*(n-k-1)+w] } }
+        r.cleared[2*at]=square
+        r.cleared[2*at+1]=id
+        r.clear+=1
+    } else {
+        for k in at..n-1 { for w in 0u64..2 { r.cleared[2*k+w]=r.cleared[2*k+2+w] } }
+        r.cleared[2*n-2]=0
+        r.cleared[2*n-1]=0
+        r.clear-=1
+    }
+}
+
+/// One bit for each actor that the squares must not show: awake or gone.
+/// False when the game has none, and then `bits` is as it was.
+pub fn absent_actors(s:State,mut bits:[u32]) -> bool {
+    if !uses(s,STREAMING) || bits.len()!=512 { return false }
+    for i in 0u64..512 { bits[i]=s.parts.roam.done[i] }
+    for i in s.base.to_u64()..s.count.to_u64() {
+        if s.parts.roam.who[i]>0 { bit_set(mut bits,s.parts.roam.who[i]-1,true) }
+    }
+    true
+}
+
+// ---- From level to level ---------------------------------------------------
+
+/// Bytes about one world: its hash, then what visit_kept writes.
+pub const KEPT:u64 = 13352
+
+/// What later levels need after this one: a part for each world, the ones from
+/// before included. Empty without `keep`, so other games carry what they did.
+pub fn kept_after(s:State,before:[u8]) -> Vec<u8> {
+    let out:Vec<u8> = []
+    let mine=if s.status==WON && uses(s,STREAMING) && s.parts.roam.keep==1 { world_bytes(s.parts.roam) } else { [0u8;32] }
+    for k in 0u64..before.len()/KEPT {
+        let part=before[k*KEPT..(k+1)*KEPT]
+        if mine==[0u8;32] || part[0..32]!=mine { out.push_bytes(part) }
+    }
+    if mine!=[0u8;32] {
+        let t=Tape { bytes:std.bytes.Bytes.with_capacity(KEPT) }
+        t.bytes.push_bytes(mine)
+        let r=s.parts.roam.clone()
+        // Those still awake sleep where they are. Ticks begin again.
+        for i in s.base.to_u64()..s.count.to_u64() {
+            if r.who[i]==0 { continue }
+            if is(s.live[i],DYING) { forget_actor(mut r,r.who[i]-1) } else { jot(s,mut r,i) }
+            r.who[i]=0
+        }
+        for k in 0u64..SPOTS { r.spots[k].stamp=0 }
+        visit_kept(mut t,mut r)
+        out.push_bytes(t.bytes.view_of())
+    }
+    out
+}
+
+priv fn world_bytes(r:Roam) -> [u8;32] {
+    let out=[0u8;32]
+    for i in 0u64..32 { out[i]=((r.world[i/4]>>(i%4*8).to_u32())&255).to_u8() }
+    out
+}
+
+/// At tick 0. False for bytes that kept_after cannot have made.
+priv fn recall(mut s:State,kept:[u8]) -> bool {
+    if kept.len()%KEPT!=0 || kept.len()>KEPT*MAX_LEVELS { return false }
+    for k in 0u64..kept.len()/KEPT {
+        let part=kept[k*KEPT..(k+1)*KEPT]
+        let bytes=std.bytes.Bytes.with_capacity(KEPT-32)
+        bytes.push_bytes(part[32..KEPT])
+        let t=Tape { bytes,reading:true }
+        let r=Roam {}
+        visit_kept(mut t,mut r)
+        if !sound_kept(r) { return false }
+        if !uses(s,STREAMING) || s.parts.roam.keep!=1 || part[0..32]!=world_bytes(s.parts.roam) { continue }
+        s.parts.roam.done=r.done
+        s.parts.roam.clear=r.clear
+        s.parts.roam.forgot=r.forgot
+        s.parts.roam.cleared=r.cleared
+        s.parts.roam.spots=r.spots
+    }
+    true
+}
+
+// ---- Loaded states ---------------------------------------------------------
+
+priv fn sound_kept(r:Roam) -> bool {
+    if r.clear.to_u64()>CLEARED { return false }
+    for k in 0u64..CLEARED {
+        if k<r.clear.to_u64() {
+            if r.cleared[2*k]>4095 || r.cleared[2*k+1]==0 || r.cleared[2*k+1]>ID_LIMIT.to_u32() || (k>0 && pair(r,k)<=pair(r,k-1)) { return false }
+        } else if pair(r,k)!=0 { return false }
+    }
+    let seen=[0u32;512]
+    for p in r.spots {
+        if p.who>ACTORS || p.rank>1 || p.life<0 || p.life>COLUMN_HIGH[10] || !bounded(p.x,WORLD) || !bounded(p.y,WORLD) || !bounded(p.z,WORLD) { return false }
+        if p.who==0 { continue }
+        if bit_in(seen,p.who-1) || bit_in(r.done,p.who-1) { return false }
+        bit_set(mut seen,p.who-1,true)
+    }
+    true
+}
+
+priv fn sound_roam(s:State,o:State) -> bool {
+    let r=s.parts.roam
+    if r.wake!=o.parts.roam.wake || r.keep!=o.parts.roam.keep || r.world!=o.parts.roam.world || r.unstick>1 || !sound_kept(r) { return false }
+    let seen=[0u32;512]
+    let awake=0u32
+    for i in 0u64..128 {
+        if r.who[i]==0 { continue }
+        if i<s.base.to_u64() || i>=s.count.to_u64() || (s.live[i]&(PRESENT|DYING))==0 || r.who[i]>ACTORS { return false }
+        if bit_in(seen,r.who[i]-1) || bit_in(r.done,r.who[i]-1) || !streams(s.role[i]) { return false }
+        bit_set(mut seen,r.who[i]-1,true)
+        awake+=1
+    }
+    r.awake==awake
+}

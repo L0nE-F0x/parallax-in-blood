@@ -63,25 +63,25 @@ test "a search state that was dropped comes back exactly" {
     let p=Pilot { run:Run { s:from.clone() },style:Style {},dice:1,work:WORK }
     let leaves:Vec<Leaf> = [Leaf { parent:FAR,hold:Hold {} }]
     let place:Vec<u32> = [0]
-    let pool:Vec<play.State> = [from.clone()]
+    let pool:Vec<Vec<u8>> = [play.dump(from)]
     let s=from.clone()
     for n in 0u32..6 {
         let h=Hold { ticks:12,x:n.to_i32()*30-60,z:-100,keys:if n==3 { play.DASH } else { 0 } }
         let _=try_hold(mut s,h)
         leaves.push(Leaf { parent:n,hold:h })
         place.push(n+1)
-        pool.push(s.clone())
+        pool.push(play.dump(s))
     }
     let want=play.digest(s)
-    assert play.digest(state_of(mut p,from,leaves,place,pool,7,6))==want && p.work==WORK
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT,7,6))==want && p.work==WORK
     // Leaf 6 is no longer kept, then none is, then it was never opened.
-    pool[6]=from.clone()
-    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+6+1,6))==want && p.work<WORK
-    for i in 0u64..7 { pool[i]=play.State {} }
-    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+100,6))==want
-    pool[5]=play.State {}
+    pool[6]=play.dump(from)
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT,KEPT+6+1,6))==want && p.work<WORK
+    for i in 0u64..7 { pool[i]=play.dump(play.State {}) }
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT,KEPT+100,6))==want
+    pool[5]=play.dump(play.State {})
     place[6]=FAR
-    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT+100,6))==want
+    assert play.digest(state_of(mut p,from,leaves,place,pool,KEPT,KEPT+100,6))==want
 }
 
 test "who runs out of thinking says that, and never that something is out of reach" {
@@ -113,8 +113,9 @@ test "several seeds share one budget, and a game with too little of it does not 
     let bytes=play.encode(d,SHAPES) ?? { assert false; [] }
     let s=play.State {}
     assert play.start(mut s,bytes,5)
+    let nowhere=play.Land {}
     // The games without a player are paid from the same purse.
-    let (_,used)=lazy_words(bytes,s,7200,1)
+    let (_,used)=lazy_words(bytes,s,7200,1,mut nowhere)
     assert used>0
     for seed in 5u32..8 {
         assert play.start(mut s,bytes,seed)
@@ -122,10 +123,10 @@ test "several seeds share one budget, and a game with too little of it does not 
         assert cost>0
         used+=if seed<7 { cost } else { cost/3 }
     }
-    let short=several_json(bytes,"expert",5,9,7200,used)
+    let short=several_json(bytes,"expert",5,9,7200,used,mut nowhere)
     assert std.text.contains(short,"\"of\":2,") && std.text.contains(short,"\"code\":\"stopped_early\"")
     assert std.text.contains(short,"Only the first 2 of 9 games") && std.text.contains(short,"--seed 7.")
-    let whole=several_json(bytes,"expert",5,3,7200,SERIES_WORK)
+    let whole=several_json(bytes,"expert",5,3,7200,SERIES_WORK,mut nowhere)
     assert std.text.contains(whole,"\"of\":3,") && !std.text.contains(whole,"stopped_early")
 }
 
@@ -150,4 +151,14 @@ test "a tick is priced by what is in the scene" {
         put(mut crowd,one,6,50)
     }
     assert price_of(few)<400 && price_of(started(crowd))>40000
+}
+
+test "water, people and loose bodies raise the price of a tick" {
+    let s=started(world_of(0))
+    let plain=price_of(s)
+    s.parts.water.used=2048
+    s.parts.crowd.count=512
+    assert price_of(s)==plain
+    s.parts.used=1u32<<play.WATER.to_u32()|1u32<<play.CROWD.to_u32()
+    assert price_of(s)>plain+150000
 }

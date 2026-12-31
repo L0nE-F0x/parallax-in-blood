@@ -34,13 +34,21 @@ priv fn start_sound(mut s:State,number:i32,k:Option<u64>) {
     }
 }
 
+/// A loop belongs to a sound and a place. Offers must know whether
+/// that pair can start before they spend anything.
+priv fn loop_slot(s:State,number:i32,k:Option<u64>) -> Option<(u64,u32)> {
+    if !is_sound(number) { return .None }
+    let place=if k is .Some(i) { if !present(s,i) { return .None } ; i.to_u32()+1 } else { 0u32 }
+    let word=number.to_u32()+place*256
+    for w in s.loops { if w==word { return .None } }
+    for i in 0u64..MOST_LOOPS { if s.loops[i]==0 { return .Some((i,word)) } }
+    .None
+}
+
 /// Again and again, until it is stopped or its object is gone.
 priv fn start_loop(mut s:State,number:i32,k:Option<u64>) {
-    if !is_sound(number) { return }
-    let place=if k is .Some(i) { if !present(s,i) { return } ; i.to_u32()+1 } else { 0u32 }
-    let word=number.to_u32()+place*256
-    for w in s.loops { if w==word { return } }
-    for i in 0u64..MOST_LOOPS { if s.loops[i]==0 { s.loops[i]=word; return } }
+    let (i,word)=loop_slot(s,number,k) ?? return
+    s.loops[i]=word
 }
 
 /// Number 0 is every loop, and no object every place. The event ends effects and

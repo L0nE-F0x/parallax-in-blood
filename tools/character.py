@@ -102,7 +102,7 @@ SCHEMA = {
             "type": "object", "additionalProperties": False,
             "properties": {key: {"enum": sorted({v for kind in FEATURES.values() for v in kind.get(key, ())})}
                            for key in dict.fromkeys(k for kind in FEATURES.values() for k in kind)},
-            "description": "Per kind. " + " ".join(
+            "description": "Per kind. Ears are animal ears: people have none. " + " ".join(
                 f"{kind}: " + ", ".join(f"{k} {'|'.join(v)}" for k, v in rows.items()) + "." for kind, rows in FEATURES.items()),
         },
         "accessories": {

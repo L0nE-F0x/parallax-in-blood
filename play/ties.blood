@@ -1,0 +1,232 @@
+namespace play
+
+// Joints between loose bodies, or between one and something that no force
+// moves: a wall, a platform, a point of the world. Where things stand at the
+// start says how they are tied, so an author places a gate shut and gives the
+// hinge. A joint holds only while both of its ends are in the game, which lets
+// a rule or a shot cut a rope: hide or break what it hangs on.
+pub const TIES:u64 = 64
+priv const TIE_COLUMNS:u64 = 20
+priv const BROKEN:u32 = 1
+
+@repr(C)
+pub struct Ties {
+    pub count:u32 = 0
+    pub spare:u32 = 0
+    pub rows:[i32;1280] = [0;1280]      // the columns of the scene. a, b and link are places in the table + 1
+    pub push:[i32;448] = [0;448]        // impulses of the last tick, 1/16384 N·s
+    pub bits:[u32;64] = [0;64]
+}
+
+priv fn tie(s:State,j:u64,c:u64) -> i32 { s.parts.ties.rows[j*TIE_COLUMNS+c] }
+
+priv fn start_ties(mut s:State,t:Table) {
+    s.parts.ties.count=t.rows.len().to_u32()
+    for j in 0u64..t.rows.len() {
+        for c in 0u64..TIE_COLUMNS {
+            let v=t.rows[j][c]
+            if (c<2 || c==18) && v>0 {
+                v=for i in 0u64..s.base.to_u64() { if s.objects[i].id==v.to_u32() { break i.to_i32()+1 } } else { 0 }
+            }
+            s.parts.ties.rows[j*TIE_COLUMNS+c]=v
+        }
+    }
+}
+
+/// Middle and axes of thing i as it was placed.
+priv fn placed(s:State,i:u64) -> ([f64;3],[[f64;3];3]) {
+    let high=if is_loose(s,i) { half_of(s.parts.loose.body[i])[1] } else { s.tall[i]*0.5 }
+    ([s.home_x[i],s.home_y[i]+high,s.home_z[i]],axes_of(upright(s.parts.loose.body[i].yaw)))
+}
+
+/// Centimetres from the middle of its base, in its own axes, to metres from its middle.
+priv fn from_base(s:State,i:u64,x:i32,y:i32,z:i32) -> [f64;3] {
+    let (c,_)=placed(s,i)
+    [x.to_f64()/100.0,y.to_f64()/100.0-(c[1]-s.home_y[i]),z.to_f64()/100.0]
+}
+
+priv fn joint_of(s:State,j:u64) -> engine.RigidJoint {
+    let a=(tie(s,j,0)-1).to_u64()
+    let far=tie(s,j,1)>0
+    let b=(std.num.max(1,tie(s,j,1))-1).to_u64()
+    let kind=tie(s,j,2).to_u32()
+    let q=engine.RigidJoint { kind,at:from_base(s,a,tie(s,j,3),tie(s,j,4),tie(s,j,5)),strong:tie(s,j,17).to_f64() }
+    let (ca,ra)=placed(s,a)
+    let (cb,rb)=if far { placed(s,b) } else { ([0.0f64;3],axes_of([0.0,0.0,0.0,1.0])) }
+    let spot=along3(ca,out_of(ra,q.at),1.0)
+    if kind==engine.JOINT_ROPE || kind==engine.JOINT_SPRING {
+        let to=[tie(s,j,14),tie(s,j,15),tie(s,j,16)]
+        q.to=if far { from_base(s,b,to[0],to[1],to[2]) } else { [to[0].to_f64()/100.0,to[1].to_f64()/100.0,to[2].to_f64()/100.0] }
+        let d=along3(along3(cb,out_of(rb,q.to),1.0),spot,-1.0)
+        q.length=if tie(s,j,11)>0 { tie(s,j,11).to_f64()/100.0 } else { dot3(d,d).sqrt() }
+        q.stiff=tie(s,j,12).to_f64()
+        q.damp=tie(s,j,13).to_f64()
+        return q
+    }
+    q.to=into(rb,along3(spot,cb,-1.0))
+    let k=tie(s,j,6).to_u64()
+    q.axis[k]=1.0
+    q.side[(k+1)%3]=1.0
+    q.axis_b=into(rb,out_of(ra,q.axis))
+    q.side_b=into(rb,out_of(ra,q.side))
+    q.low=tie(s,j,7).to_f64()/360.0*TURN
+    q.high=tie(s,j,8).to_f64()/360.0*TURN
+    q.limited=tie(s,j,7)!=0 || tie(s,j,8)!=0
+    q.turn=tie(s,j,9).to_f64()/360.0*TURN
+    q.force=tie(s,j,10).to_f64()
+    q
+}
+
+/// Does joint j hold in this tick?
+priv fn tied(s:State,j:u64) -> bool {
+    if is(s.parts.ties.bits[j],BROKEN) { return false }
+    let a=(tie(s,j,0)-1).to_u64()
+    if !present(s,a) { return false }
+    tie(s,j,1)==0 || is_solid(s,(tie(s,j,1)-1).to_u64())
+}
+
+/// Thing i came or went. What is tied to it may now move, however far away.
+priv fn rouse_tied(mut s:State,i:u64) {
+    if !uses(s,JOINTS) { return }
+    for j in 0u64..s.parts.ties.count.to_u64() {
+        let ends=(tie(s,j,0),tie(s,j,1))
+        if ends.0!=i.to_i32()+1 && ends.1!=i.to_i32()+1 { continue }
+        for end in [ends.0,ends.1] { if end>0 { s.parts.loose.body[(end-1).to_u64()].quiet=0 } }
+    }
+}
+
+/// Give the solver the joints that hold. Returns which they are.
+priv fn tie_joints(s:State,mut c:LooseCast) -> Vec<u64> {
+    let out:Vec<u64> = []
+    if !uses(s,JOINTS) { return out }
+    let world=c.w.things.len()
+    for j in 0u64..s.parts.ties.count.to_u64() {
+        if !tied(s,j) { continue }
+        let q=joint_of(s,j)
+        q.a=c.at[(tie(s,j,0)-1).to_u64()]
+        q.b=if tie(s,j,1)>0 { c.at[(tie(s,j,1)-1).to_u64()] } else { world }
+        if q.a==1000 || q.b==1000 { continue }
+        for k in 0u64..7 { q.push[k]=s.parts.ties.push[j*7+k].to_f64()/16384.0 }
+        c.w.joints.push(q)
+        out.push(j)
+    }
+    out
+}
+
+priv fn keep_joints(mut s:State,c:LooseCast,which:Vec<u64>) {
+    if !uses(s,JOINTS) { return }
+    for n in 0u64..which.len() {
+        let j=which[n]
+        let q=c.w.joints[n]
+        for k in 0u64..7 { s.parts.ties.push[j*7+k]=limit(q.push[k]*16384.0,-2000000000.0,2000000000.0).to_i32() }
+        if q.torn {
+            s.parts.ties.bits[j]|=BROKEN
+            let a=(tie(s,j,0)-1).to_u64()
+            emit_at(mut s,E_SPARK,a)
+            for end in [tie(s,j,0),tie(s,j,1)] { if end>0 { s.parts.loose.body[(end-1).to_u64()].quiet=0 } }
+        }
+    }
+}
+
+/// Links along every rope that names a model for them. They stretch over the
+/// whole way, and hang through by what the rope is longer.
+priv fn tie_rows(s:State,mut e:Extras) {
+    for j in 0u64..s.parts.ties.count.to_u64() {
+        let n=tie(s,j,19)
+        let model=tie(s,j,18)
+        if n==0 || model==0 || !tied(s,j) { continue }
+        let q=joint_of(s,j)
+        let a=s.parts.loose.body[(tie(s,j,0)-1).to_u64()]
+        let p=along3(a.center,out_of(axes_of(a.rotation),q.at),1.0)
+        let to=q.to
+        if tie(s,j,1)>0 {
+            let k=(tie(s,j,1)-1).to_u64()
+            to=if is_loose(s,k) {
+                let b=s.parts.loose.body[k]
+                along3(b.center,out_of(axes_of(b.rotation),q.to),1.0)
+            } else {
+                let o=s.objects[k]
+                along3([o.x,o.y+s.tall[k]*0.5,o.z],out_of(axes_of(upright(o.yaw)),q.to),1.0)
+            }
+        }
+        let way=along3(to,p,-1.0)
+        let far=dot3(way,way).sqrt()
+        // The height of a flat arc whose length is that of the rope.
+        let sag=if q.kind==engine.JOINT_ROPE && q.length>far { (0.375*far*(q.length-far)).sqrt() } else { 0.0 }
+        let tall=larger(0.001,s.tall[(model-1).to_u64()]/s.size[(model-1).to_u64()])
+        let from=p
+        for i in 1i32..=n {
+            let f=i.to_f64()/n.to_f64()
+            let next=along3(p,way,f)
+            next[1]-=4.0*sag*f*(1.0-f)
+            let d=along3(next,from,-1.0)
+            let long=larger(0.000001,dot3(d,d).sqrt())
+            // The shortest turn from +Y to the way of the link.
+            let r=[d[2]/long,0.0,-d[0]/long,1.0+d[1]/long]
+            let size=(r[0]*r[0]+r[2]*r[2]+r[3]*r[3]).sqrt()
+            let z=if size<0.0001 { [1.0f64,0.0,0.0,0.0] } else { [r[0]/size,0.0,r[2]/size,r[3]/size] }
+            e.add([from[0].to_f32(),from[1].to_f32(),from[2].to_f32(),z[0].to_f32(),z[1].to_f32(),z[2].to_f32(),z[3].to_f32(),
+                (long/tall).to_f32(),(-model).to_f32(),(8388608+j.to_i32()*64+i).to_f32(),0.0,0.0])
+            from=next
+        }
+    }
+}
+
+priv fn visit_ties(mut t:Tape,mut q:Ties) {
+    t.word(mut q.count)
+    t.word(mut q.spare)
+    t.numbers(mut q.rows)
+    t.numbers(mut q.push)
+    t.words(mut q.bits)
+}
+
+priv fn sound_ties(s:State,o:State) -> bool {
+    if s.parts.ties.count!=o.parts.ties.count || s.parts.ties.spare!=0 || s.parts.ties.rows!=o.parts.ties.rows { return false }
+    for j in 0u64..TIES {
+        if s.parts.ties.bits[j]>1 || (j>=s.parts.ties.count.to_u64() && s.parts.ties.bits[j]!=0) { return false }
+    }
+    true
+}
+
+priv fn is_placed(doc:Doc,id:i32) -> bool { for p in doc.items { if p.id==id { return true } } ; false }
+
+/// What does not fit together in both systems.
+priv fn loose_faults(doc:Doc,mut out:Vec<Issue>) {
+    let bodies:Vec<i32> = []
+    if doc.table(BODIES) is .Some(t) {
+        for r in doc.systems[t].rows {
+            bodies.push(r[0])
+            let role=role_of(doc,r[0])
+            if !is_placed(doc,r[0]) { report(mut out,"body_target",r[0],"Body ${r[0]} has no placement. Add the placement or remove the row."); continue }
+            let .Some(i)=doc.find(r[0]) else { continue }
+            if role!=SCENERY && role!=CRATE && role!=WALL && role!=HAZARD {
+                report(mut out,"body_role",r[0],"${r[0]} is a ${ROLES[role.to_u64()]}, and that cannot be a loose body. Use scenery, crate, wall or hazard, or remove its row from bodies.")
+            } else if doc.components[i][2]!=STILL {
+                report(mut out,"body_motion",r[0],"${r[0]} is a loose body and has the motion ${MOTIONS[doc.components[i][2].to_u64()]}. Physics moves it, so set its motion to still.")
+            }
+            if doc.table(WATER) is .Some(w) { for f in doc.systems[w].rows {
+                if f[W_ID]==r[0] && f[W_PART]==PART_FLOAT { report(mut out,"body_float",r[0],"${r[0]} is a loose body and floats by its mass. Remove its float row from water and set mass, in kg, in bodies.") }
+            } }
+        }
+    }
+    let .Some(t)=doc.table(JOINTS) else { return }
+    if bodies.is_empty() { report(mut out,"joint_bodies",0,"Joints need the bodies system. Add a row to bodies for what they hold."); return }
+    let rows=doc.systems[t].rows
+    for j in 0u64..rows.len() {
+        let r=rows[j]
+        if !bodies.contains(r[0]) { report(mut out,"joint_end",r[0],"Joint $j holds ${r[0]}, which is no loose body. Add it to bodies, or put the loose thing in a and the fixed one in b.") }
+        if r[1]!=0 && !bodies.contains(r[1]) {
+            let role=role_of(doc,r[1])
+            let solid=if doc.find(r[1]) is .Some(i) { role==WALL || role==CRATE || role==PLATFORM || role==DOOR || has(doc.components[i][11],SOLID) } else { false }
+            if !solid { report(mut out,"joint_end",r[1],"Joint $j ends at ${r[1]}, which is neither a loose body nor solid. Give it the solid flag or a wall's role, or set b to 0 for a point of the world.") }
+        }
+        if r[0]==r[1] { report(mut out,"joint_end",r[0],"Joint $j ties ${r[0]} to itself. Choose another b.") }
+        for end in [r[0],r[1]] {
+            if doc.find(end) is .Some(i) { if is_template(doc.components[i]) { report(mut out,"joint_template",end,"Joint $j ends at the template $end. Joints hold placements that are in the scene from the start.") } }
+        }
+        if r[7]>r[8] { report(mut out,"joint_angles",r[0],"Joint $j turns from ${r[7]} to ${r[8]} degrees. low must not be above high.") }
+        if r[2]==engine.JOINT_SPRING.to_i32() && r[12]==0 { report(mut out,"joint_spring",r[0],"Joint $j is a spring without stiffness. For ${r[0]} try its mass in kg times 100.") }
+        if (r[18]>0)!=(r[19]>0) { report(mut out,"joint_links",r[0],"Joint $j needs both link, the placement whose model is drawn along it, and links, how many. Set both or neither.") }
+        if r[18]>0 && !is_placed(doc,r[18]) { report(mut out,"joint_links",r[18],"Joint $j draws links like ${r[18]}, which has no placement. Use one from the scene, best a template.") }
+    }
+}

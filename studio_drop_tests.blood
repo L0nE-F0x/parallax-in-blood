@@ -1,0 +1,111 @@
+namespace parallax
+
+priv fn drop_scene(count:i32) -> Journey {
+    let j=grid_fixture()
+    j.editor.scene.count=count.to_u64()
+    j.pilot.x=0.0
+    j.pilot.y=30.0
+    j.pilot.z=0.0
+    j.pilot.yaw=0.0
+    j.pilot.pitch= -std.f64.PI/2.0
+    attach_props(mut j)
+    j
+}
+
+test "a dropped model is added unless it lies on an object, and Enter never replaces" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=drop_scene(0)
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    project_pick_none(mut j)
+    // Far away from every object.
+    j.pilot.x=900.0
+    let d=drop_plan(p,j,[],["/a/Monkey.glb"],0.0,0.0)
+    assert d.text.is_empty() && d.note.is_empty() && d.slot== -1
+    // With a selection there is a question. Enter adds.
+    assert project_select(mut j,0)
+    let slot=j.editor.scene.items[0].slot
+    d=drop_plan(p,j,[],["/a/Monkey.glb"],0.0,0.0)
+    assert d.slot==slot && d.steps==[DROP_ADD,DROP_SWAP,0] && d.main==0 && d.text.starts_with("Add a model or replace ")
+    // A picture asks for what it does.
+    d=drop_plan(p,j,[],["/a/Wood.JPG"],0.0,0.0)
+    assert d.steps==[DROP_SWAP,DROP_ADD,0] && d.text.starts_with("Use as texture on ") && !d.text.contains("Replace")
+    // Several models never replace anything.
+    d=drop_plan(p,j,[],["/a/One.glb","/a/Two.fbx"],0.0,0.0)
+    assert d.text.is_empty() && d.note.is_empty() && d.files.len()==2
+    // A full tray cannot take one more, and then Enter cancels.
+    p.slots=MAX_SLOTS
+    d=drop_plan(p,j,[],["/a/Monkey.glb"],0.0,0.0)
+    assert d.steps==[DROP_SWAP,0] && d.main==1
+    project_pick_none(mut j)
+    j.pilot.x=900.0
+    d=drop_plan(p,j,[],["/a/Monkey.glb"],0.0,0.0)
+    assert d.text.is_empty() && d.note.contains("full with 24 models")
+}
+
+test "a dropped folder of files gives its models, and what belongs to them stays with them" {
+    assert drop_files(["/m/Crate.obj","/m/Crate.mtl","/m/Crate.png","/m/tex/Side.jpg","/n/Sign.png","/m/data.bin"])==["/m/Crate.obj","/n/Sign.png"]
+    assert drop_files(["/m/Crate.mtl"]).is_empty() && drop_files(["/m/a.glb","/m/b.png"]).len()==2
+    assert is_picture("x/y.WebP") && !is_picture("x/y.glb") && !is_picture("png")
+    assert plain_line("Bäume.glb",40).ends_with("ume.glb") && plain_line("abcdef",3)=="abc.."
+    assert first_words(" One. Two.")==" One." && first_words("Only")=="Only"
+}
+
+test "names show no import code, not even two of them" {
+    assert model_name("models/stump_cfcd24fd10b558a2-283329221863637.glb")=="Stump"
+    assert plain_stem("stump_cfcd24fd10b558a2")=="stump" && plain_stem("wall_2024")=="wall_2024"
+    let raw=Vec.filled(512,0u8)
+    let text=std.bytes.of_str("stump_cfcd24fd10b558a2-283329221863637.glb")
+    for i in 0u64..text.len() { raw[i]=text[i] }
+    let out=Vec.filled(512,0u8)
+    shelf_titles(raw.view_of(),mut out.view_of_mut(),1)
+    assert widget_text(out.slice(0,256).view_of())=="Stump"
+}
+
+test "a replacement is a step of its own that knows the file before it" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=drop_scene(0)
+    project_begin(mut p,mut j)
+    assert install_layout(mut j,"$NODE_HEADER$NODE_BODY",true)
+    let n=j.editor.undo.len()
+    remember_swap(mut j,1,"models/old.glb","{a}","{b}")
+    assert j.editor.undo.len()==n+1 && j.editor.undo[n].swaps.len()==1 && j.editor.undo[n].swaps[0].path=="models/old.glb"
+    // An ordinary edit after it has none.
+    assert project_select(mut j,0) && command(mut j,'2')
+    assert j.editor.undo[n+1].swaps.is_empty()
+}
+
+test "an end without a question keeps the edits, also beside an earlier draft or a changed file" {
+    provide { std.sys.Host } {
+        let root="bin/last-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        std.sys.write_text("$root/parallax.json",GRID_PROJECT)?
+        std.sys.write_text("$root/${p.scene}","$NODE_HEADER$NODE_BODY")?
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        assert project_reload(mut p,mut j)
+        let name=draft_name(p)
+        // Nothing to keep leaves nothing behind.
+        let d=Draft {}
+        assert draft_end(mut d,p,j) && !std.sys.Fs.exists("$root/$name")?
+        assert project_select(mut j,0) && command(mut j,'2') && project_dirty(p,j)
+        std.sys.write_text("$root/$name","an earlier draft")?
+        assert draft_end(mut d,p,j)
+        let prior=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("an earlier draft")))}"
+        assert std.sys.Fs.read_text("$root/$prior")?=="an earlier draft"
+        let want=encode_layout(j.editor.scene,j.settings)
+        // The next start gets the edits back.
+        let again=grid_fixture()
+        again.editor.slots=p.slots
+        assert project_reload(mut p,mut again) && encode_layout(again.editor.scene,again.settings)!=want
+        let next=Draft {}
+        assert draft_restore(mut next,p,mut again) && encode_layout(again.editor.scene,again.settings)==want
+        // A file that another program changed does not cost them either.
+        std.sys.Fs.remove("$root/$name")?
+        std.sys.write_text("$root/${p.scene}","$NODE_HEADER$NODE_BODY\n")?
+        assert !project_current(p) && draft_end(mut (Draft {}),p,j) && std.sys.Fs.exists("$root/$name")?
+    }
+}

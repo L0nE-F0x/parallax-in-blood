@@ -1,0 +1,63 @@
+namespace parallax
+
+priv fn row_of(x:f32,q:[f32;4],like:f32,own:f32) -> Vec<f32> {
+    [x,0.5,-2.0,q[0],q[1],q[2],q[3],1.0,like,own,0.0,0.0]
+}
+
+priv fn close(a:f32,b:f32) -> bool { (a-b).abs()<0.00001 }
+
+test "a turned row is the matrix of the same upright thing, and lies down when told" {
+    let half=0.35f64
+    let a=turned([1.0,2.0,3.0,0.0,half.sin(),0.0,half.cos(),1.0],0.0,1.5)
+    let b=engine.trs_y(1.0,2.0,3.0,0.7,1.5)
+    for k in 0u64..16 { assert close(a[k],b[k]) }
+    // A quarter turn about z puts the top at -x.
+    let r=0.5f64.sqrt()
+    let c=turned([0.0,0.0,0.0,0.0,0.0,r,r,1.0],1.0,2.0)
+    assert close(c[4],-2.0) && close(c[5],0.0) && close(c[1],2.0) && close(c[13],1.0) && c[3]==0.0 && c[15]==1.0
+}
+
+test "rows of objects find their object by ID or by row, and others borrow a model" {
+    let e=HostExtras {}
+    let ids=[7u32,8,1073741830]
+    let rows=row_of(0.0,[0.0,0.0,0.0,1.0],8.0,8.0)
+    rows.append_copy(row_of(1.0,[0.0,0.0,0.0,1.0],-3.0,-3.0))
+    rows.append_copy(row_of(2.0,[0.0,0.0,0.0,1.0],7.0,500.0))
+    rows.append_copy(row_of(3.0,[0.0,0.0,0.0,1.0],99.0,501.0))
+    extras_read(mut e,move rows,ids,1)
+    assert e.own[1]==1 && e.own[2]==2 && e.own[0]==0 && e.like==[-1,-1,0,-1]
+    assert own_matrix(e,0,1.0,0.0).is_none() && own_matrix(e,2,1.0,0.0).is_some()
+}
+
+test "rows are mixed between ticks the short way round, and jump when put elsewhere" {
+    let e=HostExtras {}
+    let r=0.5f64.sqrt().to_f32()
+    extras_read(mut e,row_of(1.0,[0.0,0.0,0.0,1.0],7.0,500.0),[7u32],2)
+    extras_read(mut e,row_of(2.0,[0.0,0.0,-r,-r],7.0,500.0),[7u32],3)
+    let p=extra_pose(e,0,.Some(0),0.5)
+    let turn=(std.f64.PI/8.0).sin()
+    assert p[0]==1.5 && (p[5].abs()-turn).abs()<0.00001 && p[5]*p[6]>0.3
+    assert (p[3]*p[3]+p[4]*p[4]+p[5]*p[5]+p[6]*p[6]-1.0).abs()<0.00001
+    extras_read(mut e,row_of(5.0,[0.0,0.0,0.0,1.0],7.0,500.0),[7u32],4)
+    assert extra_pose(e,0,.Some(0),0.5)[0]==5.0
+    // Another thing in the same row does not slide over either.
+    extras_read(mut e,row_of(5.5,[0.0,0.0,0.0,1.0],7.0,501.0),[7u32],5)
+    assert extra_pose(e,0,.Some(0),0.5)[0]==5.5 && extra_pose(e,0,.None,0.5)[0]==5.5
+}
+
+test "a figure changes its gait smoothly and turns back the same way" {
+    let g=next_gait(Gait {},-4000001.0,1,1)
+    assert g.now==1 && g.before==1 && g.since==TURN_TICKS
+    for k in 0i32..6 { g=next_gait(g,-4000001.0,2,1); assert g.now==2 && g.before==1 && g.since==k }
+    let m=[0.0f32;16]
+    with_gait(mut m,g,12.5,77.0)
+    assert m[3]==12.5 && m[7].floor()==6.0 && (m[7]-6.0-5.0/18.0).abs()<0.0001 && m[11]>=0.0 && m[11]<1.0 && m[15]==77.0
+    // Five of eighteen there, so thirteen of eighteen back.
+    g=next_gait(g,-4000001.0,1,0)
+    assert g.now==1 && g.before==2 && g.since==13
+    g=next_gait(g,-4000001.0,1,99)
+    with_gait(mut m,g,12.5,77.0)
+    assert m[7]==5.0
+    // Somebody else in the row, or a thing at rest, has nothing to change from.
+    assert next_gait(g,-4000002.0,2,1).since==TURN_TICKS && next_gait(g,-4000001.0,0,1).now==0
+}

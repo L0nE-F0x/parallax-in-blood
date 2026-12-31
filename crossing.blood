@@ -187,6 +187,7 @@ priv fn replay_crossing(mut j: Journey,net: Network, profile: bool) -> u8 needs 
             std.sys.Stdio.write_out("Seam | frame $i | world X ${world_x(j)} | ${j.pilot.y} m ASL | $elapsed ns\n")?
         }
     }
+    if Desktop.replay_end(CROSSING_FRAMES)!=0 { return 1 }
     if !crossing_complete(j) || loading.len()!=65 || min_clearance<45.0 {
         std.sys.Stdio.eprintln("Crossing incomplete | ${j.islands.crossings} transitions | ${loading.len()} prefetch frames | minimum $min_clearance m at $closest")
         return 1
@@ -196,7 +197,7 @@ priv fn replay_crossing(mut j: Journey,net: Network, profile: bool) -> u8 needs 
     let n=frames.len()
     std.sys.Stdio.write_out("Rime > Ember > Rime | $n frames | ${distance.round()} m | ${min_clearance.round()} m min clearance | ${frames[n/2]} ns median | ${frames[n*95/100]} ns p95 | ${frames[n-1]} ns max at $worst | $slow above 16.67 ms\n")?
     std.sys.Stdio.write_out("Prefetch including draw | ${loading.len()} frames | ${loading[61]} ns p95 | ${loading[64]} ns max\n")?
-    if profile { std.sys.Stdio.write_out(engine.format_profile("crossing", engine.summary(prof)))? }
+    if profile { report_replay("crossing", prof, worst)? }
     if !audit_straits(mut j,net)? { return 1 }
     0
 }

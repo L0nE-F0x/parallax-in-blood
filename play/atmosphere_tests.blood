@@ -1,0 +1,60 @@
+namespace play
+
+priv fn with_air(move row:Vec<i32>) -> Doc {
+    let d=world_of(0)
+    d.systems=[Table { kind:ATMOSPHERE,rows:[move row] }]
+    d
+}
+
+test "an atmosphere changes no state, dump or digest" {
+    let d=with_air([90,12,60,150,200,150,50,120])
+    let s=begin(d)
+    d.systems=[]
+    let t=begin(d)
+    assert s.parts.used==0
+    for k in 0i32..200 {
+        assert step(mut s,if k<100 { 100 } else { 0 },50,0) && step(mut t,if k<100 { 100 } else { 0 },50,0)
+        assert digest(s)==digest(t)
+    }
+    assert dump(s)==dump(t)
+}
+
+test "without a row and with the usual one the light is exactly the same" {
+    let rows=looks(SETTING_DEFAULT,3,4,1)
+    assert air_of([])==AIR_USUAL && aired(rows,AIR_USUAL)==rows
+    let usual:Vec<i32> = []
+    for f in atmosphere_fields() { usual.push(f.usual) }
+    assert air_of(with_air(move usual).systems)==AIR_USUAL
+}
+
+test "the sun goes where the author puts it and stays a direction" {
+    let rows=looks(SETTING_DEFAULT,0,6,0)
+    for turn in [-180i32,-37,0,90,180] {
+        for height in [1i32,4,30,85] {
+            let a=AIR_USUAL
+            a[0]=turn
+            a[1]=height
+            let r=aired(rows,a)
+            let (x,y,z)=(r[4].to_f64(),r[5].to_f64(),r[6].to_f64())
+            assert (x*x+y*y+z*z-1.0).abs()<0.0001 && y>0.06
+            assert (y-sin_cos(larger(4.0,height.to_f64())/360.0).0).abs()<0.0001
+        }
+    }
+    let back=AIR_USUAL
+    back[0]=180
+    let r=aired(rows,back)
+    assert (r[4]+rows[4]).abs()<0.0001 && (r[6]+rows[6]).abs()<0.0001 && r[5]==rows[5]
+}
+
+test "every number of an atmosphere reaches its row and nothing else" {
+    let rows=looks(SETTING_DEFAULT,0,6,0)
+    let r=aired(rows,[0,0,100,200,50,300,0,0])
+    assert r[8]>rows[8] && r[10]<rows[10] && r[11]==rows[11]*2.0f32 && r[19]==rows[19]*0.5f32
+    assert r[58]==3.0f32 && r[47]==0.0f32 && r[57]>0.0f32 && r[57]<0.01f32
+    for i in [0u64,7,12,20,24,28,32,40,48,56,59] { assert r[i]==rows[i] }
+    let d=with_air([-90,20,-30,120,150,80,60,110])
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    let (back,_)=unpack(bytes.view_of()) ?? { assert false; (Doc {},[]) }
+    assert air_of(back.systems)==[-90,20,-30,120,150,80,60,110]
+    assert encode(with_air([0,86,0,100,100,100,100,100]),SHAPES).is_none()
+}

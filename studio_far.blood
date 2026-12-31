@@ -1,0 +1,571 @@
+namespace parallax
+
+// Things of the large world in Studio: select, move, turn, scale, copy and
+// remove, one or many at once. studio_plants.blood adds new ones. A change is a
+// line in a list and not in a file, so undo works as in the scene. The list lies over the squares that are loaded, and Save sends the
+// difference to tools/studio_world.py, which goes the way of project_patch.
+priv const FAR_NEW:i32 = 1500000000     // from here on: IDs of things that no file has yet
+priv const FAR_MOST:u64 = 4000          // changes between two saves, a call of project_patch takes 4096
+priv const FAR_GROUP:u64 = 1000         // selected at once
+
+// Centimetres and tenths of a degree, as in a square. y counts from the ground.
+@derive(Copy, Eq)
+pub struct FarThing {
+    x:i32 = 0
+    y:i32 = 0
+    z:i32 = 0
+    height:i32 = 100
+    yaw:i32 = 0
+    pitch:i32 = 0
+    roll:i32 = 0
+    slot:i32 = 0
+    flags:i32 = 0
+    template:i32 = 0
+    gone:bool = true
+}
+
+@derive(Copy, Eq)
+pub struct FarEdit {
+    id:i32 = 0
+    like:i32 = 0                // a copy has the name and the group of this one
+    was:FarThing = FarThing {}  // as the list found it
+    now:FarThing = FarThing {}
+}
+
+// A square with changes, as its file has it.
+pub struct FarKept {
+    row:u64 = 0
+    here:bool = false
+    place:regions.Row = regions.Row {}
+    items:Vec<regions.Item> = []
+}
+
+// The list is in the order of the IDs.
+priv fn far_at(list:Vec<FarEdit>,id:i32) -> Option<u64> {
+    let (low,past)=(0u64,list.len())
+    while low<past {
+        let mid=(low+past)/2
+        if list[mid].id==id { return .Some(mid) }
+        if list[mid].id<id { low=mid+1 } else { past=mid }
+    }
+    .None
+}
+
+priv fn far_order(mut list:Vec<FarEdit>) {
+    for i in 1u64..list.len() { if list[i-1].id>list[i].id { list.sort_by_key { e => e.id }; return } }
+}
+
+priv fn far_covers(a:Vec<FarEdit>,b:Vec<FarEdit>) -> bool {
+    for e in a {
+        let there=if far_at(b,e.id) is .Some(i) { b[i].now } else { e.was }
+        if there!=e.now && !(there.gone && e.now.gone) { return false }
+    }
+    true
+}
+
+/// Do both lists lead to the same world?
+priv fn far_same(a:Vec<FarEdit>,b:Vec<FarEdit>) -> bool { far_covers(a,b) && far_covers(b,a) }
+
+priv fn far_dirty(p:Project,j:Journey) -> bool { !far_same(p.saved.far,j.editor.far) }
+
+/// How many things are not as the file has them.
+priv fn far_unsaved(saved:Vec<FarEdit>,list:Vec<FarEdit>) -> u64 {
+    let n=0u64
+    for e in list {
+        let there=if far_at(saved,e.id) is .Some(i) { saved[i].now } else { e.was }
+        if there!=e.now && !(there.gone && e.now.gone) { n+=1 }
+    }
+    for e in saved { if far_at(list,e.id) is .None && e.now!=e.was { n+=1 } }
+    n
+}
+
+priv fn far_home(w:regions.World,t:FarThing) -> i32 {
+    let half=regions.HALF*100
+    let rx=(t.x+half).to_i64().div_floor((regions.SIZE*100).to_i64()).to_i32()
+    let rz=(t.z+half).to_i64().div_floor((regions.SIZE*100).to_i64()).to_i32()
+    regions.row_at(w,rx,rz)
+}
+
+/// The thing with this ID in a run of them. They are in the order of the IDs.
+priv fn far_seek(items:Vec<regions.Item>,first:u64,count:u64,id:i32) -> Option<u64> {
+    let (low,past)=(first,first+count)
+    while low<past {
+        let mid=(low+past)/2
+        if items[mid].id==id { return .Some(mid) }
+        if items[mid].id<id { low=mid+1 } else { past=mid }
+    }
+    .None
+}
+
+/// The thing with this ID among all that is loaded, and its square.
+priv fn far_item(h:RegionHost,id:i32) -> Option<(u64,regions.Item)> {
+    for row in 0u64..h.world.regions.to_u64() {
+        if h.stream.state[row]!=regions.LIVE { continue }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        if far_seek(h.items,first,h.world.rows[row].count.to_u64(),id) is .Some(i) { return .Some((row,h.items[i])) }
+    }
+    .None
+}
+
+priv fn far_thing(h:RegionHost,row:u64,q:regions.Item) -> FarThing {
+    FarThing { x:q.x,y:q.y-regions.land_under(h.world.rows[row],h.land[row].view_of(),q),z:q.z,height:q.height,yaw:q.yaw,pitch:q.pitch.to_i32(),
+               roll:q.roll.to_i32(),slot:q.slot.to_i32(),flags:q.flags.to_i32(),template:q.template,gone:false }
+}
+
+/// Put the list over the squares that are loaded. After each step of the stream.
+priv fn far_lay(mut h:RegionHost,list:Vec<FarEdit>,turn:u32) {
+    if list.is_empty() && h.kept.is_empty() { h.laid=turn; return }
+    let fresh=turn!=h.laid
+    for i in 0u64..h.kept.len() {
+        let n=h.kept[i].row
+        if h.kept[i].here && h.stream.state[n]!=regions.LIVE {
+            // It is read again later, and then it must fit its file.
+            h.world.rows[n]=h.kept[i].place
+            h.kept[i].here=false
+            h.kept[i].items=[]
+        }
+    }
+    let last= -1i32
+    for e in list { for t in [e.was,e.now] {
+        let n=if t.gone { -1i32 } else { far_home(h.world,t) }
+        // Neighbours in the list are often neighbours on the land.
+        if n==last { continue }
+        last=n
+        if n<0 || h.stream.state[n.to_u64()]!=regions.LIVE { continue }
+        let row=n.to_u64()
+        let at:Option<u64> = for i in 0u64..h.kept.len() { if h.kept[i].row==row { break .Some(i) } } else { .None }
+        if at is .Some(i) { if h.kept[i].here { continue } }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        let items=h.items.view_of()[first..first+h.world.rows[row].count.to_u64()].to_vec()
+        let kept=FarKept { row,here:true,place:h.world.rows[row],items:move items }
+        if at is .Some(i) { h.kept[i]=move kept } else { h.kept.push(move kept) }
+        fresh=true
+    } }
+    if !fresh { return }
+    h.laid=turn
+    let mine:Vec<Vec<u32>> = []
+    for _ in h.kept { mine.push([]) }
+    for k in 0u64..list.len() {
+        if list[k].now.gone { continue }
+        let n=far_home(h.world,list[k].now)
+        for i in 0u64..h.kept.len() { if h.kept[i].row.to_i32()==n { mine[i].push(k.to_u32()); break } }
+    }
+    for i in 0u64..h.kept.len() { if h.kept[i].here { far_square(mut h,i,list,mine[i]) } }
+    h.settled=4294967295u32     // the shadows follow
+}
+
+priv fn far_square(mut h:RegionHost,at:u64,list:Vec<FarEdit>,mine:Vec<u32>) {
+    let row=h.kept[at].row
+    let r=h.kept[at].place
+    let out:Vec<regions.Item> = []
+    // Both are in the order of the IDs, and so is the square.
+    let next=0u64
+    for i in 0u64..h.kept[at].items.len()+1 {
+        let id=if i<h.kept[at].items.len() { h.kept[at].items[i].id } else { 2147483647i32 }
+        while next<mine.len() && list[mine[next].to_u64()].id<=id {
+            let e=list[mine[next].to_u64()]
+            next+=1
+            if out.len()>=regions.CELL_ITEMS { continue }
+            let q=far_seat(mut r,h,row,e.id,e.now)
+            out.push(q)
+        }
+        if i<h.kept[at].items.len() && out.len()<regions.CELL_ITEMS && far_at(list,id) is .None { out.push(h.kept[at].items[i]) }
+    }
+    r.count=out.len().to_u32()
+    let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+    for i in 0u64..out.len() { h.items[first+i]=out[i] }
+    h.stream.placements=h.stream.placements-h.world.rows[row].count+r.count
+    h.world.rows[row]=r
+}
+
+priv fn far_seat(mut r:regions.Row,h:RegionHost,row:u64,id:i32,t:FarThing) -> regions.Item {
+    let q=regions.Item { x:t.x,y:t.y,z:t.z,height:t.height,id,slot:t.slot.to_u16(),flags:t.flags.to_u16(),yaw:t.yaw,
+                         pitch:t.pitch.to_i16(),roll:t.roll.to_i16(),template:t.template }
+    q.y+=regions.land_under(r,h.land[row].view_of(),q)
+    regions.seat(mut r,h.world.models[t.slot.to_u64()],mut q)
+    q
+}
+
+priv const FAR_ACTS:str = "This one acts in the game"
+priv fn far_acts(t:FarThing) -> bool { play.has(t.flags,regions.ACTS.to_i32()) }
+
+/// Why a thing cannot be like this, or nothing. `more` counts what a square
+/// gets in the same step.
+priv fn far_refusal(h:RegionHost,was:FarThing,t:FarThing,mut more:Vec<(i32,i32)>) -> str {
+    let n=far_home(h.world,t)
+    if n<0 { return "The large world has no square there yet. Ask your agent to put something there first." }
+    let row=n.to_u64()
+    if h.stream.state[row]!=regions.LIVE { return "That place is not loaded yet. Move the camera closer." }
+    if !was.gone && far_home(h.world,was)==n { return "" }
+    let at:Option<u64> = for i in 0u64..more.len() { if more[i].0==n { break .Some(i) } } else { .None }
+    let k=at ?? more.len()
+    if at is .None { more.push((n,0i32)) }
+    if h.world.rows[row].count.to_i32()+more[k].1>=regions.CELL_ITEMS.to_i32() { return "That square of 128 m is full. It holds ${regions.CELL_ITEMS} things." }
+    if far_acts(t) { return "$FAR_ACTS and stays in its square of 128 m." }
+    more[k]=(n,more[k].1+1)
+    ""
+}
+
+/// Several changes, all of them or none. They are one step of undo, unless
+/// they go on with the one before. A reason when they are refused.
+priv fn far_commit(mut j:Journey,h:RegionHost,changes:Vec<FarEdit>,goes_on:bool) -> str {
+    let more:Vec<(i32,i32)> = []
+    let real:Vec<FarEdit> = []
+    for c in changes {
+        let e=c
+        e.now.height=std.num.clamp(e.now.height,1i32,20000i32)
+        e.now.y=std.num.clamp(e.now.y,-5000i32,50000i32)
+        e.now.yaw=((e.now.yaw%3600)+3600)%3600
+        if e.now==e.was || (e.now.gone && e.was.gone) { continue }
+        if !e.now.gone {
+            let why=far_refusal(h,e.was,e.now,mut more)
+            if !why.is_empty() { return why }
+        }
+        real.push(e)
+    }
+    if real.is_empty() { return "" }
+    if j.editor.far_open+real.len()>FAR_MOST { return "Save first. ${FAR_MOST} changes in the large world fit between two saves." }
+    if !goes_on { remember_scene(mut j) }
+    j.editor.far_open+=real.len()
+    far_write(mut j.editor.far,real)
+    j.editor.revision+=1
+    j.editor.status=1
+    ""
+}
+
+priv fn far_write(mut list:Vec<FarEdit>,changes:Vec<FarEdit>) {
+    let fresh:Vec<FarEdit> = []
+    for e in changes { if far_at(list,e.id) is .Some(i) { list[i].now=e.now } else { fresh.push(e) } }
+    for e in fresh { list.push(e) }
+    far_order(mut list)
+}
+
+// ---- What is selected ------------------------------------------------------
+
+/// Select a thing of the large world. The level then has nothing selected.
+priv fn far_select(mut j:Journey,id:i32) {
+    project_pick_none(mut j)
+    if j.editor.far_pick!=id || !j.editor.far_more.is_empty() { j.editor.far_pick=id; j.editor.far_more=[]; j.editor.revision+=1 }
+}
+
+/// Add a thing to what is selected, or take it out.
+priv fn far_toggle(mut j:Journey,id:i32) -> str {
+    let kept:Vec<i32> = []
+    for v in j.editor.far_more { if v!=id { kept.push(v) } }
+    if j.editor.far_pick==0 { far_select(mut j,id); return "" }
+    if j.editor.far_pick==id { j.editor.far_pick=if kept.is_empty() { 0 } else { (kept.remove(0) ?? 0) } }
+    else if kept.len()==j.editor.far_more.len() {
+        if kept.len()+1>=FAR_GROUP { return "Up to $FAR_GROUP things can be selected at once." }
+        kept.push(id)
+    }
+    j.editor.far_more=move kept
+    j.editor.revision+=1
+    ""
+}
+
+/// All that is selected and loaded. Everything turns around the first one.
+priv fn far_picks(j:Journey,h:RegionHost) -> Vec<FarEdit> {
+    let out:Vec<FarEdit> = []
+    if j.editor.far_pick==0 { return out }
+    if far_item(h,j.editor.far_pick) is .Some(q) { let t=far_thing(h,q.0,q.1); out.push(FarEdit { id:q.1.id,was:t,now:t }) }
+    for id in j.editor.far_more { if far_item(h,id) is .Some(q) { let t=far_thing(h,q.0,q.1); out.push(FarEdit { id,was:t,now:t }) } }
+    out
+}
+
+/// Select what stands in a box of the picture and is not behind a hill.
+priv fn far_box(mut j:Journey,h:RegionHost,x0:f64,y0:f64,x1:f64,y1:f64,add:bool) -> str {
+    if !(x0+y0+x1+y1).is_finite() { return "" }
+    let eye=[j.pilot.x,j.pilot.y,j.pilot.z]
+    let found:Vec<i32> = []
+    if add && j.editor.far_pick!=0 { found.push(j.editor.far_pick); for v in j.editor.far_more { found.push(v) } }
+    let old=found.len()
+    for row in 0u64..h.world.regions.to_u64() {
+        if h.stream.state[row]!=regions.LIVE { continue }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        for i in first..first+h.world.rows[row].count.to_u64() {
+            let q=h.items[i]
+            if play.has(q.flags.to_i32(),regions.HIDDEN.to_i32()) { continue }
+            let s=item_stand(q,h.ground)
+            let at=[s.at[0]+s.axes[1][0]*s.size*0.5,s.at[1]+s.axes[1][1]*s.size*0.5,s.at[2]+s.axes[1][2]*s.size*0.5]
+            let (x,y)=view_point(j.pilot,at[0],at[1],at[2]) ?? continue
+            if x<std.num.min(x0,x1) || x>std.num.max(x0,x1) || y<std.num.min(y0,y1) || y>std.num.max(y0,y1) { continue }
+            let way=[at[0]-eye[0],at[1]+s.size*0.4-eye[1],at[2]-eye[2]]
+            let long=dot3(way,way).sqrt()
+            if !(long>0.01) || surface.raycast_terrain_accel(j.terrain,j.heights,eye[0],eye[1],eye[2],way[0]/long,way[1]/long,way[2]/long,long*0.98) is .Some(_) { continue }
+            let there=for k in 0u64..old { if found[k]==q.id { break true } } else { false }
+            if !there { found.push(q.id) }
+            if found.len()>FAR_GROUP { return "More than $FAR_GROUP things are in this box. Draw a smaller one or go closer." }
+        }
+    }
+    if found.is_empty() { j.editor.far_pick=0; j.editor.far_more=[]; j.editor.revision+=1; return "" }
+    project_pick_none(mut j)
+    j.editor.far_pick=found.remove(0) ?? 0
+    j.editor.far_more=move found
+    j.editor.revision+=1
+    if j.editor.far_more.is_empty() { "" } else { "${j.editor.far_more.len()+1} things of the large world are selected." }
+}
+
+/// Copies of all that is selected, beside it.
+priv fn far_copy(mut j:Journey,h:RegionHost,picks:Vec<FarEdit>) -> str {
+    let (left,right,up,down)=(2147483647i32,-2147483647i32,2147483647i32,-2147483647i32)
+    for e in picks {
+        if far_acts(e.now) { return "$FAR_ACTS. Ask your agent for more of them." }
+        let m=h.world.models[e.now.slot.to_u64()]
+        let half=(std.num.max(m.half_x,m.half_z).to_f64()/10000.0*e.now.height.to_f64()).ceil().to_i32()
+        left=std.num.min(left,e.now.x-half)
+        right=std.num.max(right,e.now.x+half)
+        up=std.num.min(up,e.now.z-half)
+        down=std.num.max(down,e.now.z+half)
+    }
+    let (wide,long)=(std.num.max(50i32,right-left),std.num.max(50i32,down-up))
+    let first=std.num.max(FAR_NEW,j.editor.far_next)
+    let why=""
+    for (dx,dz) in [(wide,0i32),(-wide,0),(0,long),(0,-long)] {
+        let new:Vec<FarEdit> = []
+        for i in 0u64..picks.len() {
+            let e=picks[i]
+            let t=e.now
+            t.x+=dx
+            t.z+=dz
+            new.push(FarEdit { id:first+i.to_i32(),like:far_like(j.editor.far,e.id),now:t })
+        }
+        why=far_commit(mut j,h,new,false)
+        if why.is_empty() {
+            j.editor.far_next=first+picks.len().to_i32()
+            far_select(mut j,first)
+            for i in 1..picks.len().to_i32() { j.editor.far_more.push(first+i) }
+            return ""
+        }
+    }
+    why
+}
+
+/// The thing of a file whose name and group a copy of this one has.
+priv fn far_like(list:Vec<FarEdit>,id:i32) -> i32 {
+    if far_at(list,id) is .Some(i) { if list[i].like>0 { return list[i].like } }
+    id
+}
+
+/// Look at the selected things.
+priv fn far_focus(mut j:Journey,h:RegionHost,picks:Vec<FarEdit>) {
+    if picks.is_empty() { return }
+    let low=[1.0e18f64;3]
+    let high=[-1.0e18f64;3]
+    for e in picks {
+        let (_,q)=far_item(h,e.id) ?? continue
+        let s=item_stand(q,h.ground)
+        for k in 0u64..3 {
+            low[k]=std.num.min(low[k],s.at[k])
+            high[k]=std.num.max(high[k],s.at[k]+(if k==1 { s.size } else { 0.0 }))
+        }
+    }
+    if low[0]>high[0] { return }
+    let tall=std.num.max(0.5,high[1]-low[1])
+    let r=std.num.max(std.num.max(4.0,tall*2.4),std.num.max(high[0]-low[0],high[2]-low[2])*1.2)
+    j.transit=surface.idle()
+    j.pilot.x=(low[0]+high[0])*0.5
+    j.pilot.z=(low[2]+high[2])*0.5+r
+    j.pilot.y=low[1]+tall*0.5+r*0.45
+    j.pilot.yaw=0.0
+    j.pilot.pitch= -std.f64.atan2(r*0.45,r)
+    attach_props(mut j)
+}
+
+priv const FAR_LIFT_DOWN:i32 = 3640
+priv const FAR_LIFT_UP:i32 = 3641
+
+/// The same step for everything that is selected: the new height of the first
+/// one, a turn around it, then a way.
+@derive(Copy)
+priv struct FarStep {
+    dx:i32 = 0
+    dz:i32 = 0
+    turn:i32 = 0
+    lift:i32 = 0
+    height:i32 = 0      // 0 leaves the sizes
+}
+
+priv fn far_stepped(picks:Vec<FarEdit>,s:FarStep) -> Vec<FarEdit> {
+    let out:Vec<FarEdit> = []
+    if picks.is_empty() { return out }
+    let pivot=picks[0].was
+    let angle=s.turn.to_f64()*std.f64.PI/1800.0
+    let (sin,cos)=(angle.sin(),angle.cos())
+    for i in 0u64..picks.len() {
+        let e=picks[i]
+        let t=e.was
+        if i>0 && s.turn%3600!=0 {
+            let (u,v)=((t.x-pivot.x).to_f64(),(t.z-pivot.z).to_f64())
+            t.x=pivot.x+(cos*u+sin*v).round().to_i32()
+            t.z=pivot.z+(cos*v-sin*u).round().to_i32()
+        }
+        t.x+=s.dx
+        t.z+=s.dz
+        t.y+=s.lift
+        t.yaw=((t.yaw+s.turn)%3600+3600)%3600
+        if s.height!=0 {
+            t.height=if i==0 { s.height } else { (t.height.to_f64()*s.height.to_f64()/std.num.max(1i32,pivot.height).to_f64()).round().to_i32() }
+            t.height=std.num.clamp(t.height,1i32,20000i32)
+        }
+        e.now=t
+        out.push(e)
+    }
+    out
+}
+
+/// A key while something of the large world is selected. Nothing when the key
+/// is for somebody else, else what to say, which may be empty.
+priv fn far_key(mut j:Journey,h:RegionHost,key:i32,delta:Vec<f32>) -> Option<str> {
+    let picks=far_picks(j,h)
+    if picks.is_empty() { return .None }
+    let t=picks[0].now
+    let many=picks.len()>1
+    let big=std.num.max(1i32,(t.height+10)/20)
+    if key=='x' {
+        for i in 0u64..picks.len() {
+            if far_acts(picks[i].now) { return .Some(if many { "One of them acts in the game. Ask your agent to take it out." } else { "$FAR_ACTS. Ask your agent to take it out." }) }
+            picks[i].now.gone=true
+        }
+        let why=far_commit(mut j,h,picks,false)
+        if !why.is_empty() { return .Some(why) }
+        j.editor.far_pick=0
+        j.editor.far_more=[]
+        return .Some(if many { "Removed ${picks.len()} things. {undo} brings them back." } else { "Removed. {undo} brings it back." })
+    }
+    if key=='n' { return .Some(far_copy(mut j,h,picks)) }
+    if key=='b' { far_focus(mut j,h,picks); return .Some("") }
+    if key=='t' { return .Some("A thing of the large world keeps its model. Remove it and plant another one.") }
+    let s=FarStep {}
+    if key==132 {
+        let (x,_,z)=far_land(j,delta[8].to_f64(),delta[9].to_f64()) ?? return .Some("No ground there.")
+        s.dx=(x*100.0).round().to_i32()-t.x
+        s.dz=(z*100.0).round().to_i32()-t.z
+    }
+    else if key==212 {
+        let axis=delta[8].to_i32()
+        let v=delta[9].round().to_i32()
+        if axis==0 { s.dx=v-t.x } else if axis==1 { s.height=v } else if axis==2 { s.dz=v-t.z } else if axis==3 { s.turn=v-t.yaw } else { s.lift=v-t.y }
+    }
+    else if key=='1' { s.turn= -150 }
+    else if key=='2' { s.turn=150 }
+    else if key==140 { s.turn= -450 }
+    else if key==141 { s.turn=450 }
+    else if key=='3' { s.height=std.num.max(1i32,t.height-big) }
+    else if key=='4' { s.height=t.height+big }
+    else if key==FAR_LIFT_DOWN { s.lift= -10 }
+    else if key==FAR_LIFT_UP { s.lift=10 }
+    else if key==128 { s.dx= -100 }
+    else if key==129 { s.dx=100 }
+    else if key==130 { s.dz= -100 }
+    else if key==131 { s.dz=100 }
+    else if key==136 { s.dx= -500 }
+    else if key==137 { s.dx=500 }
+    else if key==138 { s.dz= -500 }
+    else if key==139 { s.dz=500 }
+    else { return .None }
+    .Some(far_commit(mut j,h,far_stepped(picks,s),false))
+}
+
+/// The land under a point of the picture, in metres.
+priv fn far_land(j:Journey,screen_x:f64,screen_y:f64) -> Option<(f64,f64,f64)> {
+    if !(screen_x+screen_y).is_finite() { return .None }
+    let (x,y,z)=pointer_direction(j.pilot,screen_x,screen_y)
+    let hit=surface.raycast_terrain_accel(j.terrain,j.heights,j.pilot.x,j.pilot.y,j.pilot.z,x,y,z,3000.0) ?? return .None
+    .Some((hit.x,hit.y,hit.z))
+}
+
+/// The handles: 209 shows a place, 210 takes it and 211 goes back. The list
+/// before the drag is kept, so a drag is one step of undo.
+priv fn far_drag(mut drag:HandleDrag,mut j:Journey,h:RegionHost,key:i32,axis:i32,offset:i32) -> str {
+    if drag.axis<0 {
+        let picks=far_picks(j,h)
+        if key==211 || axis<0 || axis>3 || picks.is_empty() { return "" }
+        drag.far=true
+        drag.axis=axis
+        drag.list=j.editor.far.clone()
+        drag.picks=move picks
+    }
+    if key==211 || axis!=drag.axis { far_drop(mut drag,mut j); return "" }
+    let s=FarStep {}
+    if axis==0 { s.dx=offset } else if axis==2 { s.dz=offset } else if axis==3 { s.turn=offset }
+    else { s.height=std.num.clamp(drag.picks[0].was.height+offset,1i32,20000i32) }
+    let next=far_stepped(drag.picks,s)
+    if key==210 {
+        // The squares already count what the last preview put there.
+        let shown=for e in next { if far_at(j.editor.far,e.id) is .Some(i) { if j.editor.far[i].now==e.now { continue } }; break false } else { true }
+        far_drop(mut drag,mut j)
+        if !shown { return far_commit(mut j,h,next,false) }
+        let still=for e in next { if e.now!=e.was { break false } } else { true }
+        if still { return "" }
+        remember_scene(mut j)
+        far_write(mut j.editor.far,next)
+        j.editor.status=1
+        return ""
+    }
+    let more:Vec<(i32,i32)> = []
+    for e in next { if !far_refusal(h,e.was,e.now,mut more).is_empty() { return "" } }
+    j.editor.far=drag.list.clone()
+    far_write(mut j.editor.far,next)
+    j.editor.revision+=1
+    ""
+}
+
+priv fn far_drop(mut drag:HandleDrag,mut j:Journey) {
+    j.editor.far=drag.list.clone()
+    j.editor.revision+=1
+    drag.axis= -1
+    drag.far=false
+}
+
+// ---- What the window shows --------------------------------------------------
+
+priv const FAR_FRAMES:u64 = 200         // boxes drawn around what else is selected
+priv struct FarView {
+    revision:i32 = -1
+    turn:u32 = 0
+    count:u32 = 0
+    missing:i32 = 0         // frames without something that is selected
+}
+
+/// Show what is selected in the Inspector, with its handles and frames.
+priv fn far_show(mut view:FarView,p:Project,mut j:Journey,s:Surround) needs { Desktop } {
+    let shown=[0i32;9]
+    if j.editor.far_pick!=0 && !j.editor.scene.none && j.editor.scene.count>0 { j.editor.far_pick=0; j.editor.far_more=[] }
+    if j.editor.far_pick==0 || s.hosts.is_empty() {
+        view.revision= -1
+        let _=Desktop.far_pick(shown,[0.0f32;27],[])
+        return
+    }
+    let h=s.hosts[0]
+    if view.revision==j.editor.revision && view.turn==s.far_turn && view.count==h.stream.placements { return }
+    let picks=far_picks(j,h)
+    if picks.is_empty() || picks[0].id!=j.editor.far_pick || picks.len()!=j.editor.far_more.len()+1 {
+        // Another program saved, and the squares are read again. Wait for them.
+        let gone=if far_at(j.editor.far,j.editor.far_pick) is .Some(i) { j.editor.far[i].now.gone } else { false }
+        view.missing+=1
+        if !gone && view.missing<120 { let _=Desktop.far_pick(shown,[0.0f32;27],[]); return }
+        // Some are removed, or too far away to be loaded.
+        j.editor.far_more=[]
+        j.editor.far_pick=if picks.is_empty() { 0 } else { picks[0].id }
+        for i in 1u64..picks.len() { j.editor.far_more.push(picks[i].id) }
+        if picks.is_empty() { let _=Desktop.far_pick(shown,[0.0f32;27],[]); return }
+    }
+    view=FarView { revision:j.editor.revision,turn:s.far_turn,count:h.stream.placements }
+    let e=picks[0]
+    let t=e.now
+    let acts=for v in picks { if far_acts(v.now) { break true } } else { false }
+    shown=[e.id,t.slot,t.x,t.height,t.z,t.yaw,t.y,(if e.id>=FAR_NEW { 1i32 } else { 0i32 })+(if acts { 2i32 } else { 0i32 }),picks.len().to_i32()]
+    let spots:Vec<f32> = []
+    for i in 0u64..std.num.min(picks.len(),FAR_FRAMES+1) {
+        let (_,q)=far_item(h,picks[i].id) ?? continue
+        if i==0 { for v in [q.x.to_f64()*0.01,h.ground+q.y.to_f64()*0.01,q.z.to_f64()*0.01] { spots.push(v.to_f32()) } }
+        for v in regions.corners(h.world.models[q.slot.to_u64()],q) {
+            spots.push(v[0].to_f32())
+            spots.push((h.ground+v[1]).to_f32())
+            spots.push(v[2].to_f32())
+        }
+    }
+    let models=project_models(p)
+    let name=if t.slot.to_u64()<models.len() { model_name(models[t.slot.to_u64()]) } else { "This" }
+    let _=Desktop.far_pick(shown,spots.view_of(),plain_line(name,39))
+}

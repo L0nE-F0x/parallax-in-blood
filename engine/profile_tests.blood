@@ -51,3 +51,29 @@ test "profiler ring buffer wraps cleanly without retaining stale outliers" {
     assert s.gpu_median_ns == 1500000
     assert s.stage_mean_ns[STAGE_DRAW] == 2000000
 }
+
+test "profile samples keep the exact stages of completed frames across multiple wraps" {
+    let p = profiler(17, 1300)
+    assert sample_at(p, 0) is .None
+    for i in 0u64..75u64 {
+        record_stage(mut p, STAGE_SIM, i)
+        record_stage(mut p, STAGE_SIM, 100)
+        if i % 2 == 0 { record_stage(mut p, STAGE_STREAM, 50) }
+        record_stage(mut p, STAGE_CULL, 2 * i)
+        record_stage(mut p, STAGE_DRAW, 1000 + i)
+        assert sample_at(p, i) is .None
+        end_frame(mut p, 1200 + 4 * i, 99)
+        let first = if i < 17 { 0u64 } else { i - 16 }
+        if first > 0 { assert sample_at(p, first - 1) is .None }
+        for k in first..=i {
+            let .Some(f) = sample_at(p, k) else { assert false; return }
+            assert f.frame == k && f.wall_ns == 1200 + 4 * k
+            assert f.stage_ns[STAGE_SIM] == 100 + k
+            assert f.stage_ns[STAGE_STREAM] == (if k % 2 == 0 { 50u64 } else { 0u64 })
+            assert f.stage_ns[STAGE_CULL] == 2 * k
+            assert f.stage_ns[STAGE_DRAW] == 1000 + k
+        }
+    }
+    assert sample_at(p, std.u64.MAX) is .None
+    assert summary(p).frames == 75
+}

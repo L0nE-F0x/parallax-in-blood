@@ -1,0 +1,188 @@
+namespace play
+
+// Can something stand here? For whoever places things. It sees what the rules
+// see at the start of a game: the land, the hollows and the water in it, the
+// things of the scene and the solid scenery of a large world.
+
+/// Rise over run from which a site counts as steep, as on the islands. A walker still gets up here.
+pub const SITE_GRADE:f64 = 0.5
+/// Metres of water from which it counts as flooded.
+pub const SITE_DEEP:f64 = 0.05
+priv const SITE_STEP:f64 = 0.25         // between two looks into water or a hollow
+
+/// A rectangle on the ground in metres, turned by its yaw in radians. Its +Z looks toward (sin, cos).
+@derive(Copy)
+pub struct Plot {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub half_x:f64 = 0.5
+    pub half_z:f64 = 0.5
+    pub yaw:f64 = 0.0
+    pub tall:f64 = 2.0                  // of what stands or walks there
+}
+
+@derive(Copy)
+pub struct Site {
+    pub low:f64 = 1e9
+    pub high:f64 = -1e9
+    pub grade:f64 = 0.0                 // steepest triangle or bank in it
+    pub deep:f64 = 0.0                  // deepest water
+    pub blocker:u32 = 0                 // lowest ID of what is in the way
+    pub outside:bool = false            // of the play area, or of the world
+}
+
+pub fn site_is_clear(a:Site) -> bool { a.grade<=SITE_GRADE+1e-9 && a.deep<=SITE_DEEP && a.blocker==0 && !a.outside }
+
+/// The ground plan of a placement, or none.
+pub fn plot_of(s:State,id:u32) -> Option<Plot> {
+    for i in 0u64..s.count.to_u64() {
+        let p=s.objects[i]
+        if p.id==id { return .Some(Plot { x:p.x,z:p.z,half_x:s.half_x[i],half_z:s.half_z[i],yaw:p.yaw,tall:s.tall[i] }) }
+    }
+    .None
+}
+
+/// A strip of this length and width from the middle of the side that looks toward +Z.
+pub fn plot_before(p:Plot,length:f64,width:f64) -> Plot {
+    let away=p.half_z+length*0.5
+    Plot { x:p.x+p.yaw.sin()*away,z:p.z+p.yaw.cos()*away,half_x:width*0.5,half_z:length*0.5,yaw:p.yaw,tall:2.0 }
+}
+
+/// `skip` is what stands there itself.
+pub fn site_at(s:State,l:Land,p:Plot,skip:u32) -> Site {
+    let out=Site {}
+    let (sin,cos)=p.yaw.sin_cos()
+    for k in 0u32..4 {
+        let u=if k%2==0 { p.half_x } else { -p.half_x }
+        let v=if k/2==0 { p.half_z } else { -p.half_z }
+        let x=p.x+cos*u+sin*v
+        let z=p.z+cos*v-sin*u
+        let (cx,cz)=confine(s,x,z,0.0)
+        if (cx-x).abs()>1e-9 || (cz-z).abs()>1e-9 || !(x.abs()<=WORLD && z.abs()<=WORLD) { out.outside=true }
+    }
+    if l.hills { site_land(l,p,sin,cos,mut out) } else { out.low=0.0; out.high=0.0 }
+    if uses(s,BEDS) || uses(s,WATER) { site_wet(s,l,p,sin,cos,mut out) }
+    // What is no higher than a step is ground itself, and what is above the head is no obstacle.
+    let foot=out.low+STEP_UP
+    let tall=larger(0.1,out.high+p.tall-foot)
+    for i in 0u64..s.count.to_u64() {
+        let id=s.objects[i].id
+        if id==skip || !present(s,i) || s.role[i]==ZONE || (out.blocker!=0 && id>=out.blocker) { continue }
+        let b=block_of(s,i)
+        if overlaps(foot,tall,b.y,b.tall) && plot_meets(p,sin,cos,b) { out.blocker=id }
+    }
+    let ex=cos.abs()*p.half_x+sin.abs()*p.half_z
+    let ez=sin.abs()*p.half_x+cos.abs()*p.half_z
+    for b in blocks_in(l,p.x-ex,p.z-ez,p.x+ex,p.z+ez) {
+        if b.id==skip || (out.blocker!=0 && b.id>=out.blocker) { continue }
+        if overlaps(foot,tall,b.y,b.tall) && plot_meets(p,sin,cos,b) { out.blocker=b.id }
+    }
+    out
+}
+
+/// Do they share an area? A common edge alone is free. Every axis of both rectangles gets a chance to part them.
+priv fn plot_meets(p:Plot,sin:f64,cos:f64,b:Block) -> bool {
+    let dx=b.x-p.x
+    let dz=b.z-p.z
+    let x=cos*dx-sin*dz
+    let z=sin*dx+cos*dz
+    if b.round {
+        let ox=larger(0.0,x.abs()-p.half_x)
+        let oz=larger(0.0,z.abs()-p.half_z)
+        return squared(ox,oz)<b.reach*b.reach-1e-9
+    }
+    let u=(b.sin*cos-b.cos*sin).abs()
+    let v=(b.cos*cos+b.sin*sin).abs()
+    let (lx,lz)=local(b,dx,dz)
+    x.abs()+1e-9<p.half_x+v*b.half_x+u*b.half_z && z.abs()+1e-9<p.half_z+u*b.half_x+v*b.half_z &&
+        lx.abs()+1e-9<b.half_x+v*p.half_x+u*p.half_z && lz.abs()+1e-9<b.half_z+u*p.half_x+v*p.half_z
+}
+
+/// A corner in the axes of the plot, with its height.
+@derive(Copy)
+priv struct PlotCorner { u:f64 = 0.0, v:f64 = 0.0, y:f64 = 0.0 }
+
+@derive(Copy)
+priv struct PlotShape { at:[PlotCorner;8] = [PlotCorner {};8], count:u64 = 0 }
+
+/// What is left of a shape on this side of a line.
+priv fn cut_shape(a:PlotShape,nu:f64,nv:f64,far:f64) -> PlotShape {
+    let out=PlotShape {}
+    if a.count==0 { return out }
+    let p=a.at[a.count-1]
+    let dp=nu*p.u+nv*p.v-far
+    for i in 0u64..a.count {
+        let q=a.at[i]
+        let dq=nu*q.u+nv*q.v-far
+        if (dp<0.0 && dq>0.0) || (dp>0.0 && dq<0.0) {
+            let t=dp/(dp-dq)
+            out.at[out.count]=PlotCorner { u:p.u+t*(q.u-p.u),v:p.v+t*(q.v-p.v),y:p.y+t*(q.y-p.y) }
+            out.count+=1
+        }
+        if dq<=0.0 { out.at[out.count]=q; out.count+=1 }
+        p=q
+        dp=dq
+    }
+    out
+}
+
+/// The triangles of the land, each cut to the plot, so that low, high and grade are exact.
+priv fn site_land(l:Land,p:Plot,sin:f64,cos:f64,mut out:Site) {
+    let ex=cos.abs()*p.half_x+sin.abs()*p.half_z
+    let ez=sin.abs()*p.half_x+cos.abs()*p.half_z
+    for k in ((p.z-ez)/RELIEF_CELL).floor().to_i32()..((p.z+ez)/RELIEF_CELL).ceil().to_i32() {
+        for i in ((p.x-ex)/RELIEF_CELL).floor().to_i32()..((p.x+ex)/RELIEF_CELL).ceil().to_i32() {
+            let c:[PlotCorner;4] = [PlotCorner {};4]
+            for n in 0i32..4 {
+                let x=(i+n%2).to_f64()*RELIEF_CELL
+                let z=(k+n/2).to_f64()*RELIEF_CELL
+                c[n.to_u64()]=PlotCorner { u:cos*(x-p.x)-sin*(z-p.z),v:sin*(x-p.x)+cos*(z-p.z),y:ground_at(l,x,z) }
+            }
+            site_facet(p,c[0],c[1],c[2],mut out)
+            site_facet(p,c[3],c[2],c[1],mut out)
+        }
+    }
+}
+
+/// `a` is the right angle, and its two legs run along the axes of the world.
+priv fn site_facet(p:Plot,a:PlotCorner,b:PlotCorner,c:PlotCorner,mut out:Site) {
+    let t=PlotShape { count:3 }
+    t.at[0]=a
+    t.at[1]=b
+    t.at[2]=c
+    t=cut_shape(cut_shape(cut_shape(cut_shape(t,1.0,0.0,p.half_x),-1.0,0.0,p.half_x),0.0,1.0,p.half_z),0.0,-1.0,p.half_z)
+    if t.count<3 { return }
+    let twice=0.0
+    let q=t.at[t.count-1]
+    for i in 0u64..t.count { twice+=q.u*t.at[i].v-q.v*t.at[i].u; q=t.at[i] }
+    // Touching the next slope with an edge does not count.
+    if twice.abs()<=1e-9 { return }
+    out.grade=larger(out.grade,distance((b.y-a.y)/RELIEF_CELL,(c.y-a.y)/RELIEF_CELL))
+    for i in 0u64..t.count {
+        out.low=smaller(out.low,t.at[i].y)
+        out.high=larger(out.high,t.at[i].y)
+    }
+}
+
+/// Banks are curves and water stands in cells, so here a fine grid of looks has to do.
+priv fn site_wet(s:State,l:Land,p:Plot,sin:f64,cos:f64,mut out:Site) {
+    let nu=larger(1.0,(p.half_x*2.0/SITE_STEP).ceil())
+    let nv=larger(1.0,(p.half_z*2.0/SITE_STEP).ceil())
+    for k in 0u32..=nv.to_u32() {
+        for i in 0u32..=nu.to_u32() {
+            let u=p.half_x*(2.0*i.to_f64()/nu-1.0)
+            let v=p.half_z*(2.0*k.to_f64()/nv-1.0)
+            let x=p.x+cos*u+sin*v
+            let z=p.z+cos*v-sin*u
+            let y=floor_at(s,l,x,z)
+            if uses(s,BEDS) && hollow(s.parts.beds,x,z)>0.0 {
+                out.low=smaller(out.low,y)
+                out.high=larger(out.high,y)
+                let n=floor_plane(s,l,x,z)
+                out.grade=larger(out.grade,distance(n[0],n[2])/larger(0.001,n[1]))
+            }
+            let w=water_at(s,x,z)
+            if w.there { out.deep=larger(out.deep,w.level-larger(w.bed,y)) }
+        }
+    }
+}

@@ -27,8 +27,11 @@ priv const KEY_MUTE:i32 = 903
 priv const KEY_UP:i32 = 904
 priv const KEY_DOWN:i32 = 905
 priv const KEY_PAUSE:i32 = 906
+priv const KEY_LEFT:i32 = 907
+priv const KEY_RIGHT:i32 = 908
 priv const KEY_CHOOSE:i32 = 910
 priv const KEY_HOVER:i32 = 920
+priv const KEY_SLIDE:i32 = 930           // + 11 * row + volume, for a mouse on a volume
 
 // One object as drawn. `part` and `place` are rows of the document, found by
 // the source ID, so a spawned copy looks like its template.
@@ -72,20 +75,32 @@ priv struct Spark {
 }
 
 /// A sound file that a rule started once, or ended.
-pub struct Heard { ends:bool, id:i32, pan:f32, near:f32 }
+pub struct Heard { ends:bool, id:i32, at:Option<Spot> }
 
 pub struct PlayHost {
     doc:play.Doc = play.Doc {}
     payload:Vec<u8> = []
     points:bool = false         // anything in the whole game gives points, or winning needs them
     state:play.State = play.State {}
+    figs:figures.Stage = figures.open([])
     // A project with own code: play_code.blood puts the next State here.
     own:bool = false
+    stood:bool = false                  // the land around a game with own code is here
     given:Vec<play.State> = []
     run:u64 = 0                 // digest of the whole run, also what its code remembers
     seed:u32 = 1
     clock:engine.Clock = engine.Clock {}
     menu:i32 = 0
+    // The open shop, see play_shop.blood: its zone or 0 for the bag, the first row
+    // on the screen, and what the next tick buys.
+    shop:u32 = 0
+    shop_first:u64 = 0
+    shop_row:i32 = 0                 // last choice before going to the controls
+    shop_return:i32 = -1             // focus to restore after pause or focus loss
+    alternate:bool = false
+    large_text:bool = false
+    buy:i32 = 0
+    acted:bool = false          // the action key was down in the last picture
     studio:bool = false
     choice:i32 = 0
     age:i32 = 0
@@ -100,11 +115,24 @@ pub struct PlayHost {
     hold:bool = false
     news:str = ""
     muted:bool = false
+    volumes:[i32;4] = [10;4]    // music, effects, voices, ambience, 0 to 10
+    volumes_new:bool = false
+    // Keys and captions, see play_controls.blood.
+    binding:Binding = Binding {}
+    controls_open:bool = false
+    controls_back:i32 = 0
+    asked:i32 = -1              // the action that waits for a key
+    heard:Vec<Said> = []
+    labels:Vec<str> = []
+    labelled:str = ""
+    worded:str = ""             // what the picture has already
+    parts:i32 = 0               // which of them the pause menu shows, see play_volumes.blood
     // One optional cone light for this player session. Never part of saves.
     shadow_lamp:i32 = 0
     spot_problem:str = ""
     spot_size:i32 = 0
     spot_active:bool = false
+    priv shades:play.Shades = play.Shades {}
     weather_transition:[i32;7] = [0i32;7]
     weather_phase:i32 = 0
     weather_rain:i32 = 0
@@ -148,24 +176,35 @@ pub struct PlayHost {
     priv shake:f64 = 0.0
     priv sparks:Vec<Spark> = []
     priv bursts:play.BurstTrack = play.BurstTrack {}
+    priv effects:play.EffectTrack = play.EffectTrack {}
+    priv has_effects:bool = false
     priv has_bursts:bool = false
+    priv story:play.LightTrack = play.light_track()
+    priv has_story:bool = false
+    priv story_calm:bool = false
     priv wake:play.Wake = play.Wake {}
     priv dice:u32 = 0x2f6e2b1
     priv hurt:i32 = 0
     priv say:i32 = 0
     priv said:str = ""
+    priv said_slot:u32 = 0 // Look up a rule message in the active language at display time.
     priv intro:i32 = 0
     priv health:u32 = 0
     priv pending:u32 = 0
     priv cues:Vec<(i32,f32,i32)> = []
     priv told:Vec<Heard> = []         // sound files that rules started or ended
+    priv brook:[f64;4] = [0.0,0.0,0.0,-1.0]   // where water is heard, see play.brook
+    priv brook_at:u32 = 0
     priv checkpointed:bool = false
     priv looks:Looks = Looks {}
     // The drawn hero turns to an attack and holds that look for a moment.
     priv half:Vec<f64> = []
+    priv shade:squares.Shade = squares.Shade {}  // what goes out of the camera's way
+    priv tints:Vec<i32> = []
     priv aim:Aim = Aim {}
     priv aim_was:Aim = Aim {}
     priv foes:Vec<u32> = []
+    priv extras:HostExtras = HostExtras {}
 }
 
 @derive(Copy)
@@ -192,8 +231,8 @@ priv fn blend3(a:[f64;3],b:[f64;3],k:f64) -> [f64;3] {
 
 priv fn scale3(a:[f64;3],k:f64) -> [f64;3] { [a[0]*k,a[1]*k,a[2]*k] }
 
-priv fn play_looks(s:[i32;48],light:Settings) -> Looks {
-    let rows=play.looks(s,light.exposure,light.sun,light.cover)
+priv fn play_looks(s:[i32;48],light:Settings,air:[i32;8]) -> Looks {
+    let rows=play.aired(play.looks(s,light.exposure,light.sun,light.cover),air)
     Looks { rows,ground:play.colour(s[32]),accent:play.colour(s[34]),lantern:if rows[15]>0.5 { 1.0 } else { 0.0 },
         sun:[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()] }
 }
@@ -201,15 +240,20 @@ priv fn play_looks(s:[i32;48],light:Settings) -> Looks {
 // Only the light changes. No weather accumulator needs restoring or stepping
 // when paused, resuming a save, replaying an input plan or restarting.
 priv fn host_weather(mut h:PlayHost,light:Settings) {
-    if h.weather_transition[1]==0 || has_levels(h) || !h.world.is_empty() { return }
-    let frame=play.weather_at(h.doc.settings,light.exposure,light.sun,light.cover,h.weather_transition,h.state.tick)
+    let weather=h.weather_transition[1]!=0 && !has_levels(h) && h.world.is_empty()
+    if !weather && !h.has_story { return }
+    let cue=if weather { h.weather_transition } else { [0i32;7] }
+    let frame=if h.has_story { play.story_frame(h.story,h.doc.settings,light.exposure,light.sun,light.cover,cue,h.story_calm) }
+              else { play.weather_at(h.doc.settings,light.exposure,light.sun,light.cover,cue,h.state.tick) }
     h.weather_phase=frame[63].to_i32()
-    if h.weather_phase==0 { return }
+    if weather && h.weather_phase==0 { return }
     h.weather_rain=frame[61].to_i32()
     h.weather_share=frame[62].to_i32()
     h.looks.lantern=frame[60].to_f64()
-    for i in 0u64..60 { h.looks.rows[i]=frame[i] }
-    for i in 0u64..3 { h.looks.sun[i]=frame[i+4].to_f64() }
+    let rows=[0.0f32;60]
+    for i in 0u64..60 { rows[i]=frame[i] }
+    h.looks.rows=play.aired(rows,play.air_of(h.doc.systems))
+    for i in 0u64..3 { h.looks.sun[i]=h.looks.rows[i+4].to_f64() }
 }
 
 // ---- Start and restart ---------------------------------------------------
@@ -224,9 +268,11 @@ priv fn host_extents(e:Editor) -> Vec<i32> {
 }
 
 /// Everything the checker knows, with the sizes of the loaded models.
-pub fn host_issues(j:Journey) -> Vec<play.Issue> {
+pub fn host_issues(j:Journey) -> Vec<play.Issue> { project_issues(j,false) }
+
+priv fn project_issues(j:Journey,own:bool) -> Vec<play.Issue> {
     let doc=game_doc(j.editor.scene)
-    let out=play.check(doc)
+    let out=play.check_for(doc,own)
     if out.is_empty() { play.check_placed(doc,host_extents(j.editor)) } else { out }
 }
 
@@ -243,10 +289,10 @@ pub fn host_problem(j:Journey) -> (i32,str) {
 pub fn host_open_in(j:Journey,name:str,studio:bool,world:str,hash:[u8;32]) -> Option<PlayHost> {
     let doc=game_doc(j.editor.scene)
     let payload=play.encode_in(doc,host_extents(j.editor),hash) ?? return .None
-    let looks=play_looks(doc.settings,j.settings)
+    let looks=play_looks(doc.settings,j.settings,play.air_of(doc.systems))
     let half:Vec<f64> = []
     for i in 0u64..j.editor.slots.to_u64() { half.push(std.num.max(j.editor.half_x[i],j.editor.half_z[i])) }
-    let h=PlayHost { doc:move doc,points:play.has_points(payload),payload:move payload,studio,name:name.clone(),world:world.clone(),looks,half:move half }
+    let h=PlayHost { doc:move doc,points:play.has_points(payload),payload:move payload,studio,name:name.clone(),world:world.clone(),looks,half:move half,figs:host_figures(j.editor) }
     if !host_restart(mut h,1) { return .None }
     .Some(move h)
 }
@@ -258,12 +304,17 @@ pub fn host_restart(mut h:PlayHost,seed:u32) -> bool {
     else if !play.start(mut h.state,h.payload,seed) { return false }
     h.seed=seed
     host_settle(mut h)
-    h.intro=300
+    h.intro=OPENING_HINT
     true
 }
 
 // After a restart or a loaded save nothing may slide in from an old place.
 priv fn host_settle(mut h:PlayHost) {
+    h.stood=false
+    h.shop_return= -1
+    h.shop_first=0
+    h.buy=0
+    h.acted=false
     h.clock=engine.Clock {}
     h.menu=MENU_NONE
     h.choice=0
@@ -276,7 +327,11 @@ priv fn host_settle(mut h:PlayHost) {
     h.sparks=[]
     h.has_bursts=false
     for r in h.doc.rules { if r[3]==play.PARTICLE_BURST { h.has_bursts=true; break } }
+    h.has_story=play.has_story(h.state)
+    if h.has_story { let _=play.light_tick(mut h.story,h.state,true) }
     play.burst_tick(mut h.bursts,h.state,true)
+    h.has_effects=play.effect_load(mut h.effects,h.doc.systems) && play.has_effects(h.doc)
+    play.effect_tick(mut h.effects,h.state,true)
     if water_surface(h) { play.water_tick(mut h.wake,h.state,true,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) }
     h.cues=[]
     h.told=[]
@@ -285,7 +340,9 @@ priv fn host_settle(mut h:PlayHost) {
     h.shake=0.0
     h.hurt=0
     h.say=0
+    h.heard=[]
     h.said=""
+    h.said_slot=0
     h.intro=0
     h.pending=0
     h.blend=1.0
@@ -295,13 +352,55 @@ priv fn host_settle(mut h:PlayHost) {
     h.aim=Aim {}
     h.aim_was=h.aim
     h.foes=[]
+    h.extras=HostExtras { sent:h.extras.sent }
+    h.figs.enter(h.payload.view_of())
+    host_begin(mut h)
+}
+
+/// Everything is where the state says, and nothing slides there from elsewhere.
+priv fn host_begin(mut h:PlayHost) {
     host_read(mut h)
+    figures_tick(mut h,true)
     h.before=h.now
     h.was=h.count
     h.focus=focus_goal(h)
     h.focus_was=h.focus
     h.gaze=play.first_gaze(h.doc.settings,play.facing(h.state))
-    h.room=host_room(h,h.focus)
+    h.room=host_room(h,h.focus).1
+}
+
+/// Before the first tick, put a game with hills on its land. False while squares of it are missing.
+pub fn host_stand(mut h:PlayHost) -> bool {
+    if h.own { return own_stand(mut h) }
+    if !play.waits_for_land(h.state,h.land) { return true }
+    if !play.stand_on_land(mut h.state,h.land) { return false }
+    host_begin(mut h)
+    if h.menu==MENU_TITLE { h.portrait=play.title_portrait(h.state,h.payload) ?? h.portrait }
+    true
+}
+
+/// Own code has a land of its own in its process, and there the game stands on it
+/// already. This one is for the camera and for feet: it needs what is near.
+priv fn own_stand(mut h:PlayHost) -> bool {
+    if h.world.is_empty() { return true }
+    if h.land_at!=h.world || h.state.count==0 { return false }
+    let p=h.state.objects[h.state.player.to_u64()]
+    if !h.land.ready(p.x,p.z,play.AROUND) { return false }
+    if h.stood { return true }
+    h.stood=true
+    h.land.sync_scenery(h.state)
+    host_begin(mut h)
+    if h.menu==MENU_TITLE { h.portrait=play.title_portrait(h.state,h.payload) ?? h.portrait }
+    true
+}
+
+/// What the player calls this game: its title text, or the name of the project.
+pub fn host_name(h:PlayHost) -> str {
+    let title=if has_levels(h) {
+        let alt=if h.alternate { text_at(h.levels[0].scene.game,play.TEXT_SET) } else { "" }
+        if alt.is_empty() { text_at(h.levels[0].scene.game,0) } else { alt }
+    } else { h.doc.line(0,h.alternate) }
+    if title.is_empty() { h.name.clone() } else { move title }
 }
 
 pub fn host_title(mut h:PlayHost) {
@@ -350,6 +449,44 @@ priv fn host_read(mut h:PlayHost) {
     for i in 0u64..h.count {
         if drawn(h,h.now[i]) { h.order.push(i.to_i32()) }
     }
+    if h.state.parts.used!=0 {
+        let ids=object_ids(h)
+        extras_read(mut h.extras,play.extras_on(h.state,h.land),ids[0..h.count],h.state.tick)
+    }
+}
+
+priv fn object_ids(h:PlayHost) -> [u32;128] {
+    let ids=[0u32;128]
+    for i in 0u64..h.count { ids[i]=h.now[i].id }
+    ids
+}
+
+/// What systems draw beyond the objects, with the model and colour of one.
+priv fn host_extras(mut h:PlayHost,alpha:f64) -> bool needs { Desktop } {
+    if h.state.parts.used==0 && !h.extras.sent { return true }
+    let (slots,tints,heights)=([-1i32;128],[-1i32;128],[1.0f64;128])
+    for i in 0u64..h.count {
+        let s=h.now[i]
+        if s.place<0 { continue }
+        let item=h.doc.items[s.place.to_u64()]
+        slots[i]=item.slot
+        heights[i]=item.height.to_f64()
+        if s.part>=0 { tints[i]=h.doc.components[s.part.to_u64()][14] }
+        if opens(role_of(h,s)) { tints[i]=(if tints[i]<0 { 0xffffffi32 } else { tints[i] })+0x1000000i32 }
+    }
+    // The first time that somebody walks, a crowd gets its poses.
+    for i in 0u64..h.extras.like.len() {
+        let k=h.extras.like[i]
+        if k<0 || h.extras.gaits[i].now<1 || slots[k.to_u64()]<0 { continue }
+        let slot=slots[k.to_u64()]
+        if (h.extras.posed>>slot.to_u32())&1!=0 { continue }
+        h.extras.posed|=1u32<<slot.to_u32()
+        let (rows,ways)=(Vec.filled(figures.SHEET*figures.MOST_JOINTS*12,0.0f32),[0.0f32;2])
+        let n=h.figs.sheet(slot.to_u64(),mut rows.view_of_mut(),mut ways)
+        rows.truncate(figures.SHEET*n.to_u64()*12)
+        if Desktop.crowd_poses(slot,rows.view_of(),ways)!=0 { return false }
+    }
+    extras_draw(mut h.extras,slots,tints,heights,alpha)
 }
 
 priv fn role_of(h:PlayHost,s:Seen) -> i32 {
@@ -401,8 +538,8 @@ priv fn hero_height(h:PlayHost) -> f64 {
     h.doc.items[p.place.to_u64()].height.to_f64()*p.scale
 }
 
-priv fn host_room(h:PlayHost,focus:[f64;3]) -> f64 {
-    if play.turns(h.doc.settings[26]) { play.camera_room(h.state,h.doc.settings,h.gaze,focus,hero_height(h),1.0) } else { 1.0 }
+priv fn host_room(h:PlayHost,focus:[f64;3]) -> (f64,f64) {
+    if play.turns(h.doc.settings[26]) { play.camera_room(h.state,h.land,h.doc.settings,h.gaze,focus,hero_height(h),1.0) } else { (1.0,1.0) }
 }
 
 priv fn mix(a:f64,b:f64,k:f64) -> f64 { a+(b-a)*k }
@@ -433,7 +570,7 @@ priv fn host_camera(h:PlayHost,alpha:f64,title:[f64;6]) -> [f64;8] {
     let fz=mix(h.focus_was[2],h.focus[2],alpha)
     if play.turns(s[26]) {
         let g=h.gaze
-        let room=std.num.min(h.room,host_room(h,[fx,fy,fz]))
+        let room=std.num.min(h.room,host_room(h,[fx,fy,fz]).0)
         if first_person(h) {
             // Only the title stands off, by the size of the hero.
             s[26]=play.THIRD_PERSON
@@ -677,13 +814,6 @@ priv fn pan_of(h:PlayHost,x:f64,z:f64) -> f32 {
     std.num.clamp(side*0.05,-0.7,0.7).to_f32()
 }
 
-// Left and right, and how loud at this distance from the player.
-priv fn from_here(h:PlayHost,x:f64,y:f64,z:f64) -> (f32,f32) {
-    let p=h.now[player_row(h)]
-    let (dx,dy,dz)=(x-p.x,y-p.y-surface.GRID_Y,z-p.z)
-    (pan_of(h,x,z),clip_near((dx*dx+dy*dy+dz*dz).sqrt()))
-}
-
 priv fn host_event(mut h:PlayHost,e:play.Event) {
     let x=e.x
     let y=e.y+surface.GRID_Y
@@ -693,8 +823,8 @@ priv fn host_event(mut h:PlayHost,e:play.Event) {
     let dust=blend3(scale3(h.looks.ground,2.2),[0.55,0.52,0.48],0.55)
     let code=e.code.to_i32()
     if e.code>=play.E_SOUND_AT && e.code<=play.E_SOUND_END {
-        let (pan,near)=if e.code==play.E_SOUND_AT { from_here(h,x,y,z) } else { (0.0f32,1.0f32) }
-        h.told.push(Heard { ends:e.code==play.E_SOUND_END,id:e.id.to_i32(),pan,near })
+        let at:Option<Spot> = if e.code==play.E_SOUND_AT { .Some(spot_here(h,x,y,z)) } else { .None }
+        h.told.push(Heard { ends:e.code==play.E_SOUND_END,id:e.id.to_i32(),at })
         return
     }
     let pan=pan_of(h,x,z)
@@ -738,11 +868,18 @@ priv fn host_event(mut h:PlayHost,e:play.Event) {
     } else if code==15 { burst(mut h,x,y+0.4,z,7,[0.55,0.54,0.58],1.6,0.8,0.30,52,5) }
     else if code==16 { burst(mut h,x,y+0.05,z,5,[1.6,1.2,0.6],2.4,1.6,0.07,28,0) }
     else if code==17 {
-        h.said=h.doc.text(e.id.to_u64())
+        h.said=""
+        h.said_slot=e.id
         h.say=SAY_TICKS
     } else if code==18 { if h.state.tick%12==0 { burst(mut h,x,y+0.08,z,2,dust,0.7,0.2,0.16,34,5) } }
     else if code==19 { ring(mut h,x,y,z,1.9,accent,60); flash(mut h,x,y+0.7,z,2.0,accent,34) }
-    if code!=18 || h.state.tick%24==0 { h.cues.push((code,pan,h.state.streak.to_i32())) }
+    if code!=18 || h.state.tick%24==0 {
+        h.cues.push((code,pan,h.state.streak.to_i32()))
+        if h.binding.captions {
+            let own=if row_by_id(h,e.id) is .Some(i) { role_of(h,h.now[i])==play.PLAYER } else { true }
+            heard_cue(mut h,code,own,pan)
+        }
+    }
 }
 
 priv fn effects_tick(mut h:PlayHost) {
@@ -764,7 +901,7 @@ priv fn effects_tick(mut h:PlayHost) {
         s.y+=s.vy/120.0
         s.z+=s.vz/120.0
         s.angle+=s.turn
-        let floor=surface.GRID_Y+0.04
+        let floor=surface.GRID_Y+0.04+play.ground_seen(h.land,s.x,s.z)
         if s.pull>0.0 && s.y<floor && h.doc.settings[33]!=5 { s.y=floor; s.vy*= -0.35; s.vx*=0.6; s.vz*=0.6 }
         h.sparks[k]=s
         k+=1
@@ -772,6 +909,7 @@ priv fn effects_tick(mut h:PlayHost) {
     h.shake=std.num.max(0.0,h.shake-0.024)
     h.hurt=std.num.max(0i32,h.hurt-2)
     h.say=std.num.max(0i32,h.say-1)
+    heard_tick(mut h)
     h.intro=std.num.max(0i32,h.intro-1)
 }
 
@@ -785,8 +923,10 @@ pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
     let running=h.menu==MENU_NONE && h.state.status==play.PLAYING
     let health=h.state.health
     h.waiting=false
-    if running && h.own { h.state=h.given.pop() ?? return false }
-    else if running {
+    if running && h.own {
+        h.state=h.given.pop() ?? return false
+        h.land.sync_scenery(h.state)
+    } else if running {
         let done=if h.world.is_empty() { on(play.step(mut h.state,x,z,buttons)) }
                  else if h.land_at!=h.world { play.WAIT }
                  else { play.step_in(mut h.state,x,z,buttons,mut h.land) }
@@ -795,13 +935,19 @@ pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
         if h.waiting { return true }
     }
     h.age=std.num.min(h.age+1,1000000i32)
-    if h.menu==MENU_PAUSED { return true }
+    if held_menu(h.menu) { return true }
     if running {
         h.health=health
         let told=h.checkpointed
         h.checkpointed=false
         host_read(mut h)
+        figures_tick(mut h,false)
         if h.has_bursts { play.burst_tick(mut h.bursts,h.state,false) }
+        if h.has_effects { play.effect_tick(mut h.effects,h.state,false) }
+        if h.has_story && play.light_tick(mut h.story,h.state,false)==play.THUNDER {
+            h.cues.push((play.THUNDER.to_i32(),0.0,0))
+            heard_cue(mut h,play.THUNDER.to_i32(),false,0.0)
+        }
         if water_surface(h) { play.water_tick(mut h.wake,h.state,false,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) }
         aim_tick(mut h)
         // Shots that are gone need no colour any more.
@@ -823,10 +969,11 @@ pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
         for i in 0u64..h.count { h.now[i].since=std.num.min(h.now[i].since+1,1000000i32); h.now[i].speed=0 }
         h.before=h.now
         h.was=h.count
+        figures_tick(mut h,false)
         if h.menu==MENU_NONE {
             h.over+=1
             let goes_on=has_levels(h) && h.state.status==play.WON && !last_level(h)
-            if h.over==1 && goes_on { host_won(mut h) }
+            if h.over==1 && goes_on && !h.own { host_won(mut h) }
             if h.over==END_WAIT {
                 h.menu=if goes_on { MENU_CARD } else if h.state.status==play.WON { MENU_WON } else { MENU_LOST }
                 h.age=0
@@ -873,26 +1020,48 @@ pub fn host_buttons(s:[i32;48],raw:i32) -> u32 {
 priv enum HostWish { Nothing, Restart, Resume, Continue, Begin, Leave, Mute, Again, Back, Title }
 
 priv fn host_choices(h:PlayHost) -> i32 {
-    if h.menu==MENU_TITLE { (if h.saved { 2i32 } else { 1i32 })+(if h.studio { 0i32 } else { 1i32 }) }
-    else if h.menu==MENU_PAUSED { 3 }
+    if h.menu==MENU_TITLE || h.menu==MENU_PAUSED { main_choices(h)+on(h.doc.two_languages())+1 }
     else if h.menu==MENU_NONE { 0 }
     else if h.menu==MENU_CARD { 1 }
+    else if h.menu==MENU_SHOP { shop_list(h).len().to_i32()+shop_controls(h) }
     else if h.menu==MENU_LOST && h.back_tick>0 { 3 }
     else { 2 }
 }
 
+/// The buttons of the title or the pause menu, without the language and the controls behind them.
+priv fn main_choices(h:PlayHost) -> i32 {
+    if h.menu==MENU_PAUSED { 3+volume_rows(h) } else { (if h.saved { 2i32 } else { 1i32 })+(if h.studio { 0i32 } else { 1i32 }) }
+}
+
 priv fn host_pause(mut h:PlayHost) {
-    if h.menu!=MENU_NONE || h.state.status!=play.PLAYING { return }
+    if (h.menu!=MENU_NONE && h.menu!=MENU_SHOP) || h.state.status!=play.PLAYING { return }
+    h.shop_return=if h.menu==MENU_SHOP { h.choice } else { -1i32 }
     h.menu=MENU_PAUSED
     h.age=0
     h.choice=0
     h.pending=0
 }
 
+priv fn host_resume(mut h:PlayHost) {
+    if h.menu!=MENU_PAUSED { return }
+    h.menu=MENU_NONE
+    if h.shop_return<0 { return }
+    let at=h.shop_return
+    h.shop_return= -1
+    h.menu=MENU_SHOP
+    if at>=host_choices(h) || (h.shop>0 && play.shop_here(h.state)!=h.shop) { shop_close(mut h); return }
+    h.choice=at
+    h.age=0
+    shop_follow(mut h,shop_list(h).len())
+}
+
 /// Resolve one key. The caller acts on the wish, since saves and the editor
 /// are not known here.
 priv fn host_key(mut h:PlayHost,key:i32) -> HostWish {
+    if h.controls_open { if key==KEY_MUTE && h.asked<0 { return .Mute }; controls_key(mut h,key); return .Nothing }
     if key==KEY_MUTE { return .Mute }
+    if h.menu==MENU_SHOP && key!=KEY_PAUSE { shop_key(mut h,key); return .Nothing }
+    if key==KEY_BAG { let _=shop_open(mut h,0); return .Nothing }
     if key==KEY_BACK {
         if h.menu==MENU_NONE { host_pause(mut h); return .Nothing }
         if h.menu==MENU_PAUSED { return .Resume }
@@ -912,6 +1081,15 @@ priv fn host_key(mut h:PlayHost,key:i32) -> HostWish {
     }
     let n=host_choices(h)
     if n==0 { return .Nothing }
+    if h.menu==MENU_PAUSED {
+        if h.choice>=3 && h.choice<3+volume_rows(h) && (key==KEY_LEFT || key==KEY_RIGHT) { volume_turn(mut h,h.choice-3,if key==KEY_LEFT { -1 } else { 1 }); return .Nothing }
+        if key>=KEY_SLIDE && key<KEY_SLIDE+11*volume_rows(h) {
+            h.choice=3+(key-KEY_SLIDE)/11
+            volume_set(mut h,h.choice-3,(key-KEY_SLIDE)%11)
+            return .Nothing
+        }
+    }
+    let key=if key==KEY_LEFT { KEY_UP } else if key==KEY_RIGHT { KEY_DOWN } else { key }
     if key==KEY_UP || key==KEY_DOWN {
         h.choice=(h.choice+(if key==KEY_UP { n-1 } else { 1i32 }))%n
         h.ask=false
@@ -922,6 +1100,15 @@ priv fn host_key(mut h:PlayHost,key:i32) -> HostWish {
     if key>=KEY_CHOOSE && key<KEY_CHOOSE+n { h.choice=key-KEY_CHOOSE }
     else if key!=KEY_ACCEPT { return .Nothing }
     let pick=h.choice
+    // Append the language and the controls so saved games, Quit and the
+    // volume sliders keep their original positions and button numbers.
+    if (h.menu==MENU_PAUSED || h.menu==MENU_TITLE) && pick==n-1 { h.ask=false; controls_open(mut h); h.cues.push((20,0.0,0)); return .Nothing }
+    if (h.menu==MENU_PAUSED || h.menu==MENU_TITLE) && pick==main_choices(h) {
+        h.alternate= !h.alternate
+        h.ask=false
+        h.cues.push((20,0.0,0))
+        return .Nothing
+    }
     if h.menu==MENU_CARD { return if h.age<CARD_HOLD { HostWish.Nothing } else { HostWish.Back } }
     if h.menu==MENU_LOST && has_levels(h) {
         // Continue is only there when it leads somewhere else than Restart level.
@@ -933,11 +1120,11 @@ priv fn host_key(mut h:PlayHost,key:i32) -> HostWish {
             // Hours of play deserve one question.
             if !has_levels(h) || !h.saved || h.disk_level<2 || h.ask { return .Begin }
             h.ask=true
-            h.news="Your run is in level ${h.disk_level}. Choose once more to start over at level 1."
             return .Nothing
         }
         return .Leave
     }
+    if h.menu==MENU_PAUSED && pick>2 { return .Nothing }
     if h.menu==MENU_PAUSED { return if pick==0 { HostWish.Resume } else if pick==2 { HostWish.Leave } else if has_levels(h) { HostWish.Again } else { HostWish.Restart } }
     if pick==0 { HostWish.Restart } else { HostWish.Leave }
 }
@@ -1055,8 +1242,15 @@ priv fn spot_json(h:PlayHost) -> str needs { Desktop } {
     "\"shadow_lamp\":{\"id\":${h.shadow_lamp},\"status\":\"$status\",\"size\":$size,\"draws\":$draws,\"depthBytes\":${size*size*4}$why},"
 }
 
+// Lights stand on y=0 and the camera a metre higher, like the things of the scene.
+priv fn sight_of(camera:[f64;8],lens:f64,aspect:f64) -> play.Sight {
+    let level=camera[4].cos()
+    play.Sight { eye:[camera[0],camera[1]-surface.GRID_Y,camera[2]],ahead:[camera[3].sin()*level,camera[4].sin(),-camera[3].cos()*level],
+                 wide:lens*(1.0+aspect*aspect).sqrt() }
+}
+
 /// The lights that objects carry. Hidden ones are dark.
-priv fn host_lights(mut h:PlayHost,alpha:f64,seconds:f64,focus:[f64;3]) -> bool needs { Desktop } {
+priv fn host_lights(mut h:PlayHost,alpha:f64,seconds:f64,focus:[f64;3],sight:play.Sight) -> bool needs { Desktop } {
     if h.doc.lamps.is_empty() { return Desktop.play_lights([])==0 }
     let all:Vec<play.Bearer> = []
     let wanted=if h.spot_problem.is_empty() { h.shadow_lamp } else { 0i32 }
@@ -1075,6 +1269,12 @@ priv fn host_lights(mut h:PlayHost,alpha:f64,seconds:f64,focus:[f64;3]) -> bool 
     }
     let (rows,slot,space)=play.shine_for(all,focus,seconds,false,wanted)
     if Desktop.play_lights(rows)!=0 { return false }
+    // The host says how many lamps may throw shadows in this look and quality.
+    let most=Desktop.play_shades([])
+    if most>0 {
+        let shades=h.shades.pick(rows,focus,sight,most.to_u64(),slot,surface.GRID_Y)
+        if !shades.is_empty() && Desktop.play_shades(shades)<0 { return false }
+    }
     if wanted==0 { return true }
     // Receivers are in game metres. Casters in the desktop renderer stand
     // on the construction grid, a metre higher. Translate only that matrix.
@@ -1091,7 +1291,7 @@ priv fn host_lights(mut h:PlayHost,alpha:f64,seconds:f64,focus:[f64;3]) -> bool 
 }
 
 /// The same while the level is edited. An object that is out of sight is dark.
-priv fn edit_lights(doc:play.Doc,hidden:Vec<i32>,seconds:f64,focus:[f64;3]) -> Vec<f32> {
+priv fn edit_lights(doc:play.Doc,hidden:Vec<i32>,seconds:f64,focus:[f64;3],heights:Vec<f32>) -> Vec<f32> {
     let all:Vec<play.Bearer> = []
     for lamp in doc.lamps {
         if hidden.contains(lamp[0]) { continue }
@@ -1102,7 +1302,7 @@ priv fn edit_lights(doc:play.Doc,hidden:Vec<i32>,seconds:f64,focus:[f64;3]) -> V
             lift=doc.components[k][13].to_f64()/10.0
             scale=doc.components[k][12].to_f64()/100.0
         }
-        all.push(play.Bearer { lamp,x:p.x.to_f64(),y:lift,z:p.z.to_f64(),turns:p.yaw.to_f64()/360.0,tall:p.height.to_f64()*scale })
+        all.push(play.Bearer { lamp,x:p.x.to_f64(),y:lift+surface.height(heights,p.x.to_f64(),p.z.to_f64())-surface.GRID_Y,z:p.z.to_f64(),turns:p.yaw.to_f64()/360.0,tall:p.height.to_f64()*scale })
     }
     play.shine(all,focus,seconds,false)
 }
@@ -1126,7 +1326,7 @@ priv fn host_stage(h:PlayHost,seconds:f64,alpha:f64,camera:[f64;8],lens:f64) -> 
     for i in 4u64..40u64 { out.push(h.looks.rows[i]) }
     // A camera that can look at the horizon needs ground up to there, as in edit_stage.
     if play.turns(h.doc.settings[26]) { out[35]=far_ground(h.doc.settings) }
-    push3(mut out,[camera[5],camera[6],camera[7]],0.0)
+    push3(mut out,[camera[5],camera[6],camera[7]],h.looks.rows[57].to_f64())
     let p=between(h,player_row(h),alpha)
     push3(mut out,[p.x,p.y,p.z],std.num.clamp(half_of(h,p),0.25,1.2))
     let lamps=host_lamps(h,alpha)
@@ -1140,20 +1340,28 @@ priv fn host_stage(h:PlayHost,seconds:f64,alpha:f64,camera:[f64;8],lens:f64) -> 
     // Impacts share the actor clock. A whole frame samples the current
     // tick, a fractional frame interpolates from the preceding one.
     let rain=h.looks.rows[59].to_f64()
-    let weather=if rain==0.0 { 0.0 } else if h.menu==MENU_PAUSED { h.state.tick.to_f64()/120.0 }
+    let weather=if rain==0.0 { 0.0 } else if held_menu(h.menu) { h.state.tick.to_f64()/120.0 }
                 else { std.num.max(0.0,seconds+(h.over.to_f64()-1.0)/120.0) }
-    for i in 0u64..6u64 { push3(mut out,if i<lamps.len() { lamps[i].ink } else { [0.0f64;3] },[tall,h.looks.rows[56].to_f64(),0.0,0.0,weather,rain][i]) }
-    push3(mut out,[lens,h.doc.settings[33].to_f64(),0.0],0.0)
+    for i in 0u64..6u64 { push3(mut out,if i<lamps.len() { lamps[i].ink } else { [0.0f64;3] },[tall,h.looks.rows[56].to_f64(),h.looks.rows[58].to_f64(),h.looks.rows[47].to_f64(),weather,rain][i]) }
+    push3(mut out,[lens,h.doc.settings[33].to_f64(),play.breeze(play.room_of(h.doc),h.looks.rows[59].to_f64(),h.looks.rows[27].to_f64())],0.0)
     for i in 48u64..56u64 { out.push(h.looks.rows[i]) }
     if water_surface(h) { for f in play.water_rows(h.wake,h.doc.settings[play.WAKE_STRENGTH],h.doc.settings[play.IMPACT_SPRAY]) { out.push(f) } }
+    let beds=play.bed_rows(h.state,h.land)
+    if beds[0]>0.0 {
+        while out.len()<172 { out.push(0.0) }
+        for f in beds { out.push(f) }
+    }
     out
 }
+
+/// The pictures of the ground while a level is edited.
+priv fn edit_soils(systems:Vec<play.Table>) -> Vec<f32> { play.soil_rows(systems) }
 
 /// The same ground, light and sky while the level is edited, so a colour looks
 /// the way it will in the game. Nobody plays here: no lamps, no shadow under a
 /// player and nothing opens. px_draw fills in the eye.
-priv fn edit_stage(s:[i32;48],light:Settings,seconds:f64) -> Vec<f32> {
-    let rows=play_looks(s,light).rows
+priv fn edit_stage(s:[i32;48],light:Settings,systems:Vec<play.Table>,seconds:f64) -> Vec<f32> {
+    let rows=play_looks(s,light,play.air_of(systems)).rows
     // This camera stands farther away and looks at the horizon. Its mist is
     // thinner, and soon after the level the ground melts into the sky, or the
     // far edge would be one hard line.
@@ -1162,14 +1370,14 @@ priv fn edit_stage(s:[i32;48],light:Settings,seconds:f64) -> Vec<f32> {
     let out:Vec<f32> = Vec.with_capacity(108)
     push3(mut out,[0.0;3],seconds)
     for i in 4u64..40u64 { out.push(rows[i]) }
-    push3(mut out,[s[23].to_f64(),0.0,s[24].to_f64()],0.0)
+    push3(mut out,[s[23].to_f64(),0.0,s[24].to_f64()],rows[57].to_f64())
     push3(mut out,[1000000.0,0.0,0.0],0.0)
     for i in 0u64..12u64 {
-        let w=if i==7 { rows[56].to_f64() } else if i==10 && rows[59]>0.0 { seconds }
+        let w=if i==7 { rows[56].to_f64() } else if i==8 { rows[58].to_f64() } else if i==9 { rows[47].to_f64() } else if i==10 && rows[59]>0.0 { seconds }
               else if i==11 { rows[59].to_f64() } else { 0.0 }
         push3(mut out,[0.0;3],w)
     }
-    push3(mut out,[0.59,s[33].to_f64(),0.0],0.0)
+    push3(mut out,[0.59,s[33].to_f64(),play.breeze_among(systems,rows[27].to_f64())],0.0)
     for i in 48u64..56u64 { out.push(rows[i]) }
     out
 }
@@ -1190,8 +1398,8 @@ priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
         let s=between(h,i.to_u64(),alpha)
         let role=role_of(h,s)
         if role==play.SCENERY || role==play.WALL || role==play.DOOR { continue }
-        let floor=surface.GRID_Y+0.03
-        let base=s.y+floor
+        let base=s.y+surface.GRID_Y+0.03
+        let floor=surface.GRID_Y+0.03+play.ground_seen(h.land,s.x,s.z)
         let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
         let active=(s.flags&2)!=0
         if role==play.GOAL && (h.gate&play.GATE_CLOSED)!=0 {
@@ -1224,13 +1432,23 @@ priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
     }
 }
 
-priv fn host_bursts(t:play.BurstTrack,calm:bool,mut out:Vec<f32>) {
+priv fn host_bursts(h:PlayHost,calm:bool,mut out:Vec<f32>) {
     let data=[0.0f32;720]
-    let n=play.particle_rows(t,calm,mut data)
+    let n=play.particle_rows(h.bursts,calm,mut data)
+    put_particles(mut out,data,n)
+}
+
+priv fn host_effects(h:PlayHost,calm:bool,mut out:Vec<f32>) {
+    let data=[0.0f32;960]
+    let n=play.effect_rows(h.effects,calm,mut data)
+    put_particles(mut out,data,n)
+}
+
+priv fn put_particles(mut out:Vec<f32>,data:[f32],n:u32) {
     for i in 0u64..n.to_u64() {
         let j=i*play.BURST_WIDTH
         let ink=[data[j+4].to_f64(),data[j+5].to_f64(),data[j+6].to_f64()]
-        let kind=match data[j+8].to_i32() { 0=>12i32, 1=>5i32, 2=>6i32, _=>7i32 }
+        let kind=match data[j+8].to_i32() { 0=>12i32, 1=>5i32, 2=>6i32, 4=>0i32, 5=>1i32, _=>7i32 }
         put_spark(mut out,data[j].to_f64(),data[j+1].to_f64()+surface.GRID_Y,data[j+2].to_f64(),
                   data[j+3].to_f64(),ink,data[j+7].to_f64(),kind,data[j+9].to_f64(),1.0)
     }
@@ -1250,7 +1468,8 @@ priv fn host_sparks(h:PlayHost,alpha:f64,seconds:f64,calm:bool) -> Vec<f32> {
                       drops[j+3].to_f64(),ink,drops[j+4].to_f64(),if drops[j+6]>0.0f32 { 7i32 } else { 6i32 },0.0,1.0)
         }
     }
-    if h.bursts.active>0 { host_bursts(h.bursts,calm,mut out) }
+    if h.bursts.active>0 { host_bursts(h,calm,mut out) }
+    if h.effects.active>0 { host_effects(h,calm,mut out) }
     for s in h.sparks {
         let t=std.num.min(1.0,(s.age.to_f64()+alpha)/s.life.to_f64())
         let ease=1.0-(1.0-t)*(1.0-t)
@@ -1266,26 +1485,26 @@ priv fn goal_text(h:PlayHost) -> str {
     let w=h.doc.settings[19]
     if h.menu==MENU_NONE && h.gate>=play.GATE_NOTICE {
         if (h.gate&play.GATE_READY)!=0 {
-            let next=h.doc.text(33).trim().clone()
-            return if next.is_empty() { "Gate open" } else { "Gate open · $next" }
+            let next=h.doc.line(33,h.alternate).trim().clone()
+            return if next.is_empty() { word(h,play.WORD_GATE_OPEN) } else { "${word(h,play.WORD_GATE_OPEN)} · $next" }
         }
-        if (h.gate&play.GATE_COLLECT)==0 { return "Gate closed" }
-        let words=h.doc.text(32).split(",")
+        if (h.gate&play.GATE_COLLECT)==0 { return word(h,play.WORD_GATE_CLOSED) }
+        let words=h.doc.line(32,h.alternate).split(",")
         let noun=if words.is_empty() { "" } else { words[0].trim().clone() }
         let left=h.state.required_left
-        if left>1 && !noun.is_empty() && noun.len()<=18 { return "Gate closed · $left $noun left" }
-        return "Gate closed · ${h.state.collected} of ${h.state.total}"
+        if left>1 && !noun.is_empty() && noun.len()<=18 { return "${word(h,play.WORD_GATE_CLOSED)} · ${play.filled(word(h,play.WORD_TIME_LEFT),["$left $noun"])}" }
+        return "${word(h,play.WORD_GATE_CLOSED)} · ${h.state.collected} of ${h.state.total}"
     }
     // goal_open also becomes true in games without an exit. Only direct
     // players to an exit when reaching one is part of the win condition.
     if play.has(w,play.WIN_GOAL) && h.state.goal_open!=0 {
-        let next=h.doc.text(33).trim().clone()
+        let next=h.doc.line(33,h.alternate).trim().clone()
         if !next.is_empty() { return next }
         if play.has(w,play.WIN_COLLECT) || play.has(w,play.WIN_DEFEAT) || play.has(w,play.WIN_SCORE) {
             return "Now get to the exit"
         }
     }
-    let own=play.guidance(h.doc.text(1).trim(),h.state.inventory)
+    let own=play.guidance(h.doc.line(1,h.alternate).trim(),h.state.inventory)
     if !own.is_empty() { return own }
     let parts:Vec<str> = []
     if play.has(w,play.WIN_COLLECT) { parts.push("Collect everything") }
@@ -1303,8 +1522,8 @@ priv fn goal_text(h:PlayHost) -> str {
 
 /// The words beside the counters for collected, defeated and score. The author's
 /// names go in turn to those that the screen shows. PLAY.md section 5.
-priv fn counter_names(own:str,shown:[bool;3],points:str) -> [str;3] {
-    let out=["Collected","Defeated",points.clone()]
+priv fn counter_names(own:str,shown:[bool;3],collected:str,defeated:str,points:str) -> [str;3] {
+    let out=[collected.clone(),defeated.clone(),points.clone()]
     let names=own.split(",")
     let at=0u64
     for i in 0u64..3 {
@@ -1325,34 +1544,36 @@ priv fn host_words(h:PlayHost) -> str {
     host_lines(h,mut n)
 }
 
-priv fn host_lines(h:PlayHost,mut n:[i32;45]) -> str {
-    let name=counter_names(h.doc.text(32),[n[10]>0,n[12]>0,n[8]>0],
+priv fn host_lines(h:PlayHost,mut n:[i32;62]) -> str {
+    let score=word(h,play.WORD_SCORE)
+    let name=counter_names(h.doc.line(32,h.alternate),[n[10]>0,n[12]>0,n[8]>0],word(h,play.WORD_COLLECTED),word(h,play.WORD_DEFEATED),
         // The corner has the score of the whole run.
-        if has_levels(h) { "This level" } else { "Score" })
-    let home=if h.doc.text(33).is_empty() { "Reach the goal" } else { h.doc.text(33) }
-    let title=if has_levels(h) { text_at(h.levels[0].scene.game,0) } else { h.doc.text(0) }
-    if title.is_empty() { title=h.name.clone() }
-    let ending=if h.state.status==play.WON { h.doc.text(3) } else { h.doc.text(4) }
+        if has_levels(h) && score==play.MENU_DEFAULTS[play.WORD_SCORE] { "This level" } else { score })
+    let home=if h.doc.line(33,h.alternate).is_empty() { "Reach the goal" } else { h.doc.line(33,h.alternate) }
+    let title=host_name(h)
+    let ending=if h.state.status==play.WON { h.doc.line(3,h.alternate) } else { h.doc.line(4,h.alternate) }
     if ending.is_empty() && h.menu!=MENU_CARD { ending=if h.state.status==play.WON { "You win" } else { "Game over" } }
     let clean=title.replace("\n"," ")
     // The title, the playing HUD and the result card never share the screen.
     let last=if h.menu==MENU_TITLE { h.news.clone() }
-        else if h.menu==MENU_LOST { play.loss_tip(h.state,h.doc) }
+        else if h.menu==MENU_LOST { play.loss_tip_in(h.state,h.doc,h.alternate) }
+        else if h.said.is_empty() && h.said_slot!=0 && h.say>0 { play.guidance(h.doc.line(h.said_slot.to_u64(),h.alternate),h.state.inventory) }
         else { play.guidance(h.said.trim(),h.state.inventory) }
+    if h.menu==MENU_TITLE && h.ask { last=play.filled(word(h,play.WORD_ASK_AGAIN),["${h.disk_level}"]) }
     // Show an unmet price only while the player can act on it. A message
     // from the creator or a save notice always gets to finish first.
     if h.menu==MENU_NONE && h.state.status==play.PLAYING && n[40]!=0 && h.say==0 {
         if play.inventory_shortage(h.state) is .Some(offer) {
             let i=offer.slot.to_u64()
-            let label=item_label(h.doc.text(play.ITEM_TEXT+i),i)
-            last="$label · need ${offer.required-offer.have} more"
+            let label=h.doc.item_name(i,h.alternate)
+            last="$label · ${play.filled(if h.doc.line(play.NEED_TEXT,h.alternate).is_empty() { "need # more" } else { h.doc.line(play.NEED_TEXT,h.alternate) },["${offer.required-offer.have}"])}"
             n[19]=100
         }
     }
-    let lines="$clean\n${goal_text(h)}\n${h.doc.text(2).trim()}\n$ending\n${h.doc.text(5)}\n$last\n${level_name(h,h.at.level)}\n${level_name(h,h.at.level+1)}\n${name[0]}\n${name[1]}\n${name[2]}\n$home"
+    let lines="$clean\n${goal_text(h)}\n${h.doc.line(2,h.alternate).trim()}\n$ending\n${h.doc.line(5,h.alternate)}\n$last\n${level_name(h,h.at.level)}\n${level_name(h,h.at.level+1)}\n${name[0]}\n${name[1]}\n${name[2]}\n$home"
     if n[40]!=0 {
         for i in 0u64..4u64 {
-            let label=item_label(h.doc.text(play.ITEM_TEXT+i),i)
+            let label=h.doc.item_name(i,h.alternate)
             lines.push("\n$label")
         }
     }
@@ -1360,10 +1581,12 @@ priv fn host_lines(h:PlayHost,mut n:[i32;45]) -> str {
 }
 
 priv fn on(b:bool) -> i32 { if b { 1 } else { 0 } }
+// Keep the opening instruction for the same 560 ticks as the web player.
+priv const OPENING_HINT:i32 = 560
 priv fn fades(ticks:i32) -> i32 { std.num.clamp(ticks*4,0i32,100i32) }
 
 // Order of the P_ values in graphics/play_screen.h.
-priv fn host_numbers(h:PlayHost) -> [i32;45] {
+priv fn host_numbers(h:PlayHost) -> [i32;62] {
     let s=host_now(h)
     let st=h.state
     let win=s[19]
@@ -1384,7 +1607,7 @@ priv fn host_numbers(h:PlayHost) -> [i32;45] {
     if s[0]!=0 { moves+=8 }
     // The middle of the picture is where attacks go.
     if first_person(h) { moves+=16 }
-    [h.menu,h.choice,on(h.saved)+on(h.ask),st.health.to_i32(),std.num.max(s[14],st.health.to_i32()),st.lives.to_i32(),
+    [if h.controls_open { MENU_CONTROLS } else { h.menu },if h.menu==MENU_SHOP { shop_shown(h,shop_list(h).len()) } else { h.choice },on(h.saved)+on(h.ask),st.health.to_i32(),std.num.max(s[14],st.health.to_i32()),st.lives.to_i32(),
      // The lives of a run come from level 1. Later settings do not count.
      if has_levels(h) { std.num.max(st.lives.to_i32(),h.levels[(h.first-1).to_u64()].scene.game.settings[16]) } else { s[16] },
      st.score.to_i32(),if play.has(win,play.WIN_SCORE) { s[20] } else { 0i32 },
@@ -1400,7 +1623,9 @@ priv fn host_numbers(h:PlayHost) -> [i32;45] {
      if h.back_tick==0 { -2i32 } else { h.back_left },
      h.records.best.to_i32(),h.records.wins.to_i32(),(h.records.time/12).to_i32(),h.fresh,on(h.points),
      play.inventory_mask(st).to_i32(),st.inventory[0].to_i32(),st.inventory[1].to_i32(),
-     st.inventory[2].to_i32(),st.inventory[3].to_i32()]
+     st.inventory[2].to_i32(),st.inventory[3].to_i32(),volume_word(h),
+     // The direction marker needs the interpolated camera of this frame.
+     0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 }
 
 // What fights, hurts or can be picked up stays whole, or it would be a trap.
@@ -1426,10 +1651,11 @@ priv fn host_send(mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
         if (s.flags&4)!=0 && h.state.tick%14<7 { tint=0xff7a68 }
         else if role_of(h,s)==play.PLAYER && h.state.invulnerable>0.0 && h.state.dash<=0.0 && h.state.tick>0 &&
                 h.state.status==play.PLAYING && h.state.tick%16<7 { tint=0x7c8ca8 }
-        // High byte 1 opens around the player, 2 also dims the goal.
+        // High byte 1 opens around the player, 2 also dims the goal. Above these
+        // two bits it says in 31 steps how far something is gone, see host_shade.
         let gate=role_of(h,s)==play.GOAL && (h.gate&play.GATE_CLOSED)!=0
         let tag=if gate { 0x2000000i32 } else { 0x1000000i32 }
-        tints.push(if opens(role_of(h,s)) { (if tint<0 { 0xffffffi32 } else { tint })+tag } else { tint })
+        tints.push(if opens(role_of(h,s)) { (if tint<0 { 0xffffffi32 } else { tint })+tag+0x4000000i32*squares.shade_of(h.shade,s.id) } else { tint })
     }
     if held_item(h) is .Some(k) {
         let item=h.doc.items[k]
@@ -1450,7 +1676,25 @@ priv fn host_send(mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
         if Desktop.entities(ids.view_of(),values)!=0 { return false }
         h.sent=move ids
     }
-    Desktop.heights(tall.view_of())==0 && Desktop.tints(tints.view_of())==0 && Desktop.actors(actors.view_of())==0
+    h.tints=move tints
+    Desktop.heights(tall.view_of())==0 && Desktop.tints(h.tints.view_of())==0 && Desktop.actors(actors.view_of())==0
+}
+
+// What covers this camera goes away as one thing, between ticks as well.
+priv fn host_shade(mut h:PlayHost,e:Editor,rows:[f32],camera:[f64;8],aspect:f64,lens:f64) -> bool needs { Desktop } {
+    let half=[0.0f64;48]
+    for i in 0u64..24 { half[i*2]=e.half_x[i]; half[i*2+1]=e.half_z[i] }
+    let c=region_camera(camera[0],camera[1],camera[2],camera[3],camera[4],aspect,lens,640.0)
+    squares.shade(mut h.shade,h.state,e.matter.view_of(),half,c,[rows[44].to_f64(),rows[45].to_f64(),rows[46].to_f64()],rows[75].to_f64())
+    let changed=false
+    for i in 0u64..std.num.min(h.order.len(),h.tints.len()) {
+        let t=h.tints[i]
+        let s=h.now[h.order[i].to_u64()]
+        if t<0x1000000i32 || !opens(role_of(h,s)) { continue }
+        let next=(t%0x4000000i32)+0x4000000i32*squares.shade_of(h.shade,s.id)
+        if next!=t { h.tints[i]=next; changed=true }
+    }
+    !changed || Desktop.tints(h.tints.view_of())==0
 }
 
 // The look of an attack over the direction of walking.
@@ -1463,10 +1707,68 @@ priv fn held_yaw(h:PlayHost,yaw:f64,alpha:f64) -> f64 {
     if swing>0.0 { out-(swing*2.0*std.f64.PI).sin()*0.75 } else { out }
 }
 
+// Four vertices each for a dark outline and the game's accent. The page is
+// 1280 by 720 with the long side extended as needed. Use the same camera,
+// pose and vertical field of view that draw the scene, including the fly-in.
+priv fn guide_marker(camera:[f64;8],lens:f64,aspect:f64,point:[f64;3],stock:bool) -> [i32;16] {
+    let out=[0i32;16]
+    if !(aspect>=0.1 && aspect<=20.0 && lens>0.0) { return out }
+    let w=std.num.max(1280.0,720.0*aspect)
+    let h=w/aspect
+    let x=point[0]-camera[0]
+    let y=point[1]-camera[1]
+    let z=point[2]-camera[2]
+    let side=x*camera[3].cos()+z*camera[3].sin()
+    let front=x*camera[3].sin()-z*camera[3].cos()
+    let depth=front*camera[4].cos()+y*camera[4].sin()
+    let up=y*camera[4].cos()-front*camera[4].sin()
+    let scale=h*0.5/(lens*std.num.max(0.01,depth.abs()))
+    let dx=side*scale
+    // A point behind the eye means turn back. Keep the correct turn side.
+    let dy=if depth<=0.01 { h*1.1 } else { -up*scale }
+    if dx.abs()<=w*0.47 && dy.abs()<=h*0.45 { return out }
+    let distance=(dx*dx+dy*dy).sqrt()
+    if !(distance>0.0) { return out }
+    let ax=dx/distance
+    let ay=dy/distance
+    // Keep the upper left clear for a wrapped objective and the lower
+    // edge clear for the action prompt and a message.
+    let reach=std.num.min((w*0.5-60.0)/std.num.max(0.001,ax.abs()),
+                          (h*0.5-158.0)/std.num.max(0.001,ay.abs()))
+    let edge=w*0.5+ax*reach
+    if ay<0.0 && (edge<510.0 || (stock && edge>w-295.0)) {
+        let clear=if edge<510.0 { 290.0 } else { 326.0 }
+        reach=std.num.min(reach,(h*0.5-clear)/-ay)
+    }
+    let cx=w*0.5+ax*reach
+    let cy=h*0.5+ay*reach
+    let n=0u64
+    let vertices:[(f64,f64);8] = [(25.0,0.0),(-20.0,23.0),(-8.0,0.0),(-20.0,-23.0),
+              (16.0,0.0),(-11.0,14.0),(-4.0,0.0),(-11.0,-14.0)]
+    for p in vertices {
+        out[n]=(cx+ax*p.0-ay*p.1).round().to_i32()
+        out[n+1]=(cy+ay*p.0+ax*p.1).round().to_i32()
+        n+=2
+    }
+    out
+}
+
+priv fn host_guide(h:PlayHost,camera:[f64;8],lens:f64,aspect:f64,alpha:f64,mut numbers:[i32;62]) {
+    if h.menu!=MENU_NONE || h.doc.settings[26]==0 { return }
+    let id=play.guide_target(h.state).0
+    if id==0 { return }
+    let i=row_by_id(h,id) ?? return
+    let p=between(h,i,alpha)
+    if !drawn(h,p) { return }
+    let marker=guide_marker(camera,lens,aspect,[p.x,p.y+surface.GRID_Y+0.6,p.z],numbers[40]!=0)
+    for k in 0u64..16 { numbers[46+k]=marker[k] }
+}
+
 /// Everything one picture needs, `alpha` of the way through the last tick.
 priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool needs { Desktop,WorldView } {
+    if h.has_story && Desktop.reduced_motion()!=0 { h.story_calm=true }
     host_weather(mut h,j.settings)
-    let alpha=if h.menu==MENU_PAUSED { 1.0 } else { part }
+    let alpha=if held_menu(h.menu) { 1.0 } else { part }
     if h.sent.is_empty() && !h.order.is_empty() && !host_send(mut h,j.editor.scene) { return false }
     let seconds=(h.state.tick.to_f64()+(if h.menu==MENU_NONE { 0.0 } else { h.age.to_f64() })+alpha)/120.0
     let b=flight(h,alpha)
@@ -1482,6 +1784,7 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
     j.pilot.pitch=camera[4]
     let models:Vec<f32> = Vec.with_capacity((h.order.len()+1)*16)
     host_shadow(mut models,h,camera[5],surface.GRID_Y,camera[7],lens)
+    let figs=FigureRows {}
     for i in h.order {
         let s=between(h,i.to_u64(),alpha)
         if role_of(h,s)==play.PLAYER {
@@ -1491,17 +1794,33 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
         let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
         // Whoever is seen from inside is put far below the ground.
         let y=if role_of(h,s)==play.PLAYER && in_head(h) { -900.0 } else { s.y+surface.GRID_Y }
+        if own_matrix(h.extras,i.to_u64(),h.doc.items[s.place.to_u64()].height.to_f64(),alpha) is .Some(m) { for v in m { models.push(v) }; continue }
         for v in engine.trs_y(s.x.to_f32(),y.to_f32(),s.z.to_f32(),s.yaw,size.to_f32()) { models.push(v) }
+        if y> -800.0 { figure_row(mut h,mut figs,s,s.x,s.y,s.z,s.yaw,size,alpha) }
     }
+    if !host_extras(mut h,alpha) { return false }
     if held_item(h) is .Some(k) { for v in held_matrix(h,k,camera,alpha) { models.push(v) } }
+    if Desktop.figures(figs.ids.view_of(),figs.rows.view_of())!=0 { return false }
     j.stage=GameStage { active:true,models:move models }
     let numbers=host_numbers(h)
+    host_guide(h,camera,lens,aspect,alpha,mut numbers)
     let lines=host_lines(h,mut numbers)
+    let shop=shop_page(h)
+    let page=words_page(mut h)
+    // The host keeps the words, so they are only sent when something changed.
+    let said="${page.0[0]} ${page.0[1]} ${h.labelled}${page.1}"
+    if said!=h.worded {
+        if Desktop.play_words(page.0,page.1)!=0 { return false }
+        h.worded=move said
+    }
     let rows=host_stage(h,seconds,alpha,camera,lens)
-    surround_game(mut s,h.state,mut rows,[camera[0],camera[1],camera[2],camera[3],camera[4]],lens,aspect,camera[5],camera[7]) &&
-        Desktop.play_stage(rows)==0 && host_lights(mut h,alpha,seconds,[camera[5],camera[6],camera[7]]) &&
-        Desktop.play_sparks(host_sparks(h,alpha,seconds,h.bursts.active>0 && Desktop.reduced_motion()!=0))==0 &&
-        Desktop.play_hud(numbers,lines)==0
+    if !surround_sways(mut s,h.doc.systems,j.editor.leafy) { return false }
+    host_shade(mut h,j.editor,rows.view_of(),camera,aspect,lens) &&
+        surround_game(mut s,h.state,mut rows,[camera[0],camera[1],camera[2],camera[3],camera[4]],lens,aspect,camera[5],camera[7]) &&
+        Desktop.play_stage(rows)==0 && Desktop.soils(play.soil_rows(h.doc.systems).view_of())==0 && host_lights(mut h,alpha,seconds,[camera[5],camera[6],camera[7]],sight_of(camera,lens,aspect)) &&
+        Desktop.play_sparks(host_sparks(h,alpha,seconds,(h.bursts.active>0 || h.effects.active>0) && Desktop.reduced_motion()!=0))==0 &&
+        Desktop.play_pool(play.pool_mesh(h.state))==0 &&
+        Desktop.play_hud(numbers,lines)==0 && Desktop.play_shop(shop.0,shop.1)==0
 }
 
 priv fn held_size(h:PlayHost,k:u64) -> f64 {
@@ -1575,11 +1894,30 @@ priv fn host_live(mut h:PlayHost,mut c:Code,scene:Layout,mut s:Surround,reads:st
     let raw=Desktop.play_pad(mut axes)
     if raw<0 { return false }
     if (raw&8)!=0 { host_pause(mut h) }
+    while !host_stand(mut h) { if !surround_feed(mut s,mut h.land,reads) { return true } }
     if h.menu==MENU_NONE { h.pending|=(raw&7).to_u32() } else { h.pending=0 }
     if !host_look(mut h,elapsed) { return false }
     let start=h.clock.ticks
     engine.advance(mut h.clock,elapsed)
     let (x,z)=host_aim(h.doc.settings,h.gaze,axes[0].to_f64(),axes[1].to_f64())
+    if shop_act(mut h,host_buttons(host_now(h),raw&7)) { h.pending=0 }
+    if h.menu==MENU_SHOP && h.buy!=0 {
+        // One tick with the choice, one without, so the same thing can be bought again.
+        while h.buy!=0 && h.state.status==play.PLAYING {
+            let keys=play.pick_bits(h.buy)|look_word(h)
+            h.menu=MENU_NONE
+            let fine=own_tick(mut h,mut c,0,0,keys)
+            while fine && h.waiting && surround_feed(mut s,mut h.land,reads) { fine=host_tick(mut h,0,0,keys) }
+            if h.menu==MENU_NONE { h.menu=MENU_SHOP }
+            if !fine { return false }
+            if h.waiting { return true }
+            if !host_send(mut h,scene) { return false }
+            h.buy=if h.buy==SHOP_AFTER { 0 } else { SHOP_AFTER }
+        }
+        shop_after(mut h)
+        h.clock.remainder=0
+        return true
+    }
     if h.menu==MENU_NONE && h.blend_was<1.0 && (x!=0 || z!=0 || h.pending!=0 || h.doc.settings[0]==2 || Desktop.reduced_motion()!=0) {
         cut_to_game(mut h)
     }
@@ -1617,17 +1955,20 @@ priv fn scene_sounds(settings:[i32;48],rules:Vec<[i32;7]>,mut out:Vec<i32>) {
 priv fn rule_sounds(mut h:PlayHost,mut clips:Clips) {
     let now=play.sounds(h.state)
     clips_music(mut clips,if now[0]==0 { h.doc.settings[42] } else { now[0] })
-    for t in h.told { if t.ends { clip_stop(mut clips,t.id) } else { let _=clip_start(mut clips,t.id,t.pan,t.near,1.0) } }
+    for t in h.told {
+        if t.ends { clip_stop(mut clips,t.id); continue }
+        if h.binding.captions {
+            let name=""
+            for f in clips.files { if f.id==t.id && f.kind!=MUSIC { name=sound_words(f.path) } }
+            hear(mut h,name,if t.at is .Some(at) { at.pan } else { 0.0f32 })
+        }
+        let _=if t.at is .Some(at) { clip_start_at(mut clips,t.id,at,h.state.tick) } else { clip_start(mut clips,t.id,0.0,1.0,1.0) }
+    }
     h.told.clear()
     let loops:Vec<(i32,i32)> = []
     for i in 0u64..play.MOST_LOOPS { if now[1+2*i]>0 { loops.push((now[1+2*i],now[2+2*i])) } }
     clips_loops(mut clips,loops.view_of())
-    for l in loops {
-        if l.1==0 { continue }
-        let o=h.state.objects[(l.1-1).to_u64()]
-        let (pan,near)=from_here(h,o.x,o.y+surface.GRID_Y,o.z)
-        clips_place(mut clips,l.1,pan,near)
-    }
+    ears(mut h,mut clips)
 }
 
 /// Cues of the last ticks, then enough samples to stay ahead of the device.
@@ -1638,17 +1979,23 @@ priv fn host_sound(mut h:PlayHost,mut sound:Sound,mut music:Music,mut clips:Clip
     let volume=if !enabled { 0.0f32 } else if h.menu==MENU_NONE && h.over==0 { 0.62f32 } else if h.menu==MENU_TITLE { 0.50f32 } else { 0.20f32 }
     // The same three steps for music from a file. A game behind a menu holds.
     let level=if h.menu==MENU_NONE && h.over==0 { 1.0f32 } else if h.menu==MENU_TITLE { 0.81f32 } else { 0.32f32 }
-    let hold=h.menu==MENU_TITLE || h.menu==MENU_PAUSED
+    let hold=h.menu==MENU_TITLE || held_menu(h.menu)
+    desk_room(mut sound.desk,mut clips,play.room_of(h.doc))
+    clips.faders=volume_faders(h)
     let queued=Desktop.audio_queue([])
     let enough=lead_target(mut sound.lead,queued)
     let block=[0.0f32;512]
+    let full=[0.0f32;1024]
+    let built=[0.0f32;1024]
     for _ in 0..QUEUE_BLOCKS {
         if queued<0 { return false }
         if queued>=enough { break }
         synth(mut sound,Levels {},enabled,mut block)
-        music_mix(mut music,volume*clips_tune(clips),mut block)
-        clips_mix(mut clips,level,hold,enabled,mut block)
-        queued=Desktop.audio_queue(block)
+        let tune=[0.0f32;512]
+        music_mix(mut music,volume*clips_tune(clips),mut tune)
+        desk_mix(mut sound.desk,block,tune[0..(if music.style>0 { 512u64 } else { 0u64 })],mut clips,level,hold,enabled,mut full,mut built)
+        desk_end(mut sound.desk,mut full)
+        queued=Desktop.audio_queue(full)
     }
     if queued>=0 { sound.lead.last=queued }
     queued>=0
@@ -1665,7 +2012,12 @@ priv fn host_probe(h:PlayHost,data:[u8]) -> Option<(play.State,play.Place)> {
     if h.own {
         // The process has checked the file and gave its State.
         if h.given.is_empty() || h.given[0].status!=play.PLAYING { return .None }
-        return .Some((h.given[0].clone(),play.Place {}))
+        let place=play.Place {}
+        if has_levels(h) {
+            let state=play.State {}
+            if !play.read_code_run(mut state,mut place,data,h.file).is_empty() || play.dump(state)!=play.dump(h.given[0]) { return .None }
+        }
+        return .Some((h.given[0].clone(),move place))
     }
     let next=play.State {}
     let at=play.Place {}
@@ -1684,6 +2036,7 @@ pub fn host_load(mut h:PlayHost,data:[u8]) -> bool {
     if has_levels(h) {
         level_take(mut h)
         host_mark(mut h)
+        if h.own { h.back=data.to_vec() }
         h.begun=false
     }
     host_settle(mut h)
@@ -1754,7 +2107,8 @@ priv fn set_aside(path:str) -> i32 needs { std.sys.Fs } {
 
 priv fn save_read(h:PlayHost) -> Option<Vec<u8>> needs { Desktop,std.sys.Fs } {
     let (_,path)=save_path(h) ?? return .None
-    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,131072) ?? return .None
+    // As much as a page takes: water and a project's own code come to 162 KB.
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,play.WIRE_MOST.to_u64()) ?? return .None
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 

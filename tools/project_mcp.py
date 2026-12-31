@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from difflib import get_close_matches
 import copy
+import errno
 import hashlib
 import heapq
 from itertools import zip_longest
@@ -46,6 +47,7 @@ BASELINE = r"[0-9]{19}-[a-f0-9]{64}\.pxb"
 # A small scene uses the first 24. Things in squares can use all of them, see WORLD.md.
 KEYS = ["model", "second", *(f"asset{i}" for i in range(2, 512))]
 SLOT = integer(0, game_scene.SLOTS - 1)
+MODEL_SLOT = integer(0, 511)  # A large world shows more models than a scene.
 IDENTIFIER = integer(1, 2147483646)
 LOCATION = {"x": integer(-1850, 1850), "z": integer(-1850, 1850),
             "height": integer(1, 100), "yaw": integer(0, 359), "slot": SLOT}
@@ -53,7 +55,8 @@ LOCATION = {"x": integer(-1850, 1850), "z": integer(-1850, 1850),
 ANYWHERE = {"x": number(-4160, 4159.99), "z": number(-4160, 4159.99), "height": number(0.01, 200), "yaw": number(0, 359.9),
             "slot": integer(0, 511)}
 FREELY = {"y": {**number(-50, 500), "description": "Foot height. Next 5 fields also large-world scenery only"},
-          "pitch": number(-180, 180), "roll": number(-180, 180), "solid": BOOL, "shadow": BOOL, "hidden": BOOL}
+          "pitch": number(-180, 180), "roll": number(-180, 180), "solid": BOOL, "shadow": BOOL, "hidden": BOOL,
+          "acts": {**integer(-128, 2147483646), "description": "Let it act: ID of the scene template it copies near the player. Saves remember it. 0: scenery"}}
 SEGMENT = r"[A-Za-z0-9](?:[A-Za-z0-9_ -]*[A-Za-z0-9_-])?"
 LABELS = {
     "name": {**pattern(f"(?:{SEGMENT})?"), "maxLength": 24,
@@ -81,6 +84,34 @@ OPS = {
         "dx": number(-8192, 8192), "dz": number(-8192, 8192),
     }, "op", "ids"),
     "remove": obj({"op": choice("remove"), "id": IDENTIFIER}, "op", "id"),
+    "clear": obj({"op": choice("clear"), "x": number(-4096, 4096), "z": number(-4096, 4096), "radius": number(0.5, 1000), "slot": integer(0, 511),
+                  "group": {k: v for k, v in LABELS["group"].items() if k != "description"}}, "op", "x", "z", "radius"),
+    "land": obj({"op": {**choice("land"), "description": "Shape the ground of a large world, see WORLD.md"},
+                 "do": {**choice("raise", "lower", "level", "smooth", "slope", "carve", "noise", "picture", "clear"),
+                        "description": "slope and carve use points and width, the others x, z, radius"},
+                 "x": number(-4096, 4096), "z": number(-4096, 4096), "radius": number(2, 1500),
+                 "height": {**number(-250, 250), "description": "m. By (raise, lower, noise) or to (level, picture white)"},
+                 "falloff": {**number(0, 1), "description": "Share of radius or half width that slopes"},
+                 "points": {"type": "array", "minItems": 2, "maxItems": 64, "description": "[x,z] or [x,z,height]. A bed only falls",
+                            "items": {"type": "array", "minItems": 2, "maxItems": 3, "items": number(-4096, 4096)}},
+                 "width": number(2, 200), "depth": number(0.1, 50), "seed": integer(0, 2147483647),
+                 "size": {**number(4, 1000), "description": "m. Widest hills or reach of smooth"},
+                 "file": pattern(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}\.png"), "low": number(-50, 200)}, "op", "do"),
+    "settle": obj({"op": {**choice("settle"), "description": "Sink scenery of a large world into sloping land"},
+                   "x": number(-4096, 4096), "z": number(-4096, 4096), "radius": number(0.5, 1500), "slot": integer(0, 511),
+                   "group": {k: v for k, v in LABELS["group"].items() if k != "description"}}, "op", "x", "z", "radius"),
+    "paint": obj({"op": {**choice("paint"), "description": "Draw on the ground of a large world. grass takes paths and forest floor away"},
+                  "kind": choice("path", "forest", "grass"),
+                  "points": {**array(array(number(-4096, 4096), 2, 2), 1, 64), "description": "x, z in m of a curve. One is a round spot"},
+                  "width": number(1, 400)}, "op", "kind", "points", "width"),
+    # Regions.plant checks names and shapes, so the published list stays short. MCP.md explains the fields.
+    "meadow": obj({"op": choice("meadow"), "name": {"type": "string"}, "slots": array(integer(0, 511), 1, 8),
+                   "density": {**number(.01, 4), "description": "Per m²"}, "height": array(number(.02, 10), 2, 2),
+                   "reach": integer(10, 120), "seed": integer(0, 999999), "clump": integer(0, 100),
+                   "keep_off": array(choice("road", "water", "woods"), 0, 3), "wind": BOOL,
+                   "area": {**array(integer(-4096, 4096), 0, 3), "description": "x, z, radius in m"},
+                   "clear": {**array(array(integer(-4096, 4096), 3, 4), 0, 16), "description": "Circles x, z, radius or boxes x, z, half width, half length"}}, "op", "name"),
+    "meadow_remove": obj({"op": choice("meadow_remove"), "name": {"type": "string"}}, "op", "name"),
     "light": obj({"op": choice("light"), **LIGHT}, "op"),
     "material": obj({"op": choice("material"), "slot": SLOT, **MATERIAL}, "op", "slot"),
 }
@@ -92,15 +123,21 @@ PATCH = {**WRITE, **CAMERA, "dry_run": BOOL, "include_image": BOOL}
 LEVEL = {"level": integer(1, 12)}
 ONE_OR_ALL = {"level": {**integer(1, 12), "description": "Leave out for the whole game"}}
 WORLD_SEEDS = {"grid": 0, "aster": 42, "rime": 731, "ember": 1804}
-# "game" is the short one to build on. The others are finished: tools/starter_games.py. "wide" has a large world.
-GAME_TEMPLATES = ("game", "escape", "arena", "climb", "runner", "wide")
+# "game" is the short one to build on. The others are finished: tools/starter_games.py. "valley" and "wide" have a large world.
+GAME_TEMPLATES = ("game", "valley", "escape", "arena", "climb", "runner", "wide")
 CREATE = {"template": choice("blank", *GAME_TEMPLATES, "harbor", "circuit", "salvage", "tempest", "vale", "relay", "keeper"), "world": choice(*WORLD_SEEDS),
           "look": choice("classic", "cinematic")}
-ASSET = choice("project_glb", "project_gltf", "lighthouse", "lookout", "rowboat", "forge_station", "forge_lookout",
+ASSET = choice("project_file", "project_glb", "project_gltf", "lighthouse", "lookout", "rowboat", "forge_station", "forge_lookout",
                "forge_beacon", "forge_cottage", "forge_chandlery", "forge_boathouse", "forge_lamp")
+CLIP_NAME = pattern("[ -~]{0,80}")
+NAMED = {"type": "string", "maxLength": 200}   # tools/intake_tools.py checks it.
+IMPORT_FIELDS = {   # HOW in tools/intake_tools.py has the fields of `how`.
+    "replace_model": {**NAMED, "description": "Name instead of slot"},
+    "how": {"type": "object", "additionalProperties": True, "description": "Of project_file: material, normal=directx, repeat, up, inside, use=title/text/music, models+tile+x+z (maps). MCP.md"},
+}
 PLACEMENTS = 128
 OPERATIONS = {"type": "array", "minItems": 1, "maxItems": 512, "items": {"oneOf": list(OPS.values())},
-              "description": "Ordered edits. Transform rotates then moves by dx/dz m. Change at least one axis or turn."}
+              "description": "In order. Transform turns, then moves by dx/dz m."}
 TEMPEST = ("keeper", "coil", "glass", "bench", "beacon")
 PLAYABLE = ("circuit", "salvage", "tempest")
 # connect adds the roles of games.
@@ -135,24 +172,26 @@ WEB_REPLAY = obj({
 
 # Agents without this checkout never see MCP.md. This is what they need before the first call.
 SAVING = ("Every game saves by itself, at each checkpoint and when the player leaves, and its title then offers Continue. It "
-          "also keeps the best score. No setting is needed.")
+          "also keeps the best score.")
 # From play/harm.blood. An agent built two extra projects to find this out.
 LOSING = ("At 0 health the player loses a life and, while one is left, returns to the last checkpoint with full health. Without "
           "one the game is lost, so with lives 1 at once. A fall costs 1 health and also leads back to the checkpoint. A hazard "
           "takes its value in health. What was collected, opened or defeated stays so.")
-LOOP = """Parallax makes 3D games for desktop and browsers. Everything works through these tools. No compiler or editor is needed.
+LOOP = """Parallax makes 3D games for desktop and browsers. These tools do everything, without a compiler or editor.
 Loop: %s
-Every change needs the revision you last saw and returns a new one with what changed. project_inspect shows everything. If a revision is stale, inspect again.
-Omitted fields keep their value: a component, game or rule operation changes only the fields you give.
-Units: metres for placements, degrees for yaw, and the unit stated in each gameplay field. +X is right, -Z is north, away from the camera. Models face +Z.
+Every change needs the revision you last saw and returns a new one with what changed. project_inspect shows everything. If it is stale, inspect again.
+Omitted fields keep their value.
+Units: metres, degrees for yaw, and what each gameplay field states. +X is right, -Z is north, away from the camera. Models face +Z.
 Keys, for the texts of a game: WASD or arrows move. Space jumps, or dashes in a game without a jump, or attacks in a game with neither. \
 Shift dashes. E or a click attacks. Esc pauses, R restarts, M mutes. A gamepad and touch buttons also work. Name only what the settings turn on.
 """ + SAVING + "\n" + LOSING + """
 Look at the pictures and read the playtest before you call a game finished. An expert run should win, an idle run should not."""
 AUTHOR_LOOP = LOOP % """project_create template=game gives a small working game. project_model and project_character make models without files. \
 project_patch places them and sets components, rules, texts and settings in one batch, where id -1 is the first placement you add. \
+It also adds water, loose bodies, joints and crowds: ask project_inspect with operation=water. \
 project_check finds what is broken, project_playtest plays it in five styles, project_replay shows frames of a run. \
-project_export writes the desktop player, or target=browser a web page, and proves that it replays a recorded run. project_revert undoes any change."""
+project_export writes the desktop player, or target=browser a web page, and proves that it replays a recorded run. project_revert undoes any change. \
+GLB, picture and sound files go in the project's imports folder."""
 WORKER_LOOP = LOOP % """project_list and project_inspect show the work. Try operations privately with project_check, project_playtest and \
 project_replay, then send them with project_propose for review. This connection cannot save, add models or export."""
 WEB_PREVIEW = (
@@ -205,7 +244,8 @@ PLAN = obj({"steps": array(obj({"ticks": {**integer(1, 72000), "description": "H
                                 "x": {**integer(-100, 100), "description": "World axis. 100 is full speed to the right, +X"},
                                 "z": {**integer(-100, 100), "description": "World axis. -100 is full speed north, -Z"},
                                 "dash": BOOL, "action": BOOL, "jump": BOOL,
-                                "turn": integer(0,4095), "tilt": integer(-1024,1023)}, "ticks"), 1, 20000),
+                                "turn": integer(0,4095), "tilt": integer(-1024,1023),
+                                "pick": {**integer(1, 31), "description": "Request inspect.offers[].pick once on press"}}, "ticks"), 1, 20000),
             "status": choice("playing", "won", "lost"), "min_score": integer(0, 2147483647)})
 LEVEL_INPUT = obj({"steps": {**PLAN["properties"]["steps"], "minItems": 0}}, "steps")
 PLAN["properties"]["levels"] = array(LEVEL_INPUT, 1, 12)
@@ -241,7 +281,7 @@ STYLE = choice("expert", "careful", "reckless", "idle")  # connect takes the lis
 PLAYTEST = ".mcp-playtest.json"
 PLAYTESTED = obj({"revision": WRITE["revision"], "winnable": BOOL, "asks_nothing": BOOL, "wins": {
     "type": "object", "additionalProperties": True}, "seconds": number(0, 600)}, "revision", "winnable", "asks_nothing", "wins")
-MODELS = array(obj({"name": model_kit.MODEL_NAME, "slot": SLOT, "parts": model_kit.PART_LIST}, "name", "parts"), 1, 8)
+MODELS = array(obj({"name": model_kit.MODEL_NAME, "slot": MODEL_SLOT, "parts": model_kit.PART_LIST}, "name", "parts"), 1, 8)
 TOOLS = {
     **TEAM_TOOLS,
     "project_query": (
@@ -257,27 +297,29 @@ TOOLS = {
                              "size": choice("800x450", "1280x720", "1600x900", "1920x1080"),
                              "quality": choice("low", "balanced", "high"), "budget_ms": integer(1, 100)},
                             "project", "revision")),
-    "project_list": ("Page projects with after.",
-                     obj({"after": pattern(NAME)})),
+    "project_list": ("Page with after. include_access reports library and destination IDs, role and session.",
+                     obj({"after": pattern(NAME), "include_access": BOOL})),
     "project_create": (
-        "Try game, escape, arena, climb or runner on desktop and web. Blank has five shapes. Island defaults to Aster, "
+        "Try game, valley, escape, arena, climb or runner on desktop and web. Blank has five shapes. Island defaults to Aster, "
         "tempest Rime. Web also has vale, relay, keeper.",
                        obj({**PROJECT, **CREATE, "mass": integer(1, 5), "include_image": BOOL}, "project")),
-    "project_inspect": ("Revision, IDs, slots, groups, settings, agent_review. operation=list or component.speed.",
+    "project_inspect": ("Revision, IDs, slots, groups, settings, agent_review. operation=list, models or component.speed.",
                         obj({**LEVEL, **PROJECT, "operation": pattern(r"[a-z_]{1,32}(?:\.[a-z_0-9]{1,48})?")}, "project")),
     "project_sites": ("9x9 grid in metres. Prefer dry, flat centres.",
                       obj({**WRITE, "x": LOCATION["x"], "z": LOCATION["z"], "step": integer(1, 100)},
                           "project", "x", "z", "step")),
     "project_audit_site": (
-        "Footprint and +Z approach vs terrain and models. Default 8x2 m. next_id for "
+        "Is a footprint and its +Z approach (8x2 m), or a way, steep, flooded or blocked? next_id for "
         "addition.",
                            obj({**LEVEL, **WRITE, "id": IDENTIFIER, "length": integer(1, 48),
-                                "width": integer(1, 20), "operations": OPERATIONS}, "project", "id")),
+                                "width": integer(1, 20), "near": {**integer(1, 200), "description": "Free places within m"},
+                                "through": {**array(array(number(-4096, 4096), 2, 2), 2, 24), "description": "[x,z] of a way"},
+                                "operations": OPERATIONS}, "project")),
     "project_patch": (
         "Atomic. dry_run previews. request_id for exact retries. [before,after], added_ids, revision. Metres, "
         "yaw degrees, materials tenths (-1 inherit). 128 placements, 24 models. Games need large_world for fractional or >1850 m scenery.",
         obj({**LEVEL, **PATCH, "operations": OPERATIONS, "request_id": pattern(r"[A-Za-z0-9_-]{8,64}"),
-             "large_world": {**BOOL, "description": "Plan required. No pilots."}}, "project", "revision", "operations")),
+             "large_world": BOOL}, "project", "revision", "operations")),
     "project_baseline": ("Save scene + render for compare/merge. Default vista.",
                          obj({**LEVEL, **WRITE, **CAMERA, "include_image": BOOL}, "project", "revision")),
     "project_compare": ("Diff baseline vs saved or proposed scene by ID and RGB. Optional difference strip.",
@@ -303,19 +345,20 @@ TOOLS = {
         obj({**WRITE, "plan": HISTORY_INPUT, "seed": SEED, "tick": integer(0, 72000),
              "digest": pattern("[a-f0-9]{16}"), "replace": WRITE["revision"]}, "project", "revision", "plan")),
     "project_replay": (
-        "Plan (W+A x=-71,z=-71) or pilot. stick fixes %. 120 Hz moments title/end/2-240/1-card. host=both compares. "
-        "motion 2 ticks/frame to tick. WebGPU gpu_effects needs motion, gpu_contacts adds grid walls, gpu_cull needs streams. visibility=0 or ID. Browser pick=[x,y,ID?] top-left px, 1–4 moments. sun shadows. Grid shadow_lamp=cone ID, weather_transition in ticks. "
-        "Inspect inputs/goals/hits/loss/cues. Streams need plan. compare drift, resume_at save. levels use inspect.card_after=N. Native WAV effects/voices (0,120 ticks).",
+        "Plan (W+A x=-71,z=-71) or pilot. 120 Hz moments title/end/2-240/1-card. host=both compares. "
+        "motion 2 ticks/frame to tick. WebGPU gpu_effects needs motion, gpu_contacts adds grid walls, gpu_cull needs streams, gpu_light=false drops bounce, glow, lamp shadows. visibility=0 or ID. Browser pick=[x,y,ID?] top-left px, 1–4 moments. Returns solid hit and panel bounds. shadow_lamp=cone ID, weather_transition in ticks, reduced_motion shows the calm view. "
+        "Inspect inputs/goals/hits/gates/loss/cues. Streams need plan. compare finds first changed field (browser checks 4096 ticks), resume_at save. levels use inspect.card_after=N. audio: native WAV of the final mix + level per part (0,120 ticks).",
                        obj({**LEVEL, **WRITE, "operations": OPERATIONS, "plan": PLAN, "pilot": STYLE, "seed": SEED, "stick": BOOL, "inspect": INSPECT, "audio": AUDIO,
-                            "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "visibility": integer(0, 2147483646), "pick": array(integer(0, 2147483646), 2, 3), "sun": choice("high", "medium", "low"), "motion": integer(1, 240), "moments": array(pattern("(?:title|end|(?:[0-9]{1,2}-)?[0-9]{1,5}|[0-9]{1,2}-card)"), 1, 12,
+                            "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "gpu_light": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "reduced_motion": BOOL, "visibility": integer(0, 2147483646), "pick": array(integer(0, 2147483646), 2, 3), "sun": choice("high", "medium", "low"), "motion": integer(1, 240), "moments": array(pattern("(?:title|end|(?:[0-9]{1,2}-)?[0-9]{1,5}|[0-9]{1,2}-card)"), 1, 12,
                                              description="Default title, 3 ticks, end"),
                             "host": choice("native", "browser", "both"), "native_player": choice("blood", "c"), "backend": choice("webgl2", "webgpu"), "viewport": choice("desktop", "phone"),
+                            "size": {**pattern(r"[0-9]{3,4}x[0-9]{3,4}"), "description": "Even 800x450 to 2560x1440. Browser alone from 640x360. With audio set include_image=true."}, "quality": choice("low", "balanced", "high"),
                             "seconds": integer(5, 600), "include_plan": {**BOOL, "description": "Return editable steps"},
                             "include_image": BOOL}, "project")),
-    "project_add_asset": ("Append model or replace slot. project_glb and project_gltf use file and sha256 in imports/. Pin glTF "
-                          "source_hash from dry_run for sidecars.",
-                          obj({**WRITE, "asset": ASSET, "file": pattern(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.(glb|gltf)"),
-                               "slot": SLOT, "source_hash": WRITE["revision"], "sha256": WRITE["revision"], "seed": integer(0, 2147483647),
+    "project_add_asset": ("project_file opens any file of imports/: GLB, FBX, DAE, OBJ, 3MF, VRM, BVH, BLEND, ZIP, textures, fonts, sounds, Tiled, LDtk, CSV. Append, or replace by slot or name. "
+                          "project_glb and _gltf need sha256. Pin source_hash from dry_run.",
+                          obj({**WRITE, **LEVEL, "asset": ASSET, "file": NAMED, **IMPORT_FIELDS,
+                               "slot": MODEL_SLOT, "source_hash": WRITE["revision"], "sha256": WRITE["revision"], "seed": integer(0, 2147483647),
                                "stories": integer(1, 5), "bays": integer(1, 4), "dry_run": BOOL},
                               "project", "revision", "asset")),
     "project_model": (
@@ -326,20 +369,20 @@ TOOLS = {
         "Inspect parts or clips. One slot with rig:{} samples rest. rig.clip and tick "
         "for pose, rig.source_slot for retarget pairs. IDs are revision-specific.",
         # The same list as project_model, so that an agent can try it and then save it unchanged.
-        obj({**WRITE, "models": MODELS, "slots": array(SLOT, 1, 8, uniqueItems=True), "yaw": LOCATION["yaw"],
-             "rig": obj({"clip": integer(0, 65535), "tick": integer(0, 72000), "source_slot": SLOT,
+        obj({**WRITE, "models": MODELS, "slots": array(MODEL_SLOT, 1, 8, uniqueItems=True), "yaw": LOCATION["yaw"],
+             "rig": obj({"clip": integer(0, 65535), "tick": integer(0, 72000), "source_slot": MODEL_SLOT,
                          "channel_offset": integer(0, 3072),
                          "node": {**integer(0, 65535), "description": "Include this node’s world matrix"}})}, "project")),
     "project_character": (
         "Rig with idle, move, dash, hurt, cheer, attack, jump, die and run clips. "
-        "dry_run describes, include_image previews.",
-        obj({**WRITE, "slot": SLOT, "character": CHARACTER, "dry_run": BOOL, "include_image": BOOL},
+        "dry_run describes, include_image previews. Slots 0-23 can act.",
+        obj({**WRITE, "slot": MODEL_SLOT, "character": CHARACTER, "dry_run": BOOL, "include_image": BOOL},
             "project", "revision", "character")),
     "project_animation": (
         "Bind or import clips, bake pin/layer/retarget to new GLB in slot. "
         "Inspect via project_model_preview rig. Preview via dry_run and pose_tick.",
-        obj({**WRITE, "slot": SLOT, "pin": PIN, "retarget": TRANSFER, "layer": LAYER, "pose_tick": integer(0, 1200),
-             "file": pattern(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.glb"), "sha256": WRITE["revision"], "clips": {**obj({s: pattern("[ -~]{0,80}") for s in STATES}),
+        obj({**WRITE, "slot": MODEL_SLOT, "pin": PIN, "retarget": TRANSFER, "layer": LAYER, "pose_tick": integer(0, 1200),
+             "file": NAMED, "sha256": WRITE["revision"], "clips": {**obj({s: CLIP_NAME for s in STATES}),
                                              "description": "State to clip name. Empty matches by name again"},
              "own_motion": array(choice(*STATES), 1, len(STATES), uniqueItems=True,
                                  description="States that use the engine's own motion instead of a clip"),
@@ -349,24 +392,35 @@ TOOLS = {
     "project_model_remove": (
         "Remove an unused model. Last slot and placements fill the gap. Returns moved and "
         "undo snapshots.",
-        obj({**WRITE, "slot": SLOT, "dry_run": BOOL}, "project", "revision", "slot")),
+        obj({**WRITE, "slot": MODEL_SLOT, "dry_run": BOOL}, "project", "revision", "slot")),
     "project_generate": (
         "List offline generators. Text or a single object on plain/clear imports/ image starts a model. "
         "Poll by job. Preview with revision, dry_run and include_image. Hidden sides inferred.",
         obj({**WRITE, "picture": pattern(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\.(?:png|jpe?g|webp)"), "text": pattern("[ -~]{1,500}"),
              "generator": pattern("[a-z0-9][a-z0-9_-]{0,31}"), "faces": integer(500, 80000), "job": pattern("job-[0-9a-f]{8}"),
              "cancel": BOOL, "name": {**pattern("[A-Za-z0-9][A-Za-z0-9 _-]{0,39}"), "description": "For the new model file"},
-             "slot": {**SLOT, "description": "Replace slot or omit to append"},
+             "slot": {**MODEL_SLOT, "description": "Replace slot or omit to append"},
              "tilt": {**integer(-90, 90), "description": "Lean back in degrees"},
              "yaw": {**integer(-180, 180), "description": "Degrees toward +Z"},
              "dry_run": BOOL, "include_image": BOOL}, "project")),
     "project_make_game": ("Enable grid gameplay, rules and text.",
                           obj({**WRITE, "dry_run": BOOL}, "project", "revision")),
+    "project_prefab": (
+        "Link objects on grid levels. create from level, ids (pivot first), saved rules and copies. place more, update from source or operations, reset key, release key or group. Inspect prefabs first.",
+        obj({**WRITE, "name": pattern("[A-Za-z][A-Za-z0-9_-]{0,23}"),
+             "action": choice("create", "place", "update", "reset", "release"),
+             "level": integer(1, 12), "ids": array(integer(1, 2147483646), 1, 32),
+             "rules": array(integer(1, 2147483646), 0, 16), "key": integer(1, 2147483646),
+             "copies": array(obj({"level": integer(1, 12), "x": integer(-1850, 1850),
+                                 "z": integer(-1850, 1850)}, "level", "x", "z"), 1, 128),
+             "operations": OPERATIONS, "dry_run": BOOL, "request_id": pattern(r"[A-Za-z0-9_-]{8,64}")},
+            "project", "revision", "name", "action")),
     "project_level": (
-        "12 scenes share models, lives, health, abilities, score. Add inherits first player/settings or restores removed scene. Remove keeps file. Check/playtest default all.",
+        "Add from level (default 1) with layout player or starter (Studio goal), or restore scene. Copy keeps all. Remove keeps file.",
         obj({**WRITE, "action": choice("add", "copy", "rename", "move", "remove"), "level": integer(1, 12),
-             "name": {**pattern("[!-~][ -~]{0,39}"), "description": "Players see it"},
-             "to": {**integer(1, 12), "description": "Its place. Default last"},
+             "layout": choice("player", "starter"), "request_id": pattern(r"[A-Za-z0-9_-]{8,64}"),
+             "name": pattern("[!-~][ -~]{0,39}"),
+             "to": {**integer(1, 12), "description": "Default last"},
              "scene": pattern(r"[A-Za-z0-9][A-Za-z0-9_./-]{0,200}\.pxs"),
              "dry_run": BOOL}, "project", "revision", "action")),
     "project_sound": (
@@ -378,7 +432,8 @@ TOOLS = {
                                   "ms": integer(60, 1600), "seed": integer(1, 65535),
                                   "kind": {**choice(*sounds.SECONDS), "description": "At most 30, 120 and 600 s"},
                                   "name": pattern("[!-~][ -~]{0,39}"),
-                                  "volume": {**integer(0, 100), "description": "Default suits the built-in sounds"}}), 1, 16),
+                                  "volume": {**integer(0, 100), "description": "Default suits the built-in sounds"},
+                                  "near": integer(0, 399), "far": {**integer(1, 400), "description": "Placed sounds: metres of full volume and of silence (4/40)"}}), 1, 16),
              "cues": array(obj({"cue": choice(*sounds.CUES), "id": integer(0, sounds.MOST)}, "cue"), 1, len(sounds.CUES)),
              "dry_run": BOOL}, "project", "revision", "action")),
     "project_listen": (
@@ -409,9 +464,9 @@ TOOLS = {
         "Tints #RRGGBB. Verify guest steps/status.",
                     obj({**WRITE, "web": WEB_SETTINGS, "replay": WEB_REPLAY, "dry_run": BOOL}, "project", "revision", "web")),
     "project_export": (
-        "Native c or grid blood. HTML or HTTP folder (streams). Replay steps/levels at seed 1 vs status/min_score. Guest needs steps. WebGPU falls back to WebGL 2.",
-                       obj({**WRITE, "target": choice("native", "browser"), "host": choice("c", "blood"), "backend": choice("webgl2", "webgpu"), "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "web": WEB_SETTINGS, "replay": EXPORT_REPLAY,
-                            "format": choice("html","folder")},
+        "Native c or grid blood. HTML or HTTP folder (streams). Replay steps/levels at seed 1 vs status/min_score. Guest needs steps. WebGPU falls back to WebGL 2. Browser models over model_mb (48) get smaller pictures.",
+                       obj({**WRITE, "target": choice("native", "browser"), "host": choice("c", "blood"), "backend": choice("webgl2", "webgpu"), "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "gpu_light": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "web": WEB_SETTINGS, "replay": EXPORT_REPLAY,
+                            "format": choice("html","folder"), "model_mb": {"type": "integer", "minimum": 1, "maximum": 48}},
                            "project", "revision")),
 }
 # Without a number these refuse a game with several levels, as everything with operations does.
@@ -431,8 +486,9 @@ def connect(sdk):
 
     Without bin/play the scene, island and browser starter tools keep working.
     """
+    old = game_scene.kinds()
     reason = game_scene.connect(sdk / "bin" / ("play" + EXT))
-    for kind in game_scene.KINDS:
+    for kind in old:
         OPS.pop(kind, None)
     if reason is None:
         OPS.update(game_scene.tables().operations())
@@ -458,12 +514,50 @@ def listed(character):
     return {**character, "properties": parts}
 
 
+def in_words(name, rule):
+    """One field of a system in a few words: name, what it takes, and what it is for. None for what needs its schema."""
+    kind, about = rule.get("type"), rule.get("description", "")
+    if "enum" in rule:
+        takes = "|".join(map(str, rule["enum"]))
+    elif kind in ("integer", "number") and "minimum" in rule and "maximum" in rule:
+        # Every ID has the same range, and says so by its name.
+        takes = "ID" if rule["maximum"] == IDENTIFIER["maximum"] else f"{rule['minimum']}..{rule['maximum']}"
+    elif kind == "boolean":
+        takes = "true|false"
+    elif kind == "array" and (item := in_words("", rule["items"])):
+        takes = f"[{item}] x{rule.get('minItems', 0)}..{rule.get('maxItems', '')}"
+    elif kind == "string":
+        takes = "text"
+    else:
+        return None
+    about = "" if about.startswith("ID. -1") else about.removeprefix("In ")   # A unit says so by itself.
+    return f"{name} {takes}{f' ({about})' if about else ''}".strip()
+
+
+def short(rule):
+    """An optional system of a game as one text. Most games use none of them, and every agent reads this list in full.
+    `required` names what cannot be left out. The rules in full come from project_inspect, and a wrong value is refused with what fits."""
+    fields = {k: in_words(k, v) for k, v in rule["properties"].items() if k != "op"}
+    # The four points of a curve are one line, such as grow_a..d.
+    def reach(k): return [rule["properties"].get(k, {}).get(n) for n in ("minimum", "maximum")]
+    for k in [k for k in fields if k.endswith("_a") and None not in reach(k) and all(reach(k[:-1] + n) == reach(k) for n in "bcd")]:
+        fields[k] = f"{k}..d" + fields[k].removeprefix(k)
+        fields.update({k[:-1] + n: "" for n in "bcd"})
+    op = rule["properties"]["op"]
+    about = op.get("description", "").rstrip(".")
+    text = (about + ". " if about else "") + "; ".join(v for v in fields.values() if v)
+    return {"type": "object", "properties": {"op": {**op, "description": text}, **{k: rule["properties"][k] for k, v in fields.items() if v is None}},
+            "required": rule["required"]}
+
+
 def listing(tools):
     """The schemas for tools/list. A long record appears once, since every client pays for its length.
 
     Validation always uses the full rules.
     """
     homes = {id(rule): next((n for n in names if n in tools), None) for rule, names in SHARED}
+    systems = [name for name in (*game_scene.system_names(), "meadow", "land", "paint", "settle") if name in OPS]
+    told = []
 
     def brief(rule, tool, key=""):
         if isinstance(rule, list):
@@ -478,6 +572,8 @@ def listing(tools):
             return {"type": "object", "description": "project_replay steps or levels, controls only."}
         if rule is COMPARE_INPUT:
             return obj({"steps": array({"type": "object"}, 1, 20000, description="As project_replay plan.steps.")}, "steps")
+        if any(rule is OPS.get(name) for name in systems):
+            rule = short(rule)
         if rule is CHARACTER:
             try:
                 return listed(game_module().maker().SCHEMA)
@@ -489,17 +585,42 @@ def listing(tools):
                 and key in ("before", "snapshot", "baseline") and "pattern" in rule):
             return {"type": "string"}
         # An agent copies these from an answer. Only a new project needs the rules for its name.
-        if (rule is WRITE["revision"] and key in ("revision", "token", "replace")) or (rule is PROJECT["project"] and tool != "project_create"):
+        if (rule is WRITE["revision"] and key in ("revision", "token", "replace", "source_hash")) or rule == CLIP_NAME or (rule is PROJECT["project"] and tool != "project_create"):
             return {"type": "string"}
+        # How a group is written is told once, where a placement is added. The server checks it everywhere.
+        if key == "group" and rule.get("pattern") == LABELS["group"]["pattern"]:
+            if tool != "project_patch" or told:
+                return {"type": "string", "maxLength": rule["maxLength"]}
+            told.append(key)
+        # Each enum of literal strings already enforces type and value
+        # in JSON Schema. Keep the type for the server's own validator.
+        if rule.get("type") == "string" and rule.get("enum") and all(type(v) is str for v in rule["enum"]):
+            return {k: v for k, v in rule.items() if k not in ("type", "default")}
+        # Add and edit share the same placement fields. Explain them once
+        # while preserving both records and all of their constraints.
+        if rule is OPS["edit"]:
+            props = {k: {n: v for n, v in field.items() if n != "description"}
+                     for k, field in rule["properties"].items()}
+            props["op"]["description"] = "Same fields and units as add."
+            rule = {**rule, "properties": props}
         home = homes.get(id(rule))
         if home and home != tool:
             return {"type": rule["type"], "description": f"See {home}.",
                     **({"items": {"type": "object"}} if rule["type"] == "array" else {})}
+        # The bounds of an ID tell an agent nothing, and dozens of fields hold one.
+        if rule.get("maximum") == 2147483646 and rule.get("minimum") in (-128, 1):
+            rule = {k: v for k, v in rule.items() if k not in ("minimum", "maximum")}
+        # Every choice is an object, so the list says it once for all of them.
+        if "oneOf" in rule and all(v.get("type") == "object" for v in rule["oneOf"]):
+            return {"type": "object", "oneOf": [{k: v for k, v in brief(one, tool).items() if k != "type"} for one in rule["oneOf"]],
+                    **{k: brief(v, tool, k) for k, v in rule.items() if k not in ("type", "oneOf")}}
         # Field defaults stay available in project_inspect operation help.
         # Preserve every closed-object constraint in the discovery response.
         return {k: brief(v, tool, k) for k, v in rule.items()
                 if not (k == "default" or k == "required" and v == [] or k == "minItems" and v == 0
-                        or k == "additionalProperties" and v is True)}
+                        or k == "additionalProperties" and v is True
+                        # No answer ever names a higher ID.
+                        or k == "maximum" and v == 2147483646)}
     return {name: (text, brief(spec, name)) for name, (text, spec) in tools.items()}
 
 
@@ -539,9 +660,10 @@ class Scene:
             lamps = counts[4] if len(counts) > 4 else 0
             check(1 <= counts[0] <= 128 and 0 <= counts[1] <= counts[0] and 0 <= counts[2] <= game_scene.RULES
                   and 0 <= counts[3] <= game_scene.TEXTS and 0 <= lamps <= counts[0] and (size != 5 or lamps)
-                  and len(lines) == 4 + sum(counts[:5]),
+                  and (len(lines) == 4 + sum(counts[:5]) or lines[4 + sum(counts[:5]):4 + sum(counts[:5]) + 1] and lines[4 + sum(counts[:5])].startswith("@")),
                   "Row counts do not match the scene.")
-            rows, tail = lines[4:4 + counts[0]], lines[4 + counts[0]:]
+            rows, tail = lines[4:4 + counts[0]], lines[4 + counts[0]:4 + sum(counts[:5])]
+            sections = lines[4 + sum(counts[:5]):]
         count = len(rows)
         check(count <= (128 if version >= 4 else 16) and (version != 2 or count), "Invalid scene size.")
         fields = LIGHT.copy()
@@ -580,12 +702,14 @@ class Scene:
         if version == 6:
             c, r = counts[1], counts[1] + counts[2]
             t = r + counts[3]
-            game = game_scene.Game.parse(lines[3], tail[:c], tail[c:r], tail[r:t], ids, tail[t:], counts[5:])
+            game = game_scene.Game.parse(lines[3], tail[:c], tail[c:r], tail[r:t], ids, tail[t:], counts[5:], sections)
         return cls(light, materials, instances, next_id, slots, game)
 
     def encode(self, gameplay=False):
         """Older scenes keep their exact v4 or v5 bytes. gameplay forces the v6 that bin/play reads."""
-        game = gameplay or self.slots > 8 or bool(self.game)
+        # An empty scene beside a large world needs no more than v4, however many models the world has.
+        many = self.slots > 8 and (self.instances or any(v != -1 for m in self.materials[8:] for v in m.values()))
+        game = gameplay or bool(many) or bool(self.game)
         check(self.instances or not game, "A game scene needs at least one placement. Keep the player.")
         header = [self.light[k] for k in LIGHT] + [self.next_id]
         for material in self.materials[:game_scene.SLOTS if game else 8]:
@@ -665,6 +789,7 @@ class Scene:
     def apply(self, operations, slots):
         added, removed = [], set()
         self.slots = slots
+        operations = game_scene.dug(self, operations)
         for i, op in enumerate(operations):
             nested(f"operations[{i}]", self.change, op, slots, added, removed)
         if self.game is not None:
@@ -673,7 +798,9 @@ class Scene:
 
     def change(self, op, slots, added, removed):
         kind = op["op"]
-        if kind in game_scene.KINDS:
+        check(not kind.startswith("meadow"), "Meadows belong to a large world. Use them in project_patch, project_replay or project_check.")
+        check(kind not in ("clear", "land", "paint", "settle"), f"{kind} changes a large world. Use it in project_patch, project_replay or project_check.")
+        if kind in game_scene.kinds():
             if self.game is None:
                 self.game = game_scene.Game()
             return self.game.apply(op, {p["id"] for p in self.instances}, added)
@@ -729,10 +856,21 @@ def opener_nofollow(path, flags):
     return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
+class Missing(FileNotFoundError, ValueError):
+    """A file that a project needs is gone. The text is for the person or agent, like that of any refusal."""
+
+
 def regular(path, limit):
-    info = path.lstat()
-    check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 < info.st_size <= limit,
-          "Missing, linked or oversized file.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        raise Missing(f"{path.name} is missing. Put a file with this name back into {path.parent.name}/, "
+                      "from a copy of the project or by exporting it again.") from None
+    why = ("is not a regular file" if not stat.S_ISREG(info.st_mode) else
+           "is a hard link, so a change elsewhere would change this project too. Copy the file instead" if info.st_nlink != 1 else
+           "is empty" if not info.st_size else
+           f"has {info.st_size:,} bytes. The most is {limit:,}" if info.st_size > limit else "")
+    check(not why, f"{path.name} {why}.")
     return info
 
 
@@ -753,10 +891,170 @@ def lock(path, write=False):
     fd = os.open(directory(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        if os.path.lexists(path / CHANGE):
+            # Who had the project before was cut off in the middle of a change. See put_all.
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            settle(path)
+            if not write:
+                fcntl.flock(fd, fcntl.LOCK_SH)
         check(os.path.samestat(os.fstat(fd), path.lstat()), "Project moved while waiting for lock.")
+        if write:
+            sweep(path)
         yield
     finally:
         os.close(fd)
+
+
+# A complete change on its way into the project, and what is still being written or is done with.
+CHANGE, PARTIAL = ".mcp-change", ".mcp-save-"
+WORK = ".parallax-work-"
+# What a process that was killed can leave behind in a project, by folder. Only the holder of the write lock makes these.
+REMAINS = (("", PARTIAL + "*"), (".mcp-history", ".record-*"), (".mcp-requests", ".pending-*"),
+           ("*.world", ".*.tmp-" + "[0-9a-f]" * 16), ("levels/*.world", ".*.tmp-" + "[0-9a-f]" * 16))
+
+
+def settle(root):
+    """Finish the change of somebody who was cut off, or take it back where that is impossible."""
+    if os.path.lexists(root / CHANGE):
+        try:
+            finish_change(root)
+        except (OSError, ValueError):
+            if os.path.lexists(root / CHANGE):
+                raise
+
+
+def sweep(root):
+    for folder, name in REMAINS:
+        for path in root.glob(f"{folder}/{name}" if folder else name):
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+
+
+@contextmanager
+def scratch(folder):
+    """A private folder for one call. It is locked as long as its process lives, so a later call can tell what a killed one left.
+
+    It stands beside the project, where other programs keep things too. Only names of this very form are ever cleared."""
+    import fcntl
+    for old in folder.glob(WORK + "*"):
+        try:
+            if (not re.fullmatch(re.escape(WORK) + "[a-z0-9_]{8}", old.name) or not stat.S_ISDIR((info := old.lstat()).st_mode)
+                    or info.st_uid != os.getuid() or time.time() - info.st_mtime < 3600):
+                continue
+            fd = os.open(old, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass  # Somebody works there.
+        finally:
+            os.close(fd)
+    with tempfile.TemporaryDirectory(dir=folder, prefix=WORK) as path:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield path
+        finally:
+            os.close(fd)
+
+
+def sync_folder(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def put_all(root, files, new=()):
+    """Put files of a project in place as one change: all of them or none, also when this process is killed or the disk is full.
+
+    `files` maps each path in the project to its bytes, to a file that has them, or to None, which takes it out. The one that
+    makes the others count comes last. Those in `new` must not be there yet. The caller holds the write lock.
+
+    Everything is written beside the project files first. A full disk stops it there, with nothing changed. Then the folder
+    with the complete change gets the name CHANGE, and what is left to do only renames. If this process ends in between,
+    the next one that locks the project finishes the change."""
+    with tempfile.TemporaryDirectory(dir=root, prefix=PARTIAL) as tmp:
+        tmp, plan, last = Path(tmp), [], [*files][-1]
+        for n, (file, data) in enumerate(files.items()):
+            there = os.path.lexists(root / file)
+            if there and file in new:
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(root / file))
+            if data is None and not there:
+                continue
+            if data is not None:
+                write_new(tmp / f"new-{n}", data)
+            if there and file != last:
+                write_new(tmp / f"old-{n}", root / file)  # In case a later one cannot be put in place.
+            plan.append([n, file, data is not None, there])
+        write_new(tmp / "plan.json", json.dumps(plan).encode("ascii"))
+        sync_folder(tmp)
+        os.rename(tmp, root / CHANGE)
+    finish_change(root)
+
+
+def finish_change(root):
+    """Carry out what is in CHANGE. If a step fails, all steps before it are taken back, and the error goes on."""
+    home = directory(root / CHANGE)
+    try:
+        plan = json.loads(read(home / "plan.json", 4 << 20))
+        check(isinstance(plan, list) and all(isinstance(row, list) and [type(v) for v in row] == [int, str, bool, bool] for row in plan), "")
+        for _, file, _, _ in plan:
+            # A project may come from anywhere. Its plan can only name files inside of it.
+            check(0 < len(file) <= 1024 and not re.search(r"[\\:\x00-\x1f\x7f]", file)
+                  and all(part and part[0] != "." for part in file.split("/")), "")
+    except ValueError:
+        raise ValueError(f"{CHANGE} holds a change that was cut off and cannot be read. Move that folder out of the project, "
+                         "then look at the last snapshot in History.") from None
+    done, homes = [], []
+    try:
+        for row in plan:
+            n, file, put, there = row
+            target = root / file
+            for part in reversed(Path(file).parents[:-1]):
+                homes.append(root / part)
+                if put:
+                    (root / part).mkdir(exist_ok=True)
+                if os.path.lexists(root / part):
+                    directory(root / part)
+            made = home / f"new-{n}"
+            if put and os.path.lexists(made):
+                check(there or not os.path.lexists(target), f"{file} is there already. Move it away, or choose another name.")
+                done.append(row)
+                os.replace(made, target)
+            elif not put and os.path.lexists(target):
+                done.append(row)
+                target.unlink()
+    except (OSError, ValueError):
+        for n, file, put, there in reversed(done):
+            if there and os.path.lexists(home / f"old-{n}") and not os.path.lexists(home / f"new-{n}"):
+                os.rename(home / f"old-{n}", root / file)
+            elif not there and not os.path.lexists(home / f"new-{n}"):
+                (root / file).unlink(missing_ok=True)
+        put_away(home, homes)
+        raise
+    put_away(home, homes)
+
+
+def put_away(home, homes):
+    """Clear the emptied folders, the inner ones first. The change is over with the new name."""
+    homes = sorted(set(homes), key=lambda f: -len(f.parts))
+    for folder in homes:
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    for folder in (*(f for f in homes if f.is_dir()), home.parent):
+        try:
+            sync_folder(folder)
+        except OSError:
+            pass  # Some file systems cannot. The files themselves are safe.
+    done = home.with_name(PARTIAL + secrets.token_hex(8))
+    os.rename(home, done)
+    shutil.rmtree(done, ignore_errors=True)
 
 
 def read(path, limit):
@@ -862,7 +1160,7 @@ class Project:
                 rest.append(read(file, GAME_LIMIT))
                 self.levels.append((name, file, Scene.parse(rest[-1], len(self.slots))))
             except (OSError, ValueError) as error:
-                raise ValueError(f"Level {n}: {error.strerror if isinstance(error, OSError) else error}") from None
+                raise ValueError(f"Level {n}: {getattr(error, "strerror", None) or error}") from None
         if self.doc.get("play") == "game":
             paths = list(self.models())
             for _, _, scene in self.levels:
@@ -878,9 +1176,11 @@ class Project:
         for path in worlds:
             directory(path.parent)
             digest.update(read(path, 2 << 20))
-        for path in (root / "parallax.json", *(path for _, path, _ in self.levels), *self.models(), *worlds):
+        grounds = [file for path in worlds if os.path.lexists(file := path.with_name("ground.png"))]
+        for path in (root / "parallax.json", *(path for _, path, _ in self.levels), *self.models(), *worlds, *grounds):
             st = path.lstat()
-            digest.update(repr((st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns)).encode())
+            # No device number: Btrfs gives a new one with each start of the computer.
+            digest.update(repr((st.st_ino, st.st_size, st.st_ctime_ns)).encode())
         self.revision = digest.hexdigest()
         self.raws, self.level = [self.raw, *rest], 1
         self.sounds, self.cues = sounds.listing(self.doc)
@@ -937,6 +1237,8 @@ class Project:
 
     def describe(self):
         web = {}
+        if "prefabs" in self.doc:
+            web.update(prefab_module().describe(self))
         if "browser" in self.doc:
             try:
                 validate(self.doc["browser"], WEB_SETTINGS)
@@ -951,7 +1253,7 @@ class Project:
                 "scene": self.files()[self.level - 1], "next_id": self.scene.next_id, "light": self.scene.light,
                 "assets": [{"slot": i, "model": name, **(self.scene.materials[i] if i < game_scene.SLOTS else {})}
                            for i, name in enumerate(self.slots)], "instances": self.scene.instances,
-                **{k: self.doc[k] for k in ("sounds", "cues") if k in self.doc}, **world_module().overview(self),
+                **{k: self.doc[k] for k in ("sounds", "cues", "font") if k in self.doc}, **world_module().overview(self),
                 **self.code,
                 **({"game": (self.scene.game or game_scene.Game()).describe(), **self.tested()}
                    if self.doc.get("play") == "game" else {})}
@@ -965,7 +1267,7 @@ class Project:
         found["assets"] = [{"slot": i, "model": [a, b]} for i, (a, b) in enumerate(zip_longest(old.slots, self.slots)) if a != b]
         a, b = ({row["id"]: row for row in p.sounds} for p in (old, self))
         found["sounds"] = [[a.get(i), b.get(i)] for i in sorted(a | b) if a.get(i) != b.get(i)]
-        found.update({k: [old.doc.get(k), self.doc.get(k)] for k in ("play", "browser", "cues") if old.doc.get(k) != self.doc.get(k)})
+        found.update({k: [old.doc.get(k), self.doc.get(k)] for k in ("play", "browser", "cues", "font") if old.doc.get(k) != self.doc.get(k)})
         return {"project": self.root.name, "revision": self.revision, **({"level": self.level} if len(self.levels) > 1 and not listed else {}),
                 "changes": {k: v for k, v in found.items() if v}, "counts": self.counts(),
                 "next_id": self.scene.next_id, **(self.tested() if self.doc.get("play") == "game" else {})}
@@ -1002,7 +1304,7 @@ class Project:
         won = sorted(run["seconds"] for run in result["runs"] if run["status"] == "won")
         if won:
             data["seconds"] = won[len(won) // 2]
-        with tempfile.TemporaryDirectory(dir=self.root, prefix=".mcp-save-") as tmp:
+        with tempfile.TemporaryDirectory(dir=self.root, prefix=PARTIAL) as tmp:
             write_new(Path(tmp) / "new", json.dumps(data).encode())
             os.replace(Path(tmp) / "new", self.root / PLAYTEST)
 
@@ -1016,6 +1318,7 @@ class Project:
                 shutil.copyfile(item, target, follow_symlinks=False)
         world_module().stage(self, dest)
         code_module().stage(self.root, dest)
+        font_module().bring(self.root, dest, self.doc)
 
 
 def query(project, args):
@@ -1071,8 +1374,9 @@ def query(project, args):
                 found.append({**item, "distance_m": round(math.hypot(item["x"] - center["x"], item["z"] - center["z"]), 4)})
     if spatial:
         found.sort(key=lambda item: (item["distance_m"], item["id"]))
-    return {"project": project.root.name, "revision": project.revision, "count": len(found),
-            "matches": found[:args.get("limit", 128)]}
+    found, count = found[:args.get("limit", 128)], len(found)
+    land = world_module().ground(project, center, args["radius"], found) if spatial else {}
+    return {"project": project.root.name, "revision": project.revision, "count": count, **land, "matches": found}
 
 
 def profile(sdk, candidate, args):
@@ -1296,6 +1600,8 @@ def scaffold(sdk, dest, args):
 
 
 def add_asset(sdk, project, args, imported=None):
+    if args["asset"] == "project_file":
+        return intake_module().add_any(sdk, project, args, imported)
     slot = args.get("slot", len(project.slots))
     check("slot" not in args or slot < len(project.slots), "Replace an existing slot or omit slot to append.")
     check(slot < project.most_models(), f"All {project.most_models()} model slots are active. Replace one with project_model.")
@@ -1307,8 +1613,10 @@ def add_asset(sdk, project, args, imported=None):
     # the source stem on both the packed GLB and its original glTF archive.
     stem = kind
     if kind in ("project_glb", "project_gltf"):
-        stem = Path(args["file"]).stem
+        stem = args.get("keep_name") or Path(args["file"]).stem
         check(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", stem), "Invalid import name.")
+        if "slot" not in args:
+            stem, changed = intake_module().own_name(project, stem)
     relative = f"models/{stem}_{secrets.token_hex(8)}.glb"
     dest = project.root / relative
     dest.parent.mkdir(exist_ok=True)
@@ -1320,14 +1628,14 @@ def add_asset(sdk, project, args, imported=None):
         check(args.get("source_hash", report["source_hash"]) == report["source_hash"],
               "A glTF source file changed. Preview again with dry_run.")
         write_new(dest, data)
-        write_new(Path(str(dest) + ".source.zip"), archive)
         details = {k: report[k] for k in ("source_hash", "files", "joined")}
-        details["original"] = relative + ".source.zip"
-        changed = report["changed"]
+        changed = [*changed, *report["changed"]]
     elif kind == "project_glb":
         check(imported, "Expected a staged model.")
-        imported, changed = adopter().adopt(imported, Path(args["file"]).stem)
-        write_new(dest, imported)
+        data, more = adopter().adopt(imported, Path(args["file"]).stem)
+        changed = [*changed, *more]
+        write_new(dest, data)
+        archive = intake_module().origins.pack(args["file"], imported) if data != imported else None
     elif forge:
         cmd = [sdk / "bin" / ("forge" + EXT), dest, "--kind", kind[6:]]
         for opt in ("seed", "bays", "stories"):
@@ -1343,7 +1651,20 @@ def add_asset(sdk, project, args, imported=None):
         extra = f',\n  "{KEYS[slot]}": "{relative}"\n}}\n'.encode("ascii")
         meta = project.meta.rstrip()[:-1] + extra
     (project.root / "parallax.json").write_bytes(meta)
+    if kind in ("project_glb", "project_gltf"):
+        origins = intake_module().origins
+        archive, record, told, unknown = origins.keep(archive, data, args["file"], {}, details, args.get("folder"), args.get("before"),
+                                                      details.get("joined", False))
+        write_new(Path(str(dest) + ".source.zip"), archive)
+        if "slot" in args and not details.get("joined"):
+            unknown += origins.lost(sdk, project.root / project.slots[slot], dest)
+        changed = [*changed, *told]
+        details.update(original=relative + ".source.zip", cost=record["cost"], rights=origins.short(record["sources"][-1]["rights"], 400),
+                       **({"left_out": unknown} if unknown else {}))
     binding = "replaced_slot" if "slot" in args else "added_slot"
+    place = adopter().origin(read(dest, MODEL_LIMIT)) if kind in ("project_glb", "project_gltf") and not details.get("joined") else None
+    if place:
+        details["origin"], changed = place[0], [*changed, place[1]]
     return {binding: slot, **details, **({"changed": changed} if changed else {})}
 
 
@@ -1652,10 +1973,10 @@ def restore_assets(project, path, meta, slots, rows):
     if slots != project.slots[:len(slots)]:
         proof = path.with_name(path.name + ".refs")
         check(os.path.lexists(proof), "Missing model receipt. Older snapshots can be compared, but restoring an "
-              "unverified model is unsafe. Undo later slot changes first or re-import the original with project_add_asset.")
+              "unverified model is unsafe. Undo later slot changes first or re-import the original with project_add_asset. " + newer(path))
         receipt = read(proof, MODEL_HISTORY_LIMIT)
         check(receipt == model_receipt(project.root, meta, slots, project.slots, files),
-              "Historical model bytes, binding or receipt changed. Restore the original bytes or undo later slot changes first.")
+              "Historical model bytes, binding or receipt changed. Restore the original bytes or undo later slot changes first. " + newer(path))
     # Sound names already pin a hash. Keep optional originals optional, but
     # never silently reattach a different file under the old name.
     live = {row["id"]: row for row in project.sounds}
@@ -1685,19 +2006,65 @@ def restore_assets(project, path, meta, slots, rows):
     return receipt, files
 
 
-def recheck_restore(project, snapshot, candidate, guarded):
+def recheck_restore(project, snapshot, guarded):
     # Inactive models, sounds and snapshots are outside the live revision.
     # Check them after the unlocked render as well, including dry runs.
-    receipt, files = guarded
+    previous, receipt, files = guarded
     path = directory(project.root / ".mcp-history") / snapshot
-    check(read(path, MANIFEST_LIMIT) == candidate.meta, "Snapshot changed during preview. Inspect history again.")
+    check(read(path, MANIFEST_LIMIT) == previous, "Snapshot changed during preview. Inspect history again.")
     if receipt:
         check(read(path.with_name(path.name + ".refs"), MODEL_HISTORY_LIMIT) == receipt,
-              "Model receipt changed during preview. Inspect history again.")
+              "History receipt changed during preview. Inspect history again.")
     for name, before in files.items():
         file = resource(project.root, name, Path(name).suffix)
         check((generation(file.lstat()) if os.path.lexists(file) else None) == before,
               "Historical asset changed during preview. Restore the original file and retry.")
+
+
+def newer(path):
+    """Which snapshots to undo before this one, so that nobody has to guess."""
+    late = sorted((f.name for f in path.parent.iterdir() if f.name > path.name and re.fullmatch(SNAPSHOT, f.name)), reverse=True)
+    if not late:
+        return "Use a newer snapshot."
+    more = f" and {len(late) - 24} more after them" if len(late) > 24 else ""
+    return f"First revert the newer ones, in this order: {', '.join(late[:24])}{more}. After project_model_remove use the list undo of its answer."
+
+
+def keep_models(project, path, slots):
+    """Refuse to give a slot its old model while placements have moved to or from it since. project_model_remove does that:
+    they show the same model as at that time, and the old binding alone would show another one, without a word."""
+    now, changed = project.slots, {k for k, name in enumerate(slots) if k >= len(project.slots) or project.slots[k] != name}
+    if not changed:
+        return
+    world, late = world_module(), sorted(f.name for f in path.parent.iterdir()
+                                         if f.name > path.name and f.suffix != ".json" and re.fullmatch(SNAPSHOT, f.name))
+    for n, file in enumerate(project.files(), 1):
+        level, own = project.at(n), (mark(file),) if len(project.levels) > 1 else ("", mark(file))
+        # The first snapshot after that moment holds what the change after it found.
+        scene, squares, first = None, {}, None
+        for name in late:
+            if name[32:-4].lstrip("-") not in own:
+                continue
+            raw = read(path.parent / name, world.SNAPSHOT_LIMIT)
+            if name.endswith(".pxw"):
+                saved = json.loads(raw)
+                raw = saved["scene"].encode()
+                for key, text in saved["files"].items():
+                    squares.setdefault(key, text or "")
+            first, scene = first or name, raw if scene is None else scene
+        if first is None:
+            continue
+        try:
+            then = {item["id"]: item["slot"] for item in Scene.parse(scene, max(len(slots), len(now))).instances}
+        except ValueError:
+            then = {}  # From another project type. It names no slot that could be checked.
+        here = {item["id"]: item["slot"] for item in level.scene.instances}
+        then.update(world.slots_in(squares.values()))
+        here.update(world.slots_in((project.root / key).read_text("ascii") for key in squares if (project.root / key).is_file()))
+        wrong = [i for i, k in here.items() if k in changed and i in then and then[i] < len(slots)
+                 and now[k] == slots[then[i]] and (k >= len(slots) or slots[k] != now[k])]
+        check(not wrong, f"{len(wrong)} placements, such as {wrong[0] if wrong else ''}, changed their slot after that snapshot and would show another model. "
+              + newer(path))
 
 
 def restore(project, staged, snapshot):
@@ -1720,6 +2087,13 @@ def restore(project, staged, snapshot):
     else:
         previous = read(path, MANIFEST_LIMIT)
         doc, slots = manifest(previous)
+        if snapshot.endswith(level_module().LIST_MARK + ".json"):
+            return level_module().restore_list(project, staged, path, previous, doc)
+        if levels(doc) != levels(staged.doc):
+            # A legacy record has no after-state. Never apply two kinds of
+            # change together when we cannot prove which one was intended.
+            check(level_module().others(doc) == level_module().others(staged.doc),
+                  "This older snapshot differs in the level list and other settings. Undo the newer changes separately first.")
         rows = sounds.listing(doc)[0]
         # A browser-only snapshot may undo browser settings on the same slots.
         if slots == staged.slots:
@@ -1729,25 +2103,24 @@ def restore(project, staged, snapshot):
                 if d.get("play", "free") in ("free", "game"):
                     d.pop("play", None)
                 # Undo a change of the list of levels or sounds.
-                for key in ("levels", "scene", "sounds", "cues"):
+                for key in ("levels", "scene", "sounds", "cues", "font"):
                     d.pop(key, None)
         # A bindings-only revert must not overwrite unrelated SDK changes.
         for d in (doc, staged.doc):
             for key in KEYS:
                 d.pop(key, None)
-        check(doc == staged.doc, "Manifest changed since that snapshot. Cannot restore asset bindings. If both the models and the "
-                                 "list of levels or sounds changed, revert the newer .json snapshots first, one by one.")
+        check(doc == staged.doc, "Manifest changed since that snapshot. Cannot restore asset bindings. " + newer(path))
         for n, (_, _, scene) in enumerate(staged.levels, 1):
             for item in scene.instances:
                 check(item["slot"] < len(slots), f"Placement {item['id']}{' ' + item['name'] if item.get('name') else ''}"
                       + (f" in level {n}" if len(staged.levels) > 1 else "") +
                       f" still uses model slot {item['slot']}, which that snapshot does not have. Remove the placement or give it another slot first.")
         guarded = restore_assets(project, path, previous, slots, rows)
+        keep_models(project, path, slots)
         for n, (file, _) in enumerate(levels(json.loads(previous)), 1):
             if not (staged.root / file).exists():
                 check(os.path.lexists(project.root / file), f"Level {n} of that snapshot needs {file}, which is no longer in the project.")
-                (staged.root / file).parent.mkdir(exist_ok=True, parents=True)
-                shutil.copyfile(resource(project.root, file, ".pxs"), staged.root / file, follow_symlinks=False)
+                level_module().bring_back(project.root, staged, file)
         for name in slots:
             source = resource(project.root, name, ".glb")
             regular(source, MODEL_LIMIT)
@@ -1756,7 +2129,7 @@ def restore(project, staged, snapshot):
             if not target.exists():
                 shutil.copyfile(source, target, follow_symlinks=False)
         (staged.root / "parallax.json").write_bytes(previous)
-        return guarded
+        return previous, *guarded
 
 
 def dependencies(staged):
@@ -1920,6 +2293,14 @@ def opened(project, name, args):
     return project.open(args.get("level", 1))
 
 
+def site_module():
+    if __package__:
+        from . import site_plan as site
+    else:
+        import site_plan as site
+    return site
+
+
 def world_module():
     if __package__:
         from . import world_tools
@@ -1934,6 +2315,14 @@ def code_module():
     else:
         import code_tools
     return code_tools
+
+
+def prefab_module():
+    if __package__:
+        from . import prefab_tools
+    else:
+        import prefab_tools
+    return prefab_tools
 
 
 def level_module():
@@ -1979,6 +2368,22 @@ def brought(paths, slot, height):
         return lamp
     except (ValueError, KeyError, TypeError):
         return None  # Written by hand, and wrong. The object works without it.
+
+
+def font_module():
+    if __package__:
+        from . import font_tools
+    else:
+        import font_tools
+    return font_tools
+
+
+def intake_module():
+    if __package__:
+        from . import intake_tools
+    else:
+        import intake_tools
+    return intake_tools
 
 
 def adopter():
@@ -2030,6 +2435,9 @@ class RequestConflict(Conflict):
 
 class PatchRequest:
     def __init__(self, root, args):
+        # Keep the original fingerprint format. Linked groups have a
+        # disjoint action set and a name even for update and release.
+        self.level = args if "action" in args else None
         self.key = args["request_id"]
         self.base = args["revision"]
         self.folder = root / ".mcp-requests"
@@ -2061,8 +2469,21 @@ class PatchRequest:
                                     "The project has changed since. Inspect History and do not reapply this edit.")
             error.details.update(applied_revision=saved["revision"], snapshot=saved["snapshot"])
             raise error
-        return {"project": current.root.name, "request_id": self.key, "repeated": True,
-                "base_revision": self.base, **{k: v for k, v in saved.items() if k != "fingerprint"}}
+        answer = {"project": current.root.name, "request_id": self.key, "repeated": True,
+                  "base_revision": self.base, "revision": saved["revision"], "snapshot": saved["snapshot"]}
+        if self.level:
+            if self.level["action"] in ("create", "place", "update", "release", "reset"):
+                module = prefab_module()
+                answer.update(module.summary(module.registry(current), self.level), **module.describe(current))
+                return answer
+            # This is exactly the saved revision, including order and names.
+            # Recover it without replaying a converter or opening removed files.
+            answer["levels"] = level_module().listing(current)
+            if self.level["action"] != "remove":
+                answer["level"] = self.level.get("to", self.level["level"] if self.level["action"] == "rename" else len(current.levels))
+        else:
+            answer.update(added_ids=saved["added_ids"], more_ids=saved["more_ids"])
+        return answer
 
     def reserve(self):
         self.folder.mkdir(exist_ok=True, mode=0o700)
@@ -2126,7 +2547,7 @@ def save_snapshot(snapshot, old, receipt):
 def commit(original, candidate, add, token=None, request=None):
     # Squares have a snapshot of their own kind. An index alone only follows a change of the models.
     world = world_module().changed(original, candidate)
-    if any(world.values()) and original.meta == candidate.meta:
+    if (any(world.values()) or world_module().regrown(original, candidate)) and original.meta == candidate.meta:
         return world_module().commit(original, candidate, world, request)
     check(not any(square and os.path.lexists(original.root / file) for file, square in world.items()), "One change at a time: the project or its world.")
     meta = original.meta != candidate.meta
@@ -2136,11 +2557,19 @@ def commit(original, candidate, add, token=None, request=None):
     folder = original.root / ".mcp-history"
     folder.mkdir(exist_ok=True, mode=0o700)
     token = token or snapshot_name(original, target.suffix)
+    list_change = meta and (levels(original.doc) != levels(candidate.doc)
+                            or original.doc.get("prefabs") != candidate.doc.get("prefabs"))
+    if list_change:
+        token = token[:-5] + level_module().LIST_MARK + ".json"
     check(re.fullmatch(SNAPSHOT, token) and token.endswith(target.suffix), "Invalid snapshot name.")
     room = storage(folder, available=True)["remaining"]
     snapshot = directory(folder) / token
     receipt = b""
-    if meta and original.slots != candidate.slots[:len(original.slots)]:
+    if list_change:
+        check(original.slots == candidate.slots, "Restore the models and the list of levels in separate steps.")
+        level_module().check_space(folder)
+        receipt = level_module().receipt(original, candidate)
+    elif meta and original.slots != candidate.slots[:len(original.slots)]:
         check(room >= 2, ".mcp-history needs space for the snapshot and model receipt. Archive older pairs first.")
         receipt = model_receipt(original.root, old, original.slots, candidate.slots, {})
     elif not meta and world_module().exists(original):
@@ -2152,63 +2581,20 @@ def commit(original, candidate, add, token=None, request=None):
         request.reserve()
     save_snapshot(snapshot, old, receipt)
     try:
-        with tempfile.TemporaryDirectory(dir=target.parent, prefix=".mcp-save-") as tmp:
-            swap = Path(tmp) / "new"
-            write_new(swap, new)
-            written = []
-            try:
-                # A new level is a new file, which nothing uses until the list names it.
-                for relative in candidate.files() if meta else ():
-                    if not os.path.lexists(original.root / relative):
-                        (original.root / relative).parent.mkdir(exist_ok=True)
-                        scene = directory((original.root / relative).parent) / Path(relative).name
-                        write_new(scene, candidate.root / relative)
-                        written.append(scene)
-                # The same holds for a sound.
-                for relative in sound_module().new_files(original, candidate) if meta else ():
-                    (original.root / relative).parent.mkdir(exist_ok=True)
-                    sound = directory((original.root / relative).parent) / Path(relative).name
-                    write_new(sound, candidate.root / relative)
-                    written.append(sound)
-                for relative in candidate.slots if add else ():
-                    if relative not in original.slots:
-                        model_dir = original.root / "models"
-                        model_dir.mkdir(exist_ok=True)
-                        model = directory(model_dir) / Path(relative).name
-                        staged = candidate.root / relative
-                        write_new(model, staged)
-                        written.append(model)
-                        archive = Path(str(staged) + ".source.zip")
-                        if archive.is_file():
-                            kept = Path(str(model) + ".source.zip")
-                            write_new(kept, archive)
-                            written.append(kept)
-                # Model changes also refresh the world index. Keep the original
-                # manifest live and reserve rollback copies before publishing.
-                backups = {}
-                new_folders = {home for file in world if not os.path.lexists(home := (original.root / file).parent)}
-                for file in world:
-                    path = original.root / file
-                    backup = Path(tmp) / f"prior-{len(backups)}"
-                    backups[path] = shutil.copyfile(path, backup) if path.is_file() else None
-                try:
-                    if world:
-                        world_module().publish(original, candidate, world)
-                    os.replace(swap, target)
-                except (OSError, ValueError):
-                    for path, prior in backups.items():
-                        if prior is None:
-                            path.unlink(missing_ok=True)
-                        else:
-                            os.replace(prior, path)
-                    for home in new_folders:
-                        if home.is_dir() and not any(home.iterdir()):
-                            home.rmdir()
-                    raise
-            except (OSError, ValueError):
-                for model in written:
-                    model.unlink()
-                raise
+        files = {}
+        if meta:
+            # A new level, sound or model is a new file, which nothing uses until the manifest names it.
+            fresh = [f for f in candidate.files() if not os.path.lexists(original.root / f)]
+            fresh += [*sound_module().new_files(original, candidate), *font_module().new_files(original, candidate)]
+            for relative in candidate.slots if add else ():
+                if relative not in original.slots:
+                    kept = relative + ".source.zip"
+                    fresh += [relative, *([kept] if (candidate.root / kept).is_file() else ())]
+            files = {relative: candidate.root / relative for relative in fresh}
+        # Model changes also refresh the world index.
+        files.update(world_module().written(candidate, world))
+        files[target.relative_to(original.root).as_posix()] = new
+        put_all(original.root, files, new=fresh if meta else ())
     except (OSError, ValueError):
         snapshot.unlink()
         if receipt:
@@ -2238,6 +2624,88 @@ def library_path(configured):
     check(configured and Path(configured).is_absolute() and Path(configured).parent != Path(configured),
           "Set PARALLAX_PROJECTS to an existing absolute project library.")
     return directory(Path(configured))
+
+
+def destination_id(path, saved=None, verified=None):
+    """Identify one directory. A device number can change on reboot, so
+    new setups use the filesystem ID. A legacy setup can retain its public
+    ID only on the exact old device or after setup verified that ID there.
+    Discovery never rewrites a library or guesses another device."""
+    path = Path(path).resolve(strict=True)
+    info = path.stat()
+    check(stat.S_ISDIR(info.st_mode), "Expected a games folder.")
+
+    def named(number):
+        return hashlib.sha256(os.fsencode(path) + f"\0{number}:{info.st_ino}".encode("ascii")).hexdigest()[:32]
+
+    fsid = os.statvfs(path).f_fsid
+    # Some filesystems do not supply a persistent ID. In that case
+    # retain the device check, even if the next reboot needs a relink.
+    now = named(f"fs{fsid}" if fsid else info.st_dev)
+    if not isinstance(saved, str) or not re.fullmatch("[0-9a-f]{32}", saved) or saved == now:
+        return now
+    if verified is not None:
+        return saved if verified == now else now
+    return saved if saved == named(info.st_dev) else now
+
+
+def recorded_destination(path, record):
+    return destination_id(path, record.get("destination_id"), record.get("verified_destination"))
+
+
+def _setup_record(path):
+    """Old and unmanaged libraries remain readable without writing setup data."""
+    try:
+        marker = directory(Path(path) / ".parallax") / "games.json"
+        data = json.loads(read(marker, 65536).decode("utf-8"), object_pairs_hook=unique)
+        if isinstance(data, dict) and data.get("made_by") == "px start":
+            token = data.get("library_id")
+            if isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token):
+                return data
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return {}
+
+
+def library_id(path):
+    return _setup_record(path).get("library_id")
+
+
+def check_binding(configured, role, client, expected_id, expected_destination):
+    """Recheck a managed connection on each invocation, including after a role change."""
+    if __package__:
+        from . import connect as settings
+    else:
+        import connect as settings
+    try:
+        library = library_path(configured)
+        record = _setup_record(library)
+        clients = record.get("clients")
+        check(client and expected_id and expected_destination and record.get("library_id") == expected_id
+              and record.get("destination_id") == expected_destination
+              == recorded_destination(library, record)
+              and record.get("engine") == str(settings.ROOT), "Library or engine changed.")
+        check(isinstance(clients, dict) and role in ("author", "worker") and clients.get(client) == role,
+              "Setup access changed.")
+        # A separate px connect --write may have changed access since setup.
+        spec = settings.CLIENTS.get(client)
+        check(spec and spec.get("folder"), "Unknown client.")
+        path = settings.target(spec, library, None)
+        check(path in {library / name for name in spec["folder"]}, "Unexpected settings location.")
+        entry = settings.saved_entry(spec, read(path, 8 << 20).decode("utf-8"))
+        check(entry and settings.entry_role(entry) == role, "Client access changed.")
+        command, args = entry.get("command"), entry.get("args")
+        if spec.get("env_field") == "environment":  # OpenCode stores the whole command as an array.
+            check(isinstance(command, list) and command and args is None, "Invalid client command.")
+            command, args = command[0], command[1:]
+        check(isinstance(command, str) and command and args == ["-I", "-B", str(settings.ROOT / "tools/parallax_mcp.py")],
+              "Kit changed.")
+        env = entry.get(spec.get("env_field", "env"), {})
+        check(env.get("PARALLAX_PROJECTS") == str(library) and env.get("PARALLAX_CLIENT") == client
+              and env.get("PARALLAX_LIBRARY_ID") == expected_id
+              and env.get("PARALLAX_DESTINATION_ID") == expected_destination, "Client folder changed.")
+    except (OSError, ValueError, RuntimeError):
+        raise ValueError("Cannot verify this games folder and access. Please run setup and restart your client.") from None
 
 
 def decide(sdk, configured, args, reviewed, listed):
@@ -2299,6 +2767,8 @@ def describe_operation(current, selector):
     if selector == "list":
         return {**base, "operations": list(OPS), "limit": OPERATIONS["maxItems"],
                 "next": 'Use operation="component" for its fields or "component.speed" for one field.'}
+    if selector == "models":
+        return {**base, **intake_module().origins.listing(current)}
     kind, _, field = selector.partition(".")
     check(kind in OPS, f"Unknown operation. Use one of {names(OPS)}.")
     schema = OPS[kind]
@@ -2312,7 +2782,7 @@ def describe_operation(current, selector):
     return answer
 
 
-def call(sdk, configured, name, args):
+def call(sdk, configured, name, args, *, role=None, one_shot=False):
     preview = name == "project_web_preview"
     readonly = name in READ_ONLY or preview
     validate(args, WEB_PREVIEW[1] if preview else TOOLS[name][1])
@@ -2321,9 +2791,18 @@ def call(sdk, configured, name, args):
         check(sum(s["frames"] for s in args.get("steps", [])) <= 360, "Preview exceeds 360 frames.")
     library = library_path(configured)
     if name == "project_list":
-        return library_list(library, args.get("after", "")), None
+        page = library_list(library, args.get("after", ""))
+        if args.get("include_access"):
+            check(role in ("author", "worker", "lead"), "Check access through the running Parallax server.")
+            record = _setup_record(library)
+            page["access"] = {"library_id": record.get("library_id"),
+                              "destination_id": recorded_destination(library, record),
+                              "role": role, "session": "one-shot" if one_shot else "persistent"}
+        return page, None
 
     root = library / args["project"] if name == "project_create" else existing(library, args["project"])
+    if name == "project_prefab":
+        return prefab_module().run(sdk, root, args)
     if name == "project_listen":
         return listen(sdk, root, args)
     if name in TEAM_TOOLS:
@@ -2382,7 +2861,7 @@ def call(sdk, configured, name, args):
         if made is None:
             return report, None
 
-    with tempfile.TemporaryDirectory(dir=library, prefix=".mcp-") as tmp:
+    with scratch(library) as tmp:
         stage = Path(tmp) / root.name
         if name == "project_show":
             return moment_module().show(sdk, root, args, Path(tmp)), None
@@ -2413,7 +2892,15 @@ def call(sdk, configured, name, args):
                 from . import web_export
             else:
                 import web_export
-        request = PatchRequest(root, args) if name == "project_patch" and "request_id" in args and not args.get("dry_run") else None
+        room = {}
+        if name == "project_character":
+            args, room = game_module().make_room(root, stage, args)
+        elif name == "project_add_asset" and args.get("how", {}).get("use") == "ground" and "slot" not in args and "replace_model" not in args:
+            before = args
+            args, room = game_module().make_room(root, stage, args)
+            if "slot" in args and "slot" not in before:
+                args["fresh"] = True   # A new model in a slot that has just become free.
+        request = PatchRequest(root, args) if name in ("project_patch", "project_level") and "request_id" in args and not args.get("dry_run") else None
         with lock(root):
             current = Project(root)
             if request and (repeat := request.lookup(current)):
@@ -2431,10 +2918,11 @@ def call(sdk, configured, name, args):
             if name == "project_export" and "shadow_lamp" in args:
                 check(game, "Use shadow_lamp on a single-level grid game.")
                 game_module().validate_shadow_lamp(current, args["shadow_lamp"])
-            if name == "project_export" and ("backend" in args or "gpu_effects" in args or "gpu_contacts" in args or "gpu_cull" in args):
+            if name == "project_export" and ("backend" in args or "gpu_effects" in args or "gpu_contacts" in args or "gpu_cull" in args or "gpu_light" in args):
                 check(game and browser, "backend selects a browser game renderer. Use target=browser on a game or omit backend.")
                 check(not args.get("gpu_effects") or args.get("backend") == "webgpu",
                       "Use backend=webgpu with gpu_effects.")
+                check("gpu_light" not in args or args.get("backend") == "webgpu", "Use backend=webgpu with gpu_light or omit it.")
                 game_module().validate_contacts(current, args.get("gpu_effects"), args.get("gpu_contacts"))
                 if args.get("gpu_cull"):
                     check(args.get("backend") == "webgpu" and world_module().in_game(current),
@@ -2444,6 +2932,7 @@ def call(sdk, configured, name, args):
                 if args["host"] == "blood":
                     check(game and current.doc.get("world") == "grid", "host=blood supports grid games. Choose host=c for this project.")
                     check((sdk / "bin" / ("player" + EXT)).is_file(), "The Blood player needs make bin/player. Or choose host=c.")
+            check("model_mb" not in args or game and browser, "model_mb limits the models of a browser game. Use target=browser.")
             check(browser or game or "replay" not in args, "Select target=browser for web settings.")
             check(not game or "web" not in args,
                   "A game takes its look, texts and music from the scene. Use format and backend for a browser export.")
@@ -2456,8 +2945,11 @@ def call(sdk, configured, name, args):
                 character = web_export.character(current, settings)
             if name == "project_add_asset":
                 kind = args["asset"]
-                check("source_hash" not in args or kind == "project_gltf", "Only project_gltf takes source_hash.")
-                if kind in ("project_glb", "project_gltf"):
+                args, imported = intake_module().ready(root, current, args)
+                check("source_hash" not in args or kind in ("project_gltf", "project_file"), "Only project_file and project_gltf take source_hash.")
+                if kind == "project_file":
+                    pass
+                elif kind in ("project_glb", "project_gltf"):
                     check("file" in args and "sha256" in args, f"Require file and sha256 for {kind}.")
                     path = resource(root, "imports/"+args["file"], "." + kind[8:])
                     if kind == "project_gltf":
@@ -2467,12 +2959,11 @@ def call(sdk, configured, name, args):
                         imported = read(path, 32 << 20)
                         check(hashlib.sha256(imported).hexdigest() == args["sha256"], "Imported GLB changed.")
                 else:
-                    check(not {"file", "sha256", "slot"} & args.keys(), "Only project_glb and project_gltf accept file, sha256 and slot.")
+                    check(not {"file", "sha256", "slot"} & args.keys(), "Only project_file, project_glb and project_gltf accept file, sha256 and slot.")
             elif name == "project_animation" and ("file" in args or "sha256" in args):
                 check(not {"pin", "retarget", "layer", "pose_tick"} & args.keys(), "Send a rig plan separately from a file import.")
-                check("file" in args and "sha256" in args, "Give file and sha256 together.")
-                imported = read(resource(root, "imports/"+args["file"], ".glb"), 32 << 20)
-                check(hashlib.sha256(imported).hexdigest() == args["sha256"], "Imported GLB changed.")
+                check("file" in args, "Give file, a name in imports/. sha256 pins it.")
+                _, imported = intake_module().ready(root, current, {"asset": "project_file", "file": args["file"]})
             # Fail before an expensive render if the publication location is
             # linked. Revalidate inside the final write lock as well.
             if not readonly and not args.get("dry_run"):
@@ -2497,7 +2988,9 @@ def call(sdk, configured, name, args):
         elif name == "project_merge":
             extra, operations = rebase(current, staged, baseline, operations)
         if "operations" in args:
-            extra.update(world_module().apply(staged, operations, args.get("large_world", False)))
+            extra.update(world_module().apply(staged, operations, args.get("large_world", False),
+                                              lambda file: read(resource(root, "imports/" + file, ".png"), 32 << 20)))
+            game_module().check_soils(staged, operations)
         elif name == "project_add_asset":
             extra = add_asset(sdk, staged, args, imported)
         elif name == "project_model":
@@ -2507,28 +3000,34 @@ def call(sdk, configured, name, args):
         elif name == "project_generate":
             extra = {**report, **game_module().add_generated(sdk, staged, args, made)}
         elif name == "project_animation":
-            extra = game_module().bind_animation(sdk, staged, args, imported)
+            extra = game_module().bind_animation(sdk, staged, args, imported and intake_module().movements(imported, args))
         elif name == "project_make_game":
             game_module().make_game(staged)
         elif name == "project_level":
-            extra = level_module().change(root, staged, args)
+            extra = level_module().change(sdk, root, staged, args)
         elif name == "project_sound":
             extra = sound_module().change(sdk, root, staged, args)
         elif configure:
             web_export.configure(staged, settings)
-        elif name == "project_audit_site":
+        elif name == "project_audit_site" and staged.doc.get("world") != "grid":
             # Convert older layouts to the Survey interchange format in the private copy only.
             staged.path.write_bytes(staged.scene.encode())
         candidate = Project(stage)
         if len(candidate.levels) >= current.level:
             candidate.open(current.level)
+        if "prefabs" in candidate.doc and (not readonly or "operations" in args):
+            prefab_module().guard(sdk, current, candidate)
         if candidate.meta != current.meta or name in MODEL_TOOLS:
             world_module().measure(candidate)
             candidate.reload()
         # The players and the test player see this level as a game of its own.
         alone = candidate.single() if several and name in LEVEL_ALONE and "level" in args else candidate
         if name == "project_audit_site":
-            extra.update(audit_site(sdk, candidate, args))
+            if candidate.doc.get("world") == "grid":
+                extra.update(site_module().audit(sdk, candidate.single() if several else candidate, args, Path(tmp)), proposed="operations" in args)
+            else:
+                check("id" in args and not {"near", "through"} & args.keys(), "On an island give id. near and through are for scenes on the grid.")
+                extra.update(audit_site(sdk, candidate, args))
             with lock(root):
                 Project(root).expect(current.revision)
             return {"project": root.name, "revision": current.revision, **extra}, None
@@ -2538,12 +3037,17 @@ def call(sdk, configured, name, args):
                     Project(root).expect(current.revision)
                 return {"project": root.name, "revision": current.revision, **world_module().check_alone(candidate), "proposed": "operations" in args}, None
             found = game_module().findings(sdk, candidate, Path(tmp))
-            for kind, rows in sound_module().findings(root, candidate).items():
+            for kind, rows in sound_module().findings(root, candidate, sdk).items():
                 found[kind] += rows
             found["issues"] += world_module().problems(candidate)
             found["warnings"] += world_module().advice(candidate)
-            for kind, rows in code_module().findings(sdk, candidate).items():
+            for kind, rows in (*code_module().findings(sdk, candidate).items(), *font_module().findings(candidate.root, candidate.doc).items()):
                 found[kind] += rows
+            for n, (_, _, scene) in enumerate(candidate.levels, 1):
+                parts = (scene.game.describe() if scene.game else {}).get("systems", {})
+                if (parts.get("room") or {}).get("water") and not parts.get("water"):
+                    found["warnings"].append({**({"level": n} if several else {}), "code": "room",
+                                              "message": "The room has the sound of water, and the scene has no water. It stays silent. Add a stream or a basin, or set water of room to 0."})
             seconds = None if several else current.tested().get("playtest", {}).get("seconds")
             for n, (_, _, scene) in enumerate(candidate.levels, 1):
                 late = game_module().no_checkpoint(scene, seconds, several)
@@ -2586,10 +3090,11 @@ def call(sdk, configured, name, args):
                     extra = game_module().export_browser(sdk, candidate, built, fmt, Path(tmp), library, args.get("replay"),
                                                          backend=args.get("backend", "webgl2"), gpu_effects=args.get("gpu_effects", False),
                                                          gpu_contacts=args.get("gpu_contacts", False),
-                                                         gpu_cull=args.get("gpu_cull", False), shadow_lamp=args.get("shadow_lamp"),
-                                                         weather_transition=args.get("weather_transition"))
+                                                         gpu_cull=args.get("gpu_cull", False), gpu_light=args.get("gpu_light", True), shadow_lamp=args.get("shadow_lamp"),
+                                                         weather_transition=args.get("weather_transition"), model_mb=args.get("model_mb"))
                 elif game:
-                    host = args.get("host", "c")
+                    # What project_replay showed is what ships, unless the call names a host.
+                    host = args.get("host") or (game_module().replay_player(sdk) if candidate.doc.get("world") == "grid" else "c")
                     opts = {k: args[k] for k in ("shadow_lamp", "weather_transition") if k in args}
                     binary, extra = game_module().export_native(sdk, candidate, built, Path(tmp), library, host, args.get("replay"), **opts)
                     extra["host"] = host
@@ -2657,7 +3162,11 @@ def call(sdk, configured, name, args):
                 return repeat, None
             original.expect(current.revision).open(current.level)
             if name == "project_revert" and guarded is not None:
-                recheck_restore(original, args["snapshot"], candidate, guarded)
+                recheck_restore(original, args["snapshot"], guarded)
+            if name in ("project_revert", "project_level"):
+                level_module().recheck_added(original, candidate, name == "project_revert" or "scene" in args)
+                if levels(original.doc) != levels(candidate.doc):
+                    level_module().check_space(root / ".mcp-history")
             if name == "project_baseline":
                 folder = root / ".mcp-baselines"
                 folder.mkdir(exist_ok=True, mode=0o700)
@@ -2705,10 +3214,14 @@ def call(sdk, configured, name, args):
                 result["changes"] = {k: v for k, v in result["changes"].items() if k != "removed"}
                 if gone := [i for i in result["changes"].get("removed", ()) if i not in moved]:
                     result["changes"]["removed"] = gone
-            if name == "project_level":
-                result = {k: v for k, v in result.items() if k not in ("changes", "counts", "next_id")}
+            if room:
+                undo = [result["snapshot"], *room.pop("undo")] if "undo" in room else None
+                result.update(room, **({"undo": undo, "undo_next": "To undo, call project_revert with each snapshot in undo, in this order."} if undo else {}))
+            if name == "project_level" or (name == "project_revert" and levels(original.doc) != levels(candidate.doc)):
+                if name == "project_level":
+                    result = {k: v for k, v in result.items() if k not in ("changes", "counts", "next_id")}
                 listed = candidate if args.get("dry_run") else saved
-                result["levels"] = [{"level": n, "name": row[0], "scene": file} for n, (row, file) in enumerate(zip(listed.levels, listed.files()), 1)]
+                result["levels"] = level_module().listing(listed)
             if name == "project_sound":
                 result = {k: v for k, v in result.items() if k not in ("changes", "counts", "next_id")}
                 listed = candidate if args.get("dry_run") else saved

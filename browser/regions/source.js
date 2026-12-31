@@ -95,19 +95,31 @@ export class WorldSource {
   // Without a worker the page decodes. Loading is less smooth, never stuck.
   fallBack(){
     this.worker?.terminate();this.worker=null;
-    for(const job of this.jobs.values())this.local(job.slot,job.shrink,job.signal).then(job.resolve,job.reject);
+    for(const job of this.jobs.values())this.local(job.slot,job.look,job.signal).then(job.resolve,job.reject);
     this.jobs.clear();
   }
-  local(slot,shrink,signal){const m=this.manifest.models[slot];return decodeModel(this.rules,slot,new URL(m.file,this.base).href,m.sha256,shrink,signal);}
-  model(slot,shrink,signal){
+  local(slot,look,signal){const m=this.manifest.models[slot];return decodeModel(this.rules,slot,new URL(m.file,this.base).href,m.sha256,look,signal,this.later(m,look));}
+  // Read the files of a few small models while the scene still loads. A world with
+  // more of them waits until it knows which ones are near.
+  prepare(most=6e6){
+    const rows=this.manifest.models.filter(m=>m?.bytes&&!m.shared);
+    if(this.read||rows.reduce((n,m)=>n+m.bytes,0)>most)return;
+    this.ahead=new Map(rows.map(m=>[m.file,fetch(new URL(m.file,this.base),{priority:'low'}).then(r=>r.ok?r.arrayBuffer():null).catch(()=>null)]));
+  }
+  // The real pictures of a model that came with small ones.
+  later(m,look){return look?.sharp&&m.sharp?m.sharp.map(({image,uri})=>({image,url:new URL(uri,this.base).href,sha256:/[0-9a-f]{64}/.exec(uri)[0]})):[];}
+  model(slot,look,signal){
     const m=this.manifest.models[slot];
     if(!m)return Promise.reject(new Error(`Model ${slot} is missing from the export.`));
-    if(!this.worker)return this.local(slot,shrink,signal);
+    if(!this.worker)return this.local(slot,look,signal);
     return new Promise((resolve,reject)=>{
       const id=this.next++,worker=this.worker;
-      this.jobs.set(id,{slot,shrink,signal,resolve,reject});
+      this.jobs.set(id,{slot,look,signal,resolve,reject});
       signal?.addEventListener('abort',()=>worker.postMessage({cancel:id}),{once:true});
-      worker.postMessage({id,slot,url:new URL(m.file,this.base).href,sha256:m.sha256,shrink});
+      const send=given=>{if(!signal?.aborted&&worker===this.worker)worker.postMessage({id,slot,url:new URL(m.file,this.base).href,sha256:m.sha256,look,sharp:this.later(m,look),given},given?[given]:[]);};
+      // Each file is given away once. After that the browser has it.
+      const ahead=this.ahead?.get(m.file);
+      if(ahead){this.ahead.delete(m.file);ahead.then(send);}else send(null);
     });
   }
   dispose(){this.forget();this.worker?.terminate();this.worker=null;this.jobs?.clear();}

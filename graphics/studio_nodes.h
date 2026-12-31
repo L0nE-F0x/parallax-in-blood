@@ -211,8 +211,8 @@ static void outliner(float left,float bottom,bool edit,float ox,float oy) {
         button(ox+15,oy+bottom-45,width,31,"Ungroup",edit?UNGROUP_NODES:0,false);
         button(ox+left/2+3,oy+bottom-45,width,31,"Clear",edit?ENTITY+s.selected:0,false);
     } else {
-        edit_button(ox+15,oy+bottom-45,width,31,"Duplicate",'n',edit && s.nactive && s.count<PROP_LIMIT);
-        edit_button(ox+left/2+3,oy+bottom-45,width,31,"Remove",'x',edit && s.nactive);
+        edit_button(ox+15,oy+bottom-45,width,31,"Duplicate",'n',edit && ((s.nactive && s.count<PROP_LIMIT) || far_on()));
+        edit_button(ox+left/2+3,oy+bottom-45,width,31,"Remove",'x',edit && (s.nactive || far_on()));
     }
 }
 // Only accept text the project and MCP formats can represent exactly.

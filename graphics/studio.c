@@ -12,6 +12,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -28,7 +29,7 @@ enum {
     REGION=250, LOOK=254, ASSET_BACK, ASSET_NEXT,
     ENTITY=300, ADD_A=500, ADD_B, FORGE_ADD=531, LIBRARY=600, HANDLE_X=760, HANDLE_SIZE, HANDLE_Z, HANDLE_TURN,
     CREDIT=770, CHECK_SITE=771, SAMPLES, OPTIONS, TOUR, CONNECT, COPY_MCP, THEME=777,
-    SIZE_DOWN=810, SIZE_UP, SIZE_USUAL,
+    SIZE_DOWN=810, SIZE_UP, SIZE_USUAL, COPY_MESSAGE,
     SETTINGS=780, ABOUT, UPDATES, ENTER_APP, SHOW_WELCOME, THEME_MENU,
     SET_INK, SET_PROOF, TOGGLE_START, SHOW_GRID,
     DIVIDER=1000, DIVIDER_RIGHT, DIVIDER_BOTTOM, MAXIMIZE, RESET_LAYOUT,
@@ -40,7 +41,8 @@ enum {
     BRANCH=1700, FOLD=2100,
     ASSIGN_A=3000, IMPORT_A=3030, DROP_A=3060, STARTER=3090, KEYS=3100,
     NODES_COPY=3350, NODES_PASTE, NODES_PASTE_HERE, LOOK_HERE, BOX_PICK, BOX_ADD,
-    SHAPE_MENU=3360, GAME_MENU=3430, RENAME_GAME=3560, COPY_GAME, TRASH_GAME, SOUND_FILE,
+    SHAPE_MENU=3360, GAME_MENU=3430, RENAME_GAME=3560, COPY_GAME, TRASH_GAME, SOUND_FILE, DROPPED, END_NOW,
+    FIND_FAR=3570, FIND_FAR_LAST=3633, LIFT_DOWN=3640, LIFT_UP, EXACT_LIFT, PLANTS_PAGE, BRUSH_ESC,
     HIDE_OBJECT=7100, LOCK_OBJECT=7228, HIDE_BRANCH=7400, LOCK_BRANCH=7800
 };
 typedef struct { char name[25],group[40]; bool active,hidden,locked; } SceneNode;
@@ -107,6 +109,7 @@ static struct {
     bool samples, options, proof, welcome;
     int settings;
     bool maximized,replace_value,invalid_number;
+    bool far_number; // the number belongs to a thing of the large world
     int number,values[4],entered,entered_axis,disabled;
     Docks docks;
     bool docks_loaded;
@@ -170,18 +173,30 @@ static bool copy(char *dst,size_t cap,const char *v,size_t n) {
 // waiting on a second writer. Win32 currently uses the project byte recheck.
 static int build_lock=-1;
 static bool web_task(int id) { return id==BUILD_WEB || id==PLAY_WEB; }
+int px_world_edit(const char *root,size_t a,const char *scene,size_t b,const char *wish,size_t c,char *out,size_t n);
 static int project_lock(const char *path,size_t length,bool shared) {
     char dir[4096];
     if(!length || !copy(dir,sizeof(dir),path,length)) return -1;
 #ifndef _WIN32
-    int fd=open(dir,O_RDONLY|O_NONBLOCK);
-    if(fd<0) return -1;
-    struct stat st;
-    if(fstat(fd,&st)<0 || !S_ISDIR(st.st_mode) || flock(fd,(shared?LOCK_SH:LOCK_EX)|LOCK_NB)<0) {
+    for(int turn=0;;turn++) {
+        int fd=open(dir,O_RDONLY|O_NONBLOCK);
+        if(fd<0) return -1;
+        struct stat st;
+        if(fstat(fd,&st)<0 || !S_ISDIR(st.st_mode) || flock(fd,(shared?LOCK_SH:LOCK_EX)|LOCK_NB)<0) {
+            close(fd);
+            return -1;
+        }
+        // An agent or tool was cut off in the middle of a change of several
+        // files. tools/project_mcp.py finishes it, under its own lock.
+        if(fstatat(fd,".mcp-change",&st,AT_SYMLINK_NOFOLLOW)<0) return fd;
         close(fd);
-        return -1;
+        char said[8192];
+        int n=turn?0:px_world_edit(dir,strlen(dir),"-",1,"[]",2,said,sizeof(said)-1);
+        if(turn || n<=0) {
+            fputs("A change of this project was cut off and cannot be finished. Look at .mcp-change in its folder.\n",stderr);
+            return -1;
+        }
     }
-    return fd;
 #else
     (void)shared;
     return 0;
@@ -248,8 +263,10 @@ static void read_panels(void);
 static void release_cursors(void);
 static void task(int id);
 static int focused_action;
+static int focus_last; // where the keyboard was, to go on from there
 static void focus_clear(void);
 static void focus_models(void);
+static void focus_step(bool back);
 static bool focus_active(void);
 static const char *focus_hint(void);
 static int interface_percent(void);
@@ -304,7 +321,7 @@ int px_studio(int kind,const char *title,size_t nt,const char *root,size_t nr,
 }
 int px_site(const int *v,size_t n,const float *outline,size_t length) {
     if(!v || !outline) return -1;
-    if(n==1 && length==1 && (*v==0 || *v==-1)) {
+    if(n==1 && length==1 && (*v==0 || *v==-1 || *v==-2)) {
         s.site_state=*v;
         return 0;
     }
@@ -330,6 +347,63 @@ int px_chosen(char *out,size_t n) {
     memcpy(out,s.path,len);
     return (int)len;
 }
+// What stands in the large world around the level, which the Outliner does not
+// list: how many things, and the models of those that are loaded.
+static struct { int count,n; char name[FIND_FAR_LAST-FIND_FAR+1][40]; } far_world;
+int px_far(int count,const char *text,size_t n) {
+    far_world.count=SDL_max(count,0); far_world.n=0;
+    const char *end;
+    while(n && far_world.n<(int)SDL_arraysize(far_world.name) && (end=memchr(text,'\n',n))) {
+        size_t k=(size_t)(end-text);
+        if(k && k<sizeof far_world.name[0]) { memcpy(far_world.name[far_world.n],text,k); far_world.name[far_world.n++][k]=0; }
+        else return -1; // the numbers of the rows are the answers
+        n-=k+1; text=end+1;
+    }
+    return 0;
+}
+
+// The thing of the large world that is selected, see studio_far.blood: its
+// place, height, turn and lift in the order of the handles, then a new one or
+// one that acts, how many are selected, its foot and the corners of its box,
+// then those of the others.
+enum { FAR_FRAMES=201 };
+static struct { int id,slot,at[5],kind,many,frames; float spots[3+24*FAR_FRAMES]; char name[40]; } far_thing;
+int px_far_pick(const int *v,size_t nv,const float *spots,size_t ns,const char *name,size_t n) {
+    if(nv!=9 || ns<27 || (ns-3)%24 || ns>SDL_arraysize(far_thing.spots)) return -1;
+    bool changed=far_thing.id!=v[0];
+    far_thing.id=v[0]; far_thing.slot=v[1]; far_thing.kind=v[7]; far_thing.many=v[8];
+    far_thing.frames=(int)(ns-3)/24;
+    memcpy(far_thing.at,v+2,sizeof far_thing.at);
+    memcpy(far_thing.spots,spots,ns*sizeof *spots);
+    n=SDL_min(n,sizeof far_thing.name-1);
+    if(n) memcpy(far_thing.name,name,n);
+    far_thing.name[n]=0;
+    if(changed) s.nhits=0;
+    return 0;
+}
+static bool far_on(void) { return far_thing.id!=0 && s.kind==2 && !s.mode; }
+
+// The brush of the page Plants, see studio_plants.blood. Blood asks each frame
+// where it is, and answers with a line around it on the land.
+static struct { int mode,ink,points; bool held,down; float press[2],line[3*64]; } brush;
+static bool point_in_view(float *delta);
+static int hovered(void);
+void px_ring(const float *line,size_t n,int ink) {
+    n=SDL_min(n,SDL_arraysize(brush.line));
+    if(n) memcpy(brush.line,line,n*sizeof *line);
+    brush.points=(int)n/3; brush.ink=ink;
+}
+
+// The files of one drop, one path to a line. studio_drop.blood decides what
+// becomes of them, by what lies below the pointer.
+static struct { char paths[32768]; size_t n; int count; bool open,full; } dropped;
+int px_dropped(char *out,size_t n) {
+    size_t len=dropped.n;
+    if(!len || n<len) return -1;
+    memcpy(out,dropped.paths,len);
+    dropped.n=0;
+    return (int)len;
+}
 bool studio_active(void) { return s.kind!=0; }
 // A running game uses the full scene. Stop restores the editor without
 // rewriting its folded state, preferred sizes or F11 setting.
@@ -344,6 +418,7 @@ bool studio_proof(void) { return s.kind==2 && !s.mode && s.proof; }
 static void end_build(void) { px_project_unlock(build_lock); build_lock=-1; }
 static void team_close(void);
 static void close_brand(void);
+static void direct_close(void);
 static void close_art(void);
 static void blood(float x,float y,float w);
 void studio_close(void) {
@@ -352,6 +427,7 @@ void studio_close(void) {
     close_art();
     stop_painter();
     forget_shots();
+    direct_close();
     close_brand();
     team_close();
     end_build();
@@ -449,7 +525,7 @@ static void site_card(float x,float y) {
     char line[128];
     ui_rect(x,y,476,s.site_state<0?42:94,7,s.proof?0xfffbf5fb:0x09131ff5);
     if(s.site_state<0) {
-        mono(x+15,y+12,13,palette_ui->warning,"Site unavailable. Check island and model bounds.");
+        mono(x+15,y+12,13,palette_ui->warning,s.site_state==-2?"This level cannot start yet. Play says why.":"Site unavailable. Check island and model bounds.");
         return;
     }
     mono(x+15,y+11,12,palette_ui->accent,"SITE CHECK");
@@ -466,8 +542,8 @@ static void site_card(float x,float y) {
         mono(x+128,row,13,palette_ui->text,line);
         SDL_snprintf(line,sizeof line,"%.1f%%",v[1]/10.);
         mono(x+211,row,13,palette_ui->text,line);
-        if(v[4]) SDL_snprintf(line,sizeof line,"%s%s#%d",v[2]?"Wet ":"",v[3]?"Steep ":v[2]?"":"Blocked ",v[4]);
-        else SDL_snprintf(line,sizeof line,"%s",clear?"Clear":v[2]?(v[3]?"Wet and steep":"Wet"):"Steep");
+        if(v[4]) SDL_snprintf(line,sizeof line,"%s%s#%d",v[2]&1?"Wet ":"",v[3]?"Steep ":v[2]?"":"Blocked ",v[4]);
+        else SDL_snprintf(line,sizeof line,"%s",clear?"Clear":v[2]&2?"Outside the play area":v[2]?(v[3]?"Wet and steep":"Wet"):"Steep");
         mono(x+291,row,13,clear?palette_ui->accent:palette_ui->warning,line);
     }
 }
@@ -631,7 +707,7 @@ static void fill_outside(void) {
     ui_rect(0,y,x+.15f,h,0,palette_ui->canvas);
     ui_rect(x+w-.15f,y,s.w-x-w+1,h,0,palette_ui->canvas);
 }
-static void property(float x,float y,const char *name,int value,const char *unit,int less,int more) {
+static void property_row(float x,float y,const char *name,const char *buf,int less,int more,int exact) {
     float end=x+s.docks.panel[1]-33;
     int axis=less==128?0:less=='3'?1:less==130?2:less=='1'?3:-1;
     if(axis>=0) {
@@ -641,14 +717,80 @@ static void property(float x,float y,const char *name,int value,const char *unit
     label(x+(axis<0?0:10),y+5,14,palette_ui->muted,name);
     button(end-150,y,30,29,"−",s.mode?0:less,false);
     button(end-30,y,30,29,"+",s.mode?0:more,false);
+    bool writable=exact && !s.mode;
+    horizon_well(end-116,y,82,29,writable && inside(end-116,y,82,29));
+    if(writable) hit(end-116,y,82,29,exact);
+    mono(end-75-ui_measure(UI_MONO,14,buf)/2,y+5,14,s.mode?0xb4bcc6ff:0xf5f5f3ff,buf);
+}
+static void property(float x,float y,const char *name,int value,const char *unit,int less,int more) {
+    int axis=less==128?0:less=='3'?1:less==130?2:less=='1'?3:-1;
     char buf[32];
     if(less>=240) value<0?(void)SDL_strlcpy(buf,"As made",sizeof buf):(void)SDL_snprintf(buf,sizeof buf,"%d %%",value);
     else if(less=='[') SDL_snprintf(buf,sizeof buf,value?"%+d":"%d",value);
     else SDL_snprintf(buf,sizeof(buf),"%d%s",value,unit);
-    bool writable=axis>=0 && !s.mode;
-    horizon_well(end-116,y,82,29,writable && inside(end-116,y,82,29));
-    if(writable) hit(end-116,y,82,29,EXACT_X+axis);
-    mono(end-75-ui_measure(UI_MONO,14,buf)/2,y+5,14,s.mode?0xb4bcc6ff:0xf5f5f3ff,buf);
+    property_row(x,y,name,buf,less,more,axis<0?0:EXACT_X+axis);
+}
+
+// A thing of the large world. Its places are in centimetres and its turn in
+// tenths of a degree, because it does not stand on whole metres.
+static void far_words(char *out,size_t n,int axis,int value) {
+    if(axis==3) SDL_snprintf(out,n,"%d.%d\xc2\xb0",value/10,abs(value%10));
+    else SDL_snprintf(out,n,"%.2f m",value*.01);
+}
+static void far_panel(float x,float y) {
+    static const struct { const char *name; int axis,less,more,exact; } rows[]={
+        {"Position X",0,128,129,EXACT_X},{"Position Z",2,130,131,EXACT_Z},{"Height",1,'3','4',EXACT_H},
+        {"Rotation",3,'1','2',EXACT_YAW},{"Above ground",4,LIFT_DOWN,LIFT_UP,EXACT_LIFT}};
+    char buf[32];
+    for(int i=0;i<5;i++) {
+        far_words(buf,sizeof buf,rows[i].axis,far_thing.at[rows[i].axis]);
+        property_row(x,y+37*i,rows[i].name,buf,rows[i].less,rows[i].more,rows[i].exact);
+    }
+}
+static bool in_view(float x,float y,float edge) {
+    return x>s.vx/s.scale+edge && y>s.vy/s.scale+edge && x<(s.vx+s.vw)/s.scale-edge && y<(s.vy+s.vh)/s.scale-edge;
+}
+// Its box, so that it can be told from its neighbours.
+static void far_box(const float *eye,const float *spots,bool main) {
+    float sy=sinf(eye[3]),cy=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]),at[8][2];
+    float w=s.vw/s.scale,h=s.vh/s.scale,ox=s.vx/s.scale,oy=s.vy/s.scale;
+    for(int i=0;i<8;i++) {
+        const float *p=spots+3*i;
+        float x=p[0]-eye[0],y=p[1]-eye[1],z=p[2]-eye[2],fx=x*sy-z*cy,depth=fx*cp+y*sp;
+        if(depth<.3f) return;
+        float unit=s.vh/(1.18f*depth*s.scale);
+        at[i][0]=ox+w*.5f+(cy*x+sy*z)*unit;
+        at[i][1]=oy+h*.5f-(cp*y-sp*fx)*unit;
+    }
+    for(int i=0;i<8;i++) for(int k=1;k<8;k*=2) {
+        float *a=at[i],*b=at[i|k];
+        if(i&k || !in_view(a[0],a[1],2) || !in_view(b[0],b[1],2)) continue;
+        if(main) ui_line(a[0],a[1],b[0],b[1],3.4f,0x10182488);
+        ui_line(a[0],a[1],b[0],b[1],main?1.5f:1.1f,main?palette_ui->accent:(palette_ui->accent&~0xffu)|0xb0);
+    }
+}
+static void far_frame(const float *eye) {
+    for(int i=far_thing.frames;i-->0;) far_box(eye,far_thing.spots+3+24*i,i==0);
+}
+static void brush_ring(const float *eye) {
+    float sy=sinf(eye[3]),cy=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]),at[64][2];
+    float w=s.vw/s.scale,h=s.vh/s.scale,ox=s.vx/s.scale,oy=s.vy/s.scale;
+    bool there[64];
+    for(int i=0;i<brush.points;i++) {
+        const float *p=brush.line+3*i;
+        float x=p[0]-eye[0],y=p[1]-eye[1],z=p[2]-eye[2],fx=x*sy-z*cy,depth=fx*cp+y*sp;
+        there[i]=depth>.3f;
+        if(!there[i]) continue;
+        float unit=s.vh/(1.18f*depth*s.scale);
+        at[i][0]=ox+w*.5f+(cy*x+sy*z)*unit;
+        at[i][1]=oy+h*.5f-(cp*y-sp*fx)*unit;
+        there[i]=in_view(at[i][0],at[i][1],2);
+    }
+    unsigned ink=brush.ink==1?palette_ui->coral:brush.ink==2?palette_ui->muted:s.proof?0x137751ff:0x8fe6bcff;
+    for(int pass=0;pass<2;pass++) for(int i=0;i<brush.points;i++) {
+        int k=(i+1)%brush.points;
+        if(there[i] && there[k]) ui_line(at[i][0],at[i][1],at[k][0],at[k][1],pass?brush.held?2.6f:1.8f:4.6f,pass?ink:0x10182488);
+    }
 }
 
 // Project the selected pivot and world axes with the same camera as prop.vert.
@@ -657,6 +799,7 @@ static void property(float x,float y,const char *name,int value,const char *unit
 // tenths of a degree for turning; a scene rounds that to its whole metres and
 // degrees. Several objects turn by quarters, see transform_nodes.
 static int handle_step(int axis,bool big) {
+    if(far_on()) return axis==3?(big?450:10):big?100:5;
     if(axis==3) return s.nactive>1?900:big?450:50;
     return big?500:100;
 }
@@ -671,9 +814,6 @@ static void ring_point(const float *r,float degrees,float radius,float *x,float 
     float a=degrees*.0174532925f,sx=sinf(a)*radius,cz=cosf(a)*radius;
     *x=r[0]+r[2]*sx+r[3]*cz;
     *y=r[1]+r[4]*sx+r[5]*cz;
-}
-static bool in_view(float x,float y,float edge) {
-    return x>s.vx/s.scale+edge && y>s.vy/s.scale+edge && x<(s.vx+s.vw)/s.scale-edge && y<(s.vy+s.vh)/s.scale-edge;
 }
 // The ring turns the object. A small arrow on it shows where the object faces.
 // Its knob stays on the corner of the ground axes that is clear of the others.
@@ -715,9 +855,10 @@ static void turn_ring(const float (*tips)[2],int yaw) {
     ui_outline(x-5,y-5,10,10,5,2,palette_ui->canvas);
     hit(x-12,y-12,24,24,HANDLE_TURN);
 }
-static void handles(const int *c,const int *place,const float *eye) {
+// `at` is the foot of the object, and `tall` its height in metres.
+static void handles(const float *at,float tall,const int *place,const float *eye) {
     float sy=sinf(eye[3]),cy=cosf(eye[3]),sp=sinf(eye[4]),cp=cosf(eye[4]);
-    float x=c[30]-eye[0],y=c[31]+c[8]*.48f-eye[1],z=c[32]-eye[2];
+    float x=at[0]-eye[0],y=at[1]+tall*.48f-eye[1],z=at[2]-eye[2];
     float fx=x*sy-z*cy,depth=fx*cp+y*sp;
     if(depth<1) return;
     float unit=s.vh/(1.18f*depth*s.scale);
@@ -754,12 +895,15 @@ static void handles(const int *c,const int *place,const float *eye) {
         s.axis_x[i]=(u-px)*speed/length; s.axis_y[i]=(v-py)*speed/length;
         hit(u-12,v-12,24,24,HANDLE_X+i);
     }
-    turn_ring(tips,place[3]);
+    turn_ring(tips,far_on()?place[3]/10:place[3]);
     ui_rect(px-4,py-4,8,8,4,palette_ui->text);
     if(!s.handle) return;
     // What the object has now, below the ring, where the eyes are.
     char now[40];
-    if(s.handle==4) SDL_snprintf(now,sizeof now,s.nactive>1?"%+d\xc2\xb0":"%d\xc2\xb0",s.nactive>1?s.offset/10:place[3]);
+    if(far_on()) {
+        if(s.handle==4 || s.handle==2) far_words(now,sizeof now,s.handle-1,far_thing.at[s.handle-1]);
+        else SDL_snprintf(now,sizeof now,"%+.2f m",s.offset*.01);
+    } else if(s.handle==4) SDL_snprintf(now,sizeof now,s.nactive>1?"%+d\xc2\xb0":"%d\xc2\xb0",s.nactive>1?s.offset/10:place[3]);
     else if(s.handle==2) SDL_snprintf(now,sizeof now,"%d m tall",place[1]);
     else SDL_snprintf(now,sizeof now,"%+d m",s.offset/100);
     float w=ui_measure(UI_MONO,14,now)+20,below=py+92*hypotf(yy[0],yy[2])+18;
@@ -780,6 +924,7 @@ static void tour_mark(int action,float x,float y,float w,float h);
 #include "studio_games.h"
 #include "studio_tour.h"
 #include "studio_home.h"
+#include "studio_direct.h"
 #include "studio_panels.h"
 #include "studio_number.h"
 #include "studio_focus.h"
@@ -836,7 +981,10 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     palette_ui=body_palette();
     float vx=s.vx/s.scale,vy=s.vy/s.scale;
     if(edit && held && s.site_state>0 && !s.handle) site_outline(eye);
-    if(edit && held && !held_fast()) handles(c,place,eye);
+    if(edit && held && !held_fast()) handles((const float[]){(float)c[30],(float)c[31],(float)c[32]},(float)c[8],place,eye);
+    bool far=edit && far_on();
+    if(edit && brush.mode && brush.points) brush_ring(eye);
+    if(far) { far_frame(eye); handles(far_thing.spots,far_thing.at[1]*.01f,far_thing.at,eye); }
     if(s.box==2) {
         float bx=fminf(s.press_x,s.mx),by=fminf(s.press_y,s.my),bw=fabsf(s.mx-s.press_x),bh=fabsf(s.my-s.press_y);
         bx=fmaxf(bx,vx); by=fmaxf(by,vy);
@@ -849,8 +997,9 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     float scene_floor=s.maximized?vy+s.vh/s.scale-14:shelf.y-14;
     if(edit && held && s.site_state && !s.handle) site_card(scene_x,scene_y);
     if(s.handle) {
+        const char *finer[]={"Shift   1 m steps","Shift   1 m steps","Shift   1 m steps","Shift   45\xc2\xb0 steps"};
         const char *how[]={"Shift   5 m steps","Shift   5 m steps","Shift   5 m steps",s.nactive>1?"Quarter turns":"Shift   45° steps"};
-        SDL_snprintf(buf,sizeof(buf),"%s     Esc   Cancel",how[s.handle-1]);
+        SDL_snprintf(buf,sizeof(buf),"%s     Esc   Cancel",(far?finer:how)[s.handle-1]);
         ui_rect(scene_x,scene_floor-32,ui_measure(UI_MONO,13,buf)+24,32,6,s.proof?0xfffbf5fa:0x071520ed);
         mono(scene_x+12,scene_floor-25,13,palette_ui->accent,buf);
     }
@@ -881,7 +1030,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         panel_surface(bar);
         tour_mark(550,bar.x,bar.y,bar.w,bar.h);
         menu_button(bar.x+7,bar.y+6,105,34,"View",MENU_VIEW,edit);
-        if(edit) edit_button(bar.x+118,bar.y+6,126,34,s.none?"Whole level":"Go to selected",'b',n);
+        if(edit) edit_button(bar.x+118,bar.y+6,126,34,s.none && !far?"Whole level":"Go to selected",'b',n);
         else mono(bar.x+131,bar.y+15,12,palette_ui->warning,s.review[0]?"REPLAY":s.mode==1?"● PLAYING":"PAUSED");
         icon_button(ICON_GROW,bar.x+252,bar.y+6,34,MAXIMIZE,true);
 
@@ -911,8 +1060,18 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         if(!s.review[0] && sheet.on) sheet_header(x,257+wide,oy);
         if(!s.review[0] && (!sheet.on || sheet.tab<2)) {
         if(held) picture(s.slot,x-6,down+104,34,40,palette_ui->accent);
+        else if(far && far_thing.slot<PROP_SLOTS) picture(far_thing.slot,x-6,down+104,34,40,palette_ui->accent);
         else cube(x,down+115,20,palette_ui->accent);
-        if(held) {
+        if(far) {
+            if(far_thing.many>1) SDL_snprintf(buf,sizeof buf,"%d things",far_thing.many);
+            else SDL_strlcpy(buf,far_thing.name,sizeof buf);
+            clipped(x+30,down+105,133+wide,15,palette_ui->text,buf);
+            if(far_thing.many>1) SDL_strlcpy(buf,"They turn as one",sizeof buf);
+            else if(far_thing.kind&1) SDL_strlcpy(buf,"Large world, new",sizeof buf);
+            else SDL_snprintf(buf,sizeof buf,"Large world%s  #%d",far_thing.kind&2?", acts":"",far_thing.id);
+            clipped(x+30,down+128,137+wide,12,palette_ui->muted,buf);
+            button(x+169+wide,down+109,88,32,"Plant more",PLANTS_PAGE,false);
+        } else if(held) {
             const SceneNode *item=&s.nodes[selected];
             if(multi) SDL_snprintf(buf,sizeof buf,"%d objects",s.nactive);
             else SDL_strlcpy(buf,*item->name?item->name:model_title(s.slot),sizeof buf);
@@ -926,7 +1085,8 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         if(!s.review[0] && (!sheet.on || !sheet.tab)) {
         mono(x,down+166,12,palette_ui->accent,"PLACE");
         button(x+140+wide,down+157,117,29,with_keys("Check   {site}"),edit && held?CHECK_SITE:0,s.site_state!=0);
-        if(held) {
+        if(far) far_panel(x,down+197);
+        else if(held) {
             property(x,down+197,"Position X",place[0]," m",128,129);
             property(x,down+234,"Position Z",place[2]," m",130,131);
             if(multi) {
@@ -943,16 +1103,17 @@ static void workspace(const int *c,const int *stats,const float *eye) {
             }
         } else {
             label(x,down+208,14,palette_ui->muted,s.none?"Click something in your level.":s.grid?"Drag a shape onto the grid.":"Add a model from Assets.");
-            if(s.none) label(x,down+241,14,palette_ui->muted,"Its place and size appear here.");
+            if(s.none) label(x,down+241,14,palette_ui->muted,"Its position and rotation appear here.");
+            if(edit && s.none && far_world.count) button(x,down+295,257+wide,36,"Plants of the large world",PLANTS_PAGE,false);
             else if(s.grid && edit) {
-                label(x,down+241,14,palette_ui->muted,"Or click a shape to place it.");
+                if(!s.none) label(x,down+241,14,palette_ui->muted,"Or click a shape to place it.");
                 button(x,down+295,257+wide,36,with_keys("Connect agents   {agents}"),CONNECT,false);
             }
         }
         ui_rect(x,down+388,257+wide,1,0,palette_ui->line);
         mono(x,down+406,12,palette_ui->accent,dressed()?"LIGHT":s.grid?"STUDIO LIGHT":"ATMOSPHERE");
         // The time of day of a game is one of its own settings.
-        if(dressed()) button(x,down+430,257+wide,32,"Sun and sky...",edit?SHEET_TAB+2:0,false);
+        if(dressed()) button(x,down+430,257+wide,32,"Sun and sky...",edit?SHEET_LIGHT:0,false);
         else property(x,down+437,"Sun height",c[4]*10,"%",',','.');
         if(!s.grid) property(x,down+474,"Cloud cover",c[5]*10,"%",'-','+');
         property(x,down+(s.grid?474:511),"Brightness",c[3],"",'[',']');
@@ -971,7 +1132,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         ui_rect(x,down+(low?553:563),257+wide,1,0,palette_ui->line);
         mono(x,down+(low?565:585),12,palette_ui->accent,"SURFACE");
         if(held) SDL_snprintf(buf,sizeof buf,"The same on every %s",model_title(s.slot));
-        clipped(low?x+74:x,down+(low?563:614),(low?183:257)+wide,14,palette_ui->muted,held?buf:"Select an object to change it.");
+        clipped(low?x+74:x,down+(low?563:614),(low?183:257)+wide,14,palette_ui->muted,held?buf:far?"It comes with the model.":"Select an object to change it.");
         if(held) {
             property(x,down+(low?593:647),"Roughness",10*prop_override(s.slot,0),"%",240,241);
             property(x,down+(low?629:687),"Metal",10*prop_override(s.slot,1),"%",242,243);
@@ -1129,7 +1290,7 @@ static void SDLCALL chosen(void *unused,const char *const *paths,int filter) {
 }
 static void choose(int action) {
     static const SDL_DialogFileFilter json={"Parallax manifest","json"},record={"Replay recording","json"};
-    static const SDL_DialogFileFilter glb={"glTF models","glb;gltf"},sound={"Sound","wav;mp3;ogg"};
+    static const SDL_DialogFileFilter glb={"Models","glb;gltf;fbx;obj;stl;ply;blend;usd;usda;usdc;usdz;zip;png;jpg;jpeg;webp;tga;psd;exr;hdr;dds"},sound={"Sound","wav;mp3;ogg;flac;aif;aiff;m4a"};
     waiting=true;
     dialogue=action;
     SDL_ShowOpenFileDialog(chosen,NULL,s.window,action==REVIEW_OPEN?&record:(action==OPEN || action==UPDATE)?&json:action==SOUND_FILE?&sound:&glb,1,NULL,false);
@@ -1183,6 +1344,37 @@ static void task(int id) {
     }
     notice(!s.task?"Tool unavailable. Check Python 3.":id==PLAY_WEB?"Preparing web preview...":
            id==BUILD_WEB?"Exporting web player...":"Working...");
+}
+
+// Let tools/studio_world.py save changes of the large world. It reads them as
+// JSON and answers with one line of JSON, whose length comes back, or -1.
+int px_world_edit(const char *root,size_t a,const char *scene,size_t b,const char *wish,size_t c,char *out,size_t n) {
+    char tool[4096],from[4096],name[256];
+    const char *base=SDL_GetBasePath(),*py=SDL_getenv("PARALLAX_PYTHON");
+    if(!py || !*py) py="python3";
+    if(!base || SDL_snprintf(tool,sizeof tool,"%s../tools/studio_world.py",base)>=(int)sizeof tool ||
+       !copy(from,sizeof from,root,a) || !copy(name,sizeof name,scene,b)) return -1;
+    const char *args[]={py,"-I","-B",tool,from,name,NULL};
+    SDL_Process *process=SDL_CreateProcess(args,true);
+    if(!process) return -1;
+    SDL_IOStream *pipe=SDL_GetProcessInput(process);
+    for(size_t sent=0;pipe && sent<c;) {
+        size_t k=SDL_WriteIO(pipe,wish+sent,c-sent);
+        sent+=k;
+        if(!k) {
+            if(SDL_GetIOStatus(pipe)!=SDL_IO_STATUS_NOT_READY) break;
+            SDL_Delay(1); // the pipe is full until Python reads it
+        }
+    }
+    if(pipe) SDL_CloseIO(pipe);
+    size_t used=0;
+    int code=-1;
+    char *text=SDL_ReadProcess(process,&used,&code);
+    SDL_DestroyProcess(process);
+    bool fits=text && used>0 && used<=n && (code==0 || code==1);
+    if(fits) memcpy(out,text,used);
+    SDL_free(text);
+    return fits?(int)used:-1;
 }
 
 // Let tools/adopt_glb.py write a model that the importer refused in a form it
@@ -1326,7 +1518,7 @@ static int activate(int a) {
         a=node_action(a);
         if(a!=QUIT) return a;
     }
-    if(s.number || (a>=EXACT_X && a<=EXACT_YAW)) {
+    if(s.number || (a>=EXACT_X && a<=EXACT_YAW) || a==EXACT_LIFT) {
         a=number_action(a);
         if(a!=QUIT) return a;
     }
@@ -1355,7 +1547,7 @@ static int activate(int a) {
         }
         if(a==TOUR) s.docks.folded=0;
         bool tray=a==ASSETS || a==WEB_TRAY || a==LOG || a==PROFILE || a==CHANGES || a==INVITE_TAB;
-        bool page=(a>=SHEET_TAB && a<=SHEET_TAB+2) || a==MAKE_GAME;
+        bool page=(a>=SHEET_TAB && a<=SHEET_LIGHT) || a==MAKE_GAME;
         if(tray) s.docks.folded&=~4;
         if(page) s.docks.folded&=~2;
         if(s.maximized && (a==TOUR || tray || page)) {
@@ -1364,8 +1556,8 @@ static int activate(int a) {
         }
     }
     if(s.guide==99) {
-        if(a==CANCEL || a==QUIT) { s.guide=0; s.nhits=0; }
-        else if(a==COPY_MCP) s.copied=copy_mcp()?1:-1;
+        if(a==QUIT || a==CANCEL) { direct_close(); s.guide=0; s.nhits=0; }
+        else direct_action(a);
         if(a!=QUIT) return 0;
     } else if(s.guide==KEYS_PAGE) {
         return keys_action(a);
@@ -1439,6 +1631,10 @@ static int activate(int a) {
     if(a==KEYS) { if(!s.naming && !s.pending) keys_open(); return 0; }
     if(a==TOUR || a==CONNECT) {
         if(a==TOUR) s.samples=false;
+        if(a==CONNECT) {
+            if(s.mode || s.review[0] || s.naming || s.task) return 0;
+            direct_open();
+        }
         s.guide=a==CONNECT?99:1; s.nhits=0; s.copied=0; s.drag=false;
         return 0;
     }
@@ -1470,7 +1666,7 @@ static int activate(int a) {
         return 0;
     }
     if(a==ASSET_BACK || a==ASSET_NEXT) { px_shelf_scroll(&s.shelf,a==ASSET_NEXT?1:-1,1); return 0; }
-    if(a>=HANDLE_X && a<=HANDLE_TURN && !s.mode && s.count>0 && !s.none) {
+    if(a>=HANDLE_X && a<=HANDLE_TURN && !s.mode && ((s.count>0 && !s.none) || far_on())) {
         int i=a-HANDLE_X;
         s.start_x=s.mx; s.start_y=s.my;
         if(i<3) { s.rate_x=s.axis_x[i]; s.rate_y=s.axis_y[i]; }
@@ -1560,6 +1756,27 @@ static void sound_done(void) {
     notice(k?line:"The sound could not be added. Check the terminal log.");
 }
 
+// SDL sends each file by itself. Those of one drop belong together.
+static void drop_file(const char *path) {
+    size_t len=strlen(path);
+    if(!len || len>4095 || strchr(path,'\n') || dropped.count==24 || dropped.n+len+1>sizeof dropped.paths) { dropped.full=true; return; }
+    memcpy(dropped.paths+dropped.n,path,len);
+    dropped.n+=len;
+    dropped.paths[dropped.n++]='\n';
+    dropped.count++;
+}
+static bool point_in_view(float *delta);
+static int drop_done(float *delta) {
+    bool some=dropped.count>0,full=dropped.full;
+    dropped.count=0; dropped.full=false;
+    if(full) { dropped.n=0; notice("Too many files at once, or a path that is too long. Drop up to 24 files."); return 0; }
+    if(!some) return 0;
+    if(s.external) { dropped.n=0; notice("Import failed. The project changed on disk. Reload before importing."); return 0; }
+    // Outside the picture there is no place for a model, only the tray.
+    if(!point_in_view(delta)) delta[8]=delta[9]=9;
+    return DROPPED;
+}
+
 // ---- Typing first ----------------------------------------------------------
 // Text in an open field is part of the edit. A shortcut or a closing window
 // applies it, waits for Blood and then runs. If Blood refuses the text, the
@@ -1577,7 +1794,7 @@ static int typed_then(const SDL_Event *e) {
     // Names are checked here, and Blood confirms them with a message.
     later.always=s.node_edit!=0;
     if(sheet.field) a=sheet_done(true);
-    else if(s.number) a=number_action(number_valid(&value) && value!=s.values[number_axis()]?CONFIRM:CANCEL);
+    else if(s.number) a=number_action(number_valid(&value) && value!=number_now()?CONFIRM:CANCEL);
     else {
         const SceneNode *n=&s.nodes[s.selected];
         a=node_action(node_valid() && strcmp(s.node_text,s.node_edit==RENAME_NODE?n->name:n->group)?CONFIRM:CANCEL);
@@ -1616,15 +1833,12 @@ static int hotkey(const SDL_KeyboardEvent *e) {
     if(sheet.picking && k==SDLK_ESCAPE) return SHEET_ESC;
     if(s.searching) return search_key(k,ctrl);
     if(s.settings) return settings_key(k);
-    if(s.guide==99) {
-        if(k==SDLK_ESCAPE || k==SDLK_F2) return CANCEL;
-        return k==SDLK_C?COPY_MCP:0;
-    }
+    if(s.guide==99) return direct_key(k);
     if(s.guide==KEYS_PAGE) return keys_key(e);
     if(s.guide) return tour_key(k);
     if(s.menu && menu_key(k)) return menu_key(k);
     if(k==SDLK_ESCAPE) return s.pending || s.naming ? CANCEL : s.mode ? STOP : s.tab==5 && s.changes[14]?1054:s.kind==1?QUIT:
-        s.maximized?MAXIMIZE:s.nactive>1?ENTITY+s.selected:HOME;
+        s.maximized?MAXIMIZE:far_on() && far_thing.many>1?BRUSH_ESC:s.nactive>1?ENTITY+s.selected:HOME;
     if(s.pending==ASK) return k==SDLK_RETURN || k==SDLK_KP_ENTER?ANSWER+ask.main:0;
     if(s.pending==RELOAD && (k==SDLK_RETURN || k==SDLK_KP_ENTER)) return COMBINE;
     if(s.pending) return k==SDLK_RETURN && model_change(s.pending)?DISCARD:0;
@@ -1694,7 +1908,7 @@ int px_follow(int status) {
     return s.kind==2 && !s.mode && !s.guide && !s.settings && !s.naming && !s.node_edit &&
         !s.number && !sheet.field && !sheet.picking && !sheet.choosing && !s.searching && !s.pending && !s.menu &&
         !board.open && !s.task && !waiting && !s.drag && !s.right && !s.box && !s.handle &&
-        !s.payload && !s.docks.split && !s.credit_pressed && !focus_active();
+        !s.payload && !s.docks.split && !s.credit_pressed && !brush.held && !focus_active();
 }
 static bool credit_target(void) {
     return !s.focus_lost && !s.node_edit && !s.number && !sheet.field && !s.docks.split && !s.searching && (!s.settings || s.settings==ABOUT) && !s.guide && !s.payload && !s.drag && !s.naming && !s.pending && !board.open &&
@@ -1708,10 +1922,25 @@ static bool point_in_view(float *delta) {
     delta[9]=1-2*y/s.vh;
     return true;
 }
+// 1 over the scene, 2 held, 4 pressed since the last call, with both places.
+int px_brush(int mode,float *at,size_t n) {
+    if(n!=4) return 0;
+    brush.mode=mode;
+    if(!mode) { brush.held=brush.down=false; brush.points=0; return 0; }
+    float d[10];
+    int bits=0;
+    if(!s.right && !s.menu && point_in_view(d) && (brush.held || !hovered())) { bits=1; at[0]=d[8]; at[1]=d[9]; }
+    if(brush.held) bits|=2;
+    if(brush.down) { bits|=4; at[2]=brush.press[0]; at[3]=brush.press[1]; }
+    brush.down=false;
+    return bits;
+}
 // A right click opens a menu for what is below the mouse. In the scene that
 // happens on release, because a drag with this button turns the camera.
 static void open_here(void) {
-    if(s.none || !s.count) SDL_strlcpy(s.moves,"Move here",sizeof s.moves);
+    if(far_on() && far_thing.many>1) SDL_snprintf(s.moves,sizeof s.moves,"Move %d things here",far_thing.many);
+    else if(far_on()) SDL_snprintf(s.moves,sizeof s.moves,"Move %s here",far_thing.name);
+    else if(s.none || !s.count) SDL_strlcpy(s.moves,"Move here",sizeof s.moves);
     else if(s.nactive>1) SDL_snprintf(s.moves,sizeof s.moves,"Move %d objects here",s.nactive);
     else SDL_snprintf(s.moves,sizeof s.moves,"Move %s here",*s.nodes[s.selected].name?s.nodes[s.selected].name:model_title(s.slot));
     s.menu_x[4]=s.mx+2; s.menu_y[4]=s.my+2;
@@ -1779,6 +2008,10 @@ static int click(int button,float *delta) {
     if(!point_in_view(delta)) return 0;
     SDL_Keymod held=SDL_GetModState();
     bool toggle=(held&(SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
+    if(brush.mode && button==SDL_BUTTON_LEFT) {
+        brush.held=brush.down=true; brush.press[0]=delta[8]; brush.press[1]=delta[9];
+        return 0;
+    }
     if(button==SDL_BUTTON_LEFT && (held&SDL_KMOD_SHIFT) && !s.mode) { s.box=1; s.press_x=s.mx; s.press_y=s.my; return 0; }
     if(button==SDL_BUTTON_LEFT && !toggle) s.drag=true;
     if(s.mode) return 0;
@@ -1832,10 +2065,28 @@ int px_studio_state(int what) {
                    levels.n?levels.at+1:1,levels.n,s.pending==ASK,
                    s.tree_fit,s.shelf.fit,(int)(100.f*s.vw*s.vh/(s.w*s.h*s.scale*s.scale)),(int)roundf(s.scale*100),(int)s.docks.panel[0],
                    s.place[0],s.place[1],s.place[2],s.place[3],focused_action,s.shelf.first,s.following,s.external,s.changes[1],s.changes[0],s.tab,
-                   s.review[0],s.review[1],s.review[2],s.review[3],s.review[4],s.review[5],s.mode,s.selected,s.review[6],s.invitation,s.review[11]};
+                   s.review[0],s.review[1],s.review[2],s.review[3],s.review[4],s.review[5],s.mode,s.selected,s.review[6],s.invitation,s.review[11],far_thing.id,far_on()?far_thing.many:0,far_world.count,brush.mode};
     return (unsigned)what<SDL_arraysize(v)?v[what]:-1;
 }
+// Another program ends Studio: the desktop at logout, or kill. No question can
+// be answered then, so Blood writes the recovery draft and leaves. SDL alone
+// would make this the same event as the button of the window.
+static volatile sig_atomic_t ended;
+#ifndef _WIN32
+static void end_now(int number) { (void)number; ended=1; }
+#endif
 int studio_input(SDL_Window *window,float *delta) {
+    if(ended) return END_NOW;
+#ifndef _WIN32
+    static bool listening;
+    if(!listening) {
+        listening=true;
+        struct sigaction own={.sa_handler=end_now};
+        sigemptyset(&own.sa_mask);
+        sigaction(SIGTERM,&own,NULL);
+        sigaction(SIGHUP,&own,NULL);
+    }
+#endif
     if(!s.window) {
         s.window=window;
         window_title();
@@ -1897,8 +2148,7 @@ int studio_input(SDL_Window *window,float *delta) {
         if(e.type==SDL_EVENT_MOUSE_MOTION || e.type==SDL_EVENT_MOUSE_BUTTON_DOWN ||
            e.type==SDL_EVENT_MOUSE_WHEEL || e.type==SDL_EVENT_DROP_FILE ||
            e.type==SDL_EVENT_WINDOW_FOCUS_LOST || e.type==SDL_EVENT_WINDOW_HIDDEN ||
-           e.type==SDL_EVENT_WINDOW_MINIMIZED || e.type==SDL_EVENT_WINDOW_RESIZED ||
-           e.type==SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) focus_clear();
+           e.type==SDL_EVENT_WINDOW_MINIMIZED) focus_clear(); // another size keeps it, see focus_draw
         if(s.docks.split) {
             if(e.type==SDL_EVENT_MOUSE_MOTION) pointer(e.motion.x,e.motion.y);
             if(e.type==SDL_EVENT_MOUSE_BUTTON_UP) pointer(e.button.x,e.button.y);
@@ -1962,13 +2212,17 @@ int studio_input(SDL_Window *window,float *delta) {
         }
         switch(e.type) {
         case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: a=typing()?typed_then(&e):activate(QUIT); break;
-        case SDL_EVENT_WINDOW_FOCUS_LOST: s.focus_lost=true; s.drag=false; s.right=s.box=0; memset(delta,0,10*sizeof(float)); break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST: s.focus_lost=true; s.drag=brush.held=false; s.right=s.box=0; memset(delta,0,10*sizeof(float)); break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: s.focus_lost=false; break;
         case SDL_EVENT_DROP_FILE:
             if(!s.node_edit && !s.number && !sheet.field && !s.docks.split && !s.searching && !s.settings && !s.guide && !board.open && !s.task && !s.naming && !waiting && !s.pending && e.drop.data &&
-               (s.kind==1 || (!s.mode && *s.root)))
-                a=file_result(s.kind==1?OPEN:IMPORT_A+s.slot,e.drop.data);
+               (s.kind==1 || (!s.mode && *s.root))) {
+                if(s.kind==1) a=file_result(OPEN,e.drop.data);
+                else { pointer(e.drop.x,e.drop.y); drop_file(e.drop.data); }
+            }
             break;
+        case SDL_EVENT_DROP_BEGIN: dropped.open=true; break;
+        case SDL_EVENT_DROP_COMPLETE: dropped.open=false; break;
         case SDL_EVENT_MOUSE_MOTION:
             s.hint_since=SDL_GetTicks();
             pointer(e.motion.x,e.motion.y);
@@ -2007,6 +2261,7 @@ int studio_input(SDL_Window *window,float *delta) {
             }
             s.credit_pressed=false;
             s.drag=false;
+            if(e.button.button==SDL_BUTTON_LEFT) { if(brush.held) pointer(e.button.x,e.button.y); brush.held=false; }
             if(s.right || s.box) { pointer(e.button.x,e.button.y); a=released(e.button.button,delta); }
             break;
         case SDL_EVENT_MOUSE_WHEEL:
@@ -2044,6 +2299,7 @@ int studio_input(SDL_Window *window,float *delta) {
             break;
         case SDL_EVENT_KEY_DOWN:
             if(s.box && e.key.key==SDLK_ESCAPE) { s.box=0; break; }
+            if(brush.mode && e.key.key==SDLK_ESCAPE && !typing() && !s.menu && !s.searching && !s.settings && !s.guide && !s.pending) { brush.held=false; a=BRUSH_ESC; break; }
             if(!s.task && !waiting && !e.key.repeat && typing() && leaves_typing(&e.key)) { a=typed_then(&e); break; }
             if(!s.task && !waiting && (!e.key.repeat || e.key.key==SDLK_BACKSPACE || (sheet.field && e.key.key==SDLK_DELETE) ||
                (e.key.key>=SDLK_RIGHT && e.key.key<=SDLK_UP))) a=activate(hotkey(&e.key));
@@ -2054,6 +2310,7 @@ int studio_input(SDL_Window *window,float *delta) {
         if(a==SET_TRANSFORM) { delta[8]=(float)s.entered_axis; delta[9]=(float)s.entered; }
         if(a) return a;
     }
+    if((dropped.count || dropped.full) && !dropped.open) return drop_done(delta);
     if(!s.node_edit && !s.number && !sheet.field && !s.docks.split && !s.searching && !s.settings && !s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
         const bool *keys=SDL_GetKeyboardState(NULL);
         if(!keys[SDL_SCANCODE_LCTRL] && !keys[SDL_SCANCODE_RCTRL] && !keys[SDL_SCANCODE_LGUI] && !keys[SDL_SCANCODE_RGUI]) {

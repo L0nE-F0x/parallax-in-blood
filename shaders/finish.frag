@@ -16,9 +16,11 @@ uniform float storm,stormTime,stormPulse;
 uniform int village;
 uniform vec3 squall; // Strength, game seconds and camera yaw.
 uniform float exposure,transition,direction,islandWeight;
+uniform sampler2D nearLight,blaze; // from near.frag
+uniform int cinema;
 in vec2 uv;
 out vec4 color;
-#include look.glsl
+#include look.glsl airy
 vec3 film(vec3 c) {
     return clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);
 }
@@ -220,6 +222,7 @@ void main() {
         vec3 spatial=edgeFilter(at,c);
         c=hasHistory==1?max(vec3(0.),spatial+textureLod(accumulation,at,0.).rgb-c):spatial;
     }
+    if(CINEMA && cinema!=0) c=aired(c,at);
     bool graded=cinematic!=0 && coast && quality>0 && game==0;
     if(graded) {
         float tilt=textureLod(image,at,0.).a;

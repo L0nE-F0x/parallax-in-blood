@@ -1,0 +1,82 @@
+namespace play
+
+// What the optional systems remember. All of it lies in State, so a tick that
+// is taken back, a copy for a comparison and a save need nothing extra. Only
+// the parts that a game uses are in its dump, digest and save: a game without
+// systems keeps the bytes it always had.
+//
+// Every field is a plain number, as in State. `visit_parts` is the only
+// description of their order.
+@repr(C)
+pub struct Parts {
+    pub used:u32 = 0                 // bit k: system k is part of this game
+    pub spare:u32 = 0
+    pub roam:Roam = Roam {}
+    pub loose:Loose = Loose {}
+    pub ties:Ties = Ties {}
+    pub crowd:Crowd = Crowd {}
+    pub water:Water = Water {}
+    pub beds:Beds = Beds {}
+    pub routine:Routine = Routine {}
+}
+
+/// Bytes of a State without any system, and where `parts` begins.
+pub const PLAIN_STATE:u64 = 41512
+
+priv fn uses(s:State,kind:i32) -> bool { is(s.parts.used,1u32<<kind.to_u32()) }
+
+priv fn visit_parts(mut t:Tape,mut s:State) {
+    t.word(mut s.parts.used)
+    if uses(s,STREAMING) { visit_roam(mut t,mut s.parts.roam) }
+    if uses(s,BODIES) { visit_loose(mut t,mut s.parts.loose) }
+    if uses(s,JOINTS) { visit_ties(mut t,mut s.parts.ties) }
+    if uses(s,CROWD) { visit_crowd(mut t,mut s.parts.crowd) }
+    if uses(s,WATER) { visit_water(mut t,mut s.parts.water) }
+    if uses(s,BEDS) { visit_beds(mut t,mut s.parts.beds) }
+    if uses(s,ROUTINE) { visit_routine(mut t,mut s.parts.routine) }
+}
+
+/// Bytes that `visit_parts` takes for these systems.
+priv fn parts_size(used:u32) -> u64 {
+    if used==0 { return 0 }
+    let n=4u64
+    if is(used,1u32<<STREAMING.to_u32()) { n+=std.mem.size_of<Roam>() }
+    if is(used,1u32<<BODIES.to_u32()) { n+=std.mem.size_of<Loose>() }
+    if is(used,1u32<<JOINTS.to_u32()) { n+=std.mem.size_of<Ties>() }
+    if is(used,1u32<<CROWD.to_u32()) { n+=std.mem.size_of<Crowd>() }
+    if is(used,1u32<<WATER.to_u32()) { n+=std.mem.size_of<Water>() }
+    if is(used,1u32<<BEDS.to_u32()) { n+=std.mem.size_of<Beds>() }
+    if is(used,1u32<<ROUTINE.to_u32()) { n+=std.mem.size_of<Routine>() }
+    n
+}
+
+/// Bytes of a dump of a game with this payload.
+pub fn state_size(payload:[u8]) -> u64 {
+    let s=State {}
+    if !start(mut s,payload,1) { return PLAIN_STATE }
+    PLAIN_STATE+parts_size(s.parts.used)
+}
+
+/// Bytes of a dump of this state.
+pub fn dump_size(s:State) -> u64 { PLAIN_STATE+parts_size(s.parts.used) }
+
+/// Tick 0 of every system in the scene. The object table is complete.
+priv fn start_parts(mut s:State,doc:Doc,hash:[u8;32]) {
+    for t in doc.systems { if t.kind!=FIGURE && t.kind!=ATMOSPHERE && t.kind!=SOILS && t.kind!=ROOM && t.kind!=SWAYS && t.kind!=EFFECTS { s.parts.used|=1u32<<t.kind.to_u32() } } // these are only drawn or heard
+    // First of all, because things and water lie in them.
+    if doc.table(BEDS) is .Some(i) { start_beds(mut s,doc.systems[i].rows) }
+    if doc.table(STREAMING) is .Some(i) { start_roam(mut s,doc.systems[i].rows[0],hash) }
+    if doc.table(BODIES) is .Some(i) { start_loose(mut s,doc.systems[i]) }
+    if doc.table(JOINTS) is .Some(i) { start_ties(mut s,doc.systems[i]) }
+    if doc.table(ROUTINE) is .Some(i) { start_routine(mut s,doc.systems[i].rows) }
+    if doc.table(CROWD) is .Some(i) { start_crowd(mut s,doc,doc.systems[i].rows) }
+    if doc.table(WATER) is .Some(i) { start_water(mut s,doc.systems[i].rows) }
+}
+
+/// Is what a save says about the systems possible in this game? `o` is its tick 0.
+priv fn sound_parts(s:State,o:State) -> bool {
+    s.parts.used==o.parts.used && (!uses(s,STREAMING) || sound_roam(s,o)) &&
+        (!uses(s,BODIES) || sound_loose(s,o)) && (!uses(s,JOINTS) || sound_ties(s,o)) &&
+        (!uses(s,CROWD) || sound_crowd(s,o)) && (!uses(s,WATER) || sound_water(s,o)) && (!uses(s,BEDS) || sound_beds(s,o)) &&
+        (!uses(s,ROUTINE) || sound_routine(s,o))
+}

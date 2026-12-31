@@ -1,0 +1,114 @@
+namespace squares
+
+// The same as regions/veil.blood for the things of a scene: scenery between
+// the camera and the player goes away as one, and comes back. Walls, doors and
+// whatever else can stop somebody keep the round window of look.glsl. Hosts call
+// this once for each picture. It reads the State and never changes it.
+pub const SHADES:u64 = 32
+
+@repr(C)
+pub struct Shade {
+    pub id:[u32;32] = [0u32;32]
+    pub part:[f32;32] = [0.0f32;32]     // how far it is gone, 0 to 1
+    pub count:u32 = 0
+    pub tick:u32 = 0                    // of the last look
+}
+
+/// `matter` has the grid of each of the 24 models and `half` its extents along
+/// x and z, for a height of 1. `feet` is where the player stands and a `tall`
+/// of 0 shows everything.
+pub fn shade(mut v:Shade,s:play.State,matter:[u32],half:[f64],c:regions.Camera,feet:[f64;3],tall:f64) {
+    let ticks=if s.tick>=v.tick { s.tick-v.tick } else { 1200u32 }
+    v.tick=s.tick
+    let wanted=[false;32]
+    if tall>0.0 && matter.len()>=24*regions.MATTER && half.len()>=48 {
+        let look=regions.look_through(c,feet,tall)
+        for i in 0u64..s.count.to_u64() {
+            let o=s.objects[i]
+            if s.role[i]!=play.SCENERY || (o.flags&play.HIDDEN)!=0 || o.scale<=0.0 || o.kind==0 || o.kind>24 || s.size[i]<=0.0 { continue }
+            let slot=o.kind.to_u64()-1
+            let h=s.tall[i]*(o.scale/s.size[i])
+            let wide=std.num.max(half[slot*2],half[slot*2+1])
+            // Something solid as wide as its picture is a wall for this purpose.
+            let solid=(s.flags[i]&play.SOLID)!=0 && !play.slender(s,i)
+            if solid && std.num.max(s.half_x[i],s.half_z[i])>0.7*wide*h && !inside_block(s,i,c) { continue }
+            let at:Option<u64> = for k in 0u64..v.count.to_u64() { if v.id[k]==o.id { break .Some(k) } } else { .None }
+            let inside=solid && inside_block(s,i,c)
+            if !inside && !regions.hides(look,matter[slot*regions.MATTER..(slot+1)*regions.MATTER],half[slot*2],half[slot*2+1],
+                                         [o.x,o.y,o.z],h,[0.0f32,(o.yaw*0.5).sin().to_f32(),0.0f32,(o.yaw*0.5).cos().to_f32()],at.is_some()) { continue }
+            if at is .Some(k) { wanted[k]=true; continue }
+            let k=v.count.to_u64()
+            if k==SHADES { continue }
+            v.id[k]=o.id
+            v.part[k]=0.0f32
+            wanted[k]=true
+            v.count+=1
+        }
+    }
+    let kept=0u64
+    for k in 0u64..v.count.to_u64() {
+        let now=regions.ease_veil(v.part[k],wanted[k],ticks)
+        if now==0.0f32 && !wanted[k] { continue }
+        v.id[kept]=v.id[k]
+        v.part[kept]=now
+        kept+=1
+    }
+    v.count=kept.to_u32()
+}
+
+priv fn inside_block(s:play.State,i:u64,c:regions.Camera) -> bool {
+    let y=c.eye[1]-c.ground
+    if y<s.objects[i].y-0.1 || y>s.objects[i].y+s.tall[i]+0.1 { return false }
+    let b=regions.Solid { x:s.objects[i].x,z:s.objects[i].z,half_x:s.half_x[i],half_z:s.half_z[i],sin:s.sin_yaw[i],cos:s.cos_yaw[i],
+                          round:if (s.live[i]&play.ROUND)!=0 { 1u32 } else { 0u32 } }
+    let (x,z)=regions.push_out(b,c.eye[0],c.eye[2],0.15)
+    x!=c.eye[0] || z!=c.eye[2]
+}
+
+/// How far a thing is gone in 31 steps: 0 is all there, 31 is out of the picture.
+pub fn shade_of(v:Shade,id:u32) -> i32 {
+    for k in 0u64..v.count.to_u64() {
+        if v.id[k]==id { return ((1.0f32-regions.left(v.part[k]))*31.0f32+0.5f32).to_i32() }
+    }
+    0
+}
+
+/// What a page keeps for all this, because its models are read by the page.
+@repr(C)
+pub struct Backdrop {
+    pub matter:[u32;3072] = [0u32;3072]
+    pub half:[f64;48] = [0.0;48]
+    pub shade:Shade = Shade {}
+}
+
+/// Add triangles of the model in a slot. `wide` and `deep` are its half extents for a height of 1.
+pub fn backdrop_add(mut b:Backdrop,slot:u32,wide:f64,deep:f64,vertices:[f32],indices:[u32]) -> bool {
+    if slot>=24 || !(wide>0.0 && wide<=1000.0 && deep>0.0 && deep<=1000.0) { return false }
+    b.half[slot.to_u64()*2]=wide
+    b.half[slot.to_u64()*2+1]=deep
+    let grid=[0u32;128]
+    let first=slot.to_u64()*regions.MATTER
+    for i in 0u64..regions.MATTER { grid[i]=b.matter[first+i] }
+    let m=regions.Model { half_x:(wide*10000.0).to_i32(),half_z:(deep*10000.0).to_i32() }
+    if !regions.matter_add(m,vertices,indices,mut grid) { return false }
+    for i in 0u64..regions.MATTER { b.matter[first+i]=grid[i] }
+    true
+}
+
+/// One look of a page: eye, right, up, back, the two tangents of half the view,
+/// the feet of the player and their height. out gets the ID and the step of
+/// everything that is not all there. Returns their number.
+pub fn backdrop_look(mut b:Backdrop,s:play.State,a:[f64],mut out:[u32]) -> u32 {
+    if a.len()!=18 || out.len()<SHADES*2 { return 0 }
+    for n in a { if !n.is_finite() { return 0 } }
+    let c=regions.Camera { tan_x:a[12],tan_y:a[13] }
+    for i in 0u64..3 { c.eye[i]=a[i]; c.right[i]=a[3+i]; c.up[i]=a[6+i]; c.forward[i]= -a[9+i] }
+    shade(mut b.shade,s,b.matter,b.half,c,[a[14],a[15],a[16]],a[17])
+    let n=0u64
+    for k in 0u64..b.shade.count.to_u64() {
+        out[n*2]=b.shade.id[k]
+        out[n*2+1]=shade_of(b.shade,b.shade.id[k]).to_u32()
+        n+=1
+    }
+    n.to_u32()
+}

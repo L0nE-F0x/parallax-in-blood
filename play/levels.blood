@@ -57,6 +57,18 @@ pub struct Place {
     pub ticks:u32 = 0
     pub score:u32 = 0
     pub carried:[u8;128] = [0;128]
+    /// About the large worlds of the levels before, see kept_after.
+    pub kept:Vec<u8> = []
+    /// The project's packed Game when the previous level ended. Retry
+    /// begins here. Continue instead uses the Game saved with the State.
+    pub prior:Vec<u8> = []
+}
+
+/// Everything that `enter` takes over from the levels before.
+pub fn Place.luggage(at:Place) -> Vec<u8> {
+    let out=at.carried.to_vec()
+    out.push_bytes(at.kept)
+    out
 }
 
 priv fn sum(a:u32,b:u32) -> u32 { std.num.min(a.to_u64()+b.to_u64(),MOST.to_u64()).to_u32() }
@@ -67,7 +79,7 @@ pub fn run_ticks(at:Place,s:State) -> u32 { sum(at.ticks,s.tick) }
 
 /// After a won level: the place at the start of the next one.
 pub fn onward(at:Place,s:State) -> Place {
-    Place { level:at.level+1,ticks:run_ticks(at,s),score:run_score(at,s),carried:carry(s) }
+    Place { level:at.level+1,ticks:run_ticks(at,s),score:run_score(at,s),carried:carry(s),kept:kept_after(s,at.kept) }
 }
 
 /// Tick 0 of the level at this place. s is unchanged on failure.
@@ -75,20 +87,73 @@ pub fn enter_level(mut s:State,file:[u8],at:Place,seed:u32) -> bool {
     let spans=level_spans(file)
     if at.level==0 || at.level.to_u64()>spans.len() { return false }
     let (from,to)=spans[(at.level-1).to_u64()]
-    enter(mut s,file[from..to],seed,at.carried)
+    enter(mut s,file[from..to],seed,at.luggage())
 }
 
 priv const RUN_MAGIC:[u8;8] = b"PXSAVE03"
+priv const KEPT_MAGIC:[u8;8] = b"PXSAVE04"   // the same with `kept` before the State
+priv const GAME_MAGIC:[u8;8] = b"PXSAVE05"   // prior Game, kept worlds, State, current Game
 priv const RUN_HEAD:u64 = 184
+
+// Same layout as the tail of a single-level code save. The prior copy
+// leaves off its padding. These checks know the envelope, never the type.
+pub const GAME_HEAD:u64 = 16
+pub const GAME_ROOM:u64 = 65536
+pub const GAME_DUMP:u64 = GAME_HEAD+GAME_ROOM
+
+pub fn game_bytes(own:[u8],level:u32,shape:u32,version:u32,padded:bool) -> Vec<u8> {
+    if own.len()>GAME_ROOM { return [] }
+    let b=std.bytes.Bytes.with_capacity(if padded { GAME_DUMP } else { GAME_HEAD+own.len() })
+    for n in [own.len().to_u32(),level,shape,version] { b.push_u32_le(n) }
+    b.push_bytes(own)
+    if padded { for _ in own.len()..GAME_ROOM { b.push_byte(0) } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The size of one compact Game at the start of data. Zero on error.
+pub fn game_length(data:[u8],level:u32) -> u64 {
+    if data.len()<GAME_HEAD || level==0 || level.to_u64()>MAX_LEVELS || std.bytes.load_u32_le(data,4)!=level { return 0 }
+    let used=std.bytes.load_u32_le(data,0).to_u64()
+    if used>GAME_ROOM || GAME_HEAD+used>data.len() { 0 } else { GAME_HEAD+used }
+}
+
+/// Consume only the gift after the 128 standard carry bytes. The public
+/// rules and their world reader continue to receive only their own data.
+pub fn Place.unpack_extra(mut at:Place,extra:[u8],custom:bool) -> bool {
+    if at.level==0 || at.level.to_u64()>MAX_LEVELS { return false }
+    let from=0u64
+    if custom && at.level>1 {
+        from=game_length(extra,at.level-1)
+        if from==0 { return false }
+    }
+    let n=extra.len()-from
+    if n%KEPT!=0 || n>(at.level-1).to_u64()*KEPT { return false }
+    at.prior=extra[0..from].to_vec()
+    at.kept=extra[from..extra.len()].to_vec()
+    true
+}
 
 /// The save of a game with levels. A game with one level keeps write_save.
 pub fn write_run(s:State,at:Place,file:[u8]) -> Vec<u8> {
-    let rest=std.bytes.Bytes.with_capacity(RUN_HEAD+std.mem.size_of<State>())
-    for n in [at.level,at.ticks,at.score,0u32] { rest.push_u32_le(n) }
+    write_run_with(s,at,file,[])
+}
+
+/// For custom code `now` is the padded tail of gamerun.dump. No Game
+/// bytes are written in games without code, including existing projects.
+pub fn write_run_with(s:State,at:Place,file:[u8],now:[u8]) -> Vec<u8> {
+    let custom=!now.is_empty()
+    if custom && (now.len()!=GAME_DUMP || (at.level>1)==at.prior.is_empty()) { return [] }
+    if !custom && !at.prior.is_empty() { return [] }
+    let extra=at.prior.len()+at.kept.len()
+    let rest=std.bytes.Bytes.with_capacity(RUN_HEAD+extra+dump_size(s)+now.len())
+    for n in [at.level,at.ticks,at.score,extra.to_u32()] { rest.push_u32_le(n) }
     rest.push_bytes(at.carried)
+    rest.push_bytes(at.prior)
+    rest.push_bytes(at.kept)
     rest.push_bytes(dump(s))
+    rest.push_bytes(now)
     let b=std.bytes.Bytes.with_capacity(40+rest.len())
-    b.push_bytes(RUN_MAGIC)
+    b.push_bytes(if custom { GAME_MAGIC } else if at.kept.is_empty() { RUN_MAGIC } else { KEPT_MAGIC })
     b.push_bytes(save_hash(rest,file))
     b.push_bytes(rest)
     std.bytes.Bytes.into_vec(move b)
@@ -98,7 +163,7 @@ pub fn write_run(s:State,at:Place,file:[u8]) -> Vec<u8> {
 pub fn read_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> bool {
     let next=State {}
     let place=Place {}
-    if !open_run(mut next,mut place,save,file).is_empty() { return false }
+    if !open_run(mut next,mut place,save,file,false).is_empty() { return false }
     s=move next
     at=place
     true
@@ -108,28 +173,53 @@ pub fn read_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> bool {
 pub fn run_error(save:[u8],file:[u8]) -> str {
     let next=State {}
     let place=Place {}
-    open_run(mut next,mut place,save,file)
+    open_run(mut next,mut place,save,file,false)
 }
 
-priv fn open_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> str {
+/// On success the final GAME_DUMP bytes of the save hold the current
+/// Game. The project runtime must also validate both packed values.
+pub fn read_code_run(mut s:State,mut at:Place,save:[u8],file:[u8]) -> str {
+    let next=State {}
+    let place=Place {}
+    let why=open_run(mut next,mut place,save,file,true)
+    if !why.is_empty() { return why }
+    s=move next
+    at=move place
+    ""
+}
+
+priv fn open_run(mut s:State,mut at:Place,save:[u8],file:[u8],custom:bool) -> str {
     let wrong="The save is damaged or belongs to another game."
     let spans=level_spans(file)
-    if spans.len()<2 || save.len()!=RUN_HEAD+std.mem.size_of<State>() || save[0..8]!=RUN_MAGIC { return wrong }
+    let tail=if custom { GAME_DUMP } else { 0u64 }
+    if spans.len()<2 || save.len()<RUN_HEAD+PLAIN_STATE+tail { return wrong }
+    if custom { if save[0..8]!=GAME_MAGIC { return wrong } }
+    else if save[0..8]!=RUN_MAGIC && save[0..8]!=KEPT_MAGIC { return wrong }
     if save[8..40]!=save_hash(save[40..save.len()],file) { return wrong }
     let other="The save was written by another version of the player, and this one cannot use it."
     at.level=std.bytes.load_u32_le(save,40)
     at.ticks=std.bytes.load_u32_le(save,44)
     at.score=std.bytes.load_u32_le(save,48)
-    if at.level==0 || at.level.to_u64()>spans.len() || at.ticks>MOST || at.score>MOST || std.bytes.load_u32_le(save,52)!=0 { return other }
+    if at.level==0 || at.level.to_u64()>spans.len() || at.ticks>MOST || at.score>MOST { return other }
+    let extra=std.bytes.load_u32_le(save,52).to_u64()
+    let end=save.len()-tail
+    if end<RUN_HEAD+PLAIN_STATE+extra || (!custom && (extra>0)!=(save[0..8]==KEPT_MAGIC)) { return other }
+    if !at.unpack_extra(save[RUN_HEAD..RUN_HEAD+extra],custom) { return other }
+    if custom {
+        let now=save[end..save.len()]
+        let used=game_length(now,at.level)
+        if used==0 || (!at.prior.is_empty() && at.prior[8..16]!=now[8..16]) { return other }
+        for i in used..GAME_DUMP { if now[i]!=0 { return other } }
+    }
     let first=true
     for i in 0u64..CARRY {
         at.carried[i]=save[56+i]
         if at.carried[i]!=0 { first=false }
     }
     // Only level 1 begins with nothing, and before it there is nothing to add up.
-    if first!=(at.level==1) || (first && (at.ticks!=0 || at.score!=0)) { return other }
+    if first!=(at.level==1) || (first && (at.ticks!=0 || at.score!=0 || extra!=0)) { return other }
     let (from,to)=spans[(at.level-1).to_u64()]
-    if resume(mut s,save[RUN_HEAD..save.len()],file[from..to],at.carried) { "" } else { other }
+    if resume(mut s,save[RUN_HEAD+extra..end],file[from..to],at.luggage()) { "" } else { other }
 }
 
 /// Problems in the order of the levels, never in one of them. `id` is the number of the level.

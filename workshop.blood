@@ -43,6 +43,18 @@ pub struct EditState {
     exposure: i32
     sun: i32
     cover: i32
+    // Models that this step gave another file, each with the file before it.
+    swaps: Vec<ModelSwap> = []
+    far: Vec<FarEdit> = []
+}
+
+pub struct ModelSwap {
+    slot: i32
+    path: str
+    // parallax.json before and after. Going back writes the same bytes again,
+    // unless something else has changed the file since.
+    before: str = ""
+    after: str = ""
 }
 
 pub struct Editor {
@@ -52,6 +64,11 @@ pub struct Editor {
     scene: Layout = Layout {}
     undo: Vec<EditState> = []
     redo: Vec<EditState> = []
+    far: Vec<FarEdit> = []      // changes in the large world, see studio_far.blood
+    far_pick: i32 = 0           // the ID of the thing that is selected there
+    far_more: Vec<i32> = []     // and of all others
+    far_open: u64 = 0           // changes that no file has yet
+    far_next: i32 = 0
     project: bool = false
     slots: i32 = 2
     status: i32 = 0
@@ -63,7 +80,11 @@ pub struct Editor {
     radii: [f64;24] = [0.393,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,
                        0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48,0.48]
     half_x: [f64;24] = [0.0;24]
+    leafy: [bool;24] = [false;24] // models that the wind bends, see regions/sway.blood
+    matter: Vec<u32> = []       // where each model has something, see regions/veil.blood
+    shapes: Vec<Shape> = []     // what the mouse hits, see shapes.blood
     half_z: [f64;24] = [0.0;24]
+    figures: Vec<Option<figures.Model>> = []
     revision: i32 = 0
 }
 
@@ -195,7 +216,7 @@ priv fn base(p: Placement, h: Vec<f32>) -> f64 {
 // Coastal props sink slightly into uneven terrain. Grid pieces share a
 // precise base plane across drawing, selection, shadow fitting and contact.
 priv fn placement_floor(j:Journey,p:Placement) -> f64 {
-    if j.islands.stream.active==surface.GRID { return surface.GRID_Y }
+    if j.islands.stream.active==surface.GRID { return surface.height(j.heights,p.x.to_f64(),p.z.to_f64()) }
     base(p,j.heights)
 }
 
@@ -402,17 +423,18 @@ priv fn frame_grid(mut j:Journey,shot:i32) {
                 let p=j.editor.scene.items[i]
                 if !part[i] || p.x.to_f64()<lo_x || p.x.to_f64()>hi_x || p.z.to_f64()<lo_z || p.z.to_f64()>hi_z { continue }
                 let (size,lift)=shown_size(j.editor.scene,p)
-                low=std.num.min(low,lift)
-                top=std.num.max(top,lift+size)
+                low=std.num.min(low,placement_floor(j,p)-surface.GRID_Y+lift)
+                top=std.num.max(top,placement_floor(j,p)-surface.GRID_Y+lift+size)
                 let half=placement_radius(j.editor,p)
-                let y=surface.GRID_Y+lift
+                let y=placement_floor(j,p)+lift
                 boxes.push([std.num.max(lo_x,p.x.to_f64()-half),y,std.num.max(lo_z,p.z.to_f64()-half),
                             std.num.min(hi_x,p.x.to_f64()+half),y+size,std.num.min(hi_z,p.z.to_f64()+half)])
             }
             if low>top { low=0.0 }
             // From above and from afar the whole level stays the subject.
             if shot<2 && !boxes.is_empty() {
-                j.pilot=level_camera([lo_x,surface.GRID_Y+low,lo_z],[hi_x,surface.GRID_Y+top,hi_z],boxes,false)
+                let level=level_camera([lo_x,surface.GRID_Y+low,lo_z],[hi_x,surface.GRID_Y+top,hi_z],boxes,false)
+                j.pilot=clear_view(level,j.tall,[hero.x.to_f64(),placement_floor(j,hero)+1.0,hero.z.to_f64()])
                 j.transit=surface.idle()
                 attach_props(mut j)
                 return
@@ -426,6 +448,8 @@ priv fn frame_grid(mut j:Journey,shot:i32) {
         target+=p.height.to_f64()*0.5
         r=std.num.max(4.5,std.num.max(2.5*p.height.to_f64(),2.7*placement_radius(j.editor,p)))
     }
+    let hill=surface.height(j.heights,x,z)-surface.GRID_Y
+    if hill.abs()>0.001 && x.abs()<2048.0 && z.abs()<2048.0 { target+=hill }
     if shot==2 { r*=2.4f64 }
     j.pilot=if shot==3 {
         let eye=surface.start([])
@@ -458,7 +482,7 @@ pub fn focus_prop(mut j: Journey) {
 }
 
 priv fn edit_state(j: Journey) -> EditState {
-    EditState { scene:j.editor.scene.clone(), exposure:j.settings.exposure, sun:j.settings.sun, cover:j.settings.cover }
+    EditState { scene:j.editor.scene.clone(), exposure:j.settings.exposure, sun:j.settings.sun, cover:j.settings.cover, far:j.editor.far.clone() }
 }
 
 priv fn push_edit(mut history:Vec<EditState>,move state:EditState) {
@@ -481,6 +505,7 @@ priv fn restore_edit(mut j: Journey, move state: EditState) {
         j.settings.exposure=state.exposure
         j.settings.sun=state.sun
         j.settings.cover=state.cover
+        j.editor.far=state.far.clone()
     }
     apply_edit(mut j,move state.scene)
 }
@@ -503,7 +528,7 @@ priv fn set_placement(mut j: Journey, p: Placement, duplicate: bool) -> bool {
     let scene=j.editor.scene.clone()
     if p.slot<0 || p.slot>=j.editor.slots || p.slot>=MAX_SLOTS ||
        p.x< -1850 || p.x>1850 || p.z< -1850 || p.z>1850 ||
-       surface.height(j.heights,p.x.to_f64(),p.z.to_f64())<0.5 {
+       !dry(j,p.x,p.z) {
         j.editor.status=4
         return false
     }
@@ -655,6 +680,13 @@ priv fn read_layout(mut j: Journey, path: str) -> bool needs { std.sys.Fs } {
     install_layout(mut j,text,false)
 }
 
+/// Can something stand there? Around an island is the sea. A level on the grid
+/// has land everywhere, also in a brook bed or a valley below its ground.
+priv fn dry(j:Journey,x:i32,z:i32) -> bool {
+    let y=surface.height(j.heights,x.to_f64(),z.to_f64())
+    y>=0.5 || (j.islands.stream.active==surface.GRID && y> -99.0)
+}
+
 priv fn validated_layout(j: Journey,text: str,project:bool,slots:i32) -> Option<(Layout,Settings)> {
     if slots<2 || slots>MAX_SLOTS { return .None }
     let scene=Layout {}
@@ -664,7 +696,7 @@ priv fn validated_layout(j: Journey,text: str,project:bool,slots:i32) -> Option<
     if !valid { return .None }
     for i in 0u64..scene.count {
         let p=scene.items[i]
-        if p.slot>=slots || surface.height(j.heights,p.x.to_f64(),p.z.to_f64())<0.5 { return .None }
+        if p.slot>=slots || !dry(j,p.x,p.z) { return .None }
     }
     .Some((move scene,settings))
 }
@@ -719,15 +751,32 @@ priv fn load_slot(mut j: Journey, slot: u64, path: str) -> bool needs { std.sys.
 priv fn upload_slot(mut editor:Editor,slot:u64,m:assets.Model) -> bool needs { Desktop } {
     if slot>=MAX_SLOTS.to_u64() || Desktop.prop(slot.to_i32(),m.radius,m.vertices.view_of(),m.indices.view_of(),m.albedo.view_of(),m.normal.view_of(),m.orm.view_of(),m.emissive.view_of(),m.factors.view_of())!=0 { return false }
     if !upload_skin(slot.to_i32(),m.skin) { return false }
+    let bits=Desktop.prop_holes(slot.to_i32()).to_u32()
+    let parts:Vec<u32> = [p.count.to_u32() for p in m.skin.parts]
+    if parts.is_empty() { parts.push(m.indices.len().to_u32()) }
+    let holes=[i<32 && (bits>>i.to_u32())&1==1 for i in 0u64..parts.len()]
+    editor.leafy[slot]=m.skin.joints==0 && regions.sways(m.vertices.view_of(),m.indices.view_of(),parts.view_of(),holes.view_of())
     set_preview(mut editor,slot,m.pose)
     editor.radii[slot]=m.radius.to_f64()
+    keep_figure(mut editor,slot,m.skin)
     editor.half_x[slot]=0.0
     editor.half_z[slot]=0.0
     for i in 0u64..m.vertices.len()/8 {
         editor.half_x[slot]=std.num.max(editor.half_x[slot],m.vertices[i*8].to_f64().abs())
         editor.half_z[slot]=std.num.max(editor.half_z[slot],m.vertices[i*8+2].to_f64().abs())
     }
+    if editor.matter.is_empty() { editor.matter=Vec.filled(24*regions.MATTER,0u32) }
+    let box=regions.Model { half_x:(editor.half_x[slot]*10000.0).to_i32(),half_z:(editor.half_z[slot]*10000.0).to_i32() }
+    let grid=[0u32;128]
+    let _=regions.matter_of(box,[],m.vertices.view_of(),m.indices.view_of(),mut grid)
+    for i in 0u64..regions.MATTER { editor.matter[slot*regions.MATTER+i]=grid[i] }
+    keep_shape(mut editor,slot,model_shape(m))
     true
+}
+
+priv fn keep_shape(mut e:Editor,slot:u64,s:Shape) {
+    while e.shapes.len()<=slot { e.shapes.push(Shape {}) }
+    e.shapes[slot]=s.clone()
 }
 
 priv fn set_preview(mut e: Editor, slot: u64, skin: assets.Pose) {
@@ -807,7 +856,7 @@ priv fn shadow_projection(mut out: Vec<f32>, scene: Layout, j: Journey, sun: i32
     let l=[0.247f64,0.025+0.30*u0+1.40*u0*u0*u0,-1.0]
     // A game is edited in its own light, so its shadows fall as they will in the game.
     if j.editor.project && j.islands.stream.active==surface.GRID && game_used(scene.game) {
-        let rows=play.looks(scene.game.settings,j.settings.exposure,sun,j.settings.cover)
+        let rows=play.aired(play.looks(scene.game.settings,j.settings.exposure,sun,j.settings.cover),play.air_of(scene.game.systems))
         l=[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()]
     }
     let r=(l[0]*l[0]+l[2]*l[2]).sqrt()

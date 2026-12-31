@@ -1,0 +1,278 @@
+namespace play
+
+// Slot 0 is a unit cube, slot 1 half as wide.
+priv fn body_row(id:i32,kg:i32,shape:i32) -> Vec<i32> { [id,kg,60,0,shape] }
+
+/// A gate or lid: hinge between a and b at (x, y) on a.
+priv fn hinge_row(a:i32,b:i32,x:i32,y:i32,axis:i32,low:i32,high:i32) -> Vec<i32> {
+    [a,b,0,x,y,0,axis,low,high,0,0,0,0,0,0,0,0,0,0,0]
+}
+
+priv fn rope_row(a:i32,b:i32,y:i32,length:i32,to:[i32;3]) -> Vec<i32> {
+    [a,b,2,0,y,0,1,0,0,0,0,length,0,0,to[0],to[1],to[2],0,0,0]
+}
+
+/// Player at the origin and a yard full of loose things: a tower of three
+/// crates, a ball, a gate on a hinge and a load on a rope.
+priv fn loose_yard() -> Doc {
+    let d=world_of(0)
+    d.settings[21]=0
+    d.settings[22]=0
+    let list:Vec<Vec<i32>> = []
+    for k in 0i32..3 {
+        let c=add(mut d,CRATE,4,0,0,1)
+        put(mut d,c,13,k*10)
+        list.push(body_row(c,30,0))
+    }
+    let ball=add(mut d,SCENERY,0,4,0,1)
+    list.push(body_row(ball,10,1))
+    let gate=add(mut d,SCENERY,-6,0,1,2)
+    list.push(body_row(gate,40,0))
+    let load=add(mut d,SCENERY,0,-8,0,1)
+    put(mut d,load,13,20)
+    list.push(body_row(load,60,0))
+    d.systems=[Table { kind:BODIES,rows:move list },
+        Table { kind:JOINTS,rows:[hinge_row(gate,0,-50,0,1,-90,90),rope_row(load,0,100,300,[200,600,-800])] }]
+    d
+}
+
+test "bodies and joints: both systems check, and what does not fit says so" {
+    let d=loose_yard()
+    assert faults(d).is_empty()
+    let e=loose_yard()
+    put(mut e,2,2,PATROL)
+    assert faults(e)[0].code=="body_motion"
+    let f=loose_yard()
+    put(mut f,5,1,PICKUP)
+    assert faults(f)[0].code=="body_role"
+    let g=loose_yard()
+    g.systems[1].rows[0][0]=1
+    assert faults(g)[0].code=="joint_end"
+    let h=loose_yard()
+    h.systems[1].rows[0][7]=95
+    assert faults(h)[0].code=="joint_angles"
+    let k=loose_yard()
+    k.systems=[Table { kind:JOINTS,rows:k.systems[1].rows.clone() }]
+    assert faults(k)[0].code=="joint_bodies"
+    let m=loose_yard()
+    m.systems[1].rows[1][19]=4
+    assert faults(m)[0].code=="joint_links"
+}
+
+test "a stack of bodies rests, sleeps, falls when the player dashes into it and rests again" {
+    let d=loose_yard()
+    d.settings[3]=180
+    let s=begin(d)
+    hold(mut s,600,0,0,0)
+    for k in 1u64..4 {
+        assert near_to(s.objects[k].x,4.0,0.01) && near_to(s.objects[k].y,(k-1).to_f64(),0.02)
+        assert s.parts.loose.body[k].quiet==engine.RIGID_QUIET
+    }
+    // Asleep they do not move by a single bit.
+    let still=s.objects[3]
+    hold(mut s,120,0,0,0)
+    assert s.objects[3].x==still.x && s.objects[3].y==still.y && s.objects[3].yaw==still.yaw
+    hold(mut s,160,100,0,DASH)
+    hold(mut s,60,0,0,0)
+    hold(mut s,160,100,0,DASH)
+    assert s.objects[1].x>4.3
+    hold(mut s,900,-100,0,0)
+    assert s.parts.loose.body[1].quiet==engine.RIGID_QUIET
+}
+
+test "the player pushes what is light, not what is heavy, and stands on both" {
+    for (kg,moves) in [(20i32,true),(900i32,false)] {
+        let d=world_of(0)
+        let box=add(mut d,SCENERY,2,0,0,1)
+        d.systems=[Table { kind:BODIES,rows:[body_row(box,kg,0)] }]
+        let s=begin(d)
+        hold(mut s,180,100,0,0)
+        let far=s.objects[1].x-2.0
+        if moves { assert far>1.0 } else { assert far<0.05 }
+        // Never inside.
+        assert s.objects[0].x+s.reach[0]<=s.objects[1].x-0.5+0.02
+        // Land on top of it, once it has stopped.
+        hold(mut s,60,-100,0,0)
+        s.objects[0].x=s.objects[1].x
+        s.objects[0].z=s.objects[1].z
+        s.objects[0].y=1.6
+        s.grounded=0
+        s.vel_x=0.0
+        hold(mut s,120,0,0,0)
+        assert s.grounded==1 && s.support==2 && near_to(s.objects[0].y,1.0,0.02)
+    }
+}
+
+test "a leaning plank is a ramp: feet follow its surface and its thick end stops" {
+    // A plank of 4 m lies with one end on a block.
+    let b=LooseBody { center:[0.0,0.6,0.0],kg:10,half:[2000000,50000,500000],bits:1 }
+    let (sin,cos)=sin_cos(0.02)
+    b.rotation=[0.0,0.0,sin,cos]     // 14.4 degrees up along +X
+    let low=top_above(b,-1.5,0.0) ?? -9.0
+    let high=top_above(b,1.5,0.0) ?? -9.0
+    assert near_to(high-low,3.0*0.256756,0.001) && top_above(b,0.0,0.6).is_none()
+    // Between 0.35 m and 2 m above the low end only the upper part is in the way.
+    let (nx,nz,depth)=loose_out(b,-1.9,0.0,0.4,0.45,2.0)
+    assert depth==0.0 && nx==0.0 && nz==0.0
+    let (mx,_,more)=loose_out(b,-0.4,0.0,0.4,0.45,2.0)
+    assert more>0.0 && mx< -0.99
+    // Upright it is what way_out says about the block.
+    b.rotation=upright(0.6)
+    for p in [(2.1f64,0.4f64),(0.0,0.7),(-1.0,-0.6),(1.9,-1.2),(0.3,0.1)] {
+        let block=hull_of(b)
+        let (ax,az,ad)=way_out(block,p.0,p.1,0.4)
+        let (bx,bz,bd)=loose_out(b,p.0,p.1,0.4,-1.0,2.0)
+        assert near_to(ax,bx,0.000001) && near_to(az,bz,0.000001) && near_to(ad,bd,0.000001)
+    }
+}
+
+test "a shot and a swing move a body, and a body holds a switch down" {
+    let d=world_of(0)
+    let box=add(mut d,SCENERY,0,3,0,1)
+    let plate=add(mut d,SWITCH,0,8,0,1)
+    d.systems=[Table { kind:BODIES,rows:[body_row(box,10,0)] }]
+    let s=begin(d)
+    hold(mut s,120,0,0,0)
+    let c=s.parts.loose.body[1].center
+    knock(mut s,1,[c[0],c[1],c[2]],[0.0,0.0,130.0])
+    assert near_to(s.parts.loose.body[1].velocity[2],13.0,0.0001) && s.parts.loose.body[1].quiet==0
+    hold(mut s,300,0,0,0)
+    // 13 m/s against friction of 0.69 at 25 m/s² last for 4.9 m.
+    assert near_to(s.objects[1].z,7.9,0.4) && is(s.live[2],OPEN) && s.pressed==1
+    let _=plate
+}
+
+test "a copy of a template is a body of its own and leaves no trace" {
+    let d=world_of(0)
+    let ball=add(mut d,SCENERY,20,0,0,1)
+    put(mut d,ball,11,TEMPLATE)
+    let maker=add(mut d,SPAWNER,0,6,0,1)
+    put(mut d,maker,3,ball)
+    put(mut d,maker,8,10)
+    d.systems=[Table { kind:BODIES,rows:[body_row(ball,12,1)] }]
+    let s=begin(d)
+    assert !present(s,1) && s.parts.loose.body[1].bits==0
+    hold(mut s,600,0,0,0)
+    let n=for i in 3u64..s.count.to_u64() { if present(s,i) { break i } } else { 0u64 }
+    assert n>0 && s.parts.loose.body[n].kg==12 && is(s.parts.loose.body[n].bits,HERE)
+    release(mut s,n)
+    assert s.parts.loose.body[n].kg==0 && s.parts.loose.body[n].bits==0 && near_to(s.tall[n],1.0,0.000001)
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    let again=State {}
+    assert load(mut again,dump(s),bytes)
+}
+
+test "a rope lets go when what it hangs on is hidden, and tears above its load" {
+    let d=loose_yard()
+    // The rope now hangs on a wall in the air.
+    let hook=add(mut d,WALL,0,-8,0,1)
+    put(mut d,hook,13,60)
+    d.systems[1].rows[1]=rope_row(7,hook,100,300,[0,0,0])
+    let s=begin(d)
+    hold(mut s,900,0,0,0)
+    let load=6u64
+    assert s.objects[load].id==7 && s.objects[load].y>1.5
+    // It sleeps by now, far from the hook, and has to wake.
+    assert s.parts.loose.body[load].quiet==engine.RIGID_QUIET
+    show(mut s,7,false)
+    hold(mut s,300,0,0,0)
+    assert s.objects[load].y<0.05
+    let e=loose_yard()
+    e.systems[1].rows[1][17]=600    // 60 kg at 25 m/s² pull with 1500 N
+    let t=begin(e)
+    hold(mut t,300,0,0,0)
+    assert t.parts.ties.bits[1]==BROKEN && t.objects[load].y<0.05
+}
+
+test "a gate opens for the player and stays on its hinge" {
+    let s=begin(loose_yard())
+    s.objects[0].x= -5.9
+    s.objects[0].z=2.0
+    hold(mut s,240,0,-100,0)
+    let b=s.parts.loose.body[5]
+    assert joint_turn(s,0).abs()>0.6
+    let foot=along3(along3(b.center,axes_of(b.rotation)[1],-1.0),axes_of(b.rotation)[0],-0.5)
+    assert near_to(foot[0],-6.5,0.02) && near_to(foot[1],0.0,0.02) && near_to(foot[2],0.0,0.02)
+}
+
+priv fn joint_turn(s:State,j:u64) -> f64 {
+    let b=s.parts.loose.body[(tie(s,j,0)-1).to_u64()]
+    atan2(axes_of(b.rotation)[2][0],axes_of(b.rotation)[2][2])
+}
+
+test "a save at any tick goes on to the same bits, and damaged ones are refused" {
+    let d=loose_yard()
+    d.settings[3]=180
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    let s=begin(d)
+    assert state_size(bytes)==dump(s).len() && dump(s).len()==PLAIN_STATE+4+std.mem.size_of<Loose>()+std.mem.size_of<Ties>()
+    for k in 0i32..24 {
+        let copy=State {}
+        assert load(mut copy,dump(s),bytes)
+        assert digest(copy)==digest(s)
+        let x=if k%5<3 { 100 } else { -100 }
+        hold(mut s,37,x,(k%3-1)*60,if k%4==1 { DASH } else { 0 })
+        hold(mut copy,37,x,(k%3-1)*60,if k%4==1 { DASH } else { 0 })
+        assert digest(copy)==digest(s)
+    }
+    let at=PLAIN_STATE+4
+    let good=dump(s)
+    let other=State {}
+    assert load(mut other,good,bytes)
+    // Object 1 is a body: a centre that the table does not have, a turned
+    // axis, a sleeper past the limit, another mass, another joint.
+    for (byte,to) in [(144u64+6,65u8),(144+24+7,127),(144+112,200),(144+124,99),(144+116,2),(std.mem.size_of<Loose>()+8,9)] {
+        let bad=good.clone()
+        bad[at+byte]=to
+        assert !load(mut other,bad,bytes)
+    }
+}
+
+test "without the systems nothing is added, and with them every pose is a row for the hosts" {
+    let d=loose_yard()
+    d.systems[1].rows[1][18]=7
+    d.systems[1].rows[1][19]=6
+    let s=begin(d)
+    hold(mut s,10,0,0,0)
+    let rows=extras(s)
+    assert rows.len()==(6+6)*EXTRA
+    assert near_to(rows[0].to_f64(),4.0,0.001) && near_to(rows[1].to_f64(),0.0,0.01) && rows[8]== -2.0 && rows[9]== -2.0
+    // The first link begins at the load, the last ends at the hook.
+    let first=6*EXTRA
+    assert rows[first+8]== -7.0 && rows[first+9]==8388673.0
+    assert extras(begin(world_of(0))).is_empty()
+}
+
+test "128 places full of bodies run without a trap and come to rest" {
+    let d=world_of(0)
+    d.settings[21]=0
+    d.settings[22]=0
+    let list:Vec<Vec<i32>> = []
+    for k in 0i32..127 {
+        let c=add(mut d,SCENERY,4+(k%5)*2-(k/25),(k/5%5)*2-3,0,1)
+        put(mut d,c,13,(k/25)*12)
+        list.push(body_row(c,10+k,if k%7==3 { 1 } else { 0 }))
+    }
+    d.systems=[Table { kind:BODIES,rows:move list }]
+    let s=begin(d)
+    hold(mut s,1500,0,0,0)
+    // A ball may still roll somewhere.
+    let awake=0i32
+    for i in 1u64..128 { if s.parts.loose.body[i].quiet<engine.RIGID_QUIET { awake+=1 } }
+    assert awake<8
+    for i in 1u64..128 { assert s.objects[i].y> -0.05 && s.objects[i].y<8.0 }
+}
+
+test "editors: rows follow their placements when those are copied or deleted" {
+    let t=loose_yard().systems
+    systems_copy(mut t,loose_yard().systems,[(6,20),(3,21)])
+    assert [r[0] for r in t[0].rows]==[2,3,4,5,6,7,20,21]
+    assert t[1].rows.len()==3 && t[1].rows[2][0]==20 && t[1].rows[2][1]==0
+    systems_forget(mut t,7)
+    assert t[0].rows.len()==7 && t[1].rows.len()==2
+    for id in systems_ids(t) { systems_forget(mut t,id) }
+    assert t.is_empty()
+    // Into a scene that has none of it yet, in the order of the numbers.
+    systems_copy(mut t,loose_yard().systems,[(7,9)])
+    assert t.len()==2 && t[0].kind==BODIES && t[1].kind==JOINTS && t[1].rows[0][0]==9
+}

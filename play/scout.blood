@@ -7,6 +7,23 @@ pub fn solid(s:State,i:u64) -> bool { is_solid(s,i) }
 pub fn airy(s:State,i:u64) -> bool { one_way(s,i) }
 pub fn here(s:State,i:u64) -> bool { present(s,i) }
 pub fn within_reach(s:State,i:u64,x:f64,z:f64,r:f64) -> bool { touches(s,i,x,z,r) }
+
+/// Does a circle at (x, z) touch b with radius r, and with radius far? Both answers of
+/// stands_in for the price of one: a map asks this for each of its cells.
+@inline pub fn reaches(b:Block,x:f64,z:f64,r:f64,far:f64) -> (bool,bool) {
+    let dx=x-b.x
+    let dz=z-b.z
+    let gap=dx*dx+dz*dz
+    let small=r+b.reach
+    let large=far+b.reach
+    if gap>=large*large { return (false,false) }
+    if b.round { return (gap<small*small,true) }
+    let ox=std.num.max(0.0,(dx*b.cos-dz*b.sin).abs()-b.half_x)
+    let oz=std.num.max(0.0,(dx*b.sin+dz*b.cos).abs()-b.half_z)
+    let out=ox*ox+oz*oz
+    let inside=ox==0.0 && oz==0.0
+    (gap<small*small && (out<r*r || inside),out<far*far || inside)
+}
 /// Can the player's attack hurt it?
 pub fn beatable(s:State,i:u64) -> bool { s.settings[8]>0 && damageable(s,i) }
 pub fn has_counted(s:State,i:u64) -> bool { is(s.live[i],COUNTED) }
@@ -23,4 +40,88 @@ pub fn sees(s:State,x:f64,y:f64,z:f64,i:u64) -> bool {
     let near=Solids {}
     gather(s,mut near)
     clear_shot(s,near,x,y,z,s.objects[i].x-x,s.objects[i].z-z,i)
+}
+
+// ---- In a large world ------------------------------------------------------
+
+/// The body of thing i, for comparing it with scenery.
+pub fn body_at(s:State,i:u64) -> Block { block_of(s,i) }
+/// Does a circle at (x, z) touch it?
+pub fn block_touches(b:Block,x:f64,z:f64,r:f64) -> bool { stands_in(b,x,z,r) }
+
+/// Does a straight line at height y pass all of these?
+pub fn passes(blocks:Vec<Block>,x:f64,y:f64,z:f64,to_x:f64,to_z:f64) -> bool {
+    for b in blocks {
+        if y>=b.y && y<=b.y+b.tall && sweep_past(b,x,z,to_x-x,to_z-z,0.05)<=1.0 { return false }
+    }
+    true
+}
+
+/// A thing in a square that can still act and is asleep now.
+@derive(Copy) pub struct Sleeper { pub number:u32 = 0, pub id:u32 = 0, pub template:u64 = 0, pub x:f64 = 0.0, pub z:f64 = 0.0 }
+
+/// All of them in the squares that are here, by number, and where they were left.
+pub fn sleepers(s:State,l:Land) -> Vec<Sleeper> {
+    let out:Vec<Sleeper> = []
+    let gone=[0u32;512]
+    if l.is_empty() || !absent_actors(s,mut gone) { return out }
+    // By number, because a world may have thousands of them.
+    let most=0u64
+    for q in l.squares { most=std.num.max(most,(q.first_actor+q.acting).to_u64()) }
+    let left:Vec<u32> = [0 for _ in 0u64..most+1]
+    for k in 0u64..SPOTS { let who=s.parts.roam.spots[k].who.to_u64(); if who>0 && who<=most { left[who]=k.to_u32()+1 } }
+    for q in l.squares {
+        for a in q.crew {
+            if bit_in(gone,a.number) { continue }
+            let template=template_at(s,a.template) ?? continue
+            let one=Sleeper { number:a.number,id:a.id,template,x:a.x,z:a.z }
+            if left[a.number.to_u64()+1]>0 {
+                let k=(left[a.number.to_u64()+1]-1).to_u64()
+                one.x=s.parts.roam.spots[k].x
+                one.z=s.parts.roam.spots[k].z
+            }
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Where the thing with this ID in the world is among the objects, while awake.
+pub fn awake_as(s:State,id:u32) -> Option<u64> {
+    for i in s.base.to_u64()..s.count.to_u64() { if s.parts.roam.who[i]>0 && s.objects[i].id==id { return .Some(i) } }
+    .None
+}
+/// Did thing i come from a square of the world?
+pub fn from_world(s:State,i:u64) -> bool { s.parts.roam.who[i]>0 }
+pub fn wakes_at(s:State) -> f64 { if uses(s,STREAMING) { s.parts.roam.wake.to_f64() } else { 0.0 } }
+/// How often what rule n waits for has happened to the one thing it names.
+pub fn named_count(s:State,n:u64) -> u32 { s.parts.roam.hits[n] }
+/// How often a changed thing of the world went back to how the world has it, because too many others had changed.
+pub fn forgotten(s:State) -> u32 { if uses(s,STREAMING) { s.parts.roam.forgot } else { 0 } }
+/// Changes whenever a rule opened or closed something in the world.
+pub fn cleared_count(s:State) -> u32 { s.parts.roam.clear }
+
+/// What the optional systems add to a tick, in nanoseconds and rather too much:
+/// a column of water 25, a person 200, a loose body 2500 awake and 100 asleep.
+pub fn systems_price(s:State) -> u64 {
+    let sum=0u64
+    if uses(s,WATER) { sum+=1000+s.parts.water.used.to_u64()*25 }
+    if uses(s,CROWD) { sum+=1000+s.parts.crowd.count.to_u64()*200 }
+    if uses(s,BODIES) {
+        sum+=1000
+        for b in s.parts.loose.body { if b.kg>0 { sum+=if b.quiet<engine.RIGID_QUIET { 2500 } else { 100 } } }
+    }
+    sum
+}
+
+/// Does this door stand in a basin? Then it is there for the water, and nobody has to walk through it.
+pub fn holds_water(s:State,i:u64) -> bool {
+    if !uses(s,WATER) || s.role[i]!=DOOR { return false }
+    let b=body_at(s,i)
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        let (wide,long)=(p.step*p.nx.to_f64(),p.step*p.nz.to_f64())
+        if b.x+b.reach>p.x && b.x-b.reach<p.x+wide && b.z+b.reach>p.z && b.z-b.reach<p.z+long { return true }
+    }
+    false
 }

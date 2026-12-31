@@ -15,7 +15,7 @@ priv fn bounded(v:f64,most:f64) -> bool { v.abs()<=most }
 priv fn soon(until:u32,tick:u32) -> bool { until<=tick+longest_wait() }
 
 priv fn sound(s:State,o:State) -> bool {
-    sound_rules(s,o) && sound_player(s,o) && sound_objects(s,o) && sound_view(s) && sound_heard(s)
+    sound_rules(s,o) && sound_player(s,o) && sound_objects(s,o) && sound_view(s) && sound_heard(s) && sound_parts(s,o)
 }
 
 priv fn sound_rules(s:State,o:State) -> bool {
@@ -23,13 +23,15 @@ priv fn sound_rules(s:State,o:State) -> bool {
     if (s.changed&o.changed)!=o.changed || !changes_fit(s.changed,s.settings) { return false }
     for i in 0u64..26 { if s.settings[i]!=o.settings[i] && !is(s.changed,bit(i)) { return false } }
     for i in 0u64..448 { if s.rules[i]!=o.rules[i] { return false } }
-    if !sound_footsteps(s,o) { return false }
+    if !sound_footsteps(s,o) || !sound_story(s,o) { return false }
+    for k in 8u64..16 { if s.reserve[k]!=0 && !(k<11 && listens(o,BLOCKED+k.to_i32()-8)) { return false } }
     let mutable=0u32
     for i in 0u64..o.rule_count.to_u64() {
         let event=rule(o,i,0)
         let action=rule(o,i,3)
         if inventory_event(event) && event>=SPEND_A { mutable|=bit((event-SPEND_A).to_u64()) }
         if inventory_action(action) { mutable|=bit((action-ADD_A).to_u64()) }
+        if offer_event(event) && offer_slot(event)>=0 { mutable|=bit(offer_slot(event).to_u64()) }
     }
     for i in 0u64..4 {
         if s.inventory[i]>ITEM_LIMIT || (!is(mutable,bit(i)) && s.inventory[i]!=o.inventory[i]) { return false }
@@ -48,7 +50,7 @@ priv fn sound_player(s:State,o:State) -> bool {
     let point=for i in 0u64..s.base.to_u64() {
         if o.objects[i].id==s.checkpoint && o.role[i]==CHECKPOINT { break true }
     } else { s.checkpoint==0 }
-    playing && point && s.health<=s.settings[14].to_u32() && s.lives<=o.lives && s.last_dash<=1 && s.last_action<=1 && s.buttons<=7 &&
+    playing && point && s.health<=s.settings[14].to_u32() && s.lives<=o.lives && s.last_dash<=1 && s.last_action<=1 && s.buttons<=255 &&
         s.streak<=9 && s.message<32 && s.message_tick<=t && s.last_hit_tick<=t && s.animation<=7 && s.goal_open<=1 &&
         s.at_goal<=1 && s.grounded<=1 && (s.support<=s.count || s.support==LAND) && s.shield<=longest_wait() && s.haste<=longest_wait() &&
         bounded(s.vel_x,FASTEST) && bounded(s.vel_y,FASTEST) && bounded(s.vel_z,FASTEST) &&
@@ -99,18 +101,19 @@ priv fn sound_objects(s:State,o:State) -> bool {
         // A released copy keeps its numbers but no longer has a role.
         let role=if gone { SCENERY } else { o.role[k] }
         let motion=if gone { STILL } else { o.motion[k] }
-        let flags=if copy { (o.flags[k]&(SOLID|ONCE))|(s.flags[i]&OPTIONAL) } else { o.flags[k] }
+        let flags=if copy { (o.flags[k]&COPIED)|(s.flags[i]&OPTIONAL) } else { o.flags[k] }
         if s.role[i]!=role || s.motion[i]!=motion || s.flags[i]!=flags || s.link[i]!=o.link[k] || s.range[i]!=o.range[k] ||
             s.angle[i]!=o.angle[k] || s.period[i]!=o.period[k] || s.value[i]!=o.value[k] || s.full[i]!=o.full[k] ||
-            s.half_x[i]!=o.half_x[k] || s.half_z[i]!=o.half_z[k] || s.reach[i]!=o.reach[k] || s.tall[i]!=o.tall[k] ||
+            (if is_loose(o,k) { !sound_loose_size(s,o,i,k) } else { s.half_x[i]!=o.half_x[k] || s.half_z[i]!=o.half_z[k] || s.reach[i]!=o.reach[k] || s.tall[i]!=o.tall[k] }) ||
             s.size[i]!=o.size[k] || p.kind!=q.kind || p.source!=q.id { return false }
         if copy {
-            if p.id<SPAWN_ID || p.id>2147483000 || s.parent[i]>128 { return false }
+            let world=uses(s,STREAMING) && s.parts.roam.who[i]>0
+            if (if world { p.id==0 || p.id>ID_LIMIT.to_u32() } else { p.id<SPAWN_ID || p.id>2147483000 }) || s.parent[i]>128 { return false }
             if !bounded(s.home_x[i],WORLD) || !bounded(s.home_y[i],WORLD) || !bounded(s.home_z[i],WORLD) { return false }
-        } else if p.id!=q.id || s.parent[i]!=0 || s.owner[i]!=0 || s.home_x[i]!=o.home_x[i] || s.home_y[i]!=o.home_y[i] ||
+        } else if p.id!=q.id || s.parent[i]!=0 || s.owner[i]!=0 || s.home_x[i]!=o.home_x[i] || (if risen(s) { !bounded(s.home_y[i],WORLD) } else { s.home_y[i]!=o.home_y[i] }) ||
             s.home_z[i]!=o.home_z[i] { return false }
         if !gone && (s.live[i]&ROUND)!=(o.live[k]&ROUND) { return false }
-        if s.live[i]>=STOPPED*2 || (!copy && has(s.flags[i],TEMPLATE) && (s.live[i]&(PRESENT|DYING))!=0) { return false }
+        if s.live[i]>=(if risen(s) { ALOFT*2 } else { STOPPED*2 }) || (!copy && has(s.flags[i],TEMPLATE) && (s.live[i]&(PRESENT|DYING))!=0) { return false }
         if i==s.player.to_u64() && !present(s,i) { return false }
         if s.speed[i]<0 || s.speed[i]>COLUMN_HIGH[5] || s.life[i]<0 || s.life[i]>s.full[i] { return false }
         if !soon(s.timer[i],s.tick) || !soon(s.flash[i],s.tick) || s.struck[i]>s.tick { return false }
@@ -127,7 +130,7 @@ priv fn sound_objects(s:State,o:State) -> bool {
 priv fn sound_view(s:State) -> bool {
     for e in s.events {
         // 20 and 21 are cues of the hosts and never come from here.
-        let known=if e.code>19 { e.code>=E_SOUND_AT && e.code<=E_SOUND_END && e.id<=64 && (e.id>0 || e.code==E_SOUND_END) } else { true }
+        let known=if e.code==E_BUY { e.id>=1 && e.id<=s.rule_count && offer_event(rule(s,(e.id-1).to_u64(),0)) } else if e.code>19 { e.code>=E_SOUND_AT && e.code<=E_SOUND_END && e.id<=64 && (e.id>0 || e.code==E_SOUND_END) } else { true }
         if !known || (e.code==E_MESSAGE && e.id>=32) || !bounded(e.x,WORLD) || !bounded(e.y,WORLD) || !bounded(e.z,WORLD) { return false }
     }
     true

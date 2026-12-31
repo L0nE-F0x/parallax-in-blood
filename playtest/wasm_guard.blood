@@ -1,0 +1,284 @@
+namespace playtest
+
+// Custom Wasm runs synchronously on the player's UI thread. A timer cannot
+// interrupt it. Meter function entries and loop headers in the linked module.
+// Every cycle in this instruction set goes through at least one of them.
+// Only the compiler's standalone wasm32 output is supported. No new imports,
+// no guest memory, no changes to call indices or to the ordinary player.
+//
+// Instruction encodings follow the WebAssembly Core binary instruction table.
+// https://webassembly.github.io/spec/core/binary/instructions.html
+
+priv const WASM_LIMIT:u64 = 64*1024*1024
+priv struct WasmError { why:str = "Unexpected browser module. Rebuild with the pinned Blood compiler." }
+
+priv struct WasmMeter {
+    types:u64 = 0
+    funcs:u64 = 0
+    globals:u64 = 0
+    boundary:Set<u64> = []
+    fast:Set<u64> = []
+    tick:u64 = 0
+    loops:u64 = 0
+    sections:u32 = 0
+}
+
+priv fn wasm_byte(src:[u8],mut at:u64) -> u8 fails { WasmError } {
+    if at>=src.len() { fail WasmError {} }
+    at+=1
+    src[at-1]
+}
+
+priv fn wasm_word(src:[u8],mut at:u64) -> u64 fails { WasmError } {
+    let n=0u64
+    for i in 0u32..5 {
+        let v=wasm_byte(src,mut at)?
+        if i==4 && v>15 { fail WasmError {} }
+        n|=(v&127).to_u64()<<(i*7)
+        if v<128 { return n }
+    }
+    fail WasmError {}
+}
+
+// A non-negative LEB128 number, optionally in a signed i32.const.
+priv fn wasm_put(mut b:std.bytes.Bytes,value:u64,signed:bool) {
+    let n=value
+    while n>=128 { b.push_byte(((n&127)|128).to_u8()); n=n>>7 }
+    if signed && n>=64 {
+        b.push_byte((n|128).to_u8())
+        b.push_byte(0)
+    } else { b.push_byte(n.to_u8()) }
+}
+
+priv fn wasm_signed(src:[u8],mut at:u64,limit:u64) fails { WasmError } {
+    for _ in 0u64..limit { if wasm_byte(src,mut at)?<128 { return } }
+    fail WasmError {}
+}
+
+priv fn wasm_memarg(src:[u8],mut at:u64) fails { WasmError } {
+    if wasm_word(src,mut at)?>4 { fail WasmError {} }
+    let _=wasm_word(src,mut at)?
+}
+
+// Advance past exactly one immediate. A loop byte in a constant, table
+// or vector literal is data. Refuse unknown instructions at build time.
+priv fn wasm_skip(op:u8,src:[u8],mut at:u64) fails { WasmError } {
+    if op<=1 || op==5 || op==11 || op==15 || op==26 || op==27 || (op>=0x45 && op<=0xc4) || op==0xd1 { return }
+    if op>=2 && op<=4 { wasm_signed(src,mut at,5)?; return }
+    if op==0x41 || op==0x42 {
+        wasm_signed(src,mut at,if op==0x41 { 5u64 } else { 10u64 })?
+        return
+    }
+    if op==0x43 { at+=4; return }
+    if op==0x44 { at+=8; return }
+    if op>=0x28 && op<=0x3e { wasm_memarg(src,mut at)?; return }
+    if op==0x3f || op==0x40 || (op>=0x20 && op<=0x26) || op==12 || op==13 || op==0xd2 {
+        let _=wasm_word(src,mut at)?
+        return
+    }
+    if op==0x11 || op==0x13 {
+        let _=wasm_word(src,mut at)?
+        let _=wasm_word(src,mut at)?
+        return
+    }
+    if op==14 {
+        let n=wasm_word(src,mut at)?
+        if n>=src.len()-at { fail WasmError {} }
+        for _ in 0u64..n+1 { let _=wasm_word(src,mut at)? }
+        return
+    }
+    if op==0xfc {
+        let sub=wasm_word(src,mut at)?
+        if sub<8 { return }
+        if sub>17 { fail WasmError {} }
+        if sub==8 || sub==10 || sub==12 || sub==14 { let _=wasm_word(src,mut at)? }
+        let _=wasm_word(src,mut at)?
+        return
+    }
+    if op==0xfd {
+        let sub=wasm_word(src,mut at)?
+        if sub>255 { fail WasmError {} }
+        if sub<=11 || (sub>=84 && sub<=93) { wasm_memarg(src,mut at)? }
+        if sub==12 || sub==13 { at+=16 }
+        if (sub>=21 && sub<=34) || (sub>=84 && sub<=91) { at+=1 }
+        return
+    }
+    fail WasmError { why:"Cannot limit browser instruction $op at byte ${at-1} of a function. Check the Blood toolchain." }
+}
+
+priv fn wasm_charge(mut dst:std.bytes.Bytes,index:u64) {
+    dst.push_byte(0x10)
+    wasm_put(mut dst,index,false)
+}
+
+priv fn wasm_budget(mut dst:std.bytes.Bytes,slot:u64,amount:u64) {
+    dst.push_byte(0x41)
+    wasm_put(mut dst,amount,true)
+    dst.push_byte(0x24)
+    wasm_put(mut dst,slot,false)
+}
+
+priv fn wasm_body(mut m:WasmMeter,src:[u8],id:u64) -> std.bytes.Bytes fails { WasmError } {
+    let at=0u64
+    let vars=wasm_word(src,mut at)?
+    if vars>src.len()/2 { fail WasmError {} }
+    for _ in 0u64..vars {
+        let _=wasm_word(src,mut at)?
+        let kind=wasm_byte(src,mut at)?
+        if kind<0x7b || kind>0x7f { fail WasmError {} }
+    }
+    if at==src.len() || src[src.len()-1]!=11 { fail WasmError {} }
+    let out=std.bytes.Bytes.with_capacity(src.len()+16)
+    out.push_bytes(src[0..at])
+    // px_* are the outer host calls. Game source has no dependency on
+    // codeweb. In particular, an allocator call cannot refill the budget.
+    if m.boundary.contains(id) {
+        wasm_budget(mut out,m.globals,if m.fast.contains(id) { m.tick } else { 50000000u64 })
+    }
+    wasm_charge(mut out,m.funcs)
+    let copy=at
+    while at<src.len() {
+        let start=at
+        let op=wasm_byte(src,mut at)?
+        if op==0x10 || op==0x12 || op==0x23 || op==0x24 {
+            // The linker pads these indices to five bytes for relocation.
+            // They now have their final numbers. Keep only the used bytes.
+            let n=wasm_word(src,mut at)?
+            if n>=(if op<0x20 { m.funcs } else { m.globals }) { fail WasmError {} }
+            out.push_bytes(src[copy..start+1])
+            wasm_put(mut out,n,false)
+            copy=at
+        } else {
+            wasm_skip(op,src,mut at)?
+            if at>src.len() { fail WasmError {} }
+            if op==3 {
+                out.push_bytes(src[copy..at])
+                wasm_charge(mut out,m.funcs)
+                m.loops+=1
+                copy=at
+            }
+        }
+        if out.len()>WASM_LIMIT { fail WasmError {} }
+    }
+    out.push_bytes(src[copy..at])
+    move out
+}
+
+// Append the counter function. Existing tables and calls keep their indices.
+// global.get, i32.const 1, i32.sub, global.set, then trap on zero.
+priv fn wasm_counter(slot:u64) -> std.bytes.Bytes {
+    let b=std.bytes.Bytes.new()
+    b.push_bytes([0u8,0x23])
+    wasm_put(mut b,slot,false)
+    b.push_bytes([0x41u8,1,0x6b,0x24])
+    wasm_put(mut b,slot,false)
+    b.push_byte(0x23)
+    wasm_put(mut b,slot,false)
+    b.push_bytes([0x45u8,4,0x40,0,11,11])
+    move b
+}
+
+priv fn wasm_field(mut out:std.bytes.Bytes,data:std.bytes.Bytes) fails { WasmError } {
+    if out.len()+data.len()+5>WASM_LIMIT { fail WasmError {} }
+    wasm_put(mut out,data.len(),false)
+    out.push_bytes(data.view_of())
+}
+
+priv fn wasm_exports(mut m:WasmMeter,src:[u8],mut at:u64,count:u64) fails { WasmError } {
+    if count>4096 { fail WasmError {} }
+    for _ in 0u64..count {
+        let size=wasm_word(src,mut at)?
+        if size>src.len()-at || size>256 { fail WasmError {} }
+        let name=std.text.from_utf8(src[at..at+size].to_vec()) ?? fail WasmError {}
+        at+=size
+        let kind=wasm_byte(src,mut at)?
+        let index=wasm_word(src,mut at)?
+        if name=="px_remaining" { fail WasmError { why:"This browser module already has a step limit." } }
+        if !name.starts_with("px_") { continue }
+        if kind!=0 || index>=m.funcs { fail WasmError {} }
+        m.boundary.insert(index)
+        if name=="px_tick" || name=="px_tick_in" { m.fast.insert(index) }
+    }
+    if at!=src.len() || m.fast.len()==0 { fail WasmError {} }
+}
+
+priv fn wasm_section(mut m:WasmMeter,kind:u8,src:[u8],mut dst:std.bytes.Bytes) fails { WasmError } {
+    if kind>12 || kind==2 || kind==8 { fail WasmError { why:"Use a standalone browser game without imports or a start section." } }
+    if kind!=0 {
+        let bit=1u32<<kind.to_u32()
+        if m.sections&bit!=0 { fail WasmError {} }
+        m.sections|=bit
+    }
+    if kind!=1 && kind!=3 && kind!=6 && kind!=7 && kind!=10 {
+        wasm_put(mut dst,src.len(),false)
+        dst.push_bytes(src)
+        return
+    }
+    let at=0u64
+    let n=wasm_word(src,mut at)?
+    if n==0 || n>1000000 || n>src.len() { fail WasmError {} }
+    let b=std.bytes.Bytes.with_capacity(src.len()+16)
+    wasm_put(mut b,n+1,false)
+    if kind!=10 { b.push_bytes(src[at..src.len()]) }
+    if kind==1 {
+        m.types=n
+        b.push_bytes([0x60u8,0,0])
+    } else if kind==3 {
+        if m.types==0 { fail WasmError {} }
+        m.funcs=n
+        wasm_put(mut b,m.types,false)
+    } else if kind==6 {
+        m.globals=n
+        b.push_bytes([0x7fu8,1,0x41])
+        wasm_put(mut b,50000000,true)
+        b.push_byte(11)
+    } else if kind==7 {
+        if m.globals==0 { fail WasmError {} }
+        wasm_exports(mut m,src,mut at,n)?
+        b.push_byte(12)
+        b.push_bytes(b"px_remaining")
+        b.push_byte(3)
+        wasm_put(mut b,m.globals,false)
+    } else {
+        if m.fast.len()==0 || n!=m.funcs { fail WasmError {} }
+        for id in 0u64..n {
+            let size=wasm_word(src,mut at)?
+            if size>src.len()-at { fail WasmError {} }
+            let body=wasm_body(mut m,src[at..at+size],id)?
+            wasm_field(mut b,body)?
+            at+=size
+        }
+        if at!=src.len() { fail WasmError {} }
+        wasm_field(mut b,wasm_counter(m.globals))?
+    }
+    wasm_field(mut dst,b)?
+}
+
+priv fn wasm_limited(src:[u8],cost:u64) -> Vec<u8> fails { WasmError } {
+    if src.len()<8 || src.len()>WASM_LIMIT || src[0..8]!=[0u8,97,115,109,1,0,0,0] { fail WasmError {} }
+    let out=std.bytes.Bytes.with_capacity(src.len())
+    out.push_bytes(src[0..8])
+    let at=8u64
+    let micros=if cost==0 { 20u64 } else { std.num.min(1000u64,cost/1000) }
+    let m=WasmMeter { tick:1000000+micros*32000 }
+    while at<src.len() {
+        let kind=wasm_byte(src,mut at)?
+        let size=wasm_word(src,mut at)?
+        if size>src.len()-at { fail WasmError {} }
+        out.push_byte(kind)
+        wasm_section(mut m,kind,src[at..at+size],mut out)?
+        if out.len()>WASM_LIMIT { fail WasmError {} }
+        at+=size
+    }
+    if m.sections&(1u32<<10)==0 || m.loops==0 { fail WasmError {} }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn wasm_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs,std.sys.Stdio } {
+    if args.len()!=3 { return usage() }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(args[1],WASM_LIMIT) ?? return problem("Expected a browser module of at most 64 MiB.")
+    let limited=try { wasm_limited(data,gamerun.CODE_COST)? } catch {
+        WasmError { why } => { return problem(why) }
+    }
+    write_payload(args[2],limited)
+}

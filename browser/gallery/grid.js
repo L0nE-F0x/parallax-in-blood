@@ -2,6 +2,7 @@
 // Y-up floor, model normalization, yaw and per-slot override conventions.
 import {Node,Instances,rgb} from '../engine/scene.js';
 import {loadModel} from '../skin/model.js';
+import {unpack} from '../play/packed.js';
 
 export const gridY=1;
 const check=(ok,msg)=>{if(!ok)throw new Error(msg);};
@@ -41,11 +42,11 @@ export async function loadSlot(slot,load=fetch){
   const {uri,roughness=-1,metallic=-1}=slot;
   check(between(roughness,-1,10)&&between(metallic,-1,10),'Invalid material override');
   check(typeof uri==='string'&&uri.length<=178957020&&
-    (/^data:model\/gltf-binary;base64,/i.test(uri)||/^assets\/[0-9a-f]{64}\.glb$/.test(uri)),
+    (/^data:model\/gltf-binary;base64,/i.test(uri)||/^assets\/[0-9a-f]{64}\.(glb|bin)$/.test(uri)),
     'Expected an embedded GLB or packaged asset in slot '+slot.slot);
   const response=await load(uri);
   check(response.ok,'Could not read the model in slot '+slot.slot);
-  const source=await loadModel(new Uint8Array(await response.arrayBuffer()));
+  const source=await loadModel(await unpack(new Uint8Array(await response.arrayBuffer())));
   for(const {material} of source.children){
     if(roughness>=0)material.roughness=roughness/10;
     if(metallic>=0)material.metallic=metallic/10;

@@ -1,0 +1,54 @@
+namespace parallax
+
+test "an edited level shows the basin with which its game starts, and none after it is gone" {
+    let j=game_fixture()
+    let w=EditWater {}
+    water_look(mut w,j,Surround {},false)
+    assert w.mesh.is_empty() && w.beds.is_empty()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert project_select(mut j,1) && game_component(mut j,1,play.ZONE) && game_system_add(mut j,play.WATER,2)
+    assert game_system(mut j,system_field(play.WATER,play.W_PART,2),play.PART_BASIN)
+    assert game_system(mut j,system_field(play.WATER,play.W_LEVEL,2),10)
+    water_look(mut w,j,Surround {},false)
+    assert w.mesh.len()>0 && w.mesh.len()%44==0
+    let n=w.mesh.len()
+    // Beside an unchanged scene nothing is built again.
+    w.mesh.push(0.0)
+    water_look(mut w,j,Surround {},false)
+    assert w.mesh.len()==n+1
+    assert game_system_drop(mut j,play.WATER,2)
+    water_look(mut w,j,Surround {},false)
+    assert w.mesh.is_empty()
+    let rows=Vec.filled(108,1.0f32)
+    water_stage(w,mut rows)
+    assert rows.len()==108
+    w.beds=Vec.filled(200,2.0f32)
+    water_stage(w,mut rows)
+    assert rows.len()==372 && rows[108]==0.0 && rows[172]==2.0
+}
+
+test "the check of a site asks the game: walls, water, the edge and a game that cannot start" {
+    let j=game_fixture()
+    let w=EditWater {}
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    let id=j.editor.scene.items[1].id
+    water_look(mut w,j,Surround {},true)
+    assert w.ready && w.asked && project_select(mut j,1)
+    let free=game_site(j,w) ?? { assert false; return }
+    assert free[0]==0 && free[1]==0 && free[2]&1==0 && free[3]==0
+    // The same place with a pond in it, dug around the thing itself.
+    let at=j.editor.scene.items[1]
+    assert game_component(mut j,1,play.ZONE) && game_system_add(mut j,play.WATER,id)
+    assert game_system(mut j,system_field(play.WATER,play.W_PART,id),play.PART_BASIN) && game_system(mut j,system_field(play.WATER,play.W_LEVEL,id),10)
+    water_look(mut w,j,Surround {},true)
+    let wet=game_site(j,w) ?? { assert false; return }
+    assert wet[2]&1==1 && at.x==j.editor.scene.items[1].x
+    // Without a player no game starts, and the card says so.
+    assert project_select(mut j,0) && game_component(mut j,1,play.SCENERY)
+    water_look(mut w,j,Surround {},true)
+    assert !w.ready && game_site(j,w) is .None
+    // Nobody asks: a scene without water is not built at all.
+    assert game_system_drop(mut j,play.WATER,id)
+    water_look(mut w,j,Surround {},false)
+    assert !w.ready && !w.asked
+}

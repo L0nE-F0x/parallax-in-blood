@@ -1,0 +1,155 @@
+namespace play
+
+// What the drawn figures may know of a game: which placement has which model,
+// how an author has tuned it, and what there is to stand on. Reading only. The
+// package figures poses with it, and nothing here is part of a state, a save
+// or a digest, so a scene plays the same with and without a figure table.
+@derive(Copy)
+pub struct Tune {
+    pub on:bool = true
+    pub feet:f64 = 1.0      // parts of the usual amount
+    pub hips:f64 = 0.45     // how far the hips may sink, in leg lengths
+    pub stride:f64 = 1.0
+    pub lean:f64 = 1.0
+    pub landing:f64 = 1.0
+    pub flinch:f64 = 1.0
+    pub look:f64 = 1.0
+    pub sight:f64 = 6.0     // metres
+    pub look_at:u32 = 0
+    pub life:f64 = 1.0      // breath, weight and glances of someone who stands
+    pub blink:bool = true
+    pub springs:f64 = 1.0   // tails, ears, hair and cloth
+    pub blend:f64 = 1.0     // how long one clip goes over into the next
+    pub layers:bool = true  // blows and hits over a walk
+}
+
+@derive(Copy)
+pub struct Figure {
+    pub id:u32 = 0
+    pub slot:u64 = 0
+    pub height:f64 = 1.0    // metres at scale 1
+    pub role:i32 = 0
+    pub tune:Tune = Tune {}
+}
+
+priv fn figure_fields() -> Vec<Field> {
+    // Short notes: every agent reads them in the list of tools.
+    [Field { name:"id",kind:"id",low:1,high:2147483646,usual:1,note:"The placement, or a template for all its copies" },
+     yes_no("on",1,"False plays only its clips"),
+     whole("feet",0,100,100,"","Hold on the ground"),
+     whole("hips",0,80,45,"","Most sinking for a low foot, of a leg"),
+     whole("stride",50,200,100,"","Step length"),
+     whole("lean",0,300,100,"",""),
+     whole("landing",0,300,100,"","Knees after a fall"),
+     whole("flinch",0,300,100,"","When hit"),
+     whole("look",0,100,100,"","Head turning"),
+     whole("sight",0,400,60,"0.1 m","Notices within"),
+     Field { name:"look_at",kind:"id",high:2147483646,note:"0: what is near" },
+     whole("life",0,300,100,"","Breath, weight shift and glances at rest"),
+     yes_no("blink",1,"If its eyes are one joint"),
+     whole("springs",0,300,100,"","Tail, ears, hair, cloth"),
+     whole("blend",0,200,100,"","Time from clip to clip, 0 cuts"),
+     yes_no("layers",1,"Attack and hurt over a walk")]
+}
+
+priv fn read_tune(r:Vec<i32>) -> Tune {
+    let k=[0.0f64;9]
+    for i in 2u64..9 { k[i]=r[i].to_f64()*0.01 }
+    Tune { on:r[1]!=0,feet:k[2],hips:k[3],stride:k[4],lean:k[5],landing:k[6],flinch:k[7],look:k[8],sight:tenths(r[9]),look_at:r[10].to_u32(),
+        life:r[11].to_f64()*0.01,blink:r[12]!=0,springs:r[13].to_f64()*0.01,blend:r[14].to_f64()*0.01,layers:r[15]!=0 }
+}
+
+/// Things that stay where they are put or lie about have no steps to take.
+pub fn walks(role:i32) -> bool {
+    role==SCENERY || role==PLAYER || role==ENEMY || role==ALLY || role==GOAL || role==SPAWNER || role==TURRET ||
+        role==SWITCH || role==CHECKPOINT
+}
+
+/// Every placement that can be a figure, in the order of the scene.
+pub fn figures_of(payload:[u8]) -> Vec<Figure> {
+    let out:Vec<Figure> = []
+    let (doc,_)=unpack(payload) ?? return out
+    for p in doc.items {
+        let role=role_of(doc,p.id)
+        if role<0 { role=SCENERY }
+        if !walks(role) { continue }
+        let f=Figure { id:p.id.to_u32(),slot:p.slot.to_u64(),height:p.height.to_f64(),role }
+        if doc.table(FIGURE) is .Some(t) {
+            for r in doc.systems[t].rows { if r[0]==p.id { f.tune=read_tune(r) } }
+        }
+        out.push(f)
+    }
+    out
+}
+
+priv fn figure_faults(doc:Doc,mut out:Vec<Issue>) {
+    let t=doc.table(FIGURE) ?? return
+    for r in doc.systems[t].rows {
+        if place(doc,r[0]).is_none() { report(mut out,"figure_target",r[0],"The figure row of ${r[0]} has no placement. Remove the row.") }
+        else if role_of(doc,r[0])>0 && !walks(role_of(doc,r[0])) {
+            report(mut out,"figure_target",r[0],"Placement ${r[0]} is no figure. Tune a player, enemy, ally, goal, turret, spawner or plain scenery.")
+        }
+        if r[10]!=0 && place(doc,r[10]).is_none() {
+            report(mut out,"figure_target",r[0],"The figure ${r[0]} looks at ${r[10]}, which is not in the scene. Use a placement or 0.")
+        }
+    }
+}
+
+/// Everything that carries a foot near (x, z), the way the rules see it. `skip`
+/// is the object that asks. Squares that are not here yet are left out and not
+/// asked for: a picture never makes a game load or wait.
+pub fn footholds(s:State,l:Land,x:f64,z:f64,r:f64,skip:u64,mut out:Vec<Block>) {
+    for i in 0u64..s.count.to_u64() {
+        if i==skip || !is_solid(s,i) { continue }
+        let far=r+s.reach[i]
+        if squared(s.objects[i].x-x,s.objects[i].z-z)<far*far { out.push(block_of(s,i)) }
+    }
+    if l.squares.is_empty() { return }
+    for rz in square_at(z-r-l.wide)..=square_at(z+r+l.wide) {
+        for rx in square_at(x-r-l.wide)..=square_at(x+r+l.wide) {
+            let square=rz.to_u64()*SIDE+rx.to_u64()
+            let n=l.at[square].to_u64()
+            if n==0 || !l.squares[n-1].here { continue }
+            let q=l.squares[n-1]
+            if q.low_x>x+r || q.high_x<x-r || q.low_z>z+r || q.high_z<z-r { continue }
+            let (bx0,bz0)=(bin_of(x-r-q.corner_x),bin_of(z-r-q.corner_z))
+            for bz in bz0..=bin_of(z+r-q.corner_z) { for bx in bx0..=bin_of(x+r-q.corner_x) {
+                for i in q.first[bz*BINS+bx].to_u64()..q.first[bz*BINS+bx+1].to_u64() {
+                    let b=q.blocks[q.order[i].to_u64()]
+                    let far=r+b.reach
+                    if squared(b.x-x,b.z-z)>=far*far { continue }
+                    if larger_bin(bin_of(b.x-b.reach-q.corner_x),bx0)!=bx || larger_bin(bin_of(b.z-b.reach-q.corner_z),bz0)!=bz { continue }
+                    if l.removed.contains((square<<32)|b.id.to_u64()) || (b.actor!=0 && bit_in(l.away,b.actor-1)) { continue }
+                    b.id=0
+                    out.push(b)
+                }
+            } }
+        }
+    }
+}
+
+/// The body of one object as it is now, or none when nobody can stand on it.
+pub fn foothold(s:State,id:u32) -> Option<Block> {
+    for i in 0u64..s.count.to_u64() { if s.objects[i].id==id { return if is_solid(s,i) { .Some(block_of(s,i)) } else { .None } } }
+    .None
+}
+
+pub fn on_block(b:Block,x:f64,z:f64,r:f64) -> bool { stands_in(b,x,z,r) }
+
+/// What a figure does with object i: the object, its role, and whether the
+/// rules hold the player on something. Others stand where they are.
+pub fn aloft(s:State,i:u64) -> bool { i==s.player.to_u64() && s.grounded==0 }
+pub fn floorless(s:State) -> bool { s.no_ground==1 }
+pub fn role_at(s:State,i:u64) -> i32 { s.role[i] }
+
+/// Who says the message on screen: the thing that a rule waited for.
+pub fn speaker(s:State) -> Option<u64> {
+    if s.message==0 || s.tick-s.message_tick>360 { return .None }
+    for i in 0u64..s.rule_count.to_u64() {
+        let k=rule(s,i,1)
+        if rule(s,i,6)!=s.message.to_i32() || k<1 || k.to_u64()>s.count.to_u64() { continue }
+        let at=(k-1).to_u64()
+        if at!=s.player.to_u64() && present(s,at) && (s.role[at]==ALLY || s.role[at]==SCENERY || s.role[at]==ENEMY || s.role[at]==GOAL) { return .Some(at) }
+    }
+    .None
+}

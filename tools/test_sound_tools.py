@@ -72,7 +72,7 @@ class SoundTests(unittest.TestCase):
         return said
 
     def put(self, file, seconds=0.5, **form):
-        raw = test_sounds.wav(test_sounds.tone(seconds, form.get("rate", 24000), level=form.pop("level", 0.5)), **form)
+        raw = test_sounds.wav(test_sounds.tone(seconds, form.get("rate", 24000), form.get("channels", 1), level=form.pop("level", 0.5)), **form)
         (self.root / "imports" / file).write_bytes(raw)
         return raw
 
@@ -247,15 +247,15 @@ class SoundTests(unittest.TestCase):
             self.assertIn("WAV", self.refuse("listen", **args))
             with path.open("wb") as file:
                 file.truncate(44 + 30 * 48000 * 4 + 1)
-            self.assertIn("oversized", self.refuse("listen", **args))
+            self.assertIn("The most is", self.refuse("listen", **args))
             path.unlink()
             self.assertIn("sound 1", self.refuse("listen", **args))
-            for make in (os.link, os.symlink):
+            for make, words in ((os.link, "hard link"), (os.symlink, "not a regular file")):
                 make(self.root / "imports/tick.wav", path)
-                self.assertIn("linked", self.refuse("listen", **args))
+                self.assertIn(words, self.refuse("listen", **args))
                 path.unlink()
             os.mkfifo(path)
-            self.assertIn("linked", self.refuse("listen", **args))
+            self.assertIn("not a regular file", self.refuse("listen", **args))
             path.unlink()
             path.write_bytes(original)
             path.parent.rename(self.root / "saved")
@@ -357,7 +357,7 @@ class SoundTests(unittest.TestCase):
             for args, answer in (((tune,), "Choose effect"), ((tune, "--kind", "effect"), "30 s"), ((words, "--kind", "voice"), "words.wav"),
                                  ((Path(folder), "--kind", "voice"), "not a file"), ((Path(folder, "no.mp3"), "--kind", "voice"), "not there"),
                                  ((tune, "--id", "9"), "no sound 9"), ((tune, "--kind", "music", "--name", "\u00fc" * 300), "plain letters"),
-                                 ((Path(__file__), "--kind", "voice"), "WAV, MP3 or OGG")):
+                                 ((Path(__file__), "--kind", "voice"), "WAV, MP3, OGG, FLAC, AIFF or M4A")):
                 self.assertIn(answer, run(*args, code=1)["message"])
             (self.root / "sounds").chmod(0o500)
             other = Path(folder, "other.wav")
@@ -441,7 +441,7 @@ class SoundTests(unittest.TestCase):
         self.assertEqual(self.answer("check")["warnings"], [])
         self.game(1, {"action": "play", "value": 1}, {"action": "play", "value": 2}, {"action": "loop", "value": 9},
                   {"action": "music", "value": 2}, {"action": "music", "value": -1}, {"action": "stop", "value": 50})
-        found = self.answer("check")["warnings"]
+        found = [w for w in self.answer("check")["warnings"] if w["code"] != "music_mono"]
         self.assertEqual([(w["code"], w["message"].split(" needs")[0].split(" names")[0]) for w in found],
                          [("sound_kind", "The setting soundtrack"), ("sound_kind", "Rule 1"), ("no_sound", "Rule 2")])
         self.assertIn("rule 3", self.no_sound("remove", sounds=[{"id": 2}]))
@@ -457,6 +457,34 @@ class SoundTests(unittest.TestCase):
         self.assertIn("is missing in this project. Import the sound again", self.answer("check")["issues"][0]["message"])
         self.sound("add", sounds=[{"id": 1, "file": "a.wav", "kind": "effect", "name": "Back"}])
         self.assertTrue(self.answer("check")["ok"])
+
+    @HAS_SOUND
+    def test_check_warns_about_what_a_player_would_hear_as_wrong(self):
+        self.put("tune.wav", 2, channels=2)
+        self.put("talk.wav", 2)
+        self.put("quiet.wav", 1, level=0)
+        self.put("crash.wav", 1, level=3)
+        self.sound("add", sounds=[{"file": "tune.wav", "kind": "music"}, {"file": "talk.wav", "kind": "voice"},
+                                  {"file": "quiet.wav", "kind": "effect"}, {"file": "crash.wav", "kind": "effect"}])
+        self.game(1, *({"action": "play", "value": n} for n in (2, 3, 4)))
+
+        def warned():
+            return {w["code"]: (w["sound"], w["message"]) for w in self.answer("check")["warnings"]}
+        found = warned()
+        self.assertEqual({code: ident for code, (ident, _) in found.items()}, {"sound_silent": 3, "sound_clipped": 4})
+        self.sound("change", sounds=[{"id": 1, "volume": 100}, {"id": 2, "volume": 20}])
+        found = warned()
+        self.assertEqual((found["sound_loud"][0], found["voice_covered"][0]), (1, 2))
+        self.assertIn("under music 1 tune", found["voice_covered"][1])
+        self.answer("patch", revision=self.now()["revision"], operations=[{"op": "room", "duck": 0}])
+        self.assertNotIn("voice_covered", warned())
+        # A game that does not use a sound hears nothing wrong.
+        self.game()
+        self.assertEqual(warned(), {})
+        self.put("one.wav", 2)
+        self.sound("add", sounds=[{"file": "one.wav", "kind": "music"}])
+        self.game(5)
+        self.assertEqual(list(warned()), ["music_mono"])
 
     def test_an_export_ships_what_the_game_can_play_and_no_original(self):
         self.put("a.wav")
@@ -482,6 +510,39 @@ class SoundTests(unittest.TestCase):
         file.write_bytes(file.read_bytes()[:-2] + b"\7\7")
         with contextlib.ExitStack() as files, self.assertRaisesRegex(ValueError, "changed. Import it again"):
             player.stage_project(self.root, self.root / "builds" / "two", files)
+
+    def test_export_cost_counts_physical_audio_and_follows_stable_rule_ids(self):
+        for name in ("door.wav", "lock.wav", "unused.wav"):
+            self.put(name)
+        self.sound("add", sounds=[{"file": name, "kind": "effect"}
+                                  for name in ("door.wav", "lock.wav", "unused.wav")])
+        self.sound("cues", cues=[dict(cue="open", id=2)])
+        self.game(0, dict(action="play", value=2))
+        self.game(0, dict(action="play", value=1), dict(action="stop", value=2))
+        first = self.now()["game"]["rules"][0]["rule_id"]
+        self.assertGreater(first, 1)
+        current = project.Project(self.root)
+        clip = (self.root / current.sounds[0]["file"]).read_bytes()
+        payload, _ = project.game_module().pack(SDK, current, self.library)
+        for kind in ("folder", "html"):
+            built = self.library / kind
+            built.mkdir()
+            report = web_export.build_game(SDK, current, payload, built / "index.html", kind)
+            self.assertEqual(report["sound_count"], 2)
+            one, two = report["largest_sounds"]
+            self.assertEqual(one["examples"], [dict(action="play", level=1, rule_id=first)])
+            self.assertEqual(two["examples"], [dict(cue="open")])
+            self.assertEqual(one["bytes"], len(clip))
+            if kind == "folder":
+                files = list(built.rglob("*.wav"))
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].stat().st_size, report["sound_bytes"])
+                self.assertEqual(two["shared_with"], 1)
+            else:
+                uri = web_export.encode("audio/wav", clip)
+                self.assertEqual((built / "index.html").read_text().count(uri), 2)
+                self.assertEqual(report["sound_bytes"], 2 * len(uri))
+                self.assertNotIn("shared_with", two)
 
     def test_the_browser_gets_an_mp3_only_for_voices_and_shorter_music(self):
         tag = b"ID3\x04\0\0\0\0\x02\0" + b"private words".ljust(256, b"\0")

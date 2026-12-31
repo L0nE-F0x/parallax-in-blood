@@ -1,0 +1,24 @@
+namespace playtest
+
+test "inspection names the first changed packed byte or a change in length" {
+    let none:Vec<u8> = []
+    assert own_difference(none,none).is_none()
+    let a=[0u8,1,2]
+    let b=[0u8,255,3]
+    assert own_difference(a,a).is_none()
+    let .Some(change)=own_difference(a,b) else { assert false; return }
+    assert change.field=="game.bytes[1]" && change.left=="1" && change.right=="255"
+    let .Some(grew)=own_difference(none,b) else { assert false; return }
+    assert grew.field=="game.length" && grew.left=="0" && grew.right=="3"
+    let .Some(shrank)=own_difference(a,b[0..2]) else { assert false; return }
+    assert shrank.field=="game.length" && shrank.left=="3" && shrank.right=="2"
+}
+
+test "inspection checks the last available byte of the largest Game" {
+    let a:Vec<u8> = []
+    for _ in 0u64..play.GAME_ROOM { a.push(0) }
+    let b=a.clone()
+    b[play.GAME_ROOM-1]=1
+    let .Some(change)=own_difference(a,b) else { assert false; return }
+    assert change.offset==play.GAME_ROOM-1 && change.left=="0" && change.right=="1"
+}

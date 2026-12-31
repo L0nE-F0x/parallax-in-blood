@@ -1,0 +1,149 @@
+namespace play
+
+// How a scene sounds beside its files: the room around the player, what walls
+// take away, and the beds of wind, rain, water and insects that the engine
+// makes itself. Hosts ask here, so both players hear the same. Reading only:
+// nothing is part of a state, a save or a digest.
+pub const SPACES:[str;6] = ["none","outside","wood","room","hall","cave"]
+pub const ROOM_WORDS:u64 = 9
+pub const R_SPACE:u64 = 0
+pub const R_ECHO:u64 = 1
+pub const R_WALLS:u64 = 2
+pub const R_WIND:u64 = 3
+pub const R_RAIN:u64 = 4
+pub const R_WATER:u64 = 5
+pub const R_INSECTS:u64 = 6
+pub const R_DUCK:u64 = 7
+pub const R_CROSS:u64 = 8
+/// What a scene without the row has.
+pub const PLAIN_ROOM:[i32;9] = [0,100,100,0,0,0,0,35,15]
+
+priv fn room_system() -> System {
+    // Short notes: every agent reads them in the list of tools.
+    System { name:"room",
+        note:"How the scene sounds, and ambience of the engine",
+        fields:[Field { name:"space",kind:"enum",high:5,names:words(SPACES),note:"Its echo" },
+                whole("echo",0,200,100,"%",""),
+                whole("walls",0,100,100,"%","What solids, doors and hills dull"),
+                whole("wind",0,100,0,"%","Rises with rain and clouds"),
+                whole("rain",0,100,0,"%","While it rains"),
+                whole("water",0,100,0,"%","At the nearest water of a basin"),
+                whole("insects",0,100,0,"%","At dusk and night"),
+                whole("duck",0,100,35,"%","Of music and loops left under a voice"),
+                whole("cross",0,200,15,"0.1 s","Crossfade between music")] }
+}
+
+pub fn room_of(doc:Doc) -> [i32;9] {
+    let out=PLAIN_ROOM
+    if doc.table(ROOM) is .Some(t) { for i in 0u64..ROOM_WORDS { out[i]=doc.systems[t].rows[0][i] } }
+    out
+}
+
+/// The same from a payload, for hosts without the scene.
+pub fn room_in(payload:[u8]) -> [i32;9] {
+    if unpack(payload) is .Some(pair) { room_of(pair.0) } else { PLAIN_ROOM }
+}
+
+/// How loud each bed is, 0 to 1: wind, rain and insects. `rain`, `night` and
+/// `cloud` are those of the picture, 0 to 1. Gusts come and go with the time.
+pub fn beds(room:[i32;9],rain:f64,night:f64,cloud:f64,seconds:f64) -> [f64;3] {
+    let part=[limit(rain,0.0,1.0),limit(night,0.0,1.0),limit(cloud,0.0,1.0)]
+    let turn=seconds/60.0
+    let gust=0.62+0.22*sin_cos(turn*5.3-(turn*5.3).floor()).0+0.16*sin_cos(turn*13.7-(turn*13.7).floor()).0
+    let weather=0.45+0.55*larger(part[0],part[2]*0.6)
+    [tenths(room[R_WIND])*0.1*weather*gust,tenths(room[R_RAIN])*0.1*part[0],tenths(room[R_INSECTS])*0.1*part[1]*(1.0-0.8*part[0])]
+}
+
+// ---- Walls ---------------------------------------------------------------
+
+/// Metres of a straight line that lie inside a solid.
+priv fn metres_in(b:Block,from:[f64;3],to:[f64;3]) -> f64 {
+    let (fx,fz)=local(b,from[0]-b.x,from[2]-b.z)
+    let (tx,tz)=local(b,to[0]-b.x,to[2]-b.z)
+    // A round thing is as wide as the square inside it.
+    let half=[if b.round { b.reach*0.75 } else { b.half_x },if b.round { b.reach*0.75 } else { b.half_z }]
+    let (low,high)=(0.0f64,1.0f64)
+    for (a,d,least,most) in [(fx,tx-fx,-half[0],half[0]),(fz,tz-fz,-half[1],half[1]),(from[1],to[1]-from[1],b.y,b.y+b.tall)] {
+        if d.abs()<0.000001 {
+            if a<=least || a>=most { return 0.0 }
+            continue
+        }
+        let (p,q)=((least-a)/d,(most-a)/d)
+        low=larger(low,smaller(p,q))
+        high=smaller(high,larger(p,q))
+        if low>=high { return 0.0 }
+    }
+    let (dx,dy,dz)=(to[0]-from[0],to[1]-from[1],to[2]-from[2])
+    (high-low)*(dx*dx+dy*dy+dz*dz).sqrt()
+}
+
+/// How far a hill rises over a line, 1 from 1.5 m on. Sound finds its way over less.
+priv fn hill_over(land:Land,from:[f64;3],to:[f64;3]) -> f64 {
+    if !land.hills { return 0.0 }
+    let steps=std.num.min(32,(distance(to[0]-from[0],to[2]-from[2])*0.5).to_i32()+1)
+    let over=0.0f64
+    for k in 1i32..steps {
+        let t=k.to_f64()/steps.to_f64()
+        over=larger(over,ground_seen(land,from[0]+(to[0]-from[0])*t,from[2]+(to[2]-from[2])*t)-from[1]-(to[1]-from[1])*t)
+    }
+    smaller(1.0,over/1.5)
+}
+
+/// How much of a sound at x y z the solids and hills hold back from the ears of the
+/// player, 0 to 1. Seven lines are looked at, so a pillar takes little and the
+/// edge of a wall comes slowly. A solid that the sound or the player is in or
+/// on is no wall for it. Doors count while they are closed.
+pub fn behind(s:State,land:Land,x:f64,y:f64,z:f64) -> f64 {
+    let me=s.player.to_u64()
+    let ear=[s.objects[me].x,s.objects[me].y+s.tall[me]*0.88,s.objects[me].z]
+    let (dx,dz)=(x-ear[0],z-ear[2])
+    let long=distance(dx,dz)
+    if long<0.5 || long>120.0 { return 0.0 }
+    let near:Vec<Block> = []
+    footholds(s,land,(x+ear[0])*0.5,(z+ear[2])*0.5,long*0.5+1.0,me,mut near)
+    let walls:Vec<Block> = []
+    for b in near {
+        if b.tall<0.6 || (stands_in(b,x,z,0.05) && y>b.y-0.1 && y<b.y+b.tall+0.1) || (stands_in(b,ear[0],ear[2],0.0) && ear[1]>b.y) { continue }
+        walls.push(b)
+    }
+    if walls.is_empty() && !land.hills { return 0.0 }
+    let (ax,az)=(-dz/long*0.8,dx/long*0.8)
+    let held=0.0f64
+    for (side,up,share) in [(0.0f64,0.4f64,0.22f64),(0.6,0.4,0.17),(-0.6,0.4,0.17),(1.2,0.4,0.12),(-1.2,0.4,0.12),(0.3,1.6,0.1),(-0.3,1.6,0.1)] {
+        let to=[x+ax*side,y+up,z+az*side]
+        let from=[ear[0]+ax*side*0.3,ear[1],ear[2]+az*side*0.3]
+        let thick=0.0f64
+        for b in walls { thick+=metres_in(b,from,to) }
+        held+=share*larger(smaller(1.0,thick/0.08),hill_over(land,from,to))
+    }
+    held
+}
+
+/// The nearest running water, for its sound: x, y, z and how loud, 0 to 1.
+/// Still water is a quarter as loud as a brook.
+pub fn brook(s:State) -> [f64;4] {
+    let out=[0.0f64;4]
+    if !uses(s,WATER) { return out }
+    let me=s.player.to_u64()
+    let sum=0.0f64
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        for iz in 0u32..p.nz { for ix in 0u32..p.nx {
+            let c=column(s.parts.water,(p.first+iz*p.nx+ix).to_u64())
+            if c.h<=0.02 { continue }
+            let (x,z)=(p.x+(ix.to_f64()+0.5)*p.step,p.z+(iz.to_f64()+0.5)*p.step)
+            let d=distance(x-s.objects[me].x,z-s.objects[me].z)
+            if d>=30.0 { continue }
+            let near=1.0-larger(0.0,d-2.0)/28.0
+            let loud=near*near*(0.25+0.75*smaller(1.0,distance(c.vx,c.vz)/0.6))
+            let w=loud*loud*loud
+            out[0]+=x*w
+            out[1]+=(c.bed+c.h)*w
+            out[2]+=z*w
+            sum+=w
+            out[3]=larger(out[3],loud)
+        } }
+    }
+    if sum>0.0 { for i in 0u64..3 { out[i]/=sum } }
+    out
+}

@@ -1,0 +1,324 @@
+namespace figures
+
+// Which joints of a model are legs, spine and head. Names decide when they say
+// so: generated characters, Mixamo, Blender, Unreal, 3ds Max, VRM and the like.
+// Otherwise the shape does: mirrored chains that end at the ground are legs.
+// Anything less clear is no figure, and a host poses it as it always did.
+pub const MOST_JOINTS:u64 = 256
+priv const MOST_LEGS:u64 = 4
+
+pub struct Bones {
+    pub names:Vec<str> = []
+    pub parents:Vec<i32> = []      // nearest joint above, or -1
+    pub inverse:Vec<f32> = []      // 16 numbers a joint, by columns, as in glTF
+}
+
+@derive(Copy)
+priv struct Spot { joint:u64 = 0, at:[f64;3] = [0.0;3], own:f64 = 1.0 }  // the rest hangs on the shin
+
+@derive(Copy)
+priv struct Leg {
+    thigh:u64 = 0
+    shin:u64 = 0
+    ankle:u64 = 0
+    heel:Spot = Spot {}
+    tip:Spot = Spot {}
+    edge:[Spot;5] = [Spot {};5] // the rest of its outline, see OUTLINE
+    knee:[f64;2] = [0.0,1.0]    // where its knee mostly points, to the side and forward
+    fold:f64 = 0.5              // nearest that an ankle comes to its hip in a walk, as a part of the leg
+    dip:f64 = 0.0               // how far a walk or a run pushes the toes through the ground, likewise
+    home:[f64;3] = [0.0;3]      // middle of the sole when it stands
+    sole:f64 = 0.05             // from heel to tip
+    wide:f64 = 0.0              // half of it across
+    long:f64 = 0.0              // thigh and shin
+    flat:f64 = 0.0              // heel over tip when it stands
+}
+
+priv struct Body {
+    legs:Vec<Leg> = []          // left and right in turn, hind legs first
+    hips:i32 = -1
+    spine:Vec<u64> = []         // from the hips up to the neck
+    head:i32 = -1
+    arms:Vec<[u64;2]> = []      // upper and lower, left and right
+    order:Vec<u64> = []         // parents before children
+    loose:Vec<Loose> = []       // see life.blood
+    eyes:i32 = -1               // one joint that holds nothing but the eyes
+}
+
+priv struct Label { side:i32 = 0, end:i32 = 0, number:i32 = -1, key:str = "" }
+
+priv fn words_of(name:str) -> Vec<str> {
+    let out:Vec<str> = []
+    let b=std.bytes.of_str(name)
+    let now="" // in capitals as written, made small when it ends
+    let last=0i32 // 1 small, 2 capital, 3 digit
+    for i in 0u64..std.num.min(b.len(),128u64) {
+        let c=b[i]
+        let kind=if c>=97 && c<=122 { 1i32 } else if c>=65 && c<=90 { 2i32 } else if c>=48 && c<=57 { 3i32 } else { 0i32 }
+        let next=i+1<b.len() && b[i+1]>=97 && b[i+1]<=122
+        if kind==0 || (last!=0 && ((kind==3)!=(last==3) || (last==1 && kind==2) || (last==2 && kind==2 && next))) {
+            if !now.is_empty() { out.push(std.text.ascii_lower_str(now)); now="" }
+        }
+        if c==58 || c==124 || c==47 { out.clear() } // what stands before : | / names the file
+        if kind!=0 { now.push(name[i..i+1]) }
+        last=kind
+    }
+    if !now.is_empty() { out.push(std.text.ascii_lower_str(now)) }
+    out
+}
+
+priv fn label_of(name:str) -> Label {
+    let l=Label {}
+    for word in words_of(name) {
+        let w=word.clone()
+        // Glued sides, as in leftfoot.
+        for (long,side) in [("left",1i32),("right",2i32)] {
+            if w.starts_with(long) { l.side=side; w=w[long.len()..w.len()].clone() }
+        }
+        match w {
+            "" | "def" | "org" | "bip" | "biped" | "valve" | "j" | "cc" | "base" | "rig" | "bone" | "jnt" | "joint" | "sk" | "mixamorig" | "armature" | "character" | "c" | "b" => {}
+            "l" => { l.side=1 }
+            "r" => { l.side=2 }
+            "front" => { l.end=1 }
+            "hind" | "back" | "rear" => { l.end=2 }
+            "twist" | "roll" | "ik" | "fk" | "pole" | "target" | "ctrl" | "control" | "helper" | "mch" | "nub" | "socket" | "weapon" => { return Label {} }
+            _ => {
+                let n=std.num.parse_i32(w) ?? -1
+                if n>=0 { l.number=n } else { l.key.push(w) }
+            }
+        }
+    }
+    l
+}
+
+priv enum Part { Other, Thigh, Shin, Ankle, Leg, Arm, Fore, Hand, Hips, Head }
+
+priv fn part_named(l:Label) -> Part {
+    match l.key {
+        "thigh" | "upleg" | "upperleg" | "legupper" | "femur" => .Thigh
+        "shin" | "calf" | "lowerleg" | "leglower" | "lowleg" | "knee" | "tibia" => .Shin
+        "foot" | "ankle" | "paw" | "hoof" => .Ankle
+        "leg" => .Leg
+        "" => if l.side!=0 && l.end!=0 { Part.Leg } else { Part.Other }
+        "arm" | "upperarm" | "uparm" | "armupper" => .Arm
+        "forearm" | "lowerarm" | "armlower" | "fore" | "elbow" => .Fore
+        "hand" | "wrist" => .Hand
+        "hips" | "pelvis" => .Hips
+        "hip" => if l.side!=0 { Part.Thigh } else { Part.Hips }
+        "head" => .Head
+        _ => .Other
+    }
+}
+
+priv fn same_part(a:Part,b:Part) -> bool { a.rank()==b.rank() }
+priv fn Part.rank(p:Part) -> i32 {
+    match p { .Other => 0, .Thigh => 1, .Shin => 2, .Ankle => 3, .Leg => 4, .Arm => 5, .Fore => 6, .Hand => 7, .Hips => 8, .Head => 9 }
+}
+
+priv fn is_below(parents:Vec<i32>,child:u64,top:u64) -> bool {
+    let at=parents[child]
+    for _ in 0u64..parents.len() {
+        if at<0 { return false }
+        if at.to_u64()==top { return true }
+        at=parents[at.to_u64()]
+    }
+    false
+}
+
+/// The first joint of this part, side and end that lies below `top`.
+priv fn find_part(labels:Vec<Label>,parts:Vec<Part>,order:Vec<u64>,parents:Vec<i32>,want:Part,side:i32,end:i32,number:i32,top:i32) -> Option<u64> {
+    for j in order {
+        if !same_part(parts[j],want) || labels[j].side!=side || labels[j].end!=end { continue }
+        if number>=0 && !(labels[j].number==number || (number==1 && labels[j].number<0)) { continue }
+        if top>=0 && !is_below(parents,j,top.to_u64()) { continue }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn named_leg(labels:Vec<Label>,parts:Vec<Part>,order:Vec<u64>,parents:Vec<i32>,side:i32,end:i32) -> Option<[u64;3]> {
+    let thigh=find_part(labels,parts,order,parents,.Thigh,side,end,-1,-1)
+    if thigh is .None {
+        // legL, leg2L and leg3L of a generated character.
+        let a=find_part(labels,parts,order,parents,.Leg,side,end,1,-1) ?? return .None
+        let b=find_part(labels,parts,order,parents,.Leg,side,end,2,a.to_i32()) ?? {
+            let shin=find_part(labels,parts,order,parents,.Shin,side,end,-1,a.to_i32()) ?? return .None
+            return .Some([a,shin,find_part(labels,parts,order,parents,.Ankle,side,end,-1,shin.to_i32()) ?? return .None])
+        }
+        let c=find_part(labels,parts,order,parents,.Leg,side,end,3,b.to_i32()) ?? { find_part(labels,parts,order,parents,.Ankle,side,end,-1,b.to_i32()) ?? return .None }
+        return .Some([a,b,c])
+    }
+    let a=thigh ?? return .None
+    let b=find_part(labels,parts,order,parents,.Shin,side,end,-1,a.to_i32()) ?? { find_part(labels,parts,order,parents,.Leg,side,end,-1,a.to_i32()) ?? return .None }
+    .Some([a,b,find_part(labels,parts,order,parents,.Ankle,side,end,-1,b.to_i32()) ?? return .None])
+}
+
+/// Does this stand like a leg? Down to the ground, and no part of it a stub.
+priv fn stands(at:Vec<[f64;3]>,leg:[u64;3]) -> bool {
+    let (a,b,c)=(at[leg[0]],at[leg[1]],at[leg[2]])
+    let (upper,lower_)=(length3(less(b,a)),length3(less(c,b)))
+    upper>=0.012 && lower_>=0.012 && upper+lower_>=0.05 && upper<4.0*lower_ && lower_<4.0*upper &&
+        a[1]-c[1]>=0.5*(upper+lower_) && c[1]<0.4*a[1]+0.03 && c[1]> -0.05
+}
+
+priv fn mirrored(at:Vec<[f64;3]>,l:[u64;3],r:[u64;3]) -> bool {
+    for i in 0u64..3 {
+        let (a,b)=(at[l[i]],at[r[i]])
+        // A stance may put one foot forward, so only the hips are strict.
+        let slack=if i==0 { 0.05 } else { 0.16 }
+        if (a[1]-b[1]).abs()>slack || (a[2]-b[2]).abs()>slack*2.0 { return false }
+    }
+    let (a,b)=(length3(less(at[l[1]],at[l[0]])),length3(less(at[r[1]],at[r[0]])))
+    at[l[0]][0]>at[r[0]][0]+0.004 && a<b*1.25 && b<a*1.25
+}
+
+/// A chain of joints from `top` down to the lowest joint under it.
+priv fn chain_below(children:Vec<Vec<u64>>,lowest:Vec<f64>,top:u64) -> Vec<u64> {
+    let out:Vec<u64> = [top]
+    let at=top
+    while !children[at].is_empty() && out.len()<16 {
+        let best=children[at][0]
+        for c in children[at] { if lowest[c]<lowest[best]-1e-9 { best=c } }
+        out.push(best)
+        at=best
+    }
+    out
+}
+
+/// Thigh, shin and ankle in a chain without telling names.
+priv fn shaped_leg(at:Vec<[f64;3]>,chain_:Vec<u64>) -> Option<[u64;3]> {
+    if chain_.len()<3 { return .None }
+    let first=0u64
+    let whole=0.0
+    for i in 1u64..chain_.len() { whole+=length3(less(at[chain_[i]],at[chain_[i-1]])) }
+    // A short joint in the hips, or one that only goes sideways, is no thigh.
+    let step=less(at[chain_[1]],at[chain_[0]])
+    if chain_.len()>3 && (length3(step)<0.15*whole || step[1]> -0.5*length3(step)) { first=1 }
+    let top=at[chain_[first]][1]
+    let last=chain_.len()-1
+    for i in first+2..chain_.len() { if at[chain_[i]][1]<0.32*top { last=i; break } }
+    if last<first+2 { return .None }
+    let goal=0.0
+    for i in first+1..=last { goal+=length3(less(at[chain_[i]],at[chain_[i-1]])) }
+    let mid=first+1
+    let best=1e9
+    let way=0.0
+    for i in first+1..last {
+        way+=length3(less(at[chain_[i]],at[chain_[i-1]]))
+        if (way-goal*0.5).abs()<best { best=(way-goal*0.5).abs(); mid=i }
+    }
+    .Some([chain_[first],chain_[mid],chain_[last]])
+}
+
+priv fn shaped_legs(at:Vec<[f64;3]>,children:Vec<Vec<u64>>,order:Vec<u64>) -> Vec<[u64;3]> {
+    let lowest:Vec<f64> = [p[1] for p in at]
+    let last=order.len()
+    while last>0 {
+        last-=1
+        for c in children[order[last]] { lowest[order[last]]=lower(lowest[order[last]],lowest[c]) }
+    }
+    let found:Vec<[u64;3]> = []
+    let middle:Vec<f64> = []    // a long tail moves the middle of a model
+    for j in order {
+        if children[j].len()<2 { continue }
+        for c in children[j] {
+            if lowest[c]>0.16 || at[c][1]-lowest[c]<0.05 || (at[c][0]-at[j][0]).abs()<0.004 { continue }
+            let leg=shaped_leg(at,chain_below(children,lowest,c)) ?? continue
+            if stands(at,leg) { found.push(leg); middle.push(at[j][0]) }
+        }
+    }
+    let out:Vec<[u64;3]> = []
+    for i in 0u64..found.len() { if at[found[i][0]][0]>middle[i] {
+        let l=found[i]
+        let axis=2.0*middle[i]
+        let mate=0u64
+        let near=1e9
+        let some=false
+        for k in 0u64..found.len() {
+            let r=found[k]
+            if at[r[0]][0]>=middle[k] || !mirrored(at,l,r) { continue }
+            let d=length3([at[l[0]][0]+at[r[0]][0]-axis,at[l[0]][1]-at[r[0]][1],at[l[0]][2]-at[r[0]][2]])
+            if d<near && d<0.05 { near=d; mate=k; some=true }
+        }
+        if some { out.push(l); out.push(found[mate]) }
+    } }
+    out
+}
+
+priv fn common(parents:Vec<i32>,a:u64,b:u64) -> i32 {
+    let at=parents[a]
+    for _ in 0u64..parents.len() {
+        if at<0 { return -1 }
+        if is_below(parents,b,at.to_u64()) { return at }
+        at=parents[at.to_u64()]
+    }
+    -1
+}
+
+/// `at` is where the joints are in the standing pose. No legs mean no figure.
+priv fn read_body(bones:Bones,at:Vec<[f64;3]>) -> Body {
+    let n=bones.parents.len()
+    let b=Body {}
+    let children:Vec<Vec<u64>> = [[] for _ in 0u64..n]
+    let todo:Vec<u64> = []
+    for j in 0u64..n {
+        let p=bones.parents[j]
+        if p<0 { todo.push(j) } else if p.to_u64()<n { children[p.to_u64()].push(j) }
+    }
+    let k=0u64
+    while k<todo.len() {
+        for c in children[todo[k]] { todo.push(c) }
+        k+=1
+    }
+    b.order=move todo
+    if b.order.len()!=n { return Body {} } // a loop, or a parent that is not there
+    let labels:Vec<Label> = [label_of(name) for name in bones.names]
+    let parts:Vec<Part> = [part_named(l) for l in labels]
+
+    let legs:Vec<[u64;3]> = []
+    for end in [0i32,2,1] {
+        let l=named_leg(labels,parts,b.order,bones.parents,1,end) ?? continue
+        let r=named_leg(labels,parts,b.order,bones.parents,2,end) ?? continue
+        // Some rigs face the other way round, which only swaps the names.
+        if stands(at,l) && stands(at,r) {
+            if mirrored(at,l,r) { legs.push(l); legs.push(r) } else if mirrored(at,r,l) { legs.push(r); legs.push(l) }
+        }
+    }
+    let arms:Vec<[u64;3]> = []
+    for side in [1i32,2] {
+        let upper=find_part(labels,parts,b.order,bones.parents,.Arm,side,0,-1,-1) ?? continue
+        let fore=find_part(labels,parts,b.order,bones.parents,.Fore,side,0,-1,upper.to_i32()) ?? continue
+        b.arms.push([upper,fore])
+        arms.push([upper,fore,find_part(labels,parts,b.order,bones.parents,.Hand,side,0,-1,fore.to_i32()) ?? continue])
+    }
+    if b.arms.len()!=2 { b.arms=[] }
+    // An animal on a rig for people walks on its hands.
+    if legs.len()==2 && arms.len()==2 && at[arms[0][2]][1]<0.16 && stands(at,arms[0]) && stands(at,arms[1]) && mirrored(at,arms[0],arms[1]) {
+        legs.push(arms[0])
+        legs.push(arms[1])
+        b.arms=[]
+    }
+    if legs.len()!=2 && legs.len()!=4 { legs=shaped_legs(at,children,b.order) }
+    if legs.len()!=2 && legs.len()!=4 { return Body {} }
+    if legs.len()==4 && at[legs[0][0]][2]>at[legs[2][0]][2] { legs=[legs[2],legs[3],legs[0],legs[1]] }
+    for l in legs {
+        b.legs.push(Leg { thigh:l[0],shin:l[1],ankle:l[2],long:length3(less(at[l[1]],at[l[0]]))+length3(less(at[l[2]],at[l[1]])) })
+    }
+    b.hips=common(bones.parents,legs[0][0],legs[1][0])
+    let head= -1i32
+    for j in b.order { if same_part(parts[j],.Head) && labels[j].side==0 { head=j.to_i32(); break } }
+    if head>=0 {
+        let up=bones.parents[head.to_u64()]
+        let path:Vec<u64> = []
+        while up>=0 && up!=b.hips && path.len()<12 { path.push(up.to_u64()); up=bones.parents[up.to_u64()] }
+        // A head that hangs somewhere else is none that a spine turns.
+        if (up==b.hips || b.hips<0) && at[head.to_u64()][1]>at[legs[0][0]][1]-0.05 {
+            b.head=head
+            path.reverse()
+            b.spine=move path
+        }
+    }
+    for j in b.order { if labels[j].key=="eyes" && children[j].is_empty() { b.eyes=j.to_i32() } }
+    b.loose=find_loose(b,labels,bones.parents,at,children)
+    b
+}

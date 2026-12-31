@@ -185,7 +185,7 @@ class GenerateTests(unittest.TestCase):
         self.assertIn("There is: mine, triposr", self.make(True, picture="chair.png", generator="other"))
         self.assertIn("no picture stool.png", self.make(True, picture="stool.png"))
         os.symlink(self.library / "Bay/imports/chair.png", self.library / "Bay/imports/link.png")
-        self.assertIn("linked", self.make(True, picture="link.png"))
+        self.assertIn("link.png is not a regular file", self.make(True, picture="link.png"))
         (self.library / "Bay/imports/text.png").write_text("not a picture")
         self.assertIn("PNG, JPEG or WebP", self.make(True, picture="text.png"))
         self.assertEqual(self.leftovers(), [])

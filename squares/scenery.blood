@@ -7,7 +7,7 @@ pub fn scenery_targets(doc:play.Doc,w:regions.World,folder:str) -> Option<play.I
     let used=0u64
     for i in 0u64..doc.rules.len() {
         let r=doc.rules[i]
-        if r[3]!=play.REMOVE_SCENERY { continue }
+        if !play.world_action(r[3]) { continue }
         used+=1
         if used>play.MAX_RULES || r[4]<1 || r[4]>play.ID_LIMIT || r[5]<0 || r[5]>4095 {
             return .Some(play.Issue { code:"scenery_target",id:r[4],message:"Invalid streamed placement or square in rule $i." })
@@ -18,7 +18,7 @@ pub fn scenery_targets(doc:play.Doc,w:regions.World,folder:str) -> Option<play.I
     let previous= -1i32
     for i in 0u64..doc.rules.len() {
         let r=doc.rules[i]
-        if r[3]!=play.REMOVE_SCENERY { continue }
+        if !play.world_action(r[3]) { continue }
         let (rx,rz)=(r[5]%64-32,r[5]/64-32)
         let id=r[4]
         let hint="Rule $i removes placement $id in square ($rx,$rz)."
@@ -42,6 +42,46 @@ pub fn scenery_targets(doc:play.Doc,w:regions.World,folder:str) -> Option<play.I
         if !found {
             return .Some(play.Issue { code:"scenery_target",id,message:"$hint That ID is absent. Query the current world and retarget the rule." })
         }
+    }
+    .None
+}
+
+/// Do the things that act fit this level? Only a check and a pack ask, because
+/// it reads every square that has some. In play one that does not fit is scenery.
+pub fn actor_targets(doc:play.Doc,w:regions.World,folder:str) -> Option<play.Issue> needs { std.sys.Fs } {
+    if doc.table(play.STREAMING).is_none() { return .None }
+    let waiting:Vec<(u64,i32,i32)> = []
+    for i in 0u64..doc.rules.len() { if play.streamed_subject(doc,doc.rules[i]) { waiting.push((i,doc.rules[i][0],doc.rules[i][1])) } }
+    let known:Set<i32> = []
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for n in 0u64..w.regions.to_u64() {
+        let r=w.rows[n]
+        if r.acting==0 { continue }
+        let data=std.sys.Fs.read_regular_bounded_nofollow("$folder/${r.rx}_${r.rz}.pxs",regions.SCENE_BYTES) ?? {
+            return .Some(play.Issue { code:"streamed_actor",id:0,message:"Cannot read the square (${r.rx},${r.rz}). Restore it or rebuild the world index." })
+        }
+        let code=regions.read_region(w,n,data.view_of(),mut items.view_of_mut())
+        if code!=regions.OK { return .Some(play.Issue { code:"streamed_actor",id:0,message:"Square (${r.rx},${r.rz}): ${regions.reason(code)}" }) }
+        for k in 0u64..r.count.to_u64() {
+            let p=items[k]
+            if p.flags&regions.ACTS==0 { continue }
+            let role=if known.contains(p.template) { -1 } else { play.template_role(doc,p.template) }
+            if role==0 || (role>0 && !play.streams(role)) {
+                return .Some(play.Issue { code:"streamed_actor",id:p.id,
+                    message:"Placement ${p.id} in square (${r.rx},${r.rz}) copies ${p.template}, which is no template that can stand in a square. Use a pickup, power, hazard, enemy, wall, turret, crate or platform with the template flag." })
+            }
+            known.insert(p.template)
+            let mine=play.template_role(doc,p.template)
+            for q in waiting {
+                if q.2==p.id && !play.counts_or_breaks(q.1,mine) {
+                    return .Some(play.Issue { code:"rule_target",id:p.id,message:"Rule ${q.0} waits for ${play.EVENTS[q.1.to_u64()]} on placement ${p.id}, and a ${play.ROLES[mine.to_u64()]} never does that." })
+                }
+            }
+            waiting.retain(|q| q.2!=p.id)
+        }
+    }
+    if !waiting.is_empty() {
+        return .Some(play.Issue { code:"rule_target",id:waiting[0].2,message:"Rule ${waiting[0].0} waits for placement ${waiting[0].2}, which is neither in the scene nor acts in the world." })
     }
     .None
 }

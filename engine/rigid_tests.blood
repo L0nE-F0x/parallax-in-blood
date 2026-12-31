@@ -1,0 +1,340 @@
+namespace engine
+
+priv fn loose(id:u32,x:f64,y:f64,z:f64,size:[f64;3],kg:f64) -> Rigid {
+    Rigid { body:BoxBody { id,center:[x,y,z],size,kg,friction:0.6 } }
+}
+
+priv fn loose_world(move things:Vec<Rigid>) -> RigidWorld {
+    let movers=things.len()
+    RigidWorld { things:move things,movers,gravity:25.0 }
+}
+
+priv fn rigid_run(mut w:RigidWorld,mut m:RigidMemory,ticks:i32) { for _ in 0i32..ticks { rigid_step(mut w,mut m) } }
+
+priv fn all_asleep(w:RigidWorld) -> bool {
+    for i in 0u64..w.movers { if w.things[i].quiet<RIGID_QUIET { return false } }
+    true
+}
+
+test "a tower of ten stands still, sleeps, and wakes when a brick goes" {
+    let w=loose_world([loose(i+1,0.0,0.5+i.to_f64(),0.0,[1.0;3],40.0) for i in 0u32..10])
+    let m=RigidMemory {}
+    rigid_run(mut w,mut m,400)
+    assert all_asleep(w)
+    for i in 0u64..10 {
+        let c=w.things[i].body.center
+        assert c[0].abs()<0.005 && c[2].abs()<0.005 && (c[1]-0.5-i.to_f64()).abs()<0.02
+    }
+    let before=w.things[9].body.center[1]
+    // Nine bricks press on the lowest. Friction on both of its sides stops it
+    // after v²/2a = 14²/(2·285) = 0.34 m, and the tower still stands on it.
+    w.things[0].body.velocity=[14.0,0.0,0.0]
+    w.things[0].quiet=0
+    rigid_run(mut w,mut m,400)
+    assert all_asleep(w) && w.things[9].body.center[1]>before-0.02
+    let far=w.things[0].body.center[0]
+    assert far>0.25 && far<0.45
+    // At 30 m/s it leaves, and the rest comes down.
+    w.things[0].body.velocity=[30.0,0.0,0.0]
+    w.things[0].quiet=0
+    rigid_run(mut w,mut m,1200)
+    assert w.things[9].body.center[1]<before-0.7 && all_asleep(w)
+    for i in 0u64..10 { assert w.things[i].body.center[1]>0.45 }
+}
+
+test "a pyramid of bodies is at rest within a second and every pile sleeps alone" {
+    let things:Vec<Rigid> = []
+    let id=1u32
+    for row in 0i32..6 { for k in 0i32..6-row {
+        things.push(loose(id,(k.to_f64()+row.to_f64()*0.5)*1.05,0.5+row.to_f64(),0.0,[1.0;3],40.0))
+        id+=1
+    } }
+    // One far away that keeps spinning in the air of a high fall.
+    things.push(loose(id,60.0,700.0,0.0,[1.0;3],5.0))
+    let w=loose_world(move things)
+    let m=RigidMemory {}
+    rigid_run(mut w,mut m,300)
+    for i in 0u64..21 { assert w.things[i].quiet==RIGID_QUIET }
+    assert w.things[21].quiet==0
+}
+
+test "what is steeper than its friction slides, and what is not stays" {
+    for (mu,slides) in [(0.9f64,false),(0.3f64,true)] {
+        // A slope of 30 degrees. tan is 0.577.
+        let half=0.25881904510252074f64
+        let slope=Rigid { body:BoxBody { id:200,center:[0.0,5.0,0.0],size:[20.0,1.0,4.0],rotation:[0.0,0.0,half,0.9659258262890683],kg:0.0,friction:mu } }
+        let up=[-0.5f64,0.8660254037844386,0.0]
+        let box=loose(1,0.0,0.0,0.0,[1.0;3],20.0)
+        box.body.center=plus3([0.0,5.0,0.0],up,1.0)
+        box.body.rotation=slope.body.rotation
+        box.body.friction=mu
+        let w=RigidWorld { things:[box,slope],movers:1,gravity:10.0 }
+        let m=RigidMemory {}
+        rigid_run(mut w,mut m,120)
+        let d=sub3(w.things[0].body.center,box.body.center)
+        let far=bd(d,d).sqrt()
+        if slides {
+            // g (sin - mu cos) t²/2 after one second
+            assert (far-0.5*10.0*(0.5-0.3*0.8660254037844386)).abs()<0.12
+        } else { assert far<0.01 }
+    }
+}
+
+test "a ball rolls, bounces by its number and a box does not" {
+    let ball=loose(1,0.0,3.0,0.0,[0.6;3],5.0)
+    ball.kind=RIGID_BALL
+    ball.body.bounce=0.7
+    ball.body.velocity=[2.0,0.0,0.0]
+    let w=loose_world([ball])
+    let m=RigidMemory {}
+    let hit=0u32
+    let high=0.0f64
+    for t in 0u32..240 {
+        rigid_step(mut w,mut m)
+        if hit==0 && w.things[0].struck>5.0 { hit=t }
+        if hit>0 { high=std.num.max(high,w.things[0].body.center[1]) }
+    }
+    // It fell 2.7 m, and half of that is 0.7 squared.
+    assert hit>40 && high>1.4 && high<1.75
+    assert w.things[0].body.velocity[0]>1.0 && w.things[0].body.spin[2]< -2.0
+}
+
+priv fn shoved(kg:f64) -> f64 {
+    let hand=Rigid { body:BoxBody { id:200,center:[-1.05,0.9,0.0],size:[0.6,1.8,0.6],velocity:[2.0,0.0,0.0],kg:0.0 },kind:RIGID_POST,most:3600.0 }
+    let w=RigidWorld { things:[loose(1,0.0,0.5,0.0,[1.0;3],kg),hand],movers:1,gravity:25.0 }
+    let m=RigidMemory {}
+    for _ in 0i32..60 {
+        rigid_step(mut w,mut m)
+        w.things[1].body.center[0]+=2.0/120.0
+    }
+    w.things[0].body.center[0]
+}
+
+test "a pusher with little strength cannot lift or shove what is heavy" {
+    assert shoved(20.0)>0.3 && shoved(2000.0)<0.01
+}
+
+priv fn pinned(kind:u32,a:u64,b:u64,at:[f64;3],to:[f64;3]) -> RigidJoint {
+    RigidJoint { kind,a,b,at,to,axis:[0.0,0.0,1.0],axis_b:[0.0,0.0,1.0],side:[1.0,0.0,0.0],side_b:[1.0,0.0,0.0] }
+}
+
+test "a bridge of twelve planks hangs between two banks and carries a load" {
+    let things:Vec<Rigid> = []
+    for i in 0u32..12 { things.push(loose(i+1,-5.5+i.to_f64(),4.0,0.0,[0.96,0.1,1.6],12.0)) }
+    things.push(loose(13,0.0,4.7,0.0,[0.8;3],80.0))
+    let w=loose_world(move things)
+    let world=13u64
+    w.joints.push(pinned(JOINT_HINGE,0,world,[-0.5,0.0,0.0],[-6.0,4.0,0.0]))
+    for i in 1u64..12 { w.joints.push(pinned(JOINT_HINGE,i,i-1,[-0.5,0.0,0.0],[0.5,0.0,0.0])) }
+    w.joints.push(pinned(JOINT_HINGE,11,world,[0.5,0.0,0.0],[5.96,4.0,0.0]))
+    let m=RigidMemory {}
+    rigid_run(mut w,mut m,900)
+    // The rope of planks is a little longer than the gap, so it sags, and holds.
+    let load=w.things[12].body
+    assert load.center[1]>2.6 && load.center[1]<4.6 && load.center[0].abs()<1.0
+    for j in w.joints {
+        let b=if j.b==world { BoxBody {} } else { w.things[j.b].body }
+        let (p,q)=joint_ends(w.things[j.a].body,b,j)
+        let d=sub3(q,p)
+        assert bd(d,d).sqrt()<0.03
+    }
+    assert all_asleep(w)
+}
+
+test "a gate turns to its stop, a motor brings it back, and the axis stays" {
+    let w=loose_world([loose(1,1.0,1.0,0.0,[2.0,1.8,0.1],30.0)])
+    let j=RigidJoint { kind:JOINT_HINGE,a:0,b:1,at:[-1.0,0.0,0.0],to:[0.0,1.0,0.0],axis:[0.0,1.0,0.0],axis_b:[0.0,1.0,0.0],
+        side:[1.0,0.0,0.0],side_b:[1.0,0.0,0.0],limited:true,low:-1.5,high:1.0 }
+    w.joints.push(j)
+    let m=RigidMemory {}
+    w.things[0].body.spin=[0.0,4.0,0.0]
+    w.things[0].body.velocity=[0.0,0.0,-4.0]
+    let most=0.0f64
+    for _ in 0i32..240 {
+        rigid_step(mut w,mut m)
+        most=std.num.max(most,joint_angle(w.things[0].body,BoxBody {},w.joints[0]))
+    }
+    assert most>0.98 && most<1.02
+    w.joints[0].turn= -2.0
+    w.joints[0].force=400.0
+    w.things[0].quiet=0
+    rigid_run(mut w,mut m,300)
+    let angle=joint_angle(w.things[0].body,BoxBody {},w.joints[0])
+    assert (angle+1.5).abs()<0.02 && (w.things[0].body.center[1]-1.0).abs()<0.01
+    let up=turned3(w.things[0].body.rotation,[0.0,1.0,0.0])
+    assert up[1]>0.9999
+}
+
+test "a load on a rope swings and never gets longer, a spring settles where it should" {
+    let w=loose_world([loose(1,3.0,6.0,0.0,[0.5;3],50.0),loose(2,20.0,5.0,0.0,[0.5;3],10.0)])
+    w.joints.push(RigidJoint { kind:JOINT_ROPE,a:0,b:2,at:[0.0,0.25,0.0],to:[0.0,6.25,0.0],length:3.0 })
+    w.joints.push(RigidJoint { kind:JOINT_SPRING,a:1,b:2,at:[0.0,0.25,0.0],to:[20.0,8.0,0.0],length:1.0,stiff:250.0,damp:40.0 })
+    let m=RigidMemory {}
+    let (left,long)=(0.0f64,0.0f64)
+    for _ in 0i32..600 {
+        rigid_step(mut w,mut m)
+        let (p,q)=joint_ends(w.things[0].body,BoxBody {},w.joints[0])
+        let d=sub3(q,p)
+        long=std.num.max(long,bd(d,d).sqrt())
+        left=std.num.min(left,w.things[0].body.center[0])
+    }
+    assert long<3.02 && left< -2.2
+    // 10 kg at 25 m/s² stretch 250 N/m by one metre.
+    assert (w.things[1].body.center[1]-(8.0-2.0-0.25)).abs()<0.02
+}
+
+test "a rope gives a little under a jerk, holds what it can and tears above that" {
+    // 50 kg weigh 1250 N. The slack is what it falls before the rope is tight.
+    for (strong,slack,tears) in [(1300.0f64,0.0f64,false),(1200.0,0.0,true),(12000.0,0.3,false),(2500.0,0.3,true)] {
+        let w=loose_world([loose(1,0.0,8.75-1.0+slack,0.0,[0.5;3],50.0)])
+        w.joints=[RigidJoint { kind:JOINT_ROPE,a:0,b:1,at:[0.0,0.25,0.0],to:[0.0,9.0,0.0],length:1.0,strong }]
+        let m=RigidMemory {}
+        let (torn,most)=(false,0.0f64)
+        for _ in 0i32..240 {
+            rigid_step(mut w,mut m)
+            torn=torn || w.joints[0].torn
+            most=std.num.max(most,w.joints[0].load)
+        }
+        assert torn==tears && most<=strong*1.0001
+        if !tears { assert (w.joints[0].load-1250.0).abs()<30.0 || w.things[0].quiet==RIGID_QUIET }
+    }
+    // One that is placed too long is a winch: it pulls in and does not tear.
+    let w=loose_world([loose(1,0.0,5.0,0.0,[0.5;3],50.0)])
+    w.joints=[RigidJoint { kind:JOINT_ROPE,a:0,b:1,at:[0.0,0.25,0.0],to:[0.0,9.0,0.0],length:1.0,strong:4000.0 }]
+    let m=RigidMemory {}
+    for _ in 0i32..600 { rigid_step(mut w,mut m); assert !w.joints[0].torn }
+    assert (w.things[0].body.center[1]-7.75).abs()<0.05
+}
+
+test "the angle of a point is that of the usual function" {
+    for i in 0i32..720 {
+        let a=(i-360).to_f64()*std.f64.PI/360.0*0.9999
+        assert (plain_angle(a.cos()*3.0,a.sin()*3.0)-a).abs()<0.000001
+    }
+}
+
+priv fn heap(n:u32) -> RigidWorld {
+    let things:Vec<Rigid> = []
+    for i in 0u32..n {
+        let t=loose(i+1,(i%3).to_f64()*0.7,1.0+i.to_f64()*0.8,(i%2).to_f64()*0.5,[0.6+(i%4).to_f64()*0.1,0.6,0.7],10.0+i.to_f64())
+        if i%5==4 { t.kind=RIGID_BALL; t.body.size=[0.7;3] }
+        things.push(t)
+    }
+    loose_world(move things)
+}
+
+test "two runs are the same in every bit, and one goes on from its memory" {
+    let (a,b)=(heap(24),heap(24))
+    let (m,o)=(RigidMemory {},RigidMemory {})
+    rigid_run(mut a,mut m,150)
+    rigid_run(mut b,mut o,150)
+    // A copy that lost its working storage, as after a save.
+    let c=loose_world([t for t in b.things])
+    let p=RigidMemory { keys:o.keys,spots:o.spots,push:o.push }
+    rigid_run(mut a,mut m,150)
+    rigid_run(mut c,mut p,150)
+    for i in 0u64..24 {
+        let (s,t)=(a.things[i].body,c.things[i].body)
+        assert s.center==t.center && s.rotation==t.rotation && s.velocity==t.velocity && s.spin==t.spin
+    }
+    assert m.keys==p.keys && m.push==p.push
+}
+
+priv struct Dice { at:u64 }
+priv fn Dice.between(mut d:Dice,a:f64,b:f64) -> f64 {
+    d.at=d.at.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    a+(b-a)*((d.at>>33)&0xffffffu64).to_f64()/16777216.0
+}
+
+/// Whether the middle of a body gets past a wall, or into a post, of 10 cm at x = 0. `sunk` is how
+/// deep the first one was in the wall at worst.
+priv fn slips(mut w:RigidWorld,mut d:Dice,round:bool,mut sunk:f64) -> bool {
+    let wall=loose(200,0.0,5.0,d.between(-0.1,0.1),if round { [0.1,100.0,0.1] } else { [0.1,100.0,100.0] },0.0)
+    if round { wall.kind=RIGID_POST }
+    w.things.push(wall)
+    w.gravity=0.0
+    w.ground=false
+    let m=RigidMemory {}
+    for _ in 0i32..60 {
+        rigid_step(mut w,mut m)
+        for i in 0u64..w.movers {
+            let c=w.things[i].body.center
+            let z=c[2]-wall.body.center[2]
+            if if round { c[0]*c[0]+z*z<0.002 } else { c[0]>0.0 } { return true }
+        }
+        sunk=std.num.max(sunk,rigid_room(w.things[0],rigid_frame(w.things[0])).high[0]+0.05)
+    }
+    false
+}
+
+test "nothing gets through a thin wall: not at 80 m/s, not when struck, not when squeezed" {
+    let d=Dice { at:17 }
+    let any=0.0f64
+    for speed in [5.0f64,20.0,40.0,80.0] { for k in 0u64..150 {
+        let small=d.between(0.1,0.6)
+        let ball=loose(2,-1.5-d.between(0.0,1.0),5.0,d.between(-0.3,0.3),[0.6;3],d.between(20.0,400.0))
+        ball.kind=RIGID_BALL
+        ball.body.velocity=[speed,0.0,0.0]
+        // Alone, turned and spinning.
+        let alone=loose(1,-1.0-d.between(0.0,1.0),5.0,d.between(-0.3,0.3),[small,small*0.4,small],d.between(1.0,200.0))
+        alone.body.velocity=[speed,d.between(-0.4,0.4)*speed,d.between(-0.1,0.1)*speed]
+        alone.body.spin=[d.between(-20.0,20.0),d.between(-20.0,20.0),d.between(-20.0,20.0)]
+        alone.body.bounce=d.between(0.0,1.0)
+        let one=loose_world([alone])
+        assert !slips(mut one,mut d,k%2==1,mut any)
+        // A light thing that waits just before the wall, awake or asleep, and the ball strikes it.
+        let light=loose(1,-0.05-small*0.5-d.between(0.01,0.3),5.0,0.0,[small;3],d.between(1.0,20.0))
+        light.quiet=if k%2==0 { RIGID_QUIET } else { 0 }
+        let two=loose_world([light,ball])
+        let sunk=0.0f64
+        assert !slips(mut two,mut d,false,mut sunk) && sunk<(if speed>40.0 { 0.35 } else { 0.2 })
+        // A thin door on a hinge or a rope, which the ball jams against the wall.
+        let door=loose(1,-0.1-d.between(0.05,0.4),5.0,0.0,[d.between(0.04,0.1),2.0,1.0],d.between(5.0,60.0))
+        let x=door.body.center[0]
+        let w=loose_world([door,ball,loose(3,x,8.0,0.0,[0.3;3],d.between(5.0,60.0))])
+        w.joints=if k%2==0 { [RigidJoint { kind:JOINT_ROPE,a:0,b:2,at:[0.0,1.0,0.0],to:[0.0,-0.15,0.0],length:1.9 }] } else {
+            [RigidJoint { kind:JOINT_HINGE,a:0,b:4,at:[0.0,0.0,-0.5],to:[x,5.0,-0.5],axis:[0.0,1.0,0.0],axis_b:[0.0,1.0,0.0],side:[1.0,0.0,0.0],side_b:[1.0,0.0,0.0] }] }
+        assert !slips(mut w,mut d,false,mut any)
+    } }
+}
+
+test "what falls on something light is not thrown back" {
+    for (ratio,speed) in [(10.0f64,15.0f64),(50.0,15.0),(200.0,45.0),(1000.0,45.0)] { for ball in [true,false] {
+        let light=loose(1,0.0,0.2,0.0,[0.4;3],4.0)
+        let heavy=loose(2,0.02,1.5,0.01,[1.0;3],4.0*ratio)
+        heavy.body.velocity=[0.0,-speed,0.0]
+        if ball { heavy.kind=RIGID_BALL }
+        let w=loose_world([light,heavy])
+        let m=RigidMemory {}
+        let (up,struck)=(0.0f64,0.0f64)
+        for _ in 0i32..240 {
+            rigid_step(mut w,mut m)
+            up=std.num.max(up,w.things[1].body.velocity[1])
+            struck=std.num.max(struck,w.things[1].struck)
+        }
+        assert up<speed*0.3 && struck>speed*0.9
+    } }
+}
+
+test "stacks of blocks that all differ stand for a minute" {
+    let d=Dice { at:41 }
+    for k in 0i32..40 {
+        let things:Vec<Rigid> = []
+        let y=0.0f64
+        for i in 0u32..(3+k%6).to_u32() {
+            let size=[d.between(0.6,1.4),d.between(0.3,1.0),d.between(0.6,1.4)]
+            things.push(loose(i+1,d.between(-0.1,0.1),y+size[1]*0.5,d.between(-0.1,0.1),size,d.between(10.0,60.0)))
+            y+=size[1]
+        }
+        let w=loose_world(move things)
+        let first:Vec<[f64;3]> = [t.body.center for t in w.things]
+        let m=RigidMemory {}
+        // Every fourth stack may not sleep, so that the solver alone has to hold it.
+        for _ in 0i32..(if k%4==0 { 7200 } else { 600 }) {
+            if k%4==0 { for i in 0u64..w.movers { w.things[i].quiet=0 } }
+            rigid_step(mut w,mut m)
+        }
+        assert k%4==0 || all_asleep(w)
+        for i in 0u64..w.movers { let e=sub3(w.things[i].body.center,first[i]); assert bd(e,e)<0.0004 }
+    }
+}

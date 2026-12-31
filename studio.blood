@@ -9,6 +9,7 @@ priv const COMBINE_DRAFT_KEY:i32 = 237
 priv const ASSIGN_KEY:i32 = 3000
 priv const IMPORT_KEY:i32 = 3030
 priv const DROP_KEY:i32 = 3060
+priv const END_NOW_KEY:i32 = 3565
 priv fn in_group(key:i32,first:i32) -> bool { key>=first && key<first+MAX_SLOTS }
 
 // The Hub, workbench and exported player use the same scene and renderer.
@@ -197,20 +198,21 @@ priv fn handle_studio(mut p:Project,mut j:Journey,key:i32,delta:Vec<f32>) needs 
         if lock<0 { notify_studio("Project busy or unavailable. Try importing again."); return }
         defer Desktop.project_unlock(lock)
         let path=if key==FORGE_KEY { "" } else { studio_path() ?? return }
-        let ticket=history_begin(p,false,slot) ?? {
-            notify_studio("Cannot save the old binding. Check the original model and space in .mcp-history.")
-            return
+        let old=project_asset_path(p,slot)
+        let was=p.manifest.clone()
+        let imported=if key!=FORGE_KEY { studio_import(mut p,mut j,slot,path) } else {
+            let ticket=history_begin(p,false,slot) ?? { notify_studio(HISTORY_BLOCKED); return }
+            let made=if forge.station(42,2) is .Some(bytes) { import_bytes(mut p,mut j,slot,"station.glb",bytes) } else { false }
+            history_finish(ticket,p.manifest)
+            if made { let _=studio_labels(p) }
+            made
         }
-        let imported=if key==FORGE_KEY {
-            if forge.station(42,2) is .Some(bytes) { import_bytes(mut p,mut j,slot,"station.glb",bytes) } else { false }
-        } else { project_import(mut p,mut j,slot,path) }
-        history_finish(ticket,p.manifest)
         if imported {
-            let _=studio_labels(p)
-            notify_studio(if p.adopted.is_empty() || key==FORGE_KEY { "Imported model and saved the project-wide slot reference." }
-                          else { short_text("Imported model and saved.${p.adopted}") })
-        } else { notify_studio(if p.problem.is_empty() { "Import failed. Check the model, models directory and manifest." }
-                               else { short_text("Not imported. ${p.problem}") }) }
+            if !old.is_empty() { remember_swap(mut j,slot,old,was,p.manifest) }
+            notify_studio(if old.is_empty() { short_text("Added ${model_name(project_asset_path(p,slot))} to the tray.${first_words(p.adopted)}") }
+                          else { short_text("${model_name(old)} has a new file. {undo} brings the old one back.${first_words(p.adopted)}") })
+        } else { notify_studio(import_problem(p)) }
+    } else if model_step(mut p,mut j,key) is .Some(text) { notify_studio(text)
     } else { let _=command(mut j,key) }
     if j.editor.status==4 {
         notify_studio(if j.islands.stream.active==surface.GRID { "Choose a point on the grid within 1850 m of the origin." }
@@ -237,7 +239,9 @@ priv fn studio_check(mut p:Project,mut j:Journey,net:Network,mut prof:engine.Pro
             if inspect_site(j) is .None { return false }
             checking=true
         } else { handle_studio(mut p,mut j,key,input) }
-        if !send_site(j,checking && p.mode==0) { return false }
+        let start=EditWater {}
+        water_look(mut start,j,Surround {},checking && j.islands.stream.active==surface.GRID)
+        if !send_site(j,start,checking && p.mode==0) { return false }
         if key=='x' && j.editor.scene.count!=0 { return false }
         if key==200 {
             if p.mode!=1 { return false }
@@ -261,17 +265,38 @@ priv fn select_id(mut j:Journey,id:i32) -> bool {
     false
 }
 
+/// The font of the project for the display of the game, or the built-in one.
+priv fn game_font(p:Project) needs { Desktop,std.sys.Fs,std.sys.Stdio } {
+    let path=font_sheet(p.manifest)
+    if path.is_empty() { let _=Desktop.play_font([]); return }
+    let file=project_file(p.root,path) ?? ""
+    let sheet=std.sys.Fs.read_regular_bounded(file,5242880) ?? std.bytes.Bytes.new()
+    if sheet.is_empty() || Desktop.play_font(sheet.view_of())==0 {
+        let _=Desktop.play_font([])
+        std.sys.Stdio.eprintln("The font in parallax.json cannot be read, so the game uses the built-in one. Run project_check.")
+    }
+}
+
+// "font": { "sheet": "fonts/letters_<16 hex digits>.font" }
+priv fn font_sheet(manifest:str) -> str {
+    let doc=std.json.Value.parse(manifest) ?? return ""
+    let path=((doc.get_view("font") ?? return "").get_view("sheet") ?? return "").as_str() ?? return ""
+    let name=(path.strip_prefix("fonts/letters_") ?? return "").strip_suffix(".font") ?? return ""
+    if name.is_empty() { "" } else { path.clone() }
+}
+
 // Any gap in the game, in the checker's words. Empty when it is complete.
-priv fn game_gap(j:Journey) -> str {
-    let issues=host_issues(j)
+priv fn game_gap(j:Journey,own:bool) -> str {
+    let issues=project_issues(j,own)
     if issues.is_empty() { "" } else { issues[0].message.clone() }
 }
 
 /// The sound files of the project, and of those only what its scenes can play.
-priv fn game_sounds(mut clips:Clips,host:PlayHost,p:Project) needs { std.sys.Stdio } {
+priv fn game_sounds(mut clips:Clips,mut host:PlayHost,p:Project) needs { std.sys.Stdio } {
     if !clips_open(mut clips,p.root,p.manifest,named_sounds(host)) {
         std.sys.Stdio.eprintln("The sounds in parallax.json are not valid, so the game plays its built-in ones. Run project_check.")
     }
+    host.parts=volume_parts(host,clips)
 }
 
 /// Play from the open level on, or from the first one: the open level as it is
@@ -308,7 +333,7 @@ priv fn game_begin(mut host:PlayHost,mut tune:Music,mut clips:Clips,p:Project,j:
         host=host_open_in(j,p.name,true,world,hash) ?? return host_problem(j)
     }
     tune=music_start(host.doc.settings[38],host.doc.settings[39])
-    game_sounds(mut clips,host,p)
+    game_sounds(mut clips,mut host,p)
     (0,"")
 }
 
@@ -323,7 +348,7 @@ priv fn game_continue(mut host:PlayHost,mut code:Code) -> bool needs { Desktop,s
 /// title and says why. False when even a new run does not start.
 priv fn game_stopped(mut host:PlayHost,mut code:Code,root:str) -> bool needs { Desktop,std.sys.Fs,std.sys.Process } {
     let why=code.problem.clone()
-    if !code_open(mut host,mut code,root).is_empty() { return false }
+    if !code_open(mut host,mut code,root,root).is_empty() { return false }
     save_look(mut host,mut code)
     host_title(mut host)
     host.checkpointed=false
@@ -386,7 +411,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
     if !player && !hub && !o.studio_test && o.shot==0 && o.focus_id==0 { project_reselect(mut j,0) }
     if hub { j.settings.open=false }
     let host=PlayHost {}
-    let around=Surround { quality:o.quality }
+    let around=Surround { quality:o.quality,pick:!player && !hub }
     let hosting=false
     // Keep the extra replay state out of ordinary play. Let Edit draw once
     // before a CLI recording opens so the panels retain the authored scene.
@@ -398,6 +423,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
     let clips=Clips { wait:o.sound_wait }
     let sheet=Sheet {}
     if player {
+        Desktop.title(std.bytes.of_str(p.name))
         if !project_play(mut p,mut j) { return 1 }
         if play==GAME && o.shot==0 && o.focus_id==0 {
             let why=open_game(mut host,mut code,p,j)
@@ -405,13 +431,16 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                 std.sys.Stdio.eprintln("The game cannot start. $why")
                 return 3
             }
+            Desktop.title(std.bytes.of_str(host_name(host)))
             choose_spot(mut host,o.shadow_lamp)
             host.weather_transition=o.weather_transition
+            host.story_calm=o.safe_fx
             tune=music_start(host.doc.settings[38],host.doc.settings[39])
-            game_sounds(mut clips,host,p)
+            game_font(p)
+            game_sounds(mut clips,mut host,p)
             hosting=true
             // A capture shows the level itself, not the menu over it.
-            if !hidden { save_look(mut host,mut code); records_look(mut host); host_title(mut host) }
+            if !hidden { volumes_look(mut host); controls_look(mut host); save_look(mut host,mut code); records_look(mut host); host_title(mut host) }
         }
     } else if Desktop.studio(o.studio,p.name,p.root,p.model,p.second,world,if hidden || failed { 0i32 } else { 1i32 })!=0 || !studio_labels(p) { return 1 }
     if failed { notify_studio("Open failed. Check project files and engine versions in the terminal.") }
@@ -439,6 +468,12 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
     if !player && !hub && !p.levels_problem.is_empty() { notify_studio(short_text("The levels cannot be used. ${p.levels_problem}")) }
     if recovering { draft_tell(p) }
     let invite=Invitation {}
+    let dropped=Dropped {}
+    let far=FarList {}
+    let far_view=FarView {}
+    let watch=FarWatch {}
+    let stroke=PlantStroke {}
+    let pools=EditWater {}
     let follow=StudioFollow { enabled:o.follow && recovering }
     if recovering { follow_status(mut follow,if follow.enabled { 1i32 } else { 0i32 },"") }
     let history=HistoryView {}
@@ -477,6 +512,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
     let clip=NodeClip {}
     let before=NodePick {}
     let checking=o.site_check
+    let site_due=false          // the report of a game waits for its first tick
     let street_revision=j.editor.revision
     let audio=false
     let muted=o.mute
@@ -494,6 +530,11 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
             let key=if start_review { REVIEW_OPEN } else { Desktop.input(mut delta.view_of_mut()) }
             if key<0 { return 1 }
             if key==0 { break }
+            if key==END_NOW_KEY {
+                if drag.axis>=0 { let axis=drag.axis; let _=project_drag(mut drag,mut j,211,axis,0) }
+                if recovering && !draft_last(mut draft,p,j) { std.sys.Stdio.eprintln("Studio | The recovery copy could not be written.") }
+                return 0
+            }
             if key==INVITE_DISMISS {
                 if recovering && follow.enabled && p.mode==0 {
                     let why=invite_dismiss(invite,p)
@@ -544,9 +585,11 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                 }
                 continue
             }
-            if hosting && ((key>=900 && key<930) || (key>=200 && key<=202)) {
+            if hosting && ((key>=900 && key<974) || (key>=200 && key<=202) || (key>=KEY_PICK && key<KEY_PICK+1000)) {
                 let wish=if key==202 { HostWish.Leave } else if key==200 { HostWish.Resume }
                          else if key==201 { host_pause(mut host); HostWish.Nothing } else { host_key(mut host,key) }
+                if host.menu!=MENU_PAUSED || !(wish is .Nothing) { volumes_keep(mut host) }
+                if !host.controls_open || !(wish is .Nothing) { controls_keep(mut host) }
                 match wish {
                     .Leave => {
                         if player { let _=save_write(mut host,mut code); return 0 }
@@ -565,25 +608,25 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                     }
                     .Again => {
                         if player { save_anew(mut host,mut code) }
-                        if !host_again(mut host,host.seed) { return 1 }
+                        if !own_again(mut host,mut code,host.seed) { return 1 }
                         clips_quiet(mut clips)
                         if host.kept && host.back_tick>0 {
                             host.said="Your last save is kept until the next checkpoint."
                             host.say=SAY_TICKS
                         }
                     }
-                    .Back => { if !host_back(mut host) { return 1 }; clips_quiet(mut clips) }
+                    .Back => { if !own_back(mut host,mut code) { return 1 }; clips_quiet(mut clips) }
                     .Title => {
-                        if !host_new_run(mut host,next_seed(host.seed)) { return 1 }
+                        if !own_restart(mut host,mut code,next_seed(host.seed)) { return 1 }
                         if player { save_look(mut host,mut code); records_look(mut host) }
                         host_title(mut host)
                         clips_quiet(mut clips)
                     }
-                    .Resume => { if host.menu==MENU_PAUSED { host.menu=MENU_NONE } }
+                    .Resume => host_resume(mut host)
                     .Begin => {
-                        if has_levels(host) && host.saved && !host_new_run(mut host,next_seed(host.seed)) { return 1 }
+                        if has_levels(host) && host.saved && !own_restart(mut host,mut code,next_seed(host.seed)) { return 1 }
                         host.menu=MENU_NONE
-                        host.intro=300
+                        host.intro=OPENING_HINT
                         host.age=0
                         host.kept=host.saved
                         save_told(mut host)
@@ -668,6 +711,91 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                     sheet_open(mut sheet,1,0)
                     notify_studio("This project is a game now. Choose the player and press {play} to play.")
                 } else { notify_studio("Only a saved grid project without outside changes can become a game.") }
+                continue
+            }
+            if (key==207 || key==1458 || key==HERE_KEY) && !player && !hub && p.mode==0 && drag.axis<0 {
+                let at=under_pointer(j,around.hosts,delta[8].to_f64(),delta[9].to_f64())
+                if at.far {
+                    if sheet.picking { notify_studio(short_text(far_words(p,at))) }
+                    else if key==1458 && (j.editor.far_pick!=0 || j.editor.scene.none || j.editor.scene.count==0) {
+                        let why=far_toggle(mut j,at.id)
+                        if !why.is_empty() { notify_studio(why) }
+                    }
+                    else if key==1458 { notify_studio("Things of the level and of the large world are selected apart. Click this one first.") }
+                    // A right click on one of several is about all of them.
+                    else if key!=HERE_KEY || !listed(j.editor.far_more,at.id) { far_select(mut j,at.id) }
+                    if key==HERE_KEY { before=NodePick {}; Desktop.here(0,clip.items.len().to_i32()) }
+                    set_panel(p,j)
+                    continue
+                }
+            }
+            if key>=FAR_KEY && key<FAR_KEY+FAR_NAMES.to_i32() && !player && !hub && p.mode==0 && drag.axis<0 {
+                let said=far_find(far,p,mut j,around.hosts,key)
+                if !said.is_empty() { notify_studio(short_text(said)) }
+                set_panel(p,j)
+                continue
+            }
+            if (key==BOX_KEY || key==BOX_ADD_KEY) && !around.hosts.is_empty() && !player && !hub && p.mode==0 && drag.axis<0 && !sheet.picking {
+                // The level first, unless the box goes on in the large world.
+                let level=j.editor.far_pick==0
+                let n=if level { project_box(mut j,delta[6].to_f64(),delta[7].to_f64(),delta[8].to_f64(),delta[9].to_f64(),key==BOX_ADD_KEY) } else { 0 }
+                if n==0 {
+                    let said=far_box(mut j,around.hosts[0],delta[6].to_f64(),delta[7].to_f64(),delta[8].to_f64(),delta[9].to_f64(),key==BOX_ADD_KEY)
+                    if !said.is_empty() { notify_studio(short_text(said)) }
+                    if !level && j.editor.far_pick==0 { let _=project_box(mut j,delta[6].to_f64(),delta[7].to_f64(),delta[8].to_f64(),delta[9].to_f64(),false) }
+                }
+                set_panel(p,j)
+                continue
+            }
+            if key==PLANTS_KEY && !player && !hub && p.mode==0 && drag.axis<0 {
+                plant_open(mut sheet,mut j,around.hosts)
+                set_panel(p,j)
+                continue
+            }
+            if key==BRUSH_ESC {
+                // Without a brush it leaves the first of several selected things.
+                if plant_mode(sheet)!=0 { sheet.plants.on=0 } else { j.editor.far_more=[]; j.editor.revision+=1 }
+                continue
+            }
+            if key==203 && !player && !hub && p.mode==0 && drag.axis<0 && far_dirty(p,j) {
+                notify_studio(far_save_all(mut p,mut j,mut around))
+                set_panel(p,j)
+                continue
+            }
+            if j.editor.far_pick!=0 && !around.hosts.is_empty() && !player && !hub && p.mode==0 && !sheet.picking {
+                if key>=209 && key<=211 {
+                    let axis=delta[8].to_i32()
+                    let why=far_drag(mut drag,mut j,around.hosts[0],key,axis,delta[9].to_i32())
+                    if !why.is_empty() { notify_studio("Move cancelled. $why") }
+                    set_panel(p,j)
+                    continue
+                }
+                if drag.axis<0 {
+                    if far_key(mut j,around.hosts[0],key,delta) is .Some(said) {
+                        if !said.is_empty() { notify_studio(short_text(said)) }
+                        set_panel(p,j)
+                        continue
+                    }
+                }
+            }
+            if (key==200 || key==PLAY_START) && !player && !hub && p.mode==0 {
+                let why=far_playable(p,j,around.hosts)
+                if !why.is_empty() { notify_studio(why); continue }
+            }
+            if key==DROPPED_KEY && !player && !hub && p.mode==0 && drag.axis<0 {
+                dropped=drop_plan(p,j,around.hosts,studio_dropped(),delta[8].to_f64(),delta[9].to_f64())
+                if dropped.text.is_empty() {
+                    notify_studio(if dropped.note.is_empty() { drop_run(mut p,mut j,dropped,DROP_ADD) } else { dropped.note.clone() })
+                    dropped=Dropped {}
+                } else if Desktop.ask(dropped.steps.len().to_i32(),dropped.main,std.bytes.of_str(dropped.text))!=0 { dropped=Dropped {} }
+                set_panel(p,j)
+                continue
+            }
+            if key>=ANSWER && key<ANSWER+3 && !dropped.steps.is_empty() {
+                let i=(key-ANSWER).to_u64()
+                if i<dropped.steps.len() { notify_studio(drop_run(mut p,mut j,dropped,dropped.steps[i])) }
+                dropped=Dropped {}
+                set_panel(p,j)
                 continue
             }
             if play==GAME && !player && !hub && p.mode==0 && drag.axis<0 {
@@ -784,12 +912,14 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                 setup_weather(mut j,p,play,o)
                 Desktop.cut()
                 set_panel(p,j)
+                watch=FarWatch {}
                 notify_studio("Draft combined. Original backed up. Review before {save}. {undo} returns to disk.")
             } else if key==208 && recovering && p.mode==0 {
                 let lock=Desktop.project_lock(p.root)
                 if lock<0 { notify_studio("Project busy. Try recovery again."); continue }
                 defer Desktop.project_unlock(lock)
                 if draft_restore(mut draft,p,mut j) {
+                    watch=FarWatch {}
                     setup_weather(mut j,p,play,o)
                     Desktop.cut()
                     set_panel(p,j)
@@ -814,12 +944,15 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                 if !project_play(mut p,mut j) { notify_studio("Finish the current action before Play."); continue }
                 let note=""
                 let why=game_begin(mut host,mut tune,mut clips,p,j,key==PLAY_START,mut note)
-                if why.1.is_empty() { why=(0,code_open(mut host,mut code,p.root)) }
+                if why.1.is_empty() { why=(0,code_open(mut host,mut code,p.root,p.root)) }
                 if why.1.is_empty() {
+                    game_font(p)
                     hosting=true
                     host.muted=muted
+                    volumes_look(mut host)
+                    controls_look(mut host)
                     Desktop.cut()
-                    let gap=game_gap(j)
+                    let gap=game_gap(j,host.own)
                     notify_studio(if !note.is_empty() { short_text("Playing this level alone. $note") }
                                   else if gap.is_empty() { "Playing. Esc pauses. Stop returns to the scene as you left it." }
                                   else { short_text("Playing an unfinished game. $gap") })
@@ -851,6 +984,10 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                 set_panel(p,j)
             }
         }
+        if !player {
+            let said=plant_step(mut stroke,sheet,mut j,around.hosts,play==GAME && !hub && !hosting && p.mode==0 && drag.axis<0)
+            if !said.is_empty() { notify_studio(short_text(said)); refresh_nodes=true }
+        }
         if (!follow.log.file.is_empty() && follow.log.file!=p.scene) || (history.state!=HISTORY_LIVE && history.file!=p.scene) {
             history=HistoryView {}
             follow.log=ChangeLog {}
@@ -858,7 +995,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
         }
         // Any input may have changed the scene. The draft follows it from this
         // one place, so a new kind of edit cannot forget it.
-        if recovering && refresh_nodes && p.mode==0 && drag.axis<0 { sync_draft(mut draft,p,j,false) }
+        if recovering && refresh_nodes && p.mode==0 && drag.axis<0 && !stroke.live { sync_draft(mut draft,p,j,false) }
         if recovering && refresh_nodes && p.mode==0 && history.state==HISTORY_READY {
             history_check(mut history,p,j,project_current(p))
         }
@@ -967,6 +1104,8 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
             surface.fly(mut j.pilot,j.heights,dt*speed,delta[3].to_f64(),delta[4].to_f64(),
                         delta[5].to_f64(),delta[0].to_f64()*0.005,-delta[1].to_f64()*0.005)
         }
+        // One picture with holes a frame, so the mouse goes through leaves too.
+        if p.mode==0 && !player && !hub { let _=cut_open(mut j.editor.shapes) }
         // Preview motion is independent of project time, undo and collision.
         if !j.editor.previews.is_empty() {
             if p.mode!=2 && !hidden { engine.advance(mut j.editor.preview_clock,now-last) }
@@ -987,6 +1126,7 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
             if audio && !sound_tick(mut sound,j,true) { Desktop.audio_close(); audio=false; muted=true }
         } else if audio { Desktop.audio_close(); audio=false; sound=Sound {} }
         set_panel(p,j)
+        if refresh_nodes && sheet.section==S_PLANTS && !player && !hub { plant_names(mut sheet.plants,p,around.hosts) }
         if refresh_nodes && play==GAME && !player && !hub && p.mode==0 && (!levels_send(mut sheet,p,j) || !sheet_send(mut sheet,j)) { return 1 }
         if refresh_nodes && !player && !hub {
             if !studio_nodes(j) { return 1 }
@@ -994,13 +1134,17 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
         }
         // Refresh on selection, edits, undo, reload and mode transitions.
         // Idle camera frames reuse the report. Drag previews hide it.
-        if refresh_site && drag.axis<0 && !send_site(j,checking && p.mode==0) { return 1 }
+        if refresh_site && drag.axis<0 {
+            // A game answers further down, once its first tick stands on its land.
+            if play==GAME { site_due=true } else if !send_site(j,pools,checking && p.mode==0) { return 1 }
+        }
         if playable && !send_game(run,j,p.mode==2) { return 1 }
+        if hosting && o.safe_fx { host.story_calm=true }
         if hosting && !host_frame(mut host,mut j,mut around,if !review.is_empty() || host.waiting { 1.0 } else { host.clock.remainder.to_f64()*1e-9 }) { return 1 }
         // A game is edited in its own world. Everything else keeps the grid.
         // So is the picture of an agent's proposal.
         let dressed=play==GAME && !hub && (!player || o.game_light)
-        let world_of:Vec<f32> = if dressed { edit_stage(j.editor.scene.game.settings,j.settings,j.viewer.clock.ticks.to_f64()/120.0) } else { [] }
+        let world_of:Vec<f32> = if dressed { edit_stage(j.editor.scene.game.settings,j.settings,j.editor.scene.game.systems,j.viewer.clock.ticks.to_f64()/120.0) } else { [] }
         if !hosting && dressed {
             // The large world stands around the scene while it is edited, too.
             if (hidden || now>=survey_at) && !p.root.is_empty() {
@@ -1012,14 +1156,48 @@ priv fn studio_session(mut o:Options,mut next:Options,failed:bool,jobs:std.sync.
                     if !why.is_empty() { notify_studio(short_text(why)) }
                 }
             }
+            if around.far_revision!=j.editor.revision {
+                around.far_revision=j.editor.revision
+                if around.far!=j.editor.far {
+                    around.far=j.editor.far.clone()
+                    around.far_turn+=1
+                    j.editor.far_open=far_unsaved(p.saved.far,j.editor.far)
+                }
+            }
             let (x,z)=(j.pilot.x,j.pilot.z)
             let why=if hidden { surround_settle(mut around,x,z,reads,builds,parcels) } else { surround_step(mut around,x,z,reads,builds,parcels) }
             if !why.is_empty() { std.sys.Stdio.eprintln(why); if hidden { return 1 } }
+            if !player && drag.axis<0 && !stroke.live {
+                let lost=far_watch(mut watch,mut p,mut j,around)
+                if lost>0 { notify_studio("Another program removed ${far_things(lost)} that you had changed.") }
+            }
+            // Things and the camera stand on the land as soon as it is known.
+            let under=surface.height(j.heights,x,z)
+            if surround_ground(mut around,mut j.heights) {
+                j.terrain=surface.index(j.heights)
+                j.pilot.y+=surface.height(j.heights,x,z)-under
+                attach_props(mut j)
+            }
+            if drag.axis<0 { water_look(mut pools,j,around,checking && p.mode==0) }
+            while !water_stand(mut pools) { if !surround_feed(mut around,mut pools.land,reads) { break } }
+            if site_due && drag.axis<0 && !pools.waits {
+                site_due=false
+                if !send_site(j,pools,checking && p.mode==0) { return 1 }
+            }
+            water_stage(pools,mut world_of)
+            if !surround_sways(mut around,j.editor.scene.game.systems,j.editor.leafy) { return 1 }
             if !surround_show(mut around,mut world_of,[x,j.pilot.y,z,j.pilot.yaw,j.pilot.pitch],0.59,Desktop.aspect(),x,z) { return 1 }
+            if !player { far_tell(mut far,p,around.hosts); far_show(mut far_view,p,mut j,around) }
         }
         if !hosting && Desktop.play_scene(world_of.view_of())!=0 { return 1 }
+        // Play leaves without water, so it is sent again with every picture.
+        if !hosting && (pools.sent || (dressed && !pools.mesh.is_empty())) {
+            pools.sent=dressed && !pools.mesh.is_empty()
+            if pools.sent { let _=Desktop.play_pool(pools.mesh.view_of()) } else { let _=Desktop.play_pool([]) }
+        }
         if dressed && !hosting && Desktop.play_lights(edit_lights(game_doc(j.editor.scene),j.editor.hidden,
-            j.viewer.clock.ticks.to_f64()/120.0,[j.pilot.x,0.0,j.pilot.z]))!=0 { return 1 }
+            j.viewer.clock.ticks.to_f64()/120.0,[j.pilot.x,0.0,j.pilot.z],j.heights))!=0 { return 1 }
+        if dressed && !hosting && Desktop.soils(edit_soils(j.editor.scene.game.systems).view_of())!=0 { return 1 }
         if !o.ambience && ((!hosting && !send_entities(j)) || !draw_timed(mut j,net,mut prof)) { return 1 }
         if frames>0 { engine.end_frame(mut prof,std.perf.now_ns()-now,Desktop.gpu_time_ns()) }
         frames+=1

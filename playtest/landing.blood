@@ -2,11 +2,13 @@ namespace playtest
 
 // In the air over nothing, what matters is where the arc can still come down.
 
-@derive(Copy) priv struct Foothold { on:u64, away:f64, time:f64 }
+/// `on` is the number of an object, or SCENERY for the block `b`.
+@derive(Copy) priv struct Foothold { on:u64, away:f64, time:f64, b:play.Block }
+priv const SCENERY:u64 = 128
 
 /// Solids the player can still land on, nearest first. `away` is how far the
 /// feet are from holding there now.
-priv fn footholds(s:play.State) -> Vec<Foothold> {
+priv fn footholds(land:play.Land,s:play.State) -> Vec<Foothold> {
     let me=s.player.to_u64()
     let p=s.objects[me]
     let gravity=s.settings[7].to_f64()/10.0
@@ -16,62 +18,75 @@ priv fn footholds(s:play.State) -> Vec<Foothold> {
     let out:Vec<Foothold> = []
     for i in 0u64..s.count.to_u64() {
         if i==me || !play.solid(s,i) { continue }
-        // Feet a step below the edge still catch it.
-        let drop=p.y+STEP-(s.objects[i].y+s.tall[i])
-        let square=s.vel_y*s.vel_y+2.0*gravity*drop
-        if square<0.0 || (drop<0.0 && s.vel_y<=0.0) { continue }
-        let time=std.num.max(0.0,(s.vel_y+square.sqrt())/gravity)
-        let wide=s.cos_yaw[i].abs()*s.half_x[i]+s.sin_yaw[i].abs()*s.half_z[i]+foot
-        let deep=s.sin_yaw[i].abs()*s.half_x[i]+s.cos_yaw[i].abs()*s.half_z[i]+foot
-        let away=distance(std.num.max(0.0,(p.x-s.objects[i].x).abs()-wide),std.num.max(0.0,(p.z-s.objects[i].z).abs()-deep))
-        let drift=(distance(s.step_x[i],s.step_z[i])*120.0+0.2)*time
-        if away>(std.num.max(speed,distance(s.vel_x,s.vel_z)))*time+dash+drift+0.05 { continue }
-        out.push(Foothold { on:i,away,time })
-        // Keep them sorted. There are few.
-        let k=out.len()-1
-        while k>0 && out[k].away<out[k-1].away {
-            let swap=out[k-1]
-            out[k-1]=out[k]
-            out[k]=swap
-            k-=1
-        }
+        catches(mut out,s,i,play.body_at(s,i),gravity,speed,dash,foot)
+    }
+    if !land.is_empty() && s.no_ground>0 {
+        // As far as the longest fall that can still end on something.
+        let most=std.num.max(speed,distance(s.vel_x,s.vel_z))*4.0+dash+foot
+        for b in play.blocks_in(land,p.x-most,p.z-most,p.x+most,p.z+most) { catches(mut out,s,SCENERY,b,gravity,speed,dash,foot) }
     }
     out
 }
 
+priv fn catches(mut out:Vec<Foothold>,s:play.State,i:u64,b:play.Block,gravity:f64,speed:f64,dash:f64,foot:f64) {
+    let p=s.objects[s.player.to_u64()]
+    // Feet a step below the edge still catch it.
+    let drop=p.y+STEP-(b.y+b.tall)
+    let square=s.vel_y*s.vel_y+2.0*gravity*drop
+    if square<0.0 || (drop<0.0 && s.vel_y<=0.0) { return }
+    let time=std.num.max(0.0,(s.vel_y+square.sqrt())/gravity)
+    let wide=b.cos.abs()*b.half_x+b.sin.abs()*b.half_z+foot
+    let deep=b.sin.abs()*b.half_x+b.cos.abs()*b.half_z+foot
+    let away=distance(std.num.max(0.0,(p.x-b.x).abs()-wide),std.num.max(0.0,(p.z-b.z).abs()-deep))
+    let drift=if i==SCENERY { 0.0 } else { (distance(s.step_x[i],s.step_z[i])*120.0+0.2)*time }
+    if away>(std.num.max(speed,distance(s.vel_x,s.vel_z)))*time+dash+drift+0.05 { return }
+    out.push(Foothold { on:i,away,time,b })
+    // Keep them sorted. There are few.
+    let k=out.len()-1
+    while k>0 && out[k].away<out[k-1].away {
+        let swap=out[k-1]
+        out[k-1]=out[k]
+        out[k]=swap
+        k-=1
+    }
+}
+
 /// Falling where the ground is missing or hurts, with nothing left to land on.
 /// The hit only comes further down.
-priv fn doomed(s:play.State) -> bool { s.no_ground>0 && s.grounded==0 && s.down_until==0 && footholds(s).is_empty() }
+priv fn doomed(land:play.Land,s:play.State) -> bool { s.no_ground>0 && s.grounded==0 && s.down_until==0 && footholds(land,s).is_empty() }
 
 /// The holds that bring a jump to a safe stand, .None when there are none.
 /// Something caught in the air is only worth it with a place to land.
-priv fn landing(s:play.State) -> Option<Vec<Hold>> {
+priv fn landing(mut land:play.Land,s:play.State) -> Option<Vec<Hold>> {
     if s.grounded==1 || s.no_ground==0 || s.status==play.WON { return .Some([]) }
-    let tries=footholds(s)
+    let tries=footholds(land,s)
     for n in 0u64..std.num.min(tries.len(),3) {
         let c=s.clone()
         let holds:Vec<Hold> = []
         let calm=0i32
         while holds.len()<40 && calm<5 && c.status==play.PLAYING && c.hurt_total==s.hurt_total {
-            let h=steer_to(c,tries[n].on)
-            h.ticks=try_hold(mut c,h)
+            let h=steer_to(c,tries[n])
+            h.ticks=tread(mut c,mut land,h)
             holds.push(h)
             if c.grounded==1 { calm+=1 }
         }
-        if c.status==play.WON || (calm==5 && c.grounded==1 && harm_since(s,c)==0.0) { return .Some(holds) }
+        if c.status==play.WON || (calm==5 && c.grounded==1 && harm_since(land,s,c)==0.0) { return .Some(holds) }
     }
     .None
 }
 
-/// Arrive over the middle of thing i just when the feet come down, then stay.
-priv fn steer_to(s:play.State,i:u64) -> Hold {
+/// Arrive over the middle of it just when the feet come down, then stay.
+priv fn steer_to(s:play.State,to:Foothold) -> Hold {
     let me=s.player.to_u64()
     let gravity=s.settings[7].to_f64()/10.0
     let speed=std.num.max(0.1,s.settings[1].to_f64()/10.0)
-    let drop=s.objects[me].y-(s.objects[i].y+s.tall[i])
+    // An object may have moved since.
+    let b=if to.on==SCENERY { to.b } else { play.body_at(s,to.on) }
+    let going=if to.on==SCENERY { (0.0f64,0.0f64) } else { (s.step_x[to.on]*120.0,s.step_z[to.on]*120.0) }
+    let drop=s.objects[me].y-(b.y+b.tall)
     let time=if s.grounded==1 { 0.25 } else { std.num.max(0.08,(s.vel_y+std.num.max(0.0,s.vel_y*s.vel_y+2.0*gravity*drop).sqrt())/gravity) }
-    let x=(s.objects[i].x-s.objects[me].x)/time+s.step_x[i]*120.0
-    let z=(s.objects[i].z-s.objects[me].z)/time+s.step_z[i]*120.0
+    let x=(b.x-s.objects[me].x)/time+going.0
+    let z=(b.z-s.objects[me].z)/time+going.1
     let d=std.num.max(speed,distance(x,z))
     Hold { ticks:6,x:stick(x/d),z:stick(z/d) }
 }

@@ -1,0 +1,63 @@
+namespace play
+
+// A lamp row of shine(): place, reach, white.
+priv fn row(mut out:Vec<f32>,x:f32,z:f32,reach:f32) { for n in [x,2.0f32,z,reach,1.0,1.0,1.0,-2.0,0.0,-1.0,0.0,-2.0] { out.push(n) } }
+
+priv fn ahead() -> Sight { Sight { eye:[0.0,3.0,-10.0],ahead:[0.0,0.0,1.0],wide:1.0 } }
+
+test "the nearest lamps have shadows and keep their maps" {
+    let s=Shades {}
+    let lights:Vec<f32> = []
+    for i in 0..6 { row(mut lights,0.0,(i*3).to_f32(),8.0) }
+    let one=s.pick(lights,[0.0,0.0,0.0],ahead(),4,0,1.0)
+    assert one.len()==SHADES*SHADE_ROW
+    for j in 0u64..4u64 { assert one[j*SHADE_ROW]==(j+1).to_f32() }
+    // The first lamp is gone, so all others move up a row. Each keeps its map.
+    let rest:Vec<f32> = []
+    for i in 1..6 { row(mut rest,0.0,(i*3).to_f32(),8.0) }
+    let two=s.pick(rest,[0.0,0.0,0.0],ahead(),4,0,1.0)
+    for j in 1u64..4u64 { for k in 2u64..SHADE_ROW { assert two[j*SHADE_ROW+k]==one[j*SHADE_ROW+k] } }
+    assert two[0]==4.0f32
+}
+
+test "a lamp that nobody sees, that is dark or has its own map gets none" {
+    let s=Shades {}
+    let lights:Vec<f32> = []
+    row(mut lights,0.0,-40.0,8.0)
+    assert s.pick(lights,[0.0;3],ahead(),4,0,1.0).is_empty()
+    lights.clear()
+    row(mut lights,0.0,0.0,8.0)
+    assert s.pick(lights,[0.0;3],ahead(),4,1,1.0).is_empty()
+    assert !s.pick(lights,[0.0;3],ahead(),4,0,1.0).is_empty()
+    for i in 4u64..7u64 { lights[i]=0.0 }
+    assert s.pick(lights,[0.0;3],ahead(),4,0,1.0).is_empty()
+    assert s.pick([],[0.0;3],ahead(),4,0,1.0).is_empty()
+}
+
+test "the last lamp fades before another takes its place" {
+    let s=Shades {}
+    let lights:Vec<f32> = []
+    row(mut lights,0.0,0.0,8.0)
+    row(mut lights,0.0,6.0,8.0)
+    row(mut lights,0.0,6.2,8.0)
+    let out=s.pick(lights,[0.0;3],ahead(),2,0,1.0)
+    assert out[1]==1.0f32
+    assert out[SHADE_ROW+1]>0.0 && out[SHADE_ROW+1]<0.5
+}
+
+test "every way from a lamp lies in one of its six pictures" {
+    let s=Shades {}
+    let lights:Vec<f32> = []
+    row(mut lights,3.0,4.0,8.0)
+    let out=s.pick(lights,[0.0;3],ahead(),4,0,1.0)
+    for w in [[1.0f32,0.3,-0.6],[-2.0,1.9,1.0],[0.2,3.0,0.1],[0.5,-1.0,0.9],[0.1,0.4,2.0],[1.9,-1.0,-2.0]] {
+        let p=[out[4]+w[0],out[5]+w[1],out[6]+w[2],1.0f32]
+        let seen=0i32
+        for side in 0u64..6u64 {
+            let c=[0.0f32;4]
+            for i in 0u64..4u64 { for j in 0u64..4u64 { c[i]+=out[8+side*16+j*4+i]*p[j] } }
+            if c[3]>0.0 && c[0].abs()<=c[3] && c[1].abs()<=c[3] && c[2].abs()<=c[3] { seen+=1 }
+        }
+        assert seen==1
+    }
+}

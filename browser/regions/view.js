@@ -1,6 +1,6 @@
 // The world viewer: fly or walk with keys, mouse or touch, and the fixed
 // flight used for measurements (?flight=60, ?cycles=20, ?all=1, ?pose=…).
-import {loadRules,Rules} from './rules.js';
+import {groundPicture,loadRules,Rules} from './rules.js';
 import {WorldSource} from './source.js';
 import {RegionLayer} from './layer.js';
 
@@ -245,8 +245,7 @@ async function start(){
   source.startModels(rules,wasm.href);
   layer=new RegionLayer(gl,rules,source,{low,sight,memory,all:query.has('all')});
   if(source.manifest.ground){
-    const bytes=await source.bytes(source.manifest.ground);
-    layer.setGround(await createImageBitmap(new Blob([bytes],{type:'image/png'}),{premultiplyAlpha:'none',colorSpaceConversion:'none'}));
+    layer.setGround(await groundPicture(await source.bytes(source.manifest.ground)));
   }
   canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();layer.contextLost();smooth=null;say('Paused');window.worldLosses=(window.worldLosses??0)+1;});
   canvas.addEventListener('webglcontextrestored',()=>{try{layer.contextRestored();say('Loading');}catch(error){fail(error);}});

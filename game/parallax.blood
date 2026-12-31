@@ -14,3 +14,19 @@ pub fn progress(_g:Game) -> i64 { 0 }
 
 /// For the test player: another number when the difference matters.
 pub fn likeness(_g:Game) -> u64 { 0 }
+
+/// Older saves stay untouched unless the project knows their previous type.
+pub fn migrate(_version:u32,_layout:u32,_bytes:Vec<u8>) -> Option<Game> { .None }
+
+/// Read an earlier Game using its packed field order and types. Fail on
+/// missing or trailing bytes. A migration must still check its own ranges.
+pub fn saved_as<T:bind.Pack>(bytes:[u8]) -> Option<T> {
+    try {
+        let r=bind.reader(bytes)?
+        let g=bind.Pack.unpack<T>(bytes,mut r)?
+        bind.finished(bytes,r)?
+        Option.Some(move g)
+    } catch {
+        std.Malformed | bind.TooLarge { .. } => .None
+    }
+}

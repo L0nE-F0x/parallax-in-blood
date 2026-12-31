@@ -47,6 +47,7 @@ priv fn happened(mut s:State,event:i32,i:u64) {
         }
     }
     credit(mut s,i)
+    if uses(s,STREAMING) { notice(mut s,event,i) }
 }
 
 /// Rules may name a template to mean all of its copies.
@@ -67,6 +68,7 @@ priv fn strike(mut s:State,i:u64,damage:i32,dx:f64,dz:f64) {
     if !present(s,i) || !damageable(s,i) { return }
     s.life[i]=std.num.max(0,s.life[i]-damage)
     s.flash[i]=s.tick+14
+    let _=blow(mut s,STRUCK)
     if s.motion[i]==CHASE || s.motion[i]==FOLLOW || s.motion[i]==FLEE {
         s.aim_x[i]=dx*6.0
         s.aim_z[i]=dz*6.0
@@ -101,7 +103,12 @@ priv fn hurt(mut s:State,damage:i32,cause:u32,from_x:f64,from_z:f64,detail:HitDe
         // The shield takes one hit and is gone.
         s.shield=0
         s.safe_until=s.tick+60
-        emit_at(mut s,E_SPARK,me)
+        if blow(mut s,BLOCKED) {
+            // Where the blow met it, for an effect that flies back from there.
+            let p=s.objects[me]
+            let (x,z)=away(from_x-p.x,from_z-p.z)
+            emit(mut s,E_SPARK,p.id,p.x+x*(s.reach[me]+0.2),p.y+s.tall[me]*0.5,p.z+z*(s.reach[me]+0.2))
+        } else { emit_at(mut s,E_SPARK,me) }
         return
     }
     if s.settings[0]!=2 {
@@ -235,6 +242,7 @@ priv fn restore(mut s:State,i:u64) {
     mark(mut s,i,GONE,false)
     mark(mut s,i,PRESENT,true)
     arm(mut s,i)
+    if is_loose(s,i) { stand_loose(mut s,i) }
 }
 
 priv fn revive(mut s:State) {

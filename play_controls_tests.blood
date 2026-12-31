@@ -1,0 +1,75 @@
+namespace parallax
+
+test "a key that is taken changes places, and a strange file changes nothing" {
+    let b=Binding {}
+    assert b.line()=="1 26 4 22 7 44 225 8 5 0 1 2 3 0\n"
+    assert b.take_key(A_MAIN,14) && b.keys[A_MAIN]==14 && b.fresh
+    // Attack takes the key of jump: jump gets E.
+    assert b.take_key(A_ATTACK,14) && b.keys[A_ATTACK]==14 && b.keys[A_MAIN]==8
+    for code in [41i32,40,43,79,82,19,16,21,9,58,69,227,0,300] { assert !b.take_key(A_MAIN,code) }
+    assert b.take_pad(A_MAIN,2) && b.pads==[2,1,0,3] && !b.take_pad(A_FORWARD,9) && !b.take_pad(A_MAIN,4) && !b.take_pad(A_MAIN,30)
+    b.captions=true
+    let .Some(again)=read_controls(b.line()) else { assert false; return }
+    assert again.keys==b.keys && again.pads==b.pads && again.captions && !again.fresh
+    for text in ["","1","2 26 4 22 7 44 225 8 5 0 1 2 3 0","1 26 4 22 7 44 225 8 26 0 1 2 3 0","1 26 4 22 7 44 225 8 5 0 1 2 2 0",
+                 "1 26 4 22 7 41 225 8 5 0 1 2 3 0","1 26 4 22 7 44 225 8 5 0 1 2 3 2","1 26 4 22 7 44 225 8 5 0 1 2 3 0 0","1 26 4 22 7 44 225 8 5 0 1 2 x 0"] {
+        assert read_controls(text) is .None
+    }
+}
+
+test "the controls open from the title and from the pause, and every step has its key" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(0) else { assert false; return }
+        for menu in [MENU_TITLE,MENU_PAUSED] {
+            h.menu=menu
+            h.age=100
+            h.choice=0
+            let last=host_choices(h)-1
+            for _ in 0i32..last { let _=host_key(mut h,KEY_DOWN) }
+            assert h.choice==last && host_key(mut h,KEY_ACCEPT) is .Nothing && h.controls_open && host_numbers(h)[0]==MENU_CONTROLS
+            // Four ways, then what this game has, and three buttons.
+            let rows=control_rows(h).len().to_i32()
+            assert rows>=5 && h.choice==0
+            // The first row asks for a key. Escape leaves it as it was.
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.asked==A_FORWARD.to_i32()
+            assert host_key(mut h,KEY_TAKEN+41) is .Nothing && h.asked==0 && host_key(mut h,KEY_BACK) is .Nothing && h.asked== -1 && h.controls_open
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && host_key(mut h,KEY_TAKEN+12) is .Nothing && h.asked== -1 && h.binding.keys[0]==12
+            // Around the page once, then captions, the usual keys and Done.
+            for _ in 0i32..rows { let _=host_key(mut h,KEY_DOWN) }
+            let shown=h.binding.captions
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.binding.captions!=shown
+            let _=host_key(mut h,KEY_DOWN)
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.binding.keys==USUAL_KEYS
+            let _=host_key(mut h,KEY_DOWN)
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && !h.controls_open && h.menu==menu && h.choice==last
+            // The mouse and Escape do the same.
+            assert host_key(mut h,KEY_ACCEPT) is .Nothing && host_key(mut h,KEY_OVER+2) is .Nothing && h.choice==2
+            assert host_key(mut h,KEY_PICK+1) is .Nothing && h.asked==A_BACK.to_i32()
+            assert host_key(mut h,KEY_PICK+rows+2) is .Nothing && !h.controls_open && h.asked== -1
+        }
+    }
+}
+
+test "captions name what is heard, from its side, and go away" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(0) else { assert false; return }
+        heard_cue(mut h,12,true,0.0)
+        assert h.heard.is_empty()
+        h.binding.captions=true
+        heard_cue(mut h,12,true,0.0)
+        heard_cue(mut h,4,false,0.6)
+        heard_cue(mut h,4,false,-0.6)
+        heard_cue(mut h,20,false,0.0)
+        assert h.heard.len()==2 && h.heard[0].side==0 && h.heard[1].side== -1
+        assert h.heard[0].text==play.MENU_DEFAULTS[play.WORD_HEARD_CHECKPOINT]
+        // One's own steps and shots are no news.
+        heard_cue(mut h,3,false,0.0)
+        heard_cue(mut h,8,true,0.0)
+        assert h.heard.len()==2
+        heard_cue(mut h,11,false,0.0)
+        heard_cue(mut h,13,false,0.0)
+        assert h.heard.len()==HEARD_MOST && h.heard[0].text==play.MENU_DEFAULTS[play.WORD_HEARD_DEFEAT]
+        for _ in 0i32..HEARD_TICKS { heard_tick(mut h) }
+        assert h.heard.is_empty() && sound_words("sounds/Old_bell-2.wav")=="Old bell 2" && sound_words("x")=="x"
+    }
+}

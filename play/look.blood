@@ -9,11 +9,18 @@ namespace play
 // how deep dark colours get: 1 is richest and loses everything near black.
 priv struct Rig { dir:[f64;3], sun:[f64;3], above:[f64;3], below:[f64;3], shadow:f64, tint:f64, night:f64, depth:f64 }
 
+priv const RED_LIGHT:i32 = 4
+
+/// Whether the player's lantern and the glow of the pickups are lit.
+priv fn after_dark(light:i32) -> bool { light==2 || light==RED_LIGHT }
+
 priv fn rig(light:i32) -> Rig {
     match light {
         1 => Rig { dir:[-0.78,0.42,0.30], sun:[1.22,0.66,0.36], above:[0.42,0.33,0.47], below:[0.25,0.18,0.20], shadow:0.84, tint:0.40, night:0.15, depth:0.65 }
         2 => Rig { dir:[0.46,0.78,0.34], sun:[0.30,0.40,0.66], above:[0.15,0.19,0.34], below:[0.08,0.08,0.15], shadow:0.75, tint:0.25, night:1.0, depth:0.70 }
         3 => Rig { dir:[-0.20,0.95,0.30], sun:[0.62,0.58,0.52], above:[0.56,0.55,0.56], below:[0.36,0.33,0.32], shadow:0.55, tint:0.12, night:0.0, depth:0.65 }
+        // Only light_danger of story.blood. It stands where the moon stands, so a fade from night keeps its shadows.
+        RED_LIGHT => Rig { dir:[0.46,0.78,0.34], sun:[0.86,0.22,0.14], above:[0.38,0.11,0.09], below:[0.17,0.06,0.05], shadow:0.75, tint:0.30, night:1.0, depth:0.70 }
         _ => Rig { dir:[-0.52,0.80,0.42], sun:[1.12,1.02,0.85], above:[0.42,0.47,0.56], below:[0.25,0.23,0.22], shadow:0.86, tint:0.35, night:0.0, depth:0.75 }
     }
 }
@@ -49,6 +56,7 @@ priv fn stops(n:i32) -> f64 {
 // Fall speed, drift, size and twinkle of the motes, then their colour.
 priv fn air(style:i32,light:i32,accent:[f64;3]) -> [f64;8] {
     if style==7 { return [1.5,0.55,0.06,0.0,1.0,1.0,1.0,0.85] }
+    if light==RED_LIGHT { return [-0.3,0.35,0.055,0.8,1.7,0.42,0.12,0.75] }
     if light==2 {
         // Fireflies over grass and water, sparks of the accent elsewhere.
         if style==2 || style==4 { return [-0.05,0.5,0.085,1.0,1.4,1.25,0.45,0.95] }
@@ -111,7 +119,12 @@ pub fn looks(s:[i32;48],exposure:i32,height:i32,cover:i32) -> [f32;60] {
     out[39]=(s[22].to_f64()/10.0).to_f32()
     let drift=air(s[33],s[40],accent)
     for i in 0u64..8 { out[48+i]=drift[i].to_f32() }
+    // The cinematic look: glow, saturation and beams, 1 is the usual share.
+    // A player with the classic look sets the saturation to 0.
+    out[47]=1.0
     out[56]=r.depth.to_f32()
+    out[57]=1.0
+    out[58]=1.0
     out[59]=(limit(s[RAIN].to_f64(),0.0,100.0)/100.0).to_f32()
     out
 }
@@ -157,6 +170,12 @@ pub fn weather_valid(cue:[i32;7]) -> bool {
 /// phase (0 invalid, 1 waiting, 2 blending, 3 complete). Smooth in time even
 /// for a long transition. Only the diagnostic numbers are rounded.
 pub fn weather_at(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32) -> [f32;64] {
+    weather_look(s,exposure,sun,cover,cue,tick,0)
+}
+
+// An active story preset overrides the four named lighting values at both
+// ends of a weather cue. The rain, cover and darkness still progress.
+priv fn weather_look(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32,preset:i32) -> [f32;64] {
     let out=[0.0f32;64]
     if !weather_valid(cue) || exposure< -20 || exposure>20 || sun<0 || sun>10 || cover<0 || cover>10 { return out }
     let start=cue[0].to_u32()
@@ -165,9 +184,9 @@ pub fn weather_at(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32
     let t=if phase==1 { 0.0f64 } else if phase==3 { 1.0f64 } else { (tick-start).to_f64()/duration.to_f64() }
     let k=t*t*(3.0-2.0*t)
     let target=s
-    target[40]=cue[2]
+    target[40]=if preset==0 { cue[2] } else { s[40] }
     target[RAIN]=cue[3]
-    target[37]=cue[4]
+    target[37]=if preset==0 { cue[4] } else { s[37] }
     target[43]=cue[5]
     let rows=if phase==1 { looks(s,exposure,sun,cover) }
              else if phase==3 { looks(target,exposure,sun,cue[6]) }
@@ -175,8 +194,8 @@ pub fn weather_at(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32
     for i in 0u64..60 { out[i]=rows[i] }
     // Fade the player's lantern and pickup lights instead of switching
     // them on abruptly halfway to night. Authored lamps keep their power.
-    let a=if s[40]==2 { 1.0f64 } else { 0.0f64 }
-    let b=if cue[2]==2 { 1.0f64 } else { 0.0f64 }
+    let a=if after_dark(s[40]) { 1.0f64 } else { 0.0f64 }
+    let b=if after_dark(target[40]) { 1.0f64 } else { 0.0f64 }
     out[60]=toward(a,b,k).to_f32()
     out[61]=(toward(s[RAIN].to_f64(),cue[3].to_f64(),k)+0.5).to_i32().to_f32()
     out[62]=(k*1000.0+0.5).to_i32().to_f32()

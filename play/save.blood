@@ -3,35 +3,35 @@ namespace play
 // Saves are the State bytes in C layout. `visit` is the only description of
 // that order: writing and reading both walk it, so they cannot disagree.
 // browser/play/test_runtime.mjs compares it with the struct in Wasm memory.
-priv struct Tape {
+pub struct Tape {
     bytes:std.bytes.Bytes
     at:u64 = 0
     reading:bool = false
 }
 
-priv fn Tape.word(mut t:Tape,mut v:u32) {
+pub fn Tape.word(mut t:Tape,mut v:u32) {
     if t.reading {
         v=std.bytes.load_u32_le(t.bytes,t.at)
         t.at+=4
     } else { t.bytes.push_u32_le(v) }
 }
 
-priv fn Tape.number(mut t:Tape,mut v:i32) {
+pub fn Tape.number(mut t:Tape,mut v:i32) {
     let bits=v.to_u32()
     t.word(mut bits)
     v=bits.to_i32()
 }
 
-priv fn Tape.real(mut t:Tape,mut v:f64) {
+pub fn Tape.real(mut t:Tape,mut v:f64) {
     if t.reading {
         v=std.f64.from_bits(std.bytes.load_u64_le(t.bytes,t.at))
         t.at+=8
     } else { t.bytes.push_u64_le(v.to_bits()) }
 }
 
-priv fn Tape.words(mut t:Tape,mut list:[u32]) { for i in 0u64..list.len() { t.word(mut list[i]) } }
-priv fn Tape.numbers(mut t:Tape,mut list:[i32]) { for i in 0u64..list.len() { t.number(mut list[i]) } }
-priv fn Tape.reals(mut t:Tape,mut list:[f64]) { for i in 0u64..list.len() { t.real(mut list[i]) } }
+pub fn Tape.words(mut t:Tape,mut list:[u32]) { for i in 0u64..list.len() { t.word(mut list[i]) } }
+pub fn Tape.numbers(mut t:Tape,mut list:[i32]) { for i in 0u64..list.len() { t.number(mut list[i]) } }
+pub fn Tape.reals(mut t:Tape,mut list:[f64]) { for i in 0u64..list.len() { t.real(mut list[i]) } }
 
 priv fn visit(mut t:Tape,mut s:State) {
     t.word(mut s.tick)
@@ -174,10 +174,24 @@ priv fn visit(mut t:Tape,mut s:State) {
 
 /// The State bytes. This is the save format on every host.
 pub fn dump(s:State) -> Vec<u8> {
-    let t=Tape { bytes:std.bytes.Bytes.with_capacity(std.mem.size_of<State>()) }
+    let t=Tape { bytes:std.bytes.Bytes.with_capacity(dump_size(s)) }
     let copy=s.clone()
     visit(mut t,mut copy)
+    if copy.parts.used!=0 { visit_parts(mut t,mut copy) }
     std.bytes.Bytes.into_vec(move t.bytes)
+}
+
+/// The state of a dump made by this program. For what comes from outside use `load`.
+pub fn undump(bytes:Vec<u8>) -> State {
+    let used=if bytes.len()>PLAIN_STATE { std.bytes.load_u32_le(bytes,PLAIN_STATE) } else { 0u32 }
+    let b=std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    let t=Tape { bytes:b,reading:true }
+    let s=State {}
+    visit(mut t,mut s)
+    s.parts.used=used
+    if used!=0 { visit_parts(mut t,mut s) }
+    s
 }
 
 /// A 64-bit hash of the State bytes. Equal states have equal digests.
@@ -195,17 +209,27 @@ pub fn digest(s:State) -> u64 {
 /// Restore a dump made with the same payload. s is unchanged on failure.
 pub fn load(mut s:State,data:[u8],payload:[u8]) -> bool { resume(mut s,data,payload,[0u8;128]) }
 
+@inline(never) priv fn off_stack() -> Vec<State> { [State {}] }
+
 /// The same for a level that began with `enter` and these carried bytes.
 pub fn resume(mut s:State,data:[u8],payload:[u8],carried:[u8]) -> bool {
-    if data.len()!=std.mem.size_of<State>() { return false }
+    if data.len()<PLAIN_STATE || data.len()>PLAIN_STATE+std.mem.size_of<Parts>() { return false }
     let bytes=std.bytes.Bytes.with_capacity(data.len())
     bytes.push_bytes(data)
     let t=Tape { bytes,reading:true }
-    let next=State {}
-    visit(mut t,mut next)
-    let origin=State {}
-    if !enter(mut origin,payload,next.seed,carried) || !sound(next,origin) { return false }
-    s=move next
+    // Not on the stack: a page has 1 MB of it, and a State with every system 185 KB.
+    let next=off_stack()
+    visit(mut t,mut next[0])
+    let origin=off_stack()
+    if !enter(mut origin[0],payload,next[0].seed,carried) || data.len()!=dump_size(origin[0]) { return false }
+    if origin[0].parts.used!=0 {
+        // The mask decides how much is read, so it comes from the game.
+        if std.bytes.load_u32_le(data,PLAIN_STATE)!=origin[0].parts.used { return false }
+        next[0].parts.used=origin[0].parts.used
+        visit_parts(mut t,mut next[0])
+    }
+    if !sound(next[0],origin[0]) { return false }
+    s=next[0].clone()
     true
 }
 
@@ -241,7 +265,7 @@ pub fn read_save(mut s:State,file:[u8],payload:[u8]) -> bool {
 
 /// Why a save file cannot be used, in a sentence for the player. Empty when it can.
 pub fn save_error(file:[u8],payload:[u8]) -> str {
-    let why=seal_error(file,payload,std.mem.size_of<State>())
+    let why=seal_error(file,payload,state_size(payload))
     if !why.is_empty() { return why }
     let probe=State {}
     if load(mut probe,file[SAVE_HEAD..file.len()],payload) { "" } else { OTHER_VERSION }

@@ -7,6 +7,7 @@ A scene holds 128 things and 24 models. A project that needs more gets a world: 
 | Things | 128 | 524,288 that only stand there, and 128 that act |
 | Models | 24 | 512 |
 | Places | whole metres on the ground | centimetres, at any height, tilted |
+| Land | flat | hills and hollows, see "Land with a shape" |
 | Size | about 3.7 km | 8.2 km |
 
 Nobody chooses this in advance. A scene that is full grows, see "A scene that grows".
@@ -162,6 +163,21 @@ its own play saves. A built-in game does not yet record live scenery
 removals in its autosave, and a checkpoint from the old index cannot be
 applied to the new one.
 
+## Things in squares that act
+
+`acts` on a thing in a square makes it a copy of a template of the scene while the player is near: a pickup, power,
+hazard, enemy, wall, turret, crate or platform. Add the template to the scene with its component and the flag `template`,
+then add the others anywhere in the world. One `project_patch` can do all of it, with negative IDs for what it adds:
+
+    {"op": "add", "x": 0, "z": 40, "height": 1, "yaw": 0}
+    {"op": "component", "id": -1, "role": "pickup", "flags": ["template"], "value": 5}
+    {"op": "add", "x": 700.5, "z": 3.25, "height": 1, "yaw": 0, "acts": -1}
+    {"op": "streaming", "wake": 48, "keep": false}
+
+The world remembers what was collected, defeated, hurt or moved, in play and in saves, on the desktop and in a browser.
+Give templates whose changes matter most the flag `important`, because places and health are kept for 256 things.
+See [SYSTEMS.md](SYSTEMS.md) for the rules and limits. `acts: 0` turns a thing back into scenery.
+
 ## Edit a route in place
 
 On a disposable game, get the current revision from `project_inspect`. Use
@@ -224,7 +240,8 @@ The folder has the name of its scene, so each level of a game can have a world o
 | Height above the ground | -50 to 500 m |
 | Size | 0.01 to 200 m high |
 | Models | 512, `model`, `second` and `asset2` to `asset511` in `parallax.json` |
-| Model images | Used at up to 1,024 pixels, or less when the memory does not hold them |
+| Model images | Used at up to 2,048 pixels on high quality and 1,024 otherwise, or less when the memory does not hold them |
+| Meadows | 8, up to 256 plants on 8 by 8 m together, about 30,000 around the camera |
 | Overhang | A model may reach 64 m past the edge of its square |
 | Square file | 256 KiB |
 | Index | 2 MiB |
@@ -241,7 +258,7 @@ PARALLAX SQUARE 1
 1000001 40 0 150 0 80 0 -900 0 3 - -
 ```
 
-The second line counts the things, the things that act and the rows of ground heights. The last two are 0 in this version and keep their place for later. Then one line for each thing, in the order of the IDs:
+The second line counts the things, the things that act and the rows of ground heights, 0 or 65. A row has 65 heights in centimetres, from west to east, as steps: the first counts from the first of the row before, the others from their neighbour. Then one line for each thing, in the order of the IDs:
 
 `id slot x y z height yaw pitch roll flags name group`
 
@@ -252,7 +269,9 @@ The second line counts the things, the things that act and the rows of ground he
 
 An ID belongs to one thing in the scene and all its squares. It stays when the thing moves to another square, so rules and saves can rely on it. New things in squares count from 1,000,001.
 
-**The index** starts with `PARALLAX REGIONS 2`. The next line has the size of a square, the squares, things, things that act (0), models, rows of ground heights (0) and the next free ID. One line follows for each model: half width and half depth in ten-thousandths of its height, KiB of graphics memory for its shapes, KiB for its images, roughness and metal from 0 to 10 or -1 for the model's own, and the number of its solid parts. Each part has a line below its model: low corner, high corner (x y z in ten-thousandths of the height, from the middle of the foot) and 1 for a round one. Then one line for each square: position, things, things that act (0), bounds in whole metres, bytes, SHA-256 and the models it uses.
+**The index** starts with `PARALLAX REGIONS 2`. The next line has the size of a square, the squares, things, things that act (0), models, rows of ground heights (65 when a square has some) and the next free ID. One line follows for each model: half width and half depth in ten-thousandths of its height, KiB of graphics memory for its shapes, KiB for its images, roughness and metal from 0 to 10 or -1 for the model's own, and the number of its solid parts. Each part has a line below its model: low corner, high corner (x y z in ten-thousandths of the height, from the middle of the foot) and 1 for a round one. Then one line for each square: position, things, things that act (0), bounds in whole metres, bytes, SHA-256 and the models it uses.
+
+Last comes one line for each meadow: `meadow`, name, seed, plants on 100 m², reach in metres, lowest and highest plant in centimetres, clumping in percent, flags (1 off roads, 2 off water, 4 off woods, 8 no wind), x, z and radius of its area (0 is everywhere), the number of models and the models, the number of bare places and x, z, radius and 0 of each circle, or x, z, half width and half length of each box. An index without meadows is the same as before.
 
 A world of the first test version (`PARALLAX REGIONS 1`) is refused.
 
@@ -290,6 +309,73 @@ python3 -I -B tools/regions.py index ../Wide
 Only the squares that change are written, then the index. The first `add` creates the folder. Run `index` after you change a file by hand, replace a model or change its look. Until then the engine refuses that square and says why.
 
 From Python, `Regions(root, scene)` in `tools/regions.py` has the same methods. Hold `project_mcp.lock(root, write=True)` while you call them.
+
+## Meadows
+
+A meadow covers the land around the camera with small copies of a few models: grass, flowers, ferns, pebbles. It is a recipe in the index, so thousands of plants take one line and none of the 512 places of a square. In a coding agent, use `project_patch` with `large_world:true` for a game:
+
+```json
+{"op":"meadow","name":"Flowers","slots":[6,7,8],"density":0.5,"height":[0.2,0.4],"reach":50,"clump":90}
+{"op":"meadow_remove","name":"Flowers"}
+```
+
+All fields are in [tools/MCP.md](tools/MCP.md). Every computer and browser grows the same plants from the same seed. They keep off roads and water of `ground.png`, off solid things and out of the bare places, bend a little in the wind and away from the player, and thin out until `reach`. They have no ID, stop nobody and cast no shadow, and the rules never see them, so replays and saves stay as they were.
+
+The cost is the triangles of the model times the plants in view. The engine makes lighter copies for farther plants by itself: a tuft of 1,200 triangles has 219 a few metres away and 80 farther out. Two meadows of such a tuft and flowers at 2 and 0.5 per square metre added 0.4 ms to a frame at 1920 by 1080 on high in the classic look and 0.7 ms in the cinematic one (RTX). Lower `density` and `reach` first when a game is slow.
+
+Things stand upright at the height of the land under their middle, so on a slope the lower side of a wide foot hangs in the air. `{"op":"settle","x":0,"z":0,"radius":400}` sinks them until the whole foot is in the ground.
+
+## Paths and woods
+
+`project_patch` paints on the ground of a large world with the operation `paint`. In a game add `large_world:true` the first time.
+
+```json
+{"op":"paint","kind":"path","points":[[-40,12],[-5,3],[30,20]],"width":2.5}
+{"op":"paint","kind":"forest","points":[[60,-20]],"width":45}
+{"op":"paint","kind":"grass","points":[[-20,8]],"width":6}
+```
+
+`points` are places in metres on a smooth curve, and one point alone is a round spot. `path` is bare earth, `forest` a floor of needles and old leaves, and `grass` takes both away again. Meadows with `keep_off` road or woods leave painted places free, also when they grew there before. The ground is only drawn: nobody walks faster on a path, and the rules never see it.
+
+All this is one picture, `ground.png`, with 0.25 to 8 m to a pixel depending on how much land is painted. The answer says how fine it is and warns when a path is too narrow for it. The picture keeps its own place, so a world that grows moves no path. Undo takes a painted path back like every other edit. You can also paint the file yourself: 16 to 1024 pixels square, RGBA with 8 bits. Red is 255 in the middle of a path and falls by 8 for each metre away from it, green is the tone of the meadow (128 is normal), blue is water that is only drawn (128 at the bank, 4 more for each metre into it) and alpha is the woods. A file without a place, for example from a paint program, covers the squares of the index from its west and north side.
+
+## Land with a shape
+
+`project_patch` shapes the ground of a large world with the operation `land`. In a game add `large_world:true` the first time.
+
+```json
+{"op":"land","do":"noise","x":0,"z":0,"radius":400,"height":8,"size":90,"seed":3,"falloff":0.3}
+{"op":"land","do":"level","x":12,"z":-4,"radius":18,"height":2}
+{"op":"land","do":"slope","points":[[0,20],[30,60,6]],"width":8}
+{"op":"land","do":"carve","points":[[-80,0],[0,10],[80,0]],"width":14,"depth":2}
+{"op":"land","do":"picture","file":"hills.png","x":0,"z":0,"radius":500,"height":40}
+```
+
+| `do` | What it does | Also takes |
+| --- | --- | --- |
+| `raise`, `lower` | a hill or a hollow, `height` metres in the middle | `falloff` |
+| `level` | a flat place at `height`, or as high as its middle is now | `falloff` |
+| `smooth` | takes the edge off, over `size` metres (12) | `falloff` |
+| `noise` | natural hills up to `height` metres up and down, the widest `size` metres (60) | `seed`, `falloff` |
+| `picture` | a grey PNG from `imports/`, black is `low` (0) and white is `height`, 8 or 16 bits, up to 2,049 pixels | `low`, `falloff` |
+| `clear` | flat again | `falloff` |
+| `slope` | a way along `points`, level from side to side. A point can say its height | `falloff` |
+| `carve` | a bed along `points`, `depth` metres deep, whose bottom only falls | `falloff` |
+
+`falloff` is the part of the radius, or of half the width, in which the change fades out. Heights go from -50 to 200 m. One call is one undo, whatever it holds.
+
+**What stands on it.** Everything keeps its height above the ground, so it moves with the land: scenery, players, enemies, crowds, loose things, pickups, zones and lamps. The player walks up 50 degrees (1.2 m on 1 m), slides down what is steeper, and does not lift off downhill. Platforms, walls, doors and crates keep their level while they move, like a ferry. Things of the scene stand on whole metres, things in squares, also those that act, on centimetres. `project_query` gives the height of the land at a place and below each thing it finds, and `project_check` names a cliff under an enemy, a house that hangs over a slope and a stream that would run out over its lower bank. Put a house on `level` land.
+
+**Water.** A `stream` lies in the land and runs down with it. Make its way with `slope` first, wider than the water, or the lower bank does not hold it. A `water` basin over a carved bed keeps its level, so it makes a lake.
+
+**How it works.** The design keeps four promises.
+
+- *The same everywhere.* A square holds 65 by 65 heights, 2 m apart, in whole centimetres. Between them lie two triangles with the diagonal from (1, 0) to (0, 1). One function of Blood, `play.floor_at(state, land, x, z)`, gives the height of the land less the hollow of a stream, and rules, feet, water and the test player all ask it. The shaders read the same whole numbers and cut the same triangles, so a foot stands on what is drawn. The digest is the same on the desktop, in WebAssembly and without a picture.
+- *No seam.* The edge of a square is stored on both sides. An edit writes both, and `project_check` finds a step. Far land is drawn in four rings of squares, each twice as wide as the one before, that turn into the next one before they end, so nothing cracks or jumps.
+- *Old projects stay as they are.* A world without heights has none in its files, and rules, pictures and digests are those of flat ground.
+- *Streaming, saves and undo.* Heights are part of a square. A tick that needs a square that is missing waits for it, as it does for solids. The scene is put on its land once, before the first tick, and a save holds the result. Undo brings squares back like every edit of a world.
+
+Two things to know. A hill does not hide the player: enemies look along the land, not through the air. And with hills nobody falls out of the world at 8 m below 0, because a valley may lie deeper.
 
 ## A scene that grows
 
@@ -370,24 +456,27 @@ python3 -I -B tools/px.py new ../Valley --template wide --world grid
 
 This makes a 2 km wide land with villages, forest, lakes and roads, and a small game along the road from one village to the next. In the Hub it is under New project, "Wide Valley", and agents call `project_create` with `template=wide`.
 
+`--template valley`, "Beacon Valley" in the Hub, is the finished example: a valley 1 km wide with hills, a brook with a bridge, three meadows, 8,000 trees, ferns and stones, a village and a beacon. Its land is one function of the place, `height()` in `tools/valley_world.py`, and its plants come from `tools/greenery.py`, which makes leafy trees, firs, bushes, hedges, grass, flowers, reeds, ferns and stones without any file.
+
 The scene holds the game and the squares hold the scenery. All 128 objects of the scene are free for things that act. They stand on whole metres up to 1,850 m from the centre. The scenery stops players, enemies and shots like a wall in the scene does.
 
 - **The same everywhere.** `play.step_in` takes the squares as a `play.Land`. When a tick needs a square that is not loaded, nothing changes and the host asks for it. Then the same tick runs again. A slow disk or network can delay a game but never change it.
 - **Identity.** Version 2 of the payload ends with the SHA-256 of `index.pxr`, which holds the hash of every square. A changed world needs a new pack or export.
+- **Characters beside 24 models.** Only models in slots 0 to 23 can act. `project_character` without a `slot` takes one of them: when all 24 are in use, a model that only shows scenery of this world moves behind the others. The answer names it in `made_room`, and `undo` lists the snapshots of the way back. When every slot belongs to the scene, the new character gets a slot from 24 on. There it can stand as scenery, and the answer says how it can act. `project_animation` changes a model in any slot.
 - **Animated models as scenery.** Streamed squares use the imported standing pose. Build `bin/character` before indexing an animated slot. An unused slot may keep its original bind measurements. Before placing a previously unused animated model with old measurements, reindex a copy with `python3 -IB tools/regions.py index PROJECT` and check it. Retain the prior world and saves because an index change also changes the payload.
 - **One light.** `shaders/regions.glsl` draws with `shaders/look.glsl`, so scenery and game share sun, haze and shadows on every player.
-- **Tools.** `bin/play check`, `pack` and `replay` take `--world LEVEL=FOLDER`, for example `--world 1=Town/scene.world`.
-- **Export.** The desktop export takes the folder of every level along. The browser export needs `format=folder`. On one data-only level, pass the same seed-1 steps you used in `project_replay` to `project_export` in `replay`, together with `status` or `min_score`. The check runs against the indexed world and again against the exported files. Without a plan, the check covers a short walk. See the [agent guide](tools/MCP.md).
+- **Tools.** `bin/play check`, `pack`, `replay` and `pilot` take `--world LEVEL=FOLDER`, for example `--world 1=Town/scene.world`.
+- **Export.** The desktop export takes the folder of every level along. The browser export needs `format=folder`. On one data-only level, pass the same seed-1 steps you used in `project_replay` to `project_export` in `replay`, together with `status` or `min_score`. The check runs against the indexed world and again against the exported files. Without a plan, the test player tries to win and its game is the check. When it cannot, a short walk is. See the [agent guide](tools/MCP.md).
 
 Limits of this version:
 
 - The browser export is a folder, never a single file.
 - Large worlds are not meant for phones. Pictures of far things keep their full size, so a phone can run out of memory.
-- The land is flat. There are no hills.
-- Rules and game code cannot send a ray through the scenery.
-- At most 128 things act in one level, and own game code does not run in a large world.
-- The test player (`pilot`) refuses a large world. Use a fixed plan.
-- A camera from behind the player can end up inside a house.
+- Land with a shape has no overhangs and no caves. Build those from models.
+- Rules and game code cannot send a ray through the scenery. Code can list what is solid around a place.
+- At most 128 things act at the same moment, see [SYSTEMS.md](SYSTEMS.md) for things in squares. Own game code runs in a large world too, see [GAMECODE.md](GAMECODE.md).
+- The test player (`pilot`, `project_playtest`) goes by a fine map of 80 m around it and a coarse one of the whole way, whose cells grow with the distance: 1 m up to about 600 m, 4 m at 2.5 km. A way through a gap narrower than such a cell can escape it, so "unreachable" for something far away means that it found no way, not that there is none.
+- The camera stops at solids and passes through leaves, which fade while they cover the view. A house without solid parts still lets it in.
 
 ## Browser export
 
@@ -406,6 +495,8 @@ node browser/regions/run.mjs ../WideWeb --shot view.png --query "pose=0,13,70,10
 ```
 
 `--all` and `flight=60&all` load everything at once for comparison.
+
+`tools/test_travel.py` goes twenty times from a room to a street, to a place a kilometre away, onto a wing that flies 500 m and home again, while every square comes late. The browser's rules, the live page and the desktop must agree at every tick, and a picture after twenty returns must equal, byte for byte, that of a player which loaded nothing else before. `regions/travel_tests.blood` looks at the squares themselves: in every fourth frame all that is shown is compared with the files, and in every tick the walls near the player.
 
 Flight duration sets the speed around the *entire* circuit. To sample
 only its first few seconds use `--flight 60 --stop 4` or

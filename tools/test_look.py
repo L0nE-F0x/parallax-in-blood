@@ -15,7 +15,7 @@ import starter_games  # noqa: E402
 SIZE = (1280, 720)
 
 
-def posts(folder, light, cover=0):
+def posts(folder, light, cover=0, look="cinematic"):
     def places(level):
         level.put("Post", -1, 0, "Moving", motion="patrol", range=25, angle=90, speed=10)
         level.put("Robot", -7, 6, "Player", role="player")
@@ -24,7 +24,7 @@ def posts(folder, light, cover=0):
     post = [{"shape": "box", "size": [.4, 1.6, .4], "at": [0, .8, 0], "color": "#344553"},
             {"shape": "box", "size": [.45, .12, .45], "at": [0, 1.52, 0], "color": "#e56627"}]
     game = chart.build(folder, {"Post": post, "Robot": chart.KIT}, "Shadow", places, light=light, ground="#a9aaa8",
-                       camera="fixed", camera_height=30, camera_distance=40, camera_fov=48)
+                       camera="fixed", camera_height=30, camera_distance=40, camera_fov=48, look=look)
     game.scene.apply([{"op": "light", "cover": cover}], len(game.slots))
     (folder / "scene.pxs").write_bytes(game.scene.encode())
     return game
@@ -50,20 +50,30 @@ class Look(unittest.TestCase):
         # Through the cap's shadow, take the rightmost half-contrast crossing
         # on 18 rows. Average to allow for different shadow map resolutions.
         w, h = SIZE
-        for light, top, threshold, expected in (("day", 278, 144, 675), ("dusk", 259, 126, 936)):
-            with self.subTest(light):
+        # The cinematic sun softens a shadow with its length, so there the
+        # threshold is half way between this picture's own light and shade.
+        for look, light, top, threshold, expected, near in (
+                ("classic", "day", 278, 144, 675, 5), ("classic", "dusk", 259, 126, 936, 5),
+                ("cinematic", "day", 278, None, 675, 5), ("cinematic", "dusk", 259, None, 936, 8)):
+            with self.subTest(light=light, look=look):
                 tips = {}
-                for host, png in chart.shoot(light, SIZE, make=posts).items():
+                for host, png in chart.shoot(light, SIZE, make=posts, look=look).items():
                     data = chart.pm.review.rgb(png, w, h)
+                    reds = [data[y * w * 3:(y + 1) * w * 3:3] for y in range(top, top + 18)]
+                    half = threshold
+                    if half is None:
+                        lit = [red[x] for red in reds for x in range(expected + 60, expected + 100)]
+                        shade = [red[x] for red in reds for x in range(expected - 60, expected - 30)]
+                        half = (sum(lit) / len(lit) + sum(shade) / len(shade)) / 2
+                        self.assertGreater(sum(lit) / len(lit) - sum(shade) / len(shade), 30)
                     edge = []
-                    for y in range(top, top + 18):
-                        red = data[y * w * 3:(y + 1) * w * 3:3]
-                        x = next((i for i in range(1160, 530, -1) if red[i] < threshold), None)
+                    for y, red in enumerate(reds, top):
+                        x = next((i for i in range(1160, 530, -1) if red[i] < half), None)
                         self.assertIsNotNone(x, f"{host} missing shadow at row {y}")
                         edge.append(x)
                     tips[host] = sum(edge) / len(edge)
-                    self.assertAlmostEqual(tips[host], expected, delta=5, msg=f"{host} shadow at tick {chart.TICK}")
-                self.assertAlmostEqual(tips["desktop"], tips["browser"], delta=2)
+                    self.assertAlmostEqual(tips[host], expected, delta=near, msg=f"{host} shadow at tick {chart.TICK}")
+                self.assertAlmostEqual(tips["desktop"], tips["browser"], delta=2 if look == "classic" else 5)
 
     def test_overcast_edges(self):
         """Clouds soften the shadow without displacing it. Normalise for the drop in contrast."""
@@ -89,12 +99,18 @@ class Look(unittest.TestCase):
                 self.assertLess(max(centres) - min(centres), 1, pairs)
 
     def test_authored_colours_survive(self):
-        """A card in full light is close to the colour its author picked, and white stays white."""
-        seen = chart.means(chart.shoot("day", SIZE, hosts=("browser",))["browser"], SIZE)
-        self.assertGreater(min(seen["white"]), 235)
-        self.assertLess(max(seen["white"]) - min(seen["white"]), 6)
-        for a, b in zip(seen["skin card"], (0xf0, 0xc3, 0xa0)):
-            self.assertLess(abs(a - b), 12)
+        """A card in full light is close to the colour its author picked. White stays white in the
+        classic look, and is a little warm, never cold or green, in the sun of the cinematic one."""
+        for look, spread in (("classic", 6), ("cinematic", 14)):
+            with self.subTest(look):
+                seen = chart.means(chart.shoot("day", SIZE, hosts=("browser",), look=look)["browser"], SIZE)
+                red, green, blue = seen["white"]
+                self.assertGreater(min(seen["white"]), 235)
+                self.assertLess(max(seen["white"]) - min(seen["white"]), spread, seen["white"])
+                self.assertGreaterEqual(red + 1, green)
+                self.assertGreaterEqual(green + 1, blue)
+                for a, b in zip(seen["skin card"], (0xf0, 0xc3, 0xa0)):
+                    self.assertLess(abs(a - b), 12)
 
     def test_lamps(self):
         """Both draw the lights of objects alike: brighter near by, a fire is red, a beam is blue, and the rest is night."""

@@ -13,8 +13,8 @@ priv fn box_radius(a:BodyFrame,n:[f64;3]) -> f64 {
 }
 
 // Separating axes in stable order: three A faces, three B faces, nine
-// edge pairs. Prefer a face over a numerically tied near-parallel edge.
-priv fn box_axis(a:BodyFrame,b:BodyFrame,d:[f64;3],margin:f64) -> Option<BodyAxis> {
+// edge pairs. An edge has to be better than a face by `edge` metres.
+priv fn box_axis(a:BodyFrame,b:BodyFrame,d:[f64;3],margin:f64,edge:f64) -> Option<BodyAxis> {
     let best=BodyAxis {}
     for i in 0u64..15 {
         let n=if i<3 { a.axes[i] } else if i<6 { b.axes[i-3] } else {
@@ -26,7 +26,7 @@ priv fn box_axis(a:BodyFrame,b:BodyFrame,d:[f64;3],margin:f64) -> Option<BodyAxi
         let center=bd(n,d)
         let gap=center.abs()-(box_radius(a,n)+box_radius(b,n))
         if gap>margin { return .None }
-        let tolerance=if i<6 { 1e-10f64 } else { 0.00001 }
+        let tolerance=if i<6 { 1e-10f64 } else { edge }
         if gap>best.gap+tolerance {
             best=BodyAxis { feature:i,normal:if center>=0.0 { n } else { scale3(n,-1.0) },gap }
         }

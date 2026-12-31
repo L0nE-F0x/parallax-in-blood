@@ -1,0 +1,305 @@
+namespace play
+
+// Optional systems of a game beside its object table: streamed actors, rigid
+// bodies, crowds and so on. A scene without any keeps the bytes of its file,
+// payload, saves and digests exactly as they were. SYSTEMS.md has the recipe
+// for adding one.
+//
+// A scene file ends with one section for each system that it uses, in the
+// order below: "@name rows", then the rows. A payload of version 3 ends with
+// the same tables. What a system remembers during play is in parts.blood.
+pub const STREAMING:i32 = 1
+pub const WATER:i32 = 5
+pub const FIGURE:i32 = 6 // only drawn, see figure.blood
+pub const BODIES:i32 = 2
+pub const JOINTS:i32 = 3
+pub const CROWD:i32 = 4
+pub const BEDS:i32 = 7
+pub const ATMOSPHERE:i32 = 8 // only drawn, see atmosphere.blood
+pub const SOILS:i32 = 9 // only drawn, see soils.blood
+pub const ROOM:i32 = 10 // only heard, see room.blood
+pub const SWAYS:i32 = 11 // only drawn, see sway.blood
+pub const SYSTEM_COUNT:i32 = 13 // ROUTINE, see routine.blood. 12 is EFFECTS, only drawn
+priv const SYSTEM_COLUMNS:u64 = 32
+priv const SYSTEM_ROWS:u64 = 512
+
+/// One column. Kinds are those of schema.blood: int, bool, enum, bits, colour, id.
+pub struct Field {
+    pub name:str = ""
+    pub kind:str = "int"
+    pub unit:str = ""
+    pub low:i32 = 0
+    pub high:i32 = 0
+    pub usual:i32 = 0
+    pub names:Vec<str> = []
+    pub note:str = ""
+}
+
+/// `key` says what names a row: "" for a system with a single row, "id" when
+/// the first column is a placement, "index" when rows only have an order.
+pub struct System {
+    pub name:str = ""
+    pub key:str = ""
+    pub most:u64 = 1
+    pub note:str = ""
+    pub fields:Vec<Field> = []
+    /// Columns of the first version. Rows from then get the usual values of the rest.
+    pub first:u64 = 1000
+}
+
+pub struct Table {
+    pub kind:i32 = 0
+    pub rows:Vec<Vec<i32>> = []
+}
+
+priv fn whole(name:str,low:i32,high:i32,usual:i32,unit:str,note:str) -> Field {
+    Field { name:name.clone(),low,high,usual,unit:unit.clone(),note:note.clone() }
+}
+
+priv fn yes_no(name:str,usual:i32,note:str) -> Field {
+    Field { name:name.clone(),kind:"bool",high:1,usual,note:note.clone() }
+}
+
+/// Everything a parser, a checker, Studio and other languages need to know.
+pub fn system(kind:i32) -> Option<System> {
+    match kind {
+        STREAMING => .Some(System { name:"streaming",
+            note:"World objects wake near the player and remember changes",
+            fields:[whole("wake",16,96,48,"m","Wake radius"),
+                    yes_no("keep",0,"Keep changes across levels in this world")] })
+        WATER => .Some(water_system())
+        FIGURE => .Some(System { name:"figure",key:"id",most:128,
+            note:"Optional legged motion tuning in %",
+            fields:figure_fields(),first:11 })
+        ATMOSPHERE => .Some(System { name:"atmosphere",
+            note:"Level sun, haze and tone in %. Visual only",
+            fields:atmosphere_fields() })
+        BODIES => .Some(System { name:"bodies",key:"id",most:128,
+            note:"Movable bodies. Push, shoot, stack, stand on",
+            fields:[an_id("id",1,"Placement and any template copies"),
+                    whole("mass",1,5000,40,"kg","Pushable to about 50 kg"),
+                    whole("friction",0,200,60,"%","Mean of both surfaces. Ground 80"),
+                    whole("bounce",0,100,0,"%","Speed retained"),
+                    Field { name:"shape",kind:"enum",high:1,names:["box","ball"],note:"Ball diameter is model height" }] })
+        JOINTS => .Some(System { name:"joints",key:"index",most:64,
+            note:"Join a body to another or a fixed point",
+            fields:[an_id("a",1,"Movable body"),
+                    an_id("b",0,"Body, solid or 0 for world. Hidden or broken anchors release ropes"),
+                    Field { name:"kind",kind:"enum",high:3,names:["hinge","pin","rope","spring"],note:"Hinge rotates on one axis, pin on any. Rope only pulls" },
+                    whole("x",-10000,10000,0,"cm","Local from base centre of a"),
+                    whole("y",-10000,10000,0,"cm","Height on a"),
+                    whole("z",-10000,10000,0,"cm","Forward on a"),
+                    Field { name:"axis",kind:"enum",high:2,usual:1,names:["x","y","z"],note:"Hinge on a. y for gate, x/z for drawbridge" },
+                    whole("low",-180,180,0,"degrees","Hinge min. Both 0 for free rotation"),
+                    whole("high",-180,180,0,"degrees","Hinge max"),
+                    whole("turn",-3600,3600,0,"degrees/s","Hinge motor target"),
+                    whole("force",0,1000000,0,"N m","Motor torque. turn 0 brakes"),
+                    whole("length",0,100000,0,"cm","Rope/spring. 0 uses initial distance"),
+                    whole("stiffness",0,10000000,0,"N/m","Spring"),
+                    whole("damping",0,1000000,0,"N s/m","Spring damping"),
+                    whole("to_x",-1000000,1000000,0,"cm","Rope/spring end on b. World if b=0"),
+                    whole("to_y",-1000000,1000000,0,"cm",""),
+                    whole("to_z",-1000000,1000000,0,"cm",""),
+                    whole("breaks",0,10000000,0,"N","Break above load. 0 never"),
+                    an_id("link",0,"Upright rope/spring model placement. Prefer template"),
+                    whole("links",0,32,0,"","Link count")] })
+        CROWD => .Some(crowd_system())
+        BEDS => .Some(beds_system())
+        SOILS => .Some(soil_system())
+        ROOM => .Some(room_system())
+        SWAYS => .Some(sway_system())
+        EFFECTS => .Some(effect_system())
+        ROUTINE => .Some(routine_system())
+        _ => .None
+    }
+}
+
+priv fn an_id(name:str,low:i32,note:str) -> Field { Field { name:name.clone(),kind:"id",low,high:ID_LIMIT,note:note.clone() } }
+
+pub fn system_named(name:str) -> i32 {
+    for k in 1i32..=SYSTEM_COUNT { if system(k) is .Some(s) { if s.name==name { return k } } }
+    0
+}
+
+/// The rows of one system, or none.
+pub fn Doc.table(d:Doc,kind:i32) -> Option<u64> {
+    for i in 0u64..d.systems.len() { if d.systems[i].kind==kind { return .Some(i) } }
+    .None
+}
+
+priv fn shape_fault(t:Table) -> str {
+    let .Some(s)=system(t.kind) else { return "system ${t.kind} is unknown." }
+    if t.rows.is_empty() || t.rows.len()>s.most { return "@${s.name} has 1 to ${s.most} rows, not ${t.rows.len()}." }
+    let last=0i32
+    for i in 0u64..t.rows.len() {
+        let row=t.rows[i]
+        if row.len()!=s.fields.len() { return "@${s.name} row $i needs ${s.fields.len()} numbers." }
+        for k in 0u64..row.len() {
+            let f=s.fields[k]
+            if !within(row[k],f.low,f.high) { return "@${s.name} ${f.name} is ${row[k]}. Use ${f.low}..${f.high}." }
+        }
+        if s.key=="id" {
+            if row[0]<=last { return "@${s.name} rows must be in ascending ID order without repeats." }
+            last=row[0]
+        }
+    }
+    ""
+}
+
+/// Rows of an earlier version that had fewer columns.
+priv fn fill_rows(mut t:Table) {
+    let .Some(s)=system(t.kind) else { return }
+    for i in 0u64..t.rows.len() {
+        while t.rows[i].len()>=s.first && t.rows[i].len()<s.fields.len() { t.rows[i].push(s.fields[t.rows[i].len()].usual) }
+    }
+}
+
+/// What is wrong with the tables themselves. Their meaning is checked in faults.
+priv fn system_faults(doc:Doc,mut out:Vec<Issue>) {
+    let last=0i32
+    for t in doc.systems {
+        if t.kind<=last { report(mut out,"system",0,"Systems must be in ascending order without repeats.") ; return }
+        last=t.kind
+        let why=shape_fault(t)
+        if !why.is_empty() { report(mut out,"system",0,why) ; return }
+    }
+}
+
+/// The sections at the end of a scene, from line `at` on.
+priv fn read_systems(rows:[str],from:u64,mut doc:Doc,mut why:str) -> bool {
+    let at=from
+    while at<rows.len() {
+        let head=rows[at].split(" ")
+        let kind=if head.len()==2 && head[0].starts_with("@") { system_named(head[0][1..head[0].len()]) } else { 0 }
+        let count=if kind==0 { 0u64 } else { std.num.parse_u64(head[1]) ?? 0u64 }
+        if kind==0 || count==0 || count>SYSTEM_ROWS || at+count>=rows.len() {
+            why="Line ${at+1}: expected @system rows, with a system that this version knows and that many rows."
+            return false
+        }
+        let t=Table { kind }
+        for i in 1u64..=count {
+            t.rows.push(numbers(rows[at+i]) ?? { why="Line ${at+i+1}: expected whole numbers."; return false })
+        }
+        fill_rows(mut t)
+        let bad=shape_fault(t)
+        if !bad.is_empty() { why="Line ${at+1}: $bad"; return false }
+        if doc.systems.len()>0 && doc.systems[doc.systems.len()-1].kind>=kind {
+            why="Line ${at+1}: systems must be in ascending order without repeats."
+            return false
+        }
+        doc.systems.push(move t)
+        at+=count+1
+    }
+    true
+}
+
+/// The same sections for a writer, each line ending with a line feed.
+pub fn write_systems(systems:Vec<Table>) -> str {
+    let out:Vec<str> = []
+    for t in systems {
+        let .Some(s)=system(t.kind) else { continue }
+        out.push("@${s.name} ${t.rows.len()}\n")
+        for row in t.rows { out.push("${std.text.join(["$n" for n in row]," ")}\n") }
+    }
+    std.text.join(out,"")
+}
+
+/// Words of the tables in a payload: their number, then kind, rows, columns and values.
+priv fn push_systems(mut b:std.bytes.Bytes,doc:Doc) {
+    b.push_u32_le(doc.systems.len().to_u32())
+    for t in doc.systems {
+        for n in [t.kind.to_u32(),t.rows.len().to_u32(),t.rows[0].len().to_u32()] { b.push_u32_le(n) }
+        for row in t.rows { for n in row { b.push_u32_le(n.to_u32()) } }
+    }
+}
+
+/// The exact inverse from word `from` to the end of the payload.
+priv fn take_systems(d:[u8],from:u64,mut doc:Doc) -> bool {
+    let words=d.len()/4
+    let at=from
+    if at>=words || !within(word(d,at),1,SYSTEM_COUNT) { return false }
+    let count=word(d,at)
+    at+=1
+    for _ in 0i32..count {
+        if at+3>words || !within(word(d,at+1),1,SYSTEM_ROWS.to_i32()) || !within(word(d,at+2),1,SYSTEM_COLUMNS.to_i32()) { return false }
+        let t=Table { kind:word(d,at) }
+        let (rows,columns)=(word(d,at+1).to_u64(),word(d,at+2).to_u64())
+        at+=3
+        if at+rows*columns>words { return false }
+        for _ in 0u64..rows {
+            t.rows.push([word(d,at+k) for k in 0u64..columns])
+            at+=columns
+        }
+        fill_rows(mut t)
+        if !shape_fault(t).is_empty() { return false }
+        doc.systems.push(move t)
+    }
+    at==words
+}
+
+// ---- For editors ---------------------------------------------------------------
+
+/// The columns that name placements. The first says to whom a row belongs.
+priv fn naming(kind:i32) -> Vec<u64> {
+    let out:Vec<u64> = []
+    if system(kind) is .Some(s) { for k in 0u64..s.fields.len() { if s.fields[k].kind=="id" { out.push(k) } } }
+    out
+}
+
+/// Every placement that a row names.
+pub fn systems_ids(systems:Vec<Table>) -> Vec<i32> {
+    let out:Vec<i32> = []
+    for t in systems { for k in naming(t.kind) { for row in t.rows { if k<row.len() && row[k]>0 && !out.contains(row[k]) { out.push(row[k]) } } } }
+    out
+}
+
+/// A placement is deleted, and with it the rows that need it. Where a column
+/// may be empty it becomes 0. For the end of a joint 0 would be a place in the
+/// world, so that row goes.
+pub fn systems_forget(mut systems:Vec<Table>,id:i32) {
+    let left:Vec<Table> = []
+    for t in systems {
+        let columns=naming(t.kind)
+        let out=Table { kind:t.kind }
+        let .Some(about)=system(t.kind) else { continue }
+        for row in t.rows {
+            let kept=row.clone()
+            let gone=false
+            for k in columns {
+                if k>=row.len() || row[k]!=id { continue }
+                let f=about.fields[k]
+                if f.low>0 || (t.kind==JOINTS && f.name=="b") { gone=true } else { kept[k]=0 }
+            }
+            if !gone { out.rows.push(move kept) }
+        }
+        if !out.rows.is_empty() { left.push(move out) }
+    }
+    systems=move left
+}
+
+/// Copies of placements get copies of their rows. Pairs are the old and the
+/// new ID. `from` may be the tables of an earlier moment, as of a clipboard.
+pub fn systems_copy(mut systems:Vec<Table>,from:Vec<Table>,pairs:Vec<(i32,i32)>) {
+    for t in from {
+        let columns=naming(t.kind)
+        let .Some(s)=system(t.kind) else { continue }
+        for row in t.rows {
+            if columns.is_empty() || columns[0]>=row.len() { continue }
+            let next=row.clone()
+            let ours=false
+            for k in columns {
+                for p in pairs { if p.0==row[k] { next[k]=p.1; if k==columns[0] { ours=true } } }
+            }
+            if !ours { continue }
+            let at=for i in 0u64..systems.len() { if systems[i].kind==t.kind { break i } } else {
+                let place=for i in 0u64..systems.len() { if systems[i].kind>t.kind { break i } } else { systems.len() }
+                if (try systems.insert(place,Table { kind:t.kind })) is .Err { continue }
+                place
+            }
+            if systems[at].rows.len()>=s.most { continue }
+            if s.key!="id" { systems[at].rows.push(move next); continue }
+            let place=for i in 0u64..systems[at].rows.len() { if systems[at].rows[i][0]>next[0] { break i } } else { systems[at].rows.len() }
+            if (try systems[at].rows.insert(place,move next)) is .Err { continue }
+        }
+    }
+}

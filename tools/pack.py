@@ -17,7 +17,10 @@ OUTPUT = "parallax-kit.tar.gz"
 # Keep this list explicit. A newly imported model, layout, utility or local
 # note must never become part of a handoff just because of its extension.
 REQUIRED = """
-history_world.blood studio_scenery.blood studio_squares.blood studio_squares_tests.blood tools/test_studio_squares.py tools/test_route_history.py
+history_world.blood shapes.blood shapes_tests.blood studio_far.blood studio_far_save.blood studio_far_tests.blood studio_plants.blood studio_plants_tests.blood regions/seat.blood tools/test_studio_far.py studio_scenery.blood studio_systems.blood studio_squares.blood studio_squares_tests.blood tools/test_studio_squares.py tools/test_route_history.py tools/test_bodies.py tools/test_together.py
+play/level_draft.blood
+play/prefab_scene.blood play/prefab.blood play/prefab_tests.blood playtest/prefab.blood
+play/prefab_tree.blood PREFABS.md playtest/wasm_guard.blood playtest/wasm_guard_tests.blood
 engine/gait.blood engine/gait_tests.blood
 engine/walkways.blood engine/walkways_pick.blood engine/walkways_save.blood engine/walkways_tests.blood
 engine/walkways_transit.blood engine/walkways_transit_save.blood engine/walkways_transit_tests.blood
@@ -29,6 +32,7 @@ engine/support_pose.blood engine/support_pose_tests.blood
 FLOTATION.md engine/flotation.blood engine/flotation_predict.blood engine/flotation_save.blood engine/flotation_tank.blood engine/flotation_tests.blood
 CHAINS.md engine/chain.blood engine/chain_predict.blood engine/chain_save.blood engine/chain_solve.blood engine/chain_step.blood engine/chain_tests.blood
 engine/grip.blood engine/grip_tests.blood
+play/loose.blood play/loose_tests.blood play/afloat_loose_tests.blood play/ties.blood engine/rigid.blood engine/rigid_direct.blood engine/rigid_joint.blood engine/rigid_tests.blood
 assets/live_rig.blood assets/live_rig_tests.blood assets/live_aim.blood assets/live_aim_tests.blood
 engine/pelvis.blood engine/pelvis_tests.blood
 engine/footing.blood engine/footing_tests.blood
@@ -42,17 +46,17 @@ tests/bodies/check.py tests/bodies/check.cjs tests/bodies/demo.blood tests/bodie
 engine/crowd.blood engine/crowd_save.blood engine/crowd_step.blood engine/crowd_tests.blood
 tests/crowd/check.py tests/crowd/check.cjs tests/crowd/demo.blood tests/crowd/package.blood tests/crowd/save.blood
 browser/play/README.md browser/play/checks/bundle.mjs browser/play/checks/check.cjs
-browser/play/checks/demo.mjs browser/play/checks/perf.cjs browser/play/checks/orders.mjs browser/play/checks/samples.mjs browser/play/checks/shapes.mjs
+browser/play/checks/demo.mjs browser/play/checks/hollow.mjs browser/play/checks/perf.cjs browser/play/checks/orders.mjs browser/play/checks/controls.mjs browser/play/checks/samples.mjs browser/play/checks/shapes.mjs
 browser/play/checks/test.mjs browser/play/embed.mjs browser/play/light.js browser/play/effects.js browser/play/host.js browser/play/index.html browser/play/levels.js
-browser/play/mixer.js browser/play/checks/mixer.mjs browser/play/checks/heard.cjs browser/play/checks/replay-audio.cjs browser/play/checks/code.cjs browser/play/checks/lamp.cjs tools/test_web_sounds.py tools/test_web_code.py
+browser/play/mixer.js browser/play/limit.js browser/play/ears.js playweb/ears.blood codeweb/ears.blood browser/play/checks/mixer.mjs browser/play/checks/heard.cjs browser/play/checks/replay-audio.cjs browser/play/checks/code.cjs browser/play/checks/shop.cjs browser/play/checks/cadence.cjs browser/play/checks/lamp.cjs tools/test_web_sounds.py tools/test_web_code.py tools/test_web_shop.py
 browser/play/input.js browser/play/look.js browser/play/main.js browser/play/pace.js browser/play/plan.js
 browser/play/programs.js browser/play/replay.mjs browser/play/save.js browser/play/savefile.mjs
-browser/play/sound.js browser/play/stage.js browser/play/style.css browser/play/ui.js browser/play/view.js
+browser/play/soils.js browser/play/sound.js browser/play/stage.js browser/play/style.css browser/play/ui.js browser/play/shop.js browser/play/words.js browser/play/controls.js browser/play/view.js
 browser/play/motion.js browser/play/gputime.js browser/play/checks/gltime.mjs browser/play/checks/gputime.mjs browser/play/checks/motion.cjs browser/play/checks/recovery.cjs
 browser/play/pick.js browser/play/checks/pick.cjs
-browser/play/webgpu.js browser/play/wgsl.js browser/play/compute.js browser/play/checks/compute.cjs browser/play/checks/gpu.cjs
-graphics/play_screen.h music.blood clips.blood clips_host.blood clips_tests.blood play_host.blood play_host_tests.blood play_replay.blood scene_play.blood
-scene_play_tests.blood shaders/ground.frag shaders/air.frag shaders/air.vert shaders/grass.frag shaders/grass.vert shaders/look.glsl graphics/look.h play/look.blood play/wake.blood play/wake_tests.blood play/particles.blood play/particles_tests.blood play/particle_contact.blood play/particle_contact_tests.blood play/burst_track.blood play/burst_track_tests.blood play/lamps.blood play/lamps_tests.blood play/look_tests.blood
+browser/play/webgpu.js browser/play/wgsl.js browser/play/compute.js browser/play/radiance.js browser/play/lampshade.js browser/play/cinema.js browser/play/checks/compute.cjs browser/play/checks/gpu.cjs browser/play/checks/cinema.cjs browser/play/checks/light.mjs browser/play/checks/light.cjs
+graphics/play_screen.h music.blood clips.blood desk.blood play_ears.blood play_volumes.blood play_volumes_tests.blood play_shop.blood play_shop_tests.blood play_controls.blood play_controls_tests.blood clips_host.blood clips_tests.blood play_host.blood play_host_tests.blood play_replay.blood scene_play.blood play_extras.blood play_extras_tests.blood
+scene_play_tests.blood shaders/ground.frag shaders/air.frag shaders/air.vert shaders/grass.frag shaders/grass.vert shaders/look.glsl shaders/wind.glsl graphics/look.h graphics/soils.h play/soils.blood play/soils_tests.blood host/soils.blood play/look.blood play/story.blood play/story_tests.blood play/guide.blood play/guide_tests.blood play/wake.blood play/wake_tests.blood play/particles.blood play/particles_tests.blood play/particle_contact.blood play/particle_contact_tests.blood play/effects.blood play/effects_tests.blood tools/test_effects.py play/site.blood play/site_tests.blood play/ride_tests.blood play/voyage_tests.blood tools/test_voyage.py playtest/site.blood tools/site_plan.py tools/test_site.py play/burst_track.blood play/burst_track_tests.blood play/lamps.blood play/lamps_tests.blood play/look_tests.blood
 tools/look_chart.py tools/test_look.py shaders/spark.frag shaders/spark.vert tools/test_play_flow.c
 graphics/studio_sheet.h graphics/studio_keys.h graphics/studio_menu.h graphics/studio_games.h graphics/picture.h shaders/picture.vert shaders/picture.frag
 graphics/studio_levels.h
@@ -63,25 +67,25 @@ play/check_placed.blood play/footing_tests.blood play/footsteps.blood play/foots
 playtest/goals.blood playtest/pilot.blood playtest/plan.blood playtest/replay.blood playtest/heard.blood playtest/run.blood
 playtest/search.blood playtest/terrain.blood play/scout.blood playtest/landing.blood playtest/leaps.blood playtest/effort.blood
 playtest/pilot_tests.blood playtest/unused.blood
-play/fight_tests.blood play/rule_tests.blood play/solid_tests.blood
+play/fight_tests.blood play/reach.blood play/reach_tests.blood play/rule_tests.blood play/solid_tests.blood
 play/check_tests.blood
-WORLD.md browser/regions/embed.mjs browser/regions/index.html browser/regions/layer.js browser/regions/gpulayer.js browser/regions/models.js
+WORLD.md browser/regions/embed.mjs browser/regions/index.html browser/regions/layer.js browser/regions/sway.js browser/regions/gpulayer.js browser/regions/models.js
 browser/regions/visibility.js browser/regions/visibility.cjs
 browser/regions/regions.wasm browser/regions/rules.js browser/regions/run.mjs browser/regions/shader.js
 browser/regions/source.js browser/regions/test.mjs browser/regions/view.js browser/regions/worker.js
-graphics/regions.c graphics/regions.h regions/changes.blood regions/format.blood regions/package.blood regions/regions_tests.blood
-regions/simplify.blood regions/solids.blood regions/stream.blood regions/view.blood regions_host.blood regions_host_tests.blood regions_run.blood
+graphics/regions.c graphics/regions.h regions/changes.blood regions/format.blood regions/package.blood regions/regions_tests.blood regions/travel_tests.blood tools/test_travel.py tools/test_town.py play/routine.blood play/routine_tests.blood browser/play/checks/travel.mjs
+regions/meadow.blood regions/relief.blood regions/relief_tests.blood regions/simplify.blood regions/solids.blood regions/stream.blood regions/sway.blood regions/veil.blood regions/veil_tests.blood regions/view.blood regions_host.blood regions_host_tests.blood regions_run.blood
 regionsweb/exports.blood regionsweb/package.blood shaders/regions.glsl
 tools/region_world.py tools/regions.py tools/test_regions.py tools/test_regions_host.py
 play/camera.blood play/camera_tests.blood play/levels.blood play/levels_tests.blood playtest/levels.blood tools/test_levels.py tools/levels_chrome.cjs tools/test_web_levels.py
-playtest/chain.blood playtest/chain_tests.blood
-play/scenery.blood play/scenery_tests.blood play/carry.blood play/inventory.blood play/inventory_tests.blood play/guidance.blood play/guidance_tests.blood play/carry_tests.blood play/world.blood play/world_tests.blood
+playtest/chain.blood playtest/chain_tests.blood playtest/ways.blood playtest/ways_tests.blood
+play/scenery.blood play/scenery_tests.blood play/systems.blood play/parts.blood play/roam.blood play/roam_tests.blood play/room.blood play/sway.blood play/room_tests.blood play/extras.blood SYSTEMS.md play/carry.blood play/inventory.blood play/offers.blood play/offers_tests.blood play/inventory_tests.blood play/guidance.blood play/guidance_tests.blood play/carry_tests.blood play/world.blood play/world_tests.blood play/water.blood play/afloat.blood play/water_check.blood play/water_tests.blood play/pool_mesh.blood play/beds.blood play/beds_tests.blood tools/test_water.py tools/test_streams.py shaders/pool.frag shaders/pool.vert play/crowd.blood play/crowd_ways.blood play/crowd_check.blood play/crowd_census.blood play/crowd_tests.blood tools/test_crowd_hosts.py
 play_levels.blood play_levels_tests.blood play_records.blood play_records_tests.blood
-level_list.blood level_page.blood level_list_tests.blood sound_list.blood sound_list_tests.blood
+level_list.blood level_page.blood level_recovery.blood level_world.blood level_list_tests.blood sound_list.blood sound_list_tests.blood
 playtest/limits_tests.blood
 PLAY.md browser/play/play.wasm browser/play/test_runtime.mjs play/api.blood play/check.blood play/doc.blood
-INSPECT.md play/observation.blood play/consequences.blood play/observation_diff.blood play/observation_tests.blood
-playtest/inspect.blood playtest/inspect_page.blood tools/observe.py tools/test_observe.py tools/moment.py
+INSPECT.md play/observation.blood play/obstruction.blood play/consequences.blood play/observation_diff.blood play/observation_tests.blood
+playtest/inspect.blood playtest/inspect_page.blood playtest/inspect_tests.blood tools/observe.py tools/test_observe.py tools/moment.py
 BASIN.md play/basin.blood play/basin_step.blood play/basin_sample.blood play/basin_save.blood
 play/basin_tests.blood play/basin_io_tests.blood
 host/stage.blood
@@ -91,7 +95,7 @@ play/package.blood play/parse.blood play/play_tests.blood play/player.blood play
 play/samples/bad-ally-needs-goal.pxs play/samples/bad-dangling-link.pxs play/samples/bad-dash-is-off.pxs
 play/samples/bad-door-never-opens.pxs play/samples/bad-format-count.pxs play/samples/bad-format-magic.pxs
 play/samples/bad-format-range.pxs play/samples/bad-format-text.pxs play/samples/bad-never-shown.pxs
-play/samples/bad-no-attack.pxs play/samples/bad-no-door.pxs play/samples/bad-no-goal.pxs play/samples/bad-no-lose.pxs
+play/samples/bad-no-attack.pxs play/samples/bad-no-door.pxs play/samples/bad-no-goal.pxs play/samples/bad-unwinnable.pxs play/samples/bad-no-lose.pxs
 play/samples/bad-no-player.pxs play/samples/bad-no-template.pxs play/samples/bad-no-time-limit.pxs
 play/samples/bad-no-win.pxs play/samples/bad-nothing-to-collect.pxs play/samples/bad-nothing-to-defeat.pxs
 play/samples/bad-off-track.pxs play/samples/bad-outside-bounds.pxs play/samples/bad-player-flags.pxs
@@ -99,14 +103,19 @@ play/samples/bad-rule-target.pxs play/samples/bad-rule-text.pxs play/samples/bad
 play/samples/bad-stomp-needs-jump.pxs play/samples/bad-too-high.pxs play/samples/bad-two-players.pxs
 play/samples/bad-wrong-link.pxs play/samples/climb.pxs play/samples/index.json play/samples/minimal.pxs
 play/samples/rich.pxs play/samples/runner.pxs play/samples/slide.pxs play/samples/waves.pxs play/save.blood
-play/save_tests.blood play/scene_tests.blood play/schema.blood play/schema_tests.blood play/solid.blood
+play/save_tests.blood play/scene_tests.blood play/schema.blood play/schema_tests.blood play/language.blood play/language_tests.blood play/menu_words.blood play/menu_words_tests.blood play/solid.blood
 play/heard.blood play/heard_tests.blood play/sound.blood play/start.blood play/state.blood play/touch.blood playtest/main.blood playtest/package.blood
 playtest/schema.blood playtest/trace.blood playweb/exports.blood playweb/package.blood
-game/package.blood game/game.blood game/parallax.blood gamerun/package.blood gamerun/built.blood gamerun/run.blood gamerun/run_tests.blood
+game/package.blood game/game.blood game/parallax.blood gamerun/package.blood gamerun/built.blood gamerun/run.blood gamerun/course.blood gamerun/run_tests.blood
 codeweb/package.blood codeweb/exports.blood playtest/guard.blood tools/game_code.py tools/test_game_code.py tools/code_tools.py
-tools/test_code_tools.py browser/play/test_code.mjs playtest/serve.blood play/wire.blood play_code.blood
-play/land.blood play/land_tests.blood playtest/lands.blood squares/package.blood squares/scenery.blood squares/squares.blood squares/squares_tests.blood play_world.blood
-playweb/land.blood browser/play/world.js
+tools/test_code_tools.py browser/play/test_code.mjs browser/play/test_code_levels.mjs playtest/serve.blood play/wire.blood play_code.blood
+play/land.blood play/land_tests.blood play/terrain.blood play/terrain_tests.blood playtest/lands.blood squares/package.blood squares/scenery.blood squares/squares.blood squares/squares_tests.blood squares/veil.blood play_world.blood
+playweb/land.blood browser/play/world.js browser/play/packed.js
+play/figure.blood play/figure_tests.blood play/atmosphere.blood play/atmosphere_tests.blood figures/package.blood figures/pose.blood figures/skeleton.blood
+figures/model.blood figures/teach.blood figures/ground.blood figures/solve.blood figures/stage.blood figures/stage_tests.blood playweb/figure.blood
+codeweb/figure.blood codeweb/land.blood tools/test_code_worlds.py playtest/figures.blood host_figures.blood assets/skeleton.blood browser/play/figures.js browser/play/checks/figures.mjs tools/test_figures.py
+browser/play/rows.js browser/play/checks/rows.mjs figures/gait.blood figures/shift.blood figures/life.blood browser/play/checks/gait.mjs tools/test_atmosphere.py tools/test_ground.py
+figures/sheet.blood play/shades.blood play/shades_tests.blood
 play_code_tests.blood GAMECODE.md tools/test_code_desktop.py tools/test_game_guide.py
 browser/skin/keeper.glb browser/skin/test_parts.mjs browser/host/levels.js
 tools/web_campaign.py tools/test_web_campaign.py browser/levels/README.md browser/levels/test.mjs browser/levels/check.cjs
@@ -129,7 +138,7 @@ browser/skin/README.md browser/skin/fox.glb browser/skin/actors.js browser/skin/
 browser/skin/generate.mjs browser/skin/skin.js browser/skin/test.mjs
 browser/vale/garden.js browser/vale/index.html browser/vale/main.js
 browser/vale/style.css browser/vale/world.js
-BROWSER.md tools/web_export.py tools/test_web_export.py browser/package.json
+BROWSER.md tools/web_export.py tools/web_fit.py tools/web_pack.py tools/test_web_fit.py tools/test_web_pack.py tools/test_web_export.py browser/package.json
 browser/railway/props.js browser/railway/test_props.mjs
 browser/arcade/anton-400-normal.woff2 browser/arcade/anton-LICENSE.txt browser/arcade/audio.js
 browser/arcade/barlow-700-normal.woff2 browser/arcade/barlow-900-italic.woff2 browser/arcade/barlow-LICENSE.txt
@@ -158,9 +167,9 @@ studio.blood recovery.blood project.blood project_tests.blood
 scene_merge.blood scene_merge_tests.blood
 scene_nodes.blood engine/node_text.blood graphics/studio_nodes.h tools/agent_rehearsal.py
 studio_docks.blood studio_docks_tests.blood studio_widgets.blood graphics/studio_docks.h
-studio_shelf.blood studio_shelf_tests.blood studio_follow.blood studio_changes.blood studio_review.blood studio_review_tests.blood studio_invite.blood
-graphics/studio.c graphics/studio.h graphics/blood_mark.h graphics/welcome.h graphics/studio_theme.h graphics/studio_home.h graphics/studio_panels.h graphics/studio_number.h graphics/studio_focus.h graphics/studio_search.h graphics/studio_settings.h graphics/studio_tour.h shaders/welcome.png shaders/starters.png shaders/title.bin tools/render_welcome.py tools/render_starters.py graphics/credit.h graphics/motion.h graphics/present.h tools/test_motion.c tools/test_present.c tools/motion_check.py
-graphics/temporal.h shaders/history.frag shaders/stage.frag graphics/stb_image.h
+studio_shelf.blood studio_shelf_tests.blood studio_drop.blood studio_drop_tests.blood studio_water.blood studio_water_tests.blood studio_ground_tests.blood studio_follow.blood studio_changes.blood studio_review.blood studio_review_tests.blood studio_invite.blood
+graphics/studio.c graphics/studio.h graphics/studio_direct.h graphics/blood_mark.h graphics/welcome.h graphics/studio_theme.h graphics/studio_home.h graphics/studio_panels.h graphics/studio_number.h graphics/studio_focus.h graphics/studio_search.h graphics/studio_settings.h graphics/studio_tour.h shaders/welcome.png shaders/starters.png shaders/title.bin tools/render_welcome.py tools/render_starters.py graphics/credit.h graphics/motion.h graphics/present.h tools/test_motion.c tools/test_present.c tools/motion_check.py
+graphics/temporal.h graphics/near_light.h shaders/near.frag shaders/history.frag shaders/stage.frag graphics/stb_image.h
 graphics/ui.c graphics/ui.h graphics/ui_font.h graphics/ui_font_license.txt graphics/build_font.py
 graphics/build_studio_font.py graphics/space-grotesk-OFL.txt graphics/anton-OFL.txt shaders/studio_font.bin
 shaders/studio-mark.png shaders/studio-lockup-ink.png shaders/studio-lockup-proof.png
@@ -170,7 +179,7 @@ shaders/ui.vert shaders/ui.frag shaders/ui_font.bin
 tools/verify_native.py tools/test_material.c tools/test_ui.c tools/test_studio_flow.c tools/test_studio_flow.py tools/px_release.py tools/player.py tools/test_player.py tools/project_mcp.py tools/test_project_mcp.py tools/build_game.py tools/test_build_game.py
 workspace.blood package.blood main.blood network.blood passage.blood replay.blood rescue.blood rescue_tests.blood
 scene_tests.blood sound.blood sound_tests.blood tour.blood travel.blood travel_tests.blood
-workshop.blood workshop_tests.blood
+workshop.blood workshop_tests.blood opening_view.blood opening_view_tests.blood
 PLAY_AUDIO.md play/audio.blood play/audio_tests.blood tools/replay_audio.py tools/test_replay_audio.py tools/test_web_replay_audio.py
 replay_audio.blood replay_mix.blood replay_audio_events.blood replay_audio_tests.blood
 audio.blood audio_tests.blood desktop.c land.c land.h scenery.c scenery.h
@@ -201,7 +210,9 @@ shaders/prop.vert shaders/screen.vert shaders/shadow.frag shaders/shadow.vert sh
 shaders/snow.vert shaders/snow.frag shaders/gate.vert shaders/gate.frag
 shaders/stars.vert shaders/traffic.frag shaders/traffic.vert shaders/volume.frag
 soundcli/package.blood soundcli/main.blood
-soundfile/package.blood soundfile/main.blood soundfile/effect.blood soundfile/effect_tests.blood soundfile/measure.blood soundfile/soundfile_tests.blood soundfile/wav.blood
+picturecli/package.blood picturecli/main.blood picturecli/picture.c
+pixels/package.blood pixels/jpeg.blood pixels/shrink.blood pixels/pixels_tests.blood
+soundfile/package.blood soundfile/main.blood soundfile/effect.blood soundfile/effect_tests.blood soundfile/measure.blood soundfile/soundfile_tests.blood soundfile/wav.blood soundfile/resample.blood soundfile/limit.blood soundfile/desk_tests.blood soundfile/echo.blood soundfile/beds.blood
 surface/package.blood surface/contact.blood surface/contact_tests.blood
 surface/debris.blood surface/debris_tests.blood surface/island.blood
 surface/patrol.blood surface/patrol_tests.blood surface/pilot.blood surface/query.blood surface/query_tests.blood
@@ -213,17 +224,24 @@ swarm/package.blood swarm/orbits.blood swarm/stars.blood swarm/swarm_bench.blood
 tools/spec.py tools/game_scene.py tools/game_tools.py tools/game_starter.py tools/starter_games.py tools/test_starter_games.py tools/model_kit.py tools/play_check.mjs
 tools/test_game_mcp.py tools/test_export_gate.py
 tools/LOCAL.md tools/MCP.md tools/PACK.md tools/generate_local.py tools/graph.mjs
-tools/measure.mjs tools/original.mjs tools/pack.py tools/pack_studio.py tools/test_pack_studio.py tools/parallax_mcp.py
-tools/blood_watch.py tools/test_blood_watch.py tools/connect.py tools/test_connect.py
+tools/measure.mjs tools/original.mjs tools/pack.py tools/pack_studio.py tools/test_pack_studio.py tools/test_offline.py tools/test_workshop.py tools/test_cuts.py tools/parallax_mcp.py
+tools/blood_watch.py tools/test_blood_watch.py tools/connect.py tools/test_connect.py start CLAUDE.md GEMINI.md ONBOARDING.md tools/start.py tools/test_start.py
+tools/direct_terminal.py tools/direct_input.py tools/direct_context.py tools/test_direct_context.py tools/test_direct_terminal.py
 tools/generate.py tools/test_generate.py
 tools/sounds.py tools/sound_tools.py tools/test_sounds.py tools/test_sound_tools.py tests/sounds/lists.json
 tools/build_player.py tools/test_blood_player.py tools/test_live.py tools/test_live.c tools/try_devices.py
 host/package.blood host/window.blood host/gl.blood host/program.blood host/image.blood host/font.blood host/ui.blood
 host/screen.blood host/input.blood host/actors.blood host/models.blood host/regions.blood host/player.blood host/host_tests.blood
 player/package.blood player/calls.blood
-tools/level_tools.py tools/test_level_tools.py
-tools/prepare_glb.py tools/adopt_glb.py tools/gltf_source.py tools/join_moves.py tools/meshopt.py tools/test_adopt_glb.py tools/px.py tools/grid_primitives.py tools/refine_blender.py tools/setup_local.sh tools/test_layout.py tools/test_mcp.py tools/test_px.py
-tools/world_tools.py tools/test_world_tools.py
+tools/level_tools.py tools/test_level_tools.py tools/test_two_writers.py
+tools/prefab_tools.py tools/test_prefab_tools.py
+studio_links.blood
+tools/prepare_glb.py tools/adopt_glb.py tools/studio_world.py tools/gltf_source.py tools/join_moves.py tools/meshopt.py tools/test_adopt_glb.py tools/px.py tools/grid_primitives.py tools/refine_blender.py tools/setup_local.sh tools/test_layout.py tools/test_mcp.py tools/test_px.py
+tools/world_tools.py tools/test_world_tools.py tools/pictures.py tools/intake.py tools/intake_files.py tools/intake_mesh.py tools/intake_plain.py tools/intake_fbx.py
+tools/intake_fbx6.py tools/intake_dae.py tools/intake_3mf.py tools/intake_bvh.py tools/intake_vrm.py tools/test_intake_more.py
+tools/intake_maps.py tools/intake_tools.py tools/origins.py tools/test_origins.py tools/intake_font.py tools/font_tools.py tools/test_fonts.py tools/intake_level.py tools/map_tools.py
+tools/test_levels_import.py tools/intake_samples.py tools/test_intake.py tools/test_intake_tools.py tools/land.py tools/test_land.py tools/test_wind.py tools/ground_map.py
+tools/test_ground_map.py tools/hill_game.py tools/greenery.py tools/valley_world.py
 """.split()
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -247,7 +265,7 @@ def add_file(archive, name):
         if not stat.S_ISREG(before.st_mode):
             raise ValueError(f"Expected a regular file at {name}")
         entry = tarfile.TarInfo("parallax/" + name)
-        entry.mode = 0o755 if name == "tools/setup_local.sh" else 0o644
+        entry.mode = 0o755 if name in ("start", "tools/setup_local.sh") else 0o644
         entry.size = before.st_size
         archive.addfile(entry, source)
         after = os.fstat(fd)

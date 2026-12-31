@@ -17,7 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import character
 import game_starter
 import project_review
-from test_play_flow import SCENE, SPIKES
+import regions
+from test_play_flow import SCENE, SHOP, SPIKES
 
 ROOT = Path(__file__).resolve().parents[1]
 C_HOST = ROOT / "bin/parallax"
@@ -143,10 +144,59 @@ class BloodPlayer(unittest.TestCase):
             self.assertTrue(all(10 < p % 800 < 380 and 42 < p // 800 < 212 for p in pixels),
                             "The objective must stay below the hearts and clear of the clock and the player")
 
+    def test_guide_points_to_the_last_pickup_on_either_side(self):
+        """A moving camera and off-screen objective need a visible, correctly directed mark."""
+        (self.work / "wait.json").write_text(json.dumps({"steps": [{"ticks": 420}]}))
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                scene = SCENE.replace("0 -4 1 0 1 2 Gem", f"{side * 19} 4 1 0 1 2 Gem")
+                folder = self.project("bearing" + str(side), cast=("goal", "hero"), text=scene)
+                report, out = self.same(folder, "--size", "800x450", frames="420", plan="wait.json")
+                frame = report["frames"][0]
+                self.assertEqual((frame["tick"], frame["score"]), (420, 0))
+                rgb = project_review.rgb((out / frame["file"]).read_bytes())
+                # The authored accent must appear on the side of the target.
+                # Sample the middle height away from the meters and buttons.
+                accent = int(scene.splitlines()[3].split()[34]).to_bytes(3, "big")
+
+                def count(start):
+                    return sum(rgb[3*i:3*i+3] == accent for y in range(170, 280)
+                               for i in range(800*y + start, 800*y + start + 72))
+
+                self.assertGreater(count(0 if side < 0 else 728), 24)
+                self.assertEqual(count(728 if side < 0 else 0), 0)
+
+    def test_a_recorded_purchase(self):
+        """A potion, a map and a free gift by number. Both programs sell them at the same tick and draw the same stock."""
+        folder = self.project("stall", cast=("goal", "hero"), text=SHOP)
+        steps = [{"ticks": 60}, {"ticks": 1, "pick": 1}, {"ticks": 59}, {"ticks": 1, "pick": 2}, {"ticks": 1}, {"ticks": 58, "pick": 3}, {"ticks": 60, "x": 60}]
+        for name, change in (("buys", {}), ("looks", {"pick": None})):
+            rows = [{k: v for k, v in (step | change).items() if v is not None} for step in steps]
+            (self.work / f"{name}.json").write_text(json.dumps({"steps": rows}))
+        bought, _ = self.same(folder, "--size", "800x450", frames="60,61,120,121,122,123,end", plan="buys.json")
+        looked, _ = self.same(folder, "--size", "800x450", frames="60,61,120,121,122,123,end", plan="looks.json")
+        self.assertEqual([r["score"] for r in bought["frames"]], [0, 0, 0, 0, 0, 5, 5])
+        same = [a["digest"] == b["digest"] for a, b in zip(bought["frames"], looked["frames"])]
+        self.assertEqual(same, [True] + [False] * 6, "a purchase changes the game from its own tick on")
+
     def test_every_sample_scene(self):
         for scene in CASTS:
             with self.subTest(scene):
                 self.same(self.project(scene))
+
+    def test_a_crowd(self):
+        """Two groups of figures share poses, change their gait and throw shadows. One has the model of the player."""
+        lines = (ROOT / "play/samples/minimal.pxs").read_text().rstrip("\n").split("\n")
+        settings = lines[3].split()
+        settings[21:23] = ["0", "0"]
+        lines[3] = " ".join(settings)
+        lines[1] = lines[1].replace("0 3 2 4 ", "0 3 2 6 ", 1)  # the next free ID
+        lines[2] = "5 5 0 0"
+        lines[7:7] = ["-7 0 1 0 1 4 - -", "7 0 1 0 0 5 - -"]
+        lines += ["4 15 0 0 0 0 0 0 0 0 0 0 100 0 -1", "5 15 0 0 0 0 0 0 0 0 0 0 100 0 -1", "@crowd 2",
+                  "1 60 1 4 5 0 0 40 13 30 10 1 0 50 0 0", "4 40 0 4 5 0 0 60 14 20 20 0 1 40 0 0"]
+        folder = self.project("minimal", cast=("fox", "hero", "wolf", "gem"), text="\n".join([*lines, ""]))
+        self.same(folder, "--size", "1280x720", frames="title,30,120,200,300,420,540,700,900,end")
 
     def levels(self, folder):
         """Make it a game with three levels."""
@@ -237,6 +287,9 @@ class BloodPlayer(unittest.TestCase):
         folder = self.work / "wide"
         subprocess.run([sys.executable, "-B", ROOT / "tools/px.py", "new", folder, "--name", "wide", "--world", "grid",
                         "--template", "wide"], check=True, stdout=subprocess.DEVNULL)
+        world = regions.Regions(folder)
+        world.plant({"op": "meadow", "name": "Tufts", "slots": [1], "density": .5, "height": [.3, .6]})
+        self.assertEqual(world.problems(), [])
         scene = folder / "scene.pxs"
         lines = scene.read_text().split("\n")
         for name, light, camera, quality in (("follow", 0, 1, "high"), ("night", 2, 1, "low"), ("behind", 1, 3, "balanced")):
@@ -281,6 +334,16 @@ class BloodPlayer(unittest.TestCase):
                 Path(keep).mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, keep)
         self.assertTrue(pictures[0] == pictures[1], "the pictures of the grid differ")
+
+    def test_window_benchmark_needs_the_full_host(self):
+        run = subprocess.run(
+            [PLAYER, "--islands", "--replay", "--present"],
+            timeout=60, capture_output=True, text=True,
+            env=dict(os.environ, SDL_VIDEODRIVER="offscreen", SDL_AUDIO_DRIVER="dummy"),
+        )
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("--present requires bin/parallax", run.stderr)
+        self.assertNotIn("Present interval |", run.stderr)
 
     def test_it_says_what_it_does_not_have(self):
         picture = self.work / "never.png"

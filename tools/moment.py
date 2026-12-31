@@ -46,6 +46,9 @@ def detail(row):
     for event in row["events"]:
         if event.get("event") == "hit" and event.get("damage", 0) > 0:
             return dict(kind="hit", subject=event.get("id", 0), before=event["health_before"], after=event["health_after"])
+    trail = row.get("trail", {})
+    if trail.get("kind") == "door":
+        return dict(kind="door", subject=trail["id"], before=trail["ready"], after=trail["linked"])
     for contact in row["contacts"]:
         if contact.get("role") == "goal" and type(contact.get("goal_open")) is bool:
             goal = row["objective"]

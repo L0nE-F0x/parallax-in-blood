@@ -1,0 +1,112 @@
+namespace host
+
+// Pictures of the creator on the ground, see play/soils.blood and the part soil
+// of shaders/look.glsl. Each is the material of a model that is already here,
+// copied into a layer of three arrays: colour, relief and matter.
+priv const SOIL_ROW:u64 = 8
+priv const SOIL_UNIT:u32 = 22      // and the two after it
+
+@derive(Copy)
+pub struct SoilAt { rows:i32 = -1, colour:i32 = -1, relief:i32 = -1, matter:i32 = -1 }
+
+pub struct Soils {
+    rows:Vec<f32> = []         // as they were sent
+    changes:u32 = 0            // of the models, when the arrays were made
+    maps:[u32;3] = [0;3]
+    table:[f32;32] = [0.0;32]  // `soils` in the shader
+}
+
+pub fn Models.soil_light(m:Models,at:SoilAt) needs { GL } {
+    let g=m.g
+    if at.rows<0 { return }
+    GL.vectors(g.u4fv,at.rows,8,m.soils.table)
+    for i in 0u64..3 {
+        put_int(g,[at.colour,at.relief,at.matter][i],(SOIL_UNIT+i.to_u32()).to_i32())
+        GL.enums(g.active,TEXTURE0+SOIL_UNIT+i.to_u32())
+        GL.enums2(g.bind_texture,TEXTURE_ARRAY,m.soils.maps[i])
+    }
+    GL.enums(g.active,TEXTURE0)
+}
+
+priv fn size_of(g:Gl,id:u32) -> (i32,i32) needs { GL } {
+    let w=[0i32;1]
+    let h=[0i32;1]
+    GL.enums2(g.bind_texture,TEXTURE_2D,id)
+    GL.level_int(g.level_int,TEXTURE_2D,0,TEXTURE_WIDTH,mut w)
+    GL.level_int(g.level_int,TEXTURE_2D,0,TEXTURE_HEIGHT,mut h)
+    (w[0],h[0])
+}
+
+// These pictures as the layers of one array, or 0 where none is more than a pixel.
+priv fn stacked(g:Gl,ids:[u32],most:i32,inside:u32,smooth:f32) -> u32 needs { GL } {
+    let side=1i32
+    for id in ids { if id!=0 { let (w,h)=size_of(g,id); while side<most && side<std.num.max(w,h) { side*=2 } } }
+    if side==1 { return 0 }
+    let out=one(g.gen_textures)
+    GL.enums2(g.bind_texture,TEXTURE_ARRAY,out)
+    let levels=0i32
+    while side>>levels>0 {
+        GL.image3(g.image3,TEXTURE_ARRAY,levels,inside.to_i32(),side>>levels,side>>levels,ids.len().to_i32(),0,RGBA,BYTES,.None)
+        levels+=1
+    }
+    GL.param(g.param,TEXTURE_ARRAY,MAX_LEVEL,levels-1)
+    for v in [(MIN_FILTER,TRILINEAR),(MAG_FILTER,LINEAR),(WRAP_S,REPEAT),(WRAP_T,REPEAT)] { GL.param(g.param,TEXTURE_ARRAY,v.0,v.1) }
+    if smooth>1.0 { GL.paramf(g.paramf,TEXTURE_ARRAY,ANISOTROPY,smooth) }
+    let frames=[one(g.gen_frames),one(g.gen_frames)]
+    GL.enums2(g.bind_frame,READ_FRAME,frames[0])
+    GL.enums2(g.bind_frame,DRAW_FRAME,frames[1])
+    GL.enums(g.disable,SCISSOR)
+    for i in 0u64..ids.len() {
+        if ids[i]==0 { continue }
+        let (w,h)=size_of(g,ids[i])
+        // From the level that is just larger, so that nothing flickers.
+        let level=0i32
+        while std.num.min(w,h)>>(level+1)>=side { level+=1 }
+        GL.attach_image(g.attach_image,READ_FRAME,COLOR0,TEXTURE_2D,ids[i],level)
+        GL.attach_layer(g.attach_layer,DRAW_FRAME,COLOR0,out,0,i.to_i32())
+        GL.blit(g.blit,0,0,std.num.max(1i32,w>>level),std.num.max(1i32,h>>level),0,0,side,side,COLOR_BIT,LINEAR.to_u32())
+    }
+    GL.enums2(g.bind_frame,FRAMEBUFFER,0)
+    GL.drop(g.delete_frames,2,frames)
+    GL.enums(g.mipmaps,TEXTURE_ARRAY)
+    out
+}
+
+/// Rows of play.soil_rows. A slot without a model is left out.
+pub fn Models.set_soils(mut m:Models,v:[f32],quality:i32) -> bool needs { GL } {
+    let g=m.g
+    for i in 0u64..v.len()/SOIL_ROW {
+        let r=v[i*SOIL_ROW..(i+1)*SOIL_ROW]
+        if !(r[0]>=0.0 && r[0]<4.0 && r[1]>=0.0 && r[1]<SLOTS.to_f32()) { return false }
+    }
+    if m.soils.rows.view_of()==v && (v.is_empty() || m.soils.changes==m.changes) { return true }
+    GL.drop(g.delete_textures,3,m.soils.maps)    // it ignores zeros
+    m.soils=Soils { rows:v.to_vec(),changes:m.changes }
+    let maps:[[u32;4];3] = [[0;4];3]
+    let n=v.len()/SOIL_ROW
+    for i in 0u64..n {
+        let r=v[i*SOIL_ROW..(i+1)*SOIL_ROW]
+        let slot=r[1].to_u64()
+        if m.live[slot].count==0 { continue }
+        let part=m.live[slot].parts[0]
+        if size_of(g,part.maps[0]).0<=1 { continue }    // no picture, only a colour
+        let relief=quality>0 && size_of(g,part.maps[1]).0>1
+        let matter=quality>0 && size_of(g,part.maps[2]).0>1
+        maps[0][i]=part.maps[0]
+        if relief { maps[1][i]=part.maps[1] }
+        if matter { maps[2][i]=part.maps[2] }
+        let at=r[0].to_u64()*8
+        m.soils.table[at]=r[2]
+        m.soils.table[at+1]=r[3]
+        m.soils.table[at+2]=if relief { 1.0 } else { 0.0 }
+        m.soils.table[at+3]=(if matter { 1.0f32 } else { 0.0 })+(if r[7]>0.0 { 2.0f32 } else { 0.0 })
+        for k in 0u64..3 { m.soils.table[at+4+k]=r[4+k]*part.factors[k] }
+        m.soils.table[at+7]=i.to_f32()
+    }
+    let most=[512i32,1024,2048][quality.to_u64()]
+    for k in 0u64..3 {
+        m.soils.maps[k]=stacked(g,maps[k][0..n],if k>0 { std.num.min(most,1024i32) } else { most },if k==0 { SRGB8_ALPHA8 } else { RGBA8 },m.smooth)
+    }
+    GL.enums(g.active,TEXTURE0)
+    clean(g)
+}

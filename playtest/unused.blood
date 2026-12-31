@@ -8,7 +8,7 @@ namespace playtest
 priv fn has_job(s:play.State,i:u64) -> bool {
     let role=s.role[i]
     if i>=s.base.to_u64() || play.has(s.flags[i],play.TEMPLATE) { return false }
-    if role==play.DOOR { return true }
+    if role==play.DOOR { return !play.holds_water(s,i) }
     if (role==play.KEY || role==play.SWITCH) && (s.link[i]>0 || (s.value[i]>0 && needs(s,play.WIN_SCORE))) { return true }
     if role==play.PLATFORM && moving(s,i) { return true }
     for k in 0u64..s.base.to_u64() { if role==play.PLATFORM && s.role[k]==play.ZONE && s.link[k]==i.to_i32()+1 { return true } }

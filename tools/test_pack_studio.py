@@ -72,13 +72,19 @@ class StudioPackage(unittest.TestCase):
 
     def test_exact_manifest_and_repeated_digest(self):
         files = self.verify(self.app)
-        expected = {"Parallax", "BUILD.json"}
+        expected = {"Parallax", "start", "README.md", "BUILD.json", "AGENTS.md", "CLAUDE.md", "GEMINI.md"}
         expected.update("parallax/" + n for n in studio.pack.REQUIRED)
-        expected.update("parallax/bin/" + n for n in ("parallax", "forge", "survey", "play", "player", "sound", "character"))
+        expected.update("parallax/bin/" + n for n in ("parallax", "forge", "survey", "play", "player", "sound", "picture", "character"))
         expected.update("Blood-0.0.26/" + n for n in studio.NOTICES)
         self.assertEqual(files, expected)
         self.assertTrue(studio.REQUIRED_NOTICES <= set(studio.pack.REQUIRED))
         build = json.loads((self.app / "BUILD.json").read_bytes())
+        self.assertEqual(build["studio_version"], "0.1.0-beta.2")
+        self.assertEqual(build["engine_version"], "0.1.0")
+        guide = (self.app / "README.md").read_text()
+        self.assertIn("Parallax Studio Beta 2", guide)
+        self.assertIn("./start --message", guide)
+        self.assertIn("](parallax/tools/MCP.md#", guide)
         self.assertIsNone(build["compiler_archive_sha256"])
         self.assertEqual(build["platform"], "linux-x86_64")
         self.assertIn("libSDL3.so.0", build["programs"]["parallax"]["needed"])
@@ -122,6 +128,35 @@ class StudioPackage(unittest.TestCase):
         self.launch("--mcp", status=2)
         self.assertFalse((self.work / "relative path").exists())
         self.verify(self.app)
+
+    def test_the_app_shows_the_games_folder_of_the_agent(self):
+        """./start makes ~/ParallaxGames. An app that listed another folder would look empty."""
+        (self.work / "ParallaxGames/.parallax").mkdir(parents=True)
+        (self.work / "ParallaxGames/.parallax/games.json").write_text("{}")
+        self.env["PATH"] += ":/usr/bin:/bin"
+        self.call("project_create", project="garden", template="blank", include_image=False)
+        self.assertTrue((self.work / "ParallaxGames/garden/parallax.json").is_file())
+        # Somebody who already has games in the old place keeps seeing those.
+        (self.work / "new state/Parallax/Projects/older").mkdir(parents=True)
+        self.assertEqual(self.call("project_list")["projects"], [])
+        run = subprocess.run([self.app / "start", "--help"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertIn("ParallaxGames", run.stdout, run.stderr)
+
+    def test_agent_prompt_and_guides_survive_unpacking(self):
+        self.env["PATH"] += ":/usr/bin:/bin"
+        folder = self.work / "Games with spaces"
+        run = subprocess.run([self.app / "start", "--message", "--folder", folder], env=self.env, cwd=self.work,
+                             capture_output=True, text=True, timeout=30, check=True)
+        self.assertEqual((run.stderr, len(run.stdout.splitlines()), folder.exists()), ("", 1, False))
+        self.assertIn(str(self.app / "parallax/start"), run.stdout)
+        self.assertIn(str(folder), run.stdout)
+        self.assertIn("--client CLIENT --role ROLE", run.stdout)
+        self.assertNotIn("--yes", run.stdout)
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+            self.assertIn("(parallax/AGENTS.md)", (self.app / name).read_text())
+        guide = (self.app / "parallax/AGENTS.md").read_text()
+        self.assertIn("include_access", guide)
+        self.assertIn("--client codex --role worker", guide)
 
     @unittest.skipUnless(os.getenv("PARALLAX_STUDIO_GL_TEST") == "1", "set PARALLAX_STUDIO_GL_TEST=1 for SDL")
     def test_studio_opens_the_game_created_by_mcp(self):

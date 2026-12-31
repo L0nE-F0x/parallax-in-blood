@@ -7,24 +7,45 @@ namespace squares
 /// The land of a world, with every square announced and none here yet. A
 /// square has the number of its row in the index.
 pub fn land_of(w:regions.World) -> play.Land {
-    let land=play.Land {}
+    let land=play.Land { hills:w.land>0 }
     for i in 0u64..w.regions.to_u64() {
         let r=w.rows[i]
         let x=r.rx.to_f64()*play.SQUARE
         let z=r.rz.to_f64()*play.SQUARE
-        let _=land.announce(r.rx,r.rz,x+r.min_x.to_f64(),z+r.min_z.to_f64(),x+r.max_x.to_f64(),z+r.max_z.to_f64())
+        let n=land.announce(r.rx,r.rz,x+r.min_x.to_f64(),z+r.min_z.to_f64(),x+r.max_x.to_f64(),z+r.max_z.to_f64())
+        if r.acting>0 { land.staff(n,r.first_actor,r.acting) }
     }
     land
 }
 
-/// Everything solid among the things of one square, for Land.put.
-pub fn blocks_of(w:regions.World,items:[regions.Item]) -> Vec<play.Block> {
+/// Square n is here: its heights, its solids and what can act in it.
+pub fn settle(mut land:play.Land,w:regions.World,n:u64,items:[regions.Item],ground:[i16]) {
+    land.put(n,blocks_of(w,n,items))
+    land.shape(n,ground)
+    if w.rows[n].acting==0 { return }
+    let crew:Vec<play.Actor> = []
+    for p in items {
+        let number=regions.actor_of(w.rows[n],p)
+        if number<0 { continue }
+        let yaw=if p.yaw>1800 { p.yaw-3600 } else { p.yaw }
+        crew.push(play.Actor { x:p.x.to_f64()*0.01,y:p.y.to_f64()*0.01,z:p.z.to_f64()*0.01,yaw:yaw.to_f64()*(6.283185307179586/3600.0),
+                               lift:(p.y-regions.land_under(w.rows[n],ground,p)).to_f64()*0.01,
+                               id:p.id.to_u32(),template:p.template.to_u32(),number:number.to_u32() })
+    }
+    land.man(n,move crew)
+}
+
+/// Everything solid among the things of square n.
+pub fn blocks_of(w:regions.World,n:u64,items:[regions.Item]) -> Vec<play.Block> {
     let out:Vec<play.Block> = []
     for p in items {
+        let m=w.models[p.slot.to_u64()]
+        let slender=m.parts==0 && regions.is_slender(m)
+        let actor=(regions.actor_of(w.rows[n],p)+1).to_u32()
         for k in 0u64..regions.bodies(w,p) {
             let b=regions.body(w,p,k)
             out.push(play.Block { x:b.x,y:b.low,z:b.z,half_x:b.half_x,half_z:b.half_z,reach:regions.reach_of(b),
-                                  tall:b.top-b.low,sin:b.sin,cos:b.cos,id:p.id.to_u32(),round:b.round==1 })
+                                  tall:b.top-b.low,sin:b.sin,cos:b.cos,id:p.id.to_u32(),actor,round:b.round==1,slender })
         }
     }
     out

@@ -3,16 +3,23 @@ namespace play
 // Copies of templates: shots, spawned things and the player's attacks.
 
 /// A free place in the object table. Spawned objects reuse old ones.
-priv fn free_slot(mut s:State) -> Option<u64> {
+priv fn next_spawn_slot(s:State) -> Option<u64> {
     for i in s.base.to_u64()..s.count.to_u64() {
         if (s.live[i]&(PRESENT|DYING))==0 { return .Some(i) }
     }
-    if s.count>=128 { return .None }
-    s.count+=1
-    .Some(s.count.to_u64()-1)
+    if s.count.to_u64()>=MAX_OBJECTS { return .None }
+    .Some(s.count.to_u64())
+}
+
+priv fn free_slot(mut s:State) -> Option<u64> {
+    let k=next_spawn_slot(s) ?? return .None
+    if k==s.count.to_u64() { s.count+=1 }
+    .Some(k)
 }
 
 priv fn release(mut s:State,i:u64) {
+    if uses(s,STREAMING) { retire(mut s,i) }
+    drop_loose(mut s,i)
     s.live[i]=0
     s.parent[i]=0
     s.role[i]=SCENERY
@@ -36,7 +43,7 @@ priv fn copy_template(mut s:State,t:u64,from:u64,at_x:f64,at_y:f64,at_z:f64) -> 
     s.full[i]=s.full[t]
     s.life[i]=s.full[t]
     // Never a template, waiting, or coming back: the emitter decides that.
-    s.flags[i]=(s.flags[t]&(SOLID|ONCE))|OPTIONAL
+    s.flags[i]=(s.flags[t]&COPIED)|OPTIONAL
     s.half_x[i]=s.half_x[t]
     s.half_z[i]=s.half_z[t]
     s.reach[i]=s.reach[t]
@@ -60,6 +67,7 @@ priv fn copy_template(mut s:State,t:u64,from:u64,at_x:f64,at_y:f64,at_z:f64) -> 
     s.objects[i]=Object { x,y,z,yaw:s.objects[t].yaw,scale:s.size[t],id:s.next_id,kind:s.objects[t].kind,source:s.objects[t].id }
     s.next_id=if s.next_id>=2147483000 { SPAWN_ID } else { s.next_id+1 }
     arm(mut s,i)
+    if uses(s,BODIES) { copy_loose(mut s,i,t) }
     .Some(i)
 }
 
@@ -129,26 +137,39 @@ priv fn move_shots(mut s:State,near:Solids,mut log:HitLog) {
         let wall=first_hit(near.land,x,z,dx,dz,s.reach[i]*0.4,middle+dy*0.5,0.0)
         if wall<first { first=wall }
         // The ground stops it as well.
-        let low=free && s.no_ground!=1 && dy<0.0 && middle+dy*smaller(first,1.0)<=0.0
+        let ground=if free { floor_at(s,near.land,x+dx*smaller(first,1.0),z+dz*smaller(first,1.0)) } else { 0.0 }
+        let low=free && s.no_ground!=1 && (dy<0.0 || near.land.hills) && middle+dy*smaller(first,1.0)<=ground
         if low {
-            first=limit(-middle/dy,0.0,1.0)
+            first=if dy<0.0 { limit((ground-middle)/dy,0.0,1.0) } else { smaller(first,1.0) }
             target=128
         }
         let part=if first>1.0 { 1.0 } else { first }
         if free {
             s.objects[i].y=in_world(y+dy*part)
             s.step_y[i]=dy*part
+        } else if near.land.hills {
+            // A level shot keeps its height above the land and ends at a cliff.
+            let up=ground_at(near.land,x+dx*part,z+dz*part)-ground_at(near.land,x,z)
+            if up>distance(dx,dz)*2.0 { first=0.0; low=true; target=128; part=0.0; up=0.0 }
+            s.objects[i].y=in_world(y+up)
+            s.home_y[i]=in_world(s.home_y[i]+up)
+            s.step_y[i]=up
         }
         s.objects[i].x=x+dx*part
         s.objects[i].z=z+dz*part
         s.step_x[i]=dx*part
         s.step_z[i]=dz*part
         if wall<=first && wall<=1.0 {
+            shot_missed(mut s,i,false)
             emit_at(mut s,E_SPARK,i)
             release(mut s,i)
             continue
         }
         if target<128 {
+            if is_loose(s,target) {
+                let fast=larger(0.001,(dx*dx+dy*dy+dz*dz).sqrt())
+                knock(mut s,target,[s.objects[i].x,middle+dy*part,s.objects[i].z],[dx/fast*SHOT_KICK,dy/fast*SHOT_KICK,dz/fast*SHOT_KICK])
+            }
             if target==me {
                 // A dash passes through a shot, which flies on.
                 if dodging(s) {
@@ -161,18 +182,23 @@ priv fn move_shots(mut s:State,near:Solids,mut log:HitLog) {
                 let speed=larger(0.001,distance(dx,dz))
                 strike(mut s,target,s.settings[13],dx/speed,dz/speed)
             } else {
+                shot_missed(mut s,i,false)
                 emit_at(mut s,E_SPARK,i)
             }
             release(mut s,i)
             continue
         }
         if low {
+            shot_missed(mut s,i,false)
             emit_at(mut s,E_SPARK,i)
             release(mut s,i)
             continue
         }
         let (bx,bz)=confine(s,s.objects[i].x,s.objects[i].z,0.0)
-        if s.tick>=s.timer[i] || bx!=s.objects[i].x || bz!=s.objects[i].z { release(mut s,i) }
+        if s.tick>=s.timer[i] || bx!=s.objects[i].x || bz!=s.objects[i].z {
+            shot_missed(mut s,i,true)
+            release(mut s,i)
+        }
     }
 }
 
@@ -269,6 +295,7 @@ priv fn attack(mut s:State,near:Solids,idle:bool,keys:u32,look:Option<(i32,i32)>
         }
     }
     if kind!=BY_MELEE || s.tick>=s.swing_until { return }
+    swing_at_loose(mut s)
     // One swing hits each thing once, in a wide arc in front.
     for i in 0u64..s.count.to_u64() {
         if !damageable(s,i) || !present(s,i) || s.struck[i]==s.swing_from { continue }
@@ -300,7 +327,8 @@ priv fn face_target(mut s:State,near:Solids,range:f64,ahead:f64) {
     let best=1000000.0f64
     let id=0u32
     for i in 0u64..s.count.to_u64() {
-        if !damageable(s,i) || !present(s,i) || s.role[i]==WALL || !overlaps(y,s.tall[me],s.objects[i].y,s.tall[i]) { continue }
+        if !damageable(s,i) || !present(s,i) || s.role[i]==WALL { continue }
+        if !overlaps(above(s,near.land,me),s.tall[me],above(s,near.land,i),s.tall[i]) { continue }
         let dx=s.objects[i].x-x
         let dz=s.objects[i].z-z
         // A runner never turns around.
@@ -317,6 +345,7 @@ priv fn face_target(mut s:State,near:Solids,range:f64,ahead:f64) {
 
 /// Is nothing solid between a point and thing i? A solid enemy is no cover for itself.
 priv fn clear_shot(s:State,near:Solids,x:f64,y:f64,z:f64,dx:f64,dz:f64,i:u64) -> bool {
+    if near.land.hills { return clear_line(s,near,x,z,x+dx,z+dz,0.05,y-STEP_UP,STEP_UP,i) }
     for n in 0u64..near.count {
         let k=near.list[n].to_u64()
         if k==i || y<s.objects[k].y || y>s.objects[k].y+s.tall[k] { continue }
@@ -348,13 +377,13 @@ priv fn aim(s:State) -> (f64,f64) {
 }
 
 /// Spawners and turrets.
-priv fn emitters(mut s:State) {
+priv fn emitters(mut s:State,l:Land) {
     let me=s.player.to_u64()
     for i in 0u64..s.count.to_u64() {
         if (s.role[i]!=SPAWNER && s.role[i]!=TURRET) || !present(s,i) || s.link[i]==0 || s.tick<s.timer[i] { continue }
         let gap=distance(s.objects[me].x-s.objects[i].x,s.objects[me].z-s.objects[i].z)
         if s.role[i]==SPAWNER {
-            if sight(s,i)==0 || gap<=tenths(sight(s,i)) { let _=spawn_from(mut s,i) }
+            if sight(s,i)==0 || gap<=tenths(sight(s,i)) { let _=spawn_from(mut s,l,i) }
         } else if alive(s) && gap<=tenths(sight(s,i)) {
             let t=(s.link[i]-1).to_u64()
             let speed=if s.speed[t]>0 { tenths(s.speed[t]) } else { 8.0 }
@@ -372,19 +401,26 @@ priv fn heading(s:State,i:u64) -> (f64,f64) {
     (s.sin_yaw[i],s.cos_yaw[i])
 }
 
-/// One copy from a spawner. False when it has nothing left or no room.
-priv fn spawn_from(mut s:State,i:u64) -> bool {
-    if s.role[i]!=SPAWNER || s.link[i]==0 { return false }
-    s.timer[i]=s.tick+emit_period(s,i)
+/// The limit on copies applies to paid and automatic spawns alike.
+priv fn spawner_has_room(s:State,i:u64) -> bool {
     let limited=s.value[i]>0
     if limited && s.made[i]>=s.value[i].to_u32() { return false }
     let out=0u32
     for k in s.base.to_u64()..s.count.to_u64() {
         if s.parent[k]==i.to_u32()+1 && present(s,k) { out+=1 }
     }
-    if out>=(if limited { 12u32 } else { 8u32 }) { return false }
+    out<(if limited { 12u32 } else { 8u32 })
+}
+
+/// One copy from a spawner. False when it has nothing left or no room.
+priv fn spawn_from(mut s:State,l:Land,i:u64) -> bool {
+    if s.role[i]!=SPAWNER || s.link[i]==0 { return false }
+    s.timer[i]=s.tick+emit_period(s,i)
+    if !spawner_has_room(s,i) { return false }
     let t=(s.link[i]-1).to_u64()
-    let k=copy_template(mut s,t,i,s.objects[i].x,s.home_y[t]+s.home_y[i],s.objects[i].z) ?? return false
+    let up=if l.hills { ground_at(l,s.objects[i].x,s.objects[i].z)-ground_at(l,s.home_x[i],s.home_z[i]) } else { 0.0 }
+    let k=copy_template(mut s,t,i,s.objects[i].x,s.home_y[t]+s.home_y[i]+up,s.objects[i].z) ?? return false
+    if l.hills && (s.home_y[t]>0.0 || is(s.live[i],ALOFT)) { mark(mut s,k,ALOFT,true) }
     s.made[i]=bump(s.made[i])
     // Once defeated, a spawner that comes back owes nothing.
     if promises(s,i) && !is(s.live[i],COUNTED) { s.flags[k]=s.flags[k]&(63^OPTIONAL) }

@@ -1,0 +1,282 @@
+namespace play
+
+// Hollows in the ground: the bed of a stream, a pond, a ditch. A row of the
+// system `beds` is one point with a width and a depth, and points with the same
+// number of a stream are joined by a smooth curve. Banks are gentle, the middle
+// is deep, and the edge wanders by as much as a row says.
+//
+// Everything asks `bed_at`: feet, crates, loose bodies, shots, the columns of a
+// basin that lies over it, and the hosts. Their shaders have the same few lines
+// (section bed of shaders/look.glsl and wgsl.js), so a picture and the rules
+// agree to a millimetre. Change them together.
+pub const BED_NODES:u64 = 46
+pub const BED_ROWS:u64 = 50              // rows of four numbers for a host
+pub const BED_DEEP:f64 = 6.0
+pub const B_STREAM:u64 = 0
+pub const B_X:u64 = 1
+pub const B_Z:u64 = 2
+pub const B_WIDTH:u64 = 3
+pub const B_DEPTH:u64 = 4
+pub const B_ROUGH:u64 = 5
+
+@repr(C) @derive(Copy)
+pub struct Bed {
+    pub x:f64 = 0.0
+    pub z:f64 = 0.0
+    pub half:f64 = 0.0                   // of its width, below zero where a new stream begins
+    pub deep:f64 = 0.0
+    pub rough:f64 = 0.0                  // 0 to 1
+}
+
+@repr(C)
+pub struct Beds {
+    pub count:u32 = 0
+    pub spare:u32 = 0
+    pub low_x:f64 = 0.0                  // nothing is hollow outside
+    pub low_z:f64 = 0.0
+    pub high_x:f64 = 0.0
+    pub high_z:f64 = 0.0
+    pub node:[Bed;46] = [Bed {};46]
+    pub under:[u32;1024] = [0;1024]      // how deep the bare bed is under each column of the basins, two to a word in mm
+}
+
+priv fn beds_system() -> System {
+    System { name:"beds",key:"index",most:BED_NODES,
+        note:"Hollows in the ground for streams and ponds. A row is one point of a curve. The operation stream writes them",
+        fields:[whole("stream",0,7,0,"","Points with the same number, in their order, are one curve. A single point is a round pond"),
+                whole("x",-20000,20000,0,"0.1 m",""),
+                whole("z",-20000,20000,0,"0.1 m",""),
+                whole("width",5,1000,60,"0.1 m","At ground level"),
+                whole("depth",1,60,12,"0.1 m","In the middle"),
+                whole("rough",0,100,40,"percent","How much the banks wander. 0 is a canal")] }
+}
+
+priv fn visit_beds(mut t:Tape,mut b:Beds) {
+    t.word(mut b.count)
+    t.word(mut b.spare)
+    t.real(mut b.low_x)
+    t.real(mut b.low_z)
+    t.real(mut b.high_x)
+    t.real(mut b.high_z)
+    for i in 0u64..BED_NODES {
+        t.real(mut b.node[i].x)
+        t.real(mut b.node[i].z)
+        t.real(mut b.node[i].half)
+        t.real(mut b.node[i].deep)
+        t.real(mut b.node[i].rough)
+    }
+    t.words(mut b.under)
+}
+
+/// Nothing here changes during play.
+priv fn sound_beds(s:State,o:State) -> bool {
+    if s.parts.beds.count!=o.parts.beds.count || s.parts.beds.spare!=0 || s.parts.beds.low_x!=o.parts.beds.low_x || s.parts.beds.low_z!=o.parts.beds.low_z ||
+       s.parts.beds.high_x!=o.parts.beds.high_x || s.parts.beds.high_z!=o.parts.beds.high_z { return false }
+    for i in 0u64..BED_NODES {
+        let (p,q)=(s.parts.beds.node[i],o.parts.beds.node[i])
+        if p.x!=q.x || p.z!=q.z || p.half!=q.half || p.deep!=q.deep || p.rough!=q.rough { return false }
+    }
+    for i in 0u64..1024u64 { if s.parts.beds.under[i]!=o.parts.beds.under[i] { return false } }
+    true
+}
+
+/// The bare bed of a column. Whole millimetres are plenty and keep the state small.
+priv fn bare_bed(b:Beds,k:u64) -> f64 { -((b.under[k/2]>>((k%2).to_u32()*16))&65535).to_f64()*0.001 }
+priv fn lay_bare(mut b:Beds,k:u64,bed:f64) {
+    let shift=(k%2).to_u32()*16
+    b.under[k/2]=(b.under[k/2]&~(65535u32<<shift))|((-bed*1000.0+0.5).floor().to_u32()<<shift)
+}
+
+// ---- The curve -------------------------------------------------------------
+
+priv fn bent(a:f64,b:f64,c:f64,d:f64,t:f64) -> f64 { 0.5*(2.0*b+(c-a)*t+(2.0*a-5.0*b+4.0*c-d)*t*t+(3.0*b-a-3.0*c+d)*t*t*t) }
+
+/// A host shows the same bed with fewer digits, so the nodes have no more.
+priv fn single(v:f64) -> f64 { v.to_f32().to_f64() }
+
+/// The curves of the rows as short straight pieces.
+pub fn beds_of(rows:Vec<Vec<i32>>) -> Beds {
+    let out=Beds {}
+    let points=rows.len().to_u32()
+    let gaps=0u32
+    for k in 0i32..8 {
+        let n=0u32
+        for r in rows { if r[B_STREAM]==k { n+=1 } }
+        if n>1 { gaps+=n-1 }
+    }
+    if points.to_u64()>BED_NODES { return out }
+    let pieces=if gaps>0 { std.num.min(8u32,1+(BED_NODES.to_u32()-points)/gaps) } else { 1u32 }
+    out.low_x=1.0e9
+    out.low_z=1.0e9
+    out.high_x= -1.0e9
+    out.high_z= -1.0e9
+    for k in 0i32..8 {
+        let line:Vec<Vec<i32>> = []
+        for r in rows { if r[B_STREAM]==k { line.push(r.clone()) } }
+        let n=line.len()
+        for i in 0u64..n {
+            let last=i+1==n
+            for j in 0u32..(if last { 1u32 } else { pieces }) {
+                let t=j.to_f64()/pieces.to_f64()
+                let next=if last { i } else { i+1 }
+                let v=[0.0f64;6]
+                for q in B_X..=B_Z {
+                    v[q]=bent(line[if i>0 { i-1 } else { i }][q].to_f64(),line[i][q].to_f64(),line[next][q].to_f64(),
+                              line[if i+2<n { i+2 } else { n-1 }][q].to_f64(),t)
+                }
+                for q in B_WIDTH..=B_ROUGH { v[q]=line[i][q].to_f64()+(line[next][q]-line[i][q]).to_f64()*t }
+                let half=v[B_WIDTH]*0.05
+                let p=Bed { x:single(v[B_X]*0.1),z:single(v[B_Z]*0.1),half:single(if i==0 && j==0 { -half } else { half }),
+                            deep:single(v[B_DEPTH]*0.1),rough:single(v[B_ROUGH]*0.01) }
+                let far=half*1.5+0.01
+                out.low_x=smaller(out.low_x,single(p.x-far))
+                out.low_z=smaller(out.low_z,single(p.z-far))
+                out.high_x=larger(out.high_x,single(p.x+far))
+                out.high_z=larger(out.high_z,single(p.z+far))
+                out.node[out.count.to_u64()]=p
+                out.count+=1
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bed_hash(x:i32,z:i32) -> f64 {
+    let h=x.to_u32()*374761393+z.to_u32()*668265263
+    h=(h^(h>>13))*1274126177
+    ((h^(h>>16))&65535).to_f64()/65535.0
+}
+
+/// Smooth noise from 0 to 1 with bumps of a metre at scale 1.
+priv fn bed_noise(x:f64,z:f64) -> f64 {
+    let (ix,iz)=(x.floor(),z.floor())
+    let (u,v)=(x-ix,z-iz)
+    let (a,b)=(ix.to_i32(),iz.to_i32())
+    let (su,sv)=(u*u*(3.0-2.0*u),v*v*(3.0-2.0*v))
+    let low=bed_hash(a,b)+(bed_hash(a+1,b)-bed_hash(a,b))*su
+    let high=bed_hash(a,b+1)+(bed_hash(a+1,b+1)-bed_hash(a,b+1))*su
+    low+(high-low)*sv
+}
+
+/// How far the ground is hollowed out here, in metres from 0 up.
+pub fn hollow(b:Beds,x:f64,z:f64) -> f64 {
+    if b.count==0 || !(x>b.low_x && x<b.high_x && z>b.low_z && z<b.high_z) { return 0.0 }
+    let fine=bed_noise(x*1.1+40.0,z*1.1)
+    let wander=0.65*bed_noise(x*0.37,z*0.37)+0.35*fine-0.5
+    let deep=0.0f64
+    for i in 0u64..b.count.to_u64() {
+        let q=b.node[i]
+        // A single point is a piece without a length.
+        let alone=q.half<0.0 && (i+1==b.count.to_u64() || b.node[i+1].half<0.0)
+        if q.half<0.0 && !alone { continue }
+        let p=if alone { q } else { b.node[i-1] }
+        let (ex,ez)=(q.x-p.x,q.z-p.z)
+        let long=ex*ex+ez*ez
+        let t=if long>0.000001 { limit(((x-p.x)*ex+(z-p.z)*ez)/long,0.0,1.0) } else { 0.0 }
+        let (dx,dz)=(x-p.x-ex*t,z-p.z-ez*t)
+        let half=p.half.abs()+(q.half.abs()-p.half.abs())*t
+        let rough=p.rough+(q.rough-p.rough)*t
+        half*=1.0+rough*0.9*wander
+        let side=1.0-(dx*dx+dz*dz)/(half*half)
+        if side<=0.0 { continue }
+        deep=larger(deep,(p.deep+(q.deep-p.deep)*t)*(1.0-0.3*rough*fine)*side*side*(3.0-2.0*side))
+    }
+    deep
+}
+
+/// The height of the ground here: 0, or less in a hollow.
+pub fn bed_at(s:State,x:f64,z:f64) -> f64 { if uses(s,BEDS) { -hollow(s.parts.beds,x,z) } else { 0.0 } }
+
+/// The plane that touches the ground here: its normal, then how far it is from the middle along that.
+pub fn bed_plane(s:State,x:f64,z:f64) -> [f64;4] {
+    let y=bed_at(s,x,z)
+    let e=0.05
+    let sx=(bed_at(s,x+e,z)-bed_at(s,x-e,z))/(2.0*e)
+    let sz=(bed_at(s,x,z+e)-bed_at(s,x,z-e))/(2.0*e)
+    let k=1.0/(1.0+sx*sx+sz*sz).sqrt()
+    let n=[-sx*k,k,-sz*k]
+    [n[0],n[1],n[2],n[0]*x+n[1]*y+n[2]*z]
+}
+
+// ---- Tick 0 ----------------------------------------------------------------
+
+/// What lies on the ground lies in the hollow, unless it reaches from bank to
+/// bank as a bridge does. A door is a gate and goes down to the deepest place
+/// below it, or the water would run away under it. Zones are areas and stay.
+priv fn start_beds(mut s:State,rows:Vec<Vec<i32>>) {
+    s.parts.beds=beds_of(rows)
+    for i in 0u64..s.base.to_u64() {
+        if s.home_y[i]!=0.0 || s.role[i]==ZONE { continue }
+        let b=block_of(s,i)
+        let y=bed_at(s,b.x,b.z)
+        // A bridge only has to touch both banks.
+        let far:f64=if s.role[i]==PLATFORM { 1.0 } else { 0.7 }
+        for (u,v) in [(far,0.0f64),(-far,0.0),(0.0f64,far),(0.0,-far)] {
+            let (dx,dz)=world(b,b.half_x*u,b.half_z*v)
+            let here=bed_at(s,b.x+dx,b.z+dz)
+            y=if s.role[i]==DOOR { smaller(y,here) } else { larger(y,here) }
+        }
+        s.home_y[i]=y
+        s.objects[i].y=y
+    }
+}
+
+/// Whoever walks on the ground goes down a bank and wades or swims through the water in it.
+priv fn walk_bed(mut s:State,i:u64) {
+    let (x,z)=(s.objects[i].x,s.objects[i].z)
+    let y=bed_at(s,x,z)
+    if y<0.0 && uses(s,WATER) {
+        let w=water_at(s,x,z)
+        if w.there { y=smaller(0.0,larger(y,w.level-0.6*s.tall[i])) }
+    }
+    s.objects[i].y=limit(y,s.objects[i].y-0.05,s.objects[i].y+0.05)
+}
+
+// ---- For hosts and checks --------------------------------------------------
+
+/// The hollows for a shader: how many nodes and the greatest depth, the edges of
+/// all, the level of the water in each of the 8 streams (or -99), then the nodes.
+pub fn bed_rows(s:State,l:Land) -> [f32;200] {
+    let out=[0.0f32;200]
+    if !uses(s,BEDS) { return out }
+    let count=s.parts.beds.count.to_u64()
+    out[0]=count.to_f32()
+    out[4]=s.parts.beds.low_x.to_f32()
+    out[5]=s.parts.beds.low_z.to_f32()
+    out[6]=s.parts.beds.high_x.to_f32()
+    out[7]=s.parts.beds.high_z.to_f32()
+    let level=[0.0f64;8]
+    let wet=[0.0f64;8]
+    let line=0u64
+    let deepest=0.0f64
+    for i in 0u64..count {
+        let p=s.parts.beds.node[i]
+        if i>0 && p.half<0.0 { line+=1 }
+        deepest=larger(deepest,p.deep)
+        let w=water_at(s,p.x,p.z)
+        if w.there { level[line]+=w.level-ground_seen(l,p.x,p.z); wet[line]+=1.0 }
+        out[16+4*i]=p.x.to_f32()
+        out[17+4*i]=p.z.to_f32()
+        out[18+4*i]=p.half.to_f32()
+        // The whole part of an eighth is the roughness in percent.
+        out[19+4*i]=((p.rough*100.0+0.5).floor()*8.0+p.deep).to_f32()
+    }
+    out[1]=deepest.to_f32()
+    for k in 0u64..8 { out[8+k]=if wet[k]>0.0 { (level[k]/wet[k]).to_f32() } else { -99.0f32 } }
+    out
+}
+
+priv fn bed_faults(doc:Doc,mut out:Vec<Issue>) {
+    let t=doc.table(BEDS) ?? return
+    if doc.settings[33]==5 { report(mut out,"beds",0,"The scene has beds and no ground to dig them into. Set ground_style to anything but none.") }
+    if doc.settings[41]==1 { report(mut out,"beds",0,"Touching the ground is a fall in this scene, so nobody could walk into its beds. Turn harmful ground off or remove the beds.") }
+    let rows=doc.systems[t].rows.clone()
+    for i in 1u64..rows.len() {
+        let a=rows[i-1].clone()
+        let b=rows[i].clone()
+        if a[B_STREAM]==b[B_STREAM] && a[B_X]==b[B_X] && a[B_Z]==b[B_Z] {
+            report(mut out,"beds",0,"Rows ${i-1} and $i of beds are the same point of stream ${b[B_STREAM]}. Move one or remove it.")
+        }
+    }
+}

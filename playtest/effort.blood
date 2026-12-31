@@ -8,17 +8,35 @@ priv const LAZY_WORK:u64 = 200000000   // nanoseconds for each of at most ten ga
 
 /// How many of the games with seeds 1 to 5 are won without touching the stick,
 /// and how many different games these were. It stops early once most are not won.
-priv fn lazy_wins(payload:Vec<u8>,keys:u32,last:u32,work:u64,mut spent:u64) -> (u32,u64) {
+priv fn lazy_wins(payload:Vec<u8>,keys:u32,last:u32,work:u64,mut spent:u64,mut land:play.Land,at:play.Place) -> (u32,u64) {
     let wins=0u32
     let ends:Set<u64> = []
     for seed in 1u32..TRIES+1 {
         if seed>TRIES/2+1+wins { break }
         let s=play.State {}
+        if gamerun.OWN_CODE {
+            // Carry the real entry conditions, including project state. An
+            // unvisited level has no such conditions to try.
+            if at.level==0 || !play.enter(mut s,payload,seed,at.luggage()) { break }
+            let price=price_in(land,s)
+            let most=std.num.min(std.num.min(last,LAZY_TICKS).to_u64(),work/price).to_u32()
+            let r=gamerun.Run.new()
+            if gamerun.open_level(mut r,move s,at,mut land)!=1 { break }
+            while r.w.tick()<most && r.w.state().status==play.PLAYING {
+                if gamerun.step_in(mut r,0,0,keys,mut land)!=1 { return (0u32,0u64) }
+            }
+            spent+=r.w.tick().to_u64()*price
+            if r.w.state().status==play.WON {
+                wins+=1
+                let _=ends.insert(likeness_of(Run { s:r.w.state().to_owned() })^gamerun.likeness(r))
+            }
+            continue
+        }
         if !play.start(mut s,payload,seed) { break }
         // Many things that move are slow. Then only the beginning counts.
-        let price=price_of(s)
+        let price=price_in(land,s)
         let most=std.num.min(std.num.min(last,LAZY_TICKS).to_u64(),work/price).to_u32()
-        while s.tick<most && s.status==play.PLAYING && play.step(mut s,0,0,keys) {}
+        while s.tick<most && s.status==play.PLAYING && play.step_in(mut s,0,0,keys,mut land)==1 {}
         spent+=s.tick.to_u64()*price
         if s.status==play.WON {
             wins+=1
@@ -30,21 +48,28 @@ priv fn lazy_wins(payload:Vec<u8>,keys:u32,last:u32,work:u64,mut spent:u64) -> (
 }
 
 /// What these games say, and what they cost. `share` is the number of levels that split the work.
-priv fn lazy_words(payload:Vec<u8>,s:play.State,last:u32,share:u64) -> (Vec<str>,u64) {
+priv fn lazy_words(payload:Vec<u8>,s:play.State,last:u32,share:u64,mut land:play.Land) -> (Vec<str>,u64) {
+    lazy_at(payload,s,last,share,mut land,play.Place {})
+}
+
+priv fn lazy_at(payload:Vec<u8>,s:play.State,last:u32,share:u64,mut land:play.Land,at:play.Place) -> (Vec<str>,u64) {
     let work=LAZY_WORK/share
     let spent=0u64
     let out:Vec<str> = []
-    let (idle,ways)=lazy_wins(payload,0,last,work,mut spent)
+    let (idle,ways)=lazy_wins(payload,0,last,work,mut spent,mut land,at)
     if idle*2>TRIES { out.push(warning("plays_itself","Doing nothing won $idle of $TRIES games${alike(ways)}. The game asks nothing of the player: add something to reach or collect, or danger that comes to them.")) }
     else if s.settings[8]>0 {
-        let (still,ways)=lazy_wins(payload,play.ACTION,last,work,mut spent)
+        let (still,ways)=lazy_wins(payload,play.ACTION,last,work,mut spent,mut land,at)
         if still*2>TRIES { out.push(warning("stand_and_attack","Standing still and holding action won $still of $TRIES games${alike(ways)}. The game asks nothing of the player: make enemies faster or tougher, or place turrets that outrange the player.")) }
     }
     (move out,spent)
 }
 
-priv fn warnings_json(payload:Vec<u8>,s:play.State,last:u32,more:[Option<str>],share:u64) -> str {
-    let (words,_)=lazy_words(payload,s,last,share)
+priv fn warnings_json(payload:Vec<u8>,s:play.State,last:u32,more:[Option<str>],share:u64,mut land:play.Land,at:play.Place) -> str {
+    let (words,_)=lazy_at(payload,s,last,share,mut land,at)
+    if play.forgotten(s)>0 {
+        words.push(warning("memory_full","${play.forgotten(s)} times a thing of the world that was hurt or moved was put back as the world has it, because more than ${play.REMEMBERED} had changed. Add the important flag to the templates whose changes matter, or let fewer things move."))
+    }
     warning_list(more,words)
 }
 

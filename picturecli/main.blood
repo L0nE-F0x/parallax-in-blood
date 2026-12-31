@@ -1,0 +1,76 @@
+namespace picturecli
+
+// Pictures of other programs for the import, see tools/pictures.py. The
+// decoders are C and get untrusted files, so this is a process of its own.
+priv const HELP:str = """
+picture facts FILE                    Print size and kind of a picture as JSON.
+picture bake ROWS colour|map MOST SOURCE...   Write the rows of a PNG, with one source for each channel.
+  A source is FILE:CHANNEL:+ or FILE:CHANNEL:- for the opposite, or =VALUE. CHANNEL is 0 to 3, or l for brightness.
+picture ladder STEM colour|map|normal QUALITY SLACK MOST LEAST FILE
+  Write the picture at every half size from at most MOST to at least LEAST pixels, as STEM.N.jpg. A colour picture with
+  holes is written as STEM.N.rows, the rows of a PNG with exact alpha and colours off by at most SLACK.
+  QUALITY is 1 to 100, with an h at its end for tints of half size.
+"""
+
+priv extern service Pictures {
+    fn run(text:[u8]) -> i32 = "px_picture"
+    fn open(path:[u8],mut facts:[u32]) -> i32 = "px_picture_open"
+    fn take(mut out:[u8]) -> i32 = "px_picture_take"
+}
+
+priv fn save(path:str,data:[u8]) -> bool needs { std.sys.Fs } {
+    let fd=std.sys.Fs.open(path,.CreateNew) ?? return false
+    let written=try { std.sys.Fs.write_all(fd,data)?; true } catch { std.sys.IoError { .. } => false }
+    let closed=try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    written && closed
+}
+
+priv fn ladder(args:Vec<str>) -> u8 needs { Pictures, std.sys.Fs, std.sys.Stdio } {
+    let half=args[3].ends_with("h")
+    let quality=std.num.parse_i64(if half { args[3][0..args[3].len()-1] } else { args[3] }) ?? return 2
+    let slack=std.num.parse_i64(args[4]) ?? return 2
+    let most=std.num.parse_i64(args[5]) ?? return 2
+    let least=std.num.parse_i64(args[6]) ?? return 2
+    let kind=match args[2] { "colour" => pixels.COLOUR, "map" => pixels.MAP, "normal" => pixels.NORMAL, _ => return 2 }
+    if quality<1 || quality>100 || slack<0 || slack>32 || least<1 || most<least { return 2 }
+    let facts=[0u32;2]
+    if Pictures.open(std.bytes.of_str(args[7]),mut facts)==0 { return 1 }
+    let px=Vec.filled(facts[0].to_u64()*facts[1].to_u64()*4,0u8)
+    if Pictures.take(mut px)==0 { return 1 }
+    let w=facts[0].to_u64()
+    let h=facts[1].to_u64()
+    let holes=kind==pixels.COLOUR && pixels.clear(px.view_of())
+    let steps=""
+    let n=0u64
+    loop {
+        if std.num.max(w,h)<=most.to_u64() {
+            let data=if holes { pixels.png_rows(px.view_of(),w,h,slack.to_i32()) }
+                else { pixels.jpeg(px.view_of(),w,h,4,pixels.Style { quality:quality.to_i32(),map:kind!=pixels.COLOUR,half }) }
+            if !save("${args[1]}.$n.${if holes { "rows" } else { "jpg" }}",data.view_of()) { return 1 }
+            steps="$steps${if n==0 { "" } else { "," }}[$w,$h,${data.len()}]"
+            n+=1
+        }
+        if std.num.max(w,h)/2<least.to_u64() || w<2 || h<2 { break }
+        px=pixels.halve(px.view_of(),w,h,kind)
+        w/=2
+        h/=2
+    }
+    std.sys.Stdio.write_out("{\"ok\":true,\"holes\":$holes,\"steps\":[$steps]}\n") ?? return 1
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let args=std.os.args()
+    if args.len()==8 && args[0]=="ladder" {
+        let code=2u8
+        provide { Pictures } { code=ladder(args) }
+        if code==2 { std.sys.Stdio.eprintln(HELP) }
+        return code
+    }
+    let text=std.bytes.Bytes.new()
+    for a in std.os.args() { text.push_str(a); text.push_byte(0) }
+    let code=2i32
+    provide { Pictures } { code=Pictures.run(text.view_of()) }
+    if code==2 { std.sys.Stdio.eprintln(HELP) }
+    code.to_u8()
+}

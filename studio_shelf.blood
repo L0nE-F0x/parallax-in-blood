@@ -165,6 +165,16 @@ priv fn shelf_code(name:[u8]) -> u64 {
     if digits>1 && name.len()-digits>=11 && name[digits-1]==45 { name.len()-digits } else { 0u64 }
 }
 
+// A picture on a model adds a second code to the one that its file had.
+priv fn plain_length(name:[u8]) -> u64 {
+    let n=name.len()
+    while shelf_code(name[0..n])>0 { n-=shelf_code(name[0..n])+1 }
+    n
+}
+
+/// The name of a model file without the codes of earlier imports.
+priv fn plain_stem(name:str) -> str { name[0..plain_length(std.bytes.of_str(name))].clone() }
+
 priv fn shelf_equal(a:[u8],b:[u8]) -> bool {
     if a.len()!=b.len() { return false }
     for i in 0u64..a.len() { if a[i]!=b[i] { return false } }
@@ -187,8 +197,8 @@ pub fn shelf_titles(raw:[u8],mut labels:[u8],slots:i32) {
         while n<at+255 && raw[n]!=0 { n+=1 }
         if n>at+4 && raw[n-4]==46 && (raw[n-3]|32)==103 && (raw[n-2]|32)==108 && (raw[n-1]|32)==98 { n-=4 }
         end[i]=n
-        code[i]=shelf_code(raw[at..n])
-        if code[i]>0 { n-=code[i]+1 }
+        n=at+plain_length(raw[at..n])
+        code[i]=if n<end[i] { end[i]-n-1 } else { 0u64 }
         plain[i]=n
         for k in at..n {
             let b=raw[k]

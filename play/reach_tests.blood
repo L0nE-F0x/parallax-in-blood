@@ -1,0 +1,506 @@
+namespace play
+
+// unreached says only what can never happen. The first tests name what is
+// missing, the last plays random games and catches every false claim.
+
+priv fn claims(d:Doc,brought:Brought) -> str {
+    let known=check(d)
+    let u=unreached(d,brought,known)
+    let out:Vec<str> = []
+    for i in u.sure { out.push("${i.code} ${i.id}: ${i.message}") }
+    for i in u.doubts { out.push("${i.code} ${i.id}: ${i.message}") }
+    std.text.join(out,"\n")
+}
+priv fn claimed(name:str,d:Doc,want:str) needs { std.test.Asserts } { std.r#test.assert_eq(name,claims(d,Brought {}),want) }
+
+/// Something to win and to lose, so only the rules are in question.
+priv fn fair_world() -> Doc {
+    let d=sound_world(WIN_GOAL)
+    let _=add(mut d,GOAL,0,-9,0,1)
+    d
+}
+
+test "a price above all that can be earned is named with both numbers" {
+    let d=fair_world()
+    d.texts=Vec.filled(MAX_TEXTS,"")
+    d.texts[ITEM_TEXT]="Coins"
+    d.texts[6]="Boots: jump higher"
+    let stall=add(mut d,ZONE,4,0,3,1)
+    for n in 0i32..3 { let gem=add(mut d,PICKUP,n,-3,3,1); put(mut d,gem,11,OPTIONAL) }
+    when(mut d,2,0,0,ADD_A,0,1,0)
+    label(mut d,BUY_ONCE_A,stall,5,21,0,25,6)
+    when(mut d,HAS_A+1,0,1,6,0,10,0)
+    claimed("three coins",d,"never_happens 0: Rule 1 never happens: it needs 5 of A (Coins), and no more than 3 can ever be had. Ask for 3 or less, or add more with action add_a.\nnever_happens 0: Rule 2 never happens: it needs 1 of B, and no rule adds any. Add a rule with action add_b.")
+    let _=d.rules.remove(2)?
+    // Goods from an earlier level may be enough.
+    let b=Brought {}
+    let gift=fair_world()
+    when(mut gift,1,0,0,ADD_A,0,2,0)
+    b.after(gift)
+    std.r#test.assert_eq("brought",claims(d,b),"")
+    let more=d.clone()
+    put(mut more,5,11,OPTIONAL|RESPAWNS)
+    claimed("one comes back",more,"")
+    d.rules[1][2]=3
+    claimed("three are enough",d,"")
+    // Two purchases for six coins, so a third potion never comes.
+    d.rules[0][5]=2
+    d.rules[1]=[BUY_A,stall,3,ADD_A+1,0,1,6]
+    when(mut d,HAS_A+1,0,2,6,0,10,0)
+    claimed("two potions",d,"")
+    d.rules[2][2]=3
+    claimed("a third potion",d,"never_happens 0: Rule 2 never happens: it needs 3 of B, and no more than 2 can ever be had. Ask for 2 or less, or add more with action add_b.")
+}
+
+test "a chain is followed back to the first thing that is missing" {
+    let d=sound_world(0)
+    let hall=add(mut d,ZONE,4,0,3,1)
+    let gate=add(mut d,ZONE,8,0,3,1)
+    put(mut d,gate,11,INACTIVE)
+    d.settings[17]=100
+    when(mut d,9,0,300,3,gate,0,0)          // too late
+    when(mut d,6,gate,0,ADD_A,0,1,0)
+    when(mut d,SPEND_A,hall,1,9,0,0,0)
+    claimed("the time runs out first",d,"unwinnable 0: This level cannot be won. Only rule 2 wins. Rule 2 needs 1 of A. Only rule 1 adds any. Rule 1 waits until zone 4 is entered. Only rule 0 shows zone 4. Rule 0 never happens: it waits for 300 tenths of a second, and the time limit ends the level after 100. Lower the count, or raise time_limit.")
+    // Another way to win, and the same cause is worth a look.
+    let easy=d.clone()
+    when(mut easy,6,hall,0,9,0,0,0)
+    claimed("another way",easy,"never_happens 0: Rule 0 never happens: it waits for 300 tenths of a second, and the time limit ends the level after 100. Lower the count, or raise time_limit. Then rule 1 and rule 2 can happen too.")
+    let longer=d.clone()
+    when(mut longer,6,hall,0,15,0,10,0)
+    claimed("more time",longer,"")
+    d.rules[0][2]=100
+    claimed("the last tick counts",d,"")
+}
+
+test "rules that wait for each other are called a circle" {
+    let d=fair_world()
+    let door=add(mut d,DOOR,4,0,3,1)
+    let key=add(mut d,KEY,8,0,3,1)
+    put(mut d,key,3,door)
+    put(mut d,key,11,INACTIVE)
+    when(mut d,3,door,0,3,key,0,0)
+    claimed("the key is behind its own door",d,"never_happens 0: Rule 0 never happens: it waits for something that only comes after it. Rule 0 waits until door 4 is opened. Opening door 4 needs key 5. Only rule 0 shows key 5. Let one of them wait for something else that the player can do.")
+    let e=fair_world()
+    when(mut e,ON_PHASE,2,0,14,0,3,0)
+    when(mut e,ON_PHASE,3,0,14,0,2,0)
+    when(mut e,ON_PHASE,2,0,6,0,5,0)
+    claimed("two phases",e,"never_happens 0: Rule 0 never happens: it waits for something that only comes after it. Rule 0 waits for phase 2. Only rule 1 sets it. Rule 1 waits for phase 3. Only rule 0 sets it. Let one of them wait for something else that the player can do. Then rule 1 and rule 2 can happen too.")
+    when(mut e,1,0,0,14,0,2,0)
+    claimed("someone begins",e,"")
+}
+
+test "a shot from a spawner defeats who stands there, though the player has no attack" {
+    let d=sound_world(0)
+    d.settings[17]=300
+    let foe=add(mut d,ENEMY,4,-4,3,1)
+    put(mut d,foe,10,1)
+    let shot=add(mut d,SHOT,8,8,3,1)
+    put(mut d,shot,11,TEMPLATE)
+    let maker=add(mut d,SPAWNER,4,-4,3,1)
+    put(mut d,maker,3,shot)
+    put(mut d,maker,8,5)
+    put(mut d,maker,13,3)
+    when(mut d,5,foe,0,9,0,0,0)
+    let s=begin(d)
+    for _ in 0i32..600 { let _=step(mut s,0,0,0) }
+    assert d.settings[8]==0 && s.status==WON
+    claimed("it can be won",d,"")
+    // Won by the condition and not by a rule, check and search agree.
+    let plain=d.clone()
+    plain.rules.clear()
+    plain.settings[19]=WIN_DEFEAT
+    claimed("win by defeat",plain,"")
+    assert check(plain).is_empty()
+    // A spawner that never appears fires nothing.
+    put(mut d,maker,11,INACTIVE)
+    claimed("a hidden spawner",d,"unwinnable 3: This level cannot be won. Only rule 0 wins. Rule 0 waits until enemy 3 is defeated. Rule 0 never happens: the player has no attack. Set attack to dash, shoot, melee or stomp, or let a rule give one with set_attack.")
+}
+
+test "a long way is told by its beginning and its end" {
+    let d=sound_world(0)
+    d.settings[17]=600
+    for i in 0i32..40 { when(mut d,ON_PHASE,i+2,0,14,0,i+1,0) }
+    when(mut d,ON_PHASE,1,0,9,0,0,0)
+    when(mut d,HAS_A,0,1,14,0,41,0)
+    claimed("forty phases",d,"unwinnable 0: This level cannot be won. Only rule 40 wins. Rule 40 waits for phase 1. Only rule 0 sets it. Rule 0 waits for phase 2. After 76 more steps: Only rule 39 sets it. Rule 39 waits for phase 41. Only rule 41 sets it. Rule 41 never happens: it needs 1 of A, and no rule adds any. Add a rule with action add_a.")
+}
+
+test "enemies need an attack that the player can get" {
+    let d=sound_world(WIN_DEFEAT)
+    let foe=add(mut d,ENEMY,4,0,1,2)
+    let shrine=add(mut d,ZONE,0,-6,3,1)
+    when(mut d,5,foe,0,23,0,BY_MELEE,0)
+    claimed("a sword for the first victory",d,"unwinnable 0: This level cannot be won. Winning needs enemy 3 defeated. The player needs an attack, and only rule 0 gives one. Rule 0 waits until enemy 3 is defeated. Rule 0 never happens: it waits for something that only comes after it. Let one of them wait for something else that the player can do.")
+    let armed=Brought {}
+    let before=fair_world()
+    when(mut before,1,0,0,23,0,BY_SHOT,0)
+    armed.after(before)
+    // Shooting is of no use without a shot, a dash is.
+    std.r#test.assert_eq("no shot here",claims(d,armed).starts_with("unwinnable"),true)
+    before.rules[0][5]=BY_DASH
+    armed.after(before)
+    std.r#test.assert_eq("a dash from before",claims(d,armed),"")
+    d.rules[0]=[6,shrine,0,23,0,BY_MELEE,0]
+    claimed("a sword from the shrine",d,"")
+}
+
+test "what check says already is not said twice, and faults come first" {
+    let d=sound_world(WIN_GOAL)
+    let goal=add(mut d,GOAL,0,-9,0,1)
+    put(mut d,goal,11,INACTIVE)
+    judged("hidden goal",d,"never_shown|")
+    claimed("hidden goal",d,"")
+    let e=fair_world()
+    when(mut e,ON_PHASE,2,0,6,0,5,0)
+    claimed("no such phase",e,"")
+    when(mut e,HAS_A,0,0,6,0,5,0)
+    claimed("a fault",e,"")
+    let f=sound_world(0)
+    claimed("no way to win at all",f,"")
+}
+
+test "counting rules know how often a thing can happen" {
+    let d=fair_world()
+    let gem=add(mut d,PICKUP,3,0,3,1)
+    put(mut d,gem,11,OPTIONAL)
+    when(mut d,2,gem,2,6,0,5,0)
+    claimed("one gem",d,"never_happens 4: Rule 0 never happens: it waits until pickup 4 was collected 2 times, and that can happen once at most. Lower the count, or give pickup 4 the respawns flag.")
+    d.rules[0]=[2,0,2,6,0,5,0]
+    claimed("any two",d,"never_happens 0: Rule 0 never happens: it waits until 2 are collected, and that can happen once at most. Lower the count to 1 or less, or add more.")
+    // Shown again, it can be collected again.
+    when(mut d,2,gem,0,3,gem,0,0)
+    claimed("shown again",d,"")
+    d.rules[1]=[7,0,11,6,0,1,0]
+    d.rules[0]=[1,0,0,6,0,10,0]
+    claimed("a score",d,"never_happens 0: Rule 1 never happens: it waits for a score of 11, and everything here gives 10 at most. Lower the count, or give more points.")
+    put(mut d,gem,9,1)
+    claimed("a score with the gem",d,"")
+    // Within the combo time a second gain counts twice, a tenth nine times.
+    d.rules[1][2]=16
+    let last=add(mut d,PICKUP,4,0,3,1)
+    put(mut d,last,11,OPTIONAL)
+    put(mut d,last,9,2)
+    claimed("without a combo",d,"never_happens 0: Rule 1 never happens: it waits for a score of 16, and everything here gives 13 at most. Lower the count, or give more points.")
+    d.settings[25]=60
+    claimed("with a combo",d,"")
+}
+
+// ---- Goals that shut each other out ----------------------------------------
+
+/// Plays with one choice after another, 0 for none, a tick with no choice between them.
+priv fn choosing(d:Doc,brought:[u32;4],picks:Vec<i32>) -> u32 {
+    let s=begin(d)
+    s.inventory=brought
+    let _=step(mut s,0,0,0)
+    for n in picks { let _=step(mut s,0,0,pick_bits(n)); let _=step(mut s,0,0,0) }
+    for _ in 0i32..80 { let _=step(mut s,0,0,0) }
+    s.status
+}
+
+/// A game of rules alone: `coins` of A at the start, and it is lost after some time.
+priv fn coin_game(coins:i32) -> Doc {
+    let d=sound_world(0)
+    d.settings[17]=100
+    d.texts=Vec.filled(MAX_TEXTS,"")
+    d.texts[ITEM_TEXT]="Coins"
+    d.texts[6]="Yes"
+    when(mut d,1,0,0,ADD_A,0,coins,0)
+    d
+}
+
+test "two things that are needed and cannot both be paid for" {
+    // A ticket sets the quest to 1, a boat to 2 and gives the oar B. The harbour asks for B, the gate before it for the ticket.
+    let d=coin_game(5)
+    label(mut d,BUY_ONCE_A,0,3,ADD_A+1,0,1,6)
+    label(mut d,BUY_ONCE_A,0,3,ADD_A+2,0,1,6)
+    when(mut d,SPEND_A+1,0,1,14,0,1,0)
+    when(mut d,ON_PHASE,1,0,ADD_A+2,0,1,0)
+    when(mut d,SPEND_A+2,0,2,9,0,0,0)
+    claimed("ticket and boat",d,"unwinnable 0: This level cannot be won. Winning needs rule 1 for 3 and rule 2 for 3 of A (Coins). That is 6 together, and no more than 5 can ever be had. Lower a price, or add more with action add_a.")
+    assert choosing(d,[0;4],[1,2,1,2])!=WON
+    let rich=d.clone()
+    rich.rules[0][5]=6
+    claimed("one coin more",rich,"")
+    assert choosing(rich,[0;4],[1,2])==WON
+    let cheap=d.clone()
+    cheap.rules[2][2]=2
+    claimed("a cheaper boat",cheap,"")
+    assert choosing(cheap,[0;4],[2,1])==WON
+    // The quest pays the coin that was missing. Only the right order wins.
+    let paid=d.clone()
+    when(mut paid,ON_PHASE,1,0,ADD_A,0,1,0)
+    claimed("the quest pays",paid,"")
+    assert choosing(paid,[0;4],[1,2])==WON
+    // One coin of a level before.
+    let kept=Brought {}
+    kept.goods[0]=1
+    std.r#test.assert_eq("one coin kept",claims(d,kept),"")
+    assert choosing(d,[1,0,0,0],[1,2])==WON
+    // Another way out costs less than both.
+    let swim=d.clone()
+    label(mut swim,BUY_A,0,5,9,0,0,6)
+    claimed("another way out",swim,"")
+    assert choosing(swim,[0;4],[3])==WON
+    // One that costs too much is no way out.
+    swim.rules[6][2]=6
+    std.r#test.assert_eq("too dear",claims(swim,Brought {}).starts_with("unwinnable 0: This level cannot be won. Winning needs rule 1 for 3 and rule 2 for 3 of A (Coins)."),true)
+}
+
+test "an answer in a dialogue that can be given once is not asked for twice" {
+    // One word of trust, C. Whoever gives it to the guard cannot give it to the thief.
+    let d=coin_game(0)
+    d.texts[ITEM_TEXT+2]="Trust"
+    d.rules[0]=[1,0,0,ADD_A+2,0,1,0]
+    label(mut d,BUY_A+2,0,1,ADD_A,0,1,6)
+    label(mut d,BUY_A+2,0,1,ADD_A+1,0,1,6)
+    let either=d.clone()
+    when(mut either,HAS_A,0,1,9,0,0,0)
+    when(mut either,HAS_A+1,0,1,9,0,0,0)
+    claimed("either ending",either,"")
+    assert choosing(either,[0;4],[1])==WON && choosing(either,[0;4],[2])==WON
+    // The last ending asks for what both of them give.
+    when(mut d,SPEND_A,0,1,14,0,1,0)
+    when(mut d,HAS_A+1,0,1,15,0,5,0)
+    when(mut d,ON_PHASE,1,0,ADD_A+1,0,1,0)
+    when(mut d,HAS_A+1,0,2,9,0,0,0)
+    claimed("both friends",d,"unwinnable 0: This level cannot be won. Winning needs rule 1 for 1 and rule 2 for 1 of C (Trust). That is 2 together, and no more than 1 can ever be had. Lower a price, or add more with action add_c.")
+    assert choosing(d,[0;4],[1,2])!=WON && choosing(d,[0;4],[2,1])!=WON
+    // Trust that is only shown and not given away is enough for both.
+    let shown=d.clone()
+    shown.rules[1]=[HAS_A+2,0,1,ADD_A,0,1,0]
+    shown.rules[2]=[HAS_A+2,0,1,ADD_A+1,0,1,0]
+    claimed("shown to both",shown,"")
+    assert choosing(shown,[0;4],[])==WON
+    // A free answer costs nothing however often it is given.
+    let free=d.clone()
+    free.rules[1]=[CHOOSE,0,0,ADD_A,0,1,6]
+    claimed("a free answer",free,"")
+    assert choosing(free,[0;4],[1,2])==WON
+}
+
+test "a part of a quest that always ends too soon" {
+    let d=coin_game(0)
+    d.rules[0]=[1,0,0,14,0,1,0]
+    when(mut d,ON_PHASE,1,30,14,0,2,0)
+    when(mut d,ON_PHASE,1,50,9,0,0,0)
+    claimed("three seconds",d,"unwinnable 0: This level cannot be won. Only rule 2 wins. Rule 2 never happens: it waits until phase 1 has lasted 50 tenths of a second, and rule 1 always sets the phase again after 30. Lower the count to 30 or less, or let rule 1 wait longer.")
+    assert choosing(d,[0;4],Vec.filled(400,0))!=WON
+    d.rules[2][2]=30
+    claimed("in the same tick",d,"")
+    assert choosing(d,[0;4],Vec.filled(400,0))==WON
+    // It also ends too soon if the time is up.
+    let late=coin_game(0)
+    late.rules[0]=[1,0,0,14,0,1,0]
+    when(mut late,ON_PHASE,1,101,9,0,0,0)
+    claimed("after the end",late,"unwinnable 0: This level cannot be won. Only rule 1 wins. Rule 1 never happens: it waits until phase 1 has lasted 101 tenths of a second, and the time limit ends the level after 100. Lower the count, or raise time_limit.")
+    // The end of one part does not end another.
+    let two=d.clone()
+    two.rules[0][5]=2
+    two.rules[1]=[ON_PHASE,2,10,14,0,1,0]
+    two.rules[2][2]=50
+    claimed("another part",two,"")
+    assert choosing(two,[0;4],Vec.filled(400,0))==WON
+}
+
+test "goods of earlier levels are counted, and the order of levels matters" {
+    let harbour=coin_game(3)
+    let shop=coin_game(1)
+    label(mut shop,BUY_A,0,4,9,0,0,6)
+    let first=Brought {}
+    std.r#test.assert_eq("the shop comes first",claims(shop,first),"unwinnable 0: This level cannot be won. Only rule 1 wins. Rule 1 never happens: it needs 4 of A (Coins), and no more than 1 can ever be had. Ask for 1 or less, or add more with action add_a.")
+    first.after(harbour)
+    assert first.goods==[3,0,0,0]
+    std.r#test.assert_eq("the harbour comes first",claims(shop,first),"")
+    assert choosing(shop,[3,0,0,0],[1])==WON
+    // Two shops after one harbour: what was spent is not taken off, for nobody knows what a player buys.
+    first.after(shop)
+    assert first.goods==[4,0,0,0]
+    // A rule that never happens brings nothing.
+    let idle=coin_game(0)
+    idle.rules[0]=[ON_PHASE,7,0,ADD_A,0,9,0]
+    let none=Brought {}
+    none.after(idle)
+    assert none.goods==[0;4]
+}
+
+// ---- Random games ----------------------------------------------------------
+
+priv struct Luck { n:u64 = 1 }
+priv fn Luck.below(mut d:Luck,n:i32) -> i32 {
+    d.n=(d.n*48271)%2147483647
+    ((d.n/7)%n.to_u64()).to_i32()
+}
+
+priv const CAST:[i32;14] = [PICKUP,PICKUP,KEY,SWITCH,DOOR,ZONE,ZONE,ZONE,ENEMY,WALL,POWER,CHECKPOINT,ALLY,GOAL]
+
+/// A small level where everything lies close together.
+priv fn random_level(mut d:Luck) -> Doc {
+    let doc=world_of(if d.below(3)==0 { d.below(16) } else { WIN_COLLECT|WIN_DEFEAT|WIN_GOAL })
+    doc.settings[8]=[0i32,0,BY_DASH,BY_MELEE][d.below(4).to_u64()]
+    doc.settings[14]=20
+    doc.settings[17]=if d.below(3)==0 { 20+d.below(60) } else { 0 }
+    doc.settings[18]=if d.below(6)==0 { 1 } else { 0 }
+    doc.settings[20]=d.below(30)
+    doc.settings[25]=if d.below(3)==0 { 60 } else { 0 }
+    let things=4+d.below(9)
+    for _ in 0i32..things {
+        let role=CAST[d.below(CAST.len().to_i32()).to_u64()]
+        let id=add(mut doc,role,d.below(9)-4,d.below(9)-4,3,1)
+        put(mut doc,id,9,d.below(5))
+        let flags=[0i32,0,0,INACTIVE,INACTIVE,RESPAWNS,OPTIONAL,ONCE][d.below(8).to_u64()]
+        put(mut doc,id,11,flags)
+        put(mut doc,id,8,1+d.below(5))
+        if role==WALL { put(mut doc,id,10,d.below(2)) }
+    }
+    if d.below(3)==0 {
+        // Copies of a template, from a spawner that may be hidden.
+        let kind=[PICKUP,ENEMY,SHOT][d.below(3).to_u64()]
+        let copy=add(mut doc,kind,0,0,3,1)
+        put(mut doc,copy,11,TEMPLATE)
+        put(mut doc,copy,9,d.below(3))
+        let maker=add(mut doc,SPAWNER,d.below(5)-2,d.below(5)-2,3,1)
+        put(mut doc,maker,3,copy)
+        put(mut doc,maker,8,5)
+        put(mut doc,maker,9,d.below(3))
+        put(mut doc,maker,11,if d.below(2)==0 { INACTIVE } else { 0 })
+        if kind==SHOT {
+            // Somebody stands where the shots come out.
+            put(mut doc,maker,13,d.below(5))
+            let at=doc.items[(maker-1).to_u64()]
+            if d.below(4)==0 { doc.components[(maker-1).to_u64()][1]=TURRET; put(mut doc,maker,10,1) }
+            let foe=add(mut doc,[ENEMY,WALL][d.below(2).to_u64()],at.x,at.z,3,1)
+            put(mut doc,foe,10,1)
+        }
+    }
+    let last=doc.items.len().to_i32()
+    for id in 2i32..last+1 {
+        let role=doc.components[(id-1).to_u64()][1]
+        if role!=KEY && role!=SWITCH && role!=ZONE { continue }
+        let to=2+d.below(last-1)
+        if to!=id && (role==ZONE || doc.components[(to-1).to_u64()][1]==DOOR) { put(mut doc,id,3,to) }
+    }
+    let rules=3+d.below(12)
+    for _ in 0i32..rules {
+        let event=if d.below(3)==0 { 1+d.below(CHOOSE_ONCE) }
+            else { [1i32,2,2,3,4,5,6,6,6,7,8,9,9,ON_PHASE,ON_PHASE,HAS_A,SPEND_A,BUY_A,BUY_ONCE_A,CHOOSE][d.below(20).to_u64()] }
+        let about=if event==ON_PHASE { d.below(4) } else if d.below(3)==0 { 0 } else { 2+d.below(last-1) }
+        let action=[1i32,3,3,4,5,6,6,9,14,14,15,23,ADD_A,ADD_A,ADD_A+1,13,2,12,12][d.below(19).to_u64()]
+        let value=if action==23 { [0i32,BY_DASH,BY_MELEE,BY_STOMP][d.below(4).to_u64()] } else { d.below(5) }
+        let count=if event==9 { d.below(90) } else if event==7 { d.below(20) } else { d.below(4) }
+        let r=[event,about,count,action,2+d.below(last-1),value,6]
+        let trial=doc.clone()
+        trial.rules.push(r)
+        if faults(trial).is_empty() { doc.rules.push(r); continue }
+        trial.rules[trial.rules.len()-1][1]=0
+        if faults(trial).is_empty() { doc.rules.push([event,0,r[2],action,r[4],value,6]) }
+    }
+    doc
+}
+
+/// Walk to one thing after another, fight and buy.
+priv fn play_wild(mut s:State,mut d:Luck,ticks:u32) {
+    let to=0u64
+    for n in 0u32..ticks {
+        if s.status!=PLAYING { return }
+        if n%45==0 { to=d.below(s.count.to_i32()).to_u64() }
+        let me=s.objects[s.player.to_u64()]
+        let dx=s.objects[to].x-me.x
+        let dz=s.objects[to].z-me.z
+        let far=std.num.max(0.01,(dx*dx+dz*dz).sqrt())
+        let buttons=(if n%30==0 { d.below(8).to_u32() } else { 0u32 })|(if n%3==0 { pick_bits(d.below(8)) } else { 0u32 })
+        let _=step(mut s,(dx/far*100.0).to_i32(),(dz/far*100.0).to_i32(),buttons)
+    }
+}
+
+priv struct Tally { games:i32 = 0, dead:i32 = 0, lost_causes:i32 = 0, fired:i32 = 0, won:i32 = 0 }
+
+/// Everything that happened in the game must have been possible before it.
+priv fn held_to(doc:Doc,brought:Brought,s:State,mut t:Tally) -> str {
+    let x=reach_of(doc,brought,0)
+    t.games+=1
+    for n in 0u64..doc.rules.len() {
+        if x.fires[n]==0 { t.dead+=1 }
+        if s.seen[n]==0 { continue }
+        t.fired+=1
+        if x.fires[n]==0 { return "rule $n ${EVENTS[doc.rules[n][0].to_u64()]} happened" }
+    }
+    for i in 0u64..doc.components.len() {
+        if doc.components[i][1]==SCENERY || doc.components[i][1]==PLAYER { continue }
+        if s.times[i].to_i64()>most_times(doc,x,i) { return "thing ${i+1} ${ROLES[doc.components[i][1].to_u64()]} happened ${s.times[i]} times" }
+    }
+    for k in 0u64..4 { if s.inventory[k].to_i64()>x.stock[k] { return "good $k has ${s.inventory[k]} of ${x.stock[k]}" } }
+    if s.score.to_i64()>x.score { return "score ${s.score} of ${x.score}" }
+    if !can_win(doc,x) { t.lost_causes+=1 }
+    if s.status==WON { t.won+=1; if !can_win(doc,x) { return "won" }; if broke(doc,brought,x) { return "won without the money" } }
+    ""
+}
+
+test "nothing that is called impossible ever happens in random games" {
+    let d=Luck { n:20261230 }
+    let t=Tally {}
+    let words=0i32
+    for game in 0i32..600 {
+        let doc=random_level(mut d)
+        let bytes=encode(doc,SHAPES) ?? { continue }
+        let s=State {}
+        if !start(mut s,bytes,game.to_u32()+1) { continue }
+        // Some come from an earlier level with goods.
+        let b=Brought {}
+        if game%4==3 { b.goods[0]=2; s.inventory[0]=2 }
+        play_wild(mut s,mut d,900)
+        std.r#test.assert_eq("game $game",held_to(doc,b,s,mut t),"")
+        // Every claim has words, and names a rule that is there.
+        let u=unreached(doc,Brought {},check(doc))
+        for i in u.sure { assert i.message.starts_with("This level cannot be won.") && !i.message.contains("  ") }
+        words+=(u.sure.len()+u.doubts.len()).to_i32()
+        for i in u.doubts { assert i.message.starts_with("Rule ") && !i.message.contains("  ") }
+    }
+    // The games are worth something only if much happens and much cannot.
+    std.r#test.assert_eq("${t.games} games, ${t.fired} fired, ${t.dead} dead, ${t.won} won, ${t.lost_causes} hopeless",
+        t.games>400 && t.fired>900 && t.dead>400 && t.won>40 && t.lost_causes>40 && words>300,true)
+}
+
+/// Rules that earn, pay and choose, without a world around them.
+priv fn random_trade(mut d:Luck) -> Doc {
+    let doc=coin_game(1+d.below(4))
+    when(mut doc,1,0,0,ADD_A+1,0,1+d.below(3),0)
+    let ways=2+d.below(8)
+    for _ in 0i32..ways {
+        let slot=d.below(3)
+        let event=[BUY_A+slot,BUY_ONCE_A+slot,SPEND_A+slot,HAS_A+slot,ON_PHASE,CHOOSE_ONCE][d.below(6).to_u64()]
+        let count=if event==ON_PHASE { d.below(4) } else if event==CHOOSE_ONCE { 0 } else { 1+d.below(4) }
+        let action=[ADD_A,ADD_A+1,ADD_A+2,14][d.below(4).to_u64()]
+        let value=if action==14 { 1+d.below(3) } else { 1+d.below(2) }
+        label(mut doc,event,if event==ON_PHASE { 1+d.below(3) } else { 0 },count,action,0,value,if offer_event(event) { 6 } else { 0 })
+    }
+    let goal=[SPEND_A,BUY_A,HAS_A][d.below(3).to_u64()]+d.below(3)
+    label(mut doc,goal,0,2+d.below(4),9,0,0,if offer_event(goal) { 6 } else { 0 })
+    doc
+}
+
+test "a trade that is called hopeless is never won, whatever the player buys" {
+    let d=Luck { n:20261231 }
+    let (games,broken,won,never)=(0i32,0i32,0i32,0i32)
+    for game in 0i32..1500 {
+        let doc=random_trade(mut d)
+        let bytes=encode(doc,SHAPES) ?? { continue }
+        let x=reach_of(doc,Brought {},0)
+        let poor=can_win(doc,x) && broke(doc,Brought {},x)
+        games+=1
+        if poor { broken+=1 }
+        if !can_win(doc,x) { never+=1 }
+        let wins=false
+        for run in 0u32..(if poor { 40u32 } else { 8u32 }) {
+            let s=State {}
+            if !start(mut s,bytes,run+1) { break }
+            for n in 0i32..60 {
+                if s.status!=PLAYING { break }
+                let _=step(mut s,0,0,if n%2==1 { pick_bits(d.below(10)) } else { 0 })
+            }
+            if s.status==WON { wins=true; break }
+        }
+        if wins { won+=1; std.r#test.assert_eq("game $game",poor || !can_win(doc,x),false) }
+    }
+    std.r#test.assert_eq("$games games, $won won, $broken too dear, $never never",games>1400 && won>400 && broken>20 && never>300,true)
+}

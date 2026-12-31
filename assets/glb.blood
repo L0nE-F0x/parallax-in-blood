@@ -174,10 +174,10 @@ priv fn material(doc: std.json.Cursor, mat: std.json.Cursor, bin: [u8], mut mode
             let id=source(doc,tex)?
             packed=.Some(id)
             model.orm=image(doc,id,bin)?
-            model.factors[4]=1.0
             model.factors[5]=1.0
         }
-        if pbr.get_field("roughnessFactor")? is .Some(v) { model.factors[4]=unit(v.as_f64()?)? }
+        // Exporters leave the value out when it is glTF's own default, 1.
+        model.factors[4]=if pbr.get_field("roughnessFactor")? is .Some(v) { unit(v.as_f64()?)? } else { 1.0f32 }
         if pbr.get_field("metallicFactor")? is .Some(v) { model.factors[5]=unit(v.as_f64()?)? }
     }
     if mat.get_field("normalTexture")? is .Some(tex) {
@@ -484,8 +484,7 @@ priv fn read_model(doc: std.json.Cursor, bytes: [u8]) -> Model fails { std.json.
     }
 
     let (vertices,indices,radius)=finalize_mesh(move builder)?
-    // Keep the engine's matte dielectric default for unpainted and albedo-only
-    // props. A supplied map or explicit factor overrides these fallback values.
+    // Keep the engine's own surface for models without any material.
     let model=Model {
         vertices: move vertices, indices: move indices, radius,
         albedo: [], normal: [], orm: [], emissive: [],

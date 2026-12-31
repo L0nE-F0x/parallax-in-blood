@@ -42,6 +42,8 @@ priv struct StudioReview {
     probe:play.State = play.State {}
     land:play.Land = play.Land {}
     log:play.HitLog = play.HitLog {}
+    door_hint:str = ""
+    missing_link:u32 = 0
     hits:Vec<ReviewHit> = []
     missed:u32 = 0
     index:u64 = 0
@@ -319,7 +321,12 @@ priv fn review_page(r:StudioReview,h:PlayHost,scene:Layout,mut meta:[i32],mut li
         if combine_row(scene,a.subject.to_i32()) is .Some(i) { meta[6]=i.to_i32()+1 }
         title=invite_info(a,scene)
         detail="Tick ${a.tick} · ${review_seconds(a.tick)}"
-        if a.kind!="player" && a.after>0 {
+        if a.kind=="door" {
+            note=r.door_hint.clone()
+            if r.missing_link>0 {
+                node_set(mut lines[1024..1280],"Needs ${review_name(scene,r.missing_link)}")
+            } else if a.after>0 { node_set(mut lines[1024..1280],"Links ready  ${a.before} / ${a.after}") }
+        } else if a.kind!="player" && a.after>0 {
             let count="${a.before} of ${a.after} collected"
             note="$count    /    $note"
             node_set(mut lines[1024..1280],count)

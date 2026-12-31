@@ -15,7 +15,9 @@ priv const HOME:std.ffi.CStr = c"parallax.player"
 priv const LOOK:u64 = 96
 priv const STAGE:u64 = 108
 priv const WET_STAGE:u64 = 172
+priv const DUG_STAGE:u64 = 372            // and the 50 rows of beds in shaders/look.glsl
 priv const MEADOW:f32 = 2.0
+priv const QUAD:u64 = 44
 
 // A program that sees the scene through the game's camera.
 @derive(Copy)
@@ -27,6 +29,7 @@ priv struct Scenic {
     lens:i32 = -1
     look:i32 = -1
     wake:i32 = -1
+    beds:i32 = -1
     own:i32 = -1                       // `spark` or `weather`
     light:Receiver = Receiver {}
     shine:ShineAt = ShineAt {}
@@ -53,6 +56,22 @@ priv struct FinishAt {
     overlay:i32 = -1
     game:i32 = -1
     look:i32 = -1
+    cinema:i32 = -1
+}
+
+// The half-width pass of a cinematic game, see shaders/near.frag.
+priv struct Near {
+    id:u32 = 0
+    basis:i32 = -1
+    eye:i32 = -1
+    aspect:i32 = -1
+    lens:i32 = -1
+    look:i32 = -1
+    light:Receiver = Receiver {}
+    frame:u32 = 0
+    image:[u32;2] = [0;2]
+    w:i32 = 0
+    h:i32 = 0
 }
 
 pub struct Player {
@@ -77,6 +96,7 @@ pub struct Player {
     priv at_stage:GridAt = GridAt {}
     priv at_finish:FinishAt = FinishAt {}
     priv light_stage:Receiver = Receiver {}
+    priv near:Near = Near {}
     priv scatter:[u32;2] = [0;2]       // arrays of the grass and the motes
     // Targets of the current size.
     priv empty:u32 = 0
@@ -89,8 +109,11 @@ pub struct Player {
     priv rh:i32 = 0
     // The game, as the app last sent it.
     priv playing:bool = false
-    priv game:[f32;172] = [0.0;172]
+    priv game:[f32;372] = [0.0;372]
     priv sparks:Vec<f32> = []
+    priv pool:Vec<f32> = []            // quads of play/pool_mesh.blood
+    priv water:Scenic = Scenic {}
+    priv sheet:[u32;2] = [0;2]         // its array and buffer
     // GPU time of an earlier frame, 0 when none is ready.
     priv queries:[u32;4] = [0;4]
     priv waiting:[bool;4] = [false;4]
@@ -109,8 +132,20 @@ pub fn give_player(move p:Player) needs { Sdl } {
 
 pub fn Player.set_look(mut p:Player,cinematic:bool) { p.look.cinematic=cinematic }
 
+/// The window of a game carries the name of that game.
+pub fn Player.play_font(mut p:Player,sheet:[u8]) -> bool needs { GL } { p.ui.game_sheet(sheet) }
+
+pub fn Player.set_title(p:Player,text:str) needs { Sdl } {
+    if p.window.id==0 { return }
+    provide { std.mem.Arena } {
+        let name=std.ffi.CStr.from_str(text) ?? return
+        let _=Sdl.title(p.window.id,name)
+    }
+}
+
 /// Mode 0 is a still or export, 1 is a live window and 2 is a timed replay.
 pub fn Player.start(mut p:Player,mode:i32,quality:i32,cap:i32,w:i32,h:i32) needs { Desk } fails { Failure } {
+    if mode==4 { fail Failure { why:"--present requires bin/parallax for the engine benchmark. Use --game-replay for a project." } }
     if p.open || w<800 || w>3840 || h<450 || h>2160 || quality<0 || quality>2 || (cap!=0 && cap!=30 && cap!=60) {
         fail Failure { why:"Window size, quality or frame limit is not supported" }
     }
@@ -133,7 +168,7 @@ pub fn Player.start(mut p:Player,mode:i32,quality:i32,cap:i32,w:i32,h:i32) needs
         lens:find(g,id,c"lens"),camera:find(g,id,c"camera"),beam:find(g,id,c"beam"),coast:find(g,id,c"coast"),
         history:find(g,id,c"hasHistory"),transition:find(g,id,c"transition"),island:find(g,id,c"islandWeight"),
         exposure:find(g,id,c"exposure"),direction:find(g,id,c"direction"),overlay:find(g,id,c"overlay"),
-        game:find(g,id,c"game"),look:find(g,id,c"look"),
+        game:find(g,id,c"game"),look:find(g,id,c"look"),cinema:find(g,id,c"cinema"),
     }
     p.empty=one(g.gen_arrays)
     p.frame=one(g.gen_frames)
@@ -148,6 +183,7 @@ pub fn Player.start(mut p:Player,mode:i32,quality:i32,cap:i32,w:i32,h:i32) needs
 pub fn Player.world(mut p:Player,id:i32,heights:[f32]) needs { Desk } fails { Failure } {
     if !p.open || id!=3 || heights.len()!=4198401 { fail Failure { why:"This player draws grid projects only" } }
     p.models=open_models(p.g,p.look)?
+    if p.look.cinematic && p.look.quality!=0 { p.near_load()? }
 }
 
 priv fn target(g:Gl,inside:u32,levels:i32,w:i32,h:i32,filter:i32) -> u32 needs { GL } {
@@ -169,6 +205,7 @@ priv fn Player.resize(mut p:Player) -> bool needs { Desk } fails { Failure } {
     if w==p.w && h==p.h { return true }
     let g=p.g
     if p.image!=0 { GL.drop(g.delete_textures,2,[p.image,p.depth]) }
+    if p.near.image[0]!=0 { GL.drop(g.delete_textures,2,p.near.image); p.near.image=[0;2] }
     let first=p.w==0
     p.w=w
     p.h=h
@@ -190,30 +227,36 @@ priv fn Player.resize(mut p:Player) -> bool needs { Desk } fails { Failure } {
     true
 }
 
-/// Stage lighting with optional 16 rows of water motion. Empty ends the game.
+/// Stage lighting with optional 16 rows of water motion, then 50 of beds. Empty ends the game.
 pub fn Player.set_stage(mut p:Player,v:[f32]) -> bool needs { Sdl } {
-    if (!v.is_empty() && v.len()!=STAGE && v.len()!=WET_STAGE) || !finite(v) { return false }
+    if (!v.is_empty() && v.len()!=STAGE && v.len()!=WET_STAGE && v.len()!=DUG_STAGE) || !finite(v) { return false }
     p.playing=!v.is_empty()
     if !p.playing {
         p.controls.let_go(p.window,.Free)
         p.hud.on=false
         p.sparks.clear()
+        p.pool.clear()
         p.models.shines.clear()
         p.models.spot.slot=0
+        p.models.shades.rows.clear()
         p.controls.tapped=0
         p.models.stage=.None
         p.models.lens=0.0
         let _=p.models.set_tints([])
+        let _=p.models.set_extras([],[])
         let _=p.models.actors([])
         return true
     }
     let look=[0.0f32;96]
     for i in 0u64..v.len() { p.game[i]=v[i] }
-    if v.len()==STAGE { for i in STAGE..WET_STAGE { p.game[i]=0.0 } }
+    for i in v.len()..DUG_STAGE { p.game[i]=0.0 }
+    // Blood sends the cinematic numbers. The classic look has none of them.
+    if !p.look.cinematic { p.game[43]=0.0 }
     // A negative rain value leaves surfaces wet without moving rain.
     if p.game[95]>0.0 && reduced_motion() { p.game[95]= -p.game[95] }
     for i in 0u64..LOOK { look[i]=p.game[i] }
     p.models.stage=.Some(look)
+    p.models.set_wind(v[3],v[LOOK+2])
     p.models.lens=if v[LOOK]>0.05 && v[LOOK]<5.0 { v[LOOK] } else { 0.0f32 }
     for i in 0u64..3u64 { p.models.sun[i]=v[4+i] }
     if !p.controls.pads && p.window.shown {
@@ -230,6 +273,7 @@ pub fn Player.set_lights(mut p:Player,v:[f32]) -> bool needs { std.sys.Stdio } {
     if !v.is_empty() && p.open && p.models.shine.count<0 { std.sys.Stdio.eprintln("Parallax | The shaders beside this player cannot draw the lights of this game."); return false }
     p.models.spot.slot=0
     p.models.spot.draws=0
+    p.models.shades.rows.clear()
     p.models.shines.clear()
     for x in v { p.models.shines.push(x) }
     true
@@ -274,7 +318,36 @@ pub fn Player.set_spot(mut p:Player,v:[f32],slot:i32,bearer:i32) -> i32 needs { 
     p.models.spot.side
 }
 
+/// Shadows of lamps, see play/shades.blood. Without values only the answer: how
+/// many lamps may have them now.
+pub fn Player.set_shades(mut p:Player,v:[f32]) -> i32 {
+    if (!v.is_empty() && v.len()!=SHADE_LAMPS*SHADE_ROW) || !finite(v) { return -1 }
+    p.models.shades.rows.clear()
+    for x in v { p.models.shades.rows.push(x) }
+    if !p.open || !p.playing || p.game[43]<=0.0 || p.models.shades.failed || p.models.receive.shades<0 { return 0 }
+    [0i32,2,4][p.look.quality.to_u64()]
+}
+
 pub fn Player.spot_draws(p:Player) -> i32 { p.models.spot.draws }
+
+/// The pictures of the ground, see play/soils.blood. The programs that draw them
+/// are made with the first ones.
+pub fn Player.set_soils(mut p:Player,v:[f32]) -> bool needs { Desk } {
+    if v.len()%SOIL_ROW!=0 || v.len()>SOIL_ROW*4 || !finite(v) { return false }
+    if !p.open { return true }
+    if !v.is_empty() && !p.look.soils {
+        let g=p.g
+        p.look.soils=true
+        for id in [p.ground.id,p.grass.id] { if id!=0 { GL.enums(g.delete_program,id) } }
+        p.ground=Scenic {}
+        p.grass=Scenic {}
+        if p.models.land.open {
+            let made=try p.regions.repaint(g,p.look)
+            if made is .Err(f) { std.sys.Stdio.eprintln("Parallax | ${f.why}"); return false }
+        }
+    }
+    p.models.set_soils(v,p.look.quality)
+}
 
 /// Effects: 12 floats each, up to 192 of them.
 pub fn Player.set_sparks(mut p:Player,v:[f32]) -> bool {
@@ -284,11 +357,31 @@ pub fn Player.set_sparks(mut p:Player,v:[f32]) -> bool {
     true
 }
 
+/// Water of the basins, QUAD floats for each piece of its surface.
+pub fn Player.set_pool(mut p:Player,v:[f32]) -> bool {
+    if v.len()%QUAD!=0 || v.len()>6144*QUAD || !finite(v) { return false }
+    p.pool.clear()
+    for x in v { p.pool.push(x) }
+    true
+}
+
+pub fn Player.set_words(mut p:Player,info:[i32],text:[u8]) -> bool { p.hud.take_words(info,text) }
+/// What the keyboard in use calls a key at this place.
+pub fn Player.key_name(p:Player,code:i32) -> str needs { Sdl } {
+    let name=Sdl.key_name(Sdl.key_at(code,0,false)).to_str() ?? ""
+    if name.is_empty() { Sdl.code_name(code).to_str() ?? "" } else { name }
+}
+pub fn Player.set_shop(mut p:Player,info:[i32],text:[u8]) -> bool { p.hud.take_shop(info,text) }
 pub fn Player.set_hud(mut p:Player,info:[i32],text:[u8]) -> bool { p.hud.take(info,text) }
 pub fn Player.entities(mut p:Player,pairs:[i32],materials:[i32]) -> bool { p.models.entities(pairs,materials) }
 pub fn Player.heights(mut p:Player,metres:[f32]) -> bool { p.models.set_heights(metres) }
 pub fn Player.tints(mut p:Player,rgb:[i32]) -> bool { p.models.set_tints(rgb) }
+pub fn Player.crowd_poses(mut p:Player,slot:i32,rows:[f32],ways:[f32]) -> bool { p.models.crowd_poses(slot,rows,ways) }
+pub fn Player.extras(mut p:Player,heads:[i32],models:[f32]) -> bool { p.models.set_extras(heads,models) }
 pub fn Player.actors(mut p:Player,rows:[i32]) -> bool { p.models.actors(rows) }
+pub fn Player.figures(mut p:Player,pairs:[i32],rows:[f32]) -> bool { p.models.figures(pairs,rows) }
+pub fn Player.holes(p:Player,slot:i32) -> u32 { p.models.holes(slot) }
+pub fn Player.sways(mut p:Player,values:[f32]) -> bool { p.models.set_sways(values) }
 pub fn Player.preview(mut p:Player,tick:i32) -> bool { p.models.preview(tick) }
 pub fn Player.begin_models(mut p:Player,complete:bool) needs { GL } { p.models.begin(complete) }
 pub fn Player.finish_models(mut p:Player,commit:bool) needs { GL } { p.models.finish(commit) }
@@ -318,7 +411,7 @@ pub fn Player.aspect(p:Player) -> f64 needs { Sdl } {
 priv fn scenic(g:Gl,look:Look,vertex:str,fragment:str,own:std.ffi.CStr) -> Scenic needs { GL,std.sys.Fs } fails { Failure } {
     let id=program(g,look,vertex,fragment)?
     Scenic { id,basis:find(g,id,c"basis"),eye:find(g,id,c"eye"),aspect:find(g,id,c"aspect"),lens:find(g,id,c"lens"),
-             look:find(g,id,c"look"),wake:find(g,id,c"wake[0]"),own:find(g,id,own),light:receiver(g,id),shine:shine_at(g,id) }
+             look:find(g,id,c"look"),wake:find(g,id,c"wake[0]"),beds:find(g,id,c"beds"),own:find(g,id,own),light:receiver(g,id),shine:shine_at(g,id) }
 }
 
 // Use a program with the camera and the light of this frame.
@@ -331,6 +424,7 @@ priv fn Player.view(p:Player,s:Scenic,pose:[f32]) needs { Sdl,GL } {
     put_float(g,s.lens,p.game[LOOK])
     if s.look>=0 { GL.vectors(g.u4fv,s.look,24,p.game) }
     if s.wake>=0 { GL.vectors(g.u4fv,s.wake,16,p.game[STAGE..WET_STAGE]) }
+    if s.beds>=0 { GL.vectors(g.u4fv,s.beds,50,p.game[WET_STAGE..DUG_STAGE]) }
     p.models.shine(s.shine)
 }
 
@@ -435,6 +529,7 @@ priv fn Player.weather(mut p:Player,pose:[f32]) needs { Desk } fails { Failure }
         GL.draw_copies(g.draw_copies,TRIANGLES,0,BLADES,(TUFTS/part).to_i32())
     }
     p.view(p.air,pose)
+    p.models.light(p.air.light)
     if p.air.own>=0 { GL.vectors(g.u4fv,p.air.own,2,p.game[LOOK+4..STAGE]) }
     p.haze(p.scatter[1],(MOTES/part).to_i32(),p.game[95])
 }
@@ -455,17 +550,103 @@ priv fn Player.haze(p:Player,array:u32,n:i32,rain:f32) needs { GL } {
     GL.enums(g.disable,DEPTH_TEST)
 }
 
+// Basins lie over everything solid and under everything in the air.
+priv fn Player.waters(mut p:Player,pose:[f32]) needs { Desk } fails { Failure } {
+    if p.pool.is_empty() { return }
+    let g=p.g
+    if p.water.id==0 {
+        p.water=scenic(g,p.look,"pool.vert","pool.frag",c"")?
+        p.sheet=[one(g.gen_arrays),one(g.gen_buffers)]
+        GL.enums(g.bind_array,p.sheet[0])
+        GL.enums2(g.bind_buffer,ARRAY,p.sheet[1])
+        for i in 0u32..11 {
+            GL.enums(g.enable_attribute,i)
+            GL.attribute(g.attribute,i,4,FLOATS,0,176,i.to_u64()*16)
+            GL.enums2(g.divisor,i,1)
+        }
+    }
+    p.view(p.water,pose)
+    p.models.light(p.water.light)
+    GL.enums(g.bind_array,p.sheet[0])
+    GL.enums2(g.bind_buffer,ARRAY,p.sheet[1])
+    GL.floats(g.buffer,ARRAY,(p.pool.len()*4).to_i64(),.Some(p.pool.view_of()),DYNAMIC)
+    GL.enums(g.enable,DEPTH_TEST)
+    GL.enums(g.enable,BLEND)
+    GL.enums2(g.blend,ONE,REST_ALPHA)
+    GL.draw_copies(g.draw_copies,STRIP,0,4,(p.pool.len()/QUAD).to_i32())
+    GL.enums(g.disable,BLEND)
+    GL.enums(g.disable,DEPTH_TEST)
+}
+
 priv fn Player.effects(mut p:Player,pose:[f32]) needs { Desk } fails { Failure } {
     if p.sparks.is_empty() { return }
     if p.spark.id==0 { p.spark=scenic(p.g,p.look,"spark.vert","spark.frag",c"spark")? }
     let n=(p.sparks.len()/12).to_i32()
     p.view(p.spark,pose)
+    p.models.light(p.spark.light)
     GL.vectors(p.g.u4fv,p.spark.own,n*3,p.sparks.view_of())
     p.haze(p.empty,n,0.0)
 }
 
+// Compiled while the world loads, or the first picture would wait for it.
+priv fn Player.near_load(mut p:Player) needs { GL,std.sys.Fs } fails { Failure } {
+    let g=p.g
+    let id=program(g,p.look,"screen.vert","near.frag")?
+    p.near.id=id
+    p.near.basis=find(g,id,c"basis")
+    p.near.eye=find(g,id,c"eye")
+    p.near.aspect=find(g,id,c"aspect")
+    p.near.lens=find(g,id,c"lens")
+    p.near.look=find(g,id,c"look")
+    p.near.light=receiver(g,id)
+    p.near.frame=one(g.gen_frames)
+}
+
+// Corners, sun in the haze and glow of a cinematic game, for grade(). Low
+// quality and the classic look never allocate them.
+priv fn Player.near_light(mut p:Player,pose:[f32]) -> bool needs { Sdl,GL,std.sys.Fs } fails { Failure } {
+    if !p.playing || p.look.quality==0 || !(p.game[43]>0.0) { return false }
+    let g=p.g
+    if p.near.image[0]==0 {
+        p.near.w=(p.rw+1)/2
+        p.near.h=(p.rh+1)/2
+        let levels=1i32
+        while levels<7 && (std.num.max(p.near.w,p.near.h)>>levels)>0 { levels+=1 }
+        GL.enums(g.active,TEXTURE0)
+        p.near.image=[target(g,RGBA16F,1,p.near.w,p.near.h,LINEAR),target(g,RGBA16F,levels,p.near.w,p.near.h,TRILINEAR)]
+        GL.enums2(g.bind_frame,FRAMEBUFFER,p.near.frame)
+        for i in 0u32..2 { GL.attach_image(g.attach_image,FRAMEBUFFER,COLOR0+i,TEXTURE_2D,p.near.image[i.to_u64()],0) }
+        GL.buffers(g.draw_buffers,2,[COLOR0,COLOR0+1])
+        if GL.status(g.check_frame,FRAMEBUFFER)!=FRAME_OK { fail Failure { why:"framebuffer of the cinematic light" } }
+    }
+    let at=p.near
+    let (s,c)=(Sdl.sin(pose[3]),Sdl.cos(pose[3]))
+    let (u,q)=(Sdl.sin(pose[4]),Sdl.cos(pose[4]))
+    GL.enums2(g.bind_frame,FRAMEBUFFER,at.frame)
+    GL.viewport(g.viewport,0,0,at.w,at.h)
+    GL.enums(g.disable,BLEND)
+    GL.enums(g.disable,DEPTH_TEST)
+    GL.enums(g.use_program,at.id)
+    p.models.light(at.light)
+    if at.basis>=0 { GL.matrix(g.m3,at.basis,1,0,[c,0.0f32,s,-u*s,q,u*c,s*q,u,-c*q]) }
+    if at.eye>=0 { GL.vectors(g.u3fv,at.eye,1,pose[0..3]) }
+    put_float(g,at.aspect,p.rw.to_f32()/p.rh.to_f32())
+    put_float(g,at.lens,p.game[LOOK])
+    if at.look>=0 { GL.vectors(g.u4fv,at.look,24,p.game) }
+    bind_unit(g,3,p.depth)
+    bind_unit(g,0,p.image)
+    GL.enums(g.bind_array,p.empty)
+    GL.draw(g.draw,TRIANGLES,0,3)
+    GL.enums2(g.bind_texture,TEXTURE_2D,at.image[1])
+    GL.enums(g.mipmaps,TEXTURE_2D)
+    bind_unit(g,9,at.image[0])
+    bind_unit(g,10,at.image[1])
+    true
+}
+
 // Filter, contact shadow and film curve, from the scene to the window.
-priv fn Player.grade(mut p:Player,pose:[f32],lights:[f32],exposure:i32,seconds:f32) needs { GL } {
+priv fn Player.grade(mut p:Player,pose:[f32],lights:[f32],exposure:i32,seconds:f32) needs { Sdl,GL,std.sys.Fs } fails { Failure } {
+    let cinema=p.near_light(pose)?
     let g=p.g
     let at=p.at_finish
     GL.enums2(g.bind_frame,FRAMEBUFFER,0)
@@ -478,6 +659,7 @@ priv fn Player.grade(mut p:Player,pose:[f32],lights:[f32],exposure:i32,seconds:f
     put_int(g,at.game,if p.playing { 1i32 } else { 0i32 })
     if p.playing && at.look>=0 { GL.vectors(g.u4fv,at.look,24,p.game) }
     put_int(g,at.quality,p.look.quality)
+    put_int(g,at.cinema,if cinema { 1i32 } else { 0i32 })
     put_int(g,at.history,0)
     if at.squall>=0 { GL.u3f(g.u3f,at.squall,0.0,seconds,0.0) }
     let lit=lights.len()==4 && lights[3]>1.0
@@ -488,7 +670,8 @@ priv fn Player.grade(mut p:Player,pose:[f32],lights:[f32],exposure:i32,seconds:f
     put_int(g,at.coast,1)
     put_float(g,at.transition,1.0)
     put_float(g,at.island,1.0)
-    put_float(g,at.exposure,(exposure.to_f32()*0.1).to_f64().exp2().to_f32())
+    // The exposure of this picture, with any lightning, comes from Blood like the rest of the look.
+    put_float(g,at.exposure,if p.playing { p.game[11] } else { (exposure.to_f32()*0.1).to_f64().exp2().to_f32() })
     put_float(g,at.direction,1.0)
     put_int(g,at.overlay,0)
     GL.enums(g.bind_array,p.empty)
@@ -530,8 +713,8 @@ pub fn Player.draw(mut p:Player,pose:[f32],batch:[f32],motion:[f32],config:[i32]
         if !p.landscape(pose) { fail Failure { why:"world" } }
     } else { p.backdrop(pose,sun,seconds)? }
     if !p.models.draw(pose,batch,sun,p.rw.to_f32()/p.rh.to_f32(),seconds,config[5].to_f32()*0.1,motion,config[13..19]) { fail Failure { why:"prop" } }
-    if p.playing { p.weather(pose)?; p.effects(pose)? }
-    p.grade(pose,lights,config[3],seconds)
+    if p.playing { p.waters(pose)?; p.weather(pose)?; p.effects(pose)? }
+    p.grade(pose,lights,config[3],seconds)?
     if p.playing {
         p.hud.pad=p.controls.pad!=0
         p.hud.draw(mut p.ui,p.w,p.h)
@@ -574,7 +757,7 @@ pub fn Player.save(p:Player,path:[u8]) -> bool needs { Sdl,GL } {
 /// Buttons and axes for the next tick.
 pub fn Player.pad(mut p:Player,mut axes:[f32]) -> i32 needs { Sdl,std.Unsafe } {
     if axes.len()!=2 { return -1 }
-    p.controls.read(p.window,p.playing,p.hud.info[P_MENU]!=MENU_NONE,mut axes)
+    p.controls.read(p.hud.keys,p.window,p.playing,p.hud.info[P_MENU]!=MENU_NONE,mut axes)
 }
 
 /// 1 hides the mouse and keeps it for the camera, 0 lets it go. Returns whether

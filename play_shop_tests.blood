@@ -1,0 +1,150 @@
+namespace parallax
+
+// The minimal garden with a stall around the start: a potion for three coins, a
+// single map for five, and a choice in the bag.
+priv fn stall_host(more:i32) -> Option<PlayHost> needs { std.sys.Fs } {
+    let text=std.sys.Fs.read_text("play/samples/minimal.pxs") ?? return .None
+    let j=grid_fixture()
+    j.editor.slots=4
+    if !install_layout(mut j,text,true) { return .None }
+    let game=j.editor.scene.game.clone()
+    let at=for c in game.components { if c[1]==play.PLAYER { break c[0] } } else { return .None }
+    let k=for i in 0u64..j.editor.scene.count { if j.editor.scene.items[i].id==at { break i } } else { return .None }
+    let zone=j.editor.scene.items[k]
+    zone.id=900
+    j.editor.scene.items[j.editor.scene.count]=zone
+    j.editor.scene.count+=1
+    let c=play.component(900,play.ZONE)
+    c[4]=20
+    game.components.push(c)
+    game.rules.push([play.BUY_A,900,3,play.ADD_A+1,0,1,6])
+    game.rules.push([play.BUY_ONCE_A,900,5,play.ADD_A+2,0,1,7])
+    game.rules.push([play.CHOOSE_ONCE,0,0,play.ADD_A,0,2,8])
+    for k in 0i32..more { game.rules.push([play.BUY_A,900,1000+k,play.ADD_A+1,0,1,6]) }
+    game.texts[6]="Potion: heals one heart"
+    game.texts[7]="Map"
+    game.texts[8]="Beg for coins: once"
+    game.texts[play.ITEM_TEXT]="Coins"
+    game.texts[play.SHOP_TEXT]="Fox stall"
+    j.editor.scene.game=game
+    let h=host_open_in(j,"Garden",false,"",[0u8;32]) ?? return .None
+    h.state.inventory[0]=6
+    .Some(move h)
+}
+
+priv fn row(h:PlayHost,line:u64) -> str { shop_page(h).1.split("\n")[line].clone() }
+
+test "the action key opens a shop, the game waits, and one choice is one tick of input" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(0) else { assert false; return }
+        assert host_tick(mut h,0,0,0) && host_tick(mut h,0,0,0)
+        let page=shop_page(h)
+        assert page.0[0]==1 && page.0[1]==1 && page.0[2]==0 && page.1=="Fox stall\nBag\n"
+        // Holding the key while walking in opens nothing. A new press does.
+        h.acted=true
+        assert !shop_act(mut h,play.ACTION) && !shop_act(mut h,0) && shop_act(mut h,play.ACTION) && h.menu==MENU_SHOP
+        let tick=h.state.tick
+        for _ in 0i32..30 { assert host_tick(mut h,0,-100,play.ACTION) }
+        assert h.state.tick==tick && host_choices(h)==4 && host_numbers(h)[0]==MENU_SHOP
+        assert row(h,2)=="Coins 6   B 0   C 0" && row(h,3)=="Potion" && row(h,4)=="heals one heart" && row(h,5)=="3 Coins" && row(h,6).is_empty() && row(h,7)=="Map"
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.buy==1
+        h.menu=MENU_NONE
+        assert host_tick(mut h,0,0,play.pick_bits(h.buy)) && h.state.tick==tick+1 && h.state.inventory[0]==3 && h.state.inventory[1]==1
+        h.menu=MENU_SHOP
+        h.buy=0
+        assert row(h,10)=="Need 2 more" && shop_page(h).0[7]==play.OFFER_SHORT.to_i32()
+        // Out of reach: the press only clicks.
+        let _=host_key(mut h,KEY_DOWN)
+        assert h.choice==1 && host_key(mut h,KEY_ACCEPT) is .Nothing && h.buy==0
+        for out in [KEY_BACK,KEY_BAG] {
+            h.menu=MENU_SHOP
+            assert host_key(mut h,out) is .Nothing && h.menu==MENU_NONE
+        }
+        assert host_key(mut h,KEY_RESTART) is .Restart
+    }
+}
+
+test "the press that opened a shop buys nothing, the bag opens anywhere and a new place closes the shop" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(0) else { assert false; return }
+        assert host_tick(mut h,0,0,0) && host_key(mut h,KEY_BAG) is .Nothing && h.menu==MENU_SHOP && h.shop==0
+        assert row(h,1)=="Bag" && row(h,3)=="Beg for coins" && row(h,5).is_empty()
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.buy==0
+        h.age=SHOP_HOLD
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.buy==3
+        shop_after(mut h)
+        assert h.menu==MENU_SHOP
+        h.shop=77
+        shop_after(mut h)
+        assert h.menu==MENU_NONE && h.buy==0
+        assert shop_open(mut h,900)
+        h.state.status=play.WON
+        shop_after(mut h)
+        assert h.menu==MENU_NONE && !shop_open(mut h,900)
+    }
+}
+
+test "a long list scrolls with the choice, and clicks find the row under them" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(8) else { assert false; return }
+        assert host_tick(mut h,0,0,0) && shop_open(mut h,900) && h.choice==0
+        let page=shop_page(h).0
+        assert page[2]==SHOP_ROWS.to_i32() && page[3]==0 && page[4]==1 && page[5]==0
+        for _ in 0i32..7 { let _=host_key(mut h,KEY_DOWN) }
+        let page=shop_page(h).0
+        assert h.choice==7 && h.shop_first==2 && page[3]==1 && page[4]==1 && page[5]==5
+        // Looking at another row with the mouse never moves the list.
+        let _=host_key(mut h,KEY_HOVER+1)
+        assert h.choice==3 && h.shop_first==2 && shop_page(h).0[5]==1
+        let _=host_key(mut h,KEY_HOVER+SHOP_ROWS.to_i32())
+        assert h.choice==10 && shop_page(h).0[5]==SHOP_ROWS.to_i32()
+        let _=host_key(mut h,KEY_DOWN)
+        assert h.choice==11
+        let _=host_key(mut h,KEY_DOWN)
+        assert h.choice==0 && h.shop_first==0
+        let _=host_key(mut h,KEY_UP)
+        let _=host_key(mut h,KEY_UP)
+        assert h.choice==10
+        let _=host_key(mut h,KEY_CHOOSE+SHOP_ROWS.to_i32())
+        assert h.menu==MENU_NONE
+    }
+}
+
+test "labels split into a name and what it does" {
+    for (text,name,detail) in [("Map","Map",""),(" Sword: cuts : deep ","Sword","cuts : deep"),("12:30 ticket","12:30 ticket",""),("","","")] {
+        let got=offer_label(text)
+        assert got.0==name && got.1==detail
+    }
+}
+
+test "choice page restores a scrolled row after translation, scaling and pause" {
+    provide { std.sys.Host } {
+        let .Some(h)=stall_host(8) else { assert false; return }
+        h.doc.texts[play.LANGUAGE_TEXT]="English"
+        h.doc.texts[play.LANGUAGE_TEXT+play.TEXT_SET]="Indonesia"
+        h.doc.texts[play.SHOP_TEXT+play.TEXT_SET]="Kios"
+        h.doc.texts[play.ITEM_TEXT+play.TEXT_SET]="Koin"
+        h.doc.texts[play.CLOSE_TEXT+play.TEXT_SET]="Tutup"
+        h.doc.texts[play.NEED_TEXT+play.TEXT_SET]="Kurang # lagi"
+        h.doc.texts[6+play.TEXT_SET]="Ramuan: isi satu hati"
+        assert host_tick(mut h,0,0,0) && shop_open(mut h,900)
+        let digest=play.digest(h.state)
+        for _ in 0i32..7 { let _=host_key(mut h,KEY_DOWN) }
+        assert h.choice==7 && h.shop_first==3 && shop_page(h).0[2]==5
+        let _=host_key(mut h,KEY_CHOOSE+7)
+        assert h.alternate && h.choice==7 && row(h,0)=="Kios" && row(h,3)=="Ramuan"
+        let _=host_key(mut h,KEY_CHOOSE+6)
+        let p=shop_page(h).0
+        assert h.large_text && h.choice==7 && p[5]==3 && p[2]==4 && p[12]==1 && p[13]==1
+        assert row(h,19)=="Tutup" && row(h,20)=="English"
+        assert host_key(mut h,KEY_PAUSE) is .Nothing && h.menu==MENU_PAUSED
+        assert host_key(mut h,KEY_PAUSE) is .Resume
+        host_resume(mut h)
+        assert h.menu==MENU_SHOP && h.choice==7 && h.shop_first==4 && h.age==0
+        assert row(h,18)=="Kurang 999 lagi" && h.buy==0 && play.digest(h.state)==digest
+        let _=host_key(mut h,KEY_CHOOSE+6)
+        assert !h.alternate && h.large_text && row(h,19)=="Close" && row(h,20)=="Indonesia"
+        let _=host_key(mut h,KEY_CHOOSE+4)
+        assert h.menu==MENU_NONE && h.buy==0 && play.digest(h.state)==digest
+    }
+}

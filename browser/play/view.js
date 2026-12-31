@@ -1,15 +1,19 @@
 // The picture of a game. `advance` moves everything visual by a time step and
 // `draw` puts it on screen without changing anything, so a tool can step tick
 // by tick and always get the same frame. Positions come from the rules only.
-import {rgb} from '../engine/scene.js';
+import {rgb,vertexData} from '../engine/scene.js';
 import {loadSlot} from '../gallery/grid.js';
 import {Cast} from '../skin/cast.js';
 import {HIDDEN,ACTIVE,ATTACKING,HURT,PLAYING,WON,LOST,GATE_CLOSED,GATE_READY} from './host.js';
 import {Batch,ROW,Stage} from './stage.js';
 import {WebGPUStage} from './webgpu.js';
-import {Effects,GLOW,DISC,RING,SPARK,FLARE,PUFF,BEAM,SHADE,SIGIL,ARCS,PADLOCK,STREAK,DUST} from './effects.js';
+import {warm} from './world.js';
+import {soilList} from './soils.js';
+import {Effects,GLOW,DISC,RING,SPARK,FLARE,PUFF,BEAM,SHADE,SIGIL,ARCS,PADLOCK,STREAK,DUST,FLAKE} from './effects.js';
 import {LIGHTS,LOOK_FLOATS,SHINING} from './programs.js';
+import {breeze,sways,swayOf} from '../regions/sway.js';
 import {COURT,MEADOW,NONE,WATER,look} from './look.js';
+const FORMS=[STREAK,DUST,DISC,RING,GLOW,FLAKE]; // of a particle row, see play/effects.blood
 
 const LIMIT=128,GHOSTS=24,FIXED=0x40000000,TAU=Math.PI*2,MELEE=3;
 const clamp=(v,a=0,b=1)=>v<a?a:v>b?b:v;
@@ -24,37 +28,129 @@ const isActor={player:1,enemy:1,ally:1},floats={pickup:1,key:1,power:1};
 // be picked up stays whole, or it would be a trap.
 const opens={scenery:1,wall:1,door:1,platform:1,crate:1,goal:1,checkpoint:1,switch:1,spawner:1};
 
+// A still model one metre tall with its foot at 0, in pieces of a few thousand
+// triangles: eight numbers a corner, of which only the place matters.
+// Whether the wind bends a model of the scene, see regions/sway.js. A small
+// copy of its picture shows whether it has holes.
+const pierced=new WeakMap();
+function holesOf({map,holes,color}){
+  if(!map||!holes)return false;
+  if(!globalThis.OffscreenCanvas)return true;
+  if(!pierced.has(map)){
+    const w=Math.min(256,map.width),h=Math.min(256,map.height),pen=new OffscreenCanvas(w,h).getContext('2d',{willReadFrequently:true});
+    let open=false;
+    try{pen.drawImage(map,0,0,w,h);const {data}=pen.getImageData(0,0,w,h);for(let i=3;i<data.length&&!open;i+=4)open=data[i]<102;}catch{}
+    pierced.set(map,open);
+  }
+  return pierced.get(map);
+}
+function leafyOf({bounds:{min,max,center},parts}){
+  const size=max[1]-min[1];
+  if(!(size>0))return false;
+  return sways(parts.map(({geometry,material})=>{
+    const {vertices:v,indices}=vertexData(geometry),out=new Float32Array(v.length/11*8);
+    for(let i=0,o=0;i<v.length;i+=11,o+=8){
+      out[o]=(v[i]-center[0])/size;out[o+1]=(v[i+1]-min[1])/size;out[o+2]=(v[i+2]-center[2])/size;
+      out[o+3]=v[i+3];out[o+4]=v[i+4];out[o+5]=v[i+5];out[o+6]=v[i+9];out[o+7]=v[i+10];
+    }
+    return {vertices:out,indices,holes:holesOf(material)};
+  }));
+}
+function shapeOf({bounds:{min,max,center},parts}){
+  const size=max[1]-min[1];
+  return {wide:Math.max(max[0]-center[0],1e-4*size)/size,deep:Math.max(max[2]-center[2],1e-4*size)/size,*pieces(){
+    for(const {geometry:{p,i}} of parts){
+      const most=i?.length??p.length/3;
+      for(let first=0;first<most;first+=12288){
+        const n=Math.min(12288,most-first),vertices=new Float32Array(n*8),indices=new Uint32Array(n);
+        for(let k=0;k<n;k++){
+          const j=(i?i[first+k]:first+k)*3,o=k*8;
+          vertices[o]=(p[j]-center[0])/size;vertices[o+1]=(p[j+1]-min[1])/size;vertices[o+2]=(p[j+2]-center[2])/size;
+          indices[k]=k;
+        }
+        yield {vertices,indices};
+      }
+    }
+  }};
+}
+
 export class View{
   // Load every model before the first frame, for all levels. Nothing is
   // fetched later, so the next level is there at once.
-  static async open(canvas,project,game,{load=fetch,tier=0,calm=false,keep=false,worlds=[],gpu=null,profile=false,spot=null,weather=null}={}){
-    const slots=new Map();
+  static async load(project,load=fetch){
+    const slots=new Map(),opened=[];
     try{
-      const stages=project.levels??[project],used=new Set(stages.flatMap(s=>s.placements.map(p=>p.slot)));
-      for(const asset of project.assets){
-        if(!used.has(asset.slot))continue;
+      const stages=project.levels??[project],used=new Set(stages.flatMap(s=>[...s.placements.map(p=>p.slot),...s.soils??[]]));
+      // All at once: the network and the picture decoders work side by side. A failure
+      // waits for the others, so that everything that was opened is closed again.
+      const wanted=project.assets.filter(asset=>used.has(asset.slot));
+      const jobs=await Promise.allSettled(wanted.map(asset=>loadSlot(asset,load)));
+      for(const {value} of jobs)if(value)opened.push(value);
+      const failed=jobs.find(job=>job.status==='rejected');
+      if(failed)throw failed.reason;
+      for(const [i,asset] of wanted.entries()){
         // A model with a skeleton or clips also has a rig. The Cast poses it.
-        const source=await loadSlot(asset,load);
+        const source=jobs[i].value;
         for(const part of source.children)part.material.textureGlow=asset.glow??0;
-        slots.set(asset.slot,{bounds:source.bounds,rig:source.rig,parts:source.children,dispose(){source.dispose();}});
+        slots.set(asset.slot,{bounds:source.bounds,rig:source.rig,parts:source.children,swap:source.dispose.swap,dispose(){source.dispose();}});
       }
-      return new View(canvas,stages,game,slots,{tier,calm,keep,worlds,gpu,profile,spot,weather,inspect:!!project.replay});
-    }catch(error){for(const s of slots.values())s.dispose();throw error;}
+      return slots;
+    }catch(error){for(const s of opened)s.dispose();throw error;}
   }
-  constructor(canvas,stages,game,slots,{tier,calm,keep,worlds=[],gpu=null,profile=false,inspect=false,spot=null,weather=null}){
+  // The real pictures of models that came with small ones first. The game goes on
+  // meanwhile, and gets one of them at a time. Returns how many could not be read.
+  async sharpen(project,over=()=>false){
+    const rows=project.assets.flatMap(({slot,sharp=[]})=>this.slots.has(slot)?sharp.map(row=>({slot,...row})):[]);
+    let missing=0,turn=Promise.resolve();
+    await Promise.all(rows.sort((a,b)=>a.bytes-b.bytes).map(async({slot,image,uri})=>{
+      let map;
+      try{
+        const response=await fetch(uri);
+        if(!response.ok)throw new Error(response.status);
+        map=await createImageBitmap(await response.blob(),{premultiplyAlpha:'none',colorSpaceConversion:'none',imageOrientation:'none'});
+      }catch(error){missing++;console.warn('A sharp picture of the model in slot '+slot+' did not come. '+error.message);return;}
+      await(turn=turn.then(()=>new Promise(done=>requestAnimationFrame(done))));
+      const model=this.slots.get(slot);
+      if(over()||!model){map.close();return;}
+      const old=model.swap(image,map);
+      this.stage.sharpen(old,map);
+      old.close();
+    }));
+    return missing+(over()?0:await this.layer?.sharpen()??0);
+  }
+  // Start the WebGL shaders of the game, which take as long as its models. The
+  // answer says whether the canvas can still be used: a browser that has just
+  // started may take the first context back.
+  static warm(canvas,{keep=false,landed=false,spot=null,cinematic=false,plain=false}={}){
+    const gl=Stage.warm(canvas,{keep,landed,spot:spot&&!spot.reason,cinematic,plain});
+    if(gl&&landed)warm(gl,cinematic);
+    return ()=>!gl?.isContextLost();
+  }
+  // `models` is the promise of load(), when it began before there was a canvas to draw on.
+  static async open(canvas,project,game,{load=fetch,models,cinematic=false,plain=false,tier=0,calm=false,keep=false,worlds=[],gpu=null,profile=false,spot=null,weather=null}={}){
+    const stages=project.levels??[project],slots=await(models??View.load(project,load));
+    try{return new View(canvas,stages,game,slots,{cinematic,plain,tier,calm,keep,worlds,gpu,profile,spot,weather,inspect:!!project.replay});}
+    catch(error){for(const s of slots.values())s.dispose();throw error;}
+  }
+  constructor(canvas,stages,game,slots,{cinematic=false,plain=false,tier,calm,keep,worlds=[],gpu=null,profile=false,inspect=false,spot=null,weather=null}){
     this.worlds=new Map(stages.map((s,i)=>[s,worlds[i]]).filter(([,w])=>w));this.layer=null;
     this.game=game;this.slots=slots;this.models=[...slots.values()];this.calm=calm;
     const most=LIMIT+Math.max(...stages.map(s=>s.placements.length)),rigged=[...slots].filter(([,s])=>s.rig);
-    this.cast=rigged.length?new Cast(most):null;
+    this.cast=rigged.length?new Cast(most+rigged.length):null;
     for(const [slot,{rig}] of rigged)this.cast.add(slot,rig);
+    this.crowds=new Set(); // slots whose poses came from the figures
+    game.cast?.(new Map(rigged.map(([slot,{rig}])=>[slot,rig])));
     this.profile=profile;
     this.spot=spot;this.weather=weather;
-    const options={tier,keep,profile,cast:this.cast,landed:this.worlds.size>0,spot:spot&&!spot.reason?spot:null};
+    const options={tier,keep,profile,cast:this.cast,landed:this.worlds.size>0,spot:spot&&!spot.reason?spot:null,cinematic,plain};
     this.stage=gpu?new WebGPUStage(canvas,options,gpu):new Stage(canvas,options);
     this.aspect=1.78;
-    this.effects=new Effects();if(calm)this.effects.amount=.5;
+    this.effects=new Effects();this.effects.low=(x,z)=>this.game.low(x,z);if(calm)this.effects.amount=.5;
     for(const s of this.models){
-      s.batch=this.stage.add(new Batch(s.parts,most+GHOSTS));
+      const {min,max,center}=s.bounds,batch=new Batch(s.parts,most+GHOSTS);
+      batch.root=[center[0],min[1],center[2],max[1]-min[1]];
+      s.leafy=!s.rig&&leafyOf(s);
+      s.batch=this.stage.add(batch);
       // Sidecar only in private replays. Keep integer IDs out of float geometry.
       if(inspect)s.batch.ids=new Uint32Array(s.batch.capacity*2);
     }
@@ -65,6 +161,7 @@ export class View{
     this.eye=[0,0,0];this.target=[0,0,0];this.lamps=0;
     this.screen={x:0,y:0,visible:false};
     this.level(stages[0]);
+    game.backdrop?.([...slots].filter(([,m])=>!m.rig).map(([slot,m])=>[slot,shapeOf(m)]));
   }
   // Show the level the game is in. `stage` has its placements, tints and light.
   level(stage){
@@ -79,6 +176,10 @@ export class View{
     }
     const l=this.look=look(game.look(stage.light),g);
     this.lantern=l.night>.5?1:0;this.weatherReport=null;
+    this.story=game.hasStory?{light:stage.light,words:new Int32Array(7),frame:new Float32Array(64)}:null;
+    // Models that this level decides about, and the wind of its room.
+    this.sways=game.info.systems?.get(11)??[];this.room=game.info.systems?.get(10)?.[0]??null;
+    for(const [slot,m] of slots)this.stage.bend(m.batch,m.rig?0:swayOf(this.sways,slot,m.leafy)/100);
     // Dust, splashes and confetti in the colours of this level.
     this.dirt=l.soil.map(v=>v*.6+.22);this.wet=l.style===WATER?[.75,.95,1.05]:l.soil.map(v=>v/Math.max(.05,...l.soil)*2);
     this.party=[l.accent.map(v=>v+.1),[1,.75,.15],[1,.3,.42],[.35,.75,1],white];
@@ -108,10 +209,13 @@ export class View{
     this.carried=new Map();
     for(const row of stage.lamps??[])this.carried.set(row[0],[...this.carried.get(row[0])??[],row]);
     this.lampRows=new Int32Array(this.models[0].batch.capacity*88);this.lampPoses=new Float64Array(this.models[0].batch.capacity*40);
+    this.stage.soils=soilList(game.soils(),slots);
     const o=this.stage.options,w=this.look.air;
     o.ground=g.ground_style!==NONE;o.grass=g.ground_style===MEADOW;o.air=true;
     this.stage.weather.set(w.subarray(0,4));this.stage.weatherInk.set(w.subarray(4));
     this.#shared();this.titlePlan=null;this.portrait=0;this.sway=0;
+    // No edge of the field where the land goes on behind it, as surround_render.
+    if(this.worlds.has(stage))this.stage.frame.fill(0,70,72);
     this.reset();
     this.#attach(this.worlds.get(stage));
   }
@@ -120,8 +224,8 @@ export class View{
   fallback(canvas){
     this.game.watchBoxes(false);
     const old=this.stage;
-    const next=new Stage(canvas,{profile:this.profile,tier:old.tier,keep:old.keep,cast:this.cast,landed:old.landed,spot:old.spot});
-    next.frame.set(old.frame);next.weather.set(old.weather);next.weatherInk.set(old.weatherInk);
+    const next=new Stage(canvas,{profile:this.profile,tier:old.tier,keep:old.keep,cast:this.cast,landed:old.landed,spot:old.spot,cinematic:old.cinematic,plain:old.plain});
+    next.soils=old.soils;next.frame.set(old.frame);next.weather.set(old.weather);next.weatherInk.set(old.weatherInk);
     Object.assign(next.options,old.options);
     for(const m of this.models)next.add(m.batch);
     this.stage=next;
@@ -131,13 +235,15 @@ export class View{
   #attach(world){
     this.layer?.dispose();
     this.world=world;
-    this.layer=this.stage.land=world?.show(this.stage.gl)??null;
+    this.layer=this.stage.land=world?.show(this.stage.gl,this.stage.cinematic)??null;
     if(world)this.layer.heard=(row,data)=>this.game.feed(row,data,world);
   }
   // Until the world around the player is here, or with `all` as far as one can see.
   async loaded(all=false,restoring=false){
     const l=this.layer;
     if(!l)return;
+    for(const end=performance.now()+30000;!this.game.stand()&&performance.now()<end;)await new Promise(done=>setTimeout(done,8));
+    if(this.game.rose){this.game.rose=false;this.reset();}
     for(let shown=-1,end=performance.now()+30000;this.layer===l&&!l.lost&&performance.now()<end;await new Promise(done=>setTimeout(done,8))){
       // Pump the existing region scheduler without rasterizing hundreds of
       // unpresented frames during an exact seek. The caller draws once ready.
@@ -218,7 +324,10 @@ export class View{
     this.fx+=(x-this.fx)*k;this.fz+=(z-this.fz)*k;
     // Follow cameras take jumps slowly, or the whole level bounces.
     this.fy+=(y-this.fy)*(behind?k*.35:k);
+    this.#room();
   }
+  // The camera comes and goes with each step, and not only when somebody looks.
+  #room(){if(this.game.turns)this.game.camera(this.fx,this.fy,this.fz,this.hero.height,this.back??1);}
   advance(dt,initial=false){
     const g=this.game,t=g.now,b=g.before,r=this.row,fx=this.effects;
     this.time+=dt;
@@ -262,7 +371,7 @@ export class View{
         const lean=anim===2?.38:anim===3?-.24:.13*gait;
         r.lean[i]+=(lean-r.lean[i])*approach(dt,16);r.roll[i]+=(bank-r.roll[i])*approach(dt,10);
         if(anim===2&&live&&(this.time*60|0)%2===0)fx.emit(t.x[i],t.y[i]+h*.4,t.z[i],0,0,0,.24,h*.42,h*.2,this.look.accent,.34,GLOW);
-        if(gait>.8&&live&&t.y[i]<.05&&Math.sin(r.phase[i])*Math.sin(r.phase[i]-r.speed[i]*dt/stride*Math.PI)<0&&this.look.style!==COURT&&this.look.style!==NONE)
+        if(gait>.8&&live&&t.y[i]-g.low(t.x[i],t.z[i])<.05&&Math.sin(r.phase[i])*Math.sin(r.phase[i]-r.speed[i]*dt/stride*Math.PI)<0&&this.look.style!==COURT&&this.look.style!==NONE)
           fx.dust(t.x[i],t.y[i],t.z[i],1,this.dirt,h*.13,.5);
         // Defeated things already shrink in the rules, so only the player falls over.
         // Expiry still ends the simulation with the loss pose. Don't roll
@@ -301,7 +410,7 @@ export class View{
     if(live)return 0;
     this.spare+=dt*120;
     const n=Math.floor(this.spare+1e-6);
-    this.spare-=n;this.idle+=n;
+    this.spare-=n;this.idle+=n;this.game.rest?.(n);
     return moved+n;
   }
   #celebrate(){
@@ -421,21 +530,31 @@ export class View{
   }
   // Write one instance: feet at x y z, leaning about the feet.
   #put(style,x,y,z,yaw,pitch,roll,sx,sy,sz,flash,dissolve,glow,floor,pose=-1,id=style.id){
+    const c=Math.cos(yaw),s=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch),cr=Math.cos(roll),sr=Math.sin(roll),u=style.unit;
+    sx*=u;sy*=u;sz*=u;
+    this.#write(style,x,y,z,(c*cr+s*sp*sr)*sx,(-c*sr+s*sp*cr)*sy,s*cp*sz,cp*sr*sx,cp*cr*sy,-sp*sz,
+      (-s*cr+c*sp*sr)*sx,(s*sr+c*sp*cr)*sy,c*cp*sz,flash,dissolve,glow,floor,pose,id);
+  }
+  // The same with the quaternion of a row that a system draws.
+  #turned(style,o,scale,flash,glow,pose,id){
+    const {qx:x,qy:y,qz:z,qw:w}=o,u=style.unit*o.size*scale;
+    this.#write(style,o.x,o.y,o.z,(1-2*(y*y+z*z))*u,2*(x*y-z*w)*u,2*(x*z+y*w)*u,2*(x*y+z*w)*u,(1-2*(x*x+z*z))*u,2*(y*z-x*w)*u,
+      2*(x*z-y*w)*u,2*(y*z+x*w)*u,(1-2*(x*x+y*y))*u,flash,0,glow,o.y,pose,id);
+  }
+  // Rotation times size by rows, a b e, f g h, k l m.
+  #write(style,x,y,z,a,b,e,f,g,h,k,l,m,flash,dissolve,glow,floor,pose,id){
     const {batch}=style.model,tint=this.paint??style.tint;
     this.paint=null;
-    if(batch.count>=batch.capacity)return;
+    if(batch.count>=batch.capacity){if(!this.game.rows)return;batch.grow();}
     if(id===this.stage.spot?.id)batch.bearer=batch.count;
     if(batch.ids){batch.ids[batch.count*2]=id;batch.ids[batch.count*2+1]=id?style.id:0;}
-    const d=batch.data,i=batch.count++*ROW,u=style.unit;
-    const c=Math.cos(yaw),s=Math.sin(yaw),cp=Math.cos(pitch),sp=Math.sin(pitch),cr=Math.cos(roll),sr=Math.sin(roll);
-    sx*=u;sy*=u;sz*=u;
-    const a=(c*cr+s*sp*sr)*sx,b=(-c*sr+s*sp*cr)*sy,e=s*cp*sz,f=cp*sr*sx,g=cp*cr*sy,h=-sp*sz,k=(-s*cr+c*sp*sr)*sx,l=(s*sr+c*sp*cr)*sy,m=c*cp*sz;
+    const d=batch.data,i=batch.count++*ROW;
     const ox=-style.cx,oy=-style.my,oz=-style.cz;
     d[i]=a;d[i+1]=b;d[i+2]=e;d[i+3]=x+a*ox+b*oy+e*oz;
     d[i+4]=f;d[i+5]=g;d[i+6]=h;d[i+7]=y+f*ox+g*oy+h*oz;
     d[i+8]=k;d[i+9]=l;d[i+10]=m;d[i+11]=z+k*ox+l*oy+m*oz;
     d[i+12]=tint[0];d[i+13]=tint[1];d[i+14]=tint[2];
-    d[i+15]=style.role==='goal'&&(this.game.gate&GATE_CLOSED)?2:opens[style.role]??0;
+    d[i+15]=style.role==='goal'&&(this.game.gate&GATE_CLOSED)?2:style.role==='scenery'?1+4*(this.game.gone.get(id)??0):opens[style.role]??0;
     // Keep the controlled character's material readable during the blink.
     d[i+16]=style.role==='player'?flash*(this.calm?.09:.19):flash;d[i+17]=dissolve;d[i+18]=glow;d[i+19]=floor;d[i+20]=pose;
   }
@@ -455,7 +574,7 @@ export class View{
     const g=this.settings,h=this.hero.height,e=this.eye,o=this.target;
     let yaw=g.camera_yaw*Math.PI/180;
     // Narrow screens widen the lens first and then step back.
-    const need=clamp(1.34/aspect,1,g.camera===0?3.2:1.75),lens=Math.min(need,1.45),back=need/lens;
+    const need=clamp(1.34/aspect,1,g.camera===0?3.2:1.75),lens=Math.min(need,1.45),back=this.back=need/lens;
     let fov=2*Math.atan(Math.tan(g.camera_fov*Math.PI/360)*lens)*180/Math.PI;
     let up=g.camera_height/10*back,far=g.camera_distance/10*back,rise=g.camera===0?0:h*.3;
     // Turned by the player and held back by walls: play/camera.blood.
@@ -502,29 +621,46 @@ export class View{
   // Refresh the sky, sun projection, ambient light, tone and air together
   // before any pass draws. A paused frame uses the last sampled tick.
   #weather(){
-    const cue=this.weather,{game,look:l,stage:s}=this;
-    if(!cue||this.weatherReport?.tick===game.tick)return;
-    const f=cue.frame;
-    if(cue.reason||!game.weather(cue.words,f,cue.light)){
-      cue.reason||='Invalid weather cue. Check tick, light, rain, fog, dark and cover ranges.';
-      this.weatherReport={status:'unsupported',reason:cue.reason};return;
+    const {game,look:l,stage:s,story,weather}=this;
+    if(!story&&(!weather||this.weatherReport?.tick===game.tick))return;
+    let f;
+    if(weather){
+      if(!weather.reason&&weather.words[1]>0&&game.weather(weather.words,weather.frame,weather.light,this.calm)){
+        f=weather.frame;
+        this.weatherReport={status:['before','active','complete'][f[63]-1],tick:game.tick,rain:f[61],share:f[62]};
+      }else{
+        weather.reason||='Invalid weather cue. Check tick, light, rain, fog, dark and cover ranges.';
+        this.weatherReport={status:'unsupported',reason:weather.reason};
+      }
+    }
+    if(!f){
+      if(!story)return;
+      if(!game.weather(story.words,story.frame,story.light,this.calm))throw new Error('Could not sample the authored story light.');
+      f=story.frame;
     }
     l.rows.set(f.subarray(0,60));
     for(let i=0;i<3;i++)l.dir[i]=f[4+i];
     l.night=f[15];this.lantern=f[60];
     s.weather.set(f.subarray(48,52));s.weatherInk.set(f.subarray(52,56));
     this.#shared();
-    this.weatherReport={status:['before','active','complete'][f[63]-1],tick:game.tick,rain:f[61],share:f[62]};
   }
   draw(aspect=this.aspect){
+    // The land came after the picture did.
+    if(this.game.stand()&&this.game.rose){this.game.rose=false;this.reset();}
     this.#weather();
     const g=this.game,t=g.now,r=this.row,s=this.stage,l=this.look,menu=this.mode==='menu',time=this.time;
     this.aspect=aspect;this.#camera(aspect);
-    s.wake=g.wake;s.effectTick=g.tick;
+    const {basis:b,projection:p}=s,tall=menu||this.inside?0:this.hero.height*ease(this.blend);
+    g.shade([...this.eye,...b,1/p[0],1/p[5],this.px,this.py,this.pz,tall]);
+    const wind=breeze(this.room,l.rows[59],l.rows[27]);
+    s.gale=[time,wind];
+    s.wake=g.wake;s.effectTick=g.tick;s.beds=g.beds();
     if(this.layer){
+      this.layer.wind=wind;
+      if(this.layer.sways!==this.sways)this.layer.setSways(this.sways);
       this.layer.rules.projectGame(g.removals());
       if(!this.layer.update({x:this.target[0],z:this.target[2]}))throw new Error(this.layer.problem);
-      s.frame[67]=Math.max(64,this.layer.shown);
+      s.frame[67]=Math.max(64,this.layer.shown);this.layer.tick=g.tick;
     }
     for(const m of this.models){m.batch.count=0;m.batch.bearer=-1;}
     s.decals.count=s.sprites.count=0;this.lamps=0;
@@ -533,7 +669,8 @@ export class View{
     // The title picks its own clear view. Outside it things open around the player.
     // Nothing opens around somebody who looks out of their own eyes.
     const within=this.inside&&!menu&&this.blend>.5;
-    s.frame[107]=menu||this.inside?0:this.hero.height*ease(this.blend);s.frame[111]=this.look.rows[56];
+    s.frame[75]=s.cinematic?l.rows[57]:0;s.frame[115]=l.rows[58];s.frame[119]=l.rows[47];
+    s.frame[107]=tall;s.frame[111]=this.look.rows[56];
     // Sample impacts at the same fractional tick as the actors, even after a seek.
     s.frame[123]=!l.rows[59]?0:menu?time:Math.max(0,g.tick+g.part-1)/120+this.finish;
     s.frame[127]=this.calm?-this.look.rows[59]:this.look.rows[59];
@@ -541,14 +678,16 @@ export class View{
     // At most 128 placements. Use a conservative radius around the bearer
     // before applying the exact light projection at draw time.
     let proximity=null;
-    if(s.spot){
-      const id=s.spot.id,style=this.styles.get(id),row=this.carried.get(id)?.[0],i=g.find(id);
+    const bright=[];
+    for(const id of s.shaded?this.carried.keys():s.spot?[s.spot.id]:[]){
+      const style=this.styles.get(id),row=this.carried.get(id)?.[0],i=g.find(id);
       const pose=i<0?this.fixed.find(o=>o.id===id):t.flags[i]&HIDDEN?null:g.sample(i,this.pose);
-      if(pose&&row&&row[3]>0&&!(within&&style.role==='player')){
+      if(pose&&style&&row&&row[3]>0&&!(within&&style.role==='player')){
         const {x,y,z}=pose,reach=row[2]/10+Math.hypot(row[4],row[5],row[6])*style.height*pose.scale/100;
-        proximity=(p,r)=>Math.hypot(p.x-x,p.y-y,p.z-z)<=reach+r;
+        if(id===s.spot?.id||bright.length<16&&s.sees(x,y,z,reach))bright.push([x,y,z,reach]);
       }
     }
+    if(bright.length)proximity=(p,r)=>bright.some(([x,y,z,reach])=>Math.hypot(p.x-x,p.y-y,p.z-z)<=reach+r);
     let shining=0;
     const bear=(id,p,height,closed)=>{
       for(const row of this.carried.get(id)??[]){
@@ -563,11 +702,18 @@ export class View{
     for(let i=0;i<t.count;i++){
       const style=this.styles.get(t.source[i]);
       if(t.flags[i]&HIDDEN||!style||style.role==='zone'||style.template&&t.id[i]===style.id||within&&style.role==='player')continue;
-      const p=g.sample(i,this.pose),{role}=style,h=style.height*p.scale,wide=style.wide*p.scale;
+      const p=g.sample(i,this.pose),{role}=style,h=style.height*p.scale,wide=style.wide*p.scale,low=g.low(p.x,p.z);
       const closed=role==='goal'&&(g.gate&GATE_CLOSED);
       bear(t.source[i],p,style.height,closed);
       // The margin keeps shadows of objects just outside the picture.
       if(!s.sees(p.x,p.y+h*.5,p.z,Math.hypot(h*.5,wide)+h*1.2)&&!proximity?.(p,h*2+wide*2))continue;
+      const own=g.rows?.own(i)??-1;
+      if(own>=0){
+        // A loose body lies as it fell. Nothing bobs, leans or squashes it.
+        const born=r.born[i],k=born<1?Math.max(.02,1-(1-born)**3*Math.cos(born*7)):1;
+        this.#turned(style,g.posed(own,i),k,r.flash[i],born<1?(1-born)*.8:0,style.model.rig?this.cast.rest(style.slot):-1,t.id[i]);
+        continue;
+      }
       let {x,y,z,yaw}=p,pitch=0,roll=0,wx=p.scale,wy=p.scale,glow=0,dissolve=0;
       const born=r.born[i],q=r.squash[i];
       if(born<1){const k=1-(1-born)**3*Math.cos(born*7);wx*=Math.max(.02,k);wy*=Math.max(.02,k);glow=(1-born)*.8;}
@@ -600,7 +746,7 @@ export class View{
         // Blinking while safe from another hit.
         if(role==='player'&&this.mode==='play'&&g.invulnerable>0&&r.flash[i]<.2&&(g.tick/7|0)%2)r.flash[i]<.1&&(glow+=.55);
         if(role==='player'&&g.shield)this.#shield(x,y,z,h,powers[2]);
-        if(role==='player'&&g.haste)s.decals.add(x,.05,z,wide+.55,1.7,1.3,.25,.55,SIGIL,1,1,time*5);
+        if(role==='player'&&g.haste)s.decals.add(x,low+.05,z,wide+.55,1.7,1.3,.25,.55,SIGIL,1,1,time*5);
       }else if(floats[role]){
         if(style.motion===0){y+=h*.13+Math.sin(time*2.6+i)*h*.07;yaw+=time*1.7+i;}
         glow+=.1+.08*Math.sin(time*4+i);
@@ -614,13 +760,13 @@ export class View{
         s.sprites.add(x,y+.58,z,.58,1,1,1,1,PADLOCK,0);
       }else if(role==='goal'){
         const ready=g.gate&GATE_READY,c=l.accent,on=ready?1:r.open[i],w=Math.max(.9,wide);
-        if(ready)s.decals.add(x,.05,z,1.16,c[0],c[1],c[2],.9,RING,1,1);
-        s.decals.add(x,.05,z,w*1.35,c[0],c[1],c[2],.35+.6*on,SIGIL,1,1,time*(.3+on));
-        s.decals.add(x,.04,z,w*1.9,c[0],c[1],c[2],.18+.5*on,GLOW,1,1);
+        if(ready)s.decals.add(x,low+.05,z,1.16,c[0],c[1],c[2],.9,RING,1,1);
+        s.decals.add(x,low+.05,z,w*1.35,c[0],c[1],c[2],.35+.6*on,SIGIL,1,1,time*(.3+on));
+        s.decals.add(x,low+.04,z,w*1.9,c[0],c[1],c[2],.18+.5*on,GLOW,1,1);
         if(on>.05){
-          s.sprites.add(x,0,z,w*.95,c[0],c[1],c[2],.42*on*(1+.12*Math.sin(time*3)),BEAM,1,2,Math.max(2.2,h));
-          for(let k=0;k<6;k++){const u=(time*.4+k/6)%1,a=k*2.4+time;s.sprites.add(x+Math.cos(a)*w*.7,u*h*1.4,z+Math.sin(a)*w*.7,.1,c[0]*1.5,c[1]*1.5,c[2]*1.5,on*Math.sin(u*Math.PI),SPARK);}
-          this.#lamp(x,1.4,z,6.5,c,on*.9);
+          s.sprites.add(x,low,z,w*.95,c[0],c[1],c[2],.42*on*(1+.12*Math.sin(time*3)),BEAM,1,2,Math.max(2.2,h));
+          for(let k=0;k<6;k++){const u=(time*.4+k/6)%1,a=k*2.4+time;s.sprites.add(x+Math.cos(a)*w*.7,low+u*h*1.4,z+Math.sin(a)*w*.7,.1,c[0]*1.5,c[1]*1.5,c[2]*1.5,on*Math.sin(u*Math.PI),SPARK);}
+          this.#lamp(x,low+1.4,z,6.5,c,on*.9);
         }
         glow+=on*.12;
       }else if(role==='checkpoint'){
@@ -636,29 +782,31 @@ export class View{
         s.decals.add(x,p.y+.05,z,wide+.55,l.accent[0],l.accent[1],l.accent[2],.35+.45*r.open[i],RING,1,1);
       }else if(role==='hazard'){
         // Spikes below ground leave a faint mark where they will return.
-        const out=p.y<0?clamp(1+p.y/h):1;
-        s.decals.add(x,Math.max(0,p.y)+.04,z,wide*1.25+.35,1.5,.22,.1,(.1+.14*out)*(1+.4*Math.sin(time*5+i)),GLOW,1,1);
+        const out=p.y<low?clamp(1+(p.y-low)/h):1;
+        s.decals.add(x,Math.max(low,p.y)+.04,z,wide*1.25+.35,1.5,.22,.1,(.1+.14*out)*(1+.4*Math.sin(time*5+i)),GLOW,1,1);
       }else if(role==='turret'){
         pitch=-r.kick[i]*.12;wy*=1+q;
         // The rules flag the last moments before a shot.
         if(t.flags[i]&ATTACKING){glow+=.7;s.sprites.add(x,y+h*.7,z,h*.55,1.8,.5,.2,.55+.3*Math.sin(time*30),GLOW);}
-        s.decals.add(x,.05,z,wide+.35,1.4,.3,.2,.45,RING,1,1);
+        s.decals.add(x,low+.05,z,wide+.35,1.4,.3,.2,.45,RING,1,1);
       }else if(role==='spawner'){
         wy*=1+q+Math.sin(time*2.2+i)*.025;
-        s.decals.add(x,.05,z,wide+.7,1,.35,1.4,.45,SIGIL,1,1,-time*.8);
+        s.decals.add(x,low+.05,z,wide+.7,1,.35,1.4,.45,SIGIL,1,1,-time*.8);
       }else if(role==='shot'){
         const c=this.#ink(i,style);glow=1;roll=time*9;
         if(c===danger)this.paint=danger;
         s.sprites.add(x,y+h*.5,z,Math.max(.45,h*1.7),c[0],c[1],c[2],.85,GLOW);
-        s.decals.add(x,.05,z,.9+h,c[0],c[1],c[2],.32,GLOW,1,1);
+        s.decals.add(x,low+.05,z,.9+h,c[0],c[1],c[2],.32,GLOW,1,1);
         this.#lamp(x,y+h*.5,z,4.2,c,1);
       }
       // Airborne things get a mark straight below them to judge depth.
-      if(p.y>.12&&(isActor[role]||role==='hazard'||floats[role])&&l.style!==NONE)s.decals.add(x,.03,z,Math.max(.3,wide*1.1),0,0,0,.42*clamp(1.2-p.y*.12,.25,1),SHADE,0,1);
+      if(p.y-low>.12&&(isActor[role]||role==='hazard'||floats[role])&&l.style!==NONE)s.decals.add(x,low+.03,z,Math.max(.3,wide*1.1),0,0,0,.42*clamp(1.2-(p.y-low)*.12,.25,1),SHADE,0,1);
       if(rig){
         // The clips carry every bob, lean and fall. The row only turns, and banks in curves.
-        const pose=this.cast.row(t.id[i]);
-        if(pose>=0)this.#put(style,x,isActor[role]?p.y:y,z,yaw,0,isActor[role]?r.roll[i]*.5:roll,size,size,size,r.flash[i],dissolve,glow,p.y,pose,t.id[i]);else this.paint=null;
+        // A figure from the rules leans by itself, with its feet on the ground.
+        const pose=this.cast.row(t.id[i]),own=isActor[role]?g.figure?.(t.id[i],x,p.y,z,yaw,style.height*size)??null:null;
+        this.cast.take(t.id[i],own);
+        if(pose>=0)this.#put(style,x,isActor[role]?p.y:y,z,yaw,0,own?0:isActor[role]?r.roll[i]*.5:roll,size,size,size,r.flash[i],dissolve,glow,p.y,pose,t.id[i]);else this.paint=null;
       }else this.#put(style,x,y,z,yaw,pitch,roll,wx,wy,wx,r.flash[i],dissolve,glow,p.y,-1,t.id[i]);
     }
     if(within&&this.styles.get(this.settings.held))this.#hand(this.styles.get(this.settings.held));
@@ -666,6 +814,14 @@ export class View{
       bear(p.id,p,p.style.height);
       const h=p.style.height*p.scale;
       if(s.sees(p.x,p.y+h*.5,p.z,h*1.7+p.style.wide*p.scale)||proximity?.(p,h*2+p.style.wide*p.scale*2))this.#put(p.style,p.x,p.y,p.z,p.yaw,0,0,p.scale,p.scale,p.scale,0,0,0,p.y,p.style.model.rig?this.cast.row(FIXED+p.id):-1);
+    }
+    for(let i=0,n=g.rows?.count??0;i<n;i++){
+      const like=g.rows.like[i],style=like<0?null:this.styles.get(t.source[like]);
+      if(!style)continue;
+      const o=g.posed(i),h=style.height*o.size,reach=Math.hypot(h,style.wide*o.size);
+      if(style.model.rig&&!this.crowds.has(style.slot)){this.crowds.add(style.slot);this.cast.sheet(style.slot,g.figureSheet?.(style.slot));}
+      if(o.size>0&&(s.sees(o.x,o.y,o.z,reach+h*1.2)||proximity?.(o,h*2+style.wide*o.size*2)))
+        this.#turned(style,o,1,0,0,style.model.rig?g.stroll(i,this.cast,style.slot,style.height):-1,g.rows.id(i));
     }
     for(const q of this.ghosts){
       if(!q.style||q.style.model.rig)continue;
@@ -682,16 +838,22 @@ export class View{
       (landed?s.decals:s.sprites).add(d[j],d[j+1],d[j+2],d[j+3],.40+.52*v,.86+.12*v,1,
         d[j+4]*(this.calm?.65:1),landed?RING:DISC,landed?1:0,landed?1:0);
     }
-    const bursts=g.particles(this.calm);
-    if(bursts)for(let i=0;i<bursts.count;i++){
-      const d=bursts.data,k=10*i,f=d[k+8],ring=f===3;
-      (ring?s.decals:s.sprites).add(d[k],d[k+1],d[k+2],d[k+3],d[k+4],d[k+5],d[k+6],d[k+7],
-        f===0?STREAK:f===1?DUST:f===2?DISC:RING,ring?1:0,ring?1:0,d[k+9]);
+    // Presets first, then the effects of the author. Each view ends with the next call.
+    for(const own of [false,true]){
+      const rows=own?g.flights(this.calm):g.particles(this.calm);
+      if(rows)for(let i=0;i<rows.count;i++){
+        const d=rows.data,k=10*i,f=d[k+8],ring=f===3;
+        (ring?s.decals:s.sprites).add(d[k],d[k+1],d[k+2],d[k+3],d[k+4],d[k+5],d[k+6],d[k+7],
+          FORMS[f],ring||f===4?1:0,ring?1:0,d[k+9]);
+      }
     }
     if(s.extras)s.effectSources=g.emissions();
     this.effects.draw(s.decals,s.sprites);
+    // Last: its rows are a view of the memory of the game, which can grow until here.
+    s.pool=g.pool();
     const stats=s.render();
     if(stats)stats.portrait=menu?this.titlePlan:null;
+    if(stats&&this.story)stats.story_light=this.game.storyLight(this.calm);
     if(stats&&this.weatherReport)stats.weather_transition=this.weatherReport;
     if(stats&&this.spot){
       const {id,slot}=this.spot,reason=this.spot.reason||s.spotFault;

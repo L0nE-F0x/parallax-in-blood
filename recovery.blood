@@ -3,7 +3,8 @@ namespace parallax
 // A draft is a complete v4, v5 or v6 scene. Bind it to BOTH saved inputs by value, so
 // an external replacement never silently receives edits from another base.
 priv const DRAFT_NAME:str=".parallax-draft"
-priv const DRAFT_LIMIT:u64=197888
+// The scene, the scene before it, and up to FAR_MOST changes of the large world.
+priv const DRAFT_LIMIT:u64=1048576
 priv struct Draft {
     owned:str=""
     file:str="" // Where `owned` lies.
@@ -51,6 +52,7 @@ priv fn draft_write(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys
     if !draft.owned.is_empty() && draft.file!=name && !draft_forget(mut draft,p) { return false }
     let data=draft_header(p)
     data.push(encode_project_scene(j.editor.scene,j.settings,p.slots))
+    data.push(far_draft(p,j))
     draft_store(mut draft,p,move data)
 }
 
@@ -75,7 +77,7 @@ priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { s
     if p.mode!=0 || project_dirty(p,j) || !project_current(p) { return false }
     let name=draft_name(p)
     let data=draft_read(p,name) ?? return false
-    let scene_text=data.strip_prefix(draft_header(p)) ?? return false
+    let (scene_text,far)=far_drafted(data.strip_prefix(draft_header(p)) ?? return false,p.slots) ?? return false
     if scene_text.len()>PROJECT_SCENE_BYTES || !stable_scene(scene_text) { return false }
     let (scene,settings)=validated_layout(j,scene_text,true,p.slots) ?? return false
     if scene.next_id<p.saved.scene.next_id || encode_project_scene(scene,settings,p.slots)!=scene_text { return false }
@@ -84,6 +86,7 @@ priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { s
     j.settings.sun=settings.sun
     j.settings.cover=settings.cover
     apply_edit(mut j,move scene)
+    far_regain(mut j,far)
     draft.owned=move data
     draft.file=move name
     true
@@ -92,7 +95,7 @@ priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { s
 // Draft 1 and 2 already hold the exact input scene alongside unsaved work.
 // Use byte lengths only to locate the old scene, then reconstruct the whole
 // header. Neither a stale binding nor a name inside the draft selects a file.
-priv fn draft_pair(p:Project,data:str) -> Option<(str,str)> {
+priv fn draft_pair(p:Project,data:str) -> Option<(str,str,Vec<FarEdit>)> {
     let single=p.levels.is_empty()
     let magic=if single { "PARALLAX DRAFT 1\n" } else { "PARALLAX DRAFT 2\n" }
     let body=data.strip_prefix(magic) ?? return .None
@@ -110,9 +113,9 @@ priv fn draft_pair(p:Project,data:str) -> Option<(str,str)> {
     let count=std.num.parse_u64(sizes[sizes.len()-1]) ?? return .None
     if count>PROJECT_SCENE_BYTES || offset+count>=body.len() { return .None }
     let old=std.text.from_utf8_slice(std.bytes.of_str(body)[offset..offset+count]) ?? return .None
-    let mine=data.strip_prefix(draft_base(p,old)) ?? return .None
+    let (mine,far)=far_drafted(data.strip_prefix(draft_base(p,old)) ?? return .None,p.slots) ?? return .None
     if mine.len()>PROJECT_SCENE_BYTES || !stable_scene(old) || !stable_scene(mine) { return .None }
-    .Some((old.clone(),mine.clone()))
+    .Some((old.clone(),mine.clone(),move far))
 }
 
 // Explicit recovery after a crash, with the same per-ID conflict rules as
@@ -126,13 +129,13 @@ priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { st
     let name=draft_name(p)
     let data=draft_read(p,name) ?? return "No readable draft for this level."
     if data.starts_with(draft_header(p)) { return "Use {recover} for a matching draft." }
-    let (old,mine)=draft_pair(p,data) ?? return "Check the draft, bindings and level. Keep a copy for manual recovery."
+    let (old,mine,far)=draft_pair(p,data) ?? return "Check the draft, bindings and level. Keep a copy for manual recovery."
     let (base,b)=validated_layout(j,old,true,p.slots) ?? return "Check the earlier scene in the draft."
     let (local,l)=validated_layout(j,mine,true,p.slots) ?? return "Check the unsaved scene in the draft."
     if !valid_game_scene(p.manifest,base) || !valid_game_scene(p.manifest,local) ||
        encode_project_scene(local,l,p.slots)!=mine { return "Repair the original draft in a separate copy." }
-    let left=EditState { scene:move base,exposure:b.exposure,sun:b.sun,cover:b.cover }
-    let right=EditState { scene:move local,exposure:l.exposure,sun:l.sun,cover:l.cover }
+    let left=EditState { scene:move base,exposure:b.exposure,sun:b.sun,cover:b.cover,far:p.saved.far.clone() }
+    let right=EditState { scene:move local,exposure:l.exposure,sun:l.sun,cover:l.cover,far:p.saved.far.clone() }
     let result=edit_state(j)
     let why=combine_edits(left,right,mut result)
     if !why.is_empty() {
@@ -142,16 +145,17 @@ priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { st
         let conflict=why[0..cut+1]
         return "$conflict Resolve the conflict in a copy of the project and draft."
     }
-    let view=j.settings.clone()
+    let view=j.settings
     view.exposure=result.exposure
     view.sun=result.sun
     view.cover=result.cover
     let text=encode_project_scene(result.scene,view,p.slots)
     if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None ||
         !valid_game_scene(p.manifest,result.scene) { return "These changes would make an invalid scene." }
-    if text==p.original { return "The saved scene already contains these edits." }
+    if text==p.original && far.is_empty() { return "The saved scene already contains these edits." }
     let updated=draft_header(p)
     updated.push(text)
+    updated.push(far_lines(far))
     if updated.len()>DRAFT_LIMIT { return "Combined draft exceeds the size limit." }
     if !project_current(p) || draft_read(p,name)!=.Some(data.clone()) { return "Files changed again. Reload before recovery." }
     let backup=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}"
@@ -163,6 +167,7 @@ priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { st
     draft=move next
     remember_scene(mut j)
     restore_edit(mut j,move result)
+    far_regain(mut j,far)
     ""
 }
 
@@ -183,4 +188,37 @@ priv fn sync_draft(mut draft:Draft,p:Project,j:Journey,discard:bool) needs { Des
         if !discard && !project_current(p) { Desktop.changed(1) }
         else { notify_studio("Recovery unavailable. Check for a prior draft or external changes.") }
     }
+}
+
+/// Before Studio ends without a question. Unlike the draft while editing it
+/// also covers a project that changed on disk, and an earlier draft that nobody
+/// recovered: that one is kept under its own name first.
+priv fn draft_last(mut draft:Draft,p:Project,j:Journey) -> bool needs { Desktop,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
+    // Play works on a copy. The draft was written before it began.
+    if p.root.is_empty() || p.mode!=0 { return true }
+    let lock= -1i32
+    for _ in 0u64..40 {
+        lock=Desktop.project_lock(p.root)
+        if lock>=0 { break }
+        std.sys.Clock.sleep(std.time.nanos(25000000))
+    }
+    let done=draft_end(mut draft,p,j)
+    if lock>=0 { Desktop.project_unlock(lock) }
+    done
+}
+
+priv fn draft_end(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys.Fs,std.sys.Stdio } {
+    if !project_dirty(p,j) { return draft_forget(mut draft,p) }
+    let name=draft_name(p)
+    let data=draft_header(p)
+    data.push(encode_project_scene(j.editor.scene,j.settings,p.slots))
+    data.push(far_draft(p,j))
+    if draft.owned.is_empty() && draft_read(p,name) is .Some(old) {
+        if old==data { return true }
+        let prior=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(old)))}"
+        if draft_read(p,prior)!=.Some(old.clone()) && !history_write(std.path.join(p.root,prior),old) { return false }
+        draft.owned=move old
+        draft.file=name.clone()
+    }
+    draft_store(mut draft,p,move data)
 }

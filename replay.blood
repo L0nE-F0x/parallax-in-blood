@@ -5,6 +5,20 @@ namespace parallax
 /// controls, both orbital transitions and a blocking one-pixel GPU readback.
 priv const REPLAY_FRAMES: u64 = 1920
 
+// Read CPU stages by absolute frame after the run. Delayed GPU queries
+// describe earlier frames, so they stay in the aggregate profile.
+priv fn report_frame(label: str, prof: engine.Profiler, frame: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if engine.sample_at(prof, frame) is .Some(f) {
+        let t=f.stage_ns
+        std.sys.Stdio.write_out("$label | frame ${f.frame} | ns wall ${f.wall_ns} sim ${t[engine.STAGE_SIM]} stream ${t[engine.STAGE_STREAM]} cull ${t[engine.STAGE_CULL]} draw ${t[engine.STAGE_DRAW]}\n")?
+    }
+}
+
+priv fn report_replay(label: str, prof: engine.Profiler, worst: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(engine.format_profile(label, engine.summary(prof)))?
+    report_frame("Worst $label", prof, worst)?
+}
+
 priv fn playback_key(frame: u64) -> i32 {
     match frame {
         60 | 120 | 360 | 420 | 1020 | 1280 => 13i32
@@ -74,9 +88,10 @@ priv fn replay(mut j: Journey, net: Network, profile: bool) -> u8 needs { Deskto
             return 1
         }
     }
+    if Desktop.replay_end(REPLAY_FRAMES)!=0 { return 1 }
     samples.sort()
     let median=(samples[959]+samples[960])/2
     std.sys.Stdio.write_out("Return trip | 1920 frames | $median ns median | ${samples[1823]} ns p95 | ${samples[1900]} ns p99 | ${samples[1919]} ns max at frame $worst | $slow above 16.67 ms\n")?
-    if profile { std.sys.Stdio.write_out(engine.format_profile("stars", engine.summary(prof)))? }
+    if profile { report_replay("stars", prof, worst)? }
     0
 }

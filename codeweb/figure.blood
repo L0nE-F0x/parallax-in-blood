@@ -1,0 +1,57 @@
+namespace codeweb
+
+// How characters with legs move, see figures/. A page keeps the handle for as
+// long as it keeps the module.
+@export("px_figure_open")
+pub fn figure_open(payload:[u8]) -> u64 { std.hot.box_new(figures.open(payload)) }
+
+@export("px_figure_close")
+pub fn figure_close(stage:u64) { let _=std.hot.box_into_inner<figures.Stage>(stage) }
+
+/// Another level of the same game.
+@export("px_figure_enter")
+pub fn figure_enter(stage:u64,payload:[u8]) {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    st.enter(payload)
+    std.hot.box_put(stage,move st)
+}
+
+/// The model of a slot. Returns its legs, 0 when it is no figure.
+@export("px_figure_model")
+pub fn figure_model(stage:u64,slot:u32,names:[u8],parents:[i32],inverse:[f32],bind:[f32],skin:[u8],weights:[u16],frames:[f32],takes:[i32],strides:[f32],made:u32) -> u32 {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    let legs=st.load(slot,names,parents,inverse,bind,skin,weights,frames,takes,strides,made)
+    std.hot.box_put(stage,move st)
+    legs
+}
+
+/// After every tick, with the handle of the large world or 0.
+@export("px_figure_tick")
+pub fn figure_tick(stage:u64,p:Page,land:u64,reset:u32) {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    if land==0 { st.tick(p.w.state(),play.Land {},play.extras(p.w.state()).view_of(),reset!=0) } else {
+        let l=std.hot.box_take<play.Land>(land)
+        st.tick(p.w.state(),l,play.extras_on(p.w.state(),l).view_of(),reset!=0)
+        std.hot.box_put(land,move l)
+    }
+    std.hot.box_put(stage,move st)
+}
+
+/// Palette of a figure drawn at x y z. Returns its joints, or 0.
+@export("px_figure_pose")
+pub fn figure_pose(stage:u64,id:u32,x:f64,y:f64,z:f64,yaw:f64,tall:f64,alpha:f64,mut out:[f32]) -> u32 {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    let n=st.pose(id,x,y,z,yaw,tall,alpha,mut out)
+    std.hot.box_put(stage,move st)
+    n
+}
+
+/// The poses that a crowd of this model shares, and the way of a walk and a run
+/// loop. Returns its joints, or 0 when it keeps its clips.
+@export("px_figure_sheet")
+pub fn figure_sheet(stage:u64,slot:u32,mut rows:[f32],mut strides:[f32]) -> u32 {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    let n=st.sheet(slot.to_u64(),mut rows,mut strides)
+    std.hot.box_put(stage,move st)
+    n
+}

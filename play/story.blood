@@ -1,0 +1,205 @@
+namespace play
+
+/// Columns are the light rig, upper sky RGB, horizon RGB and fog percentage.
+/// Row zero selects the level's own look, including any active weather cue.
+pub const LIGHT_PRESETS:[[i32;4];7] = [
+    [-1,-1,-1,-1],
+    [1,0x4a5a8f,0xf4b183,30],
+    [0,0x2f6fc4,0xbfdcf0,15],
+    [1,0x2c2a5a,0xe8743b,25],
+    [2,0x0b1230,0x24365f,20],
+    [3,0x3a424d,0x6d7883,55],
+    [RED_LIGHT,0x2a0508,0x8f1f18,40],
+]
+
+pub fn light_action(action:i32) -> bool { within(action,LIGHT_START,LIGHT_DANGER) }
+
+pub fn has_story(s:State) -> bool {
+    for i in 0u64..s.rule_count.to_u64() {
+        let action=rule(s,i,3)
+        if light_action(action) || action==FLASH { return true }
+    }
+    false
+}
+
+// Only the rule can advance the transition. A host may sample any number
+// of times without advancing its clock or changing gameplay settings.
+priv fn set_light(mut s:State,action:i32,value:i32) {
+    s.reserve[3]=s.reserve[4]
+    s.reserve[4]=(action-LIGHT_START).to_u32()
+    s.reserve[5]=s.tick
+    s.reserve[6]=std.num.clamp(value,0,9999).to_u32()*12
+}
+
+/// Previous and target LIGHT_PRESETS rows, then the elapsed share from 0 to 1000.
+/// The start of a new transition is the target of the preceding one.
+pub fn light(s:State) -> [i32;3] {
+    let age=s.tick-std.num.min(s.tick,s.reserve[5])
+    let span=s.reserve[6]
+    let share=if age>=span { 1000i32 } else { (age.to_u64()*1000/span.to_u64()).to_i32() }
+    [s.reserve[3].to_i32(),s.reserve[4].to_i32(),share]
+}
+
+// Carry only the tick of the last accepted flash, never the effect.
+// A reload inside the one-second gap must not let a second flash through.
+priv fn flash_ready(s:State) -> bool {
+    let last=s.reserve[7]
+    last==0 || (s.tick>=last && s.tick-last>=120)
+}
+
+// Keep the old all-zero encoding and refuse invented looks or durations
+// from a different scene before indexing the preset table.
+priv fn sound_story(s:State,o:State) -> bool {
+    let before=s.reserve[3]
+    let after=s.reserve[4]
+    let start=s.reserve[5]
+    let span=s.reserve[6]
+    let flash=s.reserve[7]
+    if flash>s.tick || (start==0 && (before!=0 || after!=0 || span!=0)) { return false }
+    if start>s.tick || before>=LIGHT_PRESETS.len().to_u32() || after>=LIGHT_PRESETS.len().to_u32() ||
+       span>9999*12 || span%12!=0 { return false }
+    let had=before==0
+    let has=start==0
+    let flashed=false
+    for i in 0u64..o.rule_count.to_u64() {
+        if s.seen[i]==0 { continue }
+        let action=rule(o,i,3)
+        if action==FLASH { flashed=true }
+        if !light_action(action) { continue }
+        if start==0 { return false }
+        let preset=(action-LIGHT_START).to_u32()
+        if preset==before { had=true }
+        if preset==after && rule(o,i,5)==(span/12).to_i32() { has=true }
+    }
+    had && has && flashed==(flash!=0)
+}
+
+
+/// Presentation only. Preserve the previous sample for a short handoff
+/// when another rule interrupts a fade. A save resumes the underlying
+/// transition, with no replay of earlier flashes or thunder.
+@repr(C)
+pub struct LightTrack {
+    pub tick:u32 = 0
+    pub current:[i32;3] = [0,0,1000]
+    priv change:u32 = 0
+    priv prior:[i32;3] = [0,0,1000]
+    priv soften:u32 = 0
+    priv flash:u32 = 0
+}
+
+pub fn light_track() -> LightTrack { LightTrack {} }
+
+/// One signal for the sound mixer, 0.2 s after a flash. It never uses a
+/// gameplay event slot, so it cannot displace a purchase or a checkpoint.
+pub const THUNDER:u32 = 25
+
+pub fn light_tick(mut t:LightTrack,s:State,reset:bool) -> u32 {
+    if reset || s.tick<t.tick || t.flash>t.tick || t.change>t.tick {
+        t=LightTrack { tick:s.tick,current:light(s),change:s.reserve[5] }
+        return 0
+    }
+    if s.tick==t.tick { return 0 }
+    if s.reserve[5]!=t.change {
+        t.change=s.reserve[5]
+        t.prior=t.current
+        t.soften=if t.current[2]<1000 && s.reserve[6]!=0 { std.num.min(36u32,s.reserve[6]) } else { 0u32 }
+    }
+    t.tick=s.tick
+    t.current=light(s)
+    if s.tick!=0 && s.reserve[7]==s.tick { t.flash=s.tick }
+    if thunder_due(t) { THUNDER } else { 0u32 }
+}
+
+pub fn thunder_due(t:LightTrack) -> bool {
+    t.flash!=0 && t.tick>=t.flash && t.tick-t.flash==24
+}
+
+pub fn flash_share(t:LightTrack,calm:bool) -> u32 {
+    (flash_amount(t,calm)*1000.0+0.5).to_u32()
+}
+
+/// A soft half-second pulse in reduced motion. Full flashes fall away
+/// over a quarter second. Both use simulation time and stop on pause.
+pub fn flash_amount(t:LightTrack,calm:bool) -> f32 {
+    if t.flash==0 || t.flash>t.tick { return 0.0 }
+    let age=t.tick-t.flash
+    if calm {
+        if age>=60 { return 0.0 }
+        let k=age.to_f32()/60.0
+        return 0.72*k*(1.0-k)
+    }
+    if age>=30 { return 0.0 }
+    let k=1.0f32-age.to_f32()/30.0
+    k*k
+}
+
+priv fn preset_rows(set:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32,preset:i32) -> [f32;64] {
+    let s=set
+    if preset>0 && preset.to_u64()<LIGHT_PRESETS.len() {
+        let row=LIGHT_PRESETS[preset.to_u64()]
+        s[40]=row[0]
+        s[35]=row[1]
+        s[36]=row[2]
+        s[37]=row[3]
+    }
+    if cue[1]!=0 { return weather_look(s,exposure,sun,cover,cue,tick,preset) }
+    let out=[0.0f32;64]
+    let rows=looks(s,exposure,sun,cover)
+    for i in 0u64..60 { out[i]=rows[i] }
+    out[60]=if after_dark(s[40]) { 1.0f32 } else { 0.0f32 }
+    out[61]=s[RAIN].to_f32()
+    out
+}
+
+priv fn mix_light_frame(a:[f32;64],b:[f32;64],share:i32) -> [f32;64] {
+    if share<=0 { return a }
+    if share>=1000 { return b }
+    let lo=[0.0f32;60]
+    let hi=[0.0f32;60]
+    for i in 0u64..60 { lo[i]=a[i]; hi[i]=b[i] }
+    let rows=blend(lo,hi,share)
+    let out=b
+    for i in 0u64..60 { out[i]=rows[i] }
+    out[60]=toward(a[60].to_f64(),b[60].to_f64(),share.to_f64()/1000.0).to_f32()
+    out
+}
+
+priv fn story_rows(s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],tick:u32,mix:[i32;3]) -> [f32;64] {
+    if mix[2]>=1000 || mix[0]==mix[1] { return preset_rows(s,exposure,sun,cover,cue,tick,mix[1]) }
+    let a=preset_rows(s,exposure,sun,cover,cue,tick,mix[0])
+    if mix[2]<=0 { return a }
+    mix_light_frame(a,preset_rows(s,exposure,sun,cover,cue,tick,mix[1]),mix[2])
+}
+
+/// The same output as weather_at. When weather is absent words 62 and 63
+/// are zero. Apply any authored atmosphere after sampling the frame.
+pub fn story_frame(t:LightTrack,s:[i32;48],exposure:i32,sun:i32,cover:i32,cue:[i32;7],calm:bool) -> [f32;64] {
+    if exposure< -20 || exposure>20 || sun<0 || sun>10 || cover<0 || cover>10 ||
+       (cue[1]!=0 && !weather_valid(cue)) { return [0.0f32;64] }
+    let out=story_rows(s,exposure,sun,cover,cue,t.tick,t.current)
+    if t.soften>0 && t.soften<=36 && t.tick>=t.change && t.tick-t.change<t.soften {
+        let old=story_rows(s,exposure,sun,cover,cue,t.tick,t.prior)
+        out=mix_light_frame(old,out,((t.tick-t.change)*1000/t.soften).to_i32())
+    }
+    out[11]*=1.0+flash_amount(t,calm)
+    out
+}
+
+/// Bounded host adapter for both WebAssembly players. As for px_weather,
+/// an invalid request leaves the caller's frame untouched.
+pub fn story_sample(t:LightTrack,mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words:[i32],calm:bool) -> bool {
+    if out.len()!=64 || settings.len()!=48 || words.len()!=7 { return false }
+    let s=[0i32;48]
+    let cue=[0i32;7]
+    for i in 0u64..48 {
+        if settings[i]<SETTING_LOW[i] || settings[i]>SETTING_HIGH[i] { return false }
+        s[i]=settings[i]
+    }
+    for i in 0u64..7 { cue[i]=words[i] }
+    if cue!=[0i32;7] && !weather_valid(cue) { return false }
+    let rows=story_frame(t,s,exposure,sun,cover,cue,calm)
+    if rows[11]<=0.0 { return false }
+    for i in 0u64..64 { out[i]=rows[i] }
+    true
+}

@@ -110,6 +110,24 @@ class Figure:
         """legL, leg2L and leg3L are thigh, shin and foot. bend is where the knee points."""
         self.legs[name] = bend
 
+    def plant(self):
+        """The skin under an ankle follows the foot alone. A sole that hangs on
+        the shin as well slides and tilts while the leg turns over it."""
+        for name in self.legs:
+            shin, foot = (name[:-1] + n + name[-1] for n in "23")
+            mine = [i for i, w in enumerate(self.shape.weights) if w.get(foot, 0.0) > 0.0]
+            sole = min((self.shape.points[i][1] for i in mine if self.shape.weights[i][foot] > 0.5), default=0.0)
+            tall = max(1e-6, self.at(foot)[1] - sole)
+            for i in mine:
+                w = self.shape.weights[i]
+                off = w.get(shin, 0.0) * (1 - smooth(((self.shape.points[i][1] - sole) / tall - 0.2) / 0.8))
+                if off > 0.0:
+                    w = self.shape.weights[i] = dict(w)
+                    w[foot] += off
+                    w[shin] -= off
+                    if w[shin] < 0.01:
+                        w[foot] += w.pop(shin)
+
     def swing(self, name, tip, stiff=130.0, damp=9.0, wind=0.0, limit=70.0):
         """Let a joint trail behind the body like a spring. wind bends it back at speed."""
         self.loose.append((name, tip, stiff, damp, wind, limit))
@@ -156,6 +174,12 @@ class Figure:
         first, second = sub(knee, hip), sub(ankle, knee)
         l1, l2 = sqrt(dot(first, first)), sqrt(dot(second, second))
         root = place[a]
+        # A knee folds only so far. A foot that swings passes under its hip and
+        # never through it, where the whole leg would whirl over the top.
+        flat = ((goal[0] - root[0]) ** 2 + (goal[2] - root[2]) ** 2) / (0.7 * (l1 + l2)) ** 2
+        top = max(ankle[1], root[1] - 0.42 * (l1 + l2) * sqrt(max(0.0, 1 - flat)))
+        if flat < 1 and goal[1] > top:
+            goal = (goal[0], top + (goal[1] - top) * free, goal[2])
         line = sub(goal, root)
         far = min(max(sqrt(dot(line, line)), abs(l1 - l2) + 1e-3), (l1 + l2) * 0.9995)
         line = unit(line)

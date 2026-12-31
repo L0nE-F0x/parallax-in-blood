@@ -1,0 +1,47 @@
+namespace regions
+
+// Which models bend in the wind. Trees, bushes, ferns and tall grass do, a
+// fence, a house or a mound with some grass on it does not. A project can say
+// otherwise with the system "sway", see play/sway.blood.
+
+/// How far the solid part of a plant reaches from its middle, in its heights.
+priv const SLENDER:f64 = 0.18
+
+/// Leaves are pictures with holes, or many loose sheets of a few triangles.
+/// holes says for each material whether its picture has any, and may be short.
+pub fn sways(vertices:[f32],indices:[u32],counts:[u32],holes:[bool]) -> bool {
+    if vertices.len()%8!=0 || indices.len()<180 { return false }
+    let wide=0.0f32
+    let tall=0.0f32
+    for i in 0u64..vertices.len()/8 {
+        if !vertices[i*8].is_finite() || !vertices[i*8+1].is_finite() || !vertices[i*8+2].is_finite() { return false }
+        wide=std.num.max(wide,std.num.max(vertices[i*8].abs(),vertices[i*8+2].abs()))
+        tall=std.num.max(tall,vertices[i*8+1])
+    }
+    if !(tall>0.0f32) || wide>tall*2.0f32 { return false }
+    let leaves=0u64
+    let (area,arm)=(0.0f64,0.0f64)
+    let start=0u64
+    for k in 0u64..counts.len() {
+        let end=start+counts[k].to_u64()
+        if end>indices.len() { return false }
+        if k<holes.len() && holes[k] { leaves+=end-start; start=end; continue }
+        let found=if end-start>=300 { cards_of(vertices,indices[start..end]) } else { Cards {} }
+        let bare=if found.starts.is_empty() { indices[start..end] } else { found.rest.view_of() }
+        leaves+=end-start-bare.len()
+        for t in 0u64..bare.len()/3 {
+            let (a,b,c)=(bare[t*3].to_u64(),bare[t*3+1].to_u64(),bare[t*3+2].to_u64())
+            if std.num.max(a,std.num.max(b,c))*8+8>vertices.len() { return false }
+            let q=cross(vertices,a,b,c)
+            let size=dot(q,q).sqrt().to_f64()
+            let x=(vertices[a*8]+vertices[b*8]+vertices[c*8]).to_f64()/3.0
+            let z=(vertices[a*8+2]+vertices[b*8+2]+vertices[c*8+2]).to_f64()/3.0
+            area+=size
+            arm+=size*(x*x+z*z).sqrt()
+        }
+        start=end
+    }
+    if leaves<180 || leaves*4<indices.len() { return false }
+    if area>0.0 && arm>area*SLENDER*tall.to_f64() { return false }
+    wide<=tall || leaves*20>=indices.len()*19
+}

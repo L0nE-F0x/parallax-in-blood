@@ -18,7 +18,7 @@ priv fn is_solid(s:State,i:u64) -> bool {
     if !present(s,i) { return false }
     let role=s.role[i]
     if role==DOOR { return extra(s,i)<0.5 }
-    role==WALL || role==CRATE || role==PLATFORM || (has(s.flags[i],SOLID) && role!=PLAYER && role!=SHOT)
+    role==WALL || role==CRATE || role==PLATFORM || is_loose(s,i) || (has(s.flags[i],SOLID) && role!=PLAYER && role!=SHOT)
 }
 
 priv fn gather(s:State,mut out:Solids) {
@@ -39,7 +39,7 @@ priv fn gather(s:State,mut out:Solids) {
 
 /// A platform in the air lets you jump up through it and stops nothing
 /// sideways. On the ground it is a block.
-priv fn one_way(s:State,k:u64) -> bool { s.role[k]==PLATFORM && s.home_y[k]>0.0 }
+priv fn one_way(s:State,k:u64) -> bool { s.role[k]==PLATFORM && (if risen(s) { is(s.live[k],ALOFT) } else { s.home_y[k]>0.0 }) }
 
 priv fn overlaps(y:f64,tall:f64,other:f64,other_tall:f64) -> bool { y<other+other_tall && other<y+tall }
 
@@ -154,6 +154,29 @@ priv fn sweep_past(b:Block,x:f64,z:f64,dx:f64,dz:f64,r:f64) -> f64 {
 
 /// Is a straight walk from one point to another free of solids?
 priv fn clear_line(s:State,near:Solids,x:f64,z:f64,to_x:f64,to_z:f64,r:f64,y:f64,tall:f64,skip:u64) -> bool {
+    if !near.land.hills { return clear_level(s,near,x,z,to_x,to_z,r,y,tall,skip) }
+    // Over the land in pieces, each at the height of its own ground.
+    let long=distance(to_x-x,to_z-z)
+    let parts=std.num.max(1,std.num.min(64,(long/3.0).ceil().to_i32()))
+    let over=y-ground_at(near.land,x,z)
+    let (ax,az)=(x,z)
+    let feet=y
+    for p in 1i32..parts+1 {
+        let k=p.to_f64()/parts.to_f64()
+        let (bx,bz)=(x+(to_x-x)*k,z+(to_z-z)*k)
+        let mid=ground_at(near.land,(ax+bx)*0.5,(az+bz)*0.5)+over
+        let end=ground_at(near.land,bx,bz)+over
+        // Nobody walks that way when half a piece rises more than feet can.
+        if tall>STEP_UP && larger(mid-feet,end-mid)>long/parts.to_f64()*0.5*STEEP { return false }
+        if !clear_level(s,near,ax,az,bx,bz,r,mid,tall,skip) { return false }
+        feet=end
+        ax=bx
+        az=bz
+    }
+    true
+}
+
+priv fn clear_level(s:State,near:Solids,x:f64,z:f64,to_x:f64,to_z:f64,r:f64,y:f64,tall:f64,skip:u64) -> bool {
     for n in 0u64..near.count {
         let k=near.list[n].to_u64()
         if k==skip || one_way(s,k) || !overlaps(y+STEP_UP,tall-STEP_UP,s.objects[k].y,s.tall[k]) { continue }
@@ -180,6 +203,11 @@ priv const PUSH:f64 = 0.25
 /// overlap goes first: in a row of blocks that is always a face, and once it
 /// is gone the corners of its neighbours no longer catch.
 priv fn slide(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u64) -> (f64,f64) {
+    let log=HitLog { enabled:false }
+    slide_recorded(s,near,at_x,at_z,r,y,tall,skip,mut log)
+}
+
+priv fn slide_recorded(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u64,mut log:HitLog) -> (f64,f64) {
     let (x,z)=confine(s,at_x,at_z,r)
     // The first pass looks at every solid and keeps the few within reach of the
     // whole push. In a crowd that saves most of the work.
@@ -189,6 +217,8 @@ priv fn slide(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u6
     let far_x=x
     let far_z=z
     for pass in 0i32..6 {
+        let slot=MAX_OBJECTS
+        let scenery=0u32
         let worst=0.0f64
         let by_x=0.0f64
         let by_z=0.0f64
@@ -209,8 +239,9 @@ priv fn slide(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u6
                 close[some]=k.to_u32()
                 some+=1
             }
-            let (nx,nz,depth)=way_out(block_of(s,k),x,z,r)
+            let (nx,nz,depth)=way_past(s,k,x,z,r,y+STEP_UP,y+larger(STEP_UP+0.05,tall))
             if depth>worst {
+                slot=k
                 worst=depth
                 by_x=nx*depth
                 by_z=nz*depth
@@ -220,6 +251,8 @@ priv fn slide(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u6
             if !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),b.y,b.tall) { continue }
             let (nx,nz,depth)=way_out(b,x,z,r)
             if depth>worst {
+                slot=MAX_OBJECTS
+                scenery=b.id
                 worst=depth
                 by_x=nx*depth
                 by_z=nz*depth
@@ -227,6 +260,7 @@ priv fn slide(s:State,near:Solids,at_x:f64,at_z:f64,r:f64,y:f64,tall:f64,skip:u6
         }
         if worst<=0.000000001 { break }
         let (bx,bz)=confine(s,x+by_x,z+by_z,r)
+        if log.inspect_contacts { note_obstruction(mut log,s,slot,scenery,bx-x,bz-z) }
         x=bx
         z=bz
     }

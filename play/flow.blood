@@ -31,14 +31,15 @@ priv fn follows(s:State,i:u64) -> bool {
 priv fn draw_solids(s:State,near:Solids,mut grid:[u8],y:f64) {
     for n in 0u64..near.count {
         let k=near.list[n].to_u64()
-        if !one_way(s,k) { draw_solid(s,block_of(s,k),mut grid,y) }
+        if !one_way(s,k) { draw_solid(s,near.land,block_of(s,k),mut grid,y) }
     }
     let x=s.flow_x.to_f64()*0.5
     let z=s.flow_z.to_f64()*0.5
-    for b in blocks_in(near.land,x-1.0,z-1.0,x+49.0,z+49.0) { draw_solid(s,b,mut grid,y) }
+    for b in blocks_in(near.land,x-1.0,z-1.0,x+49.0,z+49.0) { draw_solid(s,near.land,b,mut grid,y) }
 }
 
-priv fn draw_solid(s:State,b:Block,mut grid:[u8],y:f64) {
+priv fn draw_solid(s:State,l:Land,b:Block,mut grid:[u8],over:f64) {
+    let y=over+ground_at(l,b.x,b.z)
     if !overlaps(y+STEP_UP,1.0,b.y,b.tall) { return }
     let far=b.reach+FLOW_CLEAR
     let x0=std.num.max(0,cell_of(b.x-far)-s.flow_x)
@@ -51,6 +52,13 @@ priv fn draw_solid(s:State,b:Block,mut grid:[u8],y:f64) {
             let z=(cz+s.flow_z).to_f64()*0.5
             if stands_in(b,x,z,FLOW_CLEAR) { grid[(cz*96+cx).to_u64()]=1 }
         }
+    }
+}
+
+// Nobody walks up there, and down is no way back.
+priv fn draw_steep(s:State,l:Land,mut grid:[u8]) {
+    for cell in 0i32..9216 {
+        if too_steep(l,(cell%96+s.flow_x).to_f64()*0.5,(cell/96+s.flow_z).to_f64()*0.5) { grid[cell.to_u64()]=1 }
     }
 }
 
@@ -76,7 +84,8 @@ priv fn refresh_flow(mut s:State,near:Solids) {
     s.flow_z=oz
     for i in 0u64..FLOW_WORDS { s.flow[i]=0 }
     let grid=[0u8;9216]
-    draw_solids(s,near,mut grid,s.objects[me].y)
+    draw_solids(s,near,mut grid,above(s,near.land,me))
+    if near.land.hills { draw_steep(s,near.land,mut grid) }
 
     let queue=[0u32;9216]
     let head=0u64

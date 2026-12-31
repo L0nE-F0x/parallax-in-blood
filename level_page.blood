@@ -18,6 +18,8 @@ priv const L_DOWN:i32 = 6
 priv const L_COPY:i32 = 7
 priv const L_BLANK:i32 = 8
 priv const L_REMOVE:i32 = 9
+priv const L_PLAYER:i32 = 10
+priv const L_RECOVER:i32 = 11
 
 pub struct LevelWish {
     step:i32 = 0
@@ -26,6 +28,8 @@ pub struct LevelWish {
     rule:i32 = -1
     page:i32 = -1
     text:str = ""
+    order:str = ""
+    revision:str = ""
 }
 
 /// What the checker says about a level that is not open.
@@ -56,7 +60,8 @@ priv fn level_page(mut t:Sheet) {
         let l=t.levels[i.to_u64()].clone()
         let open=t.level==i && n>1
         let code=if n>1 { act(mut t,.Level,Field { index:i,row:L_CARD },0) } else { 0 }
-        put_row(mut t,[ROW_CARD,code,0,0,if open { 1i32 } else { 0i32 },-1],"${i+1}. ${l.name}",if i==t.at { "open now" } else { l.scene.clone() })
+        let label=link_scene_label(t,i.to_u64())
+        put_row(mut t,[ROW_CARD,code,0,0,if open { 1i32 } else { 0i32 },-1],"${i+1}. ${l.name}",label)
         if !open { continue }
         let name=act(mut t,.LevelName,Field { index:i },0)
         put_row(mut t,[ROW_TEXT,name,40,0,0,-1],"Name",l.name)
@@ -69,13 +74,20 @@ priv fn level_page(mut t:Sheet) {
         level_button(mut t,i,L_COPY,"Copy",n.to_u64()<play.MAX_LEVELS)
         level_button(mut t,i,L_REMOVE,"Take it out",true)
     }
+    if !(std.os.target() is .Windows) {
+        level_button(mut t,t.at,L_RECOVER,"Restore previous list",true)
+    }
+    link_page(mut t)
     head(mut t,"Add a level")
     if n.to_u64()>=play.MAX_LEVELS { hint(mut t,"This game has ${play.MAX_LEVELS} levels, which is the most it can have."); return }
     let copy=act(mut t,.Level,Field { index:t.at,row:L_COPY },0)
     put_row(mut t,[ROW_BUTTON,copy,1,0,1,-1],"+ Copy of the open level","")
-    let blank=act(mut t,.Level,Field { row:L_BLANK },0)
+    let blank=act(mut t,.Level,Field { index:t.at,row:L_BLANK },0)
     put_row(mut t,[ROW_BUTTON,blank,1,0,0,-1],"+ Blank level","")
-    hint(mut t,"A blank level has your player, a goal and the ground below them. The look, the camera and the moves stay as they are here.")
+    hint(mut t,"Keep your player, a goal and what they stand on. Choose how the player can lose.")
+    let player=act(mut t,.Level,Field { index:t.at,row:L_PLAYER },0)
+    put_row(mut t,[ROW_BUTTON,player,1,0,0,-1],"+ Player draft","")
+    hint(mut t,"Bring just the player and their equipment. Both drafts keep the look, camera and moves. Copy to keep rules and dialogue.")
 }
 
 priv fn level_title(t:Sheet,i:i32) -> str {
@@ -123,8 +135,10 @@ priv fn levels_check(mut t:Sheet,p:Project,j:Journey) needs { std.sys.Fs } {
     t.order=[]
     let extents=host_extents(j.editor)
     let payloads:Vec<Vec<u8>> = []
+    let brought=play.Brought {}
     for i in 0u64..p.levels.len() {
         if i==p.at {
+            brought.after(game_doc(j.editor.scene))
             if play.encode_in(game_doc(j.editor.scene),extents,t.scenery_hash) is .Some(own) { payloads.push(move own) }
             continue
         }
@@ -134,16 +148,33 @@ priv fn levels_check(mut t:Sheet,p:Project,j:Journey) needs { std.sys.Fs } {
             c.scene=found.0
             let doc=game_doc(c.scene)
             let (target,hash)=scenery_report(p.root,p.levels[i].scene,doc,.None)
-            c.issues=play.check(doc)
+            c.issues=play.check_for(doc,t.own)
             if c.issues.is_empty() && target is .Some(issue) { c.issues.push(move issue) }
             if c.issues.is_empty() { c.issues=play.check_placed(doc,extents) }
-            if c.issues.is_empty() { c.doubts=play.warnings(doc,extents) }
+            if c.issues.is_empty() { c.doubts=play.warnings_for(doc,extents,t.own) }
+            if !t.own {
+                let u=play.unreached(doc,brought,c.issues)
+                for issue in u.sure { c.issues.push(issue.clone()) }
+                for issue in u.doubts { c.doubts.push(issue.clone()) }
+            }
+            brought.after(doc)
             if play.encode_in(doc,extents,hash) is .Some(own) { payloads.push(move own) }
-        } else { c.why=move why }
+        } else { c.why=move why; brought=play.Brought.unknown() }
         t.checks.push(move c)
     }
     if payloads.len()!=p.levels.len() { return }
     if play.join_levels(payloads) is .Some(file) { t.order=play.order_warnings(file) }
+}
+
+/// What the player may have when the open level begins.
+priv fn levels_brought(p:Project,j:Journey) -> play.Brought {
+    let out=play.Brought {}
+    if p.levels.is_empty() { return out }
+    for i in 0u64..p.at {
+        let why=""
+        if level_scene(p,j,i,mut why) is .Some(found) { out.after(game_doc(found.0)) } else { return play.Brought.unknown() }
+    }
+    out
 }
 
 /// Hand the list to the sheet and to the head of the Outliner.
@@ -161,6 +192,9 @@ priv fn levels_send(mut t:Sheet,p:Project,j:Journey) -> bool needs { Desktop,std
         t.scenery_hash=hash
     }
     t.levels=level_rows(p)
+    t.own= !code_files(p.root).is_empty()
+    t.brought=levels_brought(p,j)
+    if t.tab==2 && t.section==S_LEVELS { links_read(mut t,p) }
     t.at=p.at.to_i32()
     t.sounds=sound_list(p.manifest)
     t.broken=p.levels_problem.clone()
@@ -182,7 +216,10 @@ priv fn plain_path(path:str) -> str {
 priv fn level_ask(mut t:Sheet,w:LevelWish,main:i32,lines:Vec<str>) needs { Desktop } {
     let text=""
     for l in lines { text.push(l); text.push("\n") }
-    if Desktop.ask(lines.len().to_i32()-2,main,std.bytes.of_str(text))==0 { t.asked=w.clone() }
+    if Desktop.ask(lines.len().to_i32()-2,main,std.bytes.of_str(text))==0 {
+        t.asked=w.clone()
+        t.asked.order=level_order_hash(t.levels)
+    }
     else { notify_studio("Finish the open question first. Nothing was changed.") }
 }
 
@@ -197,9 +234,61 @@ priv fn draft_tell(p:Project) needs { Desktop,std.sys.Fs } {
 priv fn level_step(mut p:Project,mut j:Journey,mut t:Sheet,mut draft:Draft,w:LevelWish,answer:i32) needs { Desktop,std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
     if w.step>=S_NAME { sound_step(mut p,j,mut t,w); return }
     let rows=level_rows(p)
+    if answer!=0 && !w.order.is_empty() && w.order!=level_order_hash(rows) {
+        notify_studio("The level list changed. Review it before continuing.")
+        return
+    }
     if p.mode!=0 || w.level<0 || w.level.to_u64()>=rows.len() { return }
     let name=rows[w.level.to_u64()].name.clone()
     let here=w.level.to_u64()==p.at
+    if w.step==L_LINK {
+        let message=link_update_from_sheet(mut p,mut j,mut t,w,answer)
+        if !message.is_empty() { notify_studio(short_text(message)) }
+        return
+    }
+    if w.step==L_RECOVER {
+        if answer==0 {
+            let plan=match level_previous(p) {
+                .Ok(plan) => plan,
+                .Err(reason) => { notify_studio(short_text(reason)); return }
+            }
+            let confirm=w.clone()
+            confirm.text=plan.stamp.clone()
+            if plan.linked {
+                confirm.id=1
+                let count=0i32
+                for row in plan.rows { if !has_level(rows,row.scene) { count+=1 } }
+                let info=if count==0 { "Only the links will change." } else if count==1 { "One level will return to its previous file." } else { "$count levels will return to their previous files." }
+                level_ask(mut t,confirm,1,["Restore linked groups?",
+                    "$info Local exceptions from that revision return with them. Restore again to reverse this step.","Restore groups","Cancel"])
+                return
+            }
+            let change=level_summary(rows,plan.rows)
+            level_ask(mut t,confirm,1,["Restore the previous level list?",
+                "$change Scene files and other settings stay as they are. Restore again to reverse this step.","Restore list","Cancel"])
+            return
+        }
+        if answer!=1 { return }
+    }
+    if w.step==L_BLANK || w.step==L_PLAYER {
+        if answer!=0 && answer!=1 { return }
+        let why=""
+        let plan=level_draft(j,w.step==L_BLANK,mut why) ?? { notify_studio(short_text(why)); return }
+        if answer!=0 && (w.text!=plan.text || !here) {
+            notify_studio("The draft changed. Review the level again.")
+            return
+        }
+        if answer==0 && !plan.cleared.is_empty() {
+            let c=plan.cleared[0]
+            let change=if c.field=="figure.look_at" { "will look around" } else { "will lose its link" }
+            let rest=if plan.cleared.len()>1 { " Another ${plan.cleared.len()-1} links reset." } else { "" }
+            let confirm=w.clone()
+            confirm.text=plan.text.clone()
+            level_ask(mut t,confirm,1,["Start without the missing targets?",
+                "The draft leaves out object ${c.was}. Object ${c.id} $change.$rest The original level stays as it is.","Create draft","Cancel"])
+            return
+        }
+    }
     if (w.step==L_OPEN || w.step==L_GO) && !here && project_dirty(p,j) {
         if answer==0 {
             level_ask(mut t,w,0,["Save your changes first?","You are about to open \"$name\". \"${rows[p.at].name}\" has changes that are not saved. Dropped changes are gone for good.",
@@ -213,6 +302,9 @@ priv fn level_step(mut p:Project,mut j:Journey,mut t:Sheet,mut draft:Draft,w:Lev
             let saved=studio_save(mut p,j)
             Desktop.project_unlock(lock)
             if !saved { notify_studio(short_text("Save refused. ${p.problem}")); return }
+            let done=FarSaved {}
+            let why=far_save(mut p,mut j,mut done)
+            if !why.is_empty() { notify_studio(short_text("The large world is not saved. $why")); return }
         }
         sync_draft(mut draft,p,j,answer==2)
     }
@@ -220,12 +312,13 @@ priv fn level_step(mut p:Project,mut j:Journey,mut t:Sheet,mut draft:Draft,w:Lev
         if here && project_dirty(p,j) { notify_studio("This level has unsaved edits. Save or undo them first."); return }
         if answer==0 {
             level_ask(mut t,w,1,["Take this level out of the game?",
-                "\"$name\" leaves the list. ${plain_path(rows[w.level.to_u64()].scene)} stays in the project folder, so no work is lost. The list has no undo.","Take it out","Keep it"])
+                "\"$name\" leaves the list. ${plain_path(rows[w.level.to_u64()].scene)} stays in the project folder.","Take it out","Keep it"])
             return
         }
         if answer!=1 { return }
     }
     let made= -1i32
+    let before=p.scene.clone()
     let why=level_change(mut p,mut j,mut t,w,mut made)
     if !why.is_empty() { notify_studio(short_text(why)); return }
     if made>=0 {
@@ -234,9 +327,9 @@ priv fn level_step(mut p:Project,mut j:Journey,mut t:Sheet,mut draft:Draft,w:Lev
         level_step(mut p,mut j,mut t,mut draft,LevelWish { step:L_OPEN,level:made },0)
         return
     }
-    if w.step==L_OPEN || w.step==L_GO {
+    if w.step==L_OPEN || w.step==L_GO || before!=p.scene {
         Desktop.cut()
-        if !here { draft_tell(p) }
+        if before!=p.scene { draft_tell(p) }
     }
 }
 
@@ -247,16 +340,22 @@ priv fn level_change(mut p:Project,mut j:Journey,mut t:Sheet,w:LevelWish,mut mad
     defer Desktop.project_unlock(lock)
     let i=w.level
     let name=level_rows(p)[i.to_u64()].name.clone()
-    let ticket=if w.step==L_OPEN || w.step==L_GO { HistoryTicket {} }
-        else { history_keep(p,false) ?? return HISTORY_BLOCKED }
     let why=if w.step==L_NAME { level_rename(mut p,i,w.text) }
+        else if w.step==L_RECOVER { level_restore(mut p,mut j,w.text) }
         else if w.step==L_UP || w.step==L_DOWN { level_move(mut p,i,if w.step==L_UP { -1i32 } else { 1i32 }) }
+        else if w.step==L_PLAYER { level_create(mut p,j,-1,false,mut made) }
         else if w.step==L_COPY || w.step==L_BLANK { level_add(mut p,j,if w.step==L_COPY { i } else { -1i32 },mut made) }
         else if w.step==L_REMOVE { level_remove(mut p,mut j,i) }
         else if i.to_u64()==p.at { "" } else { level_open(mut p,mut j,i) }
-    history_finish(ticket,p.manifest)
     if !why.is_empty() { return why }
     if w.step==L_NAME { notify_studio("Renamed level ${i+1}.") }
+    else if w.step==L_RECOVER {
+        t.level= -1
+        t.open=0
+        t.rule= -1
+        notify_studio(if w.id==1 { "Restored linked groups. Restore again to reverse this step." }
+                      else { "Restored the previous list. Restore again to reverse this step." })
+    }
     else if w.step==L_UP || w.step==L_DOWN {
         t.level=if w.step==L_UP { i-1 } else { i+1 }
         notify_studio("\"$name\" is level ${t.level+1} now.")

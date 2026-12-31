@@ -59,13 +59,16 @@ static void horizon_close_welcome(void) {
     for(int i=0;i<2;i++) if(welcome_art[i].picture) glDeleteTextures(1,&welcome_art[i].picture);
     memset(welcome_art,0,sizeof welcome_art);
 }
-static bool landing_art(float y,float h) {
+static GLuint landing_picture(void) {
     int i=s.proof?1:0;
     if(!welcome_art[i].tried) {
         welcome_art[i].tried=true;
         welcome_art[i].picture=load_picture(i?"studio-welcome-proof.png":"studio-welcome-ink.png",1840,855);
     }
-    GLuint art=welcome_art[i].picture;
+    return welcome_art[i].picture;
+}
+static bool landing_art(float y,float h) {
+    GLuint art=landing_picture();
     if(!art) {
         prepare_illustration();
         float side=SDL_min(h*.93f,s.w*.43f);

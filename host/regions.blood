@@ -7,11 +7,24 @@ priv const KINDS:u64 = 512
 priv const LODS:u64 = 3
 priv const BATCHES:u64 = 1536
 priv const PER_COPY:u64 = 10        // floats per copy
-priv const MOST_MAP:i32 = 1024
+priv const MOST_MAP:i32 = 2048
+// Materials of a model, as regions/simplify.blood describes them.
+priv const PAINT:u64 = 32
+priv const PAINTS:u64 = 16
+priv const PICTURES:u64 = 64
 priv const REPEAT:i32 = 0x2901
 // Units that no other program of a frame uses. Models keeps its joints on 14.
 priv const LAND_SHADOW:i32 = 16
 priv const LAND_MAP:i32 = 17
+priv const GLOW_MAP:i32 = 19
+priv const RELIEF_MAP:i32 = 18
+priv const LAND_HEIGHTS:i32 = 21
+priv const R16I:i32 = 0x8233
+priv const RED_INTEGER:u32 = 0x8D94
+priv const SHORT:u32 = 0x1402
+// The land has one texel for each line of heights and wraps around every 2048 m.
+priv const TILES:i32 = 16
+priv const TILE:i32 = 64
 
 @derive(Copy)
 priv struct Piece { array:u32 = 0, buffers:[u32;2] = [0;2], count:i32 = 0 }
@@ -19,11 +32,8 @@ priv struct Piece { array:u32 = 0, buffers:[u32;2] = [0;2], count:i32 = 0 }
 @derive(Copy)
 priv struct Kind {
     pieces:[Piece;3] = [Piece {};3]
-    maps:[u32;2] = [0;2]
-    wide:[i32;2] = [0;2]
-    high:[i32;2] = [0;2]
+    paints:u64 = 0
     bytes:u64 = 0
-    factors:[f32;11] = [0.0;11]
     ready:bool = false
 }
 
@@ -32,11 +42,17 @@ priv struct LandAt {
     id:u32 = 0
     camera:i32 = -1
     rays:i32 = -1
+    beds:i32 = -1
+    hills:i32 = -1
+    gale:i32 = -1
     eye:i32 = -1
     land:i32 = -1
     look:i32 = -1
     tint:i32 = -1
     gloss:i32 = -1
+    glow:i32 = -1
+    cut:i32 = -1
+    cover:i32 = -1
     light:Receiver = Receiver {}
     shine:ShineAt = ShineAt {}
 }
@@ -49,19 +65,34 @@ pub struct Land {
     place:[f32;4] = [0.0,0.0,1.0,0.0] // corner and width of the map in metres, height of the floor
     depth:u32 = 0
     map:u32 = 0
+    heights:u32 = 0
+    tiles:i32 = 0               // squares with heights now
 }
 
 pub struct Regions {
     kinds:Vec<Kind> = []
+    // PICTURES for each kind, and PAINTS rows of PAINT numbers.
+    maps:Vec<u32> = []
+    wide:Vec<i32> = []
+    high:Vec<i32> = []
+    paints:Vec<f32> = []
     object:LandAt = LandAt {}
     caster:LandAt = LandAt {}
+    leaves:LandAt = LandAt {}
     ground:LandAt = LandAt {}
+    hollow:LandAt = LandAt {}            // the ground with beds
     sky:LandAt = LandAt {}
     empty:u32 = 0
     white:u32 = 0
     target:u32 = 0
     side:i32 = 0
+    blocks:i32 = 32
+    risen:LandAt = LandAt {}
+    rise:LandAt = LandAt {}
+    tile:[bool;256] = [false;256]
+    sharp:f32 = 1.0             // how far a picture stays clear at a slant
     cast:bool = false
+    tiles:i32 = 3               // of the shadow map to draw: 1 near, 2 far
     // Copies to show, then copies that throw a shadow. Runs are first and count per batch.
     copies:[u32;2] = [0;2]
     room:[u64;2] = [0;2]
@@ -70,12 +101,15 @@ pub struct Regions {
     bytes:u64 = 0
     draws:u32 = 0
     triangles:u32 = 0
+    breath:f32 = 0.0            // seconds of the wind in the near tile
 }
 
 priv fn land_program(g:Gl,look:Look,name:str,more:u32) -> LandAt needs { GL,std.sys.Fs } fails { Failure } {
     let id=GL.create(g.create_program)
     for part in [("VERT",VERTEX),("FRAG",FRAGMENT)] {
-        let s=staged(g,look.folder,"regions.glsl","#version 410 core\n#define STAGE_${name}_${part.0}\n",part.1)?
+        let stage=if name=="HOLLOW" || name=="HILLY" || (name=="RISE" && part.0=="VERT") { "GROUND" } else { name }
+        let sets=if name=="HOLLOW" { "#define BEDS\n" } else if name=="HILLY" || name=="RISE" { "#define HILLS\n#define BEDS\n" } else { "" }
+        let s=staged(g,look,"regions.glsl","#version 410 core\n#define STAGE_${stage}_${part.0}\n$sets",part.1)?
         GL.enums2(g.attach,id,s)
         GL.enums(g.delete_shader,s)
     }
@@ -89,12 +123,12 @@ priv fn land_program(g:Gl,look:Look,name:str,more:u32) -> LandAt needs { GL,std.
         fail Failure { why:"regions.glsl $name\n$why" }
     }
     GL.enums(g.use_program,id)
-    for s in [(c"albedoMap",0i32),(c"surfaceMap",1),(c"shadowMap",6),(c"landShadow",LAND_SHADOW),(c"groundMap",LAND_MAP)] {
+    for s in [(c"albedoMap",0i32),(c"surfaceMap",1),(c"shadowMap",6),(c"landShadow",LAND_SHADOW),(c"groundMap",LAND_MAP),(c"glowMap",GLOW_MAP),(c"reliefMap",RELIEF_MAP),(c"heightMap",LAND_HEIGHTS)] {
         put_int(g,find(g,id,s.0),s.1)
     }
     GL.enums(g.use_program,0)
-    LandAt { id,camera:find(g,id,c"camera"),rays:find(g,id,c"rays"),eye:find(g,id,c"eye"),land:find(g,id,c"land"),
-             look:find(g,id,c"look"),tint:find(g,id,c"tint"),gloss:find(g,id,c"gloss"),light:receiver(g,id),shine:shine_at(g,id) }
+    LandAt { id,camera:find(g,id,c"camera"),rays:find(g,id,c"rays"),eye:find(g,id,c"eye"),land:find(g,id,c"land"),hills:find(g,id,c"hills"),gale:find(g,id,c"gale"),
+             look:find(g,id,c"look"),tint:find(g,id,c"tint"),gloss:find(g,id,c"gloss"),glow:find(g,id,c"glow"),cut:find(g,id,c"cut"),cover:find(g,id,c"cover"),beds:find(g,id,c"beds"),light:receiver(g,id),shine:shine_at(g,id) }
 }
 
 // Colour images are sRGB, so they filter and light in linear units.
@@ -109,21 +143,30 @@ priv fn land_image(g:Gl,w:i32,h:i32,pixels:Option<[u8]>,repeat:bool,srgb:bool) -
 
 /// Close it again after a failure: what was made until then is still there.
 priv fn open_regions(g:Gl,look:Look,quality:i32,mut r:Regions,mut land:Land) needs { GL,std.sys.Fs } fails { Failure } {
-    r=Regions { kinds:Vec.filled(KINDS,Kind {}),shown:Vec.filled(BATCHES*2,0u32),thrown:Vec.filled(BATCHES*2,0u32) }
+    r=Regions { kinds:Vec.filled(KINDS,Kind {}),maps:Vec.filled(KINDS*PICTURES,0u32),wide:Vec.filled(KINDS*PICTURES,0i32),
+        high:Vec.filled(KINDS*PICTURES,0i32),paints:Vec.filled(KINDS*PAINTS*PAINT,0.0f32),shown:Vec.filled(BATCHES*2,0u32),thrown:Vec.filled(BATCHES*2,0u32) }
     land=Land { open:true }
     // castShadow, for the shadows of the game's own things.
-    let more=staged(g,look.folder,"lighting.frag","",FRAGMENT)?
+    let more=staged(g,look,"lighting.frag","",FRAGMENT)?
     defer GL.enums(g.delete_shader,more)
     r.object=land_program(g,look,"OBJECT",more)?
     r.caster=land_program(g,look,"DEPTH",0)?
+    r.leaves=land_program(g,look,"CUT",0)?
     r.ground=land_program(g,look,"GROUND",more)?
+    r.hollow=land_program(g,look,"HOLLOW",more)?
     r.sky=land_program(g,look,"SKY",more)?
+    r.risen=land_program(g,look,"HILLY",more)?
+    r.rise=land_program(g,look,"RISE",0)?
     r.white=land_image(g,1,1,.Some([255u8;4]),true,false)
     // A meadow with no roads, water or forest until a map is supplied.
     land.map=land_image(g,1,1,.Some([0u8,128,0,20]),false,false)
     r.empty=one(g.gen_arrays)
     r.copies=[one(g.gen_buffers),one(g.gen_buffers)]
     r.side=if quality==0 { 1024i32 } else { 2048i32 }
+    r.blocks=if quality==0 { 16i32 } else { 32i32 }
+    let most=[1.0f32]
+    if quality>0 { GL.get_float(g.get_float,MOST_ANISOTROPY,mut most) }
+    r.sharp=if clean(g) { std.num.min(most[0],if quality==2 { 16.0f32 } else { 8.0 }) } else { 1.0 }
     land.depth=one(g.gen_textures)
     GL.enums2(g.bind_texture,TEXTURE_2D,land.depth)
     GL.image(g.image,TEXTURE_2D,0,DEPTH24.to_i32(),r.side*2,r.side,0,DEPTH,WORDS,.None)
@@ -141,13 +184,26 @@ priv fn open_regions(g:Gl,look:Look,quality:i32,mut r:Regions,mut land:Land) nee
     if !whole || !clean(g) { fail Failure { why:"Shadows of a large world" } }
 }
 
+// The programs of the ground again, for a look that has changed.
+pub fn Regions.repaint(mut r:Regions,g:Gl,look:Look) needs { GL,std.sys.Fs } fails { Failure } {
+    let more=staged(g,look,"lighting.frag","",FRAGMENT)?
+    defer GL.enums(g.delete_shader,more)
+    let (ground,hollow,risen)=(land_program(g,look,"GROUND",more)?,land_program(g,look,"HOLLOW",more)?,land_program(g,look,"HILLY",more)?)
+    for p in [r.ground,r.hollow,r.risen] { GL.enums(g.delete_program,p.id) }
+    r.ground=ground
+    r.hollow=hollow
+    r.risen=risen
+}
+
 priv fn Regions.release(mut r:Regions,g:Gl,slot:u64) needs { GL } {
     let k=r.kinds[slot]
     for p in k.pieces {
         GL.drop(g.delete_arrays,1,[p.array])
         GL.drop(g.delete_buffers,2,p.buffers)
     }
-    GL.drop(g.delete_textures,2,k.maps)
+    let first=slot*PICTURES
+    GL.drop(g.delete_textures,PICTURES.to_i32(),r.maps.view_of()[first..first+PICTURES])   // it ignores zeros
+    for i in first..first+PICTURES { r.maps[i]=0 }
     r.bytes-=k.bytes
     r.kinds[slot]=Kind {}
 }
@@ -155,8 +211,8 @@ priv fn Regions.release(mut r:Regions,g:Gl,slot:u64) needs { GL } {
 priv fn Regions.close(mut r:Regions,g:Gl,mut land:Land) needs { GL } {
     if !land.open { return }
     for i in 0u64..r.kinds.len() { r.release(g,i) }
-    for p in [r.object,r.caster,r.ground,r.sky] { if p.id!=0 { GL.enums(g.delete_program,p.id) } }
-    GL.drop(g.delete_textures,3,[r.white,land.map,land.depth])
+    for p in [r.object,r.caster,r.leaves,r.ground,r.hollow,r.sky,r.risen,r.rise] { if p.id!=0 { GL.enums(g.delete_program,p.id) } }
+    GL.drop(g.delete_textures,4,[r.white,land.map,land.depth,land.heights])
     GL.drop(g.delete_frames,1,[r.target])
     GL.drop(g.delete_arrays,1,[r.empty])
     GL.drop(g.delete_buffers,2,r.copies)
@@ -205,13 +261,13 @@ priv fn Regions.mesh(mut r:Regions,g:Gl,slot:i32,lod:i32,v:[f32],tri:[u32]) -> b
 }
 
 priv fn Regions.texture(mut r:Regions,g:Gl,slot:i32,which:i32,w:i32,h:i32) -> bool needs { GL } {
-    if !slot_ok(r,slot) || which<0 || which>1 || w<1 || h<1 || w>MOST_MAP || h>MOST_MAP { return false }
+    if !slot_ok(r,slot) || which<0 || which.to_u64()>=PICTURES || w<1 || h<1 || w>MOST_MAP || h>MOST_MAP { return false }
     let k=r.kinds[slot.to_u64()]
-    let i=which.to_u64()
-    if k.ready || k.maps[i]!=0 { return false }
-    k.maps[i]=land_image(g,w,h,.None,true,which==0)
-    k.wide[i]=w
-    k.high[i]=h
+    let i=slot.to_u64()*PICTURES+which.to_u64()
+    if k.ready || r.maps[i]!=0 { return false }
+    r.maps[i]=land_image(g,w,h,.None,true,which%4==0 || which%4==3)
+    r.wide[i]=w
+    r.high[i]=h
     let bytes=w.to_u64()*h.to_u64()*16/3
     k.bytes+=bytes
     r.kinds[slot.to_u64()]=k
@@ -221,26 +277,34 @@ priv fn Regions.texture(mut r:Regions,g:Gl,slot:i32,which:i32,w:i32,h:i32) -> bo
 
 /// A band of rows. The app spreads a large image over several frames.
 priv fn Regions.rows(r:Regions,g:Gl,slot:i32,which:i32,first:i32,rows:i32,pixels:[u8]) -> bool needs { GL } {
-    if !slot_ok(r,slot) || which<0 || which>1 { return false }
-    let k=r.kinds[slot.to_u64()]
-    let i=which.to_u64()
-    if k.maps[i]==0 || first<0 || rows<1 || first>k.high[i]-rows || pixels.len()!=k.wide[i].to_u64()*rows.to_u64()*4 { return false }
-    GL.enums2(g.bind_texture,TEXTURE_2D,k.maps[i])
-    GL.byte_rows(g.rows,TEXTURE_2D,0,0,first,k.wide[i],rows,RGBA,BYTES,pixels)
+    if !slot_ok(r,slot) || which<0 || which.to_u64()>=PICTURES { return false }
+    let i=slot.to_u64()*PICTURES+which.to_u64()
+    if r.maps[i]==0 || first<0 || rows<1 || first>r.high[i]-rows || pixels.len()!=r.wide[i].to_u64()*rows.to_u64()*4 { return false }
+    GL.enums2(g.bind_texture,TEXTURE_2D,r.maps[i])
+    GL.byte_rows(g.rows,TEXTURE_2D,0,0,first,r.wide[i],rows,RGBA,BYTES,pixels)
     clean(g)
 }
 
-priv fn Regions.finish(mut r:Regions,g:Gl,slot:i32,factors:[f32]) -> bool needs { GL } {
-    if !slot_ok(r,slot) || factors.len()!=11 { return false }
+priv fn Regions.finish(mut r:Regions,g:Gl,slot:i32,paints:[f32]) -> bool needs { GL } {
+    if !slot_ok(r,slot) || paints.is_empty() || paints.len()%PAINT!=0 || paints.len()>PAINT*PAINTS { return false }
     let k=r.kinds[slot.to_u64()]
-    for p in k.pieces { if p.count==0 { return false } }
-    for id in k.maps {
+    k.paints=paints.len()/PAINT
+    let sum=[0i64;3]
+    for i in 0u64..k.paints {
+        for j in 11u64..15 { let v=paints[i*PAINT+j]; if !(v>= -1.0 && v<PICTURES.to_f32()) { return false } }
+        for j in 0u64..3 { let v=paints[i*PAINT+15+j]; if !(v>=0.0 && v<=16777216.0) { return false }; sum[j]+=v.to_i64() }
+    }
+    for j in 0u64..3 { if k.pieces[j].count==0 || k.pieces[j].count.to_i64()!=sum[j] { return false } }
+    let at=slot.to_u64()*PAINTS*PAINT
+    for i in 0u64..paints.len() { r.paints[at+i]=paints[i] }
+    for i in 0u64..PICTURES {
+        let id=r.maps[slot.to_u64()*PICTURES+i]
         if id==0 { continue }
         GL.enums2(g.bind_texture,TEXTURE_2D,id)
         GL.enums(g.mipmaps,TEXTURE_2D)
         GL.param(g.param,TEXTURE_2D,MIN_FILTER,TRILINEAR)
+        if r.sharp>1.0 { GL.paramf(g.paramf,TEXTURE_2D,ANISOTROPY,r.sharp) }
     }
-    k.factors=factors_of(factors)
     k.ready=true
     r.kinds[slot.to_u64()]=k
     clean(g)
@@ -277,17 +341,27 @@ priv fn Regions.take(mut r:Regions,g:Gl,which:u64,data:[f32],runs:[u32]) -> bool
 }
 
 /// What the next frame shows. An empty list of shadow runs keeps the last map.
-priv fn Regions.frame(mut r:Regions,g:Gl,mut land:Land,shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> bool needs { GL } {
-    if !land.open || lights.len()!=32 || !r.take(g,0,shown,runs) { return false }
+/// lights ends with the tiles to draw: 1 near, 2 far, 3 both. 1 when an earlier
+/// map still waits to be drawn. It stays, and the caller asks again. -1 is a fault.
+priv fn Regions.frame(mut r:Regions,g:Gl,mut land:Land,shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> i32 needs { GL } {
+    if !land.open || lights.len()!=34 || !r.take(g,0,shown,runs) { return -1 }
     if !cast_runs.is_empty() {
-        if !r.take(g,1,cast,cast_runs) { return false }
+        if r.cast && lights[32]!=3.0 { return if clean(g) { 1 } else { -1 } }
+        if !r.take(g,1,cast,cast_runs) { return -1 }
+        r.tiles=lights[32].to_i32()
+        r.breath=lights[33]
         for i in 0u64..32 { land.lights[i]=lights[i] }
         r.cast=true
     }
-    clean(g)
+    if clean(g) { 0 } else { -1 }
 }
 
-priv fn Regions.batches(mut r:Regions,g:Gl,which:u64,at:LandAt,textured:bool) needs { GL } {
+// Shadows need no material but for leaves, which come in a pass of their own.
+priv const PICTURE:u64 = 0
+priv const SOLID:u64 = 1
+priv const LEAVES:u64 = 2
+
+priv fn Regions.batches(mut r:Regions,g:Gl,which:u64,at:LandAt,pass:u64) needs { GL } {
     for i in 0u64..BATCHES {
         let (first,count)=if which==0 { (r.shown[i*2],r.shown[i*2+1]) } else { (r.thrown[i*2],r.thrown[i*2+1]) }
         if count==0 { continue }
@@ -300,39 +374,132 @@ priv fn Regions.batches(mut r:Regions,g:Gl,which:u64,at:LandAt,textured:bool) ne
         GL.attribute(g.attribute,3,4,FLOATS,0,40,start)
         GL.attribute(g.attribute,4,4,FLOATS,0,40,start+16)
         GL.attribute(g.attribute,5,2,FLOATS,0,40,start+32)
-        if textured {
-            for m in 0u64..2 { bind_unit(g,m.to_u32(),if k.maps[m]!=0 { k.maps[m] } else { r.white }) }
-            if at.tint>=0 { GL.vectors(g.u4fv,at.tint,1,k.factors) }
-            if at.gloss>=0 { GL.vectors(g.u4fv,at.gloss,1,[k.factors[4],k.factors[5],k.factors[7],0.0]) }
+        let from=0u64
+        let j=0u64
+        while j<k.paints {
+            let row=(i/LODS*PAINTS+j)*PAINT
+            let n=r.paints[row+15+i%LODS].to_u64()
+            let first=from
+            let cut=r.paints[row+18]>0.0
+            from+=n
+            j+=1
+            if n==0 || (pass==SOLID && cut) || (pass==LEAVES && !cut) { continue }
+            if pass==PICTURE { r.paint(g,at,i/LODS,row) }
+            if pass==LEAVES {
+                let colour=r.map_of(i/LODS,row,0)
+                bind_unit(g,0,if colour!=0 { colour } else { r.white })
+                if at.tint>=0 { GL.vectors(g.u4fv,at.tint,1,r.paints.view_of()[row..row+4]) }
+                r.pierce(g,at,row)
+            }
+            while pass==SOLID && j<k.paints && r.paints[row-row%(PAINTS*PAINT)+j*PAINT+18]==0.0 {    // neighbours go at once
+                let more=r.paints[row-row%(PAINTS*PAINT)+j*PAINT+15+i%LODS].to_u64()
+                n+=more
+                from+=more
+                j+=1
+            }
+            GL.draw_many(g.draw_many,TRIANGLES,n.to_i32(),WORDS,first*4,count.to_i32())
+            r.draws+=1
+            r.triangles+=n.to_u32()/3*count
         }
-        GL.draw_many(g.draw_many,TRIANGLES,p.count,WORDS,0,count.to_i32())
-        r.draws+=1
-        r.triangles+=p.count.to_u32()/3*count
     }
 }
 
-priv fn land_view(g:Gl,land:Land,at:LandAt,eye:[f32],camera:[f32]) needs { GL } {
+priv fn Regions.pierce(r:Regions,g:Gl,at:LandAt,row:u64) needs { GL } {
+    let cut=r.paints[row+18]>0.0
+    if at.cut>=0 { GL.vectors(g.u4fv,at.cut,1,[if cut { 1.0f32 } else { 0.0 },1.0/r.sharp,0.0,0.0]) }
+    if cut && at.cover>=0 { GL.vectors(g.u4fv,at.cover,3,r.paints.view_of()[row+20..row+32]) }
+}
+
+// The picture of one kind for this material, or 0.
+priv fn Regions.map_of(r:Regions,slot:u64,row:u64,kind:u64) -> u32 {
+    let n=r.paints[row+11+kind]
+    if n<0.0 { 0 } else { r.maps[slot*PICTURES+n.to_u64()] }
+}
+
+priv fn Regions.paint(r:Regions,g:Gl,at:LandAt,slot:u64,row:u64) needs { GL } {
+    let f=r.paints.view_of()[row..row+PAINT]
+    let (colour,surface,light)=(r.map_of(slot,row,0),r.map_of(slot,row,2),r.map_of(slot,row,3))
+    let relief=r.map_of(slot,row,1)
+    if relief!=0 { bind_unit(g,RELIEF_MAP.to_u32(),relief) }
+    if light!=0 { bind_unit(g,GLOW_MAP.to_u32(),light) }
+    bind_unit(g,1,if surface!=0 { surface } else { r.white })
+    bind_unit(g,0,if colour!=0 { colour } else { r.white })
+    if at.tint>=0 { GL.vectors(g.u4fv,at.tint,1,f) }
+    if at.gloss>=0 { GL.vectors(g.u4fv,at.gloss,1,[f[4],f[5],f[7],if relief!=0 { f[6] } else { 0.0f32 }]) }
+    if at.glow>=0 { GL.vectors(g.u4fv,at.glow,1,[f[8],f[9],f[10],if light!=0 { 1.0f32 } else { 0.0 }]) }
+    r.pierce(g,at,row)
+}
+
+priv fn land_view(g:Gl,land:Land,at:LandAt,eye:[f32],camera:[f32],gale:[f32;2]) needs { GL } {
     GL.enums(g.use_program,at.id)
     if at.eye>=0 { GL.vectors(g.u3fv,at.eye,1,eye) }
     if at.land>=0 { GL.vectors(g.u4fv,at.land,1,land.place) }
     if at.camera>=0 { GL.matrix(g.m4,at.camera,1,0,camera) }
+    if at.gale>=0 { GL.u2f(g.u2f,at.gale,gale[0],gale[1]) }
+}
+
+/// Heights of a square, 64 rows of 64 in centimetres, or none to make it flat again.
+priv fn Regions.relief(mut r:Regions,g:Gl,mut land:Land,rx:i32,rz:i32,heights:[i16]) -> bool needs { GL } {
+    let size=(TILE*TILE).to_u64()
+    if !land.open || (!heights.is_empty() && heights.len()!=size) { return false }
+    let x=((rx%TILES)+TILES)%TILES
+    let z=((rz%TILES)+TILES)%TILES
+    let at=(z*TILES+x).to_u64()
+    if heights.is_empty() && !r.tile[at] { return true }
+    let flat:Vec<i16> = Vec.filled(if land.heights==0 || heights.is_empty() { size*(TILES*TILES).to_u64() } else { 0u64 },0i16)
+    if land.heights==0 {
+        land.heights=one(g.gen_textures)
+        GL.enums2(g.bind_texture,TEXTURE_2D,land.heights)
+        GL.image(g.image,TEXTURE_2D,0,R16I,TILES*TILE,TILES*TILE,0,RED_INTEGER,SHORT,.None)
+        for v in [(MIN_FILTER,NEAREST),(MAG_FILTER,NEAREST)] { GL.param(g.param,TEXTURE_2D,v.0,v.1) }
+        GL.short_rows(g.rows,TEXTURE_2D,0,0,0,TILES*TILE,TILES*TILE,RED_INTEGER,SHORT,flat.view_of())
+        r.bytes+=size*(TILES*TILES).to_u64()*2
+    }
+    GL.enums2(g.bind_texture,TEXTURE_2D,land.heights)
+    GL.short_rows(g.rows,TEXTURE_2D,0,x*TILE,z*TILE,TILE,TILE,RED_INTEGER,SHORT,if heights.is_empty() { flat.view_of()[0..size] } else { heights })
+    land.tiles+=(if heights.is_empty() { 0i32 } else { 1i32 })-(if r.tile[at] { 1i32 } else { 0i32 })
+    r.tile[at]= !heights.is_empty()
+    clean(g)
+}
+
+// The rings of squares that make the land, see shaders/regions.glsl.
+priv fn Regions.swell(mut r:Regions,g:Gl,land:Land,at:LandAt,eye:[f32]) needs { GL } {
+    if at.hills>=0 { GL.vectors(g.u4fv,at.hills,1,[eye[0],eye[2],r.blocks.to_f32(),0.0]) }
+    GL.enums(g.active,TEXTURE0+LAND_HEIGHTS.to_u32())
+    GL.enums2(g.bind_texture,TEXTURE_2D,land.heights)
+    GL.draw_copies(g.draw_copies,STRIP,0,2*(r.blocks+1),52*r.blocks)
+    r.draws+=1
+    r.triangles+=(104*r.blocks*r.blocks).to_u32()
 }
 
 // The scenery throws its shadows into two tiles, one near and one far.
-priv fn Regions.shadows(mut r:Regions,g:Gl,land:Land) needs { GL } {
+priv fn Regions.shadows(mut r:Regions,g:Gl,land:Land,pose:[f32],beds:[f32],strength:f32) needs { GL } {
     GL.enums2(g.bind_frame,FRAMEBUFFER,r.target)
     GL.depth_mask(g.depth_mask,1)
     GL.enums(g.enable,DEPTH_TEST)
     GL.enums(g.depth_func,LESS)
-    GL.viewport(g.viewport,0,0,r.side*2,r.side)
-    GL.enums(g.clear,DEPTH_BIT)
     GL.enums(g.enable,POLYGON_OFFSET)
     GL.offset(g.offset,1.75,3.0)
     for i in 0u64..2 {
+        if (r.tiles>>i.to_i32())&1==0 { continue }
         GL.viewport(g.viewport,r.side*i.to_i32(),0,r.side,r.side)
+        GL.viewport(g.scissor,r.side*i.to_i32(),0,r.side,r.side)
+        GL.enums(g.enable,SCISSOR)
+        GL.enums(g.clear,DEPTH_BIT)
+        GL.enums(g.disable,SCISSOR)
+        // Trees move in the near tile alone. The far one is drawn too seldom.
+        let gale=[r.breath,if i==0 { strength } else { 0.0f32 }]
         // The clip volume ends at the tile, so neither cascade bleeds.
-        land_view(g,land,r.caster,[0.0f32;3],land.lights[i*16..i*16+16])
-        r.batches(g,1,r.caster,false)
+        land_view(g,land,r.caster,[0.0f32;3],land.lights[i*16..i*16+16],gale)
+        r.batches(g,1,r.caster,SOLID)
+        land_view(g,land,r.leaves,[0.0f32;3],land.lights[i*16..i*16+16],gale)
+        r.batches(g,1,r.leaves,LEAVES)
+        if land.tiles>0 {
+            GL.enums(g.bind_array,r.empty)
+            land_view(g,land,r.rise,[0.0f32;3],land.lights[i*16..i*16+16],gale)
+            GL.vectors(g.u4fv,r.rise.beds,50,beds)
+            r.swell(g,land,r.rise,pose)
+        }
     }
     GL.enums(g.disable,POLYGON_OFFSET)
 }
@@ -357,7 +524,7 @@ pub fn Player.landscape(mut p:Player,pose:[f32]) -> bool needs { Sdl,GL } {
     p.regions.triangles=0
     if p.regions.cast {
         p.regions.cast=false
-        p.regions.shadows(g,p.models.land)
+        p.regions.shadows(g,p.models.land,pose,p.game[WET_STAGE..DUG_STAGE],p.models.gale[1])
         GL.enums2(g.bind_frame,FRAMEBUFFER,p.frame)
         GL.viewport(g.viewport,0,0,p.rw,p.rh)
     }
@@ -366,12 +533,12 @@ pub fn Player.landscape(mut p:Player,pose:[f32]) -> bool needs { Sdl,GL } {
     GL.enums(g.depth_func,LESS)
     GL.depth_mask(g.depth_mask,1)
     GL.enums(g.clear,DEPTH_BIT)
-    let (object,ground,sky)=(p.regions.object,p.regions.ground,p.regions.sky)
+    let (object,ground,sky)=(p.regions.object,if p.models.land.tiles>0 { p.regions.risen } else if p.game[WET_STAGE]>0.0 { p.regions.hollow } else { p.regions.ground },p.regions.sky)
     p.land_light(object,pose,camera)
-    p.regions.batches(g,0,object,true)
+    p.regions.batches(g,0,object,PICTURE)
     GL.enums(g.bind_array,p.regions.empty)
     p.land_light(ground,pose,camera)
-    GL.draw(g.draw,STRIP,0,4)
+    if p.models.land.tiles>0 { p.regions.swell(g,p.models.land,ground,pose) } else { GL.draw(g.draw,STRIP,0,4) }
     GL.enums(g.depth_func,LEQUAL)
     p.land_light(sky,pose,camera)
     let rays=axes
@@ -386,8 +553,9 @@ pub fn Player.landscape(mut p:Player,pose:[f32]) -> bool needs { Sdl,GL } {
 }
 
 pub fn Player.land_light(p:Player,at:LandAt,pose:[f32],camera:[f32]) needs { GL } {
-    land_view(p.g,p.models.land,at,pose,camera)
+    land_view(p.g,p.models.land,at,pose,camera,p.models.gale)
     if at.look>=0 { GL.vectors(p.g.u4fv,at.look,24,p.game) }
+    if at.beds>=0 { GL.vectors(p.g.u4fv,at.beds,50,p.game[WET_STAGE..DUG_STAGE]) }
     p.models.shine(at.shine)
     p.models.light(at.light)
 }
@@ -409,12 +577,15 @@ pub fn Player.open_land(mut p:Player,quality:i32) -> bool needs { Desk } {
 }
 pub fn Player.close_land(mut p:Player) needs { GL } { p.regions.close(p.g,mut p.models.land) }
 pub fn Player.land_map(mut p:Player,pixels:[u8],side:i32,place:[f32]) -> bool needs { GL } { p.regions.map(p.g,mut p.models.land,pixels,side,place) }
+pub fn Player.land_relief(mut p:Player,rx:i32,rz:i32,heights:[i16]) -> bool needs { GL } { p.regions.relief(p.g,mut p.models.land,rx,rz,heights) }
 pub fn Player.land_mesh(mut p:Player,slot:i32,lod:i32,v:[f32],tri:[u32]) -> bool needs { GL } { p.regions.mesh(p.g,slot,lod,v,tri) }
 pub fn Player.land_texture(mut p:Player,slot:i32,which:i32,w:i32,h:i32) -> bool needs { GL } { p.regions.texture(p.g,slot,which,w,h) }
 pub fn Player.land_rows(p:Player,slot:i32,which:i32,first:i32,rows:i32,pixels:[u8]) -> bool needs { GL } { p.regions.rows(p.g,slot,which,first,rows,pixels) }
-pub fn Player.land_ready(mut p:Player,slot:i32,factors:[f32]) -> bool needs { GL } { p.regions.finish(p.g,slot,factors) }
+pub fn Player.land_ready(mut p:Player,slot:i32,paints:[f32]) -> bool needs { GL } { p.regions.finish(p.g,slot,paints) }
+/// KiB that a model takes on the GPU, or 0.
+pub fn Player.land_weight(p:Player,slot:i32) -> i32 { if slot_ok(p.regions,slot) { ((p.regions.kinds[slot.to_u64()].bytes+1023)/1024).to_i32() } else { 0 } }
 pub fn Player.land_drop(mut p:Player,slot:i32) -> bool needs { GL } { p.regions.drop(p.g,slot) }
-pub fn Player.land_frame(mut p:Player,shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> bool needs { GL } {
+pub fn Player.land_frame(mut p:Player,shown:[f32],runs:[u32],cast:[f32],cast_runs:[u32],lights:[f32]) -> i32 needs { GL } {
     p.regions.frame(p.g,mut p.models.land,shown,runs,cast,cast_runs,lights)
 }
 /// KiB on the GPU, draws and triangles of the last frame.
@@ -422,13 +593,13 @@ pub fn Player.land_stats(p:Player) -> [u32;3] { [(p.regions.bytes/1024).to_u32()
 
 /// Decode an image of the scenery and halve it until it fits, then `shrink` times
 /// more. It runs on a worker, so it touches neither GL nor the player.
-pub fn land_decode(data:[u8],shrink:i32,mut out:[u8],mut size:[i32]) -> bool needs { Sdl,std.Unsafe } {
-    if shrink<0 || shrink>4 || size.len()!=2 { return false }
+pub fn land_decode(data:[u8],shrink:i32,most:i32,mut out:[u8],mut size:[i32]) -> bool needs { Sdl,std.Unsafe } {
+    if shrink<0 || shrink>4 || most<1 || most>MOST_MAP || size.len()!=2 { return false }
     let b=decode(data,67108864) ?? return false
     let (w,h)=(b.w.to_u64(),b.h.to_u64())
     let more=shrink
-    while w>1024 || h>1024 || more>0 {
-        more-=if w>1024 || h>1024 { 0i32 } else { 1i32 }
+    while w>most.to_u64() || h>most.to_u64() || more>0 {
+        more-=if w>most.to_u64() || h>most.to_u64() { 0i32 } else { 1i32 }
         if w==1 && h==1 { break }
         let (hw,hh)=(std.num.max(1u64,w/2),std.num.max(1u64,h/2))
         for y in 0u64..hh { for x in 0u64..hw {

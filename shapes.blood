@@ -1,0 +1,365 @@
+namespace parallax
+
+// What the mouse hits in the editor: the triangles of a model and not its box.
+// A footpath is a flat sheet whose box covers a whole level, and a click on a
+// bush must never select it. Holes in leaves are kept as one bit a pixel, so a
+// click goes through where the picture has nothing.
+priv const CORNER:u64 = 5       // x, y, z, u, v
+
+pub struct Cut {
+    first:u64 = 0               // the indices with this picture
+    past:u64 = 0
+    solid:f32 = 1.0             // alpha of the material
+    waiting:Vec<u8> = []        // the picture, until cut_open has read it
+    width:u64 = 0
+    height:u64 = 0
+    holes:Vec<u32> = []
+}
+
+pub struct Shape {
+    corners:Vec<f32> = []
+    indices:Vec<u32> = []
+    cuts:Vec<Cut> = []
+    low:[f32;3] = [0.0f32;3]
+    high:[f32;3] = [0.0f32;3]
+}
+
+/// Vertices are eight floats: position, normal, uv.
+priv fn mesh_shape(vertices:[f32],indices:[u32]) -> Shape {
+    let s=Shape { corners:Vec.with_capacity(vertices.len()/8*CORNER),indices:indices.to_vec(),low:[1e9f32;3],high:[-1e9f32;3] }
+    for i in 0u64..vertices.len()/8 {
+        for k in 0u64..3 {
+            let v=vertices[i*8+k]
+            s.corners.push(v)
+            s.low[k]=std.num.min(s.low[k],v)
+            s.high[k]=std.num.max(s.high[k],v)
+        }
+        s.corners.push(vertices[i*8+6])
+        s.corners.push(vertices[i*8+7])
+    }
+    s
+}
+
+/// One bit for each pixel that lets the light through. Empty when none does.
+priv fn holes_of(pixels:[u8],width:u64,height:u64,solid:f32) -> Vec<u32> {
+    let out=Vec.filled((width*height+31)/32,0u32)
+    if pixels.len()!=width*height*4 { return [] }
+    let some=false
+    for i in 0u64..width*height {
+        if pixels[i*4+3].to_f32()*solid/255.0f32>=regions.EDGE { continue }
+        out[i/32]=out[i/32]|(1u32<<(i%32).to_u32())
+        some=true
+    }
+    if some { move out } else { [] }
+}
+
+/// A picture without any alpha need not be read again.
+priv fn may_have_holes(data:[u8]) -> bool {
+    if data.len()<32 { return false }
+    if data[0]==137u8 && data[1]==80u8 { return data[25]==3u8 || data[25]==4u8 || data[25]==6u8 }
+    !(data[0]==255u8 && data[1]==216u8)
+}
+
+/// The shape of a model of the scene. Its pictures still wait for cut_open.
+priv fn model_shape(m:assets.Model) -> Shape {
+    let s=mesh_shape(m.vertices.view_of(),m.indices.view_of())
+    let at=0u64
+    let counts=assets.material_counts(m)
+    for i in 0u64..counts.len() {
+        let past=at+counts[i].to_u64()
+        let own=assets.picture_at(m,i,0)
+        if own>=0 {
+            let data=assets.picture(m,own.to_u64()/4,0)
+            if may_have_holes(data) { s.cuts.push(Cut { first:at,past,solid:assets.material_factors(m,i)[3],waiting:data.to_vec() }) }
+        }
+        at=past
+    }
+    s
+}
+
+/// Read one waiting picture. False when there was none.
+priv fn cut_open(mut shapes:Vec<Shape>) -> bool needs { Pictures } {
+    for i in 0u64..shapes.len() { for k in 0u64..shapes[i].cuts.len() {
+        if shapes[i].cuts[k].waiting.is_empty() { continue }
+        if picture(shapes[i].cuts[k].waiting.view_of(),0,1024) is .Some(p) {
+            let solid=shapes[i].cuts[k].solid
+            shapes[i].cuts[k].width=p.width.to_u64()
+            shapes[i].cuts[k].height=p.height.to_u64()
+            shapes[i].cuts[k].holes=holes_of(p.pixels.view_of(),p.width.to_u64(),p.height.to_u64(),solid)
+        }
+        shapes[i].cuts[k].waiting=[]
+        return true
+    } }
+    false
+}
+
+priv fn cut_away(s:Shape,index:u64,u:f64,v:f64) -> bool {
+    for c in s.cuts {
+        if index<c.first || index>=c.past { continue }
+        if c.holes.is_empty() || !(u+v).is_finite() { return false }
+        let x=std.num.min(((u-u.floor())*c.width.to_f64()).to_u64(),c.width-1)
+        let y=std.num.min(((v-v.floor())*c.height.to_f64()).to_u64(),c.height-1)
+        let i=y*c.width+x
+        return (c.holes[i/32]>>(i%32).to_u32())&1!=0
+    }
+    false
+}
+
+priv fn dot3(a:[f64;3],b:[f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn cross3(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]] }
+
+/// A model as it stands: its foot, the directions of its axes and its size.
+@derive(Copy)
+priv struct Stand {
+    at:[f64;3]
+    axes:[[f64;3];3]
+    size:f64
+}
+
+priv fn turned_stand(x:f64,y:f64,z:f64,degrees:f64,size:f64) -> Stand {
+    let (s,c)=(degrees*std.f64.PI/180.0).sin_cos()
+    Stand { at:[x,y,z],axes:[[c,0.0,-s],[0.0,1.0,0.0],[s,0.0,c]],size }
+}
+
+/// Of a thing of the large world, over ground at this height.
+priv fn item_stand(p:regions.Item,ground:f64) -> Stand {
+    let (x,y,z,w)=(p.spin[0].to_f64(),p.spin[1].to_f64(),p.spin[2].to_f64(),p.spin[3].to_f64())
+    Stand { at:[p.x.to_f64()*0.01,ground+p.y.to_f64()*0.01,p.z.to_f64()*0.01],size:p.height.to_f64()*0.01,
+            axes:[[1.0-2.0*(y*y+z*z),2.0*(x*y+z*w),2.0*(x*z-y*w)],
+                  [2.0*(x*y-z*w),1.0-2.0*(x*x+z*z),2.0*(y*z+x*w)],
+                  [2.0*(x*z+y*w),2.0*(y*z-x*w),1.0-2.0*(x*x+y*y)]] }
+}
+
+/// How far along the ray the first solid point of a model is, if that is
+/// nearer than `most`. The unit is the length of `way`.
+priv fn shape_hit(s:Shape,stand:Stand,eye:[f64;3],way:[f64;3],most:f64) -> Option<f64> {
+    if s.indices.is_empty() || !(stand.size>0.0) { return .None }
+    let gap=[eye[0]-stand.at[0],eye[1]-stand.at[1],eye[2]-stand.at[2]]
+    let o=[0.0f64;3]
+    let d=[0.0f64;3]
+    let (near,far)=(0.0f64,most)
+    for k in 0u64..3 {
+        o[k]=dot3(gap,stand.axes[k])/stand.size
+        d[k]=dot3(way,stand.axes[k])/stand.size
+        let (lo,hi)=(s.low[k].to_f64()-1e-4-o[k],s.high[k].to_f64()+1e-4-o[k])
+        if d[k].abs()<1e-12 { if lo>0.0 || hi<0.0 { return .None }; continue }
+        let (a,b)=(lo/d[k],hi/d[k])
+        near=std.num.max(near,std.num.min(a,b))
+        far=std.num.min(far,std.num.max(a,b))
+    }
+    if near>far { return .None }
+    let best=most
+    let found=false
+    for t in 0u64..s.indices.len()/3 {
+        let q=[[0.0f64;3];3]
+        for k in 0u64..3 {
+            let i=s.indices[t*3+k].to_u64()*CORNER
+            q[k]=[s.corners[i].to_f64(),s.corners[i+1].to_f64(),s.corners[i+2].to_f64()]
+        }
+        let e=[q[1][0]-q[0][0],q[1][1]-q[0][1],q[1][2]-q[0][2]]
+        let f=[q[2][0]-q[0][0],q[2][1]-q[0][1],q[2][2]-q[0][2]]
+        let h=cross3(d,f)
+        let area=dot3(e,h)
+        if area==0.0 { continue }
+        let from=[o[0]-q[0][0],o[1]-q[0][1],o[2]-q[0][2]]
+        let b=dot3(from,h)/area
+        if b<0.0 || b>1.0 { continue }
+        let g=cross3(from,e)
+        let c=dot3(d,g)/area
+        if c<0.0 || b+c>1.0 { continue }
+        let at=dot3(f,g)/area
+        if at<=0.0 || at>=best { continue }
+        if !s.cuts.is_empty() {
+            let uv=[0.0f64;2]
+            for k in 0u64..2 {
+                let (p0,p1,p2)=(s.corners[s.indices[t*3].to_u64()*CORNER+3+k].to_f64(),s.corners[s.indices[t*3+1].to_u64()*CORNER+3+k].to_f64(),
+                                s.corners[s.indices[t*3+2].to_u64()*CORNER+3+k].to_f64())
+                uv[k]=p0+(p1-p0)*b+(p2-p0)*c
+            }
+            if cut_away(s,t*3,uv[0],uv[1]) { continue }
+        }
+        best=at
+        found=true
+    }
+    if found { .Some(best) } else { .None }
+}
+
+/// The nearest thing of the large world on this ray: how far, and which.
+priv fn region_pick(w:regions.World,s:regions.Stream,items:Vec<regions.Item>,shapes:Vec<Shape>,ground:f64,eye:[f64;3],way:[f64;3],most:f64) -> Option<(f64,regions.Item)> {
+    let out:Option<(f64,regions.Item)> = .None
+    let best=most
+    let long=dot3(way,way)
+    if !(long>0.0) { return .None }
+    for row in 0u64..w.regions.to_u64() {
+        if s.state[row]!=regions.LIVE { continue }
+        let first=(s.cell[row].to_u64()-1)*regions.CELL_ITEMS
+        for i in first..first+w.rows[row].count.to_u64() {
+            let p=items[i]
+            let slot=p.slot.to_u64()
+            if p.flags&regions.HIDDEN!=0 || slot>=shapes.len() || shapes[slot].indices.is_empty() { continue }
+            let stand=item_stand(p,ground)
+            let m=shapes[slot]
+            let wide=0.0f64
+            for k in 0u64..3 { let v=std.num.max(m.low[k].abs(),m.high[k].abs()).to_f64(); wide+=v*v }
+            // A ball around its foot first, there are up to 130,000 of them.
+            let gap=[stand.at[0]-eye[0],stand.at[1]-eye[1],stand.at[2]-eye[2]]
+            let along=dot3(gap,way)/long
+            if dot3(gap,gap)-along*along*long>wide*stand.size*stand.size { continue }
+            if shape_hit(m,stand,eye,way,best) is .Some(t) { best=t; out=Option.Some((t,p)) }
+        }
+    }
+    out
+}
+
+/// What is under the pointer: the row of a placement with 0, a thing of the
+/// large world in front of all of them, or nothing.
+@derive(Copy)
+priv struct Under {
+    index:i32 = -1
+    far:bool = false            // it belongs to the large world
+    id:i32 = 0
+    slot:i32 = -1
+}
+
+// The nearest placement on one ray, and how far away it or the ground is.
+priv fn aim_scene(j:Journey,eye:surface.Pilot,way:[f64;3]) -> (i32,f64) {
+    let at=[eye.x,eye.y,eye.z]
+    // Boxes only stand in for models that came without triangles.
+    let (index,best)=match surface.raycast_scene_accel(j.terrain,j.heights,eye,eye.x,eye.y,eye.z,way[0],way[1],way[2],3000.0) {
+        .Some(hit) => (hit.solid_index,hit.distance)
+        .None => (-1i32,3000.0f64)
+    }
+    for i in 0u64..j.editor.scene.count {
+        let p=j.editor.scene.items[i]
+        let slot=p.slot.to_u64()
+        if slot>=j.editor.shapes.len() || j.editor.shapes[slot].indices.is_empty() || out_of_reach(j,i) { continue }
+        let (size,lift)=shown_size(j.editor.scene,p)
+        let stand=turned_stand(p.x.to_f64(),placement_floor(j,p)+lift,p.z.to_f64(),p.yaw.to_f64(),size)
+        if shape_hit(j.editor.shapes[slot],stand,at,way,best) is .Some(t) { best=t; index=i.to_i32() }
+    }
+    (index,best)
+}
+
+priv fn under_pointer(j:Journey,hosts:Vec<RegionHost>,screen_x:f64,screen_y:f64) -> Under {
+    if !j.settings.open || j.view!=COAST || !screen_x.is_finite() || !screen_y.is_finite() { return Under {} }
+    let eye=j.pilot.clone()
+    for i in 0u64..j.editor.scene.count {
+        let slot=j.editor.scene.items[i].slot.to_u64()
+        if out_of_reach(j,i) || (slot<j.editor.shapes.len() && !j.editor.shapes[slot].indices.is_empty()) { surface.see_through(mut eye,i) }
+    }
+    // The point itself first, then a few pixels around it for ropes and rods.
+    let first=true
+    for (dx,dy) in [(0.0f64,0.0f64),(0.007,0.0),(-0.007,0.0),(0.0,0.007),(0.0,-0.007)] {
+        let (x,y,z)=pointer_direction(j.pilot,screen_x+dx,screen_y+dy)
+        let long=(x*x+y*y+z*z).sqrt()
+        if !(long>0.0) { return Under {} }
+        let way=[x/long,y/long,z/long]
+        let (index,far)=aim_scene(j,eye,way)
+        if !hosts.is_empty() {
+            if region_pick(hosts[0].world,hosts[0].stream,hosts[0].items,hosts[0].shapes,hosts[0].ground,[eye.x,eye.y,eye.z],way,far) is .Some(hit) {
+                if first { return Under { far:true,id:hit.1.id,slot:hit.1.slot.to_i32() } }
+                continue
+            }
+        }
+        first=false
+        if index>=0 { return Under { index } }
+    }
+    Under {}
+}
+
+/// models/fir_far2_86ff73713591d64c.glb is Fir far2.
+priv fn model_name(path:str) -> str {
+    let leaf=std.path.file_name(path) ?? return "This"
+    let name=leaf.strip_suffix(".glb") ?? leaf.clone()
+    name=plain_stem(name)
+    if name.is_empty() { return "This" }
+    let head=name[0..1].clone().upper()
+    let rest=name[1..name.len()].clone().replace("_"," ")
+    "$head$rest"
+}
+
+/// For the person who has to choose something of the level and clicked behind it.
+priv fn far_words(p:Project,a:Under) -> str {
+    let models=project_models(p)
+    let name=if a.slot>=0 && a.slot.to_u64()<models.len() { model_name(models[a.slot.to_u64()]) } else { "This" }
+    "$name #${a.id} belongs to the large world. Choose something of the level itself here."
+}
+
+// ---- The Outliner and Search know what stands around the level -------------
+
+priv const FAR_KEY:i32 = 3570
+priv const FAR_NAMES:u64 = 64
+
+priv struct FarList {
+    count:i32 = 0
+    settled:u32 = 0
+    slots:Vec<i32> = []     // one for each name that Search has
+}
+
+priv fn world_count(w:regions.World) -> i32 {
+    let n=0i32
+    for row in 0u64..w.regions.to_u64() { n+=w.rows[row].count.to_i32() }
+    n
+}
+
+/// The models of the squares around the camera, once each.
+priv fn far_models(w:regions.World,s:regions.Stream,items:Vec<regions.Item>) -> Vec<i32> {
+    let seen=[false;512]
+    for row in 0u64..w.regions.to_u64() {
+        if s.state[row]!=regions.LIVE { continue }
+        let first=(s.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        for i in first..first+w.rows[row].count.to_u64() {
+            let slot=items[i].slot.to_u64()
+            if slot<512 && !play.has(items[i].flags.to_i32(),regions.HIDDEN.to_i32()) { seen[slot]=true }
+        }
+    }
+    let out:Vec<i32> = []
+    for k in 0u64..512 { if seen[k] && out.len()<FAR_NAMES { out.push(k.to_i32()) } }
+    out
+}
+
+priv fn far_tell(mut f:FarList,p:Project,hosts:Vec<RegionHost>) needs { Desktop } {
+    if hosts.is_empty() {
+        if f.count>0 { f=FarList {}; let _=Desktop.far(0,[]) }
+        return
+    }
+    let count=world_count(hosts[0].world)
+    if count==f.count && hosts[0].settled==f.settled { return }
+    f.count=count
+    f.settled=hosts[0].settled
+    let models=project_models(p)
+    let text=""
+    f.slots=[]
+    for slot in far_models(hosts[0].world,hosts[0].stream,hosts[0].items) {
+        if slot.to_u64()>=models.len() { continue }
+        let name=plain_line(model_name(models[slot.to_u64()]),36)
+        if name.is_empty() { continue }
+        f.slots.push(slot)
+        text.push("$name\n")
+    }
+    let _=Desktop.far(count,std.bytes.of_str(text))
+}
+
+/// Select the nearest thing of this model and look at it.
+priv fn far_find(f:FarList,p:Project,mut j:Journey,hosts:Vec<RegionHost>,key:i32) -> str {
+    let at=(key-FAR_KEY).to_u64()
+    if hosts.is_empty() || at>=f.slots.len() { return "" }
+    let h=hosts[0]
+    let near=1.0e18f64
+    let found:Option<regions.Item> = .None
+    for row in 0u64..h.world.regions.to_u64() {
+        if h.stream.state[row]!=regions.LIVE { continue }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        for i in first..first+h.world.rows[row].count.to_u64() {
+            let q=h.items[i]
+            if q.slot.to_i32()!=f.slots[at] || play.has(q.flags.to_i32(),regions.HIDDEN.to_i32()) { continue }
+            let dx=q.x.to_f64()/100.0-j.pilot.x
+            let dz=q.z.to_f64()/100.0-j.pilot.z
+            if dx*dx+dz*dz<near { near=dx*dx+dz*dz; found=.Some(q) }
+        }
+    }
+    let q=found ?? return "Nothing with this model is loaded here. Move the camera closer to it."
+    far_select(mut j,q.id)
+    far_focus(mut j,h,far_picks(j,h))
+    ""
+}

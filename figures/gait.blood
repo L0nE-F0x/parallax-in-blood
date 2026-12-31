@@ -1,0 +1,177 @@
+namespace figures
+
+// When and where each foot of a walk stands. A clip that was made by hand or
+// captured says so only roughly: its feet hover, or a foot that swings dips lower
+// than the one that carries. What is sure is that a foot which carries goes back
+// under the body, and so quickly that the ground keeps up. A stance is one such
+// stretch. A loop may hold several steps of each foot.
+@derive(Copy)
+priv struct Stance {
+    mid:f64 = 0.0       // its middle, as a part of the loop
+    half:f64 = 0.0      // half of how long it lasts, as a part of the loop
+    x:f64 = 0.0         // where the sole is then, by its tip, in model heights
+    z:f64 = 0.0
+    low:f64 = 0.0       // its height over the ground of the model
+    room:f64 = 0.0      // how far the foot may go ahead and back of that, in model heights
+}
+
+/// The tip of the sole if the foot were flat. All places of feet are kept as
+/// that, because a point that moves from heel to toe would shift the foot.
+priv fn tip_of(at:[f64;3],weight:f64,sole:f64,sin:f64,cos:f64) -> [f64;3] { [at[0]+sin*(1.0-weight)*sole,at[1],at[2]+cos*(1.0-weight)*sole] }
+
+priv fn stances_of(m:Model,take:u64,leg:u64) -> Vec<Stance> {
+    let k=m.takes[take]
+    let l=m.body.legs[leg]
+    let n=k.steps
+    let z:Vec<f64> = []
+    let x:Vec<f64> = []
+    let low:Vec<f64> = []
+    let hip:Vec<f64> = []
+    let mid:Vec<f64> = []
+    let gap:Vec<f64> = []
+    let (z0,z1,y0,y1)=(1e9f64,-1e9f64,1e9f64,-1e9f64)
+    for f in 0u64..n {
+        let b=limb_in(m,l,m.frames.view_of(),(k.first+f)*m.joints*12)
+        let w=weight_of(b,l)
+        let p=sole_at(b,w)
+        let way=sole_way(b)
+        let (sin,cos)=turned(way)
+        let t=tip_of(p,w,l.sole,sin,cos)
+        mid.push(0.5*(b.heel[2]+b.tip[2])); gap.push(b.ankle[2]-b.hip[2]); x.push(t[0]); z.push(t[2]); low.push(low_of(b)); hip.push(b.hip[1]-(b.ankle[1]-low_of(b)))
+        z0=lower(z0,t[2]); z1=higher(z1,t[2]); y0=lower(y0,low[f]); y1=higher(y1,low[f])
+    }
+    let out:Vec<Stance> = []
+    if z1-z0<0.02 || n<4 { return out }
+    let by=std.num.max(1u64,n/40)
+    let fast=0.0f64
+    let go:Vec<f64> = []
+    for f in 0u64..n {
+        let d=(mid[(f+by)%n]-mid[(f+n-by)%n])/(2*by).to_f64()
+        go.push(d)
+        fast=higher(fast,-d)
+    }
+    let back:Vec<bool> = [d< -0.25*fast for d in go]
+    // A captured foot may stop for a moment on its way.
+    for f in 0u64..n {
+        if back[f] || !back[(f+n-1)%n] { continue }
+        let stop=1u64
+        while stop*14<=n && !back[(f+stop)%n] { stop+=1 }
+        if stop*14<=n { for a in 0u64..stop { back[(f+a)%n]=true } }
+    }
+    // From a sample that swings on, run by run.
+    let from=0u64
+    while from<n && back[from] { from+=1 }
+    if from==n { return out }
+    let loose=higher(0.03,(if take==MOVE { 0.35 } else { 0.2 })*(y1-y0))
+    let i=0u64
+    while i<n {
+        if !back[(from+i)%n] { i+=1; continue }
+        let len=0u64
+        while i+len<n && back[(from+i+len)%n] { len+=1 }
+        // Its usual height: the toes of a captured walk dip through the ground at the end.
+        let least=1e9f64
+        for a in 0u64..len {
+            let under_=0u64
+            for b in 0u64..len { if low[(from+i+b)%n]<low[(from+i+a)%n] { under_+=1 } }
+            if under_*5>=len*2 { least=lower(least,low[(from+i+a)%n]) }
+        }
+        // Of a run that rises at its end only the low part carries.
+        let (best,most,now)=(0u64,0u64,0u64)
+        for a in 0u64..len {
+            if low[(from+i+a)%n]<least+loose { now+=1; if now>most { most=now; best=a+1-now } } else { now=0 }
+        }
+        let a=(from+i+best)%n
+        let b=(from+i+best+most-1)%n
+        let went=z[a]-z[b]
+        if most>1 && most*16>=n && went>0.2*(z1-z0) {
+            let s=Stance { half:0.5*(most-1).to_f64()/n.to_f64(),z:0.5*(z[a]+z[b]) }
+            s.mid=part_of((from+i+best).to_f64()/n.to_f64()+s.half)
+            for q in 0u64..most { let g=(from+i+best+q)%n; s.x+=x[g]/most.to_f64(); s.low+=low[g]/most.to_f64() }
+            // The leg may stretch a little further at both ends than it does in the clip.
+            let far=0.985*l.long
+            let (u0,u1)=(hip[a]-s.low-0.06*l.long,hip[b]-s.low-0.06*l.long)
+            let more=lower(higher(0.0,far*far-u0*u0).sqrt()-gap[a],higher(0.0,far*far-u1*u1).sqrt()+gap[b])
+            s.room=0.5*went+higher(-0.1*went,more)
+            out.push(s)
+        }
+        i+=len
+    }
+    out
+}
+
+/// Fill in the stances of every walk, what one loop of it covers, and which
+/// samples carry. Feet that glide in a clip keep gliding.
+priv fn read_gaits(mut m:Model) {
+    m.stances=[[] for _ in 0u64..TAKES*4]
+    let legs=m.body.legs.len()
+    for t in 0u64..TAKES {
+        let k=m.takes[t]
+        if k.mode!=STRIDE || t==DIE { continue }
+        let went=0.0f64
+        let time=0.0f64
+        let many=0u64
+        let (sum,count)=(0.0f64,0u64)
+        for i in 0u64..legs {
+            let list=stances_of(m,t,i)
+            let l=m.body.legs[i]
+            for s in list {
+                let a=limb_in(m,l,m.frames.view_of(),(k.first+(part_of(s.mid-s.half)*k.steps.to_f64()+0.5).to_u64())*m.joints*12)
+                let b=limb_in(m,l,m.frames.view_of(),(k.first+(part_of(s.mid+s.half)*k.steps.to_f64()+0.5).to_u64())*m.joints*12)
+                let (wa,wb)=(weight_of(a,l),weight_of(b,l))
+                went+=sole_at(a,wa)[2]+(1.0-wa)*l.sole-sole_at(b,wb)[2]-(1.0-wb)*l.sole
+                time+=2.0*s.half
+                sum+=s.low; count+=1
+            }
+            many=std.num.max(many,list.len())
+            for f in 0u64..=k.steps {
+                let u=f.to_f64()/k.steps.to_f64()
+                for s in list { if (part_of(s.mid-u+0.5)-0.5).abs()<=s.half+1e-9 { m.touch[k.first+f]=m.touch[k.first+f]|(1u8<<i.to_u8()) } }
+            }
+            m.stances[t*4+i]=list
+        }
+        if count>0 { m.takes[t].under=bound(sum/count.to_f64(),-0.08,0.08) }
+        m.takes[t].steps_in=std.num.max(1u64,many).to_f64()
+        if m.stances[t*4].len()>0 { m.takes[t].beat=part_of(m.stances[t*4][0].mid-m.stances[t*4][0].half) }
+        // The ground a loop covers follows from its feet. A number that nearly says the same stays.
+        if time>0.0 {
+            let own=went/time
+            if own>0.0 && (own/k.stride-1.0).abs()>0.08 { m.takes[t].stride=bound(own,0.4*k.stride,2.2*k.stride) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Beat {
+    some:bool = false
+    on:bool = false         // the foot carries now
+    left:f64 = 0.0          // ticks until it does
+    rest:f64 = 0.0          // ticks that this stance goes on, if it carries
+    s:Stance = Stance {}
+    half:f64 = 0.0          // of the stance at this speed
+    at:f64 = 0.0            // the place in the loop
+    pace:f64 = 0.0          // loops a tick, below 0 for a walk backwards
+    travel:f64 = 0.0        // model heights a loop
+}
+
+/// Quick runners get further in a loop than their legs reach. Their feet touch
+/// the ground for a shorter part of it, and between two steps they fly.
+/// With `next` the foot is up and leaves out the stance that it is in.
+priv fn beat_now(m:Model,f:Fig,i:u64,pace:f64,next:bool) -> Beat {
+    let t=m.takes[f.shown]
+    let b=Beat { at:cycle_of(m,f.shown,f.id,f.age,f.cycle),pace:if f.back { -pace } else { pace },travel:higher(1e-6,t.stride*f.step_long) }
+    let near=9.0
+    for s in m.stances[f.shown*4+i] {
+        let half=lower(s.half,s.room/b.travel)
+        let d=part_of(s.mid-b.at+0.5)-0.5
+        let wait=if d.abs()<=half && !next { 0.0 } else if f.back { part_of(b.at-s.mid-half) } else { part_of(s.mid-half-b.at) }
+        if wait<near { near=wait; b.some=true; b.on=wait==0.0; b.s=s; b.half=half; b.rest=if b.on { (half+(if f.back { -d } else { d }))/higher(1e-7,pace) } else { 0.0 } }
+    }
+    b.left=if near<=0.0 { 0.0 } else if pace>1e-7 { near/pace } else { 1e6 }
+    b
+}
+
+/// How far ahead of the middle of its stance the foot has to be `ticks` from now, in model heights.
+priv fn ahead_of(b:Beat,ticks:f64) -> f64 {
+    let d=part_of(b.s.mid-b.at-b.pace*ticks+0.5)-0.5
+    bound(d,-b.half,b.half)*b.travel
+}

@@ -27,12 +27,12 @@ priv fn replay_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { s
     let text=std.sys.Fs.read_regular_bounded(args[2],PLAN_LIMIT) ?? return problem("Cannot read the plan (limit 8 MiB).")
     let plan=match read_plan(text) { .Fine { plan } => plan, .Wrong { why } => { return problem(why) } }
     let run=Run { s,every }
-    if !ready(mut run) { return problem(refusal(run)) }
+    let land=land_for(payload,worlds,1) ?? return .None
+    if !ready(mut run,mut land) { return problem(refusal(run)) }
     if option(args,3,"--resume") is .Some(path) {
         let file=std.sys.Fs.read_regular_bounded(path,PLAN_LIMIT) ?? return problem("Cannot read the save.")
         if !load_run(mut run,file,payload) { return problem(if gamerun.OWN_CODE { gamerun.save_error(file,payload) } else { play.save_error(file,payload) }) }
     }
-    let land=land_for(payload,worlds,1) ?? return .None
     // The state before the first tick is what a title screen shows.
     if every>0 && run.s.tick==0 { mark(mut run) }
     let skip=run.s.tick

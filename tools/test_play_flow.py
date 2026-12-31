@@ -6,8 +6,10 @@ import math
 import os
 import re
 from pathlib import Path
+import resource
 import runpy
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+import intake_samples  # noqa: E402
 import test_adopt_glb  # noqa: E402
 
 flow = runpy.run_path(str(ROOT / "tools/test_studio_flow.py"))
@@ -45,6 +48,13 @@ CHECKPOINT = (SCENE.replace("\n3 2 0 1\n", "\n3 3 0 1\n").replace("\n6 0 1 0 0 3
 SPIKES = (SCENE.replace("0 3 2 4", "0 3 2 5").replace("\n3 2 0 1\n", "\n4 4 0 1\n")
           .replace("\n6 0 1 0 0 3 Block -", "\n5 4 1 0 0 3 Block -\n-5 4 1 0 0 4 Spikes -")
           .replace("\n0 Garden", "\n3 10 0 0 0 0 0 0 0 0 0 0 100 0 -1\n4 4 0 0 0 0 0 0 0 9 0 0 100 0 -1\n0 Cave"))
+
+# The start lies in a stall. Eight coins buy a potion for three and one map for
+# five. The bag has one free choice worth five points.
+_stall = SCENE.replace("\n6 0 1 0 0 3 Block -", "\n0 4 1 0 0 3 Stall -").splitlines()
+_stall[2] = "3 3 4 6"
+SHOP = "\n".join([*_stall[:-1], "3 15 0 0 30 0 0 0 0 0 0 0 100 0 -1", "1 0 0 35 0 8 0", "24 3 3 36 0 1 6", "28 3 5 37 0 1 7", "33 0 0 6 0 5 8",
+                  "0 Garden", "6 Potion:~heals~one~heart", "7 Old~map", "8 Beg:~five~points,~once", "37 Coins", "41 Fox~stall", ""])
 
 # The rules used to refuse a scene without placements. This runs by itself as
 # soon as they accept one.
@@ -149,7 +159,7 @@ class PlayFlow(unittest.TestCase):
         self.play("--play-project", "wait 3\nexpect menu 1\nexpect saved 0\nkey Return\nwait 2\nexpect menu 0\n"
                   "down W\nuntil got 1\nup W\nuntil menu 3\nkey R\nwait 2\nexpect menu 0\nexpect score 0\n"
                   "key Escape\nwait 2\nexpect menu 2\nkey Escape\nwait 2\nexpect menu 0\n"
-                  "key M\nwait 2\nexpect muted 1\nkey Escape\nwait 2\nkey Up\nwait 1\nkey Return\nwait 2\n")
+                  "key M\nwait 2\nexpect muted 1\nkey Escape\nwait 2\nkey Down\nwait 1\nkey Down\nwait 1\nkey Return\nwait 2\n")
         self.assertEqual(len(self.saves()), 1, "leaving a running game keeps it")
 
     def test_a_gamepad_plays_the_whole_game(self):
@@ -159,6 +169,95 @@ class PlayFlow(unittest.TestCase):
                   "wait 2\nexpect menu 2\nbutton b 1\nwait 2\nbutton b 0\nwait 2\nexpect menu 0\n"
                   "pad off\nwait 3\nexpect menu 2\npad on\nwait 3\nbutton b 1\nwait 2\nbutton b 0\nwait 2\nexpect menu 0\n"
                   "stick 0 -100\nuntil menu 3\nstick 0 0\nexpect got 1\nkey Escape\nwait 3\n")
+
+    def test_a_shop_and_the_bag_with_keys_a_gamepad_and_the_mouse(self):
+        (self.project / "scene.pxs").write_text(SHOP)
+        begin = "wait 3\nkey Return\nwait 30\nexpect menu 0\nexpect near 1\nexpect stock 800\nshot shop-prompt\n"
+        # E opens without acting. The same press buys nothing, the next ones do.
+        self.play("--play-project", begin + "down E\nwait 40\nexpect menu 6\nexpect wares 2\nexpect choice 0\nexpect stock 800\nup E\nwait 2\n"
+                  "shot shop-open\nkey E\nwait 3\nexpect stock 510\nkey Down\nwait 2\nkey Return\nwait 3\nexpect stock 11\nshot shop-sold\n"
+                  "key Return\nwait 3\nkey Up\nwait 2\nkey Return\nwait 3\nexpect stock 11\n"
+                  # R restarts nowhere by accident. Escape leaves, and the held game goes on.
+                  "key R\nwait 2\nexpect menu 6\nkey Escape\nwait 2\nexpect menu 0\nexpect pressed 0\n"
+                  "key B\nwait 20\nexpect menu 6\nexpect wares 1\nshot shop-bag\nkey Return\nwait 3\nexpect score 5\nkey B\nwait 2\nexpect menu 0\n"
+                  "down W\nuntil got 1\nup W\nuntil menu 3\nkey Escape\nwait 3\n")
+        shutil.rmtree(self.scratch / "data", ignore_errors=True)
+        press = "button {0} 1\nwait 2\nbutton {0} 0\nwait 20\n".format
+        self.play("--play-project", "wait 3\npad on\nwait 3\n" + begin + press("x") + "expect menu 6\n" + press("a") + "expect stock 510\n"
+                  + press("dpdown") + "expect choice 1\n" + press("a") + "expect stock 11\nshot shop-pad\n" + press("b") + "expect menu 0\n"
+                  + press("y") + "expect menu 6\nexpect wares 1\n" + press("a") + "expect score 5\n" + press("y") + "expect menu 0\nkey Escape\nwait 2\nquit\nwait 3\n")
+        shutil.rmtree(self.scratch / "data", ignore_errors=True)
+        # The gap between two rows buys nothing. Hit the centres of each
+        # row and of Close on the two-row, 348-unit page at 1600 x 900.
+        self.play("--play-project", begin + "key E\nwait 30\nhold 800 455\nwait 2\nlift 800 455\nwait 2\nexpect stock 800\n"
+                  "motion 800 503\nwait 2\nexpect choice 1\nhold 800 503\nwait 2\nlift 800 503\nwait 2\n"
+                  "expect stock 301\nhold 800 411\nwait 2\nlift 800 411\nwait 2\nexpect stock 11\n"
+                  "hold 728 612\nwait 2\nlift 728 612\nwait 2\nexpect menu 0\nquit\nwait 3\n")
+
+    # Lines of px_play_words: 70 words, then labels, captions and three for each row of the controls.
+    MOVES, ROW = 70, 83
+
+    def test_keys_are_chosen_kept_and_used_with_a_keyboard_a_gamepad_and_the_mouse(self):
+        (self.project / "scene.pxs").write_text(SHOP)
+        moves, row = self.MOVES, self.ROW
+        # The last button of the title. Four ways, dash, action, bag, then captions, standard keys and Done.
+        title = "wait 3\nexpect menu 1\nkey Up\nwait 2\nkey Return\nwait 3\nexpect menu 7\nexpect choice 0\n"
+        self.play("--play-project", title + "expect keys 10\nexpect asks -1\nshot controls\n"
+                  f"line {row} Forward\nline {row+1} W\nline {row+12} Dash\nline {row+13} Space\nline {row+15} Use\nline {row+16} E\nline {row+17} X\nline {row+18} Bag\n"
+                  # Forward on T. P, the arrows' menu keys and Escape are no answer.
+                  "key Return\nwait 2\nexpect asks 0\nshot controls-asks\nkey P\nwait 2\nexpect asks 0\nkey Escape\nwait 2\nexpect asks -1\nexpect menu 7\n"
+                  f"key Return\nwait 2\nkey T\nwait 2\nexpect asks -1\nline {row+1} T\nline {moves} TASD\n"
+                  # The bag on E: the action key gets B.
+                  + "key Down\nwait 2\n" * 6 + f"expect choice 6\nkey Return\nwait 2\nkey E\nwait 2\nline {row+19} E\nline {row+16} B\n"
+                  "key Down\nwait 2\nkey Return\nwait 2\n" + f"line {row+22} On\nkey Up\nkey Down\nkey Down\nkey Down\nwait 2\nexpect choice 9\nkey Return\nwait 3\n"
+                  "expect menu 1\nexpect choice 2\nkey Down\nwait 2\nkey Return\nwait 30\nexpect menu 0\nexpect near 1\nshot controls-prompt\n"
+                  # B opens the shop now and E the bag, W is no way and T is one.
+                  "key B\nwait 30\nexpect menu 6\nexpect wares 2\nkey Escape\nwait 3\nexpect menu 0\nkey E\nwait 30\nexpect menu 6\nexpect wares 1\nkey E\nwait 3\nexpect menu 0\n"
+                  "down W\nwait 150\nexpect got 0\nup W\ndown T\nuntil got 1\nup T\nuntil menu 3\nkey Escape\nwait 3\n")
+        kept = next((self.scratch / "data").rglob("controls.txt"))
+        self.assertEqual(kept.read_text(), "1 23 4 22 7 44 225 5 8 0 1 2 3 1\n")
+        # The next start has them. The mouse sets the standard keys back, and captions stay.
+        self.play("--play-project", title + f"line {row+1} T\n" + "key Down\nwait 2\n" * 8 + f"key Return\nwait 3\nline {row+1} W\nline {row+19} B\nkey Escape\nwait 3\nexpect menu 1\nquit\nwait 3\n")
+        self.assertEqual(kept.read_text(), "1 26 4 22 7 44 225 8 5 0 1 2 3 1\n")
+        # A pad: attack and bag change places from the pause menu, and both work.
+        press = "button {0} 1\nwait 2\nbutton {0} 0\nwait 20\n".format
+        self.play("--play-project", "wait 3\npad on\nwait 3\n" + press("a") + "expect menu 0\n" + press("start") + "expect menu 2\n"
+                  + press("dpup") + press("a") + "expect menu 7\n" + press("dpdown") * 5 + press("a") + "expect asks 5\n" + press("y")
+                  + f"expect asks -1\nline {row+17} Y\nline {row+20} X\nshot controls-pad\n" + press("b") + "expect menu 2\n" + press("b") + "expect menu 0\n"
+                  + press("x") + "expect menu 6\nexpect wares 1\n" + press("x") + "expect menu 0\n" + press("y") + "expect menu 6\nexpect wares 2\n"
+                  + press("a") + "expect stock 510\nkey Escape\nwait 3\nquit\nwait 3\n")
+        self.assertEqual(kept.read_text(), "1 26 4 22 7 44 225 8 5 0 1 3 2 1\n")
+        # A damaged file counts as none.
+        kept.write_text("1 26 26\n")
+        self.play("--play-project", title + f"line {row+1} W\nline {row+17} X\nquit\nwait 3\n")
+
+    def test_captions_and_translated_menus_from_the_title_to_the_end(self):
+        names = re.findall('"([a-z_]+)"', re.search(r"MENU_NAMES:\[str;\d+\] = \[(.*?)\]", (ROOT / "play/menu_words.blood").read_text(), re.S)[1])
+        said = dict(start=("Los", "Mulai"), paused=("Pausiert", "Jeda"), resume=("Weiter", "Lanjut"), play_again=("Nochmal", "Main lagi"), score=("Punkte", "Skor"),
+                    controls=("Tasten", "Kendali"), move=("Laufen", "Gerak"), done=("Fertig", "Selesai"), heard_hit=("Treffer", "Kena"))
+        words = {100+2*names.index(name)+i: word for name, pair in said.items() for i, word in enumerate(pair)}
+        lines = SCENE.splitlines()
+        lines[2] = f"3 2 2 {3+len(words)}"
+        scene = [*lines[:-1], "1 0 0 6 0 5 0", "9 0 10 8 0 1 0", "0 Garden", "49 Deutsch", "99 Indonesia", *(f"{i} {w.replace(' ', '~')}" for i, w in sorted(words.items())), ""]
+        (self.project / "scene.pxs").write_text("\n".join(scene))
+        row = self.ROW
+        self.play("--play-project", "wait 3\nline 0 Los\nline 5 Pausiert\nline 9 Main menu\nshot words-title\nkey Up\nwait 2\nkey Up\nwait 2\nexpect choice 2\nkey Return\nwait 3\n"
+                  "line 0 Mulai\nline 5 Jeda\nshot words-other\nkey Down\nwait 2\nkey Return\nwait 3\nexpect menu 7\n"
+                  f"line {row+15} Captions\nkey Up\nkey Up\nkey Up\nwait 2\nkey Return\nwait 2\nline {row+16} On\nshot words-controls\nkey Escape\nwait 3\n"
+                  "key Down\nwait 2\nkey Return\nwait 20\nexpect menu 0\nexpect captions 0\nuntil captions 1\n" + f"line {row-3} =Kena\nshot words-heard\nkey Escape\nwait 30\nexpect captions 0\nexpect menu 2\nshot words-pause\nkey Return\nwait 3\n"
+                  "down W\nuntil got 1\nup W\nuntil menu 3\nwait 40\nshot words-won\nkey Escape\nwait 3\n")
+
+    def test_choosing_a_route_leaves_the_menu_at_each_frame_limit(self):
+        import test_web_shop
+        self.project = test_web_shop.make_project(self, test_web_shop.ROUTES)
+        self.env = dict(self.env, PARALLAX_PROJECTS=str(self.project.parent))
+        for fps, direction, score in (("30", "", 10), ("60", "key Down\nwait 3\n", 20), ("0", "", 10)):
+            with self.subTest(fps=fps):
+                self.play("--play-project", "wait 4\nkey Return\nuntil near 1\nexpect stock 800\nkey E\nuntil choice_ready 1\n"
+                          "expect menu 6\nexpect wares 2\nexpect choice 0\nkey Up\nwait 4\nkey Return\nwait 4\nexpect choice 0\n"
+                          + direction + f"shot decision-{fps}\nkey Return\nuntil menu 0\nexpect stock 800\n"
+                          f"expect near 0\nexpect score {score}\nquit\nwait 3\n", rate=fps)
+                shutil.rmtree(self.scratch / "data", ignore_errors=True)
 
     def test_a_key_that_closes_a_menu_plays_no_move(self):
         # Hold the key over the start: nothing. Let go and press again: it works.
@@ -219,6 +318,37 @@ class PlayFlow(unittest.TestCase):
         # A win has nothing to continue.
         save.write_bytes(good)
         self.play("--play-project", "wait 3\nkey Return\nwait 1\ndown W\nuntil menu 3\nup W\nquit\nwait 3\n")
+        self.assertEqual(self.saves(), [])
+
+    @unittest.skipUnless((ROOT / "bin/parallax").is_file(), "make all for the export")
+    def test_a_game_that_was_handed_out_and_moved_goes_on_and_survives_a_damaged_save(self):
+        import player
+        made = player.export(self.project, self.scratch / "made").parents[1]
+        away = self.scratch / "Somebody else/My games/Garden"
+        away.parent.mkdir(parents=True)
+        made.rename(away)
+        shutil.rmtree(self.project)
+        program = next(p for p in (away / "bin").iterdir() if p.name.startswith("garden"))
+        self.assertEqual(program.read_bytes(), (ROOT / "bin/parallax").read_bytes())
+        shutil.copy2(self.binary, program)  # The same program with a script for its keys.
+        env = {k: v for k, v in self.env.items() if k not in ("PATH", "BLOOD", "PARALLAX_PROJECTS", "PARALLAX_HOME", "PYTHONPATH")}
+
+        def play(script):
+            path = self.scratch / "script.txt"
+            path.write_text(script)
+            run = subprocess.run([program, "--fps", "60"], cwd=self.scratch, timeout=120, capture_output=True, text=True,
+                                 env=dict(env, PATH="/nowhere", PX_PLAY_SCRIPT=str(path), PX_PLAY_PROJECT=str(away / "project"), PX_PLAY_SIZE="1600x900"))
+            self.assertEqual(run.returncode, 0, run.stderr[-3000:])
+        play("wait 3\nexpect menu 1\nexpect saved 0\nkey Return\nwait 90\nquit\nwait 3\n")
+        save, = self.saves()
+        good = save.read_bytes()
+        play("wait 3\nexpect saved 1\nkey Return\nwait 2\nexpect menu 0\nexpect elapsed 10 99\nquit\nwait 3\n")
+        damaged = good[:200] + b"x" + good[201:]
+        save.write_bytes(damaged)
+        play("wait 3\nexpect menu 1\nexpect saved 0\nkey Return\nwait 30\nquit\nwait 3\n")
+        self.assertEqual(Path(f"{save}.old-1").read_bytes(), damaged)
+        save.write_bytes(good)
+        play("wait 3\nexpect saved 1\nkey Return\nwait 1\ndown W\nuntil menu 3\nup W\nquit\nwait 3\n")
         self.assertEqual(self.saves(), [])
 
     def test_starting_over_keeps_the_last_run(self):
@@ -421,6 +551,189 @@ class PlayFlow(unittest.TestCase):
         self.assertEqual((self.project / "scene.pxs").read_bytes(), scene)
         self.assertIn("levels/level-3.pxs", self.files(), "the file of a level taken out stays")
 
+    @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "Build the project tools")
+    def test_restore_linked_groups_with_thirty_doors_and_a_local_key(self):
+        from test_project_mcp import Stdio
+        import project_mcp as pm
+        client = Stdio(self, self.scratch)
+        def call(name, /, **args):
+            result = client.call(name, project="garden", revision=pm.Project(self.project).revision, **args)
+            self.assertFalse(result.get("isError"), str(result)[:500])
+            return result["structuredContent"]
+        def edit(level, *ops):
+            return call("patch", level=level, operations=list(ops), include_image=False)
+        edit(1, dict(op="game", bound_x=720))
+        for title in ("Lower", "Meadow"):
+            call("level", action="copy", level=1, name=title)
+        call("sound", action="make", sounds=[dict(id=5, name="Bell", preset="coin")])
+        edit(1, dict(op="edit", id=3, x=-6, z=2, name="Sluice", group="Lock"),
+             dict(op="component", id=3, role="door"), dict(op="lamp", id=3, strength=120),
+             dict(op="add", name="Pad", group="Lock/Trigger", x=-6, z=6, yaw=0, height=1, slot=1),
+             dict(op="component", id=-1, role="switch", link=3),
+             dict(op="rule", index=0, event="pressed", subject=-1, action="play", object=3, value=5))
+        rows = [dict(level=level, x=7+i*6, z=2) for level in range(1, 4) for i in range(10)]
+        made = call("prefab", action="create", name="Lock", level=1, ids=[3, 4], rules=[1], copies=rows)
+        local = made["copies"][16]
+        door, pad = local["ids"]
+        edit(2, dict(op="edit", id=door, height=6), dict(op="component", id=pad, role="key"),
+             dict(op="rule", index=6, rule_id=local["rules"][0], event="collected"))
+        prior = pm.Project(self.project)
+        update = call("prefab", action="update", name="Lock",
+                      operations=[dict(op="edit", id=3, height=3), dict(op="lamp", id=3, strength=185)])
+        self.assertEqual(len(update["copies"]), 30)
+        self.assertEqual([m["key"] for m in update["copies"] if m["overrides"]], [17])
+        after = pm.Project(self.project)
+        self.assertEqual(after.at(2).scene.game.components[pad]["role"], "key")
+        menu = "wait 6\nclick 3310\nwait 2\nclick 3332\nwait 4\nexpect listed 3\n"
+        restore = "press Restore previous list\nwait 3\nexpect asked 1\n"
+        confirm = "click 3341\nwait 5\nexpect listed 3\nexpect faults 0\n"
+        self.play("--project", menu + "shot linked-levels\n" + restore + "shot linked-undo\nkey Return\nwait 3\nquit\nwait 3\n")
+        self.assertEqual(pm.Project(self.project).meta, after.meta)
+        self.play("--project", menu + restore + confirm + "shot linked-return\nquit\nwait 3\n")
+        old = pm.Project(self.project)
+        self.assertEqual((old.meta, old.raws), (prior.meta, prior.raws))
+        self.assertEqual(old.at(2).scene.game.components[pad]["role"], "key")
+        self.play("--project", menu + restore + confirm + "shot linked-redo\nquit\nwait 3\n")
+        new = pm.Project(self.project)
+        self.assertEqual((new.meta, new.raws), (after.meta, after.raws))
+        latest = sorted((self.project / ".mcp-history").glob("*-1e7e1570.json"))[-1]
+        call("revert", snapshot=latest.name)
+        self.assertEqual(pm.Project(self.project).raws, prior.raws)
+        # A normal source edit can be handed to the human in Studio.
+        # The dry run and confirmation share the public author transaction.
+        self.checker()
+        edit(1, dict(op="edit", id=3, height=4))
+        ready = pm.Project(self.project)
+        ask = "press Update Lock\nwait 5\nexpect asked 1\n"
+        self.play("--project", menu + ask + "shot linked-preview\nkey Return\nwait 3\nquit\nwait 3\n")
+        self.assertEqual(pm.Project(self.project).revision, ready.revision)
+        self.play("--project", menu + ask + confirm + "shot linked-updated\nquit\nwait 3\n")
+        synced = pm.Project(self.project)
+        self.assertNotEqual(synced.revision, ready.revision)
+        for row in made["copies"]:
+            level = synced.at(row["level"]).scene
+            height = next(p["height"] for p in level.instances if p["id"] == row["ids"][0])
+            self.assertEqual(height, 6 if row["key"] == 17 else 4)
+        self.play("--project", menu + restore + confirm + "quit\nwait 3\n")
+        self.assertEqual(pm.Project(self.project).raws, ready.raws)
+
+    def test_level_list_recovery_across_studio_restarts_and_an_agent_save(self):
+        from test_project_mcp import Stdio
+        client = Stdio(self, self.scratch)
+        def call(name, /, **args):
+            result = client.call(name, project="garden", **args)
+            self.assertFalse(result.get("isError"), str(result)[:450])
+            return result["structuredContent"]
+        def restore(end):
+            self.play("--project", menu + "press Restore previous list\nwait 3\nexpect asked 1\n" + end + "\nquit\nwait 3\n")
+        menu = "wait 6\nclick 3310\nwait 2\nclick 3332\nwait 3\n"
+        copied = call("level", action="copy", level=1, name="Cove", revision=call("inspect")["revision"])
+        call("patch", revision=copied["revision"], level=1, include_image=False, operations=[dict(op="edit", id=1, name="Ada")])
+        hero = (self.project / "scene.pxs").read_bytes()
+        saved = self.manifest()
+        saved["note"] = {"editor": "Keep this"}
+        (self.project / "parallax.json").write_text(json.dumps(saved))
+        restore("shot list-recovery\nkey Return\nwait 3\nexpect listed 2")
+        self.assertEqual(self.manifest(), saved)
+        restore("click 3341\nwait 5\nexpect listed 0\nexpect faults 0")
+        self.assertEqual(self.manifest(), {k: v for k, v in saved.items() if k != "levels"})
+        self.assertEqual((self.project / "scene.pxs").read_bytes(), hero)
+        self.assertTrue((self.project / "levels/cove.pxs").is_file())
+        restore("click 3341\nwait 5\nexpect listed 2\nexpect faults 0\nshot list-back")
+        self.assertEqual(self.manifest(), saved)
+        latest = call("history")["snapshots"][0]
+        restored = call("revert", revision=call("inspect")["revision"], snapshot=latest)
+        self.assertEqual(len(restored["levels"]), 1)
+        self.assertEqual(self.manifest()["note"], saved["note"])
+        self.assertEqual((self.project / "scene.pxs").read_bytes(), hero)
+
+    def test_level_restore_after_removing_the_open_scene(self):
+        menu = "wait 6\nclick 3310\nwait 2\nclick 3332\nwait 3\n"
+        self.play("--project", menu + "press + Copy of the open level\nwait 6\nexpect listed 2\nexpect open 2\n"
+                  "press Restore previous list\nwait 3\nclick 3341\nwait 5\nexpect listed 0\nexpect open 1\n"
+                  "press Restore previous list\nwait 3\nclick 3341\nwait 5\nexpect listed 2\nexpect open 1\nexpect faults 0\nquit\nwait 3\n")
+        self.assertEqual(self.manifest()["levels"][1]["scene"], "levels/level-2.pxs")
+        self.assertEqual((self.project / "levels/level-2.pxs").read_bytes(), (self.project / "scene.pxs").read_bytes())
+
+    @unittest.skipUnless(all((ROOT / "bin" / b).is_file() for b in ("forge", "parallax", "play")), "Build project tools")
+    def test_level_draft_matrix_matches_the_public_tools(self):
+        """The six original level regressions through both interfaces with actual rendering."""
+        from test_project_mcp import Stdio
+        client = Stdio(self, self.scratch)
+        def call(name, /, **args):
+            result = client.call(name, project="start", **args)
+            self.assertFalse(result.get("isError"), str(result)[:600])
+            return result["structuredContent"]
+        call("create", template="game")
+        start = self.scratch / "start"
+        source = start / "scene.pxs"
+        first = source.read_bytes()
+        stop = dict(op="component", id=5, role="hazard", motion="still", lift=0, value=1)
+        for label, operations in (("plain", []), ("hazard", [stop]), ("body", [stop, dict(op="bodies", id=5, mass=30, shape="box")]),
+                                  ("goal", [dict(op="figure", id=6, stride=125)]), ("hero", [dict(op="figure", id=1, stride=125)]),
+                                  ("target", [dict(op="figure", id=1, look_at=5)])):
+            with self.subTest(sample=label):
+                source.write_bytes(first)
+                revision = call("inspect")["revision"]
+                if operations:
+                    revision = call("patch", revision=revision, operations=operations, include_image=False)["revision"]
+                shutil.rmtree(self.project)
+                shutil.copytree(start, self.project)
+                args = dict(revision=revision, action="add", name="New")
+                preview = call("level", **args, dry_run=True)
+                made = call("level", **args)
+                self.assertEqual(preview["draft"], made["draft"])
+                confirm = "expect asked 1\nclick 3341\nwait 5\n" if preview["draft"]["cleared"] else ""
+                self.play("--project", "wait 6\nclick 3310\nwait 2\nclick 3332\nwait 3\npress + Player draft\nwait 5\n"
+                          + confirm + f"expect listed 2\nexpect open 2\nexpect faults 0\nshot matrix-{label}\nquit\nwait 3\n")
+                self.assertEqual((self.project / "levels/level-2.pxs").read_bytes(), (start / "levels/new.pxs").read_bytes())
+                self.assertEqual((self.project / "scene.pxs").read_bytes(), source.read_bytes())
+                call("revert", revision=made["revision"], snapshot=made["snapshot"])
+                (start / "levels/new.pxs").unlink()
+
+    def test_level_copy_keeps_streamed_squares_and_ground_or_rolls_back(self):
+        import regions
+        self.checker()
+        self.enterContext(unittest.mock.patch.dict(regions.game_scene._state))
+        self.assertIsNone(regions.game_scene.connect(self.app / "bin/play"))
+        with regions.pm.lock(self.project, write=True):
+            world = regions.Regions(self.project)
+            world.apply([dict(op="add", slot=0, x=x, z=6, height=2, name="Grove") for x in (5, 260)])
+        shutil.copyfile(ROOT / "shaders/studio-mark.png", world.folder / "ground.png")
+        before = {f.name: f.read_bytes() for f in world.folder.iterdir()}
+        menu = "wait 6\nclick 3310\nwait 2\nclick 3332\nwait 3\npress + Copy of the open level\nwait 8\n"
+        # A damaged square must not make the copy lose its world or appear in the list.
+        bad = world.folder / "2_0.pxs"
+        bad.write_bytes(before[bad.name] + b"\n")
+        self.play("--project", menu + "expect listed 0\nexpect faults 0\nquit\nwait 3\n")
+        self.assertFalse(list((self.project / "levels").glob("*")))
+        bad.write_bytes(before[bad.name])
+        self.play("--project", menu + "expect listed 2\nexpect open 2\nexpect faults 0\nshot level-world-copy\nquit\nwait 3\n")
+        target = self.project / "levels/level-2.world"
+        self.assertEqual({f.name: f.read_bytes() for f in target.iterdir()}, before)
+        (target / "2_0.pxs").write_bytes(b"edited")
+        self.assertEqual({f.name: f.read_bytes() for f in world.folder.iterdir()}, before)
+
+    def test_level_draft_matches_headless_and_asks_before_clearing_a_target(self):
+        self.checker()
+        source = self.project / "scene.pxs"
+        original = SCENE + "@figure 1\n1 1 100 45 125 100 100 100 100 60 2\n"
+        source.write_text(original)
+        menu = "wait 5\nclick 3310\nwait 2\nclick 3332\nwait 3\n"
+        self.play("--project", menu + "shot drafts\npress + Blank level\nwait 3\nexpect asked 1\nshot draft-review\n"
+                  "key Escape\nwait 3\nexpect asked 0\nexpect listed 0\nquit\nwait 3\n")
+        self.assertEqual(source.read_text(), original)
+        self.assertFalse((self.project / "levels").exists())
+        for index, (name, layout) in enumerate((("Blank level", "starter"), ("Player draft", "player")), 2):
+            models = [self.project / "models" / n for n in ("lookout.glb", "rowboat.glb")] if index == 2 else []
+            raw = subprocess.check_output([self.app / "bin/play", "draft", layout, source, *models], env=self.env)
+            report = json.loads(raw)
+            self.assertEqual(report["cleared"], [{"id": 1, "field": "figure.look_at", "was": 2}])
+            self.play("--project", menu + f"press + {name}\nwait 3\nexpect asked 1\nclick 3341\nwait 6\n"
+                      f"expect asked 0\nexpect listed {index}\nexpect open {index}\nshot draft-{layout}\nquit\nwait 3\n")
+            self.assertEqual(source.read_text(), original)
+            self.assertEqual((self.project / f"levels/level-{index}.pxs").read_text(), report["text"])
+
     def test_unsaved_edits_ask_before_another_level_opens(self):
         self.three_levels()
         before = self.files()
@@ -480,6 +793,82 @@ class PlayFlow(unittest.TestCase):
         self.assertIn("Another program changed the list of levels", log)
         self.assertEqual(self.manifest()["levels"][0]["name"], "Prologue")
 
+    def cut_off(self, **args):
+        """An agent changes the levels and is killed when all is ready and nothing is in place. What it leaves behind."""
+        import parallax_mcp
+        import project_mcp
+        revision = project_mcp.Project(self.project).revision
+        child = os.fork()
+        if child == 0:
+            try:
+                ready = []
+                def saw(event, seen):
+                    if event == "os.rename":
+                        if ready:
+                            os.kill(os.getpid(), signal.SIGKILL)
+                        ready.extend([1] if os.path.basename(seen[1]) == project_mcp.CHANGE else [])
+                os.environ["PARALLAX_PROJECTS"] = str(self.scratch)
+                server = parallax_mcp.Server()
+                server.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+                sys.addaudithook(saw)
+                print(server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "project_level", "arguments": {
+                    "project": "garden", "revision": revision, **args}}}), file=sys.stderr)
+            finally:
+                os._exit(3)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), -signal.SIGKILL)
+        self.assertEqual(project_mcp.regular(self.project / "parallax.json", 1 << 16).st_nlink, 1)
+        return self.project / project_mcp.CHANGE
+
+    @unittest.skipUnless((ROOT / "bin/play").is_file(), "Build project tools")
+    def test_an_agent_that_was_cut_off_loses_nothing_in_studio(self):
+        self.three_levels()
+        left = self.cut_off(action="remove", level=2)
+        names = [row["name"] for row in self.manifest()["levels"]]
+        self.assertEqual(names, ["The garden", "Crystal cave", "Roof"], "nothing is in place yet")
+        # Studio opens it: the change is complete, and nothing of it is left over.
+        self.play("--project", "wait 5\nexpect listed 2\nexpect dirty 0\nquit\nwait 3\n")
+        self.assertFalse(left.exists())
+        self.assertEqual([row["name"] for row in self.manifest()["levels"]], ["The garden", "Roof"])
+        # Another one is cut off while Studio has edits that are not saved.
+        left = self.cut_off(action="rename", level=2, name="High roof")
+        left.rename(self.scratch / "staged")
+        before = (self.project / "scene.pxs").read_bytes()
+        self.play("--project", "wait 5\nclick 301\nwait 2\nkey Left\nwait 3\nexpect dirty 1\nswap .mcp-change\nwait 3\nctrl S\nwait 90\n"
+                  "expect listed 2\nexpect dirty 0\nexpect draft 0\nshot cut-off-agent\nquit\nwait 3\n")
+        self.assertFalse(left.exists())
+        self.assertEqual([row["name"] for row in self.manifest()["levels"]], ["The garden", "High roof"], "what the agent did")
+        self.assertNotEqual((self.project / "scene.pxs").read_bytes(), before, "what was done in Studio")
+        self.play("--project", "wait 5\nexpect listed 2\nexpect dirty 0\nexpect faults 0\nquit\nwait 3\n")
+        self.assertEqual([p.name for p in self.project.iterdir() if p.name.startswith((".mcp-save", ".mcp-change"))], [])
+
+    def test_studio_keeps_the_edits_when_the_disk_is_full(self):
+        """The system stops every write after some bytes. There is room again while Studio still runs."""
+        scene = self.project / "scene.pxs"
+        before = scene.read_bytes()
+        path = self.scratch / "script.txt"
+        path.write_text("wait 5\nclick 301\nwait 2\nkey Left\nwait 3\nexpect dirty 1\nctrl S\nwait 5\nexpect dirty 1\nshot full-disk\ntell dirty\n"
+                        "wait 240\nctrl S\nwait 5\nexpect dirty 0\nexpect draft 0\nquit\nwait 3\n")
+        small = 100
+        self.assertLess(small, len(before))
+        old = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        self.addCleanup(signal.signal, signal.SIGXFSZ, old)
+        run = subprocess.Popen(
+            [self.binary, "--project", self.project, "--fps", "60"], cwd=self.app, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True,
+            restore_signals=False, env=dict(self.env, PX_PLAY_SCRIPT=str(path), PX_PLAY_PROJECT=str(self.project), PX_PLAY_SIZE="1600x900"))
+        hard = resource.prlimit(run.pid, resource.RLIMIT_FSIZE)[1]
+        resource.prlimit(run.pid, resource.RLIMIT_FSIZE, (small, hard))
+        log = []
+        for line in run.stderr:
+            log.append(line)
+            if line.startswith("dirty is 1"):
+                self.assertEqual(scene.read_bytes(), before, "the old scene stays whole")
+                self.assertEqual([p.name for p in self.project.iterdir() if "tmp" in p.name], [])
+                resource.prlimit(run.pid, resource.RLIMIT_FSIZE, (hard, hard))
+        run.stderr.close()
+        self.assertEqual(run.wait(timeout=60), 0, "".join(log)[-3000:])
+        self.assertIn("dirty is 1\n", log)
+        self.assertNotEqual(scene.read_bytes(), before)
+
     def test_only_escape_and_b_leave_the_game(self):
         self.play("--play-project", "wait 3\npad on\nwait 3\nkey P\nwait 3\nexpect menu 1\nbutton start 1\nwait 2\nbutton start 0\nwait 3\n"
                   "expect menu 1\nkey Return\nwait 3\nkey P\nwait 3\nexpect menu 2\nkey P\nwait 3\nexpect menu 0\n"
@@ -497,8 +886,65 @@ class PlayFlow(unittest.TestCase):
         self.assertEqual(self.saves(), [], "Studio never writes player saves")
 
     @unittest.skipUnless(test_adopt_glb.OFFLINE_GLTF, "Needs Linux, bubblewrap and bin/character")
+    @unittest.skipUnless(shutil.which("blender") and shutil.which("bwrap"), "Needs Blender and bubblewrap")
+    def test_drop_blender_rig_preserves_the_original_and_a_bad_drop_loses_nothing(self):
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
+        imports = self.scratch / "blender"
+        imports.mkdir()
+        intake_samples.blender_files(imports)
+        source = imports / "cube.blend"
+        def drop(shot):
+            return self.play("--project", f"wait 5\ndrop {source}\nwait 5\nkey Return\nwait 20\nshot {shot}\nquit\nwait 3\n")
+        self.assertIn("in the tray now", drop("blender-cube"))
+        cube, = [self.project / p for p in self.manifest().values() if "cube" in str(p).lower()]
+        self.assertEqual(test_adopt_glb.inspect(cube.read_bytes())["triangles"], 12)
+        source = imports / "swing.blend"
+        self.assertIn("in the tray now", drop("blender-drop"))
+        model, = [self.project / p for p in self.manifest().values() if "swing" in str(p).lower()]
+        data = model.read_bytes()
+        info = test_adopt_glb.inspect(data)
+        self.assertEqual((info["joints"], info["clips"], len(test_adopt_glb.pictures_of(data))), (1, ["Idle"], 1))
+        with zipfile.ZipFile(str(model) + ".source.zip") as archive:
+            self.assertEqual(archive.read(source.name), source.read_bytes())
+        files = {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
+        source.write_bytes(b"BLENDER-v303damaged")
+        self.assertIn("Blender could not convert", drop("blender-failed"))
+        self.assertEqual(files, {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()})
+
+    def test_a_new_file_for_a_model_keeps_the_game_and_a_damaged_one_changes_nothing(self):
+        """Replace, undo, redo, reopen and play. The record beside the model says whose it is and what it takes."""
+        import origins
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
+        source, scene, before = self.scratch / "Jewel.fbx", self.project / "scene.pxs", self.manifest()
+        source.write_bytes(intake_samples.fbx(picture=intake_samples.png(), embedded=True))
+        (self.scratch / "Jewel-LICENSE.txt").write_text("Jewel by Mira. CC BY 4.0")
+        placed = scene.read_bytes()
+        files = lambda: {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file() and ".mcp-history" not in p.parts}
+        drop = f"wait 5\nclick 301\nwait 2\ndrop {source}\nwait 5\nclick 3342\nwait 20\n"  # 3342 is Replace.
+        # Undo binds the old file again, and redo the new one.
+        log = self.play("--project", drop + "shot replaced\nctrl Z\nwait 6\nquit\nwait 3\n")
+        self.assertIn("has a new model.", log)
+        self.assertEqual((self.manifest(), scene.read_bytes()), (before, placed))
+        self.play("--project", drop + "ctrl Z\nwait 6\nctrl Y\nwait 6\nquit\nwait 3\n")
+        now = self.manifest()
+        (key,), = [[k for k in now if now[k] != before.get(k)]]
+        model = self.project / now[key]
+        self.assertEqual((set(now), scene.read_bytes(), test_adopt_glb.inspect(model.read_bytes())["triangles"]), (set(before), placed, 12))
+        record = origins.read(model)
+        self.assertEqual([(r["file"], r["rights"], r["rights_from"]) for r in record["sources"]], [("Jewel.fbx", "Jewel by Mira. CC BY 4.0", "Jewel-LICENSE.txt")])
+        self.assertEqual(record["cost"], origins.cost(model.read_bytes()))
+        whole, kept = source.read_bytes(), files()
+        for data, word in ((whole[:len(whole) // 2], "damaged or cut off"), (b"<!DOCTYPE html><html>Sign in</html>", "This is a web page"), (b"", "Not imported")):
+            source.write_bytes(data)
+            self.assertIn(word, self.play("--project", drop + "quit\nwait 3\n"))
+            self.assertEqual(files(), kept)
+        self.play("--play-project", "wait 3\nkey Return\nwait 2\nexpect menu 0\ndown W\nuntil got 1\nup W\nuntil menu 3\nkey Escape\nwait 2\n")
+
     def test_drop_separate_gltf_keeps_originals_and_refuses_missing_file(self):
-        shutil.copy2(ROOT / "bin/character", self.app / "bin/character")
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
         source = test_adopt_glb.separate(self.scratch)
         side = source.with_suffix(".bin")
         def drop():
@@ -509,10 +955,47 @@ class PlayFlow(unittest.TestCase):
         with zipfile.ZipFile(str(model) + ".source.zip") as z:
             for f in (source, side):
                 self.assertEqual(z.read(f.name), f.read_bytes())
+        # FBX comes in the same way, with its picture, and is called like its file.
+        fbx = self.scratch / "Old Barn.v2.fbx"
+        fbx.write_bytes(intake_samples.fbx(picture=intake_samples.png(), embedded=True))
+        log = self.play("--project", f"wait 5\ndrop {fbx}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n")
+        self.assertIn("in the tray now", log)
+        barn, = [self.project / p for p in self.manifest().values() if "Barn" in str(p)]
+        self.assertEqual((barn.name, len(test_adopt_glb.pictures_of(barn.read_bytes()))), ("Old Barn.v2.glb", 1))
+        with zipfile.ZipFile(str(barn) + ".source.zip") as z:
+            self.assertEqual(z.read(fbx.name), fbx.read_bytes())
+        fbx.write_bytes(b"<!DOCTYPE html><html>Sign in</html>")
+        self.assertIn("This is a web page", self.play("--project", f"wait 5\ndrop {fbx}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n"))
         side.unlink()
         listing = {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
-        self.assertIn("Missing or linked file Sail.bin", drop())
+        self.assertIn("Missing file Sail.bin", drop())
         self.assertEqual(listing, {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()})
+
+    def test_dropped_collada_3mf_and_old_fbx_arrive_and_a_recording_joins_a_person(self):
+        import intake
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
+        (self.scratch / "wood base.png").write_bytes(intake_samples.png())
+        for name, data, pictures in (("Barn.dae", intake_samples.dae(picture=True), 1), ("Old Crate.fbx", intake_samples.fbx6(picture=True), 1),
+                                     ("Cup.3mf", intake_samples.threemf(intake_samples.printed(), '<item objectid="1"/>'), 0)):
+            (self.scratch / name).write_bytes(data)
+            log = self.play("--project", f"wait 5\ndrop {self.scratch / name}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n")
+            self.assertIn("in the tray now", log)
+            made, = [self.project / path for path in self.manifest().values() if Path(name).stem in str(path)]
+            self.assertEqual((test_adopt_glb.inspect(made.read_bytes())["triangles"], len(intake.adopt_glb.Glb(made.read_bytes()).list("images"))), (12, pictures))
+            with zipfile.ZipFile(str(made) + ".source.zip") as z:
+                self.assertEqual(z.read(name), data)
+        # A person takes the place of the hero, and then a recording gives it a movement.
+        (self.scratch / "man.fbx").write_bytes(intake_samples.fbx(skinned=True, clips=("Stand",)))
+        person, dance = self.scratch / "Mira.vrm", self.scratch / "Dance.bvh"
+        person.write_bytes(intake_samples.vrm(intake.convert(self.scratch.resolve(), "man.fbx")[0]))
+        dance.write_bytes(intake_samples.bvh())
+        for file in (person, dance):
+            before = self.manifest()
+            self.assertIn("has a new model.", self.play("--project", f"wait 5\nclick 301\nwait 2\ndrop {file}\nwait 5\nclick 3342\nwait 20\nquit\nwait 3\n"))
+        now = self.manifest()
+        made, = [self.project / now[key] for key in now if now[key] != before.get(key)]
+        self.assertEqual(test_adopt_glb.inspect(made.read_bytes())["clips"], ["Stand", "Dance"])
 
     @unittest.skipUnless(test_adopt_glb.PILLOW, "Needs Pillow with WebP to make the picture")
     def test_a_dropped_model_with_webp_pictures_arrives(self):
@@ -520,18 +1003,20 @@ class PlayFlow(unittest.TestCase):
         raw = test_adopt_glb.quad([("image/webp", test_adopt_glb.picture("WEBP", quality=90))] * 3)
         source.write_bytes(raw)
         log = self.play("--project", f"wait 5\ndrop {source}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n")
-        self.assertIn("Imported model and saved. 3 WebP pictures are now PNG or JPEG.", log)
+        self.assertIn("Door is in the tray now. 3 WebP pictures are now PNG or JPEG.", log)
         self.assertEqual(source.read_bytes(), raw)
-        made, = set((self.project / "models").iterdir()) - before
+        made, kept = sorted(set((self.project / "models").iterdir()) - before)
+        with zipfile.ZipFile(kept) as z:
+            self.assertEqual(z.read(source.name), raw)
         self.assertEqual({mime for mime, _ in test_adopt_glb.pictures_of(made.read_bytes())}, {"image/jpeg"})
         self.assertIn(f"models/{made.name}", self.manifest().values())
-        # An only clip is called like its file. Movements dropped on a character join it, and it keeps its name.
+        # An only clip is called like its file. Movements alone are no model, and Studio says where they go.
         for name, model in (("Tin_Walking.glb", test_adopt_glb.figure("Rig|Take 001")), ("greet.glb", test_adopt_glb.figure("Wave", mesh=False))):
             (self.scratch / name).write_bytes(model)
             log = self.play("--project", f"wait 5\ndrop {self.scratch / name}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n")
-            self.assertIn("is now called Tin_Walking, like its file." if "Tin" in name else "saved. Added 1 movement: Wave.", log)
+            self.assertIn("is now called Tin_Walking, like its file." if "Tin" in name else "holds only movements (Wave)", log)
             used, = [path for path in self.manifest().values() if "Tin_Walking" in str(path)]
-        self.assertEqual(test_adopt_glb.inspect((self.project / used).read_bytes())["clips"], ["Tin_Walking", "Wave"])
+        self.assertEqual(test_adopt_glb.inspect((self.project / used).read_bytes())["clips"], ["Tin_Walking"])
         # A model that nobody can read says why, and nothing stays behind.
         source.write_bytes(raw[:-4])
         listing = sorted(self.project.rglob("*"))
@@ -598,6 +1083,30 @@ class PlayFlow(unittest.TestCase):
                   "ctrl S\nwait 4\nexpect dirty 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
         self.assertEqual(scene.read_text(), saved.replace(f"39 {gate} 2080 0", f"39 {grove} 2141 0"))
 
+    def test_studio_saves_a_scenery_rule_together_with_a_moved_tree(self):
+        """One save checks the rule against the world, writes the scene and then the squares. Copies of the world's
+        index in every step once took more stack than a process has, and Studio ended in the middle of it."""
+        import regions
+        self.checker()
+        self.enterContext(unittest.mock.patch.dict(regions.game_scene._state))
+        self.assertIsNone(regions.game_scene.connect(self.app / "bin/play"))
+        with regions.pm.lock(self.project, write=True):
+            world = regions.Regions(self.project)
+            gate, tree = world.apply([dict(op="add", slot=0, x=2, z=2, height=3, name="Gate"),
+                                      dict(op="add", slot=1, x=20, z=6, height=2, name="Boat")])["added"]
+        square = world.folder / "0_0.pxs"
+        before = square.read_bytes()
+        self.play("--project", "wait 40\nctrl F\nwait 3\ntype rowboat\nwait 6\nkey Down\nwait 2\nkey Down\nwait 2\nkey Return\nwait 12\n"
+                  f"expect far {tree}\nkey Right\nwait 4\nexpect undo 1\nctrl 3\nwait 3\npress Rules\nwait 3\n"
+                  "press + Add a rule\nwait 3\nchip Remove scenery\nwait 4\npress Square (0, 0)\nwait 4\n"
+                  f"press #{gate}\nwait 4\nexpect undo 2\nshot rule-and-tree\nctrl S\nwait 60\n"
+                  "expect dirty 0\nexpect faults 0\nquit\nwait 4\n")
+        self.assertIn(f"\n1 0 0 39 {gate} 2080 0\n", (self.project / "scene.pxs").read_text())
+        self.assertNotEqual(square.read_bytes(), before)
+        with regions.pm.lock(self.project):
+            now = regions.Regions(self.project)
+            self.assertEqual(sorted(now.describe().items()), sorted(world.describe().items()))
+
     def test_studio_streamed_scenery_rejects_stale_target(self):
         import regions
         self.checker()
@@ -661,6 +1170,84 @@ class PlayFlow(unittest.TestCase):
                   "expect dirty 0\nexpect undo 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
         self.assertEqual(scene.read_text(), saved)
 
+    def test_a_shop_is_made_with_clicks_saved_and_used_in_play(self):
+        scene = self.project / "scene.pxs"
+        lines = SCENE.replace("\n6 0 1 0 0 3 Block -", "\n0 4 1 0 0 3 Stall -").splitlines()
+        lines[2] = "3 3 0 1"
+        scene.write_text("\n".join([*lines[:-1], "3 15 0 0 30 0 0 0 0 0 0 0 100 0 -1", lines[-1], ""]))
+        self.play("--project", "wait 5\nctrl 3\nwait 4\npress Words\nwait 3\nfield Item A\nwait 2\ntype Coins\nkey Return\nwait 3\n"
+                  "field Shop or choice title\nwait 2\ntype Fox stall\nkey Return\nwait 3\npress Rules\nwait 3\n"
+                  "press + Add a rule\nwait 3\nchip Add A\nwait 3\nfield Amount\nwait 2\ntype 8\nkey Return\nwait 3\n"
+                  "press + Add a rule\nwait 3\nchip Add B\nwait 3\npress When\nwait 3\nshot studio-shop-when\nchip Buy with A\nwait 3\n"
+                  "field Price\nwait 2\ntype 3\nkey Return\nwait 3\nfield Message 1\nwait 2\ntype Potion: heals one heart\nkey Return\nwait 3\n"
+                  "said In the bag\npress Shop zone\nwait 3\nchip #3\nwait 3\nsaid 3 Coins for\nsaid At \nexpect faults 0\nshot studio-shop-rule\n"
+                  "ctrl Z\nwait 3\nsaid In the bag\nctrl Y\nwait 3\nctrl S\nwait 4\nexpect dirty 0\nexpect draft 0\nquit\nwait 4\n", size="1280x760")
+        saved = scene.read_text()
+        for row in ("\n1 0 0 35 0 8 0\n24 3 3 36 0 1 6\n", "\n6 Potion:~heals~one~heart\n", "\n37 Coins\n41 Fox~stall\n"):
+            self.assertIn(row, saved)
+        self.play("--project", "wait 5\nkey F5\nwait 40\nexpect playing 1\nexpect near 1\nexpect stock 800\nkey E\nwait 30\nexpect menu 6\nexpect wares 1\n"
+                  "shot studio-shop-play\nkey Return\nwait 3\nexpect stock 510\nkey Escape\nwait 3\nexpect menu 0\nclick 202\nwait 4\n"
+                  "expect dirty 0\nexpect undo 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
+        self.assertEqual(scene.read_text(), saved, "playing changes nothing in the project")
+
+    def test_check_leads_from_a_level_nobody_can_win_to_the_rule_to_mend(self):
+        scene = self.project / "scene.pxs"
+        lines = SCENE.replace("\n6 0 1 0 0 3 Block -", "\n0 4 1 0 0 3 Stall -").splitlines()
+        lines[2] = "3 3 3 3"
+        settings = lines[3].split()
+        settings[17], settings[19] = "600", "0"  # Only a rule can win, and only the clock can lose.
+        lines[3] = " ".join(settings)
+        scene.write_text("\n".join([*lines[:-1], "3 15 0 0 30 0 0 0 0 0 0 0 100 0 -1", "1 0 0 35 0 3 0", "24 3 5 36 0 1 6", "15 0 1 9 0 0 0",
+                                    lines[-1], "6 Ticket:~sail~home", "37 Coins", ""]))
+        self.play("--project", "wait 5\nctrl 3\nwait 4\npress Check\nwait 4\nsaid This level cannot be won.\n"
+                  "said Rule R2 never happens: it needs 5 of A (Coins), and no more than 3 can ever be had.\nshot studio-unwinnable\n"
+                  "press This level cannot be won.\nwait 4\nsaid 5 Coins for\nshot studio-unwinnable-rule\n"
+                  "field Price\nwait 2\ntype 3\nkey Return\nwait 3\npress Check\nwait 4\nsaid Everything fits together.\n"
+                  "ctrl Z\nwait 3\nsaid This level cannot be won.\nctrl Y\nwait 3\nsaid Everything fits together.\nctrl S\nwait 4\n"
+                  "expect dirty 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
+        self.assertIn("\n24 3 3 36 0 1 6\n", scene.read_text())
+
+    def test_two_purchases_one_purse_cannot_pay_are_found_mended_and_won(self):
+        """Ticket and oar cost 3 each, there are 5 coins, and only both together win."""
+        scene = self.project / "scene.pxs"
+        lines = SCENE.replace("\n6 0 1 0 0 3 Block -", "\n0 4 1 0 0 3 Stall -").splitlines()
+        lines[2] = "3 3 5 4"
+        settings = lines[3].split()
+        settings[17], settings[19] = "600", "0"
+        lines[3] = " ".join(settings)
+        scene.write_text("\n".join([*lines[:-1], "3 15 0 0 30 0 0 0 0 0 0 0 100 0 -1", "1 0 0 35 0 5 0", "24 3 3 36 0 1 6", "24 3 3 36 0 1 7", "19 0 2 9 0 0 0",
+                                    "15 0 1 6 0 1 0", lines[-1], "6 Ticket:~sail~home", "7 Oar:~row~the~boat", "37 Coins", ""]))
+        self.play("--project", "wait 5\nctrl 3\nwait 4\npress Check\nwait 4\nsaid This level cannot be won.\n"
+                  "said Winning needs rule R2 for 3 and rule R3 for 3 of A (Coins).\nsaid That is 6 together, and no more than 5 can ever be had.\nshot studio-purse\n"
+                  "press This level cannot be won.\nwait 4\nsaid 3 Coins for\n"
+                  "field Price\nwait 2\ntype 2\nkey Return\nwait 3\npress Check\nwait 4\nsaid Everything fits together.\nshot studio-purse-mended\n"
+                  "ctrl Z\nwait 3\nsaid This level cannot be won.\nctrl Y\nwait 3\nsaid Everything fits together.\nctrl S\nwait 4\nexpect dirty 0\nexpect faults 0\n"
+                  "key F5\nwait 40\nexpect playing 1\nexpect near 1\nkey E\nwait 30\nexpect wares 2\nkey Return\nwait 10\nkey Down\nwait 4\nkey Return\nwait 30\n"
+                  "key Escape\nwait 60\nexpect menu 3\nshot studio-purse-won\nquit\nwait 4\n", size="1280x760")
+        self.assertIn("\n24 3 2 36 0 1 6\n24 3 3 36 0 1 7\n", scene.read_text())
+
+    def test_translate_choices_in_studio_then_reopen_and_play(self):
+        scene = self.project / "scene.pxs"
+        scene.write_text(SHOP)
+        words = "wait 5\nctrl 3\nwait 4\npress Words\nwait 3\n"
+        self.play("--project", words + "field Language name\nwait 2\ntype English\nkey Return\nwait 3\n"
+                  "press Edit translation\nwait 3\nfield Language name\nwait 2\ntype Indonesia\nkey Return\nwait 3\n"
+                  "field Message 1\nwait 2\ntype Ramuan: isi satu hati\nkey Return\nwait 3\n"
+                  "field Item A\nwait 2\ntype Koin\nkey Return\nwait 3\nfield Close\nwait 2\ntype Tutup\nkey Return\nwait 3\n"
+                  "field Shop or choice title\nwait 2\ntype Kios rubah\nkey Return\nwait 3\nsaid Kios rubah\n"
+                  "ctrl Z\nwait 3\nsaid Fox stall\nctrl Y\nwait 3\nsaid Kios rubah\nshot words-translated\n"
+                  "press Edit original\nwait 3\nsaid Fox stall\nsaid Potion: heals one heart\n"
+                  "ctrl S\nwait 4\nexpect dirty 0\nexpect draft 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
+        saved = scene.read_text()
+        for row in ("41 Fox~stall", "49 English", "56 Ramuan:~isi~satu~hati", "87 Koin", "91 Kios~rubah", "93 Tutup", "99 Indonesia"):
+            self.assertIn(row, saved.splitlines())
+        self.play("--project", words + "press Edit translation\nwait 3\nsaid Kios rubah\nsaid Ramuan: isi satu hati\n"
+                  "key F5\nwait 40\nexpect playing 1\nexpect near 1\nexpect stock 800\nkey E\nwait 30\nexpect menu 6\n"
+                  "key Up\nwait 3\nkey Return\nwait 6\nshot studio-translated\n"
+                  "key Return\nwait 5\nexpect stock 510\nkey Escape\nwait 3\nexpect menu 0\nclick 202\nwait 4\n"
+                  "expect dirty 0\nexpect undo 0\nexpect faults 0\nquit\nwait 4\n", size="1280x760")
+        self.assertEqual(scene.read_text(), saved)
+
     def test_touch_hint_placeholder_is_not_a_saved_message(self):
         scene = self.project / "scene.pxs"
         before = scene.read_bytes()
@@ -721,6 +1308,23 @@ class PlayFlow(unittest.TestCase):
         self.assertIn("\n2 2 0 0 0 0 0 0 0 35 1 0 100 0 -1\n", text)
         self.assertIn("\n0 Moon~Yard\n", text)
         self.assertIn("\n1 0 0 5 0 0 6\n", text)
+
+    def test_a_light_rule_is_chosen_timed_undone_redone_saved_and_played(self):
+        scene = self.project / "scene.pxs"
+        rules = "wait 5\nctrl 3\nwait 3\npress Rules\nwait 3\n"
+        self.play("--project", rules + "press + Add a rule\nwait 3\nchip Light   Danger red\nwait 3\nsaid change the light to danger red\n"
+                  "field Fade duration\nwait 2\ntype 0.5\nkey Return\nwait 4\nsaid fade to danger red over 0.5 s\nshot light-rule\n"
+                  "ctrl Z\nwait 3\nsaid change the light to danger red\nunsaid over 0.5 s\nctrl Y\nwait 3\nsaid fade to danger red over 0.5 s\n"
+                  "press + Add a rule\nwait 3\nchip Lightning and thunder\nwait 3\nsaid flash lightning and play thunder\n"
+                  "ctrl Z\nwait 3\nctrl Y\nwait 3\nsaid flash lightning and play thunder\nctrl S\nwait 5\nexpect dirty 0\nquit\nwait 5\n")
+        text = scene.read_text()
+        for row in ("\n1 0 0 47 0 5 0\n", "\n1 0 0 48 0 0 0\n"):
+            self.assertIn(row, text)
+        # A second start of Studio reads both rows, plays them and leaves the file alone.
+        self.play("--project", rules + "said fade to danger red over 0.5 s\nsaid flash lightning and play thunder\nshot light-before\n"
+                  "key F5\nwait 60\nexpect playing 1\nshot light-played\nclick 202\nwait 5\nexpect playing 0\nshot light-after\n"
+                  "expect dirty 0\nquit\nwait 5\n")
+        self.assertEqual(scene.read_text(), text)
 
     def draft(self):
         path = self.project / ".parallax-draft"
@@ -829,7 +1433,7 @@ class PlayFlow(unittest.TestCase):
         confirm = prompt + "key Return\nwait 20\nexpect count 3\nexpect faults 0\n"
         log = self.play("--project", confirm + "shape 1 Rowboat\nexpect dirty 0\nexpect undo 0\nshot kept-model\n"
                         "ctrl M\nwait 3\nkey Return\nwait 3\nexpect count 4\nctrl Z\nwait 3\nquit\nwait 4\n")
-        self.assertIn("Missing or linked file Spire.bin", log)
+        self.assertIn("Missing file Spire.bin", log)
         self.assertEqual(saved, snapshot())
         side.write_bytes(binary)
         log = self.play("--project", confirm + "shape 1 Spire\nshot changed-model\nquit\nwait 4\n")
@@ -983,6 +1587,37 @@ class PlayFlow(unittest.TestCase):
         for text in ("57 objects are locked", "It is locked. Unlock it", "57 objects are hidden here", "It can be changed again"):
             self.assertIn(text, log)
         self.assertEqual(before, path.read_bytes())
+
+    def test_a_whole_edit_with_the_keyboard_alone_on_small_and_dense_screens(self):
+        """Select, search a group, edit, resize, compare with an earlier save, crash and go on. No mouse in any of it."""
+        for size, display, then in (("1280x720", "1", "800 450"), ("1280x760", "2", "960 540"), ("2560x1440", "2", "1100 640")):
+            with self.subTest(size=size, display=display, then=then), unittest.mock.patch.dict(self.env, PX_PLAY_DISPLAY=display):
+                self.setUp()
+                self.full_level()
+                path = self.project / "scene.pxs"
+                path.write_text(path.read_text().replace(" Box -", " Box Yard/Boxes").replace(" Gem -", " Gem Yard"))
+                before, name = path.read_bytes(), then.split()[0]
+                log = self.play("--project",
+                                # A group by its name takes all that is in it. Ctrl+Enter adds one more.
+                                f"wait 5\nexpect faults 0\nctrl F\nwait 3\ntype boxes\nwait 3\nexpect faults 0\nshot small-{name}-find\nkey Return\nwait 5\nexpect picked 57\n"
+                                "ctrl F\nwait 3\ntype hero\nwait 2\nkey Return\nwait 5\nexpect picked 1\nctrl F\nwait 3\ntype gem\nwait 2\nkey Down\nctrl Return\nwait 5\nexpect picked 2\n"
+                                f"key Left\nwait 3\nexpect undo 1\nresize {then}\nwait 8\nexpect faults 0\nexpect picked 2\nctrl Z\nwait 3\nexpect dirty 0\n"
+                                # The words of the menus are far below the edge of the page. Tab goes there and brings each row into view.
+                                "ctrl 3\nwait 4\ntabrow Words\nkey Return\nwait 4\ntabrow Edit the menu words\nkey Return\nwait 4\ntabfield Thunder\n"
+                                f"expect faults 0\nshot small-{name}-far\nkey Return\nwait 3\nexpect typing 1\ntype Donner\nkey Return\nwait 4\nexpect typing 0\nexpect undo 1\nexpect focused 4000 6999\n"
+                                # The place is still there: Tab, and the next field takes the word. Shift+Tab goes back.
+                                "shift Tab\nwait 2\nkey Return\nwait 3\nexpect typing 1\nkey Escape\nwait 3\nexpect undo 1\nexpect focused 4000 6999\n"
+                                # Every step of a number is one press of Enter.
+                                "key Home\nwait 2\ntabrow Goal\nkey Return\nwait 4\ntabmore Health\nkey Return\nwait 3\nkey Return\nwait 3\nexpect undo 3\nresize 1200 680\nwait 8\nexpect focused 4000 6999\nkey Return\nwait 3\nexpect undo 4\n"
+                                "ctrl S\nwait 5\nexpect dirty 0\n"
+                                # Changes: the save before this one, what is different, and take it as a draft.
+                                f"tab 1031\nkey Return\nwait 4\ntab 1050\nkey Return\nwait 5\nexpect changes 1 9\nexpect faults 0\nshot small-{name}-changes\ntab 1057\nkey Return\nwait 5\nexpect dirty 1\nexpect draft 1\ndie\n",
+                                size=size, dies=True, limit=240)
+                self.assertGreater(max(int(n) for n in re.findall(r"^(\d+) tabs to", log, re.M)), 60)
+                saved = path.read_text()
+                self.assertIn("Donner", saved)
+                self.play("--project", "wait 6\nkey F10\nwait 5\nexpect dirty 1\nexpect count 60\nctrl S\nwait 5\nexpect dirty 0\nquit\nwait 4\n", size=size)
+                self.assertEqual(path.read_bytes(), before)
 
     def test_a_larger_window_shows_more(self):
         self.full_level()
@@ -1278,6 +1913,35 @@ class PlayFlow(unittest.TestCase):
                   "until x 5\nexpect external 0\nclick 3300\nwait 3\nclick 1030\nwait 3\nexpect following 0\nquit\nwait 2\n")
 
     @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "make all to check live MCP changes")
+    def test_follow_agent_door_rechecks_the_contact_and_link_count(self):
+        from test_project_mcp import Stdio
+        agent = Stdio(self, self.scratch)
+        def call(name, **args):
+            reply = agent.call(name, project="garden", **args)
+            self.assertFalse(reply.get("isError"), reply)
+            return reply["structuredContent"]
+
+        rev = call("inspect")["revision"]
+        made = call("patch", revision=rev, include_image=False, operations=[
+            dict(op="add", name="Sluice", x=0, z=0, height=3, yaw=0, slot=0),
+            dict(op="component", id=-1, role="door"),
+            dict(op="add", name="Brass key", x=8, z=5, height=1, yaw=0, slot=1),
+            dict(op="component", id=-2, role="key", link=-1)])
+        args = dict(revision=made["revision"], plan={"steps": [{"ticks": 180, "z": -100}]})
+        page = call("replay", **args, include_image=False, inspect={"from": 0})["inspect"]
+        tick = page["first_gate"]["tick"]
+        posted = call("show", **args, tick=tick)
+        self.assertEqual((posted["kind"], posted["subject"], posted["before"], posted["after"]), ("door", 4, 0, 1))
+        enable = "wait 6\nclick 3300\nwait 3\nclick 1030\nwait 5\nclick 1037\nwait 3\nexpect invitation 1\nclick 1038\n"
+        self.play("--project", enable + f"until review 3\nexpect shown {tick}\nshot door-trail\nkey Escape\nwait 4\n"
+                  "expect dirty 0\nquit\nwait 3\n", size="1280x760")
+        # A stale or forged explanation must never be shown as verified.
+        invitation = self.project / ".parallax-review.json"
+        invitation.write_text(json.dumps({**json.loads(invitation.read_text()), "before": 1}))
+        self.play("--project", enable + "until review 4\nshot door-conflict\nkey Escape\nwait 4\nquit\nwait 3\n")
+        self.assertEqual(call("inspect")["revision"], made["revision"])
+
+    @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "make all to check live MCP changes")
     def test_follow_agent_moment_pinned_across_writers_and_reopen(self):
         from test_project_mcp import Stdio
         a, b = Stdio(self, self.scratch), Stdio(self, self.scratch)
@@ -1478,6 +2142,89 @@ class PlayFlow(unittest.TestCase):
         self.assertEqual(agent("inspect")["revision"], saved["revision"])
         return saved
 
+    @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "make all for recorded History")
+    def test_a_project_goes_from_an_agent_to_a_person_and_back_and_keeps_the_work_of_both(self):
+        import threading
+        from test_project_mcp import Stdio
+        library = self.scratch / "handover"
+        shutil.rmtree(library, ignore_errors=True)
+        library.mkdir()
+
+        class Agent(Stdio):
+            """A new process every time, so it knows only what is on disk."""
+            def ok(self, name, /, **args):
+                result = self.call(name, project="meadow", **args)
+                assert not result.get("isError"), result["content"][0]["text"]
+                return result["structuredContent"]
+
+            def things(self):
+                return {i["name"]: (i["x"], i["z"], i["height"]) for i in self.ok("inspect")["instances"] if i.get("name")}
+
+        scene = library / "meadow/scene.pxs"
+        # The agent begins a new game in a new library.
+        agent = Agent(self, library)
+        agent.ok("create", template="game", include_image=False)
+        first = agent.ok("patch", revision=agent.ok("inspect")["revision"], operations=[
+            {"op": "text", "index": 0, "value": "Agent Meadow"}, {"op": "add", "name": "Crate", "slot": 3, "x": 9, "z": 8, "height": 1, "yaw": 0},
+            {"op": "add", "name": "Bell", "slot": 3, "x": 11, "z": 8, "height": 1, "yaw": 0}])
+        by_agent = scene.read_bytes()
+        self.project, find = library / "meadow", "ctrl F\nwait 3\ntype {}\nwait 2\nkey Return\nwait 5\nexpect picked 1\n".format
+        # A person moves the crate, takes it back, does it again and saves.
+        self.play("--project", "wait 6\n" + find("Crate") + "expect x 9\nkey Left\nwait 3\nexpect x 8\nexpect undo 1\nctrl Z\nwait 3\nexpect x 9\nexpect dirty 0\n"
+                  "ctrl Y\nwait 3\nexpect x 8\nexpect dirty 1\nctrl S\nwait 5\nexpect dirty 0\nquit\nwait 4\n")
+        by_person = scene.read_bytes()
+        self.assertNotEqual(by_person, by_agent)
+        # The agent's old revision is stale and changes nothing. With a fresh look it adds to what the person did.
+        agent = Agent(self, library)
+        late = agent.call("patch", project="meadow", revision=first["revision"], operations=[{"op": "text", "index": 1, "value": "Too late"}])
+        self.assertTrue(late.get("isError"))
+        self.assertEqual(scene.read_bytes(), by_person)
+        seen = agent.ok("inspect")
+        self.assertEqual(agent.things()["Crate"], (8, 8, 1))
+        bell = next(i["id"] for i in seen["instances"] if i.get("name") == "Bell")
+        agent.ok("patch", revision=seen["revision"], operations=[{"op": "edit", "id": bell, "height": 3}])
+        # The person opens it again, sees both, and moves the bell. The agent adds a lamp meanwhile. Combine keeps both, a crash loses nothing.
+        done = []
+
+        def meanwhile():
+            end = time.time() + 60
+            while time.time() < end and not list((library / "meadow").glob(".parallax-draft*")):
+                time.sleep(.05)
+            other = Agent(self, library)
+            done.append(other.ok("patch", revision=other.ok("inspect")["revision"],
+                                 operations=[{"op": "add", "name": "Lamp", "slot": 3, "x": 13, "z": 8, "height": 1, "yaw": 0}]))
+        busy = threading.Thread(target=meanwhile)
+        busy.start()
+        log = self.play("--project", "wait 6\nexpect undo 0\ntell count\n" + find("Crate") + "expect x 8\n" + find("Bell") + "expect x 11\nexpect tall 3\nkey Left\nwait 3\nexpect x 10\nexpect draft 1\n"
+                        "until external 1\nctrl O\nwait 4\nkey Return\nwait 6\nexpect external 0\nexpect dirty 1\ntell count\n" + find("Lamp") + find("Bell") + "expect x 10\ndie\n", dies=True)
+        busy.join()
+        self.assertTrue(done)
+        [(before, after)] = [re.findall(r"^count is (\d+)$", log, re.M)]
+        self.assertEqual(int(after), int(before) + 1)
+        self.play("--project", "wait 6\nkey F10\nwait 5\nexpect dirty 1\n" + find("Bell") + "expect x 10\nctrl S\nwait 5\nexpect dirty 0\nquit\nwait 4\n")
+        # Back to the agent: the work of both is there.
+        agent = Agent(self, library)
+        both, now = scene.read_bytes(), agent.ok("inspect")
+        things = agent.things()
+        self.assertEqual([things[n] for n in ("Crate", "Bell", "Lamp")], [(8, 8, 1), (10, 8, 3), (13, 8, 1)])
+        self.assertIn(b"Agent~Meadow", both)
+        self.assertEqual([i for i in agent.ok("check")["issues"] if i["severity"] == "error"], [])
+        # Restore what the person first saved and come back to the last save the same way.
+        snapshots = [s for s in agent.ok("history")["snapshots"] if (library / "meadow/.mcp-history" / s).read_bytes() == by_person]
+        self.assertEqual(len(snapshots), 1)
+        agent.ok("revert", revision=now["revision"], snapshot=snapshots[0])
+
+        def without_next_id(data):  # The number of the lamp is never given to something else.
+            lines = data.split(b"\n")
+            return [lines[0], lines[1].split()[:3] + lines[1].split()[4:], *lines[2:]]
+        self.assertEqual(without_next_id(scene.read_bytes()), without_next_id(by_person))
+        self.play("--project", "wait 6\n" + find("Crate") + "expect x 8\n" + find("Bell") + "expect x 11\nexpect dirty 0\nquit\nwait 4\n")
+        agent = Agent(self, library)
+        agent.ok("revert", revision=agent.ok("inspect")["revision"], snapshot=agent.ok("history")["snapshots"][0])
+        self.assertEqual(scene.read_bytes(), both)
+        # And it is still a game that can be won.
+        self.assertIn('"won"', json.dumps(agent.ok("playtest", styles=["expert"], seeds=2)))
+
     def test_combine_interrupted_draft_with_newer_scene(self):
         # The writer changed the object name after our local move. The
         # editor died before it could combine either author's edits.
@@ -1643,16 +2390,18 @@ class PlayFlow(unittest.TestCase):
         self.assertGreater(sum(swept), 300, "the sweep found too few edits to mean anything")
 
     def test_the_hub_makes_a_finished_game_with_one_click(self):
-        # px new checks each game with this tool before it writes a project.
+        # px new checks each game with this tool before it writes a project. The first one, Beacon Valley, also makes its land and models.
         self.checker()
+        for helper in ("forge", "character"):
+            shutil.copy2(ROOT / "bin" / helper, self.app / "bin" / helper)
         library = self.scratch / "library"
         self.play("--hub", "wait 10\nexpect kind 1\nexpect faults 0\nclick 3091\nuntil kind 2\nwait 20\nexpect faults 0\n"
                   "expect dirty 0\nkey F5\nwait 5\nexpect playing 1\nclick 202\nwait 3\nexpect playing 0\nquit\nwait 5\n")
-        # The arrows choose a game in New project. A second Fox Garden gets its own name.
+        # The arrows choose a game in New project. A second Beacon Valley gets its own name.
         self.play("--hub", "wait 10\nkey N\nwait 3\nexpect faults 0\nkey Down\nwait 2\nkey Down\nwait 2\ntype My_Yard\nwait 2\n"
                   "key Return\nuntil kind 2\nwait 5\nquit\nwait 5\n")
         self.play("--hub", "wait 10\nclick 3091\nuntil kind 2\nwait 5\nquit\nwait 5\n")
-        self.assertEqual({"Fox_Garden", "Fox_Garden_2", "My_Yard"}, {p.name for p in library.iterdir()} & {"Fox_Garden", "Fox_Garden_2", "Fox_Garden_3", "My_Yard"})
+        self.assertEqual({"Beacon_Valley", "Beacon_Valley_2", "My_Yard"}, {p.name for p in library.iterdir()} & {"Beacon_Valley", "Beacon_Valley_2", "Beacon_Valley_3", "My_Yard"})
         self.assertIn("\n0 My~Yard\n", (library / "My_Yard/scene.pxs").read_text())
 
     def test_sound_files_are_added_named_and_used_by_name(self):

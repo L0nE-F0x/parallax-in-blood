@@ -26,10 +26,18 @@ const [,,at,out]=process.argv,wait=ms=>new Promise(done=>setTimeout(done,ms));
       // Had it forgotten the seconds, it would give points once more.
       await later(620);assert.equal((await frame()).score,15,'it forgets what it counted');
       await p.keyboard.press('Escape');await until('paused');const last=await save();await p.keyboard.press('Escape');await until('play');
-      // Back and to the left it reads past the end of a list.
-      await p.keyboard.down('KeyA');await p.keyboard.down('KeyS');await until('broken');await p.keyboard.up('KeyA');await p.keyboard.up('KeyS');
+      // A loop on desktop, a bad index at phone width. Neither can trap
+      // the page or overwrite the last playable save.
+      const direction=name==='desk'?'KeyD':'KeyA',started=Date.now();
+      if(name==='desk')await p.keyboard.down('KeyE');
+      await p.keyboard.down(direction);await p.keyboard.down('KeyS');await until('broken');await p.keyboard.up(direction);await p.keyboard.up('KeyS');
+      if(name==='desk')await p.keyboard.up('KeyE');
+      assert.ok(Date.now()-started<5000,'the page took too long to recover from a bad tick');
       await wait(300);await p.screenshot({path:path.join(out,'broken-'+name+'.png')});
-      assert.match(await p.textContent('#card'),/The game stopped.*mistake in the code of this game.*last save is kept.*Start again/s);
+      const card=await p.textContent('#card');
+      assert.match(card,/The game stopped.*last save is kept.*Start again/s);
+      assert.match(card,name==='desk'?/game code took too long/:/mistake in the code of this game/);
+      if(name==='desk')assert.match(said.join(),/browser step limit at tick [0-9]+/);
       assert.equal(await save(),last,'the broken run is saved');assert.equal(said.length,1,said.join());
       const box=await p.locator('#card').boundingBox(),{width,height}=shape.viewport;
       assert.ok(box.x>=0&&box.y>=0&&box.x+box.width<=width&&box.y+box.height<=height,'the card leaves the screen');

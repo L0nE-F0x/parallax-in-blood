@@ -1,0 +1,268 @@
+namespace regions
+
+// What stands between the camera and the player fades as one thing. A round
+// window in a wall is fine, but a camera inside a treetop sees leaves on the
+// whole screen. So each model keeps a coarse grid of where it has anything that
+// nobody can bump into: leaves, needles, cloth. Every picture sends a few rays
+// through the things near the camera and asks which of them cover it. This is
+// for the picture alone. The rules never look here.
+pub const MATTER:u64 = 128      // words for one model: 16 by 16 by 16 bits
+priv const FINE:u64 = 16
+pub const VEILS:u64 = 24        // things that can fade at the same time
+
+// Ticks that it takes to go, and to come back.
+priv const GOING:f32 = 26.0f32
+priv const COMING:f32 = 54.0f32
+
+@repr(C)
+pub struct Veils {
+    pub item:[u32;24] = [0u32;24]
+    pub id:[i32;24] = [0i32;24]
+    pub part:[f32;24] = [0.0f32;24]     // how far it is gone, 0 to 1
+    pub count:u32 = 0
+    pub spare:u32 = 0
+}
+
+/// Mark the cells of the box of a model that its triangles pass through, but
+/// not those of its solid `parts`: walls stop a camera or get a window.
+pub fn matter_of(m:Model,parts:[Part],vertices:[f32],indices:[u32],mut out:[u32]) -> bool {
+    if out.len()!=MATTER { return false }
+    for i in 0u64..MATTER { out[i]=0 }
+    if !matter_add(m,vertices,indices,mut out) { return false }
+    let side=FINE.to_f32()
+    let (low,scale)=box_of(m)
+    for q in parts {
+        let from=[0u64;3]
+        let past=[0u64;3]
+        for j in 0u64..3 {
+            // A cell belongs to the part when its middle is within half a cell of it.
+            from[j]=std.num.clamp((q.low[j].to_f32()/10000.0f32-low[j])*scale[j]-1.0f32,0.0f32,side).ceil().to_u64()
+            past[j]=std.num.clamp((q.high[j].to_f32()/10000.0f32-low[j])*scale[j]+1.0f32,0.0f32,side).floor().to_u64()
+        }
+        for y in from[1]..past[1] { for z in from[2]..past[2] { for x in from[0]..past[0] {
+            let cell=(y*FINE+z)*FINE+x
+            if (out[cell/32]>>(cell%32).to_u32())&1!=0 { out[cell/32]-=1u32<<(cell%32).to_u32() }
+        } } }
+    }
+    true
+}
+
+// Where the box of a model starts, and cells for a height of 1.
+priv fn box_of(m:Model) -> ([f32;3],[f32;3]) {
+    let side=FINE.to_f32()
+    let wide=std.num.max(1.0f32,m.half_x.to_f32())/10000.0f32
+    let deep=std.num.max(1.0f32,m.half_z.to_f32())/10000.0f32
+    ([-wide,0.0f32,-deep],[side/(2.0f32*wide),side,side/(2.0f32*deep)])
+}
+
+/// Mark more cells, for a host that hands over a large model in pieces.
+pub fn matter_add(m:Model,vertices:[f32],indices:[u32],mut out:[u32]) -> bool {
+    if out.len()!=MATTER || vertices.len()%8!=0 || indices.len()%3!=0 { return false }
+    let (low,scale)=box_of(m)
+    let side=FINE.to_f32()
+    let corners=(vertices.len()/8).to_u32()
+    for t in 0u64..indices.len()/3 {
+        let p=[[0.0f32;3];3]
+        for k in 0u64..3 {
+            let v=indices[t*3+k]
+            if v>=corners { return false }
+            for j in 0u64..3 { p[k][j]=(vertices[v.to_u64()*8+j]-low[j])*scale[j] }
+        }
+        // Points at most half a cell apart.
+        let long=0.0f32
+        for j in 0u64..3 { long=std.num.max(long,std.num.max((p[1][j]-p[0][j]).abs(),(p[2][j]-p[0][j]).abs())) }
+        let n=std.num.clamp((long*2.0f32).ceil(),1.0f32,40.0f32).to_u64()
+        for a in 0u64..=n {
+            for b in 0u64..=n-a {
+                let u=a.to_f32()/n.to_f32()
+                let v=b.to_f32()/n.to_f32()
+                let at=[0u64;3]
+                for j in 0u64..3 { at[j]=std.num.clamp(p[0][j]+u*(p[1][j]-p[0][j])+v*(p[2][j]-p[0][j]),0.0f32,side-1.0f32).to_u64() }
+                let cell=(at[1]*FINE+at[2])*FINE+at[0]
+                out[cell/32]=out[cell/32]|(1u32<<(cell%32).to_u32())
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Ray { way:[f32;3], long:f32 }
+
+/// The rays of one picture, from an eye above the ground.
+pub struct Look { eye:[f64;3], rays:[Ray;20], reach:f64, tall:f64 }
+
+@inline priv fn turned_back(q:[f32;4],p:[f32;3]) -> [f32;3] {
+    // The inverse turn: the same with the axis reversed.
+    let (x,y,z,w)=(-q[0],-q[1],-q[2],q[3])
+    let a=y*p[2]-z*p[1]+w*p[0]
+    let b=z*p[0]-x*p[2]+w*p[1]
+    let c=x*p[1]-y*p[0]+w*p[2]
+    [p[0]+2.0f32*(y*c-z*b),p[1]+2.0f32*(z*a-x*c),p[2]+2.0f32*(x*b-y*a)]
+}
+
+// Does a ray that starts at `eye` meet matter? Both are in the box of the model, one cell long.
+priv fn meets(grid:[u32],eye:[f32;3],way:[f32;3],long:f32) -> bool {
+    let first=0.0f32
+    let last=long
+    for j in 0u64..3 {
+        if way[j].abs()<1e-6f32 { if eye[j]<0.0f32 || eye[j]>=16.0f32 { return false }; continue }
+        let a=-eye[j]/way[j]
+        let b=(16.0f32-eye[j])/way[j]
+        first=std.num.max(first,std.num.min(a,b))
+        last=std.num.min(last,std.num.max(a,b))
+    }
+    if first>=last { return false }
+    let fast=std.num.max(way[0].abs(),std.num.max(way[1].abs(),way[2].abs()))
+    let step=0.6f32/std.num.max(1e-6f32,fast)
+    let t=first
+    for _ in 0u32..60 {
+        if t>last { break }
+        let x=std.num.clamp(eye[0]+way[0]*t,0.0f32,15.0f32).to_u64()
+        let y=std.num.clamp(eye[1]+way[1]*t,0.0f32,15.0f32).to_u64()
+        let z=std.num.clamp(eye[2]+way[2]*t,0.0f32,15.0f32).to_u64()
+        let cell=(y*FINE+z)*FINE+x
+        if (grid[cell/32]>>(cell%32).to_u32())&1!=0 { return true }
+        t+=step
+    }
+    false
+}
+
+// Rays to the player, then a net over the screen that ends before the player.
+priv const TO_PLAYER:u64 = 5
+priv const RAYS:u64 = 20
+
+/// `feet` is where the player stands above the ground.
+pub fn look_through(c:Camera,feet:[f64;3],tall:f64) -> Look {
+    let eye=[c.eye[0],c.eye[1]-c.ground,c.eye[2]]
+    let out=[Ray { way:[0.0f32;3],long:0.0f32 };20]
+    let middle=[feet[0]-eye[0],feet[1]+0.5*tall-eye[1],feet[2]-eye[2]]
+    let far=std.num.max(0.01,(middle[0]*middle[0]+middle[1]*middle[1]+middle[2]*middle[2]).sqrt())
+    for (i,side,up) in [(0u64,0.0f64,0.0f64),(1,0.0,0.38),(2,0.0,-0.2),(3,-0.25,0.05),(4,0.25,0.05)] {
+        for j in 0u64..3 { out[i].way[j]=((middle[j]+tall*(c.right[j]*side+(if j==1 { up } else { 0.0 })))/far).to_f32() }
+        // Whatever the player stands in or brushes past does not count.
+        out[i].long=std.num.max(0.0,far-0.5*tall).to_f32()
+    }
+    for i in TO_PLAYER..RAYS {
+        let n=i-TO_PLAYER
+        let u=((n%5).to_f64()-2.0)*0.42*c.tan_x
+        let v=((n/5).to_f64()-1.0)*0.7*c.tan_y
+        let k=1.0/(1.0+u*u+v*v).sqrt()
+        for j in 0u64..3 { out[i].way[j]=((c.forward[j]+c.right[j]*u+c.up[j]*v)*k).to_f32() }
+        out[i].long=(far*0.85).to_f32()
+    }
+    Look { eye,rays:out,reach:far,tall }
+}
+
+/// The solid parts of a model.
+pub fn parts_of(w:World,slot:u64) -> Vec<Part> {
+    let m=w.models[slot]
+    [w.parts[m.first.to_u64()+k] for k in 0u64..m.parts.to_u64()]
+}
+
+/// Look which things cover this camera, `ticks` after the last look. `feet` is
+/// where the player stands above the ground. A `tall` of 0 shows everything, as
+/// on a title or out of the player's own eyes. `matter` has the grids of all models.
+pub fn cover(mut s:Stream,w:World,items:[Item],matter:[u32],c:Camera,feet:[f64;3],tall:f64,ticks:u32) {
+    let wanted=[false;24]
+    if tall>0.0 && matter.len()>=w.slots.to_u64()*MATTER {
+        let look=look_through(c,feet,tall)
+        for cell in 0u64..s.cells.to_u64() {
+            if s.owner[cell]==0 { continue }
+            let row=s.owner[cell].to_u64()-1
+            if s.state[row]!=LIVE || away(w.rows[row],c.eye[0],c.eye[2])>look.reach { continue }
+            let changed=any_change(s,row)
+            for i in cell*CELL_ITEMS..cell*CELL_ITEMS+w.rows[row].count.to_u64() {
+                let p=items[i]
+                let m=w.models[p.slot.to_u64()]
+                let place=[p.x.to_f64()*0.01,p.y.to_f64()*0.01,p.z.to_f64()*0.01]
+                if p.flags&HIDDEN!=0 || !near_enough(look,m.half_x.to_f64()/10000.0,m.half_z.to_f64()/10000.0,place,p.height.to_f64()*0.01) { continue }
+                if changed && absent_item(s,w.rows[row],row,p) { continue }
+                let at:Option<u64> = for k in 0u64..s.veils.count.to_u64() { if s.veils.item[k]==i.to_u32() && s.veils.id[k]==p.id { break .Some(k) } } else { .None }
+                let whole=p.flags&SOLID!=0 && m.parts==0 && !is_slender(m)
+                if !(p.flags&SOLID!=0 && (whole || m.parts>0) && inside_solid(w,p,look.eye)) && (whole ||
+                    !hides(look,matter[p.slot.to_u64()*MATTER..(p.slot.to_u64()+1)*MATTER],m.half_x.to_f64()/10000.0,m.half_z.to_f64()/10000.0,
+                           place,p.height.to_f64()*0.01,p.spin,at.is_some())) { continue }
+                if at is .Some(k) { wanted[k]=true; continue }
+                let k=s.veils.count.to_u64()
+                if k==VEILS { continue }
+                s.veils.item[k]=i.to_u32()
+                s.veils.id[k]=p.id
+                s.veils.part[k]=0.0f32
+                wanted[k]=true
+                s.veils.count+=1
+            }
+        }
+    }
+    let kept=0u64
+    for k in 0u64..s.veils.count.to_u64() {
+        let now=ease_veil(s.veils.part[k],wanted[k],ticks)
+        // Its square may have gone, and something else stands in that cell.
+        if (now==0.0f32 && !wanted[k]) || items[s.veils.item[k].to_u64()].id!=s.veils.id[k] { continue }
+        s.veils.item[kept]=s.veils.item[k]
+        s.veils.id[kept]=s.veils.id[k]
+        s.veils.part[kept]=now
+        kept+=1
+    }
+    s.veils.count=kept.to_u32()
+}
+
+/// Clearly taller than wide, so the box around it is mostly air and not a wall:
+/// a tree, a lamp post, a tower. The camera passes through, and the thing goes away.
+pub fn is_slender(m:Model) -> bool { std.num.max(m.half_x,m.half_z)<6250 }
+
+/// The next step of how far something is gone, `ticks` later.
+pub fn ease_veil(was:f32,wanted:bool,ticks:u32) -> f32 {
+    if wanted { std.num.min(1.0f32,was+ticks.to_f32()/GOING) } else { std.num.max(0.0f32,was-ticks.to_f32()/COMING) }
+}
+
+/// The share that is still drawn, with a soft start and end.
+pub fn left(part:f32) -> f32 { 1.0f32-part*part*(3.0f32-2.0f32*part) }
+
+// The camera is inside something solid: better nothing than its back.
+priv fn inside_solid(w:World,p:Item,eye:[f64;3]) -> bool {
+    for k in 0u64..bodies(w,p) {
+        let b=body(w,p,k)
+        if eye[1]<b.low-0.1 || eye[1]>b.top+0.1 { continue }
+        let (x,z)=push_out(b,eye[0],eye[2],0.15)
+        if x!=eye[0] || z!=eye[2] { return true }
+    }
+    false
+}
+
+// What lies flat, or holds a whole wood in one model, only gets the window.
+priv fn near_enough(l:Look,wide:f64,deep:f64,place:[f64;3],h:f64) -> bool {
+    let half=std.num.max(wide,deep)
+    if h<0.5*l.tall || half>1.0 { return false }
+    let dx=place[0]-l.eye[0]
+    let dz=place[2]-l.eye[2]
+    let r=l.reach+h*(half*1.42+1.0)
+    dx*dx+dz*dz<=r*r
+}
+
+/// Does a thing cover the player, or more than a quarter of the screen? `wide`
+/// and `deep` are its half extents for a height of 1, `h` is its height. What is
+/// going `already` stays away a little longer, so nothing flickers at the limit.
+pub fn hides(l:Look,grid:[u32],wide:f64,deep:f64,place:[f64;3],h:f64,spin:[f32;4],already:bool) -> bool {
+    if grid.len()!=MATTER || !near_enough(l,wide,deep,place,h) { return false }
+    let scale=[(8.0/std.num.max(0.0001,wide)/h).to_f32(),(16.0/h).to_f32(),(8.0/std.num.max(0.0001,deep)/h).to_f32()]
+    let from=turned_back(spin,[(l.eye[0]-place[0]).to_f32(),(l.eye[1]-place[1]).to_f32(),(l.eye[2]-place[2]).to_f32()])
+    for j in 0u64..3 { from[j]=from[j]*scale[j]+(if j==1 { 0.0f32 } else { 8.0f32 }) }
+    let player=0u32
+    let screen=0u32
+    for i in 0u64..RAYS {
+        let way=turned_back(spin,l.rays[i].way)
+        for j in 0u64..3 { way[j]*=scale[j] }
+        if meets(grid,from,way,l.rays[i].long) { if i<TO_PLAYER { player+=1 } else { screen+=1 } }
+    }
+    if already { player>=1 || screen>=2 } else { player>=2 || screen>=4 }
+}
+
+/// Which share of a thing is still drawn, 0 to 1.
+@inline priv fn left_of(v:Veils,item:u64) -> f32 {
+    for k in 0u64..v.count.to_u64() {
+        if v.item[k].to_u64()!=item { continue }
+        return left(v.part[k])
+    }
+    1.0f32
+}

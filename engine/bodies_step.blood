@@ -34,6 +34,7 @@ priv struct BodyPoint {
     push:f64 = 0.0
     x:f64 = 0.0
     y:f64 = 0.0
+    most:f64 = 1e300 // a pusher with limited strength, see rigid.blood
 }
 
 @inline
@@ -66,7 +67,7 @@ priv fn box_constraints(mut w:BoxWorld,h:f64,mut points:Vec<BodyPoint>,drives:[P
             let fb=frames[j]
             let margin=travel[i]+travel[j]+0.0001
             let d=sub3(b.center,a.center)
-            let hit=box_axis(fa,fb,d,margin) ?? continue
+            let hit=box_axis(fa,fb,d,margin,0.00001) ?? continue
             let n=hit.normal
             let patch=box_patch(fa,fb,a.center,b.center,hit,margin)
             let edge=if n[0].abs()<0.7 { [1.0f64,0.0,0.0] } else { [0.0f64,1.0,0.0] }
@@ -116,7 +117,7 @@ priv fn apply_row(mut boxes:[BoxBody],i:u64,j:u64,ma:f64,mb:f64,row:BodyRow,delt
 // components share one Coulomb disk instead of independent scalar limits.
 priv fn solve_body_point(mut boxes:[BoxBody],mut p:BodyPoint,drives:[PinDrive]) -> f64 {
     let before=relative_speed(boxes[p.i],boxes[p.j],p.r,p.s)
-    let normal=std.num.max(0.0,p.push+(p.target-bd(before,p.normal.e))*p.normal.mass)
+    let normal=std.num.min(p.most,std.num.max(0.0,p.push+(p.target-bd(before,p.normal.e))*p.normal.mass))
     let change=normal-p.push
     if normal==0.0 && change==0.0 { return 0.0 }
     p.push=normal

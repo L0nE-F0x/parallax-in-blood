@@ -4,8 +4,39 @@ namespace play
 // changes things only through these functions, so whatever code does, the
 // state still saves, loads and draws. Things are named by their ID, never by
 // their place in a table.
+//
+// During a tick in a large world it also holds the land, as the handle of a box,
+// because a page keeps a World as plain memory. Between two ticks this is 0.
 @repr(C)
-pub struct World { priv s:State = State {} }
+pub struct World { priv s:State = State {}, priv land:u64 = 0, priv observer:u64 = 0 }
+
+// A World in a WebAssembly page is plain memory. Keep the optional vectors
+// outside it, like land. The host owns this one-tick box, even if a hook
+// fails or replaces the World. Ordinary players never create one.
+pub linear struct WorldTrace { priv handle:u64 }
+
+/// Bracket one complete scripted tick. Includes effects on both sides of step.
+pub fn observe_world(mut w:World,move log:HitLog) -> WorldTrace {
+    clear_hits(mut log)
+    w.observer=std.hot.box_new(move log)
+    WorldTrace { handle:w.observer }
+}
+
+/// Always finish the trace, including on a refused tick.
+pub fn finish_world(mut w:World,move trace:WorldTrace) -> HitLog {
+    let WorldTrace { handle }=move trace
+    w.observer=0
+    std.hot.box_into_inner<HitLog>(handle)
+}
+
+priv fn World.borrow_hits(w:World) -> HitLog {
+    if w.observer==0 { HitLog { enabled:false } }
+    else { std.hot.box_take<HitLog>(w.observer) }
+}
+
+priv fn World.return_hits(w:World,move log:HitLog) {
+    if w.observer!=0 { std.hot.box_put(w.observer,move log) }
+}
 
 /// The controls of this tick. x and z go from -100 to 100. `_pressed` is true
 /// only in the first tick of a press. `looking` is true when the camera can be
@@ -20,9 +51,14 @@ pub struct Keys {
     pub dash_pressed:bool = false
     pub action_pressed:bool = false
     pub jump_pressed:bool = false
+    /// Requested offer on the first tick of a press. Check EVENT_BUY
+    /// after step to know whether the rule actually ran.
+    pub pick:i32 = 0
     pub looking:bool = false
     pub turn:f64 = 0.0
     pub tilt:f64 = 0.0
+    // Retain the physical press even when the script clears or remaps pick.
+    priv held_pick:i32 = 0
 }
 
 /// One thing as it is right now. A copy: changing it changes nothing.
@@ -38,6 +74,18 @@ pub struct Thing {
     pub value:i32 = 0
     pub here:bool = false     // in the game: not collected, defeated or hidden
     pub template:i32 = 0      // the ID it was copied from, 0 for a placement
+}
+
+/// One solid body of a large world that never moves, such as a trunk or a wall.
+/// A model with several solid parts gives several, all with its ID.
+@derive(Copy)
+pub struct Scenery {
+    pub id:i32 = 0            // of the placement in its square
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0           // of its foot
+    pub z:f64 = 0.0
+    pub radius:f64 = 0.0      // of the circle around it
+    pub tall:f64 = 0.0
 }
 
 // What can happen in a tick, for World.happened and World.events.
@@ -60,6 +108,7 @@ pub const EVENT_SPARK:u32 = E_SPARK
 pub const EVENT_MESSAGE:u32 = E_MESSAGE
 pub const EVENT_PUSH:u32 = E_PUSH
 pub const EVENT_RESPAWN:u32 = E_RESPAWN
+pub const EVENT_BUY:u32 = E_BUY
 
 // The numbers of the player, for World.set and World.get. Units as in the settings.
 pub const PLAYER_SPEED:u64 = 1
@@ -87,6 +136,39 @@ pub fn World.state(w:World) -> view State { w.s }
 
 pub fn World.start(mut w:World,payload:[u8],seed:u32) -> bool { start(mut w.s,payload,seed) }
 pub fn World.load(mut w:World,data:[u8],payload:[u8]) -> bool { load(mut w.s,data,payload) }
+pub fn World.enter_level(mut w:World,payload:[u8],seed:u32,carried:[u8]) -> bool { enter(mut w.s,payload,seed,carried) }
+pub fn World.resume_level(mut w:World,data:[u8],payload:[u8],carried:[u8]) -> bool { resume(mut w.s,data,payload,carried) }
+
+/// Tick 0 of a game on land with a shape: put it there. False while a square is missing.
+pub fn World.stand(mut w:World,l:Land) -> bool { !waits_for_land(w.s,l) || stand_on_land(mut w.s,l) }
+
+/// From here to `leave` the game is in this large world.
+pub fn World.enter(mut w:World,move l:Land) {
+    if w.s.no_ground==1 { l.hills=false }
+    l.sync_scenery(w.s)
+    w.land=std.hot.box_new(move l)
+}
+
+pub fn World.leave(mut w:World) -> Land {
+    if w.land==0 { return Land {} }
+    let l=std.hot.box_into_inner<Land>(w.land)
+    w.land=0
+    l
+}
+
+/// The land goes into `near` for one of our rules, and back. What the rules have
+/// changed since decides which scenery is still there.
+priv fn World.lend(mut w:World,mut near:Solids) {
+    if w.land==0 { return }
+    near.land=std.hot.box_take<Land>(w.land)
+    near.land.sync_scenery(w.s)
+}
+
+priv fn World.give_back(mut w:World,mut near:Solids) {
+    if w.land==0 { return }
+    near.land.sync_scenery(w.s)
+    std.hot.box_put(w.land,std.mem.replace(mut near.land,Land {}))
+}
 
 /// Before the project's tick. False when the game is over or cannot go on.
 pub fn World.open_tick(mut w:World) -> bool {
@@ -105,15 +187,16 @@ pub fn World.keys(w:World,x:i32,z:i32,buttons:u32) -> Keys {
     Keys { x:std.num.clamp(x,-100,100),z:std.num.clamp(z,-100,100),
         dash:is(now,DASH),action:is(now,ACTION),jump:is(now,JUMP),
         dash_pressed:is(new,DASH),action_pressed:is(new,ACTION),jump_pressed:is(new,JUMP),
+        held_pick:pick_of(buttons),pick:if pick_of(buttons)==pick_of(w.s.buttons) { 0 } else { pick_of(buttons) },
         looking:look.is_some(),turn:turn.to_f64()*FINE,tilt:tilt.to_f64()*FINE }
 }
 
-// `buttons` of a tick: bits 0 to 2 are keys, 3 to 7 free, and the rest is the
+// `buttons` of a tick: bits 0 to 2 are keys, 3 to 7 an offer, and the rest is the
 // look direction, see camera.blood.
 priv const FINE:f64 = 0.087890625       // 360/4096 degrees, exact in binary
 
 priv fn bits_of(keys:Keys) -> u32 {
-    let bits=(if keys.dash { DASH } else { 0u32 })|(if keys.action { ACTION } else { 0u32 })|(if keys.jump { JUMP } else { 0u32 })
+    let bits=(if keys.dash { DASH } else { 0u32 })|(if keys.action { ACTION } else { 0u32 })|(if keys.jump { JUMP } else { 0u32 })|pick_bits(keys.pick)
     if !keys.looking || !(keys.turn.abs()<=3600.0) || !(keys.tilt.abs()<=90.0) { return bits }
     let turn=((keys.turn+3600.0)/FINE+0.5).to_i32()%4096
     bits|look_units(turn,std.num.clamp((keys.tilt/FINE+1024.5).to_i32()-1024,-1024,1023))
@@ -126,8 +209,14 @@ priv fn bits_of(keys:Keys) -> u32 {
 pub fn World.step(mut w:World,keys:Keys) {
     if w.s.status!=PLAYING { return }
     let near=Solids {}
-    let log=HitLog { enabled:false }
+    let log=w.borrow_hits()
+    w.lend(mut near)
     turn(mut w.s,keys.x,keys.z,bits_of(keys),mut near,mut log)
+    w.return_hits(move log)
+    // A held request is silent for the script, but still down for the
+    // next tick and for a saved game. Only releasing it rearms the choice.
+    if keys.held_pick!=0 { w.s.buttons=(w.s.buttons&7)|pick_bits(keys.held_pick) }
+    w.give_back(mut near)
 }
 
 /// Ticks since the start, 120 a second.
@@ -214,6 +303,31 @@ pub fn World.near(w:World,x:f64,z:f64,radius:f64) -> Vec<Thing> {
     out
 }
 
+/// Height of the ground in metres: the land of a large world, and the bed of a
+/// stream or hollow in it. 0 where nothing shapes it.
+pub fn World.ground(w:World,x:f64,z:f64) -> f64 {
+    if !place_fits(x,0.0,z) { return 0.0 }
+    if w.land==0 { return floor_at(w.s,Land {},x,z) }
+    let l=std.hot.box_take<Land>(w.land)
+    let y=floor_at(w.s,l,x,z)
+    std.hot.box_put(w.land,move l)
+    y
+}
+
+/// The solid scenery of a large world within `radius` metres, up to 64. What rules took
+/// out is not in it, and what acts is in `near` instead.
+pub fn World.scenery(w:World,x:f64,z:f64,radius:f64) -> Vec<Scenery> {
+    let out:Vec<Scenery> = []
+    if w.land==0 || !place_fits(x,0.0,z) || !(radius>=0.0) { return out }
+    let r=smaller(radius,64.0)
+    let l=std.hot.box_take<Land>(w.land)
+    for b in blocks_in(l,x-r,z-r,x+r,z+r) {
+        if distance(b.x-x,b.z-z)<=r+b.reach { out.push(Scenery { id:b.id.to_i32(),x:b.x,y:b.y,z:b.z,radius:b.reach,tall:b.tall }) }
+    }
+    std.hot.box_put(w.land,move l)
+    out
+}
+
 /// Over the ground between two things.
 pub fn metres(a:Thing,b:Thing) -> f64 { distance(a.x-b.x,a.z-b.z) }
 
@@ -267,8 +381,11 @@ pub fn World.walk(mut w:World,id:i32,x:f64,z:f64,speed:f64) -> bool {
     let from_x=w.s.objects[i].x
     let from_z=w.s.objects[i].z
     let near=Solids {}
+    w.lend(mut near)
     gather(w.s,mut near)
     walk(mut w.s,near,i,x,z,smaller(speed,100.0))
+    if near.land.hills { follow_land(mut w.s,near.land,i,from_x,from_z) }
+    w.give_back(mut near)
     let dx=w.s.objects[i].x-from_x
     let dz=w.s.objects[i].z-from_z
     // Hosts let it run or stand by its movement in this tick.
@@ -314,8 +431,9 @@ pub fn World.hurt(mut w:World,id:i32,amount:i32,by:i32) -> bool {
     let from=if w.find(by) is .Some(k) { w.s.objects[k] } else { w.s.objects[i] }
     if i==w.s.player.to_u64() {
         let before=w.s.hurt_total
-        let log=HitLog { enabled:false }
-        hurt(mut w.s,amount,from.source,from.x,from.z,HitDetail {},mut log)
+        let log=w.borrow_hits()
+        hurt(mut w.s,amount,from.source,from.x,from.z,HitDetail { kind:HIT_GAME },mut log)
+        w.return_hits(move log)
         return w.s.hurt_total>before
     }
     let dx=w.s.objects[i].x-from.x

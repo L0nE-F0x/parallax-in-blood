@@ -57,7 +57,7 @@ pub fn audio_open() -> i32 {
     provide { Speaker,std.sys.SystemStdio } {
         if stream()!=0 { return 0 }
         if !Speaker.start(AUDIO) { return no_sound() }
-        let s=Speaker.device(DEFAULT_PLAYBACK,AudioSpec { format:FLOAT32,channels:2,freq:24000 },0,0)
+        let s=Speaker.device(DEFAULT_PLAYBACK,AudioSpec { format:FLOAT32,channels:2,freq:48000 },0,0)
         if s==0 || !Speaker.keep(Speaker.globals(),STREAM,s) {
             let code=no_sound()
             if s!=0 { Speaker.destroy(s) }
@@ -69,7 +69,7 @@ pub fn audio_open() -> i32 {
 }
 
 // Empty input queries the current backlog. SDL counts bytes before conversion,
-// so the return value is always in 24 kHz stereo frames.
+// so the return value is always in 48 kHz stereo frames.
 @export("px_audio_queue")
 pub fn audio_queue(samples:[f32]) -> i32 {
     provide { Speaker,std.sys.SystemStdio } {
@@ -82,7 +82,7 @@ pub fn audio_queue(samples:[f32]) -> i32 {
         let frames=bytes/8
         // SDL opens the device paused. Start it on real sound, or its first
         // callback races the first synthesis.
-        if frames>=1024 && Speaker.paused(s) && !Speaker.resume(s) { return no_sound() }
+        if frames>=2048 && Speaker.paused(s) && !Speaker.resume(s) { return no_sound() }
         frames
     }
 }

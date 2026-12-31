@@ -25,20 +25,23 @@ priv fn occurrences(s:State,event:i32,subject:i32,count:i32) -> u32 {
         10 => if s.total>0 && s.collected>=s.total { 1 } else { 0 }
         11 => if s.enemies>0 && s.defeated>=s.enemies { 1 } else { 0 }
         12 => s.deaths
+        BLOCKED | STRUCK | MISSED => s.reserve[blow_count(event)]
         _ => 0
     }
 }
 
-priv fn counted(event:i32) -> bool { (event>=2 && event<=6) || event==12 }
+priv fn counted(event:i32) -> bool { (event>=2 && event<=6) || event==12 || blow_event(event) }
 
 /// Does any rule wait for a phase?
 priv fn has_phases(s:State) -> bool { for i in 0u64..s.rule_count.to_u64() { if rule(s,i,0)==ON_PHASE { return true } } ; false }
 
-priv fn run_rules(mut s:State,land:Land,mut log:HitLog,foot:(i32,i32),landing:i32) {
+/// `pick` is the offer that the player takes in this tick, or 0.
+priv fn run_rules(mut s:State,land:Land,mut log:HitLog,foot:(i32,i32),landing:i32,pick:i32) {
     // All rules see the phase as it was before them, so their order is no matter.
     let phase=s.phase.to_i32()
     let turn=s.phases
     let since=s.tick-s.phase_from
+    let offer=0i32
     for i in 0u64..s.rule_count.to_u64() {
         if s.status!=PLAYING { return }
         let event=rule(s,i,0)
@@ -51,6 +54,11 @@ priv fn run_rules(mut s:State,land:Land,mut log:HitLog,foot:(i32,i32),landing:i3
                 s.seen[i]+=1
                 act(mut s,land,i,mut log)
             }
+            continue
+        }
+        if offer_event(event) {
+            offer+=1
+            if offer==pick && take_offer(mut s,i) { act(mut s,land,i,mut log) }
             continue
         }
         if inventory_event(event) {
@@ -68,7 +76,7 @@ priv fn run_rules(mut s:State,land:Land,mut log:HitLog,foot:(i32,i32),landing:i3
             }
             continue
         }
-        let now=occurrences(s,event,subject,count)
+        let now=if subject<0 { s.parts.roam.hits[i] } else { occurrences(s,event,subject,count) }
         // Any subject without a count fires every time. So does a subject that
         // respawns, which is how a portal works more than once.
         let again=subject>0 && has(s.flags[(subject-1).to_u64()],RESPAWNS)
@@ -84,11 +92,20 @@ priv fn run_rules(mut s:State,land:Land,mut log:HitLog,foot:(i32,i32),landing:i3
     }
 }
 
+priv fn score_after(score:u32,value:i32) -> u32 {
+    std.num.clamp(score.to_i64()+value.to_i64(),0,MOST.to_i64()).to_u32()
+}
+
+priv fn time_after(limit:u32,value:i32) -> u32 {
+    if limit==0 { return 0 }
+    std.num.clamp(limit.to_i64()+value.to_i64()*12,1,MOST.to_i64()).to_u32()
+}
+
 priv fn act(mut s:State,land:Land,i:u64,mut log:HitLog) {
     let value=rule(s,i,5)
     let object=rule(s,i,4)
-    let k=if object>0 { (object-1).to_u64() } else { 0u64 }
-    let at:Option<u64> = if object>0 { .Some(k) } else { .None }
+    let k=if object>0 && !world_action(rule(s,i,3)) { (object-1).to_u64() } else { 0u64 }
+    let at:Option<u64> = if object>0 && !world_action(rule(s,i,3)) { .Some(k) } else { .None }
     let me=s.player.to_u64()
     match rule(s,i,3) {
         1 => { if object>0 { set_door(mut s,k,true) } }
@@ -100,7 +117,7 @@ priv fn act(mut s:State,land:Land,i:u64,mut log:HitLog) {
             s.message_tick=s.tick
             emit(mut s,E_MESSAGE,s.message,s.objects[me].x,s.objects[me].y,s.objects[me].z)
         }
-        6 => { s.score=std.num.clamp(s.score.to_i64()+value.to_i64(),0,MOST.to_i64()).to_u32() }
+        6 => { s.score=score_after(s.score,value) }
         7 => { heal(mut s,std.num.max(1,value)) }
         8 => { wound(mut s,std.num.max(1,value),0,HitDetail { kind:HIT_RULE,rule:i.to_i32() },mut log) }
         9 => { finish(mut s,WON) }
@@ -111,7 +128,7 @@ priv fn act(mut s:State,land:Land,i:u64,mut log:HitLog) {
                 if s.motion[k]==BOB { mark(mut s,k,STOPPED,value<=0) }
             }
         }
-        12 => { if object>0 && present(s,k) { let _=spawn_from(mut s,k) } }
+        12 => { if object>0 && present(s,k) { let _=spawn_from(mut s,land,k) } }
         13 => {
             if object>0 && alive(s) {
                 s.objects[me].x=s.objects[k].x
@@ -130,20 +147,22 @@ priv fn act(mut s:State,land:Land,i:u64,mut log:HitLog) {
                 s.phase_from=s.tick
             }
         }
-        15 => { if s.limit>0 { s.limit=std.num.clamp(s.limit.to_i64()+value.to_i64()*12,1,MOST.to_i64()).to_u32() } }
+        15 => { s.limit=time_after(s.limit,value) }
         // The presentation track observes this rule's firing count after
         // the tick, without sharing the gameplay event queue.
         PARTICLE_BURST => {}
+        FLASH => { if flash_ready(s) { s.reserve[7]=s.tick } }
         // The committed counter controls both collisions and drawing.
         // Re-plan routes on the next tick against the changed floor.
-        REMOVE_SCENERY => { s.flow_tick=0 }
+        REMOVE_SCENERY | RESTORE_SCENERY => { change_world(mut s,land,value.to_u32(),object.to_u32(),rule(s,i,3)==REMOVE_SCENERY) }
         PLAY_SOUND => { start_sound(mut s,value,at) }
         LOOP_SOUND => { start_loop(mut s,value,at) }
         STOP_SOUND => { stop_sound(mut s,value,at) }
         SET_MUSIC => { set_music(mut s,value) }
         _ => {
             let action=rule(s,i,3)
-            if set_by(action) is .Some(n) { set_number(mut s,n,value) }
+            if light_action(action) { set_light(mut s,action,value) }
+            else if set_by(action) is .Some(n) { set_number(mut s,n,value) }
             else if inventory_action(action) {
                 let slot=(action-ADD_A).to_u64()
                 s.inventory[slot]=std.num.clamp(s.inventory[slot].to_i32()+value,0,ITEM_LIMIT.to_i32()).to_u32()
@@ -223,7 +242,7 @@ priv fn pose_all(mut s:State) {
 priv fn player_pose(s:State,moving:bool) -> u32 {
     let me=s.player.to_u64()
     if s.status==WON { 4 } else if s.status==LOST || s.down_until>0 { 7 } else if s.flash[me]>s.tick { 3 }
-    else if s.tick<s.dash_until { 2 } else if s.tick<s.swing_until { 5 } else if s.grounded==0 { 6 }
+    else if s.tick<s.dash_until { 2 } else if s.tick<s.swing_until { 5 } else if s.grounded==0 && (!uses(s,WATER) || s.parts.water.swims==0) { 6 }
     else if moving { 1 } else { 0 }
 }
 
@@ -231,17 +250,23 @@ priv fn player_pose(s:State,moving:bool) -> u32 {
 pub fn left(s:State) -> Vec<i32> {
     let out:Vec<i32> = []
     if s.status==WON { return out }
-    let win=s.settings[19]
     for i in 0u64..s.base.to_u64() {
-        let role=s.role[i]
-        if has(s.flags[i],TEMPLATE) || has(s.flags[i],OPTIONAL) { continue }
-        let open=if role==PICKUP || role==ALLY { has(win,WIN_COLLECT) && !is(s.live[i],COUNTED) }
-            else if role==ENEMY { has(win,WIN_DEFEAT) && !is(s.live[i],COUNTED) }
-            else if role==SPAWNER { has(win,WIN_DEFEAT) && promises(s,i) && !is(s.live[i],COUNTED) && owes(s,i) }
-            else { role==GOAL && has(win,WIN_GOAL) }
-        if open { out.push(s.objects[i].id.to_i32()) }
+        if outstanding(s,i) { out.push(s.objects[i].id.to_i32()) }
     }
     out
+}
+
+// Both the list of remaining placements and the direction hint use what
+// still counts in play, even when a collected pickup has respawned.
+priv fn outstanding(s:State,i:u64) -> bool {
+    if has(s.flags[i],TEMPLATE) || has(s.flags[i],OPTIONAL) { return false }
+    let win=s.settings[19]
+    let role=s.role[i]
+    if role==GOAL { return has(win,WIN_GOAL) }
+    if is(s.live[i],COUNTED) { return false }
+    if role==PICKUP || role==ALLY { return has(win,WIN_COLLECT) }
+    if role==ENEMY { return has(win,WIN_DEFEAT) }
+    role==SPAWNER && has(win,WIN_DEFEAT) && promises(s,i) && owes(s,i)
 }
 
 /// A limited spawner with enemies to come or still standing.

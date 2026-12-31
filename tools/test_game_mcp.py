@@ -15,6 +15,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -51,6 +52,15 @@ def scaffold_once(sdk, stage, args):
         shutil.copytree(stage, MADE[key].name, dirs_exist_ok=True)
     else:
         shutil.copytree(MADE[key].name, stage)
+
+
+def brightness(image, columns, rows, width=400, height=225, gap=6):
+    """The mean of every picture on a contact sheet of a replay, one list for each column."""
+    full = columns * (width + gap) - gap
+    pixels = project.review.rgb(image, full, rows * (height + gap) - gap)
+    return [[sum(sum(pixels[(y * full + column * (width + gap)) * 3:(y * full + column * (width + gap) + width) * 3])
+                 for y in range(row * (height + gap), row * (height + gap) + height)) / (width * height * 3)
+             for row in range(rows)] for column in range(columns)]
 
 
 @unittest.skipUnless(PLAY.is_file() and os.name == "posix", "Build bin/play on a POSIX host")
@@ -116,6 +126,43 @@ class SceneTests(GameCase):
                 else:
                     self.assertEqual(project.Scene.parse(raw, 4).encode(), raw)
 
+    def test_languages_preview_apply_reopen_retry_and_revert(self):
+        before = self.call("inspect")
+        original = self.scene.read_bytes()
+        ops = [dict(op="text", index=49, value="English"),
+               dict(op="text", index=49, alternate=True, value="Indonesia"),
+               dict(op="text", index=41, value="At the river"),
+               dict(op="text", index=41, alternate=True, value="Di sungai"),
+               dict(op="text", index=47, alternate=True, value="Kurang # lagi"),
+               dict(op="text", index=6, alternate=True, value="Naik perahu: Seberangi teluk")]
+        inputs = dict(revision=before["revision"], operations=ops)
+        self.call("patch", **inputs, dry_run=True)
+        self.assertEqual(self.scene.read_bytes(), original)
+        for index, value in [(50, "again"), (37, "m" * 11), (49, "m" * 17), (5, "a~b")]:
+            self.refuse("patch", revision=before["revision"], operations=ops + [
+                dict(op="text", index=index, alternate=True, value=value)])
+        inputs["request_id"] = "river_menu_01"
+        changed = self.call("patch", **inputs)
+        self.assertTrue(self.call("patch", **inputs)["repeated"])
+        self.refuse("patch", revision=before["revision"], operations=ops[:1])
+        kept = project.Project(self.root).scene.game.texts
+        self.assertEqual([kept[k] for k in (49, 99, 41, 91, 97, 56)], [op["value"] for op in ops])
+        current = self.call("inspect")
+        labels = {r["index"]: r["name"] for r in current["game"]["texts"]}
+        self.assertEqual((labels[49], labels[99], labels[56]), ("language", "alternate_language", "alternate_message"))
+        self.assertEqual(current["revision"], changed["revision"])
+        self.call("revert", revision=changed["revision"], snapshot=changed["snapshot"])
+        self.assertEqual(self.scene.read_bytes(), original)
+
+    def test_offer_limits_cover_free_and_the_last_paid_price(self):
+        row = dict(op="rule", index=0, event="buy_once_d", count=9999, action="score", value=1, text=6)
+        changed = self.patch(dict(op="rules_clear"), dict(op="text", index=6, value="Last chance"), row)
+        self.assertEqual(changed["game"]["rules"][0]["count"], 9999)
+        for invalid in (dict(row, count=10000), dict(row, event="choose_once", count=1)):
+            self.refuse("patch", revision=changed["revision"], operations=[invalid])
+        free = self.patch(dict(row, event="choose_once", count=0))
+        self.assertEqual(free["game"]["rules"][0].get("count", 0), 0)
+
     def test_every_field_survives_the_file_and_the_runtime_reads_it(self):
         t = game_scene.tables()
 
@@ -132,6 +179,8 @@ class SceneTests(GameCase):
             ceiling = rule["count"]
             if rule["event"] in game_scene.ITEM_EVENTS:
                 rule["count"] = 9999
+            if rule["event"] in game_scene.OFFER_EVENTS:
+                rule.update(count=9999 if rule["event"] in game_scene.PAID_EVENTS else 0, subject=0)
             if rule["event"] == "footstep":
                 rule.update(count=2, subject=0)
             if rule["event"] == "landing":
@@ -142,8 +191,16 @@ class SceneTests(GameCase):
                 rule["value"] = len(t.bursts) - 1
             if ceiling != rule["count"]:
                 amounts = [{"op": "rule", "index": 2, **rule, "event": "score", "count": ceiling}]
+            if rule["action"] == "flash":
+                # The last action has neither a duration nor a target. Retain
+                # the duration, placement and streamed corner cases separately.
+                added = self.patch(dict(op="add", x=3968, z=3968, height=2, yaw=0), large_world=True)
+                amounts = [dict(op="rule", index=2, event="score", count=ceiling, action="light_danger", value=rule["value"]),
+                           dict(op="rule", index=3, event="start", action="restore_scenery", square=[31, 31], object=added["added_ids"][0]),
+                           dict(op="rule", index=4, event="start", action="show", object=rule["object"])]
+                rule.update(object=0, value=0)
             wire = dict(rule)
-            if rule["action"] == "remove_scenery":
+            if rule["action"] in game_scene.WORLD_ACTIONS:
                 # The highest action needs a real streamed ID. The highest
                 # general amount belongs on an ordinary action, not a square.
                 added = self.patch(dict(op="add", x=3968, z=3968, height=2, yaw=0), large_world=True)
@@ -161,9 +218,18 @@ class SceneTests(GameCase):
             self.assertEqual(game.rules[int(top)], rule)
             if amounts:
                 self.assertEqual(game.rules[2]["value"], amounts[0]["value"])
-            self.assertEqual([t["name"] for t in result["game"]["texts"]][31:],
+            if rule["action"] == "flash":
+                self.assertEqual((game.rules[3]["object"], game.rules[3]["value"]), (amounts[1]["object"], 4095))
+                self.assertEqual(game.rules[4]["object"], GOAL)
+            names = [t["name"] for t in result["game"]["texts"]]
+            self.assertEqual(names[31:50],
                              ["message", "counter", "goal_open", "touch_hint", "damage_tip", "time_tip",
-                              "item_a", "item_b", "item_c", "item_d"])
+                              "item_a", "item_b", "item_c", "item_d", "shop", "bag", "close", "chosen",
+                              "sold", "free", "need", "unavailable", "language"])
+            self.assertEqual(names[50:100], ["alternate_" + name for name in names[:50]])
+            self.assertEqual(names[100:104], ["menu_start", "alternate_menu_start", "menu_continue", "alternate_menu_continue"])
+            self.assertEqual(len(names), game_scene.TEXTS)
+            self.assertNotIn("menu_words_left", result["game"])
             self.assertEqual(project.Project(self.root).scene.encode(), self.scene.read_bytes())
             codes = {i["code"] for i in self.call("check")["issues"]}
             self.assertNotIn("format", codes)
@@ -281,6 +347,48 @@ class SceneTests(GameCase):
         said = self.server.handle(request("initialize"))["result"]["instructions"]
         for part in ("WASD", "Space jumps", "Shift", "Esc", "Omitted fields keep their value"):
             self.assertIn(part, said)
+
+    def test_a_dead_end_in_the_rules_is_followed_to_its_cause(self):
+        """Three gems, a boat for five of them. Only the boat wins."""
+        n = len(self.base["game"]["rules"])
+        boat = [{"op": "game", "win": []}, {"op": "text", "index": 37, "value": "Gems"}, {"op": "text", "index": 6, "value": "Boat: sail home"},
+                {"op": "rule", "index": n, "event": "start", "action": "add_a", "value": 3},
+                {"op": "rule", "index": n + 1, "event": "buy_once_a", "count": 5, "text": 6, "action": "win"}]
+        tried = self.call("check", operations=boat)
+        self.assertEqual((tried["ok"], [i["code"] for i in tried["issues"]]), (False, ["unwinnable"]))
+        self.assertEqual((tried["issues"][0]["index"], tried["issues"][0]["rule_id"]), (n + 1, n + 2))
+        self.assertEqual(tried["issues"][0]["message"],
+                         f"This level cannot be won. Only rule {n + 1} wins. Rule {n + 1} never happens: it needs 5 of A (Gems), and no more than 3 "
+                         "can ever be had. Ask for 3 or less, or add more with action add_a.")
+        boat[-1]["count"] = 3
+        self.assertEqual(self.call("check", operations=boat)["issues"], [])
+        # Where the level can still be won it is a warning, which stops nothing.
+        boat[-1]["count"] = 5
+        spare = self.call("check", operations=boat[1:])
+        self.assertEqual((spare["ok"], [w["code"] for w in spare["warnings"]]), (True, ["never_happens"]))
+        # Reordering the rules changes the position, never the repair target.
+        moved = self.call("check", operations=boat + [dict(op="rule", index=n+1, rule_id=n+2, to=n)])
+        self.assertEqual([(r["index"], r["rule_id"]) for r in moved["issues"]], [(n, n + 2)])
+        self.assertEqual(self.call("inspect")["revision"], self.base["revision"])
+
+    def test_two_purchases_that_one_purse_cannot_pay_are_named_together(self):
+        """Winning takes the ticket and the oar. Each alone is cheap enough."""
+        n = len(self.base["game"]["rules"])
+        def trip(coins, oar=3, more=()):
+            return [{"op": "game", "win": []}, {"op": "text", "index": 37, "value": "Coins"}, {"op": "text", "index": 6, "value": "Buy it"},
+                    {"op": "rule", "index": n, "event": "start", "action": "add_a", "value": coins},
+                    {"op": "rule", "index": n + 1, "event": "buy_once_a", "count": 3, "text": 6, "action": "add_b", "value": 1},
+                    {"op": "rule", "index": n + 2, "event": "buy_once_a", "count": oar, "text": 6, "action": "add_b", "value": 1},
+                    {"op": "rule", "index": n + 3, "event": "spend_b", "count": 2, "action": "win"}, *more]
+        tried = self.call("check", operations=trip(5))
+        self.assertEqual((tried["ok"], [i["code"] for i in tried["issues"]]), (False, ["unwinnable"]))
+        self.assertEqual((tried["issues"][0]["index"], tried["issues"][0]["rule_id"]), (n + 1, n + 2))
+        self.assertEqual(tried["issues"][0]["message"],
+                         f"This level cannot be won. Winning needs rule {n + 1} for 3 and rule {n + 2} for 3 of A (Coins). That is 6 together, "
+                         "and no more than 5 can ever be had. Lower a price, or add more with action add_a.")
+        gift = {"op": "rule", "index": n + 4, "event": "choose_once", "count": 0, "text": 6, "action": "add_a", "value": 1}
+        for way in (trip(6), trip(5, oar=2), trip(5, more=[gift])):
+            self.assertEqual(self.call("check", operations=way)["issues"], [])
 
     def test_warnings_are_apart_from_issues_and_stop_nothing(self):
         clean = self.call("check")
@@ -580,6 +688,15 @@ class MergeTests(GameCase):
         return self.call("merge", baseline=baseline, revision=self.call("inspect")["revision"],
                          operations=list(operations), error=error, **args)
 
+    def test_changing_a_light_cannot_silently_drop_another_editors_duration(self):
+        self.patch(dict(op="rules_clear"), dict(op="rule", index=0, event="start", action="light_dawn", value=30))
+        base = self.baseline()
+        rule = self.call("inspect")["game"]["rules"][0]["rule_id"]
+        self.patch(dict(op="rule", index=0, rule_id=rule, value=60))
+        before = self.call("inspect")
+        self.merge(base, dict(op="rule", index=0, rule_id=rule, action="flash"), error=True)
+        self.assertEqual(self.call("inspect")["revision"], before["revision"])
+
     def test_guarded_rules_follow_identical_rows_through_reordering(self):
         add = dict(op="rule", event="score", count=30, action="say", text=2)
         self.patch({**add, "index": 0}, {**add, "index": 1})
@@ -590,6 +707,25 @@ class MergeTests(GameCase):
         self.assertEqual([(r["rule_id"], r["count"]) for r in merged["game"]["rules"]], [(2, 30), (1, 20)])
         self.patch(dict(op="rule_remove", index=0, rule_id=2))
         self.merge(base, dict(op="rule", index=1, rule_id=2, count=20), error=True)
+
+    def test_translations_merge_independently_and_conflict_on_the_same_slot(self):
+        base = self.baseline()
+        self.patch(dict(op="text", index=41, value="River crossing"))
+        updated = self.merge(base, dict(op="text", index=41, alternate=True, value="Menyeberang"))
+        words = {row["index"]: row["value"] for row in updated["game"]["texts"]}
+        self.assertEqual((words[41], words[91]), ("River crossing", "Menyeberang"))
+        for peer, mine in (({"index": 91}, {"index": 41, "alternate": True}),
+                           ({"index": 41, "alternate": True}, {"index": 91})):
+            base = self.baseline()
+            earlier = self.call("inspect")["game"]["texts"]
+            prior = next(row["value"] for row in earlier if row["index"] == 91)
+            current = "Perahu" if prior == "Menyeberang" else "Muara"
+            self.patch(dict(op="text", value=current, **peer))
+            before = self.scene.read_bytes()
+            reply = self.merge(base, dict(op="text", value="Sungai", **mine), error=True)
+            self.assertEqual(reply["structuredContent"]["conflicts"], [
+                dict(scope="text", index=91, field="value", base=prior, current=current, requested="Sungai")])
+            self.assertEqual(self.scene.read_bytes(), before)
 
     def test_different_fields_of_one_component_merge(self):
         base = self.baseline()
@@ -621,6 +757,24 @@ class MergeTests(GameCase):
         # Two agents that agree do not conflict.
         same = self.merge(base, {"op": "component", "id": DRONE, "speed": 60})
         self.assertTrue(same["unchanged"])
+
+    def test_a_system_merges_by_field_and_a_removed_one_is_reported(self):
+        self.patch({"op": "streaming", "wake": 30, "keep": False})
+        base = self.baseline()
+        self.patch({"op": "streaming", "wake": 40})
+        merged = self.merge(base, {"op": "streaming", "keep": True})
+        self.assertEqual(merged["game"]["systems"], {"streaming": {"wake": 40, "keep": True}})
+        self.assertEqual([(s["system"], s["before"][0]["wake"], s["after"][0]["wake"]) for s in merged["changes_since_base"]["systems"]],
+                         [("streaming", 30, 40)])
+        before = self.scene.read_bytes()
+        said = self.merge(base, {"op": "streaming", "wake": 50}, error=True)["structuredContent"]["conflicts"]
+        self.assertEqual([(c["scope"], c["field"], c["base"], c["current"], c["requested"]) for c in said], [("streaming", "wake", 30, 40, 50)])
+        self.merge(base, {"op": "streaming", "remove": True}, error=True)
+        self.assertEqual(self.scene.read_bytes(), before)
+        self.patch({"op": "streaming", "remove": True})
+        said = self.merge(base, {"op": "streaming", "wake": 50}, error=True)["structuredContent"]["conflicts"]
+        self.assertEqual([c["reason"] for c in said], ["removed_by_peer"])
+        self.assertNotIn("systems", self.call("inspect")["game"])
 
     def test_negative_ids_follow_the_batch_after_a_rebase(self):
         base = self.baseline()
@@ -723,7 +877,8 @@ class GltfTests(GameCase):
         self.assertEqual(made["source_hash"], preview["source_hash"])
         self.assertRegex(made["assets"][1]["model"], r"^models/Sail_[0-9a-f]{16}\.glb$")
         self.assertEqual(made["assets"][1]["model"] + ".source.zip", made["original"])
-        self.assertEqual(hashlib.sha256((self.root / made["original"]).read_bytes()).hexdigest(), made["source_hash"])
+        with zipfile.ZipFile(self.root / made["original"]) as kept:
+            self.assertEqual([kept.read(f.name) for f in (self.path, side)], [self.path.read_bytes(), data])
         self.assertEqual(self.scene.read_bytes(), before)
         self.assertEqual(made["instances"], self.base["instances"])
         self.refuse("add_asset", **self.args)
@@ -753,11 +908,17 @@ class GltfTests(GameCase):
     def test_append_and_refuse_a_partial_save(self):
         original = project.write_new
         def stop(path, data):
-            if path.parent == self.root / "models" and path.suffix == ".zip":
+            # The original download is a zip. Every file is written apart before one goes live.
+            if bytes(data[:4]) == b"PK\x03\x04":
+                stopped.append(path)
                 raise OSError("Out of space")
             return original(path, data)
+        before, stopped = sorted((self.root / "models").iterdir()), []
         with patch.object(project, "write_new", stop):
             self.refuse("add_asset", **self.args)
+        self.assertTrue(stopped)
+        self.assertEqual(sorted((self.root / "models").iterdir()), before)
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith((project.PARTIAL, project.CHANGE))], [])
         self.refuse("add_asset", **self.args, slot=23)
         self.refuse("add_asset", **dict(self.args, sha256="0"*64))
         made = self.call("add_asset", **self.args)
@@ -1050,9 +1211,10 @@ class CastTests(GameCase):
             self.assertEqual(made["largest_models"][0], {"slot": 0, "model": hero["model"], "bytes": hero["bytes"]})
             self.assertGreater(made["model_bytes"], hero["bytes"] + cat["bytes"])
             self.assertGreater(made["triangles"], hero["triangles"] + cat["triangles"] - 100)
-            with patch.object(web_export, "TOTAL_BYTES", 1 << 20):
+            self.assertNotIn("fitted", made)
+            with patch.object(web_export, "TOTAL_BYTES", 1 << 19):
                 text = self.refuse("export", revision=rev, target="browser")
-            self.assertIn(f"slot 0 {hero['model']} (0.6 MiB)", text)
+            self.assertRegex(text, rf"even with the smallest pictures.*slot 0 {hero['model']} \(0\.\d MiB\)")
 
 
 @unittest.skipUnless((SDK / "bin" / ("character" + project.EXT)).is_file(), "Build bin/character")
@@ -1453,9 +1615,23 @@ class PlayTests(GameCase):
         self.assertEqual(len(result["content"]), 1)
         for args, message in (({}, "either a plan"), ({"plan": self.PLAN, "pilot": "idle"}, "either a plan"),
                               ({"plan": {"steps": [{"ticks": 72000}] * 2}}, "72000"),
-                              ({"plan": self.PLAN, "moments": ["start"]}, "Invalid moments[0]")):
+                              ({"plan": self.PLAN, "moments": ["start"]}, 'Invalid moments[0]. Use "title"'),
+                              ({"plan": self.PLAN, "moments": [30]}, 'Write it as text, "30".')):
             result, _ = self.replay(full, error=True, **args)
             self.assertIn(message, result["content"][0]["text"])
+
+    def test_replay_size_and_quality_are_checked_before_anything_runs(self):
+        full = {"native": {"60": "a" * 16}}
+        for args, message in ((dict(size="1920x1080"), "name 1 to 4 moments"),
+                              (dict(size="700x450", moments=["60"]), "800x450 to 2560x1440"),
+                              (dict(size="3840x2160", moments=["60"]), "800x450 to 2560x1440"),
+                              (dict(size="1921x1080", moments=["60"]), "even numbers"),
+                              (dict(size="1920x1080", moments=["60"], viewport="phone"), "size of its own"),
+                              (dict(size="1920x1080", moments=["60"], include_image=False), "are for pictures"),
+                              (dict(quality="low", host="browser"), "desktop player")):
+            result, seen = self.replay(full, error=True, plan=self.PLAN, **args)
+            self.assertIn(message, result["content"][0]["text"])
+            self.assertEqual(seen, [])
 
     def test_stick_is_opt_in_and_replays_the_returned_controls(self):
         aim = {"turn": 3021, "tilt": -17, "jump": True, "action": True, "dash": True}
@@ -1531,6 +1707,14 @@ class PlayTests(GameCase):
                        dict(target=target | dict(depth=True)), dict(reason="unexpected")):
             with self.assertRaises(ValueError):
                 review(chosen | change)
+        # A visible solid and a panel on top of it are independent.
+        panel = dict(id="health", left=8, top=3, right=60, bottom=40)
+        for bad in ([panel, panel], [panel | dict(id="untrusted")], [panel | dict(top=True)], "health",
+                    [panel | dict(left=9)], [panel | dict(bottom=3)], [panel | dict(right=961)],
+                    [panel | dict(top=-1)], [panel | dict(text="not a field")], [None]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                review(chosen | dict(panels=bad))
+        review(chosen | dict(hit=hit.copy(), occluder=hit.copy(), target=target.copy(), panels=[panel]))
         unsupported = chosen | dict(supported=False, reason="No pick attachment", hit=None, target=None, occluder=None)
         review(unsupported)
         with self.assertRaises(ValueError):
@@ -1625,6 +1809,22 @@ class PlayTests(GameCase):
                          [(1, 1, {"x": 90, "z": 43}), (2, 4, {"x": 90, "z": 43})])
         alone = self.call("replay", level=2, plan=second, **args)
         self.assertEqual(alone["stick"]["first_changes"], seen["stick"]["first_changes"][1:])
+
+    @unittest.skipUnless((SDK / "bin" / ("parallax" + project.EXT)).is_file(), "make bin/parallax to test native audio")
+    def test_thunder_in_recorded_audio_matches_the_inspection_tick(self):
+        args = dict(revision=self.base["revision"], plan={"steps": [{"ticks": 144}]}, seed=33,
+                    operations=[dict(op="rules_clear"),
+                                dict(op="rule", index=0, event="start", action="flash"),
+                                dict(op="rule", index=1, event="time", count=4, action="flash")])
+        result = self.call_raw("replay", **args, inspect={"from": 25, "count": 1},
+                               audio={"from": 0, "ticks": 144, "cue": "thunder"})
+        self.assertEqual([e["type"] for e in result["content"]], ["text", "audio"], result["content"][0])
+        entry, sound = result["structuredContent"], result["content"][1]
+        self.assertTrue(entry["inspect"]["rows"][0]["story_light"]["thunder"])
+        self.assertEqual(entry["audio"]["digest"], entry["inspect"]["digest"])
+        self.assertGreater(entry["audio"]["peak_pcm"], 0)
+        self.assertEqual([e["tick"] for e in entry["audio"]["events"]], [25])
+        self.assertEqual(hashlib.sha256(base64.b64decode(sound["data"], validate=True)).hexdigest(), entry["audio"]["sha256"])
 
     @unittest.skipUnless((SDK / "bin" / ("parallax" + project.EXT)).is_file(), "make bin/parallax to test native audio")
     def test_replay_offers_wav_and_tick_evidence_without_an_audio_device(self):
@@ -1791,6 +1991,18 @@ class PlayTests(GameCase):
         self.call("revert", revision=saved["revision"], snapshot=saved["snapshot"])
         self.assertNotIn("item_a", [t["name"] for t in self.call("inspect")["game"]["texts"]])
 
+    def test_guide_names_a_pending_target_without_changing_play(self):
+        args = dict(plan=dict(steps=[dict(ticks=2)]), include_image=False)
+        bare = self.call("replay", **args)
+        seen = self.call("replay", **args, inspect={"from": 1, "count": 1})
+        objective = seen["inspect"]["rows"][0]["objective"]
+        guide = objective["guide"]
+        self.assertEqual(guide["role"], "pickup")
+        self.assertIn(guide["id"], objective["left"])
+        self.assertEqual(guide["source"], guide["id"])
+        self.assertTrue(guide["name"])
+        self.assertEqual(bare["digest"], seen["digest"])
+
     def test_live_guidance_follows_stock_and_resume_without_changing_state(self):
         args = dict(plan={"steps": [dict(ticks=48)]}, include_image=False)
         rules = [dict(op="rules_clear"),
@@ -1836,7 +2048,8 @@ class PlayTests(GameCase):
         def words():
             return {item["index"]: item for item in self.call("inspect")["game"]["texts"]}
         initial = words()
-        for index, value in ((41, "too far"), (37, "x"*11), (40, "x"*11), (35, "x"*57), (36, "x"*57), (34, "a"*81)):
+        for index, value in ((game_scene.TEXTS, "too far"), (41, "x"*25), (42, "x"*25), (43, "x"*17), (99, "x"*17),
+                             (37, "x"*11), (40, "x"*11), (35, "x"*57), (36, "x"*57), (34, "a"*81)):
             self.refuse("patch", revision=rev, operations=[dict(op="text", index=index, value=value)])
         touch = dict(op="text", index=34, value="Drag to steer")
         saved = self.call("patch", revision=rev, operations=[touch])
@@ -1858,6 +2071,40 @@ class PlayTests(GameCase):
         self.assertEqual(self.call("inspect")["revision"], args["revision"])
         for option in ({"resume_at": 100}, {"resume_at": "other.pxsave"}, {"resume_at": 44, "compare": args["plan"]}):
             self.refuse("replay", **{**args, "inspect": option})
+
+    def test_offers_are_written_previewed_and_bought_by_number(self):
+        ops = [dict(op="rules_clear"), dict(op="edit", id=HERO, x=0, z=8), dict(op="edit", id=DRONE, x=0, z=8, name="Stall"),
+               dict(op="component", id=DRONE, role="zone", motion="still"), dict(op="text", index=37, value="Coins"),
+               dict(op="text", index=6, value="Potion: heals one heart"), dict(op="text", index=7, value="Beg: five points"),
+               dict(op="text", index=41, value="Fox stall"),
+               dict(op="rule", index=0, event="start", action="add_a", value=4),
+               dict(op="rule", index=1, event="buy_a", subject=DRONE, count=3, text=6, action="add_b"),
+               dict(op="rule", index=2, event="choose_once", text=7, action="score", value=5)]
+        base = self.patch(*ops)
+        for wrong, words in ((dict(count=0), "1 to 9999"), (dict(text=0), "needs words"), (dict(event="choose", count=2), "free"),
+                             (dict(subject=9999), "")):
+            self.assertIn(words, self.refuse("patch", revision=base["revision"], operations=[dict(op="rule", index=1, **wrong)]))
+        shop, beg = (row["rule_id"] for row in self.call("inspect")["game"]["rules"][1:])
+        # Another good keeps the place, the price and the words.
+        seen = self.call("replay", revision=base["revision"], plan={"steps": [{"ticks": 5}]}, include_image=False,
+                         operations=[dict(op="rule", index=1, event="buy_once_b")], inspect={"from": 4, "count": 1})
+        self.assertEqual({k: seen["inspect"]["rows"][0]["offers"][0][k] for k in ("slot", "price", "state", "subject_id")},
+                         dict(slot="B", price=3, state="short", subject_id=DRONE))
+        plan = {"steps": [{"ticks": 4}, {"ticks": 3, "pick": 1}, {"ticks": 1}, {"ticks": 1, "pick": 1}, {"ticks": 1, "pick": 2}]}
+        report = self.call("replay", revision=base["revision"], plan=plan, include_image=False, inspect={"from": 4, "count": 7, "resume_at": 5})
+        self.assertTrue(report["inspect"]["comparison"]["same_state"])
+        rows = {row["tick"]: row for row in report["inspect"]["rows"]}
+        self.assertEqual(rows[4]["offers"], [
+            dict(pick=1, rule=1, rule_id=shop, subject_id=DRONE, subject_name="Stall", state="ready", slot="A", price=3, missing=0, label="Potion: heals one heart"),
+            dict(pick=2, rule=2, rule_id=beg, subject_id=0, state="ready", label="Beg: five points")])
+        # Held for three ticks it is bought once. The second try is short of coins.
+        self.assertEqual([rows[t]["inventory"] for t in (4, 5, 7, 9)], [[4, 0, 0, 0]] + [[1, 1, 0, 0]] * 3)
+        self.assertEqual(rows[5]["input"]["pick"], 1)
+        bought = next(e for e in rows[5]["events"] if e["event"] == "buy")
+        self.assertEqual((bought["rule_id"], bought["cue"]), (shop, "buy"))
+        self.assertEqual((rows[8]["offers"][0]["state"], rows[8]["offers"][0]["missing"]), ("short", 2))
+        self.assertEqual((report["score"], rows[10]["offers"][1]["state"]), (5, "taken"))
+        self.assertIn("pick", self.refuse("replay", revision=base["revision"], plan={"steps": [{"ticks": 1, "pick": 32}]}, include_image=False))
 
     def test_unpaid_trade_names_the_waiting_zone_and_stable_rule_without_charging(self):
         self.patch(dict(op="rules_clear"), dict(op="edit", id=HERO, x=0, z=8),
@@ -2218,7 +2465,8 @@ class ExportTests(GameCase):
         (self.root / "imports").mkdir()
         (self.root / "imports" / "lamp.glb").write_bytes(raw)
         added = self.call("add_asset", revision=self.base["revision"], asset="project_glb", file="lamp.glb", sha256=hashlib.sha256(raw).hexdigest())
-        self.assertEqual(added["changed"], ["Objects with this model shine: it brings a lamp."])
+        self.assertEqual(added["changed"][0], "Objects with this model shine: it brings a lamp.")
+        self.assertEqual(added["origin"], {"x": .5, "y": 0, "z": 0, "height": 1})
         made = self.call("patch", revision=added["revision"], operations=[{"op": "add", "slot": added["added_slot"], "x": 5, "z": 5, "height": 2, "yaw": 0}])
         lamp, = self.call("inspect")["game"]["lamps"]
         self.assertEqual((lamp["id"], lamp["colour"], lamp["reach"]), (made["added_ids"][0], "#ffbc00", 140))
@@ -2238,7 +2486,7 @@ class ExportTests(GameCase):
         self.assertEqual(made["animation"]["clips"], ["Walk", "greet"])
         self.assertEqual([made["animation"]["states"][s]["clip"] for s in ("move", "cheer")], ["Walk", "greet"])
         rev = made["revision"]
-        self.assertIn("together", self.refuse("animation", revision=rev, slot=6, file="greet.glb"))
+        self.assertIn("Give file", self.refuse("animation", revision=rev, slot=6, sha256="0" * 64))
         self.assertIn("changed", self.refuse("animation", revision=rev, slot=6, file="greet.glb", sha256="0" * 64))
         self.assertIn("no skeleton", self.refuse("animation", revision=rev, slot=1, **pin["greet.glb"]))
 
@@ -2327,7 +2575,7 @@ class ExportTests(GameCase):
             return result
 
         def export(change=None):
-            with patch.object(project, "export", lambda *a: package(*a, *([change] if change else []))):
+            with patch.object(project, "export", lambda sdk, candidate, out, host="c": package(sdk, candidate, out, *([change] if change else []))):
                 return self.call_raw("export", revision=self.base["revision"])
         self.enterContext(patch.object(game_tools, "film", film))
         self.enterContext(patch.object(game_tools, "proof", remember))
@@ -2543,7 +2791,8 @@ class DesktopTests(unittest.TestCase):
     def test_pinned_blood_player_is_the_binary_replayed_and_shipped(self):
         rev = self.base["revision"]
         self.assertIn("native", self.call("export", revision=rev, host="blood", target="browser", error=True))
-        result = self.call("export", revision=rev, host="blood")
+        self.assertEqual(self.call("export", revision=rev, host="c")["host"], "c")
+        result = self.call("export", revision=rev)  # The player that draws the replays, without asking for it.
         self.assertEqual(result["host"], "blood")
         self.assertTrue(result["checked"]["replayed"])
         path = self.library / result["player"]
@@ -2551,6 +2800,31 @@ class DesktopTests(unittest.TestCase):
         self.assertNotIn(b"Built by ApexForge", path.read_bytes())
         self.assertNotIn(b"ame-apexforge.org", path.read_bytes())
         self.assertTrue((path.parents[1] / "THIRD_PARTY_LICENSES.md").is_file())
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_webgpu_request_reports_the_actual_path_and_keeps_the_save(self):
+        run = self.call("replay", host="both", backend="webgpu", seed=1, size="800x450",
+                        moments=["60", "150", "270"], inspect={"resume_at": 160},
+                        plan=dict(steps=[dict(ticks=60), dict(ticks=90, x=100), dict(ticks=20, x=-100, dash=True),
+                                         dict(ticks=40, x=-100), dict(ticks=60)]))
+        native = [r for r in run["frames"] if r["host"] == "native"]
+        web = [r for r in run["frames"] if r["host"] == "browser"]
+        self.assertEqual([r["tick"] for r in web], [60, 150, 270])
+        self.assertEqual([r["digest"] for r in native], [r["digest"] for r in web])
+        for row in web:
+            display = row["renderer"]
+            if display["backend"] == "webgl2":
+                self.assertTrue(display["fallback"])
+                self.assertEqual(display["presentation"], "direct")
+            else:
+                self.assertEqual(display["backend"], "webgpu")
+                self.assertIsInstance(display["adapter"], dict)
+                self.assertIn(display["presentation"], ("direct", "bitmap", "readback"))
+                if display["presentation"] == "readback":
+                    self.assertIn("copy", display["retry"])
+        self.assertTrue(run["inspect"]["checkpoint"]["browser"]["same_bytes"])
+        self.assertEqual(self.call("inspect")["revision"], self.base["revision"])
 
     @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
                          "Needs the web player and Chrome")
@@ -2571,6 +2845,121 @@ class DesktopTests(unittest.TestCase):
 
     @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
                          "Needs the web player and Chrome")
+    def test_browser_finds_the_same_first_field_as_blood_even_when_scores_match(self):
+        args = dict(host="both", seed=41, plan={"steps": [dict(ticks=100)]},
+                    operations=[dict(op="game", control="slide")])
+        compare = {"steps": [dict(ticks=3), dict(ticks=7, z=50), dict(ticks=90, x=50)]}
+        args["inspect"] = {"from": 11, "compare": compare}
+        seen = self.call("replay", include_image=False, **args)
+        self.assertIsNone(self.image)
+        self.assertNotIn("frames", seen)
+        comp = seen["inspect"]["comparison"]
+        web = comp["browser"]
+        self.assertTrue(web["matches_native"] and not web["limited"])
+        self.assertEqual((web["through"], web["first_input_tick"]), (11, 4))
+        self.assertEqual(web["first_state"], comp["first_state"])
+        self.assertEqual((web["first_state"]["id"], web["first_state"]["field"]), (1, "objects[0].x"))
+        self.assertEqual(web["first_state"]["left_score"], web["first_state"]["right_score"])
+        self.assertNotIn("marks", comp)
+        self.assertNotIn("snapshot", web)
+        with_frames = self.call("replay", **args)
+        self.assertEqual(len(with_frames["frames"]), 2)
+        self.assertTrue(with_frames["digests_match"])
+        self.assertEqual(seen["inspect"], with_frames["inspect"])
+        for steps, tick in [([dict(ticks=100)], 100), ([dict(ticks=22)], 22)]:
+            args["inspect"] = {"compare": {"steps": steps}}
+            comp = self.call("replay", include_image=False, **args)["inspect"]["comparison"]
+            self.assertTrue(comp["browser"]["matches_native"])
+            self.assertEqual(comp["browser"]["through"], tick)
+            self.assertNotIn("first_state", comp["browser"])
+            self.assertEqual("plan_end" in comp, tick == 22)
+        self.assertEqual(self.call("inspect")["revision"], self.base["revision"])
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_pick_reports_panels_independently_of_geometry_in_a_small_browser(self):
+        args = dict(host="browser", size="640x480", moments=["title", "12"], seed=1,
+                    plan=dict(steps=[dict(ticks=12)]), pick=[45, 24])
+        inspected = self.call("replay", **args)
+        title, playing = [frame["pick"] for frame in inspected["frames"]]
+        self.assertEqual(title["panels"], [])
+        self.assertEqual([p["id"] for p in playing["panels"]], ["health"])
+        self.assertEqual((playing["tick"], playing["width"], playing["height"]), (12, 640, 480))
+        self.assertIsNone(playing["occluder"])
+        self.assertIn("kind", playing["hit"])
+        # Both bounds and pixel validation use the individual frame size.
+        for small in ("638x480", "640x358", "640x361"):
+            self.assertIn("640x360", self.call("replay", **(args | dict(size=small)), error=True))
+        self.assertIn("0..639", self.call("replay", **(args | dict(pick=[640, 0])), error=True))
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_short_window_score_leaves_the_drone_in_view(self):
+        # The public replay of the live timing test. A score of 0 used to
+        # cover the red drone while pick still reported a visible solid.
+        plan = dict(steps=[dict(ticks=60), dict(ticks=90, x=100), dict(ticks=20, x=-100, dash=True),
+                           dict(ticks=40, x=-100), dict(ticks=60)])
+        args = dict(host="browser", size="640x480", moments=["end"], plan=plan, seed=1)
+        drone = self.call("replay", **args, pick=[485, 44, 5])["frames"][0]["pick"]
+        self.assertEqual((drone["tick"], drone["hit"]["id"], drone["target"]["status"]), (270, 5, "visible"))
+        self.assertEqual(drone["panels"], [])
+        score = self.call("replay", **args, pick=[485, 24])["frames"][0]["pick"]
+        self.assertEqual([p["id"] for p in score["panels"]], ["score_time"])
+        self.assertLessEqual(score["panels"][0]["bottom"], 44)
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_a_purchase_is_the_same_on_the_desktop_and_in_the_browser(self):
+        from test_web_shop import TRADE
+        revision = self.call("patch", revision=self.base["revision"], operations=TRADE)["revision"]
+        plan = {"steps": [{"ticks": 40}, {"ticks": 1, "pick": 1}, {"ticks": 9}, {"ticks": 1, "pick": 2}, {"ticks": 1}, {"ticks": 8, "pick": 3}, {"ticks": 60, "x": 70}]}
+        args = dict(revision=revision, host="both", seed=9, plan=plan)
+        # A save between two purchases continues with the same stock, and both hosts agree on every picture.
+        seen = self.call("replay", moments=["40", "41", "51", "53", "end"], inspect={"from": 40, "count": 8, "resume_at": 45}, **args)
+        self.assertTrue(seen["digests_match"])
+        frames = {(f["host"], f["tick"]): f["digest"] for f in seen["frames"]}
+        for tick in (40, 41, 51, 53, 120):
+            self.assertEqual(frames["native", tick], frames["browser", tick], tick)
+        later = self.call("replay", include_image=False, inspect={"from": 50, "count": 4}, **args)
+        rows = {row["tick"]: row for row in seen["inspect"]["rows"] + later["inspect"]["rows"]}
+        self.assertEqual([rows[t]["inventory"] for t in (40, 41, 50, 51, 53)], [[8, 0, 0, 0], [5, 1, 0, 0], [5, 1, 0, 0], [0, 1, 1, 0], [0, 1, 1, 0]])
+        self.assertTrue(seen["inspect"]["checkpoint"]["browser"]["same_bytes"])
+        # Without the picks the input differs first, by that name, and then the stock.
+        idle = {"steps": [{"ticks": 120}]}
+        comp = self.call("replay", include_image=False, inspect={"from": 41, "compare": idle}, **args)["inspect"]["comparison"]
+        self.assertEqual((comp["first_input"]["field"], comp["first_input"]["tick"], comp["first_state"]["tick"]), ("pick", 41, 41))
+        self.assertTrue(comp["browser"]["matches_native"])
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_browser_reports_a_host_disagreement_and_a_partial_comparison(self):
+        import web_inspect
+        real = web_inspect.frames
+        steps = [dict(ticks=18)]
+        args = dict(host="both", seed=11, plan={"steps": steps}, include_image=False,
+                    inspect={"from": 0, "compare": {"steps": steps}})
+        # Fault injection at the handoff only. Both players and the browser
+        # checkpoint are real. The agent requested equal recordings.
+        def changed(*pos, **opts):
+            pair = dict(opts["pair"], alternate={"steps": [dict(ticks=7), dict(ticks=11, x=80)]})
+            return real(*pos, **{**opts, "pair": pair})
+        with patch.object(web_inspect, "frames", changed):
+            result = self.call("replay", **args)["inspect"]["comparison"]
+        self.assertTrue(result["same_state"])
+        drift = result["browser"]
+        self.assertFalse(drift["matches_native"])
+        self.assertEqual((drift["host_mismatch"], drift["through"], drift["first_input_tick"]), ("right", 8, 8))
+        self.assertEqual((drift["first_state"]["id"], drift["first_state"]["field"]), (1, "objects[0].x"))
+        self.assertIn("warning", drift)
+        long = {"steps": [dict(ticks=4100)]}
+        seen = self.call("replay", host="browser", include_image=False, plan=long,
+                         operations=[dict(op="game", time_limit=0), dict(op="edit", id=5, x=24)],
+                         inspect={"compare": long})["inspect"]["comparison"]
+        self.assertTrue(seen["same_state"] and seen["browser"]["matches_native"] and seen["browser"]["limited"])
+        self.assertEqual((seen["through"], seen["browser"]["through"]), (4100, 4096))
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
     def test_browser_checkpoints_do_not_require_frames(self):
         args = dict(host="both", seed=19, plan={"steps": [dict(ticks=36, x=62), dict(ticks=40, z=-100)]},
                     inspect={"resume_at": 36})
@@ -2584,6 +2973,29 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(len(with_frames["frames"]), 2)
         self.assertEqual(seen["inspect"], with_frames["inspect"])
         self.assertEqual(self.call("inspect")["revision"], self.base["revision"])
+
+    @unittest.skipUnless((HOST.parent / ("player" + project.EXT)).is_file(), "Build bin/player")
+    def test_play_check_and_export_agree_about_a_win_without_an_attack(self):
+        """Shots from a spawner have no direction, but they defeat an enemy on the same spot."""
+        spot = dict(x=6, z=-6, height=1, yaw=0, slot=1)
+        foe = self.call("patch", revision=self.base["revision"], operations=[
+            dict(op="game", win=["defeat"], attack="none"), dict(op="component", id=DRONE, role="scenery"),
+            dict(op="add", name="Foe", **spot), dict(op="component", id=-1, role="enemy", health=1)])
+        plan = {"steps": [{"ticks": 240}]}
+        codes = lambda kind: [i["code"] for i in self.call("check")[kind]]
+        self.assertEqual(codes("issues"), ["no_attack"])
+        refused = self.call("export", target="native", revision=foe["revision"], replay=dict(plan, status="won"), error=True)
+        self.assertIn("Winning needs enemies defeated, but the player has no attack.", refused)
+        self.assertNotEqual(self.call("replay", plan=plan, include_image=False)["status"], "won")
+        made = self.call("patch", revision=foe["revision"], operations=[
+            dict(op="add", name="Shot", **{**spot, "x": 9}), dict(op="component", id=-1, role="shot", flags=["template"])])
+        shot = max(i["id"] for i in self.call("inspect")["instances"])
+        made = self.call("patch", revision=made["revision"], operations=[
+            dict(op="add", name="Maker", **spot), dict(op="component", id=-1, role="spawner", link=shot, lift=3, period=5)])
+        self.assertEqual((codes("issues"), sorted(codes("warnings"))), ([], ["no_attack", "no_effect"]))
+        self.assertEqual(self.call("replay", plan=plan, include_image=False)["status"], "won")
+        built = self.call("export", target="native", revision=made["revision"], replay=dict(plan, status="won"))
+        self.assertTrue((self.library / built["player"]).is_file())
 
     @unittest.skipUnless((HOST.parent / ("player" + project.EXT)).is_file(), "Build bin/player")
     def test_spotlight_selection_and_file_inventory_survive_a_desktop_export(self):
@@ -2605,6 +3017,85 @@ class DesktopTests(unittest.TestCase):
                 review = json.loads((binary.parent.parent / "REVIEW.json").read_bytes())
                 self.assertIn("bin/shadow-lamp.px", review["files"])
                 self.assertEqual(exported["checked"]["digest"], seen["digest"])
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_story_light_is_authored_once_in_both_players_and_exports(self):
+        rev = self.call("patch", revision=self.base["revision"], operations=[
+            dict(op="rules_clear"),
+            dict(op="rule", index=0, event="start", action="light_night", value=5),
+            dict(op="rule", index=1, event="time", count=3, action="flash"),
+            dict(op="rule", index=2, event="time", count=7, action="light_start", value=1)])["revision"]
+        plan = {"steps": [{"ticks": 108, "x": 25}]}
+        cue = dict(start=12, duration=24, light=1, rain=80, fog=45, dark=35, cover=8)
+        seen = self.call("replay", host="both", moments=["1", "31", "61", "96"], plan=plan,
+                         revision=rev, weather_transition=cue)
+        self.assertTrue(seen["digests_match"])
+        for host in ("native", "browser"):
+            frames = [f for f in seen["frames"] if f["host"] == host]
+            self.assertEqual([f["story_light"]["share"] for f in frames], [0, 500, 1000, 1000])
+            self.assertEqual([f["story_light"]["target"] for f in frames], ["night", "night", "night", "start"])
+            self.assertEqual(frames[-1]["weather_transition"]["rain"], 80)
+        for target, options in (("native", {"host": "c"}), ("native", {"host": "blood"}), ("browser", {"format": "folder"})):
+            build = self.call("export", target=target, revision=rev, replay=dict(plan, min_score=0), **options)
+            self.assertEqual(build["checked"]["digest"], seen["digest"])
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_lightning_brightens_the_picture_itself_and_reduced_motion_keeps_it_soft(self):
+        """The numbers once said flash while neither desktop player drew it. Only pixels can tell."""
+        rev = self.call("patch", revision=self.base["revision"], operations=[
+            dict(op="rules_clear"), dict(op="rule", index=0, event="start", action="flash")])["revision"]
+        args = dict(revision=rev, host="both", size="800x450", moments=["1", "9", "31", "61"], plan={"steps": [{"ticks": 64}]})
+        for player in ("c", "blood"):
+            hard = self.call("replay", native_player=player, **args)
+            full = brightness(self.image, 2, 4)
+            soft = self.call("replay", native_player=player, reduced_motion=True, **args)
+            calm = brightness(self.image, 2, 4)
+            self.assertTrue(hard["digests_match"] and soft["digests_match"] and soft["reduced_motion"])
+            self.assertEqual(hard["digest"], soft["digest"])
+            self.assertNotIn("reduced_motion", hard)
+            for host, a, b in zip(("native", "browser"), full, calm):
+                with self.subTest(player=player, host=host, full=a, calm=b):
+                    self.assertGreater(a[0], 1.3 * a[3])
+                    self.assertGreater(a[1], 1.15 * a[3])
+                    self.assertAlmostEqual(a[2], a[3], delta=1)
+                    # Never a sudden step: nothing at first, then a swell far below the full flash.
+                    self.assertAlmostEqual(b[0], b[3], delta=1)
+                    self.assertGreater(b[2], 1.03 * b[3])
+                    self.assertLess(b[2], 1.25 * b[3])
+        self.assertIn("include_image", self.call("replay", revision=rev, include_image=False, reduced_motion=True,
+                                                 plan=args["plan"], error=True))
+
+    @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
+                         "Needs the web player and Chrome")
+    def test_bursts_items_scenery_and_light_share_one_scene(self):
+        """Actions 34 to 48 in one game. Each keeps its own number, state and picture on every player."""
+        rule = lambda index, count, action, **more: dict(op="rule", index=index, event="time" if count else "start",
+                                                         **(dict(count=count) if count else {}), action=action, **more)
+        made = self.call("patch", revision=self.base["revision"], large_world=True, include_image=False, operations=[
+            dict(op="rules_clear"), dict(op="streaming", wake=48, keep=False),
+            dict(op="add", name="Mast", slot=0, x=6.5, z=3.25, height=6, yaw=0),
+            rule(0, 0, "particle_burst", value="sparks_large"), rule(1, 0, "add_a", value=2), rule(2, 0, "light_night", value=3),
+            rule(3, 3, "remove_scenery", object=-1, square=[0, 0]), rule(4, 5, "flash"),
+            rule(5, 8, "restore_scenery", object=-1, square=[0, 0]), rule(6, 10, "light_start", value=2)])
+        mast = made["added_ids"][0]
+        args = dict(revision=made["revision"], plan={"steps": [{"ticks": 150}]})
+        for player in ("c", "blood"):
+            seen = self.call("replay", host="both", native_player=player, size="800x450", moments=["20", "50", "60", "150"], **args)
+            self.assertTrue(seen["digests_match"])
+            rows = {host: [f["story_light"] for f in seen["frames"] if f["host"] == host] for host in ("native", "browser")}
+            self.assertEqual(rows["native"], rows["browser"])
+            self.assertEqual([(r["from"], r["to"], r["share"]) for r in rows["native"]], [(0, 4, 527), (0, 4, 1000), (0, 4, 1000), (4, 0, 1000)])
+            for shown in brightness(self.image, 2, 4):
+                self.assertGreater(shown[2], 1.3 * shown[1])     # lightning over the night
+                self.assertGreater(shown[3], 1.2 * shown[1])     # and the light of the level again
+        look = lambda tick: self.call("replay", include_image=False, inspect={"from": tick, "count": 1}, **args)["inspect"]["rows"][0]
+        start, gone, back = look(1), look(40), look(100)
+        self.assertEqual([b["preset"] for b in start["particle_bursts"]["active"]], ["sparks_large"])
+        self.assertEqual([r["object_id"] for r in gone["removed_scenery"]], [mast])
+        self.assertFalse(back.get("removed_scenery"))
+        self.assertEqual([row["inventory"][0] for row in (start, gone, back)], [2, 2, 2])
 
     @unittest.skipUnless(PLAYER and (shutil.which("google-chrome-stable") or os.getenv("PARALLAX_CHROME")),
                          "Needs the web player and Chrome")
@@ -2674,8 +3165,8 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual({p.suffix for p in (built.parents[1] / "project").rglob("*") if p.is_file()}, {".json", ".pxs", ".glb"})
 
     def test_a_player_with_other_rules_is_not_published(self):
-        def other(sdk, candidate, built):
-            name = publish(sdk, candidate, built)
+        def other(sdk, candidate, built, *host):
+            name = publish(sdk, candidate, built, *host)
             scene = built / "project/scene.pxs"
             scene.write_bytes(scene.read_bytes().replace(b"\n6 6 0 5\n0 55 ", b"\n6 6 0 5\n0 56 "))
             return name
@@ -2829,13 +3320,19 @@ class ConnectionTests(GameCase):
         self.assertEqual(by_name["project_replay"]["native_player"]["enum"], ["blood", "c"])
         for tool in ("project_export", "project_replay"):
             self.assertEqual(by_name[tool]["backend"]["enum"], ["webgl2", "webgpu"])
-            self.assertEqual(by_name[tool]["gpu_cull"], {"type": "boolean"})
+            self.assertEqual((by_name[tool]["gpu_cull"], by_name[tool]["gpu_light"]), ({"type": "boolean"},) * 2)
         self.assertEqual(by_name["project_replay"]["visibility"]["minimum"], 0)
         self.assertEqual(by_name["project_export"]["gpu_effects"], {"type": "boolean"})
         self.assertEqual(by_name["project_replay"]["gpu_effects"], {"type": "boolean"})
         motion = by_name["project_replay"]["motion"]
         self.assertEqual((motion["minimum"], motion["maximum"]), (1, 240))
-        self.assertLess(len(json.dumps(tools, separators=(",", ":"))), 60000)  # As the server sends it.
+        self.assertLess(len(json.dumps(tools, separators=(",", ":"))), 70000)  # As the server sends it.
+        # Optional systems are one text each, with every field and its range. Their rules in full stay with the server.
+        joints, full = ops["joints"], project.OPS["joints"]["properties"]
+        self.assertEqual(set(joints), {"op"})
+        for field in full.keys() - {"op"}:
+            self.assertRegex(joints["op"]["description"], rf"\b{field} (ID|-?\d+\.\.-?\d+|true\|false|\w+\|)")
+        self.refuse("patch", revision=self.base["revision"], operations=[{"op": "joints", "index": 0, "nonsense": 1}])
         # Copied values are published without their pattern, and still refused when they are wrong.
         self.assertEqual((by_name["project_patch"]["revision"], by_name["project_patch"]["project"]), ({"type": "string"},) * 2)
         self.assertEqual(by_name["project_history"]["snapshot"], {"type": "string"})
@@ -2843,6 +3340,9 @@ class ConnectionTests(GameCase):
         self.assertEqual(by_name["project_history"]["offset"]["maximum"], 4096)
         self.assertIn("pattern", by_name["project_create"]["project"])
         self.assertIn("pattern", by_name["project_add_asset"]["sha256"])
+        for fact in ("800x450", "2560x1440", "include_image=true"):
+            self.assertIn(fact, by_name["project_replay"]["size"]["description"])
+        self.assertTrue(all(row["op"]["enum"] == [tag] for tag, row in ops.items()))
         self.refuse("patch", revision="latest", operations=[{"op": "light", "sun": 3}])
 
     def test_each_role_gets_the_tools_it_can_be_trusted_with(self):

@@ -1,7 +1,7 @@
 // The Behavior and Game tabs of the inspector. Blood describes them as rows,
 // this file lays the rows out, scrolls them and reports codes. It knows no
 // gameplay: every name, range and value arrives as text.
-enum { SHEET=4000, SHEET_LAST=6999, SHEET_TAB=7000, SHEET_ESC=7010, MAKE_GAME=7011,
+enum { SHEET=4000, SHEET_LAST=6999, SHEET_TAB=7000, SHEET_LIGHT=7003, SHEET_ESC=7010, MAKE_GAME=7011,
        SHEET_ROWS=400, SHEET_INTS=6, SHEET_BYTES=40000 };
 CODES_FIT(DROP_A,PROP_SLOTS,SHEET);
 enum { ROW_HEAD, ROW_STEP, ROW_PICK, ROW_SWITCH, ROW_CHIP, ROW_BUTTON, ROW_NOTE, ROW_TEXT, ROW_CARD };
@@ -31,6 +31,41 @@ static struct {
 } sheet;
 
 static void sheet_clear(void) { memset(&sheet,0,sizeof sheet); }
+// The controls of a row from left to right, or 0.
+static int sheet_part(const SheetRow *r,int part) {
+    int code=part==0?r->code:part==1?r->less:part==2?r->state:r->more;
+    return code>=SHEET && code<=SHEET_LAST?code:0;
+}
+// Codes are new after every change. The keyboard keeps its place by name, or
+// by row when the control has changed its name, such as a switch.
+typedef struct { int row,part,kind; char name[64]; } SheetPlace;
+static SheetPlace sheet_place(int code) {
+    SheetPlace p={-1,0,0,""};
+    if(code) for(int i=0;i<sheet.n;i++) for(int k=0;k<4;k++) if(sheet_part(&sheet.row[i],k)==code) {
+        p.row=i; p.part=k; p.kind=sheet.row[i].kind;
+        SDL_strlcpy(p.name,sheet.row[i].name,sizeof p.name);
+        return p;
+    }
+    return p;
+}
+static int sheet_again(const SheetPlace *p,bool same) {
+    int best=-1;
+    for(int i=0;i<sheet.n;i++) {
+        const SheetRow *r=&sheet.row[i];
+        if(r->kind!=p->kind || strncmp(r->name,p->name,sizeof p->name-1) || !sheet_part(r,p->part)) continue;
+        if(best<0 || abs(i-p->row)<abs(best-p->row)) best=i;
+    }
+    if(best<0 && same && p->row<sheet.n && sheet.row[p->row].kind==p->kind) best=p->row;
+    return best<0?0:sheet_part(&sheet.row[best],p->part);
+}
+// Bring the row of a control into view, whole.
+static void sheet_show(int code) {
+    int i=sheet_place(code).row;
+    if(i<0) return;
+    float y=sheet.row[i].y,end=i+1<sheet.n?sheet.row[i+1].y:sheet.height;
+    if(end>sheet.scroll+sheet.view-6) sheet.scroll=end-sheet.view+6;
+    if(y<sheet.scroll+6) sheet.scroll=y-6;
+}
 int px_sheet(const int *head,size_t h,const int *v,size_t n,const char *text,size_t length) {
     if(!h) { sheet_clear(); return 0; }
     if((h!=4 && h!=6) || !head || n%SHEET_INTS || n/SHEET_INTS>SHEET_ROWS || (n && !v) || length>=SHEET_BYTES ||
@@ -39,6 +74,7 @@ int px_sheet(const int *head,size_t h,const int *v,size_t n,const char *text,siz
     if(length) memcpy(sheet.text,text,length);
     sheet.text[length]=0;
     bool same=sheet.key==head[3] && sheet.tab==head[0];
+    SheetPlace now=sheet_place(focused_action),last=sheet_place(focus_last);
     if(!same) sheet.scroll=0;
     if(head[2]==2 && !sheet.choosing) {
         sheet.before_choose=sheet.scroll;
@@ -66,6 +102,8 @@ int px_sheet(const int *head,size_t h,const int *v,size_t n,const char *text,siz
         }
         sheet.row[sheet.n++]=row;
     }
+    if(now.row>=0) focused_action=sheet_again(&now,same);
+    if(last.row>=0) focus_last=sheet_again(&last,same);
     return *at?-1:0;
 }
 // What was typed into the field whose code Blood just received.
@@ -78,7 +116,7 @@ int px_sheet_text(char *out,size_t n) {
 
 // For tests: the code of a control by its visible name. The next frame shows
 // it, scrolled into view when needed. Part 0 presses, 1 and 2 step, 3 types, 4 searches all text.
-int px_sheet_code(const char *name,int part) {
+int px_sheet_find(const char *name,int part) {
     // Prefer the When and At selectors over earlier card summaries
     // starting with the same word. Keep prefix matching as a fallback.
     for(int pass=0;pass<2;pass++) for(int i=0;i<sheet.n;i++) {
@@ -88,9 +126,17 @@ int px_sheet_code(const char *name,int part) {
         const char *label=*r->name?r->name:r->value;
         if(pass ? strncmp(label,name,strlen(name)) : strcmp(label,name)) continue;
         int code=part==1?r->less:part==2?r->more:part==3?(r->kind==ROW_TEXT?r->code:r->state):r->code;
-        if(code>=SHEET) { if(r->y<sheet.scroll || r->y+70>sheet.scroll+sheet.view) sheet.scroll=r->y-60; return code; }
+        if(code>=SHEET) return code;
     }
     return -1;
+}
+int px_sheet_code(const char *name,int part) {
+    int code=px_sheet_find(name,part),i=sheet_place(code>=SHEET?code:0).row;
+    if(i>=0) {
+        float y=sheet.row[i].y;
+        if(y<sheet.scroll || y+70>sheet.scroll+sheet.view) sheet.scroll=y-60;
+    }
+    return code;
 }
 
 // Every control of the open page in turn, also those scrolled away. 0: a gap,
@@ -128,8 +174,16 @@ static int sheet_done(bool keep) {
     return keep && strcmp(sheet.line.text,sheet.before)?code:0;
 }
 static int sheet_key(SDL_Keycode k,bool ctrl,bool shift) {
-    if(k==SDLK_ESCAPE) { sheet_done(false); return 0; }
-    if(k==SDLK_RETURN || k==SDLK_KP_ENTER || k==SDLK_TAB) return sheet.sent=sheet_done(true);
+    if(k==SDLK_ESCAPE || k==SDLK_RETURN || k==SDLK_KP_ENTER || k==SDLK_TAB) {
+        int at=sheet.field;
+        sheet.sent=sheet_done(k!=SDLK_ESCAPE);
+        // Whoever came here by keyboard goes on from here. Tab takes the next one.
+        if(at && at==focus_last) {
+            focused_action=at;
+            if(k==SDLK_TAB) focus_step(shift);
+        }
+        return sheet.sent;
+    }
     if(ctrl && k==SDLK_V) {
         char *t=SDL_GetClipboardText();
         if(t) sheet_type(t);

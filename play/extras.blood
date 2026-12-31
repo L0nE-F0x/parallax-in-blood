@@ -1,0 +1,51 @@
+namespace play
+
+// What systems draw beyond the 128 objects of the table: people of a crowd,
+// links of a rope, loose bodies. Hosts read this after a tick and never write
+// it back, so it is no part of a save, a digest or the rules.
+//
+// One row is EXTRA numbers:
+//   0..2   where its feet, or the middle of its base, are in metres
+//   3..6   rotation about that point as a unit quaternion x y z w
+//   7      size, 1 is the height of the placement in 8
+//   8      ID of the placement whose model, tint and materials it has
+//   9      ID of its own, the same in every tick. When it is the ID of an object
+//          in the table, that object is drawn like this instead of upright
+//   10     gait of a figure: 1 stands, 2 walks, 3 runs. Others have 0 and are at rest
+//   11     metres walked over the full size of the figure, from which it takes its step
+// An f32 holds no ID above 16777216, and copies have such IDs. 8 and 9 may be
+// -1-i instead, which means the object in row i of the table.
+// A host may draw between two ticks: it mixes rows with the same number and ID.
+pub const EXTRA:u64 = 12
+pub const EXTRAS:u64 = 2048
+
+pub struct Extras {
+    pub rows:Vec<f32> = []
+}
+
+pub fn Extras.add(mut e:Extras,row:[f32;12]) {
+    if e.rows.len()<EXTRA*EXTRAS { for v in row { e.rows.push(v) } }
+}
+
+/// The same on hilly land, whose heights only a host has at hand: people of a
+/// crowd are kept as places on the ground.
+pub fn extras_on(s:State,l:Land) -> Vec<f32> {
+    let rows=extras(s)
+    if !uses(s,CROWD) { return rows }
+    let i=0u64
+    while i+EXTRA<=rows.len() {
+        if rows[i+9]<=PERSON_ID.to_f32() && rows[i+10]>0.0f32 { rows[i+1]+=(ground_seen(l,rows[i].to_f64(),rows[i+2].to_f64())+bed_at(s,rows[i].to_f64(),rows[i+2].to_f64())).to_f32() }
+        i+=EXTRA
+    }
+    rows
+}
+
+/// Every system in use adds its rows here, in the order of their numbers.
+pub fn extras(s:State) -> Vec<f32> {
+    let e=Extras {}
+    if s.parts.used==0 { return e.rows }
+    if uses(s,BODIES) { loose_rows(s,mut e) }
+    if uses(s,JOINTS) { tie_rows(s,mut e) }
+    if uses(s,CROWD) { crowd_extras(s,mut e) }
+    e.rows
+}

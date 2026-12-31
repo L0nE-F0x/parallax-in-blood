@@ -1,20 +1,23 @@
 // The only callers are the SDK's staged preview tools. No user session,
 // listening sockets, arbitrary URLs, browser commands or project scripts.
-import {readFileSync,existsSync} from 'node:fs';
+import {readFileSync,existsSync,writeFileSync} from 'node:fs';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
 const [module,chrome,build]=process.argv.slice(2);
 const params=JSON.parse(readFileSync(0,'utf8'));
 const origin='https://parallax.invalid/';
-const search=new URLSearchParams();
-if(params.backend)search.set('backend',params.backend);
-if(params.motion)search.set('profile','1');
-if(params.sun)search.set('tier',params.sun);
-const entry=origin+'index.html'+(search.size?'?'+search:'');
 const types={js:'text/javascript',css:'text/css',wasm:'application/wasm',glb:'model/gltf-binary',
   mp3:'audio/mpeg',bin:'application/octet-stream',json:'application/json',woff2:'font/woff2',svg:'image/svg+xml',html:'text/html; charset=utf-8'};
 
-function assets(){
+function address(backend,copy){
+  const search=new URLSearchParams();
+  if(backend)search.set('backend',backend);
+  if(params.motion)search.set('profile','1');
+  if(params.sun)search.set('tier',params.sun);
+  if(copy)search.set('present','readback');
+  return origin+'index.html'+(search.size?'?'+search:'');
+}
+function assets(entry){
   const entries=new Map([[entry,'index.html']]);
   const path=join(build,'parallax-web.json');
   if(existsSync(path)){
@@ -78,10 +81,10 @@ function instrumentation(){
   window.__pxPresent=async()=>{await present();await present();return state();};
 }
 
-async function inspect(browser){
-  const {width,height,backend,steps}=params,entries=assets();
+async function inspect(browser,entry,retry){
+  const {width,height,backend,steps}=params,entries=assets(entry);
   const context=await browser.newContext({viewport:{width,height},deviceScaleFactor:1,
-    hasTouch:width<500,offline:true,serviceWorkers:'block',acceptDownloads:false});
+    hasTouch:width<500,reducedMotion:params.calm?'reduce':'no-preference',offline:true,serviceWorkers:'block',acceptDownloads:false});
   let failure;
   await context.route('**/*',route=>{
     const req=route.request(),name=entries.get(req.url());
@@ -94,7 +97,7 @@ async function inspect(browser){
   const page=await context.newPage();
   page.setDefaultTimeout(14000);
   page.on('pageerror',err=>{failure=err.message.slice(0,200);});
-  if(params.moments)return moments(page,()=>failure);
+  if(params.moments)return moments(page,()=>failure,entry,retry);
   await page.addInitScript(instrumentation);
   await page.goto(entry,{waitUntil:'domcontentloaded'});
   const initial=await page.evaluate(()=>window.__pxReady());
@@ -122,17 +125,29 @@ async function inspect(browser){
 }
 
 // A game with a plan draws exact ticks by itself, so its clock stays untouched.
-async function moments(page,failed){
+async function moments(page,failed,entry,retry){
   await page.goto(entry,{waitUntil:'domcontentloaded'});
-  await page.waitForFunction(()=>window.parallaxPlay||document.body.dataset.mode==='error');
+  const started=await page.waitForFunction(()=>window.parallaxPlay?'ready':
+    document.body.dataset.mode==='error'?document.getElementById('view')?.dataset.unavailable||'error':false);
+  const state=await started.jsonValue();
+  if(state==='surface'||state==='device'){
+    const reason=await page.evaluate(()=>document.getElementById('load').textContent.slice(0,220));
+    return {unavailable:state,reason};
+  }
   const rows=[];
   for(const [i,at] of params.moments.entries()){
     const row=await page.evaluate(async([at,count,id,pick,sun])=>{
       if(!window.parallaxPlay)throw new Error(document.getElementById('load')?.textContent||'The game did not start.');
       const api=window.parallaxPlay;
       const frame=await (count?api.motion(at,count):api.seek(at));
-      const {backend,presentation,fallback}=document.getElementById('view').dataset;
-      const report={...frame,renderer:{backend,presentation,...(fallback?{fallback}: {})}};
+      const {backend,presentation,fallback,adapter}=document.getElementById('view').dataset;
+      const renderer={backend,presentation};
+      if(fallback)renderer.fallback=fallback;
+      if(adapter&&backend==='webgpu'){
+        const {vendor,architecture,fallback}=JSON.parse(adapter);
+        renderer.adapter={vendor:vendor?.slice(0,48),architecture:architecture?.slice(0,48),fallback};
+      }
+      const report={...frame,renderer};
       if(id!==undefined)report.visibility=await api.visibility(id);
       if(pick){
         if(typeof api.pick!=='function')throw new Error('Pixel picking requires a current browser player.');
@@ -140,11 +155,36 @@ async function moments(page,failed){
       }
       return report;
     },[at,params.motion,params.visibility,params.pick,params.sun]);
+    if(retry){
+      row.renderer.retry=retry;
+      if(row.renderer.backend==='webgl2'&&!row.renderer.fallback)row.renderer.fallback=retry;
+    }
     const capture=performance.now();
     await page.screenshot({path:i+'.png',animations:'disabled'});
     if(row.motion)row.motion.captureMs=+(performance.now()-capture).toFixed(2);
+    // The page draws by itself too. A game that stopped there still answers, behind its error.
+    const broken=await page.evaluate(()=>document.body.dataset.mode==='error'?document.getElementById('load')?.textContent||'The game stopped.':'');
+    if(broken)throw new Error(broken);
     if(failed())throw new Error(failed());
     rows.push({...row,at:String(row.at)});
+  }
+  if(params.pair!==undefined){
+    const pair=await page.evaluate(request=>{
+      const api=window.parallaxPlay;
+      if(!api?.verifyPair)throw new Error('Rebuild the browser player for tick comparisons.');
+      const {snapshot,...result}=api.verifyPair(request);
+      if(snapshot){
+        if(!(snapshot instanceof Uint8Array)||snapshot.length>1048576)throw new Error('Invalid comparison save.');
+        result.bytes=Array.from(snapshot);
+      }
+      return result;
+    },params.pair);
+    if(failed())throw new Error(failed());
+    if(pair.bytes){
+      writeFileSync('comparison.pxsave',Uint8Array.from(pair.bytes),{flag:'wx'});
+      delete pair.bytes;
+    }
+    return {rows,pair};
   }
   if(params.resume_at!==undefined){
     const resume=await page.evaluate(at=>{
@@ -162,28 +202,53 @@ async function main(){
   // temporary files at this worker's private cwd even in deeply nested SDKs.
   if(process.platform==='linux')process.env.TMPDIR='/proc/'+process.pid+'/cwd';
   const {chromium}=await import(pathToFileURL(module));
-  // A Vulkan WebGPU probe can be enabled for the entire MCP session.
-  // Keep explicit WebGL captures on the EGL path even in that session.
-  const vulkan=process.platform==='linux'&&process.env.PARALLAX_PREVIEW_VULKAN==='1'&&params.backend!=='webgl2'
-    ?['--use-angle=gl','--use-vulkan=native','--enable-features=Vulkan',
-      ...(params.moments&&(params.backend==='webgpu'||params.motion)?['--disable-gpu-compositing']:[])]
-    // Most coding agents start this server without the variables of the desktop. Chrome then finds no
-    // WebGL 2 by itself, but EGL reaches the same graphics card without a display.
-    :process.platform==='linux'&&!process.env.DISPLAY&&!process.env.WAYLAND_DISPLAY?['--use-angle=gl-egl']:[];
-  const browser=await chromium.launch({executablePath:chrome,chromiumSandbox:true,timeout:10000,
-    ignoreDefaultArgs:['--enable-unsafe-swiftshader'],args:['--mute-audio','--host-resolver-rules=MAP * ~NOTFOUND','--disable-background-networking','--enable-gpu',...vulkan]});
-  let timer;
-  try{
-    const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Session exceeded 30 seconds. Try fewer steps.')),30000);});
-    const result=await Promise.race([inspect(browser),timeout]);
-    process.stdout.write(JSON.stringify(result));
-  }finally{
-    clearTimeout(timer);
-    await browser.close();
+  // Chrome on Linux has WebGPU only over Vulkan. Whoever asks for webgpu gets it, PARALLAX_PREVIEW_VULKAN=1
+  // gives it to the whole MCP session and 0 to nobody. Keep explicit WebGL captures on the EGL path.
+  const wish=process.env.PARALLAX_PREVIEW_VULKAN,linux=process.platform==='linux';
+  const useVulkan=linux&&wish!=='0'&&(params.backend==='webgpu'||wish==='1'&&params.backend!=='webgl2');
+  const vulkan=['--use-angle=gl','--use-vulkan=native','--enable-features=Vulkan',
+    ...(params.moments&&(params.backend==='webgpu'||params.motion)?['--disable-gpu-compositing']:[])];
+  // Without the desktop environment Chrome can still reach WebGL 2 over EGL.
+  const normal=linux&&!process.env.DISPLAY&&!process.env.WAYLAND_DISPLAY?['--use-angle=gl-egl']:[];
+  // An unavailable WebGPU canvas can leave this Chrome process without WebGL
+  // too. Only retry a failed graphics startup, before any seek or file write.
+  // Keep the original time budget across all attempts and close each browser.
+  const deadline=performance.now()+40000;
+  let backend=params.backend,copy=false,retry;
+  for(;;){
+    const accelerated=useVulkan&&backend!=='webgl2';
+    const remaining=deadline-performance.now();
+    if(remaining<1000)throw Error('Browser startup exceeded the replay budget. Try WebGL 2.');
+    const browser=await chromium.launch({executablePath:chrome,chromiumSandbox:true,timeout:Math.min(10000,remaining),
+      ignoreDefaultArgs:['--enable-unsafe-swiftshader'],args:['--mute-audio','--host-resolver-rules=MAP * ~NOTFOUND',
+        '--disable-background-networking','--enable-gpu',...(accelerated?vulkan:normal)]});
+    let timer,result;
+    try{
+      const timeout=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Browser session timed out. Try fewer steps.')),
+        Math.min(30000,deadline-performance.now()));});
+      result=await Promise.race([inspect(browser,address(backend,copy),retry),timeout]);
+    }finally{
+      clearTimeout(timer);
+      await browser.close();
+    }
+    if(!result.unavailable){process.stdout.write(JSON.stringify(result));return;}
+    if(!accelerated||!params.moments||params.backend!=='webgpu')throw Error(result.reason);
+    if(!copy&&result.unavailable==='surface'&&params.width*params.height<=2090000){
+      copy=true;
+      retry='WebGPU could not present the canvas. Retried with a diagnostic pixel copy.';
+    }else{
+      backend='webgl2';copy=false;
+      retry='WebGPU and its WebGL fallback could not start together. Retried WebGL 2 separately.';
+    }
   }
 }
 main().catch(error=>{
-  const detail=error.message.split('\n')[0].slice(0,260);
-  console.error(detail.includes('launch:')?'Cannot launch sandboxed Chrome. Check the executable and OS sandbox support.':detail);
+  // Only a bounded explanation crosses the bridge. A failed child can also
+  // write a stack trace with the operator's private paths on standard error.
+  const detail=String(error.message).split('\n')[0].slice(0,260);
+  const issue=detail.includes('launch:')?'Cannot launch sandboxed Chrome. Check the executable and OS sandbox support.':
+    /(?:file:\/\/|[\s'"(=]|^)(?:\/|[a-z]:[\\/])/i.test(detail)?
+      'Cannot open a preview resource. Rebuild the browser package and check the local installation.':detail;
+  process.stdout.write(JSON.stringify({error:issue}));
   process.exitCode=1;
 });

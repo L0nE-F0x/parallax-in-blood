@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import runpy
 import shutil
@@ -25,6 +26,8 @@ def copy_runtime(destination):
             # Studio starts these tools and they import each other, so take them all.
             if entry != "tools/test_studio_flow.c" and (path.suffix != ".py" or path.name.startswith("test_")):
                 continue
+        elif entry == "start":
+            pass  # Studio looks for it before it copies the message for an agent.
         elif path.parts[0] == "browser":
             if (path.suffix not in (".js", ".html", ".json", ".css", ".woff2", ".wasm", ".glb", ".blood")
                     and not entry.endswith("-LICENSE.txt") and entry != "browser/checks/preflight.mjs"):
@@ -437,6 +440,11 @@ else:
                   for chunk in run.stderr.split("Grid clipboard begin\n")[1:]]
         self.assertEqual(len(copies), 2)
         self.assertEqual(copies[0], copies[1], "Editor and Hub MCP configurations must agree")
+        message = run.stderr.partition("Agent message begin\n")[2].partition("\nAgent message end")[0]
+        self.assertIn(str(self.app), message)
+        said = subprocess.run([sys.executable, "-I", "-B", self.app / "tools/px.py", "start", "--message",
+                               "--folder", library], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(message, said.stdout.strip(), "Studio and ./start must say the same")
         server = copies[0]["mcpServers"]["parallax"]
         self.assertEqual(server["command"], sys.executable)
         self.assertEqual(server["args"][:2], ["-I", "-B"])
@@ -457,6 +465,22 @@ else:
         self.assertIn("project_propose", actions)
         self.assertNotIn("project_patch", actions)
         self.assertEqual(projects["structuredContent"]["projects"], ["grid_test"])
+        # Match the digest actually returned by the copied worker connection.
+        query = {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "project_inspect", "arguments": {"project": "grid_test"}}}
+        read = subprocess.run([server["command"], *server["args"]], env={**env, **server["env"]},
+                              cwd=self.scratch, text=True, input=stdin+json.dumps(query)+"\n",
+                              capture_output=True, timeout=20, check=True)
+        saved = json.loads(read.stdout.splitlines()[-1])["result"]["structuredContent"]
+        messages = dict(re.findall(r"Direct (draft|saved) message \| (.*)", run.stderr))
+        self.assertEqual(set(messages), {"draft", "saved"})
+        self.assertIn("Compare revision " + saved["revision"], messages["saved"])
+        self.assertNotIn(saved["revision"], messages["draft"])
+        for text in messages.values():
+            self.assertTrue(text.startswith(message.replace("--client CLIENT --role ROLE", "--client codex --role worker")))
+            self.assertNotIn("Unsaved", text)
+            self.assertIn("project grid_test", text)
+            self.assertIn("Keep proposal-only access", text)
         project = library / "grid_test"
         manifest = json.loads((project / "parallax.json").read_text())
         self.assertEqual(manifest["world"], "grid")

@@ -36,6 +36,7 @@ vec3 localLight(vec3 surface,vec3 n);
 const float PI=3.14159265;
 uniform int landOn;
 #define PX_SPOT
+#define PX_SHADES
 #include look.glsl shade cast surface open land goal
 float shadowAt(vec3 p,vec3 n) {
     vec3 q=p+vec3(0.,1.,0.);
@@ -76,7 +77,9 @@ void main() {
     vec3 bump=texture(detailMap,tex).xyz*2.-1.;
     bump.xy*=surfaceFactor.z;
     // The inside of a double-sided character is lit from its own side.
-    vec3 N=bumped(normalize(rig>=0 && !gl_FrontFacing?-n:n),bump);
+    // So is that of a leaf card or an open shell in the cinematic look.
+    bool inside=!gl_FrontFacing && (rig>=0 || CINEMA && biome==3 && dot(n,eye-pos)<0.);
+    vec3 N=bumped(normalize(inside?-n:n),bump);
     float cavity=mix(1.,maps.r,surfaceFactor.w);
     vec3 glow=texture(emissionMap,tex).rgb*emission;
     if(kind!=0) {
@@ -117,7 +120,7 @@ void main() {
         maps=vec3(1.,kind==1?.82:.41,kind==4?.80:.11);
     }
     if(base.a<.4) discard;
-    if(opens!=0 && staged!=0 && opened(pos-vec3(0.,1.,0.),gl_FragCoord.xy,!gl_FrontFacing)) discard;
+    if(opens!=0 && staged!=0 && (veiled(opens,gl_FragCoord.xy) || opened(pos-vec3(0.,1.,0.),gl_FragCoord.xy,!gl_FrontFacing))) discard;
     vec3 V=normalize(eye-pos),L=normalize(sun),H=normalize(V+L);
     // Forge atlas tile 9 is the glowing pane, scoped to the authored
     // village. UVs are padded inside each of the four rows and columns.
@@ -141,8 +144,12 @@ void main() {
     vec3 direct=((1.-F)*(1.-m)*base.rgb/PI+D*vis*F)*nl;
     if(biome==3 && staged!=0) {
         // A game's own light, the same as in the browser.
+        // What glows outshines white, so that it can bloom.
+        if(CINEMA) glow*=1.8;
+        // A cut-out picture nearby means a leaf. Its middle levels say so.
+        if(CINEMA && kind==0) thin=.8*smoothstep(.02,.3,1.-textureLod(albedoMap,tex,log2(float(textureSize(albedoMap,0).x))-5.).a);
         vec3 up=vec3(0.,1.,0.),c=surfaceLight(pos-up,N,V,base.rgb,maps.g,m,cavity,foot-1.);
-        c=opens==2?waitingGoal(c,glow):c+glow;
+        c=(opens&3)==2?waitingGoal(c,glow):c+glow;
         if(activeProp!=0) c+=vec3(.03,.54,.46)*(.08+pow(1.-nv,3.)*.67);
         color=vec4(hazed(c,pos-up),float(surfaceTag));
         return;

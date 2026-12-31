@@ -1,0 +1,103 @@
+namespace soundfile
+
+// Files of any rate at 48 kHz. Each output sample is a weighted sum of 48
+// neighbours. The weights are a sinc under a Kaiser window, which keeps what a
+// rate can hold and removes what would fold back as a false tone.
+pub const OUT_RATE:u32 = 48000
+pub const TAPS:u64 = 48
+pub const REACH:u64 = 24              // neighbours on each side
+priv const PHASES:u64 = 480           // exact places for every usual rate
+priv const STEEP:f64 = 7.2
+
+priv fn bessel(x:f64) -> f64 {
+    let (sum,term)=(1.0f64,1.0f64)
+    for k in 1u32..24u32 {
+        let q=x/(2.0*k.to_f64())
+        term*=q*q
+        sum+=term
+    }
+    sum
+}
+
+/// Weights for sounds that are read `step` source frames per output frame.
+/// Classes are a quarter of an octave apart. The last row is the first, one frame on.
+pub fn bank_class(step:f64) -> u64 {
+    let k=0u64
+    let most=1.0f64
+    while k<8 && step>most+0.000001 { k+=1; most*=1.189207115002721 }
+    k
+}
+
+pub fn bank(class:u64) -> Vec<f32> {
+    let cut=1.0f64
+    for _ in 0u64..class { cut/=1.189207115002721 }
+    let out=Vec.with_capacity((PHASES+1)*TAPS)
+    let whole=bessel(STEEP)
+    let row=[0.0f64;48]
+    for p in 0u64..=PHASES {
+        let t=p.to_f64()/PHASES.to_f64()
+        let sum=0.0f64
+        for j in 0u64..TAPS {
+            let u=j.to_f64()-(REACH-1).to_f64()-t
+            let w=1.0-u*u/(REACH*REACH).to_f64()
+            let x=std.f64.PI*u*cut
+            let v=if w<=0.0 { 0.0 } else { (if x.abs()<0.0000001 { 1.0 } else { x.sin()/x })*bessel(STEEP*w.sqrt())/whole }
+            row[j]=v
+            sum+=v
+        }
+        for v in row { out.push((v/sum).to_f32()) }
+    }
+    out
+}
+
+@inline priv fn weigh(rows:[f32],r:u64,v:[f32],a:u64) -> f32 {
+    let sum=std.simd.f32x8.splat(0.0)
+    let j=0u64
+    while j<TAPS {
+        sum=std.simd.f32x8.fma(std.simd.f32x8.load_slice(rows,r+j),std.simd.f32x8.load_slice(v,a+j),sum)
+        j+=8
+    }
+    let s=std.simd.f32x8.to_array(sum)
+    (s[0]+s[1])+(s[2]+s[3])+((s[4]+s[5])+(s[6]+s[7]))
+}
+
+/// One channel. Output i lies at frame `at+i*step` of `v`, which must reach
+/// REACH-1 frames before the first place and REACH behind the last one.
+pub fn resample(rows:[f32],v:[f32],at:f64,step:f64,mut out:[f32]) {
+    for i in 0u64..out.len() {
+        let x=at+step*i.to_f64()
+        let whole=x.floor()
+        let k=whole.to_u64()+1-REACH
+        let phase=(x-whole)*PHASES.to_f64()
+        let r=(phase+0.5).floor()
+        if (phase-r).abs()<0.0001 { out[i]=weigh(rows,r.to_u64()*TAPS,v,k); continue }
+        let low=phase.floor()
+        let a=weigh(rows,low.to_u64()*TAPS,v,k)
+        let b=weigh(rows,(low.to_u64()+1)*TAPS,v,k)
+        out[i]=a+(b-a)*(phase-low).to_f32()
+    }
+}
+
+/// The built-in sounds and the composed tune are made at 24 kHz. This brings
+/// a block of interleaved stereo to 48 kHz, 1 ms later.
+pub struct Wide {
+    rows:Vec<f32> = []
+    side:[Vec<f32>;2] = [[],[]]
+    part:Vec<f32> = []
+}
+
+pub fn widen(mut w:Wide,low:[f32],mut out:[f32]) {
+    let n=low.len()/2
+    if out.len()!=low.len()*2 { return }
+    if w.rows.is_empty() { w.rows=bank(0) }
+    if w.part.len()!=2*n {
+        w.part=Vec.filled(2*n,0.0f32)
+        for s in 0u64..2 { w.side[s]=Vec.filled(TAPS+n,0.0f32) }
+    }
+    for s in 0u64..2 {
+        for i in 0u64..TAPS { w.side[s][i]=w.side[s][n+i] }
+        for i in 0u64..n { w.side[s][TAPS+i]=low[2*i+s] }
+        resample(w.rows.view_of(),w.side[s].view_of(),(REACH-1).to_f64(),0.5,mut w.part.view_of_mut())
+        for i in 0u64..2*n { out[2*i+s]=w.part[i] }
+    }
+}

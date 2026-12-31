@@ -33,17 +33,19 @@ Use a plain `project_inspect` or `project_query` to find the placement ID. Set t
 
 ## Make a game from nothing
 
+Use [`project_prefab`](../PREFABS.md) to create and update linked groups across levels. `project_inspect` shows their source and copy IDs. `project_export` lists the biggest models and sounds and gives examples of the placements, rules and cues that use them.
+
 The tools cover the whole way from an empty library to a tested desktop and browser game. An agent needs no compiler, no Studio and no extra permission. The server sends this loop to every client when it connects.
 
 | Step | Tool | What you get |
 | --- | --- | --- |
-| Start | `project_create` with `template=game` | A small game that already works: a hero, three gems, a drone and a goal. `escape`, `arena`, `climb` and `runner` are finished games to change. |
-| Import | `project_add_asset` | A GLB or a local glTF file and its buffers and pictures. Set a slot to replace its model. |
+| Start | `project_create` with `template=game` | A small game that already works: a hero, three gems, a drone and a goal. `valley`, `escape`, `arena`, `climb`, `runner` and `wide` are finished games to change. `valley` shows hills, a brook, meadows, evening light and sound beds together. |
+| Import | `project_add_asset` | A [file of another program](#open-a-file-from-another-program): FBX, COLLADA, OBJ, STL, PLY, 3MF, GLB, glTF, VRM, BVH, BLEND or ZIP. Give a slot or a name to replace a model. |
 | Make things | `project_model`, `project_character` | Models from simple shapes, and rigged characters with nine animations. Each fills a model slot. |
 | Look | `project_model_preview`, `project_preview` | Pictures of models before you save them, and of the game as it starts. |
 | Listen | `project_sound`, `project_listen` | Import sounds, then hear a short WAV at the chosen volume and inspect its levels. |
 | Build | `project_patch` | One atomic batch of placements, components, settings, rules and texts. |
-| Check | `project_check` | Everything that stops the game from working, with the placement and the fix. `warnings` names what runs but probably not as you meant, and never stops an export. |
+| Check | `project_check` | Everything that stops the game from working, with the placement and the fix. `unwinnable` follows a chain to the first broken rule, or names the payments that cannot all be made. When available, use `index` and `rule_id` together to repair it in this level. Warnings allow export. For a `verify_code:true` warning, check that the [project's own code](../GAMECODE.md) provides the missing behavior. |
 | Play | `project_playtest` | Several play styles and seeds: win rate, time, what hurt the player and what was never reached. |
 | Share | `project_show` | Leave one paused replay moment for Studio Follow. A trusted author can offer it while Studio is closed. |
 | See | `project_replay` | Frames of a run at the moments you choose. `host=both` also compares the desktop and browser state. |
@@ -53,7 +55,7 @@ Every change needs the `revision` you last saw. It returns the new one, the `cha
 
 Write device-independent **How to play** instructions in text 5. The browser puts your paragraph above its own keyboard or touch controls. Describe the objective, risk and actions. Use text 34 for an optional touch version of the opening hint in text 2. A `touch_help` warning identifies likely keyboard-only wording in a goal, opening hint, help paragraph or message. Setting text 34 replaces the opening hint on touch and moves that check from text 2 to text 34. Review the exported page with touch enabled.
 
-For keyboard-specific hints, use the bindings of the actual game. WASD or the arrow keys move. Space jumps, or dashes in a game without a jump, or attacks in a game with neither. Shift dashes. E or a click attacks. Esc pauses, R restarts and M mutes.
+For keyboard-specific hints, use the bindings of the actual game. WASD or the arrow keys move. Space jumps, or dashes in a game without a jump, or attacks in a game with neither. Shift dashes. E or a click attacks. Esc pauses, R restarts and M mutes. These are the standard keys. A player can choose others under Controls, so prefer the name of the action in a hint.
 
 ### Replay keyboard input precisely
 
@@ -65,6 +67,80 @@ it to integer hundredths. Supplying -100 on both axes can take a similar
 route with a different state digest. For other camera angles see
 [Controls and camera](../PLAY.md#controls-and-camera-the-same-in-both-players).
 Pin the revision, seed and moments before comparing the exported game.
+
+### Open a file from another program
+
+Put it under `imports/` of the project, with the files that belong to it beside it, and name it:
+
+```json
+{"project":"summit","revision":"<revision>","asset":"project_file","file":"Oak Far 2.fbx","dry_run":true}
+```
+
+| File | What comes in |
+| --- | --- |
+| FBX 6 and newer, binary or text | Meshes, materials, pictures inside or beside it, skeleton, skin and clips. Units and axes are read from the file |
+| COLLADA (DAE, ZAE) | Meshes, materials, pictures beside it, skeleton, skin and clips. Units and axes are read from the file |
+| VRM 0 and 1 | A person with skeleton, skin, materials and rights. The joints get the usual names, so clips from Mixamo and recordings fit. Faces, swinging hair and the drawn look stay out |
+| BVH | A recorded movement for a character. See below |
+| 3MF | Meshes, colours and pictures of a print, in the unit of the file, with its rights |
+| OBJ with MTL, STL, PLY | Meshes, materials and their maps, colours of points. They name no unit, so 1 unit counts as 1 m. `"how":{"up":"y"}` changes which axis points up (OBJ `y`, STL and PLY `z`) |
+| GLB, glTF | As before, and also with TGA, DDS, EXR and other pictures |
+| BLEND, USD | Open a single file with Linux, bubblewrap and Blender's offline glTF exporter. Pack textures in the source first |
+| PNG, JPEG, WebP, TGA, PSD, HDR, EXR, DDS, KTX2, BMP | A texture and the other maps of the same material beside it, onto a model of the project. See below |
+| TTF, OTF, WOFF | The letters of the game: titles, buttons, display and messages, on desktop and in the browser. See below |
+| WAV, MP3, OGG, FLAC, AIFF, M4A | A sound of the game, as `project_sound` adds it. Everything but WAV needs ffmpeg. `"how":{"use":"music"}` says what it is for |
+| TMX, TMJ (Tiled), LDtk | A level: tiles and objects become placements with the values that they have there. See below |
+| CSV, TSV, JSON | A list of things to place, or of values to change. See below |
+| ZIP | Unpack BLEND or USD first. For other formats choose the model or maps. `"how":{"inside":"tree_b.fbx"}` names one of several |
+
+To check the converter before importing, run `python3 -IB tools/intake.py --blender-check` from the kit. This opens an empty, offline Blender with file scripts disabled. It reports the version and any extra system library names it needed. The converter reads the import folder and reviewed system files in isolation. If a library is missing, repair the local installation or export GLB. Keep the original model and external media together. For BLEND and USD the saved source archive includes the primary file only. Preview with `dry_run` and supply its `source_hash` when applying. An import error leaves the previous asset in place.
+
+- `opened` says what the file holds, `changed` what Parallax did, `left_out` what is missing and what helps. `origin` says where the file had the model, because a model stands on the middle of its foot.
+- A new version of a model: `"replace_model":"Oak_Far_2"` finds the slot by name and keeps that name, whatever the new file is called. It also works with `project_glb` and `project_gltf`.
+- Every model has a name of its own. A second `boulder` becomes `boulder_2`, and `changed` says so.
+- A file that does not say how rough its surfaces are gets 0.8, and `left_out` names the materials. Blender writes no roughness that comes from nodes: export GLB, or put the roughness picture on afterwards.
+- A picture without a map's name at its end, such as `Sign.png`, counts as colour. Without a model to go onto it becomes a flat board of 1 m height.
+- A file with movements only, such as an FBX from Mixamo without skin, goes onto a character: name the character in `replace_model`, or use `project_animation` with `file`.
+- A BVH recording also goes onto a character with `replace_model`. The clip gets the name of the file. Mixamo, Poser and DAZ names of joints are understood, and those of studios that write LeftElbow and LeftKnee. A BVH does not name its unit, so `changed` says how tall the figure was taken to be. At most 60 frames a second come in.
+- The two skeletons may rest differently. Arms and legs that rest at another angle are evened out, and a joint that only the recording has hands its bend to the next one. `changed` says both. Look at the hands and feet of a figure with other proportions.
+- `source_hash` from the preview pins every file that was read. The untouched files stay in `<model>.glb.source.zip`.
+- `rights` is what the file says about its maker, or a text that belongs to it: `Oak-LICENSE.txt` beside `Oak.fbx`, a licence in the ZIP, or one in a folder of its own such as `imports/oak/`. `"how":{"rights":"Oak by Mira, CC BY 4.0"}` says it yourself. Nothing is guessed, and `left_out` tells when nobody says it.
+- `cost` is about what the model takes on the graphics card once it is unpacked, with its triangles and the size of every picture. Four pictures of 2048 pixels take 89 MB, however small their files are.
+- File, settings, rights and cost stay together in `parallax-import.json` inside `<model>.glb.source.zip`. Studio writes the same. `project_inspect` with `operation=models` lists them for the whole game, with `unclear_rights` for the slots to check before you share it.
+- A new version of a file gets the settings of the last import again, such as `up`, unless you give `how`. `left_out` names movements and pictures that the new file does not bring.
+- Pictures over 4096 pixels shrink to 4096. Readers run in a process of their own without network, for at most 150 seconds and 2 GiB.
+
+**Textures.** Name one picture of a set and the model that wears it:
+
+```json
+{"project":"summit","revision":"<revision>","asset":"project_file","file":"Bark_BaseColor.png","replace_model":"Oak_Far_2","how":{"material":"Trunk","repeat":2}}
+```
+
+The other maps are found by their names: `BaseColor`, `Albedo`, `Diffuse`, `Normal`, `Roughness`, `Gloss`, `Metallic`, `AO`, `Emissive`, `Opacity`, `ORM`, `ARM`, `MaskMap` and their usual short forms. `opened.maps` says which file became what. Without `material` they go onto every material. A normal map with `DX` or `DirectX` in its name is turned to OpenGL, and `"normal":"directx"` does that for any other. A model without texture coordinates gets them from six sides, 1 m for one picture, and `repeat` makes the picture smaller. Without a model the picture becomes a flat board of 1 m height, for signs and paintings.
+
+**Fonts.** `{"asset":"project_file","file":"Cinzel.ttf"}` gives every text of the game that font. `"how":{"use":"title"}` changes only titles, buttons and numbers, `"use":"text"` the rest, so a game can have two. Capitals keep their size, whatever the font. Characters that the font lacks come from the built-in one, and `left_out` names them. The licence notes in the font, and a file such as `OFL.txt` beside it, stay in `fonts/` and go into every export. `left_out` also says when a font forbids embedding. Take `font` out of `parallax.json` for the built-in one. WOFF2 is refused: use the TTF or OTF of the same font.
+
+**Maps.** Draw a level in Tiled or LDtk, save it in `imports/` with its tileset beside it, and say which word of the map stands for which model:
+
+```json
+{"project":"summit","revision":"<revision>","asset":"project_file","file":"Village.tmx","how":{"models":{"wall":"Block","tree":"Oak_Far_2"},"tile":2,"x":0,"z":-20},"dry_run":true}
+```
+
+- The word is the class of a tile or an object, or the name of an entity or an IntGrid value in LDtk. A word that a model has as its name needs no entry in `models`. `kinds` lists every word with its count and its model, and tiles without a model, such as painted grass, stay out.
+- Properties of a tile, an object or its layer become fields of the component: `role`, `value`, `speed`, `motion`, `flags` (`solid,once`) and the others of the operation `component`. `height` is in metres, and `link` can name another object of the map.
+- `tile` is the size of a tile in metres. The middle of the map goes to `x` and `z`, and down on the map is +Z. A clockwise turn in the map stays one.
+- Everything goes into a group with the name of the file. Import a new version of the same file, and only what changed there is moved, added or removed. The rest keeps its IDs, and so do the rules that name them.
+- Things that act stand on whole metres. `"large_world":true` keeps exact places for scenery and takes more than a scene holds. In a game with several levels, `level` says which one.
+
+**Tables.** The first line of a CSV names the columns, and JSON is a list of objects. `model`, `x`, `z`, `height`, `yaw`, `name` and the fields of a component add things. A row with the `id` or `name` of something that stands there, and without `model`, changes only what its cells say, so the balance of a whole game can live in one sheet:
+
+```
+name,value,speed
+Red gem,25,
+Guard,,40
+```
+
+FBX older than 6, 3MF lattices made of beams, compressed DWA or PIZ pictures in EXR, and BC7 in DDS are refused with a sentence that says how to convert them.
 
 ### Import a glTF model from a project
 
@@ -93,6 +169,9 @@ export. Supply the SHA-256 of the JSON file as lowercase hex. Use the
   `project_revert`, and for glTF the relative `original` ZIP path. Revert
   switches the binding back. Both model versions and their originals stay on disk.
   Check the appearance with `project_model_preview` or a `project_replay` frame.
+- A write lands whole or not at all, also when a program is killed or the disk is full.
+  `.mcp-change` in a project is a complete change on its way in. The next tool, or Studio,
+  finishes it. Leave that folder alone unless a message asks you to move it.
 - Use a simple ASCII filename starting with a letter or digit, up to 80 letters,
   digits, underscores and hyphens before the extension. Keep all referenced
   files under the same folder. See [Studio](../STUDIO.md#separate-gltf-files)
@@ -198,14 +277,14 @@ For example, after creating a grid game named `test`, replay the first second.
 
 ### Export through the Blood desktop player
 
-For a grid game use `project_export` with `project`, `revision`, `target=native`
-and `host=blood`. The kit operator builds `bin/player` with `make bin/player`.
+A grid game ships the Blood player, the same one that draws `project_replay`.
+Name `host=blood` or `host=c` to choose. The kit operator builds `bin/player` with `make bin/player`.
 The exporter checks that the executable is the selected player and replays
 the written game before publishing locally. Check `host`, `player` and
-`checked` in the response. The default remains `host=c`. Omit `host` for a
-browser export. The [host comparison](../BLOOD.md) describes device coverage.
+`checked` in the response. Games on islands, and a kit without `bin/player`,
+use `host=c`. Omit `host` for a browser export. The [host comparison](../BLOOD.md) describes device coverage.
 
-On one data-only grid, including a level with streamed scenery, add `"replay":{"steps":[{"ticks":120,"z":-100}],"status":"playing","min_score":0}` to either export to check that exact input before publishing. Substitute your own seed-1 recording. Supply at least one of `status` and `min_score`. Allow up to 512 steps per level, 7,200 ticks each and 72,000 ticks total. A failed check leaves previous builds untouched. Inspect `checked.gate`, `seed`, `ticks`, `score`, `status`, `health` and `digest` inside the returned check. The browser check executes the packaged Wasm in Node. Use `project_replay` or open the exported page for frame and device checks. For streamed scenery, use a browser folder or a native build. The check uses the same indexed squares as this revision. Omitting the plan in a streamed game checks a short walk. For multiple levels use `"replay":{"levels":[{"steps":[{"ticks":240,"z":-100}]},{"steps":[{"ticks":180,"x":100}]}],"status":"won"}` with the controls from your own `project_replay`. Check the sum of the scores. The exported game contains no solution. Omit this option for custom Blood code.
+On a grid game, including a level with streamed scenery, add `"replay":{"steps":[{"ticks":120,"z":-100}],"status":"playing","min_score":0}` to either export to check that exact input before publishing. Substitute your own seed-1 recording. Supply at least one of `status` and `min_score`. Allow up to 512 steps per level, 7,200 ticks each and 72,000 ticks total. A failed check leaves previous builds untouched. Inspect `checked.gate`, `seed`, `ticks`, `score`, `status`, `health` and `digest` inside the returned check. The browser check executes the packaged Wasm in Node. Use `project_replay` or open the exported page for frame and device checks. For streamed scenery, use a browser folder or a native build. The check uses the same indexed squares as this revision. Omitting the plan in a streamed game checks a short walk. For multiple levels use `"replay":{"levels":[{"steps":[{"ticks":240,"z":-100}]},{"steps":[{"ticks":180,"x":100}]}],"status":"won"}` with the controls from your own `project_replay`. Check the sum of the scores. The exported game contains no solution. For custom Blood, run `project_code` with `action=build` first. The route must pass with that exact code.
 
 ### Give the player stock to spend
 
@@ -227,6 +306,45 @@ Give the player a different direction when their stock changes. After the trade 
 When a player reaches a trade without enough items, inspect `inventory_shortage` on the tick. It names the first waiting zone and rule by stable ID, the slot and label, how many are required, held and missing, and whether the transaction spends them. A global check, a completed trade and a zone the player has left do not produce a prompt.
 
 At tick 1, `inspect.rows[0].inventory` is `[1,1,0,0]`. Inspect `changes.item_a` and `changes.item_b`. Each trade fires once. To sell at a stall, add a placement and set its component role to `zone`, then set the purchase rule's `subject` to its ID. The rule waits for both stock and contact. For a new placement in the same batch use its negative reference. A cost defaults to one, as does an addition. Earlier rows have priority. Slots A through D persist through saves and level cards. Labels at 37 through 40 have up to ten characters and apply to their level. Keep them consistent across the game. Use `inspect.card_after` on the whole route and check `checkpoint.entry.inventory` before committing an economy change with `project_patch`. [Rule details](../PLAY.md#stock-and-trades)
+
+### Open a shop and a bag
+
+An offer is a rule with the event `buy_a` to `buy_d`, `buy_once_a` to `buy_once_d`, `choose` or `choose_once`. The players draw the screen. Give a zone its offers with `subject`, or leave it at 0 for the bag. `count` is the price and `text` the message that names it. For a new game, with a placement 9 where the stall stands:
+
+```json
+[
+  {"op":"component","id":9,"role":"zone","radius":25},
+  {"op":"text","index":37,"value":"Coins"},
+  {"op":"text","index":41,"value":"Fox stall"},
+  {"op":"text","index":6,"value":"Potion: heals one heart"},
+  {"op":"text","index":7,"value":"Old map: opens the north gate"},
+  {"op":"text","index":8,"value":"Rest: skip to the evening"},
+  {"op":"rule","index":0,"event":"collected","action":"add_a","value":2},
+  {"op":"rule","index":1,"event":"buy_a","subject":9,"count":3,"text":6,"action":"heal","value":1},
+  {"op":"rule","index":2,"event":"buy_once_a","subject":9,"count":5,"text":7,"action":"open","object":12},
+  {"op":"rule","index":3,"event":"choose_once","text":8,"action":"phase","value":2}
+]
+```
+
+One rule is one effect. For more, let the purchase set a phase, or add a good that `spend_` rules use up. Preview with `project_replay` and `inspect`. While the player can choose, a row has `offers` with `pick`, `rule_id`, `label`, `state` (`ready`, `short`, `taken`, `no_use`), `price` and `missing`. Take one with a step such as `{"ticks":1,"pick":1}`. A step takes its offer once, so put `{"ticks":1}` between two purchases of the same thing. The row of the purchase has a `buy` event with its rule. `project_playtest` shops on its own and reaches a gate that is for sale. Name the shop and the bag with texts 41 and 42. `project_sound` can replace the built-in sound as cue `buy`. [Rule details](../PLAY.md#offers-a-shop-and-a-bag)
+
+### Translate the same screen
+
+Add these `project_patch` operations to the example above. Use the revision from `project_inspect`. Set `dry_run` first and review the changed text IDs. For application send the same operations with that revision and a fresh `request_id`. Reuse that ID for an exact retry.
+
+```json
+[
+  {"op":"text","index":49,"value":"English"},
+  {"op":"text","index":49,"alternate":true,"value":"Indonesia"},
+  {"op":"text","index":6,"alternate":true,"value":"Ramuan: isi satu hati"},
+  {"op":"text","index":37,"alternate":true,"value":"Koin"},
+  {"op":"text","index":41,"alternate":true,"value":"Kios rubah"},
+  {"op":"text","index":43,"alternate":true,"value":"Tutup"},
+  {"op":"text","index":47,"alternate":true,"value":"Kurang # lagi"}
+]
+```
+
+`alternate:true` accepts original indexes 0–49. It writes the corresponding slot 50–99. It also accepts the even indexes from 100, the words of the menus, and writes the next slot: 100 is Start, and 100 with `alternate:true` is its translation in 101. Once slot 99 names the second language, `project_inspect` lists what is still English in `menu_words_left`, by slot and name. The whole list is in [Text](../PLAY.md#5-text). For example, 6 with `alternate:true` and 56 identify the same translation, so two edits to it can conflict. Leave an alternate empty to use the original. Players can switch on the title and pause screens, with or without any offers. See [the text limits](../PLAY.md) for details. A zone with only `choose` and `choose_once` offers shows a choice without currency. You can use this to branch a conversation or pick a route with `phase`.
 
 ### A complete example
 
@@ -294,15 +412,16 @@ These calls make a new game from the starter. Replace `REV` with the revision fr
 * **Units.** Placements are in metres, yaw in degrees. Each gameplay field states its own unit in `tools/list`, such as 0.1 m/s for speed. +X is right, -Z is north and away from the camera. Models face +Z.
 * **Plans use world axes.** A plan for `project_replay` is a list of held inputs at 120 ticks per second. `"z": -100` always runs north, whatever the camera does. It is not a stick direction.
 * **Size.** The importer makes every model one metre tall. The placement `height` and the component `scale` give the real size. Use the `place` values that model tools return.
+* **Large models in the browser.** A browser export takes 48 MiB of models. When a game has more, the export writes their pictures again as JPEG, and as PNG with exact transparency where a picture has holes. If that is not enough, it halves pictures step by step, first where it shows least. `fitted` in the answer lists the size before and after and every smaller picture. The project and the desktop export keep the original models, and both play the same game. For a faster start ask for less, such as `"model_mb": 32`. Shapes never change, so an export that still does not fit names its largest models.
 * **Check dangerous terrain.** Expert and careful pilots try to avoid authored zones and platforms where a footstep or landing harms the player directly or adds to a harmful global inventory counter. Reckless ignores that planning cost. Compare several seeds and inspect the actual rule firings. A pilot can miss a winning route.
 * **Read a playtest.** Only `plays_itself` and `stand_and_attack` set the saved playtest flag `asks_nothing`. Rerun older tests to refresh that flag. `unused` names doors, keys, switches and lifts that no winning run needed, so there is a way around them. An `expert` that never wins means the game is too hard or cannot be finished. A `reckless` run that is never hurt means it is too easy. Seeds are not always independent. `"runs": 6, "different": 1` is one result and not six, and `win_rate` counts only runs that differ. `trouble` and `unreachable` identify placements by name and ID.
-* **Listen in context.** Add `"audio":{"from":100,"ticks":120,"cue":"hit"}` to a single data-only grid `project_replay`. Omit cue for the effects and voice mix. Returns a native stereo WAV without music or device audio. The audio window starts at tick 0 by default and lasts 1 to 360 ticks (default 120). Use `include_image:true` for frames alongside the WAV. Even with `host:"both"`, the mix is native. [Audio report and silence diagnostics](../PLAY_AUDIO.md).
+* **Listen in context.** Add `"audio":{"from":100,"ticks":120,"cue":"hit"}` to a single data-only grid `project_replay`. Omit cue for the final mix with music and ambience. Returns a native stereo WAV, the level of each part and how often a voice is covered. The audio window starts at tick 0 by default and lasts 1 to 360 ticks (default 120). Use `include_image:true` for frames alongside the WAV. Even with `host:"both"`, the mix is native. [Audio report and silence diagnostics](../PLAY_AUDIO.md).
 * **Leave a moment in Studio.** On a trusted connection, inspect the saved game. Replay with `include_plan:true` and `include_image:false`. Send `project_show` the same `project`, `revision`, `seed`, `plan`, final `digest` and the exact `tick` from 0 through the last played tick. For a fresh single-level game a minimal call is `{"project":"garden","revision":"REV","plan":{"steps":[{"ticks":60,"z":-100}]},"tick":15}` with the inspected revision substituted. The seed defaults to 1. The optional digest must match. Read `frame` for the tick digest, `subject` for the stable ID when available, and `token` for this invitation. A paused moment requires a saved single-level data-only grid. For a sequence of grids, omit tick and use the level recording below. An operation preview cannot be offered. Save first and replay.
 * **Replace deliberately.** Each project has one local slot. To supersede it include `replace` set to the current `project_inspect.agent_review.token`, even after dismissal. A repeat of the same request returns `repeated:true` without reposting. If another writer arrived first, `invitation_changed` returns the current token. Inspect again before choosing a replacement. The invitation contains inputs and tick details, never a screenshot. Studio with [Follow](../STUDIO.md#review-a-moment-from-an-agent) can read it now or on a later launch. The tool leaves the authoring revision, selection, game saves and exports alone. Workers in proposal-only mode cannot post.
-* **Explain a moment.** Add `"inspect":{"from":216,"count":3}` to a `project_replay` call on a single data-only level, including a streamed world with an explicit plan. Omit `moments` for the frame at tick 216 or set `include_image:false` for a headless check. Follow `inspect.next_tick` for more rows. Each page has one to eight successive states, beginning at tick zero by default. Read the player, remaining objectives, contacts, actions and cue IDs on that tick. For a second input sequence, put `"compare":{"steps":[{"ticks":320,"z":-100}]}` inside `inspect`. The comparison starts at zero on the same revision and seed. It can report different controls before any game state changes. [Inspection guide](../INSPECT.md) covers truncation and the command-line save comparison.
+* **Explain a moment.** Add `"inspect":{"from":216,"count":3}` to a `project_replay` call on a single level, including a streamed world with an explicit plan. With [approved game code](../INSPECT.md#inspect-custom-blood-code), check `game_bytes` and `game_change` for changes to the project's packed state. Omit `moments` for the frame at tick 216 or set `include_image:false` for a headless check. Follow `inspect.next_tick` for more rows. For a blocked route use `inspect.first_gate.tick` as the next `from`. The row’s `trail` names the door, missing keys and switches, direct rules and requested cues. See [Find a blocked route](../INSPECT.md#find-a-blocked-route). Each page has one to eight successive states, beginning at tick zero by default. Read the player, remaining objectives, contacts, actions and cue IDs on that tick. For a second input sequence, put `"compare":{"steps":[{"ticks":320,"z":-100}]}` inside `inspect`. The comparison starts at zero on the same revision and seed. It can report different controls before any game state changes. With `host=both` read `inspect.comparison.browser` for the first differing field, `matches_native` and the last tick checked. `limited:true` means the browser covered only 4,096 ticks. [Compare both players](../INSPECT.md#compare-the-same-two-recordings-in-both-players). [Inspection guide](../INSPECT.md) covers truncation and the command-line save comparison.
 * **Drive a recording with a stick.** Set `stick:true` and `include_plan:true` in `project_replay` with a pilot or plan. Raw recordings accept independent world X and Z percentages, even outside the unit circle. Devices normalize the pair before rounding. Opt in to produce stable world-aligned percentages after dead zones and before any camera rotation. Read `stick.changed_steps` and `stick.first_changes` for the first adjustment per affected level. Level and tick start at one, step at zero. The returned plan, score, digest and expectations use the new controls. Pilot diagnostics describe the original attempt. Keep the original recording to compare with `inspect.compare`. Confirm the converted route still wins.
-* **Continue across a level card.** For streamed levels supply `plan.levels` directly, one steps array per level. For a grid-only game with at least two levels, use `project_replay` with the current revision, `"pilot":"expert","include_plan":true`. If the first level was won, pass its returned whole `plan` (an ordered `levels` array of objects containing `steps`) and seed back with `"host":"both","inspect":{"card_after":1}`. Omit the pilot and any level filter. See [what a checkpoint proves](../INSPECT.md#continue-at-a-level-card).
-* **Test Continue.** On one data-only level, including [streamed scenery](../WORLD.md#edit-a-route-in-place), try `"plan":{"steps":[{"ticks":240,"z":-70}]},"inspect":{"resume_at":120},"include_image":false` with your saved revision. Pick a positive tick before the run ends. Omit `compare`. The first row defaults to the saved tick. A fresh headless process restores a temporary save and compares every subsequent tick through the end, reporting `inspect.comparison.same_state` or the first differing tick and field. No player save is opened. `inspect.checkpoint` reports byte count and SHA-256. With `host:"both"` or `"browser"`, Chrome also checks a new WebAssembly instance even without frames. Check its `browser.same_bytes` against the native save, `same_state` at restoration and the end, and `same_restart` against the seeded start. This checks the codecs and game rules. Test actual quit and storage separately.
+* **Continue across a level card.** This also checks scripts in an approved build and worlds with `keep`. Read `inspect.checkpoint.format` for the save version. For streamed levels supply `plan.levels` directly, one steps array per level. For a grid-only game with at least two levels, use `project_replay` with the current revision, `"pilot":"expert","include_plan":true`. If the first level was won, pass its returned whole `plan` (an ordered `levels` array of objects containing `steps`) and seed back with `"host":"both","inspect":{"card_after":1}`. Omit the pilot and any level filter. See [what a checkpoint proves](../INSPECT.md#continue-at-a-level-card).
+* **Test Continue.** On one level, including [streamed scenery](../WORLD.md#edit-a-route-in-place), try `"plan":{"steps":[{"ticks":240,"z":-70}]},"inspect":{"resume_at":120},"include_image":false` with your saved revision. Pick a positive tick before the run ends. Omit `compare`. The first row defaults to the saved tick. A fresh headless process restores a temporary save and compares every subsequent tick through the end, reporting `inspect.comparison.same_state` or the first differing tick and field. No player save is opened. `inspect.checkpoint` reports byte count and SHA-256. With `host:"both"` or `"browser"`, Chrome also checks a new WebAssembly instance even without frames. Check its `browser.same_bytes` against the native save, `same_state` at restoration and the end, and `same_restart` against the seeded start. This checks the codecs and game rules. Test actual quit and storage separately.
 * **Find the damaging tick.** Run `project_replay` with `include_image:false`. Each level's `impacts` contains up to eight hit events in order (first seven and latest), with `impacts_more` if any are omitted. Each entry gives the 120 Hz `tick`, a ready-to-use `moment`, the player's `at` position in metres, `died` for a life lost and `cue`. An explicit `sound` gives the cue override ID, with 0 for silence. The cue describes the event even in a headless run.
 * **Identify what to change.** `id` names the responsible placement, with `name` and `role` when known. `contact_id` identifies a distinct moving copy or projectile. A `rule` hit gives its index, event, subject and count. Shared rules report `cause`, `damage`, `health_before` and `health_after` at each hit. Custom code and older runtimes may omit these details. A near miss gives no impact. Expiry gives a `time_limit` hit with zero damage. A lost game reports `loss_reason` as `damage`, `time` or `scripted`.
 * **See the hit.** For a hit at tick 124, repeat the same plan, seed and revision with `"moments":["123","124","125"],"host":"both"`. In a whole-game replay, use the level prefix from `moment`, such as `"2-124"`. Try a proposed correction with `operations` and repeat the same inputs to compare without saving.
@@ -312,20 +431,32 @@ These calls make a new game from the starter. Replace `REV` with the revision fr
 * **What a picture shows.** `project_preview`, and any change with `include_image`, shows a game at its first moment. `project_preview` with `shot=plan` shows the whole level from above, in the game's own ground and light. `shot=hero`, `wide` or `vista` and `focus_id` show the editor's daylight and grid instead, which is good for a layout but is not how the game looks. The result says which one it is in `view`. `project_replay` shows later moments. Several models in one `project_model_preview` get one labelled cell each. `project_character` with `dry_run` and `include_image` draws a character without saving it.
 * **Games save by themselves,** at each checkpoint and when the player leaves, and the title then offers Continue. Both players also keep the best score, the number of wins and the fastest time. A placement with the role `checkpoint` is also where the player returns after a fall or, with `lives` above 1, after losing a life. `project_check` mentions a long level that has none
 * **Several levels.** `project_level` makes a game of up to 12 levels: `add`, `copy`, `rename`, `move` and `remove`. Then `level` opens one in `project_patch`, `project_inspect`, `project_preview` and the other tools. A change without `level` is refused when there are several, so nobody edits the wrong one by accident. `project_check` and `project_playtest` cover the whole game in order, or one level by itself with `level`. `project_replay` with `pilot` shows the whole game, with moments such as `2-600` or `1-card` for the card between two levels. `project_export` always contains all levels. A removed level keeps its file, and `add` with `scene` brings it back. The revision covers every level.
+  To try Studio’s blank layout, call `project_level` with `{"project":"Camp","revision":"…","action":"add","name":"Pass","level":1,"layout":"starter","dry_run":true,"request_id":"camp-pass-01"}`. The default `player` layout brings the player and equipment from level 1. `starter` adds a goal and support. Set `level` to choose another source and `to` to insert at a particular place. `draft` lists the IDs kept, omitted and created, with `cleared` giving each owner's `id`, `field` and previous target `was`. The source stays unchanged. Use `copy` to keep the entire level. To bring back an existing file supply `scene` without `layout` or `level`.
+  Review the result, omit `dry_run` to save, then use `project_check` on the new level for missing goals or ways to lose. Keep the optional `request_id` (8 to 64 letters, digits, underscores or hyphens) for all retries of the exact save, including its original revision. Use a fresh ID for a new change. If another author saved since, inspect the current revision before editing further.
+  To undo, call `project_revert` with the returned `snapshot` and the latest `revision`, first with `dry_run:true` to inspect `levels`. Save the returned undo snapshot for redo. New level records restore just the names, order and scene paths. Scene edits and other project settings survive. The active list must still match the edit being undone. If it changed, review it and undo the newer list change first. A copied world is independent. Restoring an existing level reuses its current world.
 * **Sound files.** Put WAV, MP3 or OGG files into the project's `imports` folder. `project_sound` with `add` turns each into 16-bit WAV, gives it an ID and measures its length, loudness, silence and clipping. [Listen to the result](#hear-an-imported-sound) before assigning it. MP3 and OGG need ffmpeg on this computer, and the untouched original stays beside the WAV. An effect has at most 30 s, a voice 120 s, music 600 s, and all together 256 MiB. `cues` puts a sound in place of a built-in one such as `collect` or `jump`. Exports contain only sounds that the game can play.
 * **Losing.** At 0 health the player loses a life and, while one is left, returns to the last checkpoint with full health. With `lives` at 1 the game is lost at once. A fall costs 1 health and also leads back to the checkpoint. What was collected, opened or defeated stays so.
 * **Change one rule safely.** Read `game.rules` with `project_inspect`. Each row has an execution `index` and a stable scene-local `rule_id`. In the example above, try `{"op":"rule","index":1,"rule_id":2,"value":20,"to":0}` in `project_patch` with `dry_run:true` and your inspected revision. This changes the speed and moves the rule to the front if R2 is still at index 1. Leave out `to` to keep the order. Verify the preview, apply the same operations without `dry_run`, then open the returned snapshot in `project_history`. Each rule row gives its ID, changed `field`, numeric scene values `from` and `to`, readable detail and `related` placement IDs. For `added` or `removed`, the values are indexes with −1 for absence. The placement filter matches either side of a change. The optional ID guard also works with `rule_remove`. A new rule uses the current count as index with no guard. Keep a backup for [older kits](../PLAY.md#6-scene-format-v6).
 * **All rules at once.** `rules_clear` removes every rule. New ones in the same batch start again at index 0 with fresh IDs. Undo retains the ID counter so an abandoned rule cannot become another rule by accident.
 * **A scene holds 128 placements and 24 models.** `counts` in every change and in `project_check` says how many are left. Merge scenery that never moves into fewer, larger models
-* **Own rules in code.** What rules and components cannot say, a game can do in Blood: files in the folder `game/` of its project, compiled into the desktop checks and the page. `project_code` reads, writes, checks, builds and restores them. A mistake comes back with its file and line, and `project_replay` names the line and the tick when the code stops a game. After `action=build`, replay, playtest and export run the code. They refuse while the code differs from the last build. The compiler gives the code no files, no network and no other programs. Still, ask the person before you build code that you did not write. It needs Blood and clang on this computer, and `lld` for the page. It works in games with one level. [GAMECODE.md](../GAMECODE.md) is the guide.
-* **Large worlds.** A scene that is not a game grows by itself, and a game when `project_patch` gets `large_world=true`. The 129th placement moves everything that only stands there into a large world beside the scene, in squares of 128 m, up to 8 by 8 km and 524,288 things. The same goes for a place beyond 1850 m or with decimals, and for `y`, `pitch`, `roll`, `solid`, `shadow`, `hidden` and models from slot 24 to 511. IDs stay, `project_patch` finds a thing wherever it stands, and up to 512 operations fit in one call. `project_query` with `x`, `z` and `radius` lists what is near, and `project_revert` takes scene and world back together. Export with `target=browser` and `format=folder`. A game moves into a large world only with `large_world=true` in `project_patch`, because automatic pilots do not cover streamed games and browser exports require a folder. Supply an explicit plan for replay and an expected result to verify that plan on export. Things that act stay in the scene, up to 128 of them. The format is in [WORLD.md](../WORLD.md).
+* **Own rules in code.** What rules and components cannot say, a game can do in Blood: files in the folder `game/` of its project, compiled into the desktop checks and the page. `project_code` reads, writes, checks, builds and restores them. A mistake comes back with its file and line, and `project_replay` names the line and the tick when the code stops a game. After `action=build`, replay, playtest and export run the code. They refuse while the code differs from the last build. The compiler gives the code no files, no network and no other programs. Still, ask the person before you build code that you did not write. It needs Blood and clang on this computer, and `lld` for the page. The same `Game` carries over through up to 12 levels. On retry the player gets the value from the previous win. Use `plan.levels` to check the full run. Before editing a packed type, read `save_format` with `action=read`. The same object is under `project_inspect.code`. It gives `version` (default 0), `layout`, an optional `previous_layout` for older version 0 saves and `migrate` (whether the project declares a conversion). Record the identifiers and use [SAVE_VERSION and migrate](../GAMECODE.md#keeping-earlier-saves-after-a-change) to convert older saves of the same playable levels. [GAMECODE.md](../GAMECODE.md) is the guide.
+* **Large worlds.** A scene that is not a game grows by itself, and a game when `project_patch` gets `large_world=true`. The 129th placement moves everything that only stands there into a large world beside the scene, in squares of 128 m, up to 8 by 8 km and 524,288 things. The same goes for a place beyond 1850 m or with decimals, and for `y`, `pitch`, `roll`, `solid`, `shadow`, `hidden` and models from slot 24 to 511. IDs stay, `project_patch` finds a thing wherever it stands, and up to 512 operations fit in one call. `project_query` with `x`, `z` and `radius` lists what is near, and `project_revert` takes scene and world back together. Export with `target=browser` and `format=folder`. A game moves into a large world only with `large_world=true` in `project_patch`, because browser exports then require a folder and own code does not run there. `project_playtest` and pilots play such games too. Things that act stand in the scene, or in the squares with `acts` as copies of a template that wake near the player. The format is in [WORLD.md](../WORLD.md).
+* **Water, loose things and crowds.** Seven optional systems are operations of `project_patch`, and any of them can be in one game. `water` gives a zone a basin with a level, and sources, drains, pipes, gates and floating things for it. `bodies` makes a placement fall, tip, roll and float, and `joints` ties such things with hinges, ropes and springs. `crowd` fills a place with up to 512 people who walk around walls and each other, and `routine` gives them a timetable by the phase of the game. `streaming` lets things in a large world act near the player. Characters with legs already step, lean and look around by themselves, and `figure` tunes that. Ask `project_inspect` with `operation=water` or another name for the fields, and read [SYSTEMS.md](../SYSTEMS.md) for examples and limits. `ground` there puts the creator's own pictures on grass, woods, paths and steep land.
 * **Imported models.** `project_add_asset` takes a GLB from the project's import folder, as Blender, Tripo, Meshy or Mixamo tools write it. WebP pictures, Meshopt and Draco compression, small whole numbers, shape keys and moved texture coordinates are rewritten in the copy for the game, and `changed` says what was done or left out. The file in `imports` stays as it is. Draco needs Blender on this computer, WebP needs Blender or the Python package Pillow. `project_model_preview` with `slots` lists the clips, and `project_animation` chooses the clip for each state.
 * **Rain.** Preview a wet surface and moving rain with `{"op":"game","rain":40}` in `project_replay.operations` for a grid game. Use a whole percentage from 0 (Off) to 100. Compare identical seeds and moments. Reduced motion retains wetness. Save with `project_patch`, then use the returned snapshot to revert.
+* **Clear an area of a large world.** `{"op":"clear","x":300,"z":0,"radius":40}` in `project_patch.operations` takes away all scenery of the squares within 40 m that stood there before the call. Add `slot` for one model or `group` for one group with everything inside it, such as `Wood` with `Wood/Oak`. The scene itself stays. One `project_revert` brings everything back.
+* **Shape the land.** `{"op":"land","do":"noise","x":0,"z":0,"radius":400,"height":8,"seed":3}` in `project_patch.operations` gives a large world hills. `raise`, `lower`, `level`, `smooth`, `noise`, `picture` and `clear` work in a circle, `slope` and `carve` along `points`. Everything keeps its height above the ground and moves along. Then put houses on `level` places, ways on `slope` and brooks in a way that is level from side to side, and read the warnings of `project_check`. `project_query` tells the height at a place. See "Land with a shape" in [WORLD.md](../WORLD.md).
+* **Let trees stand in a slope.** `{"op":"settle","x":0,"z":0,"radius":400}` sinks every upright thing of the large world in that circle until its whole foot is in the ground, by at most a fifth of its height. `slot` or `group` narrow it. Call it after shaping the land or adding things, and again when you change either. Leaning and hung up things stay.
+* **Paint paths and woods.** `{"op":"paint","kind":"path","points":[[-40,12],[-5,3],[30,20]],"width":2.5}` in `project_patch.operations` draws bare earth along a smooth curve on the ground of a large world. `forest` gives a floor of needles, `grass` takes both away. One point is a round spot. Meadows keep off a path by themselves. It is only drawn. `project_inspect` shows what the picture covers. See "Paths and woods" in [WORLD.md](../WORLD.md).
+* **Grow a meadow.** `{"op":"meadow","name":"Grass","slots":[13],"density":2,"height":[0.3,0.6]}` in `project_patch.operations` covers the land around the camera with small copies of a model, thousands instead of the 512 things of a square. Several `slots` grow mixed. `density` is in plants per square metre up to 4, `reach` (10–120 m) says how far they stand, thinning out towards the end. `clump` 0 spreads them evenly, 100 leaves only patches. `keep_off` lists `road`, `water` and `woods` from the ground picture, at first the first two. `area` `[x,z,radius]` limits a meadow, and up to 16 circles `[x,z,radius]` or boxes `[x,z,half width,half length]` in `clear` stay bare. A new meadow starts with the water of the scene in it. After digging a stream later, remove the meadow and add it again, or its plants hang over the bed. Another `seed` gives another meadow, `wind:false` suits stones. Plants never stand inside solid things. They only decorate: no ID, no collision, no shadow, no effect on the rules or a replay. The same name changes a meadow, `{"op":"meadow_remove","name":"Grass"}` takes it away, and `project_revert` undoes both. Up to 8 meadows are in one world. A game needs `large_world:true` with the first one. Use light models of a few hundred triangles.
+* **Pictures in any size.** `project_replay` takes `size`, such as `1920x1080`, with 1 to 4 named moments. One moment alone comes in full size, several at half of it on one sheet. `quality` is `low`, `balanced` or `high` for the desktop player.
 * **Clear a streamed obstruction during play.** In a game with a large world, run `project_query` with `x`, `z` and `radius` in metres. A streamed result carries its `id` and `square`. If the next rule index is 3, try `{"op":"rule","index":3,"event":"time","count":10,"action":"remove_scenery","object":1000007,"square":[0,0]}` with those actual values under `project_patch.operations` and `dry_run:true`. That example removes the obstruction at one second. The next step sees clear space. Use a pickup, switch or spend event for a player choice. A negative object ID names an earlier addition in the same batch. Use `large_world:true` to start a world. A streamed target cannot have a scene component. Use `square` instead of a numeric `value`. Both coordinates run from −32 to 31. If an edit moves the target to another square or removes it, update or delete its rule in the same batch.
   Replay a recorded plan and inspect `removed_scenery` on later ticks. Each entry has `rule`, `rule_id`, `object_id` and `square`. Duplicate firings count once, in rule order. Continue keeps the removal in the same level. Restart starts from authored scenery. The rule does not alter the project files. To remove the original placement for everyone, use a reversible project edit instead.
 * **Particle burst.** Inspect the game and append at its rule count. For example, if there are four rules and placement 12 exists, use `{"op":"rule","index":4,"event":"health","count":2,"action":"particle_burst","object":12,"value":"sparks_small"}`. This fires once when the player has two or fewer hearts, regardless of which object caused the damage. Set object to 0 for the player. Choose `sparks`, `dust` or `water_splash`, with optional `_small` or `_large`. Preview the operations on `project_replay` with the revision, plan and `inspect:{"from":91,"count":2}` for a trigger at 91. The optional `particle_bursts` field returns active layers with stable `rule_id`, zero-based `rule` index, emission tick, placement ID, preset and fixed X/Y/Z coordinates in metres. Added and dropped counts cover that tick only. Apply via `project_patch` and keep its snapshot for `project_revert`. Studio offers the same controls under Game → Rules → Particle burst.
+* **Effects of your own.** Describe one with `{"op":"effects","index":0,"effect":1,"material":"glow","colour":"#59c8ff","count":18,"trail":2}` and start it with `"action":"particle_burst","value":"effect_1"` in the same batch. The events `blocked`, `struck` and `missed` with subject 0 tell a shield hit, a hit and a miss apart, and object 0 puts the effect at the place of the blow. `inspect` on `project_replay` returns `effects` with the active ones, their `rule_id`, `blow`, place and `seed`, and `added`, `particles`, `budget`, `dropped`, `asked_in_all`, `dropped_in_all` and `cleared`. See [the columns](../SYSTEMS.md#effects).
 * **Water feedback.** In `project_inspect` read the revision and game settings. For an existing game on the flat grid, preview `{"op":"game","ground_style":"water","ground_hurts":false,"wake_strength":"Ripples","impact_spray":165}` inside `project_patch.operations` with `dry_run:true`. Alternatively pass the same revision and operations to `project_replay` with a movement plan and `host:"both"`. Use an impact's returned moment to see damage. Apply with the inspected revision, keep the snapshot for `project_revert`, then inspect and replay. Each control takes `"Natural"` (hull scale), `"Off"` or a whole percentage from 0 to 200. Zero switches off. Only wake strength takes `"Ripples"`. This replaces the path effect with a bounded, moving height field. Compare a sharp turn and a stop against Natural. Studio offers **Simulate ripples** under Game → World → Water. These controls affect only motion feedback on safe grid water. They do not add physical drag or change damage.
 * **Weather over time**. Add `"weather_transition":{"start":120,"duration":240,"light":2,"rain":75,"fog":45,"dark":35,"cover":8}` to `project_replay` with images or `project_export` for either target. Use one data-driven grid level. This fades toward a rainy night from second 1 to second 3. All seven fields are integers. Start at tick 0–1,000,000 and fade over 1–120,000 ticks at 120 Hz. Light 0–3 selects day, dusk, night or indoors. Rain, fog and darkness are percentages, cover is in tenths. Inspect `frames[].weather_transition` at moments `["0","120","240","360"]` for status (`before`, `active`, `complete`), tick, eased share (0–1000) and current rain. Seeking or restoring a save samples the same curve. Omit the option to preserve the original light. The option affects pictures only and leaves the project unchanged. [Override or disable it at launch](../browser/play/README.md) using `?weather_transition=off` or `--weather-transition off`.
+* **Light that follows the story.** Rules can fade the whole picture to dawn, day, dusk, night, storm or danger red, restore the light of the level, and flash lightning with thunder 0.2 seconds later: `{"op":"rule","index":3,"event":"time","count":600,"action":"light_night","value":300}`. `value` is the fade in tenths of a second. See [the table in PLAY.md](../PLAY.md#light-that-follows-the-story). Replay pictures return `frames[].story_light` with `from`, `to`, `share` and `flash`. Some players ask their system for reduced motion, and lightning is then a soft swell. Add `"reduced_motion":true` to `project_replay` with images to see their view on both hosts. The game itself runs the same, so the digest does not change. For the thunder use `audio` with `"cue":"thunder"`.
 * **Local shadows**. On one data-driven grid level, use `project_patch` with `{"op":"lamp","id":1,"cone":72,"reach":100,"height":180,"tilt":36}` on a visible placement such as the starter player. Confirm its ID in `game.lamps`. Add `"shadow_lamp":1` to a replay with pictures or a desktop or browser export. The ID must be 1–2147483646 and cannot be a template, zone or shot. See [the lamp contract](../browser/play/README.md) for quality and fallback. Each requested replay picture returns the ID, status, map size, draw count, nominal depth bytes and a short reason when unavailable. The final motion frame reports its own lamp. Export reports the requested ID. Omit the option for the previous look, or append `?shadow_lamp=0` to an exported page for comparison. Desktop builds keep the selection in `bin/shadow-lamp.px` with the other inventoried files. Pass `--shadow-lamp 0` to disable it. The choice changes rendering only. It leaves the editable scene unchanged.
 * **Lamps and dark nights.** The operation `lamp` lets any object shine: `{"op": "lamp", "id": -1, "colour": "#ff9040", "reach": 70, "flicker": 40}` makes a fire of the placement that was just added. `cone` turns it into a beam. It moves, turns and hides with its object, so a rule with `hide` puts it out. Up to 16 shine at once. One beam can cast shadows when selected for a replay or export. The game setting `dark` takes the light of sun and sky away: with `light` night and `dark` 80 to 100 only lamps show the way. A model from Blender brings its brightest point or spot light along. `lamp_remove` takes a light away.
 * **Movements from other files.** Many programs write one file for each movement. `project_animation` with `file` and `sha256` adds the clips of a second GLB to a character. Joints are found by name, so both need the same skeleton. Size and resting turns may differ. An only clip without a name of its own is called like its file, so `Walking.glb` becomes the walk.
@@ -439,7 +570,13 @@ The optional top-level `backend` is `webgl2` (default) or `webgpu`. `gpu_effects
 
 Add `"gpu_contacts":true` alongside `"backend":"webgpu","gpu_effects":true` for grid games with a visible, safe flat floor. Sparks and droplets then sweep against the first eight active stationary wall or door boxes in placement order. This setting also works for a motion replay. Moving objects, round bodies, platforms and streamed terrain are outside this model. Use `?contacts=plane` on an export to compare ground alone, or `?contacts=off` for free flight. See [particle contacts](../browser/play/README.md) for clearance, door timing and fallback behavior.
 
-The export receipt contains `requested_backend`, `gpu_effects`, `gpu_contacts` and `gpu_cull`. A successful export replay verifies game rules. To see the active renderer, run `project_replay` with your plan, `"include_image":true`, `"host":"both"` or `"host":"browser"` and `"backend":"webgpu"`. Read `renderer.backend`, `renderer.presentation` and any `renderer.fallback` on each browser image. Effects default to off. For final appearance check the exported game on the intended device. WebGPU can fall back to WebGL 2.
+`gpu_light` defaults to true with WebGPU and adds light between nearby surfaces, glow around bright things and shadows from lamps. Set `"gpu_light":false` in `project_export` or `project_replay` for the plain picture.
+
+The export receipt contains `requested_backend`, `gpu_effects`, `gpu_contacts`, `gpu_cull` and `gpu_light`. A successful export replay verifies game rules. To see the active renderer, run `project_replay` with your plan, `"include_image":true`, `"host":"both"` or `"host":"browser"` and `"backend":"webgpu"`. Read `renderer.backend`, `renderer.presentation` and any `renderer.fallback` on each browser image. Effects default to off. For final appearance check the exported game on the intended device. WebGPU can fall back to WebGL 2.
+
+If both renderers fail to start together on Linux, the private replay can retry in a fresh Chrome process. Only a failed canvas presentation allows a WebGPU diagnostic copy, bounded to 2,090,000 pixels. If the renderer is still unavailable the tool can retry WebGL 2 separately. All attempts share the same time limit. A failed game step stops the request.
+
+Look for `renderer.retry` on affected frames. A `readback` presentation copies pixels to the CPU and can make capture slower. For WebGPU, `renderer.adapter` may identify the vendor, architecture and whether the browser selected a software adapter. An omitted flag means unknown. A diagnostic copy proves that WebGPU drew those frames. Check direct or bitmap presentation on the target before promising live performance. The exported game's default renderer is unchanged.
 
 ### Find what covers an object
 
@@ -447,7 +584,9 @@ With a game open, inspect its revision and pick a gameplay object ID.
 Ask `project_replay` for a browser frame. Find a pixel in that frame and
 repeat with `pick`. Use the original individual frame, even when several
 pictures are displayed together. Origin is top left. X grows right and Y
-grows down. Desktop is 960 × 540, phone is 390 × 844.
+grows down. Desktop is 960 × 540, phone is 390 × 844. A desktop view
+accepts `size` with even dimensions up to `2560x1440`. The minimum
+is `640x360` for `host:"browser"` and `800x450` for native or both.
 
 ```json
 {"project":"Port","revision":"REV","host":"browser","backend":"webgpu","include_image":true,"plan":{"steps":[{"ticks":60}]},"moments":["title","1","end"],"pick":[480,264,1]}
@@ -460,11 +599,27 @@ Streamed scenery and gameplay objects have separate ID spaces. Omit
 the third number for a hit alone. With an object ID, `pick.target.status`
 is `visible`, `occluded` (see `occluder`), `miss` for a submitted object
 off that pixel, or `not-submitted` for a missing, hidden or culled object.
+Check `pick.panels` as well. A solid can be `visible` in the scene
+and sit behind a score, button or message on screen. Each overlapping
+panel supplies `id,left,top,right,bottom` in pixels. The left and top
+edges count, the right and bottom edges do not. Boxes include rounded
+and transparent corners. An empty list means none of the tracked boxes
+covers this pixel. Older players may omit the list. For example, try
+`pick:[485,44,5]` on a `640x480` browser image. If the hit is 5 and
+a panel has ID `score_time`, check the score area in the picture.
 Repeat the same request after an edit to check the new sight line.
+
+For a grid game with a single level, add `"inspect":{"from":420}`
+to a replay reaching tick 420. Match `moments:["420"]` to this tick.
+Look at `inspect.rows[0].objective.guide` to find the suggested target.
+The live `id` is for picking and `source` is the authored placement.
+A fixed camera can still report a target. A moving camera points to
+it only near or beyond the screen edge. A direction cannot prove the
+player can get there.
 
 Choose one level and one to four moments. On unsupported targets check
 `pick.reason`. WebGL 2 and WebGPU inspect the displayed solid pose and
-cutouts. A single sample omits overlays and translucent particles. Edges
+cutouts. The solid pass omits overlays and translucent particles. Edges
 may differ from the final antialiased picture. A second readback for a
 target tests just that object. See the [browser limits](../browser/play/README.md).
 
@@ -560,7 +715,42 @@ Open the output's `index.html` and press 1–4 to compare native layout, browser
 
 ## Connect a coding agent
 
-`px connect` prints the exact settings for each client, with the full paths of this copy of Parallax. It changes nothing.
+**In a terminal**, run `./start` in the unpacked folder. Choose the client and its access. `./start claude`, `codex`, `gemini`, `agy`, `opencode` and `cursor` select and open that client. Use `./start studio` to open the editor separately. They share `~/ParallaxGames` by default. Use `--folder DIR` consistently for another folder. Only interactive terminals prompt. Use `./start --plain` for numbered line input. Narrow and limited terminals switch to plain mode automatically. `NO_COLOR` disables color.
+
+**From inside an agent**, keep the brief and ask only for missing details. Show the actual games folder and confirm whether to edit all its games (`author`) or propose changes for review (`worker`). Stop on decline. Run setup for this client alone after agreement. For example, for Codex with proposal access in the default folder, run
+
+```sh
+./start --agent --client codex --role worker --folder "$HOME/ParallaxGames"
+```
+
+Other folder clients are `claude-code` (alias `claude`), `gemini`, `antigravity` (alias `agy`), `opencode`, `cursor`, `vscode` and `windsurf`. `--yes` confirms only that an unfamiliar nonempty folder may be used. On repair omit `--role` to keep existing access. To widen proposal access, get explicit approval and use `--role author --allow-upgrade`. Keep review leads separate. Repeat setup for each client after moving the kit. A copied or moved games folder is a different destination. Return to the original.
+
+Older kits used a device number that can change at startup. Running setup while the original ID still matches records the filesystem ID for future restarts. This preserves existing client bindings. Read-only discovery never upgrades a marker.
+
+If a destination cannot be verified, stop. Only after the creator checks the drive, the folder and its contents and confirms this client's access, use `./start --agent --client codex --role worker --folder "/original/games/path" --relink-folder` with the chosen client and role. The saved client must refer to this library at the same path. The first relink on a changed drive drops other grants from the marker and leaves other client files unchanged. Confirm each affected client separately. Recheck access before editing. Neither `--yes` nor an ordinary repair authorizes a relink.
+
+Setup tests a temporary game and prepares the selected settings. If it stops, inspect the named client and any files reported changed. Malformed settings block that client's setup before edits. Each replacement is atomic, but a later write failure can leave earlier changes in place. Repair and retry. Respect client trust prompts and stop if declined.
+
+**Verify through the client.** Open or restart it in the games folder as needed. Run `project_list` with `{"include_access":true}` on its own Parallax connection. An ordinary list still returns only `projects` and `more`. The opt-in response adds `access` with these fields.
+
+| Field | Required check |
+| --- | --- |
+| `library_id` | Match the opaque 32-digit hexadecimal ID from setup. Unregistered or older libraries may return null. |
+| `destination_id` | Match the second ID from setup, derived locally from the resolved directory, its filesystem and inode. It survives a restart when the filesystem provides a persistent ID. |
+| `role` | Match the agreed `author` or `worker` access. A separate manual review connection can report `lead`. |
+| `session` | Expect `persistent` through MCP or `one-shot` for a local call. |
+
+Stop on mismatch. For an existing game, check its saved revision with `project_inspect`. Compare again after a restart, access change or Studio save. Only report what the chosen route verified. A library ID identifies a library. It does not authorize a client.
+
+**Temporary access.** If the current session lacks project tools and local commands are permitted, use the exact check printed by setup. A worker check has this form, with the ID and folder from setup.
+
+```sh
+./start call project_list '{"include_access":true}' --client codex --role worker --library-id "$LIBRARY_ID" --folder "$HOME/ParallaxGames"
+```
+
+Check for `one-shot` and match the other three fields before working. Repeat all four flags for every call, including discovery. Omit the JSON to see a tool's inputs, omit both tool and JSON to list available tools, or use `-` for JSON on stdin. A successful invocation prints JSON first. Optional `Picture:` and `Sound:` lines name files in `.parallax/pictures/`. Generator jobs require a persistent connection. A worker may propose changes to a saved game and cannot save or approve them. Keep separate shell and filesystem permissions in mind.
+
+**One client by hand.** `px connect` prints the exact settings for each client, with the full paths of this copy of Parallax. It changes nothing.
 
 ```sh
 python3 -I -B tools/px.py connect --projects "$PARALLAX_PROJECTS"                 # every client
@@ -569,7 +759,9 @@ python3 -I -B tools/px.py connect --write codex --projects "$PARALLAX_PROJECTS" 
 python3 -I -B tools/px.py connect --check --projects "$PARALLAX_PROJECTS"         # try what works
 ```
 
-| Client | Name for px | `--write` | Tested with the real program |
+The last column records earlier manual connection checks. For the current folder setup, Codex CLI 0.180.0 read disposable projects through its app-server before and after a restart. The other clients still need independent verification of this flow.
+
+| Client | Name for px | `--write` | Earlier client checks |
 | --- | --- | --- | --- |
 | Claude Code | `claude-code` | with `--folder` | 2.1.358 connected |
 | Codex | `codex` | yes | 0.180.0 connected |
@@ -585,19 +777,21 @@ python3 -I -B tools/px.py connect --check --projects "$PARALLAX_PROJECTS"       
 | Anything else that speaks MCP over stdio | `stdio` | with `--config FILE` | |
 
 * Every format comes from the client's own documentation, read on 28 December 2026. The address is printed with it. Clients change their formats, so look there if an entry is refused.
-* `--write` shows our entry, asks, keeps a copy of the file beside it and then replaces it in one step. Comments and everything else in the file stay. A file that px cannot read safely is left alone, and px prints what to paste. `--yes` skips the question. `--folder DIR` writes the file that applies to one project folder only.
-* `--role worker` makes a connection that can only propose changes. `--role lead` can also approve them. See below.
+* `--write` shows our entry, asks, keeps a copy of the file beside it and then replaces it in one step. Comments and everything else in the file stay. If px cannot read a file safely it leaves it alone and explains why. `--yes` skips the question. `--folder DIR` writes the file that applies to one project folder only.
+* For manual connections, `--role worker` allows proposals and `--role lead` also allows approval. An omitted role keeps the previous grant during repair. New manual connections default to author. When changing a setup-managed role, confirm the new access through `./start` and restart the client. Use a separate manual entry for a lead.
 * `--check` starts the server with the few variables that clients pass on, makes a small game in a temporary folder, and says what works: the test player, characters, the desktop player and the browser preview. It names what to install for the rest. Only the browser preview and characters are optional. It only counts the projects in your library.
 * The entry holds full paths. Connect again after you move Parallax.
 * Exports and playtests can take longer than one minute. The entries for Codex, Antigravity and Goose raise the client's time limit. In other clients raise it if a call is cut off.
 * **Local models.** Parallax does not care which model a client uses. By their own documentation, these clients can use one on your machine: Claude Code and Codex through Ollama, OpenCode, Zed and Goose through Ollama or LM Studio, VS Code through a model provider extension, and LM Studio itself. We have not tested any of them with a local model yet. The model must be able to call tools.
-* The tool descriptions are 58 KB of JSON, an estimated 15,000 tokens, or 33 KB with `--role worker`. Programs that run local models often start with a shorter context, so raise it. Ollama's guides for Claude Code and Codex ask for 64,000 tokens or more.
+* The standard author tool list approaches 70 KB of compact JSON. A worker receives a smaller list. Programs that run local models often start with a shorter context, so raise it. Ollama's guides for Claude Code and Codex ask for 64,000 tokens or more.
 
 ## Connect from the editor
 
-Start in a dedicated project library. Create a project with **N**, a name and **Enter**. **F2** in the Hub or editor opens **Connect agents**. **C** copies JSON including the local Python command, absolute server path, library and `PARALLAX_PROPOSALS_ONLY=1`. Paste just the `parallax` entry into a client using `mcpServers`. For clients with other formats use the same executable, arguments and environment in their stdio settings. Configure each worker separately. The editor leaves client files alone.
+Start in a dedicated project library. **F2** in the Hub or editor opens **Connect agents**. **C** copies the same setup prompt as `./start --message --folder DIR` from the Hub with no selections. Arrow keys choose the client. **1** or **2** add the access preference. An open project adds its key and, when available, its saved revision from the same project reader as MCP. Check it against `project_inspect` before editing. **V** previews the prompt. Copying grants nothing. Confirm access and follow the checks above. See [Studio controls](../STUDIO.md#connect-an-agent).
 
-Restart the client and ask it to call `project_list`, then inspect one listed project with `project_inspect`. Try asking “Propose a one-metre cube in slot 0 at X 0 and Z 0. Leave it pending for me.” Use **F4** in that saved grid to review the change. Grid proposals default to a fixed Vista near the origin so moving a block does not move the comparison camera. For distant objects give a stable `focus_id` without a shot to request a relative Wide view. Focused camera changes also affect pixel differences. These controls confine this MCP connection to reading and proposing within the library. Keep separate shell and filesystem permissions in mind.
+**P** copies a separate manual worker entry with the local Python command, absolute server path, library and `PARALLAX_PROPOSALS_ONLY=1`. Use it in a client that accepts `mcpServers`, or adapt the command, arguments and environment for another stdio client. Leave managed settings separate. Restart the client, request `project_list` with `{"include_access":true}` and check the worker role and saved project with `project_inspect`. An unregistered library needs setup before it can supply a library ID.
+
+Try asking “Propose a one-metre cube in slot 0 at X 0 and Z 0. Leave it pending for me.” Use **F4** in that saved grid to review the change. Grid proposals default to a fixed Vista near the origin so moving a block does not move the comparison camera. For distant objects give a stable `focus_id` without a shot to request a relative Wide view. Focused camera changes also affect pixel differences. These controls confine this MCP connection to reading and proposing within the library. Keep separate shell and filesystem permissions in mind.
 
 ## Rehearse an agent team
 
@@ -616,8 +810,8 @@ Use a separate, empty, absolute project library and one stdio process per role. 
 | Role | Extra environment beside `PARALLAX_PROJECTS` | Tools before optional browser inspection |
 | --- | --- | --- |
 | Worker | `PARALLAX_PROPOSALS_ONLY=1` | 18 including every tool that reads, checks or plays, plus `project_propose`. This setting takes precedence. |
-| Trusted author | Neither flag | 36 including models, characters, direct writes, merge, revert and export |
-| Trusted review lead | `PARALLAX_REVIEW_LEAD=1`, `PARALLAX_PROPOSALS_ONLY=0` | The 36 author tools plus `project_decide` |
+| Trusted author | Neither flag | 37 including models, characters, direct writes, merge, revert and export |
+| Trusted review lead | `PARALLAX_REVIEW_LEAD=1`, `PARALLAX_PROPOSALS_ONLY=0` | The 37 author tools plus `project_decide` |
 
 Without a library, the explicit worker and review lead expose no tools. For human approval keep the lead option off and give agents only worker connections. The opt-in role can also edit directly. The visual review requirement applies to queued decisions.
 
@@ -663,7 +857,7 @@ The server waits for newline-delimited MCP requests on stdin. To have a client l
 }
 ```
 
-Every client points to the same library and SDK. A trusted project server exposes 36 project tools in this kit. Use tools/list to check the active role. To require human approval for scene changes, use the limited worker configuration below. It cannot access checkout imports, select arbitrary paths, execute project scripts or compile project sources. The server uses SDK code and any guest modules explicitly authorized in the operator's library. A blank or invalid library setting fails closed.
+Every client points to the same library and SDK. A trusted project server exposes 37 project tools in this kit. Use tools/list to check the active role. To require human approval for scene changes, use the limited worker configuration below. It cannot access checkout imports, select arbitrary paths, execute project scripts or compile project sources. The server uses SDK code and any guest modules explicitly authorized in the operator's library. A blank or invalid library setting fails closed.
 
 ### Queue a scene edit for a human reviewer
 
@@ -757,6 +951,8 @@ Use `{"op":"edit","id":1,"name":"West pillar","group":"Town/Arch/Left"}` to rena
 ### Search a level and check its frame budget
 
 `project_query` filters by role, slot and case-insensitive model path fragment. Roles include `scenery`, `gate`, `pod`, `depot`, `keeper`, `coil`, `glass`, `bench` and `beacon`. Gate and pod results include a one-based order. Add `x`, `z` and `radius` in metres, or `near_id` and `radius`, for a horizontal centre-to-centre search. The latter excludes its own origin. Results sort by distance and stable ID for spatial queries, otherwise by scene order. `count` is the number of matches before `limit` (1–128). Placements report model height. Use `project_sites` to inspect terrain elevation and relief.
+
+In a game, a large world or any scene on the grid `project_audit_site` asks the rules and needs `bin/play`. It adds `deep` and `outside`, finds free places with `near`, and checks a road or brook before it is made with `through`. See [Check a site](../SITE.md#in-a-game). The rest of this part is about islands.
 
 Call `project_audit_site` with `{"project":"fjord","revision":"REV","id":2}` to check a placement and its local +Z approach. The Blood survey measures the rotated model footprint and an 8 × 2 m approach over actual terrain triangles. For each area check `low`, `high`, `grade`, `flooded`, `steep`, `blocker` (zero or the lowest intersecting ID) and `clear`. Set `length` (1–48 m) and `width` (1–20 m) in whole metres. Optional `operations` apply in a temporary copy, including for proposal-only workers. Use the inspected `next_id` for a proposed addition. Check the [worked example and placement limits](../SITE.md) before interpreting the result. This query needs `bin/survey` and has a 30-second process limit. It leaves project files, history and proposals unchanged.
 
@@ -885,7 +1081,7 @@ Call `project_diagnose` with `{"project":"review","operations":[{"op":"add","x":
 - X and Z are integer metres in −1850…1850, height 1…100 m and yaw 0…359 degrees. `light` accepts exposure −20…20, sun and cover 0…10. `material` controls roughness and metallic per slot in tenths from 0…10. Set either to −1 to inherit the GLB value.
 - Additional assets are `lighthouse`, `lookout`, `rowboat`, `forge_station` (1–4 bays), `forge_lookout` (1–5 stories), `forge_beacon`, `forge_cottage`, `forge_boathouse`, `forge_chandlery` and `forge_lamp`. Forge accepts a seed from 0…2147483647. Asset additions and scene patches are separate transactions. Both support `dry_run`. Only a committed addition publishes a model path.
 - Scene writes use atomic replacement. PXS v5 stores named or grouped placements. Clearing every label and group writes v4 again. A scene with gameplay or more than eight slots uses v6, described in [PLAY.md](../PLAY.md). Older editors cannot read v5 or v6. Upgrade the editor and all worker SDKs together. Layouts with positional IDs receive IDs starting at 1 in file order. A new model becomes active when the manifest switches. A malformed operation, failed render or stale revision prevents publication. An error with `structuredContent.error` equal to `stale_revision` includes the current revision. Inspect again, reconcile changed IDs and values, then submit a fresh batch. Blind retries can overwrite another agent's intent.
-- `project_history` with `{"project":"port"}` returns recovery tokens newest first. Successful edits also return a `snapshot`. To undo, call `project_revert` with `{"project":"port","revision":"REV","snapshot":"TOKEN"}`. Reverting saves a new snapshot, so that operation can itself be undone. A `.pxs` snapshot restores scene settings and placements while keeping the ID counter high. A `.json` snapshot restores asset bindings and requires compatible project metadata. Undo placements referencing a new slot before reverting its addition. Model files remain available for redo. History and project lists return up to 64 entries. When `more` is true, pass the last item as `before` for history or `after` for projects.
+- `project_history` with `{"project":"port"}` returns recovery tokens newest first. Successful edits also return a `snapshot`. To undo, call `project_revert` with `{"project":"port","revision":"REV","snapshot":"TOKEN"}`. Reverting saves a new snapshot, so that operation can itself be undone. A `.pxs` snapshot restores scene settings and placements while keeping the ID counter high. A `.json` snapshot restores asset bindings or the level list and needs compatible project metadata. Level changes use a `-1e7e1570.json` snapshot with a mandatory `.refs` neighbor. Keep both files when archiving history. Older snapshots lack a list receipt and cannot undo a list and unrelated settings together. Undo placements referencing a new slot before reverting its addition. Model files remain available for redo. History and project lists return up to 64 entries. When `more` is true, pass the last item as `before` for history or `after` for projects.
 
 To inspect a change after the editor was closed, first list `project_history`. Pass back the returned revision and one `.pxs` snapshot token. A marked token follows its scene file when the level moves. Check the returned `level` and `scene`. Supply a one-based `level` for a known unmarked older snapshot in a multilevel game. Never guess which scene it belongs to. This example restricts the comparison to placement 66.
 

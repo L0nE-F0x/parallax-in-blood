@@ -1,0 +1,133 @@
+namespace play
+
+// A draft is a new scene. Original IDs, names, groups and the next free ID
+// travel with the selected placements. Nothing in the source is changed.
+pub struct LevelDraft {
+    pub text:str = ""
+    pub kept:Vec<i32> = []
+    pub omitted:Vec<i32> = []
+    pub created:Vec<i32> = []
+    pub cleared:Vec<ClearedLink> = []
+}
+
+pub struct ClearedLink {
+    pub id:i32
+    pub field:str
+    pub was:i32
+}
+
+// Match the reach of a Studio placement. Both callers use model half extents
+// in ten-thousandths, in slot order. Scale and lift come from the component.
+priv fn draft_support(doc:Doc,p:Item,ends:Vec<Item>,extents:[i32]) -> bool {
+    let i=doc.find(p.id) ?? return false
+    let c=doc.components[i]
+    let k=p.slot.to_u64()*2
+    let x=extents[k].to_f64()*0.0001
+    let z=extents[k+1].to_f64()*0.0001
+    let r=std.num.max(0.5,(x*x+z*z).sqrt())*p.height.to_f64()
+    let top=c[13]*10+p.height*c[12]
+    for end in ends {
+        let at=doc.find(end.id) ?? continue
+        let feet=doc.components[at][13]*10
+        if (p.x-end.x).to_f64().abs()<=r && (p.z-end.z).to_f64().abs()<=r && top<=feet+70 { return true }
+    }
+    false
+}
+
+/// Both Studio and the headless editor start here. A player draft retains the
+/// source win settings for further edits. A starter keeps the goals and their
+/// supports and changes the win setting to reach a goal.
+pub fn draft_level(text:str,starter:bool,extents:[i32],mut why:str) -> Option<LevelDraft> {
+    why=""
+    let doc=read_scene(text,mut why) ?? return .None
+    if starter && (extents.len()<2 || extents.len()>2*MAX_SLOTS || extents.len()%2!=0) {
+        why="Give the dimensions of each model in slot order."
+        return .None
+    }
+    let rows=text.trim().lines()
+    let look=numbers(rows[1]) ?? return .None
+    let next_id=look[3]
+    let ends:Vec<Item> = []
+    let player:Option<Item> = .None
+    let goal=false
+    for p in doc.items {
+        if starter && p.slot.to_u64()*2>=extents.len() { why="Placement ${p.id} needs model slot ${p.slot}."; return .None }
+        let role=role_of(doc,p.id)
+        if role==PLAYER { player=.Some(p); ends.push(p) }
+        if starter && role==GOAL { goal=true; ends.push(p) }
+    }
+    let hero=player ?? { why="This level has no player. Give one placement the player role or copy the whole level."; return .None }
+    let plan=LevelDraft {}
+    let out=Doc { settings:doc.settings }
+    let placements=""
+    for i in 0u64..doc.items.len() {
+        let p=doc.items[i]
+        let role=role_of(doc,p.id)
+        let needed=role==PLAYER || p.id==doc.settings[9] || p.id==doc.settings[44]
+        let support=starter && (role==PLATFORM || role==WALL) && draft_support(doc,p,ends,extents)
+        if !needed && !(starter && role==GOAL) && !support {
+            plan.omitted.push(p.id)
+            continue
+        }
+        plan.kept.push(p.id)
+        out.items.push(p)
+        placements.push(rows[i+4])
+        placements.push("\n")
+    }
+    for part in doc.components {
+        if !plan.kept.contains(part[0]) { continue }
+        let c=part
+        if c[3]!=0 && !plan.kept.contains(c[3]) {
+            plan.cleared.push(ClearedLink { id:c[0],field:"component.link",was:c[3] })
+            c[3]=0
+        }
+        out.components.push(c)
+    }
+    // The look and a retained character's tuning travel with them. Water,
+    // joints, bodies, crowds, sounds and streaming belong to the old level.
+    for t in doc.systems {
+        if t.kind==ATMOSPHERE || t.kind==SOILS || t.kind==SWAYS || t.kind==EFFECTS { out.systems.push(t.clone()) }
+        if t.kind!=FIGURE { continue }
+        let figures=Table { kind:FIGURE }
+        for row in t.rows {
+            if !plan.kept.contains(row[0]) { continue }
+            let kept=row.clone()
+            if row[10]!=0 && !plan.kept.contains(row[10]) {
+                plan.cleared.push(ClearedLink { id:row[0],field:"figure.look_at",was:row[10] })
+                kept[10]=0
+            }
+            figures.rows.push(move kept)
+        }
+        if !figures.rows.is_empty() { out.systems.push(move figures) }
+    }
+    if starter { out.settings[19]=WIN_GOAL }
+    if starter && !goal {
+        if out.items.len()>=MAX_OBJECTS || next_id>ID_LIMIT {
+            why="No room for a new goal. Give an existing placement the goal role first."
+            return .None
+        }
+        let slot=(hero.slot+1)%(extents.len()/2).to_i32()
+        let z=if hero.z>= -1842 { hero.z-8 } else { hero.z+8 }
+        out.items.push(Item { id:next_id,x:hero.x,z,height:2,slot })
+        placements.push("${hero.x} $z 2 0 $slot $next_id - -\n")
+        out.components.push(component(next_id,GOAL))
+        plan.created.push(next_id)
+        look[3]+=1
+    }
+    // Missing objectives or loss conditions are normal in a draft. Broken
+    // references that keep the runtime from loading it must never be saved.
+    let issues=faults(out)
+    if !issues.is_empty() { why=issues[0].message.clone(); return .None }
+    let first=std.text.join(["$v" for v in look]," ")
+    let settings=std.text.join(["$v" for v in out.settings]," ")
+    let count="${out.items.len()} ${out.components.len()} 0 0"
+    let result="PARALLAX 6\n$first\n$count\n$settings\n$placements"
+    for part in out.components {
+        result.push(std.text.join(["$v" for v in part]," "))
+        result.push("\n")
+    }
+    result.push(write_systems(out.systems))
+    if result.len()>SCENE_BYTES { why="The new level exceeds 64 KiB."; return .None }
+    plan.text=move result
+    .Some(move plan)
+}

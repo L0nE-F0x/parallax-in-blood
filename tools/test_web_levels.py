@@ -75,7 +75,7 @@ class WebLevels(unittest.TestCase):
         self.assertNotEqual(pm.Project(self.root).revision, project.revision)
         project.stage(self.dir / "copy")
         self.assertEqual((self.dir / "copy/levels/waves.pxs").read_bytes(), (self.root / "levels/waves.pxs").read_bytes())
-        for path, why in (("levels/none.pxs", "Level 2: No such file"), ("levels/.yard.pxs", "Level 2: Unsafe")):
+        for path, why in (("levels/none.pxs", "Level 2: none.pxs is missing"), ("levels/.yard.pxs", "Level 2: Unsafe")):
             self.write(levels=[LEVELS[0], {"scene": path, "name": "Gone"}])
             with self.assertRaisesRegex(ValueError, why) as caught:
                 pm.Project(self.root)
@@ -95,7 +95,7 @@ class WebLevels(unittest.TestCase):
                 payload = files[data["payload"]]
             self.assertEqual(payload[:4], b"PXL1")
             self.assertEqual([level["name"] for level in data["levels"]], [r["name"] for r in LEVELS])
-            self.assertTrue(all(set(level) == {"name", "placements", "texts", "settings", "light"} for level in data["levels"]))
+            self.assertTrue(all(set(level) - {"ruleIds"} == {"name", "placements", "texts", "settings", "light"} for level in data["levels"]))
             self.assertFalse({"placements", "texts", "settings", "light"} & set(data))
             self.assertEqual([a["slot"] for a in data["assets"]], sorted({p["slot"] for lv in data["levels"] for p in lv["placements"]}))
         # The page is refused when a level does not match the rules.

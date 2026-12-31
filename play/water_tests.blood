@@ -1,0 +1,521 @@
+namespace play
+
+// Slot 0 is a cube of 1 m, 1 the player, 2 a gate 1 m thick and 6 m wide at 4 m
+// height, 3 a raft of 2 m x 2 m at 0.4 m.
+priv const TUB:[i32;8] = [5000,5000,2500,2000,1250,7500,25000,25000]
+
+priv fn wet_row(id:i32,part:i32,level:i32) -> Vec<i32> {
+    let r:Vec<i32> = [f.usual for f in water_system().fields]
+    r[W_ID]=id
+    r[W_PART]=part
+    r[W_LEVEL]=level
+    r
+}
+
+/// The player at (0, 20) on dry land, and a basin 12 m x 3 m around (0, 0).
+priv fn tub_doc(level:i32) -> Doc {
+    let d=world_of(0)
+    d.items[0].z=20
+    let basin=add(mut d,ZONE,0,0,0,1)
+    let r=wet_row(basin,PART_BASIN,level)
+    r[W_WIDTH]=120
+    r[W_LENGTH]=30
+    d.systems=[Table { kind:WATER,rows:[move r] }]
+    d
+}
+
+priv fn wet_part(mut d:Doc,id:i32,part:i32,level:i32) { d.systems[0].rows.push(wet_row(id,part,level)) }
+priv fn wet_set(mut d:Doc,id:i32,column:u64,n:i32) {
+    for i in 0u64..d.systems[0].rows.len() { if d.systems[0].rows[i][W_ID]==id { d.systems[0].rows[i][column]=n } }
+}
+
+/// The same with a door 4 across the middle: 3 m of water left of it, 1 m right.
+priv fn lock_doc() -> Doc {
+    let d=tub_doc(10)
+    let high=add(mut d,ZONE,-3,0,0,1)
+    let door=add(mut d,DOOR,0,0,2,4)
+    wet_part(mut d,high,PART_FILL,30)
+    d.rules.push([9,0,1,1,door,0,0])
+    d
+}
+
+priv fn flood(d:Doc) -> (State,Vec<u8>) {
+    let s=State {}
+    for i in faults(d) { assert i.message.is_empty() }
+    let bytes=encode(d,TUB) ?? { assert false; [] }
+    assert start(mut s,bytes,1)
+    (move s,move bytes)
+}
+
+priv fn soak(mut s:State,ticks:i32) { for _ in 0i32..ticks { assert step(mut s,0,0,0) } }
+priv fn level_at(s:State,x:f64) -> f64 { water_at(s,x,0.0).level }
+priv fn exact(s:State) -> bool { pond_error(s.parts.water).abs()<0.000000001*larger(1.0,s.parts.water.began+s.parts.water.added) }
+
+test "a closed gate holds two levels to the bit, an open one lets them meet" {
+    let d=lock_doc()
+    d.rules.clear()
+    let (still,_)=flood(d)
+    assert level_at(still,-3.0)==3.0 && level_at(still,3.0)==1.0 && !water_at(still,0.0,0.0).there && !water_at(still,0.0,9.0).there
+    let first=still.clone()
+    soak(mut still,600)
+    for k in 0u64..still.parts.water.used.to_u64() { assert still.parts.water.cells[k].h==first.parts.water.cells[k].h && still.parts.water.cells[k].vx==0 }
+    let (s,_)=flood(lock_doc())
+    // 5.5 m x 3 m of ground on either side of the gate.
+    assert near_to(s.parts.water.began,66.0,0.000001)
+    let fast=0.0f64
+    for _ in 0i32..240 {
+        soak(mut s,1)
+        fast=larger(fast,water_at(s,1.2,0.0).vx)
+        assert exact(s)
+    }
+    assert fast>1.0
+    soak(mut s,7200)
+    assert exact(s) && near_to(level_at(s,-5.0),66.0/36.0,0.01) && near_to(level_at(s,5.0),66.0/36.0,0.01)
+}
+
+test "a closing gate lifts its water aside and parts the basin again" {
+    let d=lock_doc()
+    d.rules.push([9,0,50,2,4,0,0])
+    // More water comes on the right alone.
+    let tap=add(mut d,ZONE,4,0,0,1)
+    wet_part(mut d,tap,PART_SOURCE,35)
+    let (s,_)=flood(d)
+    assert d.components[3][1]==DOOR
+    soak(mut s,6000)
+    assert exact(s) && s.parts.water.added>1.0
+    assert near_to(level_at(s,4.0),3.5,0.03) && level_at(s,-4.0)<2.5
+}
+
+test "a source stops at its level, a drain at its own, and rules switch both" {
+    let d=tub_doc(5)
+    let tap=add(mut d,ZONE,-3,0,0,1)
+    let hole=add(mut d,ZONE,3,0,0,1)
+    put(mut d,hole,11,INACTIVE)
+    wet_part(mut d,tap,PART_SOURCE,20)
+    wet_part(mut d,hole,PART_DRAIN,8)
+    for id in [tap,hole] { wet_set(mut d,id,W_FLOW,100) }
+    d.rules.push([9,0,300,4,tap,0,0])
+    d.rules.push([9,0,300,3,hole,0,0])
+    let (s,_)=flood(d)
+    soak(mut s,120)
+    // 10 m³ in each second.
+    assert near_to(s.parts.water.added,10.0,0.000001) && s.parts.water.drained==0.0 && exact(s)
+    soak(mut s,3400)
+    assert near_to(level_at(s,0.0),2.0,0.1)
+    let full=s.parts.water.added
+    soak(mut s,6000)
+    // Such a flood makes waves, and both ends work on them: up to 10 cm too far.
+    assert s.parts.water.added==full && near_to(level_at(s,0.0),0.8,0.1) && exact(s)
+    // The usual 1 m³ in a second comes much closer.
+    for id in [tap,hole] { wet_set(mut d,id,W_FLOW,10) }
+    d.rules[0][2]=900
+    d.rules[1][2]=900
+    let (t,_)=flood(d)
+    soak(mut t,10700)
+    assert near_to(level_at(t,0.0),2.0,0.02)
+    soak(mut t,12000)
+    assert near_to(level_at(t,0.0),0.8,0.02) && exact(t)
+}
+
+test "a pipe joins two basins at different heights while its valve is open" {
+    let d=tub_doc(30)
+    wet_set(mut d,2,W_FLOOR,20)
+    let low=add(mut d,ZONE,0,8,0,1)
+    wet_part(mut d,low,PART_BASIN,0)
+    let valve=add(mut d,DOOR,2,1,0,1)
+    let out=add(mut d,ZONE,0,8,0,1)
+    wet_part(mut d,valve,PART_PIPE,0)
+    wet_set(mut d,valve,W_LINK,out)
+    wet_set(mut d,valve,W_FLOW,50)
+    d.rules.push([9,0,20,1,valve,0,0])
+    let (s,_)=flood(d)
+    soak(mut s,230)
+    assert !water_at(s,0.0,8.0).there && level_at(s,0.0)==3.0
+    soak(mut s,12000)
+    // 36 m³ from 12 m x 3 m into 8 m x 8 m, all but what stays under the door.
+    assert water_at(s,0.0,8.0).level>0.5 && level_at(s,0.0)<2.1 && exact(s) && s.parts.water.added==0.0
+}
+
+test "a gauge is entered by water and not by feet, and opens its door" {
+    let d=tub_doc(5)
+    let door=add(mut d,DOOR,0,30,0,1)
+    let gauge=add(mut d,ZONE,3,0,0,1)
+    let tap=add(mut d,ZONE,-3,0,0,1)
+    put(mut d,gauge,3,door)
+    d.items[0].z=0
+    d.items[0].x=3
+    wet_part(mut d,gauge,PART_GAUGE,10)
+    wet_part(mut d,tap,PART_SOURCE,14)
+    d.rules.push([6,gauge,0,6,0,7,0])
+    let (s,_)=flood(d)
+    soak(mut s,60)
+    assert s.score==0 && !is_open(s,2)
+    soak(mut s,4000)
+    assert s.score==7 && is_open(s,2) && s.entered==1
+}
+
+test "crates float at their weight, sink when heavy, and a sunk one is a dam" {
+    let d=tub_doc(20)
+    let _=add(mut d,CRATE,-3,0,0,1)
+    let stone=add(mut d,CRATE,3,0,0,1)
+    let oak=add(mut d,CRATE,0,0,0,1)
+    wet_part(mut d,stone,PART_FLOAT,0)
+    wet_set(mut d,stone,W_WEIGHT,200)
+    wet_part(mut d,oak,PART_FLOAT,0)
+    wet_set(mut d,oak,W_WEIGHT,80)
+    let (s,_)=flood(d)
+    soak(mut s,3000)
+    let level=level_at(s,-5.0)
+    assert near_to(s.objects[2].y,level-0.5,0.02) && near_to(s.objects[4].y,level-0.8,0.02) && s.objects[3].y==0.0
+    let under=water_at(s,3.0,0.0)
+    assert near_to(under.bed,1.0,0.000001) && exact(s)
+}
+
+test "the flow takes a raft along, a moored one only rises, and its cargo comes too" {
+    let d=lock_doc()
+    let raft=add(mut d,PLATFORM,4,0,3,1)
+    put(mut d,raft,12,40)
+    let cargo=add(mut d,CRATE,4,0,0,1)
+    put(mut d,cargo,12,50)
+    put(mut d,cargo,13,4)
+    wet_part(mut d,raft,PART_FLOAT,0)
+    let (s,_)=flood(d)
+    let from=s.objects[raft.to_u64()-1].x
+    soak(mut s,600)
+    let r=s.objects[raft.to_u64()-1]
+    let c=s.objects[cargo.to_u64()-1]
+    assert r.x>from+0.5 && r.x<=5.0 && near_to(c.x-r.x,0.0,0.2) && near_to(c.y,r.y+0.4,0.03) && r.y>1.0
+    wet_set(mut d,raft,W_MOORED,1)
+    let (t,_)=flood(d)
+    soak(mut t,1200)
+    assert t.objects[raft.to_u64()-1].x==from && t.objects[raft.to_u64()-1].y>1.4
+}
+
+test "a raft outside the play area still rises" {
+    let d=lock_doc()
+    d.settings[21]=20
+    let raft=add(mut d,PLATFORM,4,0,3,1)
+    put(mut d,raft,12,40)
+    wet_part(mut d,raft,PART_FLOAT,0)
+    let (s,_)=flood(d)
+    soak(mut s,1500)
+    assert s.objects[raft.to_u64()-1].y>1.4
+}
+
+test "what floats begins afloat with whoever stands on it" {
+    let d=tub_doc(20)
+    let raft=add(mut d,PLATFORM,3,0,3,1)
+    put(mut d,raft,12,40)
+    wet_part(mut d,raft,PART_FLOAT,0)
+    let wood=add(mut d,CRATE,-3,0,0,1)
+    let high=add(mut d,CRATE,0,0,0,1)
+    put(mut d,high,13,50)
+    d.items[0].x=3
+    d.items[0].z=0
+    put(mut d,1,13,4)
+    let (s,_)=flood(d)
+    let (r,w)=(raft.to_u64()-1,wood.to_u64()-1)
+    assert near_to(s.objects[r].y,1.8,0.000001) && near_to(s.objects[0].y,2.2,0.000001) && near_to(s.objects[w].y,1.5,0.000001)
+    assert s.objects[high.to_u64()-1].y==5.0
+    soak(mut s,240)
+    assert s.support==raft.to_u32() && near_to(s.objects[w].y,1.5,0.02)
+}
+
+test "a raft lifts the player who stands on it, without a jump" {
+    let d=lock_doc()
+    d.settings[6]=0
+    let raft=add(mut d,PLATFORM,3,0,3,1)
+    put(mut d,raft,12,40)
+    put(mut d,raft,13,12)
+    wet_part(mut d,raft,PART_FLOAT,0)
+    wet_set(mut d,raft,W_MOORED,1)
+    d.items[0].x=3
+    d.items[0].z=0
+    put(mut d,1,13,16)
+    let (s,_)=flood(d)
+    soak(mut s,100)
+    assert s.support==raft.to_u32() && s.grounded==1
+    let low=s.objects[0].y
+    soak(mut s,1500)
+    assert s.support==raft.to_u32() && near_to(s.objects[0].y-low,0.83,0.1)
+}
+
+/// How far one second of walking right goes in water this deep.
+priv fn pace(deep:i32) -> (f64,f64,u32) {
+    let d=tub_doc(deep)
+    d.items[0].x= -5
+    d.items[0].z=0
+    let (s,_)=flood(d)
+    for _ in 0i32..120 { assert step(mut s,100,0,0) }
+    (s.objects[0].x+5.0,s.objects[0].y,s.grounded)
+}
+
+test "a player wades slowly, swims with the head out, drifts, and climbs onto a low edge" {
+    let dry=pace(0)
+    let knee=pace(5)
+    let deep=pace(30)
+    assert dry.0>knee.0+0.5 && knee.0>deep.0+0.3 && dry.2==1 && knee.2==1 && deep.2==0
+    // 2 m tall, 72 percent of it under water.
+    assert near_to(deep.1,3.0-0.72*2.0,0.15)
+    // An edge 5 cm above the water at the right end.
+    let d=tub_doc(29)
+    d.settings[6]=0
+    let edge=add(mut d,WALL,5,0,2,3)
+    d.items[0].x=0
+    d.items[0].z=0
+    let (s,_)=flood(d)
+    for _ in 0i32..400 { assert step(mut s,if s.support==edge.to_u32() { 0 } else { 100 },0,0) }
+    assert s.support==edge.to_u32() && s.objects[0].y==3.0 && s.parts.water.swims==0
+    // Nobody moves the stick, and the opened gate carries the swimmer off.
+    let e=lock_doc()
+    e.items[0].x= -2
+    e.items[0].z=0
+    let (t,_)=flood(e)
+    soak(mut t,300)
+    assert t.objects[0].x>0.5
+}
+
+test "a save at any tick goes on to the same bytes, and damaged water is refused" {
+    let d=lock_doc()
+    let raft=add(mut d,PLATFORM,4,0,3,1)
+    put(mut d,raft,12,40)
+    wet_part(mut d,raft,PART_FLOAT,0)
+    let wood=add(mut d,CRATE,-3,0,0,1)
+    d.items[0].x= -5
+    d.items[0].z=0
+    assert wood>0
+    let (s,bytes)=flood(d)
+    assert dump(s).len()==state_size(bytes)
+    for part in 0i32..6 {
+        let back=State {}
+        assert load(mut back,dump(s),bytes) && digest(back)==digest(s)
+        for t in 0i32..97 {
+            let (x,z)=((t*37+part*11)%201-100,(t*53)%201-100)
+            assert step(mut s,x,z,((t/9)%8).to_u32()) && step(mut back,x,z,((t/9)%8).to_u32())
+            assert digest(back)==digest(s)
+        }
+    }
+    let good=dump(s)
+    let other=State {}
+    let at=PLAIN_STATE+4+std.mem.size_of<Water>()-24*POND_CELLS
+    let nan=0x7ff8000000000000u64
+    for (offset,bits) in [(at+8,nan),(at+8,0x4059000000000000u64),(at+16,0x7000000000000000u64),(at,0xbff0000000000000u64),
+                          (at+24*2000,0x3ff0000000000000u64),(PLAIN_STATE+4+24,0x4059000000000000u64),(at-8,nan),(PLAIN_STATE+4,1u64)] {
+        let bad=good.clone()
+        for i in 0u64..8 { bad[offset+i]=((bits>>(8*i).to_u32())&255).to_u8() }
+        assert !load(mut other,bad,bytes)
+    }
+    // Swimming is yes or no.
+    let bad=good.clone()
+    assert bad[PLAIN_STATE+4+12]<=1
+    bad[PLAIN_STATE+4+12]=2
+    assert !load(mut other,bad,bytes)
+    assert load(mut other,good,bytes)
+}
+
+test "a save of a version whose water began a little higher goes on, one with water from nowhere does not" {
+    let (s,bytes)=flood(lock_doc())
+    for (much,fits) in [(1.1f64,true),(0.9,true),(3.0,false),(0.2,false)] {
+        let old=s.clone()
+        for k in 0u64..POND_CELLS { old.parts.water.cells[k].h*=much }
+        let back=State {}
+        // More water than the save itself says is never right.
+        assert !load(mut back,dump(old),bytes)
+        old.parts.water.began*=much
+        assert load(mut back,dump(old),bytes)==fits
+        if !fits { continue }
+        for _ in 0i32..240 { assert step(mut old,0,0,0) && step(mut back,0,0,0) }
+        assert digest(old)==digest(back) && exact(back)
+    }
+}
+
+test "force on a box: buoyancy, righting torque, drag, and nothing outside" {
+    let (s,_)=flood(tub_doc(20))
+    let f=water_force(s,Hull { y:2.0 })
+    assert near_to(f.fy,4905.0,0.001) && near_to(f.under,0.5,0.000001) && near_to(f.tx,0.0,0.000001) && near_to(f.tz,0.0,0.000001)
+    // A plank with its right end down is turned back up: positive about z.
+    let half=0.05f64
+    let plank=Hull { y:2.0,hx:1.0,hy:0.1,hz:0.4,qz: -half,qw:(1.0-half*half).sqrt() }
+    assert water_force(s,plank).tz>10.0
+    plank.qz=half
+    assert water_force(s,plank).tz< -10.0
+    let drag=water_force(s,Hull { y:1.0,vx:1.0,wy:1.0 })
+    assert near_to(drag.fx,-2500.0,0.001) && drag.ty< -100.0
+    for far in [Hull { x:50.0,y:1.0 },Hull { y:9.0 },Hull { y:std.f64.from_bits(0x7ff8000000000000) }] {
+        let g=water_force(s,far)
+        assert g.fx==0.0 && g.fy==0.0 && g.tz==0.0
+    }
+}
+
+priv fn says(d:Doc,word:str) -> bool {
+    let found=for i in faults(d) { if i.code=="water" && i.message.contains(word) { break true } } else { false }
+    found && encode(d,TUB).is_none()
+}
+
+test "water that cannot work is refused with what to do about it" {
+    assert faults(lock_doc()).is_empty()
+    let d=lock_doc()
+    wet_set(mut d,2,W_WIDTH,123)
+    assert says(d,"Use 125")
+    d=lock_doc()
+    wet_set(mut d,2,W_WIDTH,5000)
+    assert says(d,"at most 2048")
+    d=lock_doc()
+    wet_set(mut d,3,W_LEVEL,0)
+    assert says(d,"Set level")
+    d=lock_doc()
+    d.items[2].x=40
+    assert says(d,"stands in no basin")
+    d=lock_doc()
+    wet_part(mut d,4,PART_PIPE,0)
+    assert says(d,"other end")
+    d=lock_doc()
+    wet_part(mut d,4,PART_FLOAT,0)
+    assert says(d,"crate or platform")
+    d=lock_doc()
+    wet_part(mut d,4,PART_BASIN,0)
+    assert says(d,"overlap")
+    d=lock_doc()
+    wet_part(mut d,9,PART_BASIN,0)
+    assert says(d,"no placement")
+    d=lock_doc()
+    d.systems[0].rows=[wet_row(3,PART_FILL,20)]
+    assert says(d,"no basin")
+}
+
+test "a basin may lie over global water, and old scenes keep crates as they were" {
+    let d=tub_doc(15)
+    d.settings[33]=4
+    let (s,_)=flood(d)
+    soak(mut s,60)
+    assert level_at(s,0.0)==1.5
+    let e=world_of(0)
+    let box=add(mut e,CRATE,2,0,0,1)
+    put(mut e,box,13,20)
+    let t=begin(e)
+    soak(mut t,10)
+    // One tick after another as drop_crate has always done it.
+    let y=2.0f64
+    let v=0.0f64
+    for _ in 0i32..10 {
+        v+=25.0*DT
+        y-=v*DT
+    }
+    assert t.objects[1].y==y && t.parts.used==0
+}
+
+test "the water of a game takes no more of its State than it may" {
+    // Every State pays for this, also in games without water.
+    assert std.mem.size_of<Cell>()==24 && std.mem.size_of<Water>()==54440 && std.mem.size_of<Water>()<=65536
+}
+
+test "a flow at full speed in any direction survives its save" {
+    let (s,bytes)=flood(tub_doc(20))
+    let back=State {}
+    for n in 0i32..360 {
+        let (x,z)=(n.to_f64()*0.0174533).sin_cos()
+        put_flow(mut s.parts.water.cells[100],BASIN_SPEED*x,BASIN_SPEED*z)
+        assert load(mut back,dump(s),bytes)
+    }
+}
+
+test "the flow of a full table stays sound for saves" {
+    let d=tub_doc(0)
+    wet_set(mut d,2,W_WIDTH,320)
+    wet_set(mut d,2,W_LENGTH,160)
+    d.systems[0].rows.truncate(1)
+    let high=add(mut d,ZONE,-10,0,0,1)
+    let dam=add(mut d,DOOR,0,0,2,16)
+    put(mut d,dam,12,400)
+    wet_part(mut d,high,PART_FILL,150)
+    d.rules.push([9,0,1,1,dam,0,0])
+    let (s,bytes)=flood(d)
+    assert s.parts.water.used==2048
+    let back=State {}
+    for _ in 0i32..60 {
+        soak(mut s,4)
+        assert load(mut back,dump(s),bytes) && digest(back)==digest(s) && exact(s)
+    }
+}
+
+/// Numbers of the corner n of a quad.
+priv fn corner_of(rows:Vec<f32>,q:u64,n:u64) -> [f64;8] {
+    let out=[0.0f64;8]
+    for i in 0u64..8 { out[i]=rows[q*POOL_ROW+n*8+i].to_f64() }
+    out
+}
+
+test "the surface for the hosts lies at the level, reaches the walls and changes nothing" {
+    let d=lock_doc()
+    d.rules.clear()
+    // Walls of 1 m cubes 10 cm beyond the water at the right end.
+    for z in [-1i32,0,1] { let _=add(mut d,WALL,6,z,0,1) }
+    // At this height the gate is 75 cm thick and lies inside two rows of cells.
+    d.items[3].height=3
+    let (s,_)=flood(d)
+    let was=digest(s)
+    let rows=pool_mesh(s)
+    assert rows.len()>0 && rows.len()%POOL_ROW==0 && digest(s)==was
+    let (left,right)=(0i32,0i32)
+    let edge= -100.0f64
+    for q in 0u64..rows.len()/POOL_ROW {
+        for n in 0u64..4 {
+            let c=corner_of(rows,q,n)
+            assert c[1]==(if c[0]<0.0 { 3.0 } else { 1.0 }) && c[4]==0.0 && c[6]==0.0 && c[7]>=0.0
+            if c[0]<0.0 { left+=1 } else { right+=1 }
+            edge=larger(edge,c[0])
+        }
+    }
+    assert left>264 && right>240 && near_to(edge,5.5,0.001)
+    let near=100.0f64
+    for q in 0u64..rows.len()/POOL_ROW { for n in 0u64..4 { near=smaller(near,corner_of(rows,q,n)[0].abs()) } }
+    // The surface goes on up to the gate from both sides.
+    assert near_to(near,0.365,0.001)
+}
+
+test "water over an edge is drawn as a fall with foam below it" {
+    let d=tub_doc(5)
+    // A sill 1 m high and 2 m of water behind it.
+    for z in [-1i32,0,1] { let _=add(mut d,WALL,0,z,0,1) }
+    let high=add(mut d,ZONE,-3,0,0,1)
+    wet_part(mut d,high,PART_FILL,20)
+    let (s,_)=flood(d)
+    // The fill goes over the low sill too, so the right half starts full. Empty it.
+    for k in 0u64..s.parts.water.used.to_u64() {
+        if k%24>=13 { s.parts.water.cells[k].h=0.2 }
+    }
+    soak(mut s,12)
+    let rows=pool_mesh(s)
+    let falls=0i32
+    let foam=0i32
+    for q in 0u64..rows.len()/POOL_ROW {
+        let a=corner_of(rows,q,0)
+        let low=corner_of(rows,q,2)
+        if a[7]<0.0 { if a[1]>=1.0 && low[1]<0.95 { falls+=1 } }
+        else if a[6]>0.4 && a[0]>0.0 && a[1]<1.0 { foam+=1 }
+    }
+    assert falls==6 && foam>=3
+}
+
+test "a full table fits into the rows that hosts have room for" {
+    let d=tub_doc(10)
+    wet_set(mut d,2,W_WIDTH,320)
+    wet_set(mut d,2,W_LENGTH,160)
+    let n=0i32
+    for x in -7i32..=7 { for z in -3i32..=3 { if n<100 { n+=1; let _=add(mut d,WALL,x*2,z*2,1,2) } } }
+    let (s,_)=flood(d)
+    let quads=pool_mesh(s).len()/POOL_ROW
+    assert quads>2000 && quads<=POOL_QUADS
+}
+
+test "a dump gives back the state with its systems, and a plain game keeps none" {
+    let (wet,_)=flood(lock_doc())
+    soak(mut wet,90)
+    let back=undump(dump(wet))
+    assert digest(back)==digest(wet) && dump(wet).len()>PLAIN_STATE
+    soak(mut back,60)
+    soak(mut wet,60)
+    assert digest(back)==digest(wet)
+    let dry=undump(dump(State {}))
+    assert dry.parts.used==0 && dump(dry).len()==PLAIN_STATE
+}

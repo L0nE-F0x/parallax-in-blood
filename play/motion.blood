@@ -6,6 +6,7 @@ priv fn move_objects(mut s:State,mut near:Solids) {
     gather(s,mut near)
     refresh_flow(mut s,near)
     let me=s.player.to_u64()
+    let wet=uses(s,WATER)
     for i in 0u64..s.count.to_u64() {
         let x=s.objects[i].x
         let y=s.objects[i].y
@@ -21,10 +22,12 @@ priv fn move_objects(mut s:State,mut near:Solids) {
         }
         if !present(s,i) { continue }
         let jump=drive(mut s,near,i)
+        if near.land.hills { follow_land(mut s,near.land,i,x,z) }
+        else if uses(s,BEDS) && faces(s,i) && s.motion[i]!=BOB && s.motion[i]!=FALL && s.home_y[i]<=0.0 { walk_bed(mut s,i) }
         if cycles(s,i) { cycle_hazard(mut s,i) }
         // These two set the height themselves, so an open door sinks from there.
         if s.role[i]==DOOR && (s.motion[i]==BOB || s.motion[i]==FALL) { s.objects[i].y-=extra(s,i)*s.tall[i] }
-        if s.role[i]==CRATE && drop_crate(mut s,near,i) { jump=true }
+        if if wet && sails(s,i) { sail(mut s,near,i) } else { s.role[i]==CRATE && !is_loose(s,i) && drop_crate(mut s,near,i) } { jump=true }
         // A wrap is a jump to the start, not a movement that hits or carries.
         if !jump {
             s.step_x[i]=s.objects[i].x-x
@@ -32,7 +35,7 @@ priv fn move_objects(mut s:State,mut near:Solids) {
             s.step_z[i]=s.objects[i].z-z
         }
     }
-    spread(mut s)
+    spread(mut s,near.land)
     gather(s,mut near)
 }
 
@@ -102,7 +105,7 @@ priv fn drive(mut s:State,near:Solids,i:u64) -> bool {
         let (_,cos)=sin_cos(s.phase_of[i])
         s.objects[i].y=s.home_y[i]+range*0.5*(1.0-cos)
     } else if motion==FALL {
-        fall(mut s,i)
+        fall(mut s,near.land,i)
     } else if motion==TRACK {
         let me=s.player.to_u64()
         look(mut s,i,s.objects[me].x-from_x,s.objects[me].z-from_z,s.speed[i].to_f64()/360.0*TURN*DT)
@@ -127,6 +130,11 @@ priv fn walk(mut s:State,near:Solids,i:u64,to_x:f64,to_z:f64,speed:f64) {
     let nz=(to_z-z)/d*whole/parts.to_f64()
     for _ in 0i32..parts {
         let (ax,az)=slide(s,near,x+nx,z+nz,r,s.objects[i].y,s.tall[i],i)
+        if near.land.hills {
+            let (bx,bz)=climb_land(near.land,x,z,ax,az,ground_at(near.land,x,z))
+            ax=bx
+            az=bz
+        }
         x=ax
         z=az
     }
@@ -249,7 +257,7 @@ priv fn recoil(mut s:State,near:Solids,i:u64) {
 }
 
 /// Drops from its lift in `period`, faster and faster.
-priv fn fall(mut s:State,i:u64) {
+priv fn fall(mut s:State,l:Land,i:u64) {
     if is(s.live[i],LANDED) {
         if s.tick<s.timer[i] { return }
         if s.parent[i]>0 {
@@ -263,7 +271,8 @@ priv fn fall(mut s:State,i:u64) {
     }
     let time=if s.period[i]>0 { tenths(s.period[i]) } else { 1.5 }
     s.phase_of[i]=smaller(1.0,s.phase_of[i]+DT/time)
-    s.objects[i].y=s.home_y[i]*(1.0-s.phase_of[i]*s.phase_of[i])
+    let low=ground_at(l,s.home_x[i],s.home_z[i])
+    s.objects[i].y=low+(s.home_y[i]-low)*(1.0-s.phase_of[i]*s.phase_of[i])
     if s.phase_of[i]>=1.0 {
         mark(mut s,i,LANDED,true)
         // A missed pickup waits a moment. Debris is soon gone.
@@ -327,12 +336,19 @@ priv fn vanish(mut s:State,i:u64) {
 /// Highest thing below a body's feet: (top, object index + 1 or LAND). A crate does not
 /// step up onto another, or two that overlap would climb each other for ever.
 priv fn floor_under(s:State,near:Solids,x:f64,z:f64,r:f64,feet:f64,skip:u64) -> (f64,u32) {
-    let top=if s.no_ground==1 { -1000.0 } else { 0.0 }
+    let top=if s.no_ground==1 { -1000.0 } else { floor_at(s,near.land,x,z) }
     let on=0u32
+    if uses(s,WATER) {
+        let t=basin_floor(s,near.land,x,z,feet)
+        if t>top {
+            top=t
+            on=LAND
+        }
+    }
     for n in 0u64..near.count {
         let k=near.list[n].to_u64()
         if k==skip { continue }
-        let t=s.objects[k].y+s.tall[k]
+        let t=if is_loose(s,k) { loose_top(s,k,x,z,r) ?? continue } else { s.objects[k].y+s.tall[k] }
         let up=if s.role[k]==CRATE && s.role[skip]==CRATE { larger(0.0,s.step_y[k])+0.02 } else { STEP_UP }
         if t<=top || t>feet+up || !touches(s,k,x,z,r) { continue }
         top=t
@@ -347,24 +363,93 @@ priv fn floor_under(s:State,near:Solids,x:f64,z:f64,r:f64,feet:f64,skip:u64) -> 
     (top,on)
 }
 
+/// Could crate k stand here?
+priv fn crate_fits(s:State,near:Solids,k:u64) -> bool {
+    let (x,z)=confine(s,s.objects[k].x,s.objects[k].z,smaller(s.half_x[k],s.half_z[k]))
+    if x!=s.objects[k].x || z!=s.objects[k].z || wedged(near.land,block_of(s,k)) { return false }
+    for m in 0u64..near.count {
+        let q=near.list[m].to_u64()
+        if q!=k && overlaps(s.objects[k].y+0.05,s.tall[k]-0.05,s.objects[q].y,s.tall[q]) && shapes_touch(block_of(s,k),block_of(s,q)) { return false }
+    }
+    true
+}
+
+/// Is there room for crate i at this height? What lies on it goes up as well.
+priv fn headroom(s:State,near:Solids,i:u64,y:f64) -> bool {
+    let b=block_of(s,i)
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if k==i || s.role[k]==CRATE || is_loose(s,k) || one_way(s,k) || s.objects[k].y<b.y+b.tall-0.05 || s.objects[k].y>=y+b.tall-0.001 { continue }
+        if shapes_touch(b,block_of(s,k)) { return false }
+    }
+    b.y=y
+    for c in blocks_in(near.land,b.x-b.reach,b.z-b.reach,b.x+b.reach,b.z+b.reach) {
+        if c.y>=s.objects[i].y+b.tall-0.05 && c.y<y+b.tall-0.001 && shapes_touch(b,c) { return false }
+    }
+    true
+}
+
+/// A crate goes along with what it stands on until something is in its way.
+priv fn ride(mut s:State,near:Solids,i:u64,k:u64) {
+    let turn=turn_under(s,near,k)
+    let (dx,dz)=carried(s,k,turn,s.objects[i].x,s.objects[i].y,s.objects[i].z)
+    if dx==0.0 && dz==0.0 && turn==0.0 { return }
+    let was=s.objects[i]
+    s.objects[i].x+=dx
+    s.objects[i].z+=dz
+    if turn!=0.0 {
+        s.objects[i].yaw=turned_by(was.yaw,turn)
+        set_heading(mut s,i)
+    }
+    if crate_fits(s,near,i) { return }
+    s.objects[i]=was
+    set_heading(mut s,i)
+}
+
+/// A wall or floor that moves into a crate from the side takes it along, unless
+/// something else is in its way: then it goes by.
+priv fn swept_along(mut s:State,near:Solids,i:u64) {
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if k==i || s.role[k]==CRATE || is_loose(s,k) || one_way(s,k) || !overlaps(s.objects[i].y+0.05,s.tall[i]-0.05,s.objects[k].y,s.tall[k]) { continue }
+        let (dx,dz)=carried(s,k,turn_of(s,k),s.objects[i].x,s.objects[i].y,s.objects[i].z)
+        if (dx==0.0 && dz==0.0) || !shapes_touch(block_of(s,i),block_of(s,k)) { continue }
+        let (x,z)=(s.objects[i].x,s.objects[i].z)
+        s.objects[i].x=x+dx
+        s.objects[i].z=z+dz
+        if crate_fits(s,near,i) { return }
+        s.objects[i].x=x
+        s.objects[i].z=z
+    }
+}
+
+priv fn turned_by(yaw:f64,by:f64) -> f64 {
+    let to=yaw+by
+    if to>TURN/2.0 { to-TURN } else if to< -TURN/2.0 { to+TURN } else { to }
+}
+
 /// True when it fell out of the world and went back to its start.
 priv fn drop_crate(mut s:State,near:Solids,i:u64) -> bool {
-    let (top,_)=floor_under(s,near,s.objects[i].x,s.objects[i].z,0.1,s.objects[i].y,i)
+    swept_along(mut s,near,i)
+    let (top,on)=floor_under(s,near,s.objects[i].x,s.objects[i].z,0.1,s.objects[i].y,i)
     if s.objects[i].y<=top {
+        // Not through a ceiling: then what lifts it goes by.
+        if top>s.objects[i].y && !headroom(s,near,i,top) { return false }
         s.objects[i].y=top
         set_extra(mut s,i,0.0)
+        if on>0 && on!=LAND { ride(mut s,near,i,(on-1).to_u64()) }
         return false
     }
     let speed=smaller(20.0,extra(s,i)+tenths(s.settings[7])*DT)
     set_extra(mut s,i,speed)
     s.objects[i].y=larger(top,s.objects[i].y-speed*DT)
-    if s.objects[i].y>= -8.0 { return false }
+    if s.objects[i].y>= -8.0 || near.land.hills { return false }
     restore(mut s,i)
     true
 }
 
 /// Hunters that crowd the player push each other apart.
-priv fn spread(mut s:State) {
+priv fn spread(mut s:State,l:Land) {
     let list=[0u32;128]
     let n=0u64
     for i in 0u64..s.count.to_u64() {
@@ -390,10 +475,15 @@ priv fn spread(mut s:State) {
             let nx=if d<0.001 { 1.0 } else { dx/d }
             let nz=if d<0.001 { 0.0 } else { dz/d }
             let push=(far-d)*0.25
+            let (ax,az,bx,bz)=(s.objects[i].x,s.objects[i].z,s.objects[k].x,s.objects[k].z)
             s.objects[i].x-=nx*push
             s.objects[i].z-=nz*push
             s.objects[k].x+=nx*push
             s.objects[k].z+=nz*push
+            if l.hills {
+                follow_land(mut s,l,i,ax,az)
+                follow_land(mut s,l,k,bx,bz)
+            }
         }
     }
 }

@@ -82,9 +82,9 @@ test "two skew beams have a finite edge contact and separate along the cross axi
     let n=scale3(cross,1.0/bd(cross,cross).sqrt())
     let d=box_radius(x,n)+box_radius(y,n)
     let center=scale3(n,d)
-    let hit=box_axis(x,y,center,0.00001) ?? { assert false; return }
+    let hit=box_axis(x,y,center,0.00001,0.00001) ?? { assert false; return }
     assert hit.feature==6 && hit.gap.abs()<1e-9
-    assert box_axis(x,y,scale3(n,d+0.001),0.00001) is .None
+    assert box_axis(x,y,scale3(n,d+0.001),0.00001,0.00001) is .None
     let patch=box_patch(x,y,a.center,center,hit,0.00001)
     assert patch.count==1 && bd(patch.points[0],patch.points[0])<0.2
     let w=box_world()

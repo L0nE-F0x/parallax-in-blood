@@ -1,0 +1,110 @@
+namespace parallax
+
+// Studio opens a level where its things can be seen. The large world around it
+// may have a tree exactly where the camera would stand. Then the camera looks
+// for a clear place near the player instead.
+
+// Something tall that can hide the level is [x, z, radius, foot, top] in metres.
+
+priv const TALL:f64 = 2.0        // lower things hide nothing
+priv const AROUND:i32 = 90       // metres around the player that matter
+priv const WIDER:f64 = 30.0      // a ring of hills or a sky, never in the way
+
+/// The tall scenery of the large world near a place. Empty without a world, and
+/// for one that cannot be read: opening it says why, not the camera.
+pub fn tall_around(root:str,scene:str,x:i32,z:i32) -> Vec<[f64;5]> needs { std.sys.Fs } {
+    let out:Vec<[f64;5]> = []
+    let folder=world_folder(scene)
+    if root.is_empty() || (try std.sys.Fs.lstat("$root/$folder/index.pxr")) is .Err(_) { return out }
+    let .Ok(w)=world_index(root,folder) else { return out }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for rz in regions.region_of(z-AROUND)..=regions.region_of(z+AROUND) {
+        for rx in regions.region_of(x-AROUND)..=regions.region_of(x+AROUND) {
+            let at=regions.row_at(w[0],rx,rz)
+            if at<0 { continue }
+            let row=w[0].rows[at.to_u64()]
+            let file=std.sys.Fs.read_regular_bounded_nofollow("$root/$folder/${rx}_${rz}.pxs",regions.SCENE_BYTES) ?? continue
+            if regions.read_square(w[0].models[0..w[0].slots.to_u64()],w[0].next_id,row,file.view_of(),mut items.view_of_mut())!=regions.OK { continue }
+            for i in 0u64..row.count.to_u64() {
+                let p=items[i]
+                let high=p.height.to_f64()*0.01
+                if high<TALL || p.flags&regions.HIDDEN!=0 { continue }
+                let m=w[0].models[p.slot.to_u64()]
+                let foot=surface.GRID_Y+p.y.to_f64()*0.01
+                out.push([p.x.to_f64()*0.01,p.z.to_f64()*0.01,(m.half_x+m.half_z).to_f64()*0.5*high/10000.0,foot,foot+high])
+            }
+        }
+    }
+    out
+}
+
+/// Remember what stands around the player of this level.
+pub fn look_around(mut j:Journey,root:str,scene:str) needs { std.sys.Fs } {
+    let (x,z)=match player_place(j.editor.scene) { .Some(p) => (p.x,p.z), .None => (0i32,0i32) }
+    j.tall=tall_around(root,scene,x,z)
+}
+
+/// How much of a sight line runs through a thing, in metres. Of a tree only the
+/// upper three quarters count: people look past a trunk.
+pub fn hidden_part(t:[f64;5],from:[f64;3],to:[f64;3]) -> f64 {
+    let d=[to[0]-from[0],to[1]-from[1],to[2]-from[2]]
+    let length=(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]).sqrt()
+    let flat=d[0]*d[0]+d[2]*d[2]
+    if length<0.001 || flat<0.000001 { return 0.0 }
+    let x=from[0]-t[0]
+    let z=from[2]-t[1]
+    let half=x*d[0]+z*d[2]
+    let r=t[2]*0.85
+    let root=half*half-flat*(x*x+z*z-r*r)
+    if root<=0.0 { return 0.0 }
+    let first=(-half-root.sqrt())/flat
+    let last=(-half+root.sqrt())/flat
+    let low=t[3]+(t[4]-t[3])*0.25-from[1]
+    let high=t[4]-from[1]
+    if d[1].abs()<0.0001 { if low>0.0 || high<0.0 { return 0.0 } }
+    else {
+        first=std.num.max(first,std.num.min(low/d[1],high/d[1]))
+        last=std.num.min(last,std.num.max(low/d[1],high/d[1]))
+    }
+    std.num.max(0.0,std.num.min(last,1.0)-std.num.max(first,0.0))*length
+}
+
+/// 0 for a clear view of a place and what is around it. More is worse.
+priv fn view_blocked(tall:Vec<[f64;5]>,eye:[f64;3],at:[f64;3]) -> i32 {
+    let bad=0i32
+    for t in tall {
+        if t[2]>WIDER { continue }
+        let dx=eye[0]-t[0]
+        let dz=eye[2]-t[1]
+        let r=t[2]+1.0
+        if dx*dx+dz*dz<r*r && eye[1]>t[3]+(t[4]-t[3])*0.2 && eye[1]<t[4]+1.0 { bad+=100 }
+        if hidden_part(t,eye,at)>0.3 { bad+=3 }
+        for side in [[3.0f64,0.0],[-3.0,0.0],[0.0,3.0],[0.0,-3.0]] {
+            if hidden_part(t,eye,[at[0]+side[0],at[1],at[2]+side[1]])>0.3 { bad+=1 }
+        }
+    }
+    bad
+}
+
+/// Keep this view when it is clear. Otherwise the widest clear one of the player,
+/// or the one that hides least in a dense wood.
+pub fn clear_view(now:surface.Pilot,tall:Vec<[f64;5]>,at:[f64;3]) -> surface.Pilot {
+    let best=now.clone()
+    let least=view_blocked(tall,[now.x,now.y,now.z],at)
+    if least<=1 { return best }
+    for (r,rise) in [(26.0f64,0.6f64),(19.0,0.6),(14.0,0.55),(14.0,0.35),(10.0,0.45),(7.0,0.4)] {
+        for turn in [0.0f64,0.5,-0.5,1.0,-1.0,1.6,-1.6,2.3,-2.3,3.14] {
+            let yaw=turn-0.63
+            let eye=surface.start([])
+            eye.x=at[0]-r*yaw.sin()
+            eye.y=at[1]+r*rise
+            eye.z=at[2]+r*yaw.cos()
+            eye.yaw=yaw
+            eye.pitch=std.f64.atan2(-rise,1.0)
+            let bad=view_blocked(tall,[eye.x,eye.y,eye.z],at)
+            if bad<least { least=bad; best=move eye }
+            if least==0 { return best }
+        }
+    }
+    best
+}

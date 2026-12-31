@@ -1,3 +1,17 @@
+# If you were asked to make a game with Parallax
+
+Keep the creator's brief. Ask what to build only if the idea is missing. You can leave Studio closed. Show the resolved games folder (default `~/ParallaxGames`) and ask whether this client may **edit games** throughout it or **propose changes** to saved games for review in F4. Stop on decline. Leave the engine and personal client settings alone.
+
+After agreement run setup for this client and the chosen folder. For example, to propose through Codex with a confirmed default folder, run
+
+```sh
+./start --agent --client codex --role worker --folder "$HOME/ParallaxGames"
+```
+
+Use `author` for agreed edits. Other client keys include `claude`, `gemini`, `agy`, `opencode` and `cursor`. Only add `--yes` with explicit permission to use an unfamiliar nonempty folder. Repairs retain existing access when you omit the role. Widening proposal access requires separate consent and `--role author --allow-upgrade`.
+
+Read the games folder's `AGENTS.md`. Respect the client's trust prompts. Stop on setup failure or refusal. Before reporting a connection, call `project_list` with `{"include_access":true}` through this client. Match both IDs, the role and the persistent session against setup. For an existing game, verify the saved revision with `project_inspect`. Repeat after restart. If the tools are unavailable and local commands are allowed, use setup's exact scoped command to verify temporary one-shot access. Describe it as temporary. Stop on any mismatch.
+
 # Working on Parallax
 
 This folder is a Blood 0.0.26 workspace with an experimental engine, an exploration demo and a game called Beacon Rescue. To set up the compiler and the native libraries, see [tools/PACK.md](tools/PACK.md). [README.md](README.md) gives a guided tour and explains the measurements. [ROADMAP.md](ROADMAP.md) lists the 18 experiments and their limits.

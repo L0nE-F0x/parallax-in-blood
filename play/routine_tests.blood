@@ -1,0 +1,215 @@
+namespace play
+
+/// A cart, a beam that turns and a wall that slides, in the way of everybody.
+priv fn busy_town(mood:i32) -> Doc {
+    let d=town([people_of([(G_COUNT,40),(G_MOOD,mood),(G_PLACE+1,if mood==M_COMMUTE { 4 } else { 0 }),(G_AREA,60)])])
+    for (x,z,yaw) in [(-38i32,0i32,90i32),(-18,14,180),(-24,-8,0)] {
+        let _=add(mut d,WALL,x,z,2,1)
+        let id=d.items.len().to_i32()
+        put(mut d,id,2,PATROL)
+        put(mut d,id,5,if yaw==90 { 30 } else { 14 })
+        put(mut d,id,6,160)
+        put(mut d,id,7,yaw)
+    }
+    let _=add(mut d,WALL,-28,6,2,2)
+    let id=d.items.len().to_i32()
+    put(mut d,id,2,SPIN)
+    put(mut d,id,5,60)
+    d
+}
+
+test "a cart, a sliding wall and a turning beam push people along and never go through them" {
+    for mood in [M_GATHER,M_WANDER,M_COMMUTE] {
+        let d=busy_town(mood)
+        let bytes=encode(d,SHAPES) ?? { assert false; return }
+        let s=begin(d)
+        let all=Census {}
+        let gone=0i32
+        for k in 0i32..1800 {
+            assert step(mut s,0,0,0)
+            let now=Census {}
+            census(s,Land {},mut now)
+            all.deepest=larger(all.deepest,now.deepest)
+            all.closest=smaller(all.closest,now.closest)
+            all.leap=larger(all.leap,now.leap)
+            // Before, a save made while somebody was thrown out of a cart was refused.
+            if k%25==0 {
+                let t=State {}
+                assert load(mut t,dump(s),bytes)
+            }
+            for i in 0u64..40 { let p=s.parts.crowd.people[i]; if doing(p)==LEAVING && p.until==s.tick+GROW { gone+=1 } }
+        }
+        std.r#test.assert_eq("mood $mood, ${all.deepest} m deep, ${all.closest} of the room, ${all.leap} m in a tick",all.deepest<0.15 && all.closest>0.9 && all.leap<=SWIFTEST+0.001,true)
+        // They jump aside. Hardly anybody is caught.
+        std.r#test.assert_eq("mood $mood, ${crowd_now(s,0).0} of 40 here, $gone were caught",crowd_now(s,0).0>=36 && gone<=12,true)
+    }
+}
+
+test "a door that closes among people leaves nobody inside" {
+    let d=town([people_of([(G_COUNT,60),(G_MOOD,M_WANDER),(G_AREA,60)])])
+    let _=add(mut d,DOOR,-28,0,1,3)
+    let id=d.items.len().to_i32()
+    // Open at first, then closed for good.
+    d.rules.push([1,0,0,1,id,0,0])
+    d.rules.push([9,0,60,2,id,0,0])
+    let s=begin(d)
+    for k in 0i32..1500 {
+        assert step(mut s,0,0,0)
+        if k<900 { continue }
+        let now=Census {}
+        census(s,Land {},mut now)
+        assert now.deepest<0.02 && now.leap<=SWIFTEST+0.001
+    }
+    assert crowd_now(s,0).0>55
+}
+
+// Phase 0: at home, that is, nobody to be seen. 1: to the market. 2: they walk between both. 3: home again.
+priv fn day() -> Doc {
+    let d=town([people_of([(G_COUNT,60),(G_PLACE+1,4),(G_SPEED,25),(G_PAUSE,5)]),people_of([(G_COUNT,30),(G_PLACE,4)])])
+    d.items[0].x=20
+    d.items[0].z=16
+    d.systems.push(Table { kind:ROUTINE,rows:[[0,0,M_LEAVE,1],[0,1,M_GATHER,2],[0,2,M_COMMUTE,0],[0,3,M_LEAVE,1],[1,2,M_WANDER,1]] })
+    let hour=0i32
+    for (at,phase) in [(10i32,1i32),(400,2),(700,3)] { d.rules.push([9,0,at,14,0,phase,0]); hour+=1 }
+    d
+}
+
+/// How many of the first group are in the world, and how many of these in the circle of place k.
+priv fn at_place(s:State,k:u64) -> (i32,i32) {
+    let c=s.parts.crowd
+    let b=area_of(s,c,0,k)
+    let (all,there)=(0i32,0i32)
+    for i in 0u64..group_row(c,0,G_COUNT).to_u64() {
+        if doing(c.people[i])==AWAY { continue }
+        all+=1
+        if distance(metric(c.people[i].x)-b.x,metric(c.people[i].z)-b.z)<b.reach+4.0 { there+=1 }
+    }
+    (all,there)
+}
+
+test "people keep a timetable: out of the house, to the market, about, and home" {
+    let d=day()
+    std.r#test.assert_eq(issues_of(d),"","")
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let s=begin(d)
+    assert at_place(s,0).0==0
+    let first=0i32
+    for k in 1i32..10801 {
+        assert step(mut s,0,0,0)
+        // They come out at home and not in the market.
+        if k==200 { let (all,home)=at_place(s,0); assert all>2 && home==all }
+        if k==4700 { let (all,there)=at_place(s,1); std.r#test.assert_eq("$all here, $there at the market",all==60 && there>=57,true) }
+        if k==8300 { let (all,there)=at_place(s,1); assert all==60 && there<50 && at_place(s,0).1<50 }
+        if k%1111==0 {
+            let t=State {}
+            assert load(mut t,dump(s),bytes)
+            for _ in 0i32..50 { assert step(mut t,0,0,0) }
+            let u=s.clone()
+            for _ in 0i32..50 { assert step(mut u,0,0,0) }
+            assert digest(t)==digest(u)
+        }
+        let now=Census {}
+        if k%8==0 { census(s,Land {},mut now); assert now.deepest<0.02 && now.closest>0.95 }
+        first+=now.here
+    }
+    std.r#test.assert_eq("${at_place(s,0).0} are still out",at_place(s,0).0<=3,true)
+    // The other group has no row for phase 3 and does what the crowd table says.
+    assert crowd_now(s,1).0==30
+}
+
+test "whoever comes back finds people where the timetable has them" {
+    let d=day()
+    d.settings[21]=0
+    d.settings[22]=0
+    for (phase_at,phase) in [(1300i32,1u32),(4900,2),(8500,3)] {
+        let s=begin(d)
+        // Away before anything happens.
+        s.objects[0].x=1500.0
+        for _ in 0i32..phase_at { assert step(mut s,0,0,0) }
+        assert s.phase==phase && at_place(s,0).0==0
+        // Back at once: they are there in the same moment, all apart and outside every wall.
+        let near=s.clone()
+        near.objects[0].x=20.0
+        assert step(mut near,0,0,0)
+        let look=Census {}
+        census(near,Land {},mut look)
+        assert look.deepest<0.02 && look.closest>0.97
+        let (all,market)=at_place(near,1)
+        std.r#test.assert_eq("phase $phase: $all, $market at the market",if phase==3 { all==0 } else { all==60 && (market==60)==(phase==1) },true)
+        // Back on foot: they are in place long before anybody is near, and nobody jumps after that.
+        let far=s.clone()
+        far.objects[0].x=300.0
+        assert step(mut far,0,0,0)
+        assert at_place(far,0).0==0
+        far.objects[0].x=230.0
+        assert step(mut far,0,0,0)
+        std.r#test.assert_eq("phase $phase from afar",at_place(far,0).0==all,true)
+        let was=far.parts.crowd.people
+        for k in 0i32..240 {
+            far.objects[0].x=230.0-k.to_f64()*0.5
+            assert step(mut far,0,0,0)
+            for i in 0u64..90 {
+                let p=far.parts.crowd.people[i]
+                if doing(was[i])!=AWAY && doing(p)!=AWAY { assert distance(metric(p.x)-metric(was[i].x),metric(p.z)-metric(was[i].z))<0.4 }
+            }
+            was=far.parts.crowd.people
+        }
+    }
+}
+
+test "a market on a slope: people climb, stay on the ground and off what is too steep" {
+    let d=town([people_of([(G_COUNT,120),(G_MOOD,M_COMMUTE),(G_PLACE+1,4)])])
+    // The houses lie elsewhere: this is about the ground.
+    for id in 5i32..12 { d.items[(id-1).to_u64()].z+=60 }
+    for (kind,least) in [(3i32,1.0f64),(1,20.0)] {
+        let s=begin(d)
+        let land=shaped(kind)
+        let (low,high)=(1000.0f64,-1000.0f64)
+        for k in 0i32..2400 {
+            assert step_in(mut s,0,0,0,mut land)==1
+            if k%60!=0 { continue }
+            let rows=extras_on(s,land)
+            for i in 0u64..120 {
+                let (x,y,z)=(rows[i*EXTRA].to_f64(),rows[i*EXTRA+1].to_f64(),rows[i*EXTRA+2].to_f64())
+                if rows[i*EXTRA+10]==0.0f32 || doing(s.parts.crowd.people[i])==AWAY { continue }
+                assert (y-ground_at(land,x,z)).abs()<0.001 && !too_steep(land,x,z)
+                low=smaller(low,y)
+                high=larger(high,y)
+            }
+        }
+        std.r#test.assert_eq("land $kind from $low to $high m",high-low>least,true)
+        let look=Census {}
+        census(s,land,mut look)
+        assert look.here>100 && look.idle<25 && look.closest>0.97
+    }
+}
+
+test "wrong timetables are named, and a damaged one is refused" {
+    let wrong:Vec<(Vec<i32>,str)> = [([5,0,0,0],"crowd 5"),([0,1,M_WANDER,3],"it has 2"),([0,1,M_COMMUTE,1],"Set place to 0"),([0,0,M_GATHER,0],"both for crowd 0")]
+    for (row,word) in wrong {
+        let d=day()
+        d.systems[1].rows=[[0,0,M_LEAVE,1],row.clone()]
+        std.r#test.assert_eq(issues_of(d),issues_of(d).contains(word),true)
+    }
+    let d=day()
+    d.systems[1].rows.push([1,77,M_GATHER,0])
+    let said=std.text.join([i.message.clone() for i in warnings(d,SHAPES)]," ")
+    said.push(std.text.join([i.message.clone() for i in check_placed(d,SHAPES)]," "))
+    assert said.contains("phase 77") && !said.contains("phase 2")
+    let e=day()
+    let bytes=encode(e,SHAPES) ?? { assert false; return }
+    let s=begin(e)
+    for _ in 0i32..200 { assert step(mut s,0,0,0) }
+    let t=State {}
+    assert load(mut t,dump(s),bytes) && digest(s)==digest(t)
+    for k in 0i32..4 {
+        let bad=s.clone()
+        match k {
+            0 => { bad.parts.routine.rows[2]=1 }
+            1 => { bad.parts.routine.count=4 }
+            2 => { bad.parts.routine.spare=1 }
+            _ => { bad.parts.crowd.mood[0]=32 }
+        }
+        assert !load(mut t,dump(bad),bytes)
+    }
+}

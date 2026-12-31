@@ -1,0 +1,106 @@
+namespace figures
+
+// Poses of a skinned model are rows of three by four numbers for each joint,
+// as the importers bake them: model space, Y up, feet at 0, height 1, facing +Z.
+// Everything here is + - * / and a square root, so both hosts agree.
+priv const TURN:f64 = 6.283185307179586
+
+priv fn whole_pose() -> [f64;12] { [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0] }
+
+@inline priv fn lower(a:f64,b:f64) -> f64 { if a<b { a } else { b } }
+@inline priv fn higher(a:f64,b:f64) -> f64 { if a>b { a } else { b } }
+@inline priv fn bound(x:f64,low:f64,high:f64) -> f64 { if x<low { low } else if x>high { high } else { x } }
+@inline priv fn blend(a:f64,b:f64,k:f64) -> f64 { a+(b-a)*k }
+@inline priv fn soft(x:f64) -> f64 { let t=bound(x,0.0,1.0); t*t*(3.0-2.0*t) }
+@inline priv fn part_of(x:f64) -> f64 { let r=x-x.to_i64().to_f64(); if r<0.0 { r+1.0 } else { r } }
+/// The short way round, in radians.
+priv fn around(a:f64) -> f64 { let t=part_of(a/TURN+0.5)-0.5; t*TURN }
+priv fn turned(angle:f64) -> (f64,f64) { play.sin_cos(angle/TURN) }
+
+priv fn less(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[0]-b[0],a[1]-b[1],a[2]-b[2]] }
+priv fn plus(a:[f64;3],b:[f64;3],k:f64) -> [f64;3] { [a[0]+b[0]*k,a[1]+b[1]*k,a[2]+b[2]*k] }
+priv fn between3(a:[f64;3],b:[f64;3],k:f64) -> [f64;3] { [blend(a[0],b[0],k),blend(a[1],b[1],k),blend(a[2],b[2],k)] }
+priv fn dot3(a:[f64;3],b:[f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn cross3(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]] }
+priv fn length3(a:[f64;3]) -> f64 { dot3(a,a).sqrt() }
+
+@inline priv fn carry3(m:[f64;12],p:[f64;3]) -> [f64;3] {
+    [m[0]*p[0]+m[1]*p[1]+m[2]*p[2]+m[3],m[4]*p[0]+m[5]*p[1]+m[6]*p[2]+m[7],m[8]*p[0]+m[9]*p[1]+m[10]*p[2]+m[11]]
+}
+
+/// First b, then a.
+priv fn chain(a:[f64;12],b:[f64;12]) -> [f64;12] {
+    let o=[0.0f64;12]
+    for r in 0u64..3 {
+        let k=r*4
+        for c in 0u64..4 { o[k+c]=a[k]*b[c]+a[k+1]*b[4+c]+a[k+2]*b[8+c] }
+        o[k+3]+=a[k+3]
+    }
+    o
+}
+
+/// The inverse of any affine pose, or the unit pose when it has none.
+priv fn undo(m:[f64;12]) -> [f64;12] {
+    let a=m[5]*m[10]-m[6]*m[9]
+    let b=m[6]*m[8]-m[4]*m[10]
+    let c=m[4]*m[9]-m[5]*m[8]
+    let d=m[0]*a+m[1]*b+m[2]*c
+    if d.abs()<1e-30 { return whole_pose() }
+    let k=1.0/d
+    let o=[a*k,(m[2]*m[9]-m[1]*m[10])*k,(m[1]*m[6]-m[2]*m[5])*k,0.0,
+           b*k,(m[0]*m[10]-m[2]*m[8])*k,(m[2]*m[4]-m[0]*m[6])*k,0.0,
+           c*k,(m[1]*m[8]-m[0]*m[9])*k,(m[0]*m[5]-m[1]*m[4])*k,0.0]
+    for r in 0u64..3 { let i=r*4; o[i+3]= -(o[i]*m[3]+o[i+1]*m[7]+o[i+2]*m[11]) }
+    o
+}
+
+/// The turn about point p that a unit quaternion describes, then a step by d.
+priv fn turn_at(q:[f64;4],p:[f64;3],d:[f64;3]) -> [f64;12] {
+    let (x,y,z,w)=(q[0],q[1],q[2],q[3])
+    let o=[1.0-2.0*(y*y+z*z),2.0*(x*y-z*w),2.0*(x*z+y*w),0.0,
+           2.0*(x*y+z*w),1.0-2.0*(x*x+z*z),2.0*(y*z-x*w),0.0,
+           2.0*(x*z-y*w),2.0*(y*z+x*w),1.0-2.0*(x*x+y*y),0.0]
+    for r in 0u64..3 { let i=r*4; o[i+3]=p[r]+d[r]-(o[i]*p[0]+o[i+1]*p[1]+o[i+2]*p[2]) }
+    o
+}
+
+priv fn after(a:[f64;4],b:[f64;4]) -> [f64;4] {
+    [a[3]*b[0]+a[0]*b[3]+a[1]*b[2]-a[2]*b[1],a[3]*b[1]-a[0]*b[2]+a[1]*b[3]+a[2]*b[0],
+     a[3]*b[2]+a[0]*b[1]-a[1]*b[0]+a[2]*b[3],a[3]*b[3]-a[0]*b[0]-a[1]*b[1]-a[2]*b[2]]
+}
+
+/// Yaw to the left of the screen as Object.yaw, pitch down, roll to +X, in radians.
+/// The order is yaw after pitch after roll.
+priv fn posture(yaw:f64,pitch:f64,roll:f64) -> [f64;4] {
+    let (sy,cy)=turned(yaw*0.5)
+    let (sp,cp)=turned(pitch*0.5)
+    let (sr,cr)=turned(roll*0.5)
+    after(after([0.0,sy,0.0,cy],[sp,0.0,0.0,cp]),[0.0,0.0,-sr,cr])
+}
+
+/// The smallest turn from direction a to direction b.
+priv fn swing(a:[f64;3],b:[f64;3]) -> [f64;4] {
+    let n=(dot3(a,a)*dot3(b,b)).sqrt()
+    if n<1e-18 { return [0.0,0.0,0.0,1.0] }
+    let w=n+dot3(a,b)
+    let c=cross3(a,b)
+    if w<1e-9*n { return [0.0,0.0,1.0,0.0] }
+    let k=1.0/(dot3(c,c)+w*w).sqrt()
+    [c[0]*k,c[1]*k,c[2]*k,w*k]
+}
+
+priv fn load_pose(rows:[f32],at:u64) -> [f64;12] {
+    let o=[0.0f64;12]
+    for i in 0u64..12 { o[i]=rows[at+i].to_f64() }
+    o
+}
+
+priv fn store_pose(mut rows:[f32],at:u64,m:[f64;12]) { for i in 0u64..12 { rows[at+i]=m[i].to_f32() } }
+
+/// A spring that comes to rest without swinging past, one tick on.
+@derive(Copy)
+priv struct Ease { at:f64 = 0.0, going:f64 = 0.0 }
+priv fn settle(x:Ease,goal:f64,rate:f64,damping:f64) -> Ease {
+    let go=x.going+((goal-x.at)*rate*rate-2.0*damping*rate*x.going)/120.0
+    Ease { at:x.at+go/120.0,going:go }
+}

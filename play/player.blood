@@ -56,7 +56,8 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
 
     // Speed changes evenly, so a stop is as predictable as a start. For a tenth
     // of a second after a hit the knockback decides instead.
-    let top=tenths(s.settings[1])*(if s.haste>0 { 1.4 } else { 1.0 })
+    let wet=wade(s,me)
+    let top=tenths(s.settings[1])*(if s.haste>0 { 1.4 } else { 1.0 })*wet.pace
     if dashing {
         let fast=tenths(s.settings[3])
         s.vel_x=if control==2 { mx*top } else { s.face_x*fast }
@@ -82,7 +83,7 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
     // Jump, also just after leaving a ledge or just before landing.
     let gravity=tenths(s.settings[7])
     if (pressed&JUMP)!=0 && s.settings[6]>0 { s.jump_until=s.tick+BUFFER_TICKS }
-    if s.jump_until>s.tick && (s.grounded==1 || s.tick<s.ledge_until) {
+    if s.jump_until>s.tick && ((s.grounded==1 && (s.support!=0 || slip(near.land,s.objects[me].x,s.objects[me].z)==(0.0,0.0))) || s.tick<s.ledge_until || (wet.deep>0.3 && s.vel_y<1.0)) {
         s.vel_y=(2.0*gravity*tenths(s.settings[6])).sqrt()
         s.grounded=0
         s.support=0
@@ -98,24 +99,52 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
     let z=was_z
     if s.grounded==1 && s.support>0 && s.support!=LAND {
         let k=(s.support-1).to_u64()
-        x+=s.step_x[k]
-        if control!=1 { z+=s.step_z[k] }
+        let turn=turn_under(s,near,k)
+        let (cx,cz)=carried(s,k,turn,x,y,z)
+        x+=cx
+        if control!=1 {
+            z+=cz
+            // On a floor that spins the player turns with it.
+            if turn!=0.0 && control==0 {
+                let (sin,cos)=sin_cos(turn/TURN)
+                let (fx,fz)=(s.face_x,s.face_z)
+                s.face_x=cos*fx+sin*fz
+                s.face_z=cos*fz-sin*fx
+                s.objects[me].yaw=turned_by(s.objects[me].yaw,turn)
+            }
+        }
     }
-    let (px,pz)=pushed_by_solids(s,near,x,y,z,r,tall)
+    // A swimmer meets things from near the surface on, so a low edge is no wall.
+    let hold=y+wet.lift
+    let body=tall-wet.lift
+    let (px,pz)=pushed_by_solids(s,near,x,hold,z,r,body)
     x=px
     if control!=1 { z=pz }
-    let dx=s.vel_x*DT
-    let dz=s.vel_z*DT
+    let dx=s.vel_x*DT+wet.dx
+    let dz=s.vel_z*DT+wet.dz
+    if s.grounded==1 && s.support==0 && control==0 {
+        let (sx,sz)=slip(near.land,x,z)
+        dx+=sx
+        dz+=sz
+    }
     let parts=(distance(dx,dz)/(r*0.5)).to_i32()+1
     for _ in 0i32..parts {
+        let (from_x,from_z)=(x,z)
         x+=dx/parts.to_f64()
         z+=dz/parts.to_f64()
         push_crates(mut s,near,x,y,z,r,tall)
         if control==1 {
-            x=stop_on_line(s,near,x,z,r,y,tall,me)
+            x=stop_on_line(s,near,x,z,r,hold,body,me,mut log)
+            if near.land.hills && !climbs_to(near.land,from_x,from_z,x,z,larger(y,ground_at(near.land,from_x,from_z))) { x=from_x }
             continue
         }
-        let (ax,az)=slide(s,near,x,z,r,y,tall,me)
+        let (ax,az)=slide_recorded(s,near,x,z,r,hold,body,me,mut log)
+        if near.land.hills {
+            // No steeper than feet can climb, and in the air not into the hill.
+            let (bx,bz)=climb_land(near.land,from_x,from_z,ax,az,larger(if s.grounded==1 && s.support==0 { -1000.0 } else { y },ground_at(near.land,from_x,from_z)))
+            ax=bx
+            az=bz
+        }
         x=ax
         z=az
     }
@@ -124,7 +153,12 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
     let foot=r*0.6
     if s.grounded==1 {
         let (top_y,on)=floor_under(s,near,x,z,foot,y,me)
-        if top_y>=y-STEP_UP {
+        if wet.deep>SWIM+0.03 && top_y<=y {
+            // Deep enough to swim.
+            s.grounded=0
+            s.support=0
+            s.vel_y=0.0
+        } else if top_y>=y-STEP_UP {
             y=top_y
             s.support=on
         } else {
@@ -135,10 +169,18 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
         }
     } else {
         let next=y+s.vel_y*DT-0.5*gravity*DT*DT
+        let rise=s.vel_y
         s.vel_y=larger(-40.0,s.vel_y-gravity*DT)
+        if wet.deep>0.0 { next=paddle(mut s,wet,y,rise,gravity) }
         if s.vel_y>0.0 { next=under_ceiling(mut s,near,x,z,r*0.8,y,next,tall) }
-        let (top_y,on)=floor_under(s,near,x,z,foot,y,me)
-        if s.vel_y<=0.0 && next<=top_y {
+        let (top_y,on)=floor_under(s,near,x,z,foot,hold,me)
+        let climbs=wet.lift>0.0 && top_y>y+STEP_UP
+        if climbs && s.vel_y<3.0 {
+            // Out of the water onto an edge.
+            next=smaller(top_y,y+3.0*DT)
+            s.vel_y=0.0
+        }
+        if s.vel_y<=0.0 && next<=top_y && (!climbs || next==top_y) {
             next=top_y
             if s.vel_y< -2.0 {
                 landing=(-s.vel_y*10.0).to_i32()
@@ -150,32 +192,41 @@ priv fn move_player(mut s:State,near:Solids,stick_x:i32,stick_z:i32,keys:u32,mut
         }
         y=next
     }
+    // A swimmer who comes up against a bank slides up along it.
+    if uses(s,BEDS) || near.land.hills { y=larger(y,floor_at(s,near.land,x,z)) }
     s.objects[me].x=x
     s.objects[me].y=y
     s.objects[me].z=z
     s.step_x[me]=x-was_x
     s.step_y[me]=y-was_y
     s.step_z[me]=z-was_z
+    if uses(s,WATER) { s.parts.water.swims=if s.grounded==0 && wet.deep>0.3 { 1 } else { 0 } }
     let turn_x=if control==2 { mx*0.5 } else { s.face_x }
     s.objects[me].yaw=turn_toward(s.objects[me].yaw,atan2(turn_x,s.face_z),0.16)
-    if y< -8.0 { fell(mut s,near.land,HIT_FALL,mut log) }
+    if y< -8.0 && !near.land.hills { fell(mut s,near.land,HIT_FALL,mut log) }
     else if s.no_ground==2 && s.grounded==1 && s.support==0 { fell(mut s,near.land,HIT_GROUND,mut log) }
     landing
 }
 
 /// The slide control never leaves its line. A solid in the way stops the
 /// player where the line meets it, on the side they came from.
-priv fn stop_on_line(s:State,near:Solids,at_x:f64,z:f64,r:f64,y:f64,tall:f64,skip:u64) -> f64 {
+priv fn stop_on_line(s:State,near:Solids,at_x:f64,z:f64,r:f64,y:f64,tall:f64,skip:u64,mut log:HitLog) -> f64 {
     let (x,_)=confine(s,at_x,z,r)
     for _ in 0i32..4 {
         let from=x
         for n in 0u64..near.count {
             let k=near.list[n].to_u64()
             if k==skip || one_way(s,k) || !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+            let prior=x
             x=stop_beside(block_of(s,k),x,z,r)
+            if log.inspect_contacts { note_obstruction(mut log,s,k,0,x-prior,0.0) }
         }
         for b in blocks_in(near.land,x-r,z-r,x+r,z+r) {
-            if overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),b.y,b.tall) { x=stop_beside(b,x,z,r) }
+            if overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),b.y,b.tall) {
+                let prior=x
+                x=stop_beside(b,x,z,r)
+                if log.inspect_contacts { note_obstruction(mut log,s,MAX_OBJECTS,b.id,x-prior,0.0) }
+            }
         }
         let (bx,_)=confine(s,x,z,r)
         x=bx
@@ -202,7 +253,7 @@ priv fn pushed_by_solids(s:State,near:Solids,at_x:f64,y:f64,at_z:f64,r:f64,tall:
         let k=near.list[n].to_u64()
         let mx=s.step_x[k]
         let mz=s.step_z[k]
-        if (mx==0.0 && mz==0.0) || s.support==k.to_u32()+1 || one_way(s,k) { continue }
+        if (mx==0.0 && mz==0.0) || s.support==k.to_u32()+1 || one_way(s,k) || is_loose(s,k) { continue }
         if !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
         // Seen from the solid, the player moves the other way.
         let t=sweep(s,k,x+mx,z+mz,-mx,-mz,r)
@@ -262,10 +313,10 @@ priv fn wedged(land:Land,crate:Block) -> bool {
 }
 
 priv fn push_crates(mut s:State,near:Solids,x:f64,y:f64,z:f64,r:f64,tall:f64) {
-    if s.grounded==0 { return }
+    if s.grounded==0 && (!uses(s,WATER) || s.parts.water.swims==0) { return }
     for n in 0u64..near.count {
         let k=near.list[n].to_u64()
-        if s.role[k]!=CRATE || !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
+        if s.role[k]!=CRATE || is_loose(s,k) || !overlaps(y+STEP_UP,larger(0.05,tall-STEP_UP),s.objects[k].y,s.tall[k]) { continue }
         let crate=block_of(s,k)
         let (nx,nz,depth)=way_out(crate,x,z,r)
         if depth<=0.0 { continue }
@@ -278,15 +329,13 @@ priv fn push_crates(mut s:State,near:Solids,x:f64,y:f64,z:f64,r:f64,tall:f64) {
         let far=smaller(depth,0.2)*0.6
         s.objects[k].x=from_x+wx*far
         s.objects[k].z=from_z+wz*far
-        let (bx,bz)=confine(s,s.objects[k].x,s.objects[k].z,smaller(s.half_x[k],s.half_z[k]))
-        let free=for m in 0u64..near.count {
-            let q=near.list[m].to_u64()
-            if q!=k && overlaps(s.objects[k].y+0.05,s.tall[k]-0.05,s.objects[q].y,s.tall[q]) && shapes_touch(block_of(s,k),block_of(s,q)) { break false }
-        } else { bx==s.objects[k].x && bz==s.objects[k].z }
-        if !free || wedged(near.land,block_of(s,k)) {
+        if !crate_fits(s,near,k) {
             s.objects[k].x=from_x
             s.objects[k].z=from_z
-        } else if s.tick>=s.push_tick {
+            continue
+        }
+        rouse_near(mut s,k)
+        if s.tick>=s.push_tick {
             s.push_tick=s.tick+36
             emit_at(mut s,E_PUSH,k)
         }

@@ -2,6 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -267,7 +268,7 @@ class RegionTests(unittest.TestCase):
                               b"9 300 125 -50 6399 20000 3599 -1800 1800 7 A~b Town/Old\n")
         self.assertEqual(rg.Region.parse(raw).encode(), raw)
         for old, new, message in (
-                (b"SQUARE 1", b"SQUARE 2", "version"), (b"2 0 0", b"2 1 0", "scenery on flat ground"), (b"2 0 0", b"2 0 33", "scenery on flat ground"),
+                (b"SQUARE 1", b"SQUARE 2", "version"), (b"2 0 0", b"2 1 0", "counted"), (b"2 0 0", b"2 0 33", "65 rows of 65 heights"),
                 (b"2 0 0", b"3 0 0", "counted"), (b"\n9 300", b"\n1 300", "in order"), (b"\n9 300", b"\n9 512", "slot must be"),
                 (b" 7 -", b" 8 -", "flags"), (b"6399", b"6400", "z must be from -64 to 63.99"), (b" 125", b" +125", "malformed"), (b"\n", b"\r\n", "line feeds"),
                 (b"Town/Old\n", b"Town/Old", "line feeds"), (b"A~b Town/Old", b"A~b", "")):
@@ -329,6 +330,28 @@ class RegionTests(unittest.TestCase):
         fixed = self.run_tool("index", self.root)
         self.assertEqual(fixed.returncode, 0, fixed.stderr)
         self.assertEqual(world.index()[0][0], standing)
+        self.assertEqual(world.problems(), [])
+
+    def test_every_picture_counts_and_an_older_index_stays_valid(self):
+        path = next(self.world().project.models())
+        raw = path.read_bytes()
+        size, = struct.unpack_from("<I", raw, 12)
+        doc, rest = json.loads(raw[20:20 + size]), raw[20 + size:]
+        surface = doc["materials"][0]["pbrMetallicRoughness"]
+        doc["materials"][0].update(normalTexture=surface["baseColorTexture"], emissiveTexture=surface["baseColorTexture"])
+        text = json.dumps(doc).encode()
+        text += b" " * (-len(text) % 4)
+        raw = b"glTF" + struct.pack("<3I", 2, 20 + len(text) + len(rest), len(text)) + b"JSON" + text + rest
+        path.write_bytes(raw)
+        now, then = rg.model(raw), rg.model(raw, pictures=rg.PICTURES[:2])
+        # The same image as relief, as colour and as glow lies on the GPU three times.
+        self.assertGreater(now["maps"], then["maps"] * 3 // 2)
+        world = self.world()
+        models, rows = world.rebuild()
+        self.assertEqual(models[0]["maps"], now["maps"])
+        self.assertEqual(world.problems(), [])
+        older = [{**m, "maps": rg.model(p.read_bytes(), pictures=rg.PICTURES[:2])["maps"]} for m, p in zip(models, world.project.models())]
+        (self.folder / rg.INDEX).write_bytes(rg.encode_index(older, rows, world.next_id))
         self.assertEqual(world.problems(), [])
 
     def test_bounds_hold_a_leaning_thing(self):

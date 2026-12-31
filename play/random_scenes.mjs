@@ -59,20 +59,22 @@ export function randomScene(names,seed) {
   for (let n=d.chance(.5)?0:d.below(65);n>0;n--) {
     const event = 1+d.below(names.events.length-1), action = 1+d.below(names.actions.length-1);
     if (['win','lose'].includes(names.actions[action]) && d.chance(.9)) continue;
-    const trade = /^(has|spend)_[a-d]$/.test(names.events[event]);
-    const kinds = trade ? ['zone'] : subjects[names.events[event]];
+    const trade = /^(has|spend)_[a-d]$/.test(names.events[event]), offer = /^(buy|choose)/.test(names.events[event]);
+    const kinds = trade || offer ? ['zone'] : subjects[names.events[event]];
     const who = kinds && d.chance(.6) ? ids(p=>is(p,...kinds)) : [];
     const what = objects[names.actions[action]] ? ids(objects[names.actions[action]]) : null;
     if (what && !what.length) continue;
     const row = [event,who.length?d.pick(who):0,d.chance(.4)?0:d.chance(.7)?d.below(50):value(0,1000000,1),action,what?d.pick(what):0,value(-9999,9999,1),d.below(32)];
     // A price is positive. Other events also use zero for a repeatable rule.
     if (trade) row[2] = value(1,9999,1);
+    // Something for sale has a price and words. A choice is free.
+    if (offer) { row[2] = names.events[event].startsWith('choose') ? 0 : 1+d.below(30); row[6] = 6+d.below(26); }
     if (names.events[event]==='landing') row[2] = d.below(401);
     if (names.events[event]==='footstep') row[2] = d.below(3);
     // This fixture is a plain grid with no world index. Removing streamed
     // scenery is legal only with an index. See test_route_history.py and
     // play/scenery_tests.blood for valid and invalid streamed targets.
-    if (names.actions[action]==='remove_scenery') continue;
+    if (['remove_scenery','restore_scenery'].includes(names.actions[action])) continue;
     // set_jump and its like take what the setting takes.
     const set = names.settings.find(s=>s.name && 'set_'+s.name===names.actions[action]);
     if (set) row[5] = value(set.low,set.high,set.default);
@@ -80,9 +82,14 @@ export function randomScene(names,seed) {
     if (names.events[event]==='phase') { row[1] = d.below(4); row[2] = d.below(20); }
     if (names.events.includes('phase') && names.actions[action]==='phase' && d.chance(.9)) row[5] = d.below(4);
     if (names.actions[action]==='particle_burst') {
-      row[5] = d.below(names.burst_presets.length);
+      row[5] = d.below(names.burst_presets.filter(n=>!n.startsWith('effect_')).length);
       if (d.chance(.5)) row[4] = 1+d.below(count);
     }
+    // The light is one for the whole scene, a change takes no negative time and a flash none at all.
+    if (names.actions[action].startsWith('light_')) { row[4] = 0; row[5] = Math.abs(row[5]); }
+    if (names.actions[action]==='flash') row[4] = row[5] = 0;
+    // A blow is about the player and whatever it meets. No row describes an effect here, so only presets fit.
+    if (['blocked','struck','missed'].includes(names.events[event])) row[1] = 0;
     // Sounds have numbers from 1 to 64, at a placement or everywhere. A scene keeps at most eight loops.
     const least = {play:1,loop:1,stop:0,music:-1}[names.actions[action]];
     if (least!==undefined) {

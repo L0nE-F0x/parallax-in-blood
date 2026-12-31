@@ -1,0 +1,240 @@
+namespace figures
+
+// A model that turned out to have legs: its samples, and what they mean.
+priv const TAKES:u64 = 9
+priv const IDLE:u64 = 0
+priv const MOVE:u64 = 1
+priv const DASH:u64 = 2
+priv const HURT:u64 = 3
+priv const CHEER:u64 = 4
+priv const ATTACK:u64 = 5
+priv const JUMP:u64 = 6
+priv const DIE:u64 = 7
+priv const RUN:u64 = 8
+
+// How a take plays, as in assets/character.blood.
+priv const LOOP:i32 = 0
+priv const HOLD:i32 = 1
+priv const ONCE:i32 = 2
+priv const STRIDE:i32 = 3
+
+@derive(Copy)
+pub struct Take {
+    pub first:u64 = 0
+    pub steps:u64 = 1
+    pub ticks:u64 = 1
+    pub mode:i32 = 0
+    pub stride:f64 = 0.0    // model heights a loop
+    pub made:bool = false   // the importer bent the standing pose, no clip
+    priv beat:f64 = 0.0     // part of the loop where the first foot lands
+    priv steps_in:f64 = 1.0 // steps of each foot in a loop
+    priv under:f64 = 0.0    // height of the soles that carry, which should be 0
+}
+
+pub struct Model {
+    priv joints:u64 = 0
+    priv frames:Vec<f32> = []
+    priv takes:[Take;9] = [Take {};9]
+    priv parents:Vec<i32> = []
+    priv bind:Vec<[f64;3]> = [] // joint origins in the space of the mesh
+    priv body:Body = Body {}
+    priv touch:Vec<u8> = []     // for each sample a bit for each foot that carries weight
+    priv stances:Vec<Vec<Stance>> = [] // of each leg in each take, four a take
+    priv long:f64 = 0.0         // mean length of a leg
+    priv calm:f64 = 1.0         // how much life its idle clip leaves to add
+    priv winks:bool = false     // that clip shuts the eyes now and then
+}
+
+pub fn Model.legs(m:Model) -> u64 { m.body.legs.len() }
+
+/// One foot in one pose, in model space.
+@derive(Copy)
+priv struct Limb {
+    hip:[f64;3] = [0.0;3]
+    knee:[f64;3] = [0.0;3]
+    ankle:[f64;3] = [0.0;3]
+    heel:[f64;3] = [0.0;3]
+    tip:[f64;3] = [0.0;3]
+    edge:[[f64;3];5] = [[0.0f64;3];5]
+    drag:[[f64;4];2] = [[0.0f64;4];2]   // heel and tip as the shin alone would take them, and its share
+}
+
+/// Where the weight is along the sole, 0 at the heel, 1 at the tip. A foot that
+/// rolls off stands on its tip and one that lands on its heel.
+priv fn weight_of(l:Limb,leg:Leg) -> f64 { soft(0.5+(l.heel[1]-l.tip[1]-leg.flat)/(0.24*leg.sole)) }
+priv fn sole_at(l:Limb,w:f64) -> [f64;3] { between3(l.heel,l.tip,w) }
+priv fn low_of(l:Limb) -> f64 {
+    let y=lower(l.heel[1],l.tip[1])
+    for p in l.edge { y=lower(y,p[1]) }
+    y
+}
+
+priv fn spot_in(p:Spot,ankle:u64,foot:[f64;12],shin:[f64;12],rows:[f32],at:u64) -> [f64;3] {
+    let q=carry3(if p.joint==ankle { foot } else { load_pose(rows,at+p.joint*12) },p.at)
+    if p.own>0.99 { q } else { between3(carry3(shin,p.at),q,p.own) }
+}
+
+priv fn limb_in(m:Model,leg:Leg,rows:[f32],at:u64) -> Limb {
+    let foot=load_pose(rows,at+leg.ankle*12)
+    let shin=load_pose(rows,at+leg.shin*12)
+    let edge=[[0.0f64;3];5]
+    for i in 0u64..5 { edge[i]=spot_in(leg.edge[i],leg.ankle,foot,shin,rows,at) }
+    let l=Limb { hip:carry3(load_pose(rows,at+leg.thigh*12),m.bind[leg.thigh]),knee:carry3(shin,m.bind[leg.shin]),
+        ankle:carry3(foot,m.bind[leg.ankle]),heel:spot_in(leg.heel,leg.ankle,foot,shin,rows,at),tip:spot_in(leg.tip,leg.ankle,foot,shin,rows,at),edge }
+    for i in 0u64..2 {
+        let p=if i==0 { leg.heel } else { leg.tip }
+        if p.own>0.99 { continue }
+        let q=carry3(shin,p.at)
+        l.drag[i]=[q[0],q[1],q[2],1.0-p.own]
+    }
+    l
+}
+
+// ---- Reading a model -----------------------------------------------------
+
+// Slopes on which a point of the sole is the lowest: heel, tip, and the outline.
+priv const OUTLINE:[[f64;2];7] = [[0.0,-0.22],[0.0,0.45], [0.0,-1.2],[0.0,1.5],[-0.4,0.0],[0.4,0.0],[0.0,0.0]]
+
+/// The points that a foot stands and rolls on, from the vertices that hang on it.
+priv fn read_soles(mut m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) {
+    let foot:Vec<u8> = Vec.filled(m.joints,0u8)
+    for i in 0u64..m.body.legs.len() {
+        foot[m.body.legs[i].ankle]=(i+1).to_u8()
+        for j in m.body.order { if m.parents[j]>=0 && foot[m.parents[j].to_u64()]==(i+1).to_u8() { foot[j]=(i+1).to_u8() } }
+    }
+    let far=[[-1e9f64;7];4]
+    let spots=[[Spot {};7];4]
+    for v in 0u64..bones.len()/4 {
+        let top=0u64
+        for k in 1u64..4 { if weights[v*4+k]>weights[v*4+top] { top=k } }
+        let j=bones[v*4+top].to_u64()
+        if j>=m.joints || foot[j]==0 { continue }
+        let i=(foot[j]-1).to_u64()
+        let (mine,all)=(0u64,0u64)
+        for k in 0u64..4 {
+            let b=bones[v*4+k].to_u64()
+            all+=weights[v*4+k].to_u64()
+            if b<m.joints && foot[b]==(i+1).to_u8() { mine+=weights[v*4+k].to_u64() }
+        }
+        if mine*2<all { continue }
+        let p=[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()]
+        let q=carry3(load_pose(m.frames.view_of(),j*12),p)
+        for k in 0u64..7 {
+            let d=q[0]*OUTLINE[k][0]+q[2]*OUTLINE[k][1]-q[1]
+            if d>far[i][k] { far[i][k]=d; spots[i][k]=Spot { joint:j,at:p,own:mine.to_f64()/all.to_f64() } }
+        }
+    }
+    for i in 0u64..m.body.legs.len() {
+        let a=m.body.legs[i].ankle
+        let back=undo(load_pose(m.frames.view_of(),a*12))
+        if far[i][0]> -1e8 {
+            m.body.legs[i].heel=spots[i][0]
+            m.body.legs[i].tip=spots[i][1]
+            for k in 0u64..5 { m.body.legs[i].edge[k]=spots[i][k+2] }
+        }
+        let l=limb_in(m,m.body.legs[i],m.frames.view_of(),0)
+        if far[i][0]< -1e8 || l.tip[2]-l.heel[2]<0.01 {
+            // A foot without a mesh of its own, or a point: a short sole under the ankle.
+            let y=if far[i][0]< -1e8 { 0.0 } else { l.edge[4][1] }
+            m.body.legs[i].heel=Spot { joint:a,at:carry3(back,[at[a][0],y,at[a][2]-0.015]) }
+            m.body.legs[i].tip=Spot { joint:a,at:carry3(back,[at[a][0],y,at[a][2]+0.035]) }
+            if far[i][0]< -1e8 { for k in 0u64..5 { m.body.legs[i].edge[k]=m.body.legs[i].heel } }
+            l=limb_in(m,m.body.legs[i],m.frames.view_of(),0)
+        }
+        let way=[0.0f64,0.0]
+        for t in [IDLE,MOVE] { for f in 0u64..m.takes[t].steps {
+            let q=limb_in(m,m.body.legs[i],m.frames.view_of(),(m.takes[t].first+f)*m.joints*12)
+            let off=knee_off(q.hip,q.knee,q.ankle)
+            way=[way[0]+off[0],way[1]+off[1]]
+        } }
+        let near=9.0f64
+        let dip=0.0f64
+        for t in [MOVE,RUN] { for f in 0u64..m.takes[t].steps {
+            let q=limb_in(m,m.body.legs[i],m.frames.view_of(),(m.takes[t].first+f)*m.joints*12)
+            let long=length3(less(q.knee,q.hip))+length3(less(q.ankle,q.knee))
+            near=lower(near,length3(less(q.ankle,q.hip))/long)
+            dip=higher(dip,-low_of(q)/long)
+        } }
+        m.body.legs[i].fold=bound(near,0.42,0.7)
+        m.body.legs[i].dip=dip
+        let far_=(way[0]*way[0]+way[1]*way[1]).sqrt()
+        if far_>1e-6 { m.body.legs[i].knee=[way[0]/far_,way[1]/far_] }
+        m.body.legs[i].home=sole_at(l,0.5)
+        m.body.legs[i].sole=higher(0.01,length3(less(l.tip,l.heel)))
+        m.body.legs[i].flat=l.heel[1]-l.tip[1]
+        m.body.legs[i].wide=lower(0.5*(l.edge[3][0]-l.edge[2][0]).abs(),0.5*m.body.legs[i].sole)
+    }
+}
+
+/// Which feet carry weight in each sample. A walk carries on what goes back,
+/// see gait.blood, everything else on what is low and hardly moves.
+priv fn read_steps(mut m:Model) {
+    m.touch=Vec.filled(m.frames.len()/(m.joints*12),0u8)
+    read_gaits(mut m)
+    for t in 0u64..TAKES {
+        let k=m.takes[t]
+        if t==DIE || k.mode==STRIDE { continue }
+        let (sum,count)=(0.0f64,0u64)
+        for i in 0u64..m.body.legs.len() {
+            let leg=m.body.legs[i]
+            let path:Vec<[f64;3]> = Vec.with_capacity(k.steps+1)
+            for f in 0u64..=k.steps {
+                let l=limb_in(m,leg,m.frames.view_of(),(k.first+f)*m.joints*12)
+                let p=sole_at(l,weight_of(l,leg))
+                p[1]=low_of(l)
+                path.push(p)
+            }
+            let on:Vec<bool> = Vec.filled(k.steps+1,false)
+            let pace=0.3/120.0*(k.ticks.to_f64()/k.steps.to_f64())
+            for f in 0u64..=k.steps {
+                let g=if f==0 { 1u64 } else { f }
+                let (dx,dz)=(path[g][0]-path[g-1][0],path[g][2]-path[g-1][2])
+                on[f]=path[f][1]<leg.home[1]+0.02 && dx*dx+dz*dz<pace*pace
+            }
+            for f in 0u64..k.steps { if on[f] && t!=JUMP { sum+=path[f][1]; count+=1 } }
+            // One sample alone is noise.
+            let n=k.steps
+            for f in 0u64..=n {
+                let (before,after_)=(if f>0 { on[f-1] } else { on[f] },if f<n { on[f+1] } else { on[f] })
+                if if before==after_ { before } else { on[f] } { m.touch[k.first+f]=m.touch[k.first+f]|(1u8<<i.to_u8()) }
+            }
+        }
+        if count>0 { m.takes[t].under=bound(sum/count.to_f64(),-0.08,0.08) }
+    }
+}
+
+/// None when the skeleton has no legs that we know how to use.
+/// `made` has a bit for each take without a clip of its own.
+pub fn read_model(bones:Bones,bind:[f32],skin:[u8],weights:[u16],frames:[f32],takes:[i32],strides:[f32],made:u32) -> Option<Model> {
+    let n=bones.parents.len()
+    if n<5 || n>MOST_JOINTS || bones.names.len()!=n || bones.inverse.len()!=n*16 || frames.len()<n*12 || frames.len()%(n*12)!=0 ||
+        takes.len()!=36 || strides.len()!=9 || skin.len()%4!=0 || skin.len()!=weights.len() || bind.len()!=skin.len()*2 { return .None }
+    let m=Model { joints:n,parents:bones.parents.clone() }
+    let at:Vec<[f64;3]> = []
+    for j in 0u64..n {
+        let v=[0.0f64;12]
+        for r in 0u64..3 { for c in 0u64..4 { v[r*4+c]=bones.inverse[j*16+c*4+r].to_f64() } }
+        let o=undo(v)
+        m.bind.push([o[3],o[7],o[11]])
+        at.push(carry3(load_pose(frames,j*12),[o[3],o[7],o[11]]))
+    }
+    for p in at { for v in p { if !(v.abs()<100.0) { return .None } } }
+    m.body=read_body(bones,at)
+    if m.body.legs.is_empty() { return .None }
+    let samples=frames.len()/(n*12)
+    for t in 0u64..TAKES {
+        let k=Take { first:takes[t*4].to_u64(),steps:takes[t*4+1].to_u64(),ticks:takes[t*4+2].to_u64(),mode:takes[t*4+3],stride:strides[t].to_f64(),made:(made>>t.to_u32())&1!=0 }
+        if takes[t*4]<0 || k.steps<1 || k.ticks<1 || k.first+k.steps>=samples { return .None }
+        m.takes[t]=k
+    }
+    m.frames=frames.to_vec()
+    close_loops(mut m)
+    for l in m.body.legs { m.long+=l.long/m.body.legs.len().to_f64() }
+    read_soles(mut m,at,bind,skin,weights)
+    read_loose(mut m,at,bind,skin,weights)
+    loosen(mut m,at)
+    if m.takes[MOVE].made { teach_steps(mut m) }
+    read_steps(mut m)
+    read_calm(mut m)
+    .Some(move m)
+}

@@ -9,7 +9,7 @@ export __GL_SHADER_DISK_CACHE_PATH := $(CACHE)
 INPUTS := $(filter-out %_tests.blood,$(wildcard *.blood */*.blood))
 APP := bin/parallax
 .PHONY: all prepare run journey check test smoke compare bench scenes
-all: $(APP) bin/forge bin/survey bin/play bin/character bin/sound
+all: $(APP) bin/forge bin/survey bin/play bin/character bin/sound bin/picture
 prepare:
 	mkdir -p bin "$(BLOOD_CACHE_DIR)" "$(TMPDIR)"
 $(APP): $(INPUTS) *.c *.h graphics/*.c graphics/*.h Makefile | prepare
@@ -132,6 +132,9 @@ bin/play: $(INPUTS) Makefile | prepare
 # Measures a sound file for those who cannot hear it.
 bin/sound: $(INPUTS) Makefile | prepare
 	"$(BLOOD)" build --release soundcli.main -o $@
+# Reads the pictures of other programs for an import.
+bin/picture: $(INPUTS) picturecli/picture.c graphics/stb_image.h Makefile | prepare
+	"$(BLOOD)" build --release picturecli.main -o $@
 bin/character: $(INPUTS) Makefile | prepare
 	"$(BLOOD)" build --release character.main -o $@
 # The browser runs the same rules as the desktop player.
@@ -168,11 +171,15 @@ bin/test_material: tools/test_material.c graphics/material.c graphics/material.h
 bin/cast_view: tools/cast_view.c graphics/actors.h graphics/material.c graphics/material.h graphics/mesh.c graphics/mesh.h graphics/gl_api.c graphics/gl_api.h | prepare
 	clang -std=gnu17 -O2 -Wall -Wextra -Werror tools/cast_view.c -lSDL3 -lGL -lm -o $@
 .PHONY: hub editor studio-test web-test
-web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/sound bin/player
+web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/sound bin/picture bin/player
 	node browser/play/test_runtime.mjs
+	node browser/play/checks/rows.mjs
 	node browser/play/embed.mjs --check
 	node browser/play/checks/test.mjs
 	node browser/play/checks/orders.mjs
+	node browser/play/checks/controls.mjs
+	node browser/play/checks/light.mjs
+	node browser/play/checks/figures.mjs
 	node browser/play/checks/mixer.mjs
 	BLOOD="$(BLOOD)" python3 -I -B tools/test_game_code.py -v
 	BLOOD="$(BLOOD)" python3 -I -B tools/test_game_guide.py -v
@@ -181,17 +188,36 @@ web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/soun
 	python3 -I -B tools/test_web_sounds.py -v
 	python3 -I -B tools/test_web_replay_audio.py -v
 	python3 -I -B tools/test_web_code.py -v
+	python3 -I -B tools/test_web_shop.py -v
 	python3 -I -B tools/test_level_tools.py -v
+	python3 -I -B tools/test_two_writers.py -v
 	python3 -I -B tools/test_world_tools.py -v
+	python3 -I -B tools/test_site.py -v
+	python3 -I -B tools/test_effects.py -v
+	python3 -I -B tools/test_bodies.py -v
+	python3 -I -B tools/test_voyage.py -v
+	python3 -I -B tools/test_travel.py -v
+	python3 -I -B tools/test_town.py -v
+	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_workshop.py -v
+	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_cuts.py -v
+	python3 -I -B tools/test_land.py -v
+	python3 -I -B tools/test_figures.py
+	python3 -I -B tools/test_atmosphere.py
+	python3 -I -B tools/test_ground.py
 	python3 -I -B tools/test_code_tools.py -v
 	python3 -B tools/test_character.py
 	python3 -B tools/test_rig.py
 	python3 -I -B tests/layer/check.py
 	python3 -B tools/test_adopt_glb.py
+	python3 -B tools/test_intake.py
+	python3 -B tools/test_intake_more.py
+	python3 -B tools/test_intake_tools.py
+	python3 -B tools/test_origins.py
 	node browser/skin/test_character.mjs
 	node browser/skin/test_parts.mjs
 	node browser/levels/test.mjs
 	python3 -I -B tools/test_web_campaign.py -v
+	python3 -B tools/test_crowd_hosts.py
 	python3 -I -B tools/test_web_inspect.py -v
 	node browser/guest/test.mjs
 	node browser/guest/test_keeper.mjs
@@ -207,12 +233,14 @@ web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/soun
 	node browser/gallery/test.mjs
 	node browser/crew/test.mjs
 	node browser/runner/test.mjs
+	python3 -I -B tools/test_web_fit.py -v
+	python3 -I -B tools/test_web_pack.py -v
 	python3 -I -B tools/test_web_export.py -v
 hub: $(APP) bin/forge
 	./$(APP) --hub
 editor: $(APP)
 	./$(APP) --editor
-studio-test: $(APP) bin/player bin/forge bin/survey bin/play bin/character
+studio-test: $(APP) bin/player bin/forge bin/survey bin/play bin/character bin/picture
 	SDL_VIDEODRIVER=offscreen SDL_AUDIO_DRIVER=dummy ./$(APP) --editor-replay
 	python3 -B tools/test_player.py -v
 	python3 -I -B tools/test_sounds.py -v
@@ -238,6 +266,7 @@ integration: $(APP) bin/player bin/forge bin/survey bin/test_ui bin/test_materia
 	python3 -I -B tools/test_sky.py -v
 	env -u PARALLAX_PROJECTS PARALLAX_MCP_GL_TEST=1 python3 -B tools/test_mcp.py -v
 	python3 -B tools/test_px.py -v
+	python3 -I -B tools/test_offline.py -v
 	python3 -I -B tools/test_blood_watch.py -v
 	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_connect.py -v
 	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_generate.py -v

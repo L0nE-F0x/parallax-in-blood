@@ -31,6 +31,11 @@ class Clip:
         self.onset = next((i // 2 / rate for i, sample in enumerate(data) if abs(sample) > 33), None)
         self.peak = max(map(abs, data))
 
+    def loud(self, a, b):
+        """The quieter of both channels, root mean square."""
+        parts = [side[round(self.rate * a):round(self.rate * b)] for side in self.channels]
+        return min(math.sqrt(sum(v * v for v in part) / len(part)) for part in parts)
+
     def level(self, hz, a, b):
         """Amplitude in each channel. Every test window contains whole cycles."""
         w = math.tau * hz / self.rate
@@ -69,7 +74,7 @@ class Playback(unittest.TestCase):
             plan.write_text(json.dumps({"steps": [dict(ticks=ticks, x=x, z=z)]}))
             truth = game_tools.act(SDK, project, "replay", payload, plan, "--seed", 1)
             report, wav = replay_audio.preview(SDK, project, dict(ticks=ticks), payload, plan, 1, truth)
-        native = Clip(24000, wav[44:])
+        native = Clip(48000, wav[44:])
         self.assertEqual(web["status"], truth["status"])
         self.assertEqual((web["tick"], web["digest"]), (report["run_ticks"], report["digest"]))
         self.assertEqual(native.peak == 0, browser.peak == 0, web)
@@ -129,6 +134,20 @@ class Playback(unittest.TestCase):
         native, browser, muted, _ = self.listen(self.export(), 60, x=100)
         self.assertEqual((native.peak, browser.peak, muted["muted"]), (0, 0, 1))
         self.assertEqual(report["digest"], muted["digest"])
+
+    def test_thunder_follows_its_flash_and_never_doubles_within_a_second(self):
+        self.patch(dict(op="rules_clear"), dict(op="rule", index=0, event="start", action="flash"),
+                   dict(op="rule", index=1, event="time", count=4, action="flash"),
+                   dict(op="rule", index=2, event="time", count=12, action="flash"))
+        native, browser, report, _ = self.listen(self.export(), 240)
+        self.assertEqual([(e["event"], e["tick"]) for e in report["events"]], [("thunder", 25), ("thunder", 168)])
+        for clip in (native, browser):
+            # The second flash came too soon, so nothing rolls between the two claps.
+            self.assertAlmostEqual(clip.onset, 25 / 120, delta=.03)
+            for quiet, clap in ((0, .22), (1.27, 1.41)):
+                self.assertLess(clip.loud(quiet, quiet + .1), 12)
+                self.assertGreater(clip.loud(clap, clap + .1), 300)
+        self.assertAlmostEqual(browser.onset, native.onset, delta=.027)
 
     def test_left_loop_two_interrupting_voices_and_stop(self):
         loop = self.bring("effect", "Beacon", 1600, .06)

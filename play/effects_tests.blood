@@ -1,0 +1,236 @@
+namespace play
+
+/// Player 1 at the start, looks along +x. A shot to fire, and rules that start effect 1, 2 and 3
+/// for a stopped blow, a blow that lands and a shot that misses.
+priv fn arena() -> Doc {
+    let d=world_of(0)
+    let bolt=add(mut d,SHOT,0,-40,3,1)
+    put(mut d,bolt,11,TEMPLATE)
+    d.settings[8]=BY_SHOT
+    d.settings[9]=bolt
+    d.settings[14]=9
+    d.settings[21]=0
+    d.settings[22]=0
+    d.systems=[Table { kind:EFFECTS,rows:[usual_row(1),usual_row(2),usual_row(3)] }]
+    when(mut d,BLOCKED,0,0,PARTICLE_BURST,0,OWN_EFFECT,0)
+    when(mut d,STRUCK,0,0,PARTICLE_BURST,0,OWN_EFFECT+1,0)
+    when(mut d,MISSED,0,0,PARTICLE_BURST,0,OWN_EFFECT+2,0)
+    d
+}
+
+priv fn usual_row(number:i32) -> Vec<i32> {
+    let s=system(EFFECTS) ?? { assert false; return [] }
+    let row:Vec<i32> = [f.usual for f in s.fields]
+    assert row.len()==EFFECT_COLUMNS
+    row[0]=number
+    row
+}
+
+priv fn watch(d:Doc,s:State) -> EffectTrack {
+    let t=EffectTrack {}
+    assert effect_load(mut t,d.systems)
+    effect_tick(mut t,s,true)
+    t
+}
+
+/// Plays on and gathers every effect that begins.
+priv fn begun(mut s:State,mut t:EffectTrack,ticks:i32,x:i32,z:i32,buttons:u32) -> Vec<Flight> {
+    let out:Vec<Flight> = []
+    for _ in 0i32..ticks {
+        assert step(mut s,x,z,buttons)
+        effect_tick(mut t,s,false)
+        for i in (t.active-t.added).to_u64()..t.active.to_u64() { out.push(t.layers[i]) }
+    }
+    out
+}
+
+priv fn kinds_of(list:Vec<Flight>) -> str { std.text.join([EVENTS[f.event.to_u64()].clone() for f in list]," ") }
+
+test "a blow on a shield, a blow that lands and a shot that misses are three different things" {
+    // An enemy in the line of fire: every shot lands on the side that faces the player.
+    let d=arena()
+    let foe=add(mut d,ENEMY,6,0,1,2)
+    put(mut d,foe,10,3)
+    let s=begin(d)
+    let _=hold(mut s,1,100,0,0)
+    let t=watch(d,s)
+    let hits=begun(mut s,mut t,240,0,0,ACTION)
+    assert hits.len()>=3 && kinds_of(hits).starts_with("struck struck struck")
+    let f=hits[0]
+    assert f.object==foe.to_u32() && f.effect==2 && f.at.nx< -0.99 && f.at.x<s.objects[(foe-1).to_u64()].x && near_to(f.at.y,1.0,0.01)
+    // The last one took its life, and that counts as well.
+    assert s.defeated==1 && s.reserve[9]==3
+    // A wall in its place: the same shots miss, and the sparks fly back from the wall.
+    let e=arena()
+    let wall=add(mut e,WALL,6,0,0,3)
+    let u=begin(e)
+    let _=hold(mut u,1,100,0,0)
+    let v=watch(e,u)
+    let walls=begun(mut u,mut v,120,0,0,ACTION)
+    assert !walls.is_empty() && walls[0].event==MISSED && walls[0].effect==3 && walls[0].at.nx< -0.99 && walls[0].at.x<u.objects[(wall-1).to_u64()].x
+    // Nothing at all: a miss at the end of its flight, up in the air.
+    let g=arena()
+    let w=begin(g)
+    let _=hold(mut w,1,100,0,0)
+    let x=watch(g,w)
+    let far=begun(mut w,mut x,240,0,0,ACTION)
+    assert !far.is_empty() && far[0].event==MISSED && w.reserve[10]>=1 && w.reserve[8]==0 && w.reserve[9]==0
+}
+
+test "a shield stops a blow where it came from, and only a rule makes the game count it" {
+    for listening in [true,false] {
+        let d=arena()
+        if !listening { d.rules=[] }
+        let trap=add(mut d,HAZARD,0,1,2,1)
+        put(mut d,trap,9,2)
+        let s=begin(d)
+        s.shield=500
+        let t=watch(d,s)
+        let hits=begun(mut s,mut t,1,0,0,0)
+        assert s.shield==0 && s.health==9
+        if listening {
+            assert kinds_of(hits)=="blocked" && s.reserve[8]==1
+            // The trap lies towards +z, so the effect starts on that side of the player.
+            assert hits[0].at.nz>0.99 && hits[0].at.z>s.objects[0].z+s.reach[0] && hits[0].object==1
+        } else {
+            assert hits.is_empty() && s.reserve[8..16]==[0u32,0,0,0,0,0,0,0] && s.events[0].x==s.objects[0].x && s.events[0].y==s.objects[0].y
+        }
+        // Counts travel in a save, and only in the save of a game that counts.
+        let bytes=encode(d,SHAPES) ?? { assert false; [] }
+        let u=State {}
+        assert load(mut u,dump(s),bytes) && digest(u)==digest(s)
+        if !listening { s.reserve[8]=1; assert !load(mut u,dump(s),bytes) }
+    }
+}
+
+test "the newest blow is the one that is seen, and every particle that gave way is counted" {
+    let d=arena()
+    for i in 0u64..3 { d.systems[0].rows[i][5]=20; d.systems[0].rows[i][21]=1 }     // 40 each, so two fit
+    let foe=add(mut d,ENEMY,3,0,1,2)
+    put(mut d,foe,10,900)
+    d.settings[12]=6                                                                  // a shot every 6 ticks
+    let s=begin(d)
+    let _=hold(mut s,1,100,0,0)
+    let t=watch(d,s)
+    let rows=[0.0f32;960]
+    let most=0u32
+    let hits=0u32
+    let gone=0u32
+    for _ in 0i32..240 {
+        assert step(mut s,0,0,ACTION)
+        effect_tick(mut t,s,false)
+        hits+=t.added
+        gone+=t.dropped
+        most=std.num.max(most,effect_rows(t,false,mut rows))
+        assert t.particles.to_u64()<=EFFECT_BUDGET && t.particles==40*t.active
+        // The blow of this tick is always there.
+        assert t.added==0 || t.layers[(t.active-1).to_u64()].tick==s.tick
+    }
+    assert hits>20 && t.asked_all==40*hits && gone==t.dropped_all && gone>=40*(hits-8) && most>40 && most<=80
+    assert t.asked_all>=t.dropped_all+t.particles
+    // Leaving, loading or starting again takes the rest out of the air and says so.
+    let left=t.particles
+    effect_tick(mut t,s,true)
+    assert left>0 && t.cleared==left && t.active==0 && t.particles==0 && t.dropped_all==0 && effect_rows(t,false,mut rows)==0
+    effect_tick(mut t,s,false)
+    assert t.active==0
+}
+
+test "curves, colours, trails and seeds are what the row says" {
+    let d=arena()
+    let row=usual_row(1)
+    for (k,n) in [(2u64,0xff0000i32),(3,0x0000ff),(4,100),(5,8),(6,100),(7,0),(9,0),(10,0),(13,0),(14,200),(15,200),(16,0),(17,100),(18,50),(19,50),(20,0),(23,77)] { row[k]=n }
+    d.systems=[Table { kind:EFFECTS,rows:[row.clone()] }]
+    d.rules=[]
+    when(mut d,1,0,0,PARTICLE_BURST,0,OWN_EFFECT,0)
+    let first=begin(d)
+    let t=watch(d,first)
+    let _=begun(mut first,mut t,1,0,0,0)
+    assert t.active==1 && t.layers[0].event==0 && t.layers[0].at.ny==1.0
+    let rows=[0.0f32;960]
+    // Born with size 0, so nothing is drawn yet. Then it grows, and the red turns blue.
+    assert effect_rows(t,false,mut rows)==0
+    let _=begun(mut first,mut t,30,0,0,0)
+    assert effect_rows(t,false,mut rows)==8
+    let early=[rows[3],rows[4],rows[6],rows[7]]
+    let _=begun(mut first,mut t,40,0,0,0)
+    assert effect_rows(t,false,mut rows)==8 && rows[3]>early[0] && rows[4]<early[1] && rows[6]>early[2] && rows[7]<early[3]
+    // The same seed looks the same in another game, and seed 0 never does.
+    let same=picture(d,row,77,5)
+    assert same==picture(d,row,77,9) && picture(d,row,0,5)!=picture(d,row,0,9) && picture(d,row,0,5)==picture(d,row,0,5)
+    // A trail adds smaller and fainter copies, and none before the particle has moved that far.
+    row[13]=100
+    row[7]=50
+    row[21]=3
+    row[22]=4
+    let trail=picture(d,row,77,5)
+    let n=0u64
+    for i in 0u64..96 { if trail[i*10+3]>0.0 { n+=1 } }
+    assert n==8*4 && trail[13]<trail[3] && trail[17]<trail[7]
+}
+
+/// The rows of effect 1 a quarter of a second after the start.
+priv fn picture(d:Doc,row:Vec<i32>,seed:i32,game:u32) -> [f32;960] {
+    let e=d.clone()
+    let r=row.clone()
+    r[23]=seed
+    e.systems=[Table { kind:EFFECTS,rows:[r] }]
+    let s=State {}
+    let bytes=encode(e,SHAPES) ?? { assert false; [] }
+    assert start(mut s,bytes,game)
+    let t=EffectTrack {}
+    assert effect_open(mut t,bytes)
+    effect_tick(mut t,s,true)
+    let _=begun(mut s,mut t,30,0,0,0)
+    let rows=[0.0f32;960]
+    let _=effect_rows(t,false,mut rows)
+    rows
+}
+
+test "every material draws, and reduced motion shows one still mark" {
+    for material in 0i32..6 {
+        let d=arena()
+        d.systems[0].rows[0][1]=material
+        d.rules=[]
+        when(mut d,1,0,0,PARTICLE_BURST,0,OWN_EFFECT,0)
+        let s=begin(d)
+        let t=watch(d,s)
+        let _=begun(mut s,mut t,10,0,0,0)
+        let rows=[0.0f32;960]
+        let n=effect_rows(t,false,mut rows)
+        assert n==14 && rows[8]==material.to_f32()
+        for i in 0u64..n.to_u64() { for k in 0u64..10 { assert rows[i*10+k].is_finite() } ; assert rows[i*10+1]>=0.0 }
+        assert effect_rows(t,true,mut rows)==1 && rows[8]==(if material==3 { 3.0f32 } else { 4.0 })
+        let _=begun(mut s,mut t,25,0,0,0)
+        assert effect_rows(t,true,mut rows)==0 && t.active==1
+    }
+}
+
+test "what does not fit together is refused, and what does survives a payload" {
+    let d=arena()
+    assert faults(d).is_empty()
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    let back=unpack(bytes) ?? { assert false; return }
+    assert back.0.systems[0].rows==d.systems[0].rows && burst_names()[8]=="water_splash_large" && burst_names()[9]=="effect_1" && burst_names().len()==25
+    let twice=d.clone()
+    twice.systems[0].rows[1][0]=1
+    assert faults(twice)[0].code=="effect_twice"
+    let heavy=d.clone()
+    heavy.systems[0].rows[0][5]=32
+    heavy.systems[0].rows[0][21]=3
+    assert faults(heavy)[0].code=="effect_budget"
+    let none=d.clone()
+    none.rules[0][5]=OWN_EFFECT+7
+    assert faults(none)[0].code=="rule_target"
+    let whom=d.clone()
+    whom.rules[0][1]=1
+    assert faults(whom)[0].code=="rule_target"
+    // A preset keeps its own track, and an own effect never takes a place there.
+    let s=begin(d)
+    let t=BurstTrack {}
+    burst_tick(mut t,s,true)
+    s.seen[0]=1
+    s.tick+=1
+    burst_tick(mut t,s,false)
+    assert t.active==0 && t.dropped==0
+}

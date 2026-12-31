@@ -1,0 +1,144 @@
+namespace play
+
+// Two sets of authored words. A translation has a separate index, so a
+// correction to one language does not overwrite an edit to the other.
+// Keep the selected language on the host. Changing it cannot advance time,
+// change a saved run, or affect a replay.
+
+/// Get one display line. A missing translation falls back to the original.
+pub fn Doc.line(d:Doc,index:u64,alternate:bool) -> str {
+    if index>=TEXT_SET { return "" }
+    if alternate {
+        let other=d.text(index+TEXT_SET).trim()
+        if !other.is_empty() { return other }
+    }
+    d.text(index).trim()
+}
+
+pub fn Doc.two_languages(d:Doc) -> bool {
+    if d.texts.len()<=TEXT_SET { return false }
+    for i in TEXT_SET..std.num.min(d.texts.len(),MAX_TEXTS) {
+        if (i<MENU_TEXT || i%2==1) && !d.texts[i].is_empty() { return true }
+    }
+    false
+}
+
+/// Label on the switch, in the language that would be selected.
+pub fn Doc.switch_to(d:Doc,alternate:bool) -> str {
+    if !d.two_languages() { return "" }
+    let name=d.text(if alternate { LANGUAGE_TEXT } else { LANGUAGE_TEXT+TEXT_SET }).trim()
+    if !name.is_empty() { name } else if alternate { "1 / 2" } else { "2 / 2" }
+}
+
+pub fn Doc.caption(d:Doc,index:u64,alternate:bool,default_line:str) -> str {
+    let line=d.line(index,alternate)
+    if line.is_empty() { default_line.clone() } else { line }
+}
+
+pub fn Doc.item_name(d:Doc,index:u64,alternate:bool) -> str {
+    if index>=4 { return "" }
+    d.caption(ITEM_TEXT+index,alternate,["A","B","C","D"][index])
+}
+
+/// Free choices in their own menu do not need prices, even if another
+/// place in the level sells something.
+pub fn priced(s:State,place:u32) -> bool {
+    for i in 0u64..s.rule_count.to_u64() {
+        let event=rule(s,i,0)
+        if offer_event(event) && offer_slot(event)>=0 && placed_id(s,rule(s,i,1))==place { return true }
+    }
+    false
+}
+
+@derive(Copy)
+pub struct Menu {
+    pub place:u32 = 0
+    pub paid:bool = false
+    pub alternate:bool = false
+}
+
+pub fn menu_at(s:State,place:u32,alternate:bool) -> Menu {
+    Menu { place,paid:priced(s,place),alternate }
+}
+
+pub fn Doc.menu_title(d:Doc,menu:Menu) -> str {
+    if menu.place==0 { d.caption(BAG_TEXT,menu.alternate,"Bag") }
+    else { d.caption(SHOP_TEXT,menu.alternate,if menu.paid { "Shop" } else { "Choose" }) }
+}
+
+/// A short title and optional explanation, separated by ": ".
+pub fn offer_label(text:str) -> (str,str) {
+    let clean=text.trim()
+    let at=clean.find(": ") ?? return (clean,"")
+    (clean[0..at].trim(),clean[at+2..].trim())
+}
+
+priv fn shortage(template:str,missing:i32) -> str {
+    let at=template.find("#") ?? return "$template $missing"
+    "${template[0..at]}$missing${template[at+1..]}"
+}
+
+/// Order on each row is title, explanation, price or selection, and a
+/// reason for an unavailable choice. Both desktop and browser read these.
+pub fn choice_words(d:Doc,s:State,o:Offer,menu:Menu) -> [str;4] {
+    let alternate=menu.alternate
+    let text=guidance(d.line(o.text.to_u64(),alternate),s.inventory)
+    let (name,detail)=offer_label(text)
+    if name.is_empty() { name="${o.number}" }
+    let price=if o.state==OFFER_TAKEN {
+        if o.slot<0 { d.caption(CHOSEN_TEXT,alternate,"Chosen") } else { d.caption(SOLD_TEXT,alternate,"Sold") }
+    } else if o.slot<0 {
+        if menu.paid { d.caption(FREE_TEXT,alternate,"Free") } else { "" }
+    } else { "${o.price} ${d.item_name(o.slot.to_u64(),alternate)}" }
+    let note=if o.state==OFFER_SHORT { shortage(d.caption(NEED_TEXT,alternate,"Need # more"),o.missing) }
+        else if o.state==OFFER_FULL || o.state==OFFER_AWAY { d.caption(BLOCKED_TEXT,alternate,"No use now") }
+        else { "" }
+    [move name,move detail,move price,move note]
+}
+
+pub fn purse(d:Doc,s:State,alternate:bool) -> str {
+    let mask=inventory_mask(s)
+    let line=""
+    for i in 0u64..4u64 {
+        if mask&bit(i)==0 { continue }
+        if !line.is_empty() { line.push("   ") }
+        line.push("${d.item_name(i,alternate)} ${s.inventory[i]}")
+    }
+    line
+}
+
+// The browser sends the level's text lines in index order. A page returns
+// a heading, purse, Close and language, then five lines per choice. The
+// first line of each row is numerical and the other four are the same
+// words the desktop draws. Nothing supplied by a game is markup.
+pub const PAGE_BYTES:u64 = 8192
+
+pub fn choice_page(s:State,place:u32,alternate:bool,raw:[u8],mut out:[u8]) -> u32 {
+    if raw.len()>PAGE_BYTES { return 0 }
+    let k=0u64
+    let n=0u64
+    for c in raw {
+        if c==10 {
+            k+=1
+            if k>=MENU_TEXT { return 0 }
+            n=0
+        } else {
+            n+=1
+            if c<32 || c>125 || n>text_limit(k) { return 0 }
+        }
+    }
+    let d=Doc {}
+    for line in std.text.from_utf8_lossy(raw).split("\n") { d.texts.push(line.clone()) }
+    let menu=menu_at(s,place,alternate)
+    let counts=if menu.paid || place==0 { purse(d,s,alternate) } else { "" }
+    let close=d.caption(CLOSE_TEXT,alternate,"Close")
+    let page="${d.menu_title(menu)}\n$counts\n$close\n${d.switch_to(alternate)}"
+    for o in offers(s,place) {
+        let once=if o.once { 1i32 } else { 0i32 }
+        page.push("\n${o.number} ${o.state} ${o.slot} ${o.price} ${o.missing} ${o.text} $once")
+        for word in choice_words(d,s,o,menu) { page.push("\n$word") }
+    }
+    if page.len()>PAGE_BYTES || page.len()>out.len() { return 0 }
+    for i in 0u64..page.len() { out[i]=page.byte(i) }
+    page.len().to_u32()
+}

@@ -153,7 +153,7 @@ function readPaint(doc,id){
       paint.tint=rgba.slice(0,3);paint.factors[3]=Math.fround(rgba[3]);
     }
     const mapped=paint.maps[2]>=0;
-    paint.factors[4]=factor(pbr,'roughnessFactor',mapped?1:.7);paint.factors[5]=factor(pbr,'metallicFactor',mapped?1:0);
+    paint.factors[4]=factor(pbr,'roughnessFactor',1);paint.factors[5]=factor(pbr,'metallicFactor',mapped?1:0);
   }
   paint.refs[1]=mat.normalTexture;paint.refs[3]=mat.emissiveTexture;
   if(has(mat.normalTexture)){paint.maps[1]=paintMap(doc,mat.normalTexture);paint.factors[6]=factor(mat.normalTexture,'scale',1,1e8);}
@@ -291,6 +291,22 @@ const join=(Type,pieces,key)=>{
   pieces.reduce((at,p)=>{out.set(p[key],at);return at+p[key].length;},0);
   return out;
 };
+// Names and parents for figures/skeleton.blood. A parent is the nearest joint
+// above, and for a second skin on the same node the joint of the first one.
+function skeleton(book,joints){
+  const at=new Map(),names=[],parents=new Int32Array(joints.length),inverse=new Float32Array(joints.length*16);
+  joints.forEach((j,i)=>{if(!at.has(j.limb))at.set(j.limb,i);});
+  joints.forEach((j,i)=>{
+    const name=book.doc.nodes[j.limb].name;
+    names.push(typeof name==='string'?name.replaceAll('\n',' '):'');
+    let up=at.get(j.limb)===i?book.limbs[j.limb].parent:j.limb;
+    while(up>=0&&!at.has(up))up=book.limbs[up].parent;
+    parents[i]=up>=0?at.get(up):-1;
+    inverse.set(j.inverse,i*16);
+  });
+  return {names,parents,inverse};
+}
+
 /** Parse a file into plain arrays. Throws an Error that says what to change. */
 export function readCharacter(bytes){
   const {doc,bin}=open(bytes);
@@ -345,7 +361,7 @@ export function readCharacter(bytes){
   const min=[1e9,1e9,1e9],max=[-1e9,-1e9,-1e9];
   for(let i=0;i<vertices.length;i+=8)for(let k=0;k<3;k++){min[k]=Math.min(min[k],vertices[i+k]);max[k]=Math.max(max[k],vertices[i+k]);}
   const bounds={min,max,center:min.map((v,k)=>(v+max[k])/2),width:max[0]-min[0],radius};
-  return {file:{doc,bin:new DataView(bin.buffer,bin.byteOffset,book.limit)},vertices,indices,radius,bounds,bind,bones,weights,ink,frames,motions,parts,joints:joints.length,clips:names};
+  return {file:{doc,bin:new DataView(bin.buffer,bin.byteOffset,book.limit)},vertices,indices,radius,bounds,bind,bones,weights,ink,frames,motions,parts,joints:joints.length,clips:names,skeleton:skeleton(book,joints)};
 }
 
 const plays=['loop','hold','once','stride'];
@@ -400,7 +416,7 @@ function build(bytes){
 /** Load a character for drawing. Give rig to a Cast. */
 export async function loadCharacter(bytes){
   const {c,children,images}=build(bytes),dispose=await decodeImages(snapshotImages(images));
-  return {rig:{joints:c.joints,frames:c.frames,takes:c.motions},children,bounds:c.bounds,clips:c.clips,dispose};
+  return {rig:{joints:c.joints,frames:c.frames,takes:c.motions,skeleton:c.skeleton,bind:c.bind,bones:c.bones,weights:c.weights},children,bounds:c.bounds,clips:c.clips,dispose};
 }
 /** The same fields as inspectGLB in crew/glb.js. */
 export function measureCharacter(bytes){

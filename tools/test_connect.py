@@ -157,16 +157,131 @@ class WriteTests(Case):
         backup, = path.parent.glob("settings.json.before-parallax-*")
         self.assertEqual((backup.read_text(), stat.S_IMODE(backup.stat().st_mode)), (old, 0o640))
         self.assertIn(str(backup), said)
-        # Another library changes our entry only. What a person added to it stays, and the old role goes.
+        # Changing the role is separate from agreeing to a write.
         path.write_text(new.replace('"parallax": {', '"parallax": {"mine": true,'))
         self.library = self.tmp
         self.px("--write", "zed", "--yes", "--role", "worker")
         entry = connect.parse(path.read_text())[0]["context_servers"]["parallax"]
         self.assertTrue(entry["mine"])
         self.assertEqual(entry["env"], {"PARALLAX_PROJECTS": str(self.tmp), "PARALLAX_PROPOSALS_ONLY": "1"})
-        self.px("--write", "zed", "--yes")
+        before = self.files()
+        self.assertEqual(self.px("--write", "zed", "--yes")[0], 0)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.px("--write", "zed", "--yes", "--role", "author")[0], 0)
         entry = connect.parse(path.read_text())[0]["context_servers"]["parallax"]
         self.assertEqual(entry["env"], {"PARALLAX_PROJECTS": str(self.tmp)})
+
+    def test_repair_preserves_each_role_after_a_move(self):
+        for key in ("codex", "claude-code", "opencode"):
+            client = connect.CLIENTS[key]
+            field = "environment" if key == "opencode" else "env"
+            for role in ("worker", "lead", "author"):
+                with self.subTest(key=key, role=role):
+                    folder = self.tmp / (key + role)
+                    path = folder / client["folder"][0]
+                    path.parent.mkdir(parents=True)
+                    server = connect.server_entry(self.library, role)
+                    server["args"][-1] = "/old/engine/tools/parallax_mcp.py"
+                    server["env"]["CUSTOM"] = "stay"
+                    server["env"].setdefault("PARALLAX_REVIEW_LEAD", "0")
+                    path.write_text(connect.snippet(client, client["entry"](server)))
+                    args = ("--write", key, "--folder", folder, "--yes")
+                    code, said = self.px(*args)
+                    self.assertEqual(code, 0, said)
+                    entry = connect.saved_entry(client, path.read_text())
+                    self.assertEqual(connect.entry_role(entry), role)
+                    self.assertEqual(entry[field], server["env"])
+                    self.assertIn(str(ROOT / "tools/parallax_mcp.py"), entry.get("args", entry["command"]))
+                    before = self.files()
+                    self.assertIn("Nothing to change", self.px(*args)[1])
+                    self.assertEqual(self.files(), before)
+
+    def test_absent_and_ambiguous_access(self):
+        client = connect.CLIENTS["cursor"]
+        for text in ("", "{}", '{"mcpServers":{"other":{}}}'):
+            self.assertIsNone(connect.saved_entry(client, text))
+        self.assertIsNone(connect.entry_role(None))
+        worker = {"PARALLAX_PROPOSALS_ONLY": "1"}
+        for bad in (None, 1, [], {"env": None}, {"env": ["flag"]}, {"env": {"CUSTOM": False}},
+                    {"environment": worker}, {"envs": worker}, {"env": {}, "environment": worker},
+                    {"env": {**worker, "PARALLAX_REVIEW_LEAD": "1"}}, {"env": {"PARALLAX_REVIEW_LEAD": "yes"}},
+                    {"env": {"PARALLAX_PROPOSALS_ONLY": 1}}, {"env": {"PARALLAX_PROPOSALS_ONLY": "true"}}):
+            with self.subTest(bad=bad):
+                path = self.tmp / "settings.json"
+                text = json.dumps({"mcpServers": {"parallax": bad}})
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    connect.saved_entry(client, text)
+                for role in ((), ("--role", "author")):
+                    code, said = self.px("--write", "cursor", "--config", path, "--yes", *role)
+                    self.assertEqual(code, 1, said)
+                    self.assertIn("was not changed", said)
+                    self.assertNotIn("PARALLAX_PROJECTS", said)
+                    self.assertEqual(path.read_text(), text)
+        self.assertEqual(len(self.files()), 1)
+
+    def test_managed_repair_keeps_its_client_and_library(self):
+        for key in ("codex", "opencode"):
+            with self.subTest(key=key):
+                client = connect.CLIENTS[key]
+                path = self.library / client["folder"][0]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                server = connect.server_entry(self.library, "worker")
+                server["args"][-1] = "/old/engine/tools/parallax_mcp.py"
+                binding = {"PARALLAX_CLIENT": key, "PARALLAX_LIBRARY_ID": "a" * 32, "PARALLAX_DESTINATION_ID": "b" * 32}
+                server["env"].update(binding)
+                path.write_text(connect.snippet(client, client["entry"](server)))
+                args = ("--write", key, "--folder", self.library, "--yes")
+                self.assertEqual(self.px(*args)[0], 0)
+                entry = connect.saved_entry(client, path.read_text())
+                self.assertEqual(connect.entry_role(entry), "worker")
+                self.assertEqual(entry[client.get("env_field", "env")], server["env"])
+                before = self.files()
+                code, said = self.px(*args, "--role", "lead")
+                self.assertEqual(code, 1, said)
+                self.assertIn("separate manual connection", said)
+                self.assertEqual(self.files(), before)
+                code, said = self.px(*args, "--role", "author")
+                self.assertEqual(code, 0, said)
+                setup = f"./start --agent --client {key} --folder {shlex.quote(str(self.library))}"
+                self.assertIn(f"{setup} --role author --allow-upgrade", said)
+                entry = connect.saved_entry(client, path.read_text())
+                self.assertEqual(connect.entry_role(entry), "author")
+                self.assertEqual(entry[client.get("env_field", "env")], {**binding, "PARALLAX_PROJECTS": str(self.library)})
+                code, said = self.px(*args, "--role", "worker")
+                self.assertEqual(code, 0, said)
+                self.assertIn(f"{setup} --role worker", said)
+                self.assertNotIn("--allow-upgrade", said)
+                before = self.files()
+                code, said = self.px(*args, "--projects", self.tmp)
+                self.assertEqual(code, 1, said)
+                self.assertIn(f"./start --agent --client {key} --folder {shlex.quote(str(self.tmp))}", said)
+                self.assertEqual(self.files(), before)
+
+    def test_incomplete_or_wrong_client_binding_stops_repair(self):
+        client = connect.CLIENTS["codex"]
+        path = self.library / client["folder"][0]
+        path.parent.mkdir()
+        for binding in ({"PARALLAX_CLIENT": "codex"},
+                        {"PARALLAX_CLIENT": "cursor", "PARALLAX_LIBRARY_ID": "a" * 32, "PARALLAX_DESTINATION_ID": "b" * 32}):
+            server = connect.server_entry(self.library, "worker")
+            server["env"].update(binding)
+            path.write_text(connect.snippet(client, client["entry"](server)))
+            before = self.files()
+            code, said = self.px("--write", "codex", "--folder", self.library, "--yes", "--role", "author")
+            self.assertEqual(code, 1, said)
+            self.assertIn("./start --agent --client codex", said)
+            self.assertEqual(self.files(), before)
+
+    def test_redirected_input_or_output_never_prompts(self):
+        for tty_in, tty_out in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(stdin=tty_in, stdout=tty_out), contextlib.redirect_stdout(io.StringIO()), \
+                    patch.object(sys.stdin, "isatty", return_value=tty_in), \
+                    patch.object(sys.stdout, "isatty", return_value=tty_out), \
+                    patch("builtins.input", return_value="no") as prompt:
+                self.assertEqual(connect.write("cursor", connect.server_entry(self.library)), 1)
+                self.assertEqual(prompt.called, tty_in and tty_out)
+                self.assertFalse(self.files())
 
     def test_toml_keeps_its_comments_and_tables(self):
         old = """# mine
@@ -217,9 +332,10 @@ model = "f"
             code, said = self.px("--write", "cursor", "--config", path, "--yes")
             self.assertNotEqual(code, 0, text[:20])
             self.assertIn("was not changed", said)
-            self.assertIn("Add this by hand", said)
+            self.assertIn("try again", said)
             self.assertEqual(path.read_bytes(), text)
-        for text in ("a = ", "[mcp_servers]\nparallax = 5\n", "mcp_servers = 3\n", 'mcp_servers = {other = {command = "x"}}\n'):
+        for text in ("a = ", "[mcp_servers]\nparallax = 5\n", "mcp_servers = 3\n", 'mcp_servers = {other = {command = "x"}}\n',
+                     "[mcp_servers.parallax.env]\nPARALLAX_PROPOSALS_ONLY = true\n"):
             path.write_text(text)
             code, said = self.px("--write", "codex", "--config", path, "--yes")
             self.assertNotEqual(code, 0, text)
@@ -313,7 +429,8 @@ class TryTests(Case):
         self.assertEqual(code, 0)
         self.assertIn("optional Browser preview", said)
         self.assertIn("Without the browser preview everything else works.", said)
-        self.assertIn("Ready", said)
+        self.assertIn("Engine checked", said)
+        self.assertNotIn("Ready", said)
 
     def test_a_server_that_does_not_start_is_named(self):
         for command, message in ((["/nowhere/python3"], "No such file"),

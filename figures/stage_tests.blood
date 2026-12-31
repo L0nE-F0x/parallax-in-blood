@@ -1,0 +1,470 @@
+namespace figures
+
+// A man of boxes, 1 m high, that came without a single clip, in worlds of the
+// real rules. What is measured are the corners of his soles as drawn, never
+// what the solver thinks of them.
+priv const PLAIN:[str;13] = ["Hips","Spine","Head","LeftUpLeg","LeftLeg","LeftFoot","RightUpLeg","RightLeg","RightFoot","LeftArm","LeftForeArm","RightArm","RightForeArm"]
+priv const JOINT_AT:[[f64;3];13] = [[0.0,0.5,0.0],[0.0,0.62,0.0],[0.0,0.82,0.0],[0.08,0.48,0.0],[0.08,0.27,0.012],[0.08,0.06,0.0],
+    [-0.08,0.48,0.0],[-0.08,0.27,0.012],[-0.08,0.06,0.0],[0.15,0.75,0.0],[0.17,0.58,0.0],[-0.15,0.75,0.0],[-0.17,0.58,0.0]]
+priv const HANGS:[i32;13] = [-1,0,1,0,3,4,0,6,7,1,9,1,11]
+
+priv fn man_of(move names:Vec<str>) -> Option<Model> {
+    let b=Bones { names:move names }
+    let bind:Vec<f32> = []
+    let skin:Vec<u8> = []
+    let weights:Vec<u16> = []
+    let frames:Vec<f32> = []
+    for j in 0u64..13 {
+        b.parents.push(HANGS[j])
+        let p=JOINT_AT[j]
+        for v in [1.0f64,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, -p[0],-p[1],-p[2],1.0] { b.inverse.push(v.to_f32()) }
+        let corners:Vec<[f64;3]> = [p]
+        if j==5 || j==8 {
+            corners=[]
+            for y in [0.0f64,0.05] { for z in [-0.04f64,0.1] { for x in [-0.03f64,0.03] { corners.push([p[0]+x,y,z]) } } }
+        }
+        for c in corners {
+            for v in [c[0],c[1],c[2],0.0,1.0,0.0,0.0,0.0] { bind.push(v.to_f32()) }
+            for k in 0u64..4 { skin.push(if k==0 { j.to_u8() } else { 0 }); weights.push(if k==0 { 65535 } else { 0 }) }
+        }
+    }
+    for _ in 0u64..2 { for _ in 0u64..13 { for v in [1.0f32,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0] { frames.push(v) } } }
+    let takes:Vec<i32> = []
+    let strides:Vec<f32> = []
+    for mode in [0i32,3,1,2,0,2,1,1,3] { for v in [0i32,1,120,mode] { takes.push(v) }; strides.push(if mode==3 { 0.8 } else { 0.0 }) }
+    read_model(b,bind.view_of(),skin.view_of(),weights.view_of(),frames.view_of(),takes.view_of(),strides.view_of(),511)
+}
+
+priv fn plain_names() -> Vec<str> { [n.clone() for n in PLAIN] }
+
+/// Slot 0 is the man, 1 a slab 3 m wide and long and 1 m high.
+priv fn world(speed:i32,items:[[i32;5]],parts:[[i32;8]],tune:str) -> (play.State,Vec<u8>) {
+    let t="PARALLAX 6\n0 2 2 ${items.len()+1}"
+    for _ in 0u64..48 { t.push(" -1") }
+    t.push("\n${items.len()} ${parts.len()} 0 0\n0 $speed 60 180 22 150 60 250 0 0 160 120 30 1 9 150 1 0 0 0 0 0 0 0 0 0 0 180 120 0 46 10 2832970 0 3530960 1714773 9417944 20 0 100 0 0 0 0 0 0 0 0\n")
+    for i in 0u64..items.len() { let p=items[i]; t.push("${p[0]} ${p[1]} ${p[2]} ${p[3]} ${p[4]} ${i+1} - -\n") }
+    // id role motion speed range angle scale lift
+    for c in parts { t.push("${c[0]} ${c[1]} ${c[2]} 0 0 ${c[3]} ${c[4]} ${c[5]} 0 0 ${if c[1]==5 { 3i32 } else { 0i32 }} 0 ${c[6]} ${c[7]} -1\n") }
+    t.push(tune)
+    let doc=play.parse(t) ?? { assert play.parse_error(t)==""; play.Doc {} }
+    let payload=play.encode(doc,[2500,2000,30000,30000]) ?? { assert false; [] }
+    let s=play.State {}
+    assert play.start(mut s,payload.view_of(),1)
+    (move s,move payload)
+}
+
+priv struct Feet { last:[[f64;3];8] = [[0.0;3];8], down:[bool;8] = [false;8], slid:f64 = 0.0, deep:f64 = 0.0, touch:i32 = 0, gap:f64 = 0.0 }
+
+priv fn drawn(mut st:Stage,s:play.State,i:u64) -> Vec<f32> {
+    let o=s.objects[i]
+    let out=Vec.filled(13*12,0.0f32)
+    assert st.pose(o.id,o.x,o.y,o.z,o.yaw,2.0*o.scale,1.0,mut out.view_of_mut())==13
+    out
+}
+
+/// The corners of both soles in the world.
+priv fn corners(rows:Vec<f32>,o:play.Object) -> [[f64;3];8] {
+    let out=[[0.0f64;3];8]
+    let (s,c)=turned(o.yaw)
+    for f in 0u64..2 { for k in 0u64..4 {
+        let j=5+3*f
+        let p=carry3(load_pose(rows.view_of(),j*12),[JOINT_AT[j][0]+(if k%2==0 { -0.03 } else { 0.03 }),0.0,if k<2 { -0.04 } else { 0.1 }])
+        let t=2.0*o.scale
+        out[f*4+k]=[o.x+(p[0]*c+p[2]*s)*t,o.y+p[1]*t,o.z+(p[2]*c-p[0]*s)*t]
+    } }
+    out
+}
+
+/// `floor` gives the height under a point, and `moved` is how far the floor went.
+priv fn Feet.look(mut f:Feet,now:[[f64;3];8],ground:[f64;8],moved:[f64;3]) {
+    let low=1e9f64
+    for i in 0u64..8 {
+        let gap=now[i][1]-ground[i]
+        f.deep=higher(f.deep,-gap)
+        low=lower(low,gap)
+        let down=gap<0.004
+        if down && f.down[i] { f.slid+=length3(less(less(now[i],f.last[i]),moved)); f.touch+=1 }
+        f.down[i]=down
+        f.last[i]=now[i]
+    }
+    f.gap=higher(f.gap,low)
+}
+
+priv fn fresh(payload:Vec<u8>,s:play.State) -> Stage {
+    let st=open(payload.view_of())
+    assert st.model(0,man_of(plain_names()))==2
+    st.tick(s,play.Land {},[],true)
+    st
+}
+
+test "names of common tools and bare numbers all give the same legs" {
+    let unreal:[str;13] = ["pelvis","spine_01","head","thigh_l","calf_l","foot_l","thigh_r","calf_r","foot_r","upperarm_l","lowerarm_l","upperarm_r","lowerarm_r"]
+    let bare:Vec<str> = ["Bone.$i" for i in 0u64..13]
+    for names in [plain_names(),["mixamorig:$n" for n in PLAIN],[n.clone() for n in unreal],move bare] {
+        let m=man_of(names.clone()) ?? { assert false; return }
+        assert m.legs()==2 && m.body.legs[0].thigh+m.body.legs[1].thigh==9 && m.body.legs[0].ankle+m.body.legs[1].ankle==13
+        assert near3(m.body.legs[0].long,0.42,0.01)
+    }
+    // Something with joints but without legs keeps its clips.
+    let odd=plain_names()
+    let b=Bones { names:move odd,parents:[-1,0,1,2,3,4,5,6,7,8,9,10,11] }
+    for _ in 0u64..13*16 { b.inverse.push(0.0) }
+    assert read_model(b,[],[],[],[],[],[],0).is_none()
+}
+
+priv fn near3(a:f64,b:f64,by:f64) -> bool { (a-b).abs()<=by }
+
+test "a walk starts, turns and stops with feet that neither slide nor sink" {
+    let (s,payload)=world(25,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],"")
+    let st=fresh(payload,s)
+    let f=Feet {}
+    let far=0.0f64
+    for t in 0i32..900 {
+        let (x,z)=if t<60 || t>=700 { (0i32,0i32) } else if t<300 { (100i32,0i32) } else if t<500 { (0i32,100i32) } else { (-100i32,40i32) }
+        let was=[s.objects[0].x,s.objects[0].z]
+        assert play.step(mut s,x,z,0)
+        st.tick(s,play.Land {},[],false)
+        far+=((s.objects[0].x-was[0])*(s.objects[0].x-was[0])+(s.objects[0].z-was[1])*(s.objects[0].z-was[1])).sqrt()
+        f.look(corners(drawn(mut st,s,0),s.objects[0]),[0.0;8],[0.0;3])
+    }
+    assert far>11.0 && f.touch>2500
+    // A corner may roll on a little, but the 11 m may not show.
+    assert f.deep<0.001 && f.slid/f.touch.to_f64()<0.0006 && f.gap<0.12
+}
+
+test "feet find each step of a stair and a sole never cuts into one" {
+    let items:Vec<[i32;5]> = [[0,0,2,0,0]]
+    let parts:Vec<[i32;8]> = [[1,1,0,0,0,0,100,0]]
+    for k in 0i32..5 { items.push([4+k,0,1,0,1]); parts.push([k+2,17,0,0,0,0,30,3*k]) }
+    let (s,payload)=world(18,items.view_of(),parts.view_of(),"")
+    let st=fresh(payload,s)
+    let f=Feet {}
+    for t in 0i32..500 {
+        assert play.step(mut s,100,0,0)
+        st.tick(s,play.Land {},[],false)
+        let now=corners(drawn(mut st,s,0),s.objects[0])
+        let ground=[0.0f64;8]
+        for i in 0u64..8 { for k in 0u64..5 {
+            let left=4.0+k.to_f64()-0.9
+            if now[i][0]>left && now[i][0]<left+1.8 && now[i][2].abs()<0.9 { ground[i]=0.3*(k+1).to_f64() }
+        } }
+        if t>5 { f.look(now,ground,[0.0;3]) }
+    }
+    assert s.objects[0].y>1.4 && f.deep<0.002 && f.slid/f.touch.to_f64()<0.0015
+}
+
+test "who rides a platform stands still on it" {
+    let (s,payload)=world(18,[[0,0,2,0,0],[0,0,1,0,1]],[[1,1,0,0,0,0,100,0],[2,17,1,15,60,90,30,0]],"")
+    let st=fresh(payload,s)
+    let f=Feet {}
+    let went=0.0f64
+    for t in 0i32..600 {
+        let was=s.objects[1].x
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        let d=s.objects[1].x-was
+        went+=d.abs()
+        if t>30 { f.look(corners(drawn(mut st,s,0),s.objects[0]),[0.3;8],[d,0.0,0.0]) }
+    }
+    assert went>6.0 && f.touch>4000 && f.slid<0.002 && f.deep<0.001
+}
+
+test "soles lie on a tilted box and the lower leg reaches down" {
+    // The rules know no slopes yet. A box that a system tilts stands in here.
+    let (s,payload)=world(20,[[0,0,2,0,0],[0,0,1,0,1]],[[1,1,0,0,0,0,100,0],[2,17,0,0,0,0,100,0]],"")
+    let angle=0.3f64
+    let (sin,cos)=turned(angle)
+    // About the world's Z, so it rises along X. Row 3..6 is the rotation.
+    let extras=[0.0f32,-1.0,0.0, 0.0,0.0,turned(angle*0.5).0.to_f32(),turned(angle*0.5).1.to_f32(), 1.0,2.0,2.0, 0.0,0.0]
+    let top=(1.0f64-cos)/cos-0.0
+    let st=open(payload.view_of())
+    assert st.model(0,man_of(plain_names()))==2
+    let f=Feet {}
+    for t in 0i32..400 {
+        // Walk up at 1.2 m/s, then stand across the slope.
+        let x= -1.8+lower(t.to_f64(),240.0)*0.01
+        s.tick+=1
+        s.grounded=1
+        s.objects[0].x=x
+        s.objects[0].z=0.0
+        s.objects[0].y= -1.0+(1.0+x*sin)/cos
+        s.objects[0].yaw=if t<240 { TURN*0.25 } else { 0.0 }
+        s.objects[0].flags=if t<240 { 256 } else { 0 }
+        st.tick(s,play.Land {},extras,t==0)
+        let now=corners(drawn(mut st,s,0),s.objects[0])
+        let ground=[0.0f64;8]
+        for i in 0u64..8 { ground[i]= -1.0+(1.0+now[i][0]*sin)/cos }
+        f.look(now,ground,[0.0;3])
+        if t==399 {
+            for i in 0u64..8 { assert (now[i][1]-ground[i]).abs()<0.006 }
+            assert (now[0][1]-now[4][1]).abs()>0.04
+        }
+    }
+    assert f.deep<0.002 && f.touch>600 && f.slid/f.touch.to_f64()<0.0012 && top>0.0
+}
+
+test "feet follow the bank of a stream down to its bed" {
+    let (s,payload)=world(15,[[0,-6,2,0,0]],[[1,1,0,0,0,0,100,0]],"@beds 2\n0 0 -200 80 10 20\n0 0 200 80 10 20\n")
+    let st=fresh(payload,s)
+    let f=Feet {}
+    let deepest=0.0f64
+    for t in 0i32..900 {
+        assert play.step(mut s,0,if t<60 || t>700 { 0 } else { 100 },0)
+        st.tick(s,play.Land {},[],false)
+        let now=corners(drawn(mut st,s,0),s.objects[0])
+        let ground=[0.0f64;8]
+        for i in 0u64..8 { ground[i]=play.bed_at(s,now[i][0],now[i][2]) }
+        f.look(now,ground,[0.0;3])
+        deepest=lower(deepest,s.objects[0].y)
+    }
+    assert deepest< -0.8 && f.touch>1500
+    assert f.deep<0.03 && f.gap<0.12
+}
+
+/// How far the hips sink below the clip in the ticks after a jump.
+priv fn dip(tune:str) -> f64 {
+    let (s,payload)=world(20,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],tune)
+    let st=fresh(payload,s)
+    for _ in 0i32..5 { assert play.step(mut s,0,0,4); st.tick(s,play.Land {},[],false) }
+    let low=1.0f64
+    let landed=false
+    for _ in 0i32..500 {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        landed=landed || s.grounded!=0
+        if landed { low=lower(low,drawn(mut st,s,0)[7].to_f64()) }
+    }
+    assert landed && near3(drawn(mut st,s,0)[7].to_f64(),0.0,0.01)
+    -low
+}
+
+test "knees take a landing, as much as the author wants" {
+    let usual=dip("")
+    let none=dip("@figure 1\n1 1 100 45 100 100 0 100 100 60 0\n")
+    assert usual>0.04 && usual<0.25 && none<0.02
+}
+
+priv fn head_turn(rows:Vec<f32>) -> f64 { play.atan2(rows[2*12+2].to_f64(),rows[2*12+10].to_f64()) }
+
+test "a head follows an enemy, and stays when the author says so" {
+    for (look,most) in [(100i32,true),(0i32,false)] {
+        let (s,payload)=world(20,[[0,0,2,0,0],[3,2,2,180,0]],[[1,1,0,0,0,0,100,0],[2,5,0,0,0,0,100,0]],"@figure 1\n1 1 100 45 100 100 100 100 $look 60 0\n")
+        let st=fresh(payload,s)
+        let yaw=s.objects[0].yaw
+        for _ in 0i32..200 { assert play.step(mut s,0,0,0); st.tick(s,play.Land {},[],false) }
+        let want=around(play.atan2(3.0,2.0)-yaw)
+        let got=head_turn(drawn(mut st,s,0))
+        assert if most { got*want>0.0 && got.abs()>0.5 } else { got.abs()<0.05 }
+    }
+}
+
+test "a figure that is off is left to its clips" {
+    let (s,payload)=world(20,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],"@figure 1\n1 0 100 45 100 100 100 100 100 60 0\n")
+    let st=fresh(payload,s)
+    let out=Vec.filled(13*12,0.0f32)
+    assert st.pose(1,0.0,0.0,0.0,0.0,2.0,1.0,mut out.view_of_mut())==0
+}
+
+test "the same ticks give the same poses, and a game does not notice" {
+    let (s,payload)=world(30,[[0,0,2,0,0],[4,1,2,0,0]],[[1,1,0,0,0,0,100,0],[2,5,3,15,60,0,100,0]],"")
+    let t=s.clone()
+    let (a,b)=(fresh(payload,s),fresh(payload,s))
+    for k in 0i32..400 {
+        let (x,z)=(if k%160<100 { 100i32 } else { 0i32 },if k%90<30 { -100i32 } else { 0i32 })
+        let keys=if k%130==0 { 4u32 } else { 0u32 }
+        assert play.step(mut s,x,z,keys) && play.step(mut t,x,z,keys)
+        a.tick(s,play.Land {},[],false)
+        b.tick(s,play.Land {},[],false)
+        // One of them is also drawn between the ticks, at any rate.
+        for _ in 0i32..k%3 { let _=drawn(mut b,s,0) }
+        assert drawn(mut a,s,0)==drawn(mut b,s,0) && play.digest(s)==play.digest(t)
+    }
+}
+
+test "all numbers stay finite when a figure is thrown about" {
+    let (s,payload)=world(30,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],"")
+    let st=fresh(payload,s)
+    for k in 0i32..300 {
+        s.tick+=1
+        s.objects[0].x=if k%50<25 { 0.0 } else { (k%7).to_f64()*0.4 }
+        s.objects[0].y=(k%11).to_f64()*0.3
+        s.objects[0].yaw=k.to_f64()*0.7
+        s.objects[0].scale=if k%40==0 { 0.02 } else { 1.0 }
+        s.objects[0].flags=((k/9)%9).to_u32()*256+(if k%31==0 { 4u32 } else { 0u32 })
+        st.tick(s,play.Land {},[],k%97==0)
+        for v in drawn(mut st,s,0) { assert v.is_finite() && v.abs()<50.0 }
+    }
+}
+
+// ---- Life and changes of clip --------------------------------------------
+
+// A man whose forearms are called otherwise, so he has no arms but something loose.
+priv fn man_with(left:[str;2],right:[str;2]) -> Vec<str> {
+    let names=plain_names()
+    names[9]=left[0].clone(); names[10]=left[1].clone(); names[11]=right[0].clone(); names[12]=right[1].clone()
+    names
+}
+
+/// Shows a man for a while and gives every pose to `look`: tick, rows, body.
+priv fn watch(move names:Vec<str>,tune:str,ticks:i32,x:i32) -> (Vec<Vec<f32>>,Vec<play.Object>) {
+    let (s,payload)=world(30,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],tune)
+    let st=open(payload.view_of())
+    assert st.model(0,man_of(move names))==2
+    st.tick(s,play.Land {},[],true)
+    let rows:Vec<Vec<f32>> = []
+    let bodies:Vec<play.Object> = []
+    for k in 0i32..ticks {
+        assert play.step(mut s,if k<ticks/2 { 0i32 } else { x },0,0)
+        st.tick(s,play.Land {},[],false)
+        rows.push(drawn(mut st,s,0))
+        bodies.push(s.objects[0])
+    }
+    (move rows,move bodies)
+}
+
+/// How far the origin of a joint gets around while somebody stands.
+priv fn roams(rows:Vec<Vec<f32>>,j:u64) -> f64 {
+    let (low,high)=([1e9f64;3],[-1e9f64;3])
+    for r in rows { let p=carry3(load_pose(r.view_of(),j*12),JOINT_AT[j]); for k in 0u64..3 { low[k]=lower(low[k],p[k]); high[k]=higher(high[k],p[k]) } }
+    length3(less(high,low))
+}
+
+test "who stands breathes and shifts the weight over feet that stay, unless told not to" {
+    let (rows,bodies)=watch(plain_names(),"",1500,0)
+    let far=roams(rows,2)
+    assert far>0.006 && far<0.08
+    let f=Feet {}
+    for i in 200u64..rows.len() { f.look(corners(rows[i],bodies[i]),[0.0;8],[0.0;3]) }
+    assert f.slid/f.touch.to_f64()<0.00005 && f.deep<0.001 && f.gap<0.001
+    let (still,_)=watch(plain_names(),"@figure 1\n1 1 100 45 100 100 100 100 100 60 0 0 1 100 100 1\n",900,0)
+    assert roams(still,2)<0.0005
+}
+
+test "names and shapes tell what is loose, and forearms are not" {
+    let m=man_of(man_with(["Hair_01","Hair_02"],["Ear.R","Cape"])) ?? { assert false; return }
+    assert m.body.loose.len()==4 && m.body.loose[1].joint==11 && m.body.loose[0].line==2.0 && m.body.loose[2].deep==1 && m.body.loose[3].back
+    let n=man_of(plain_names()) ?? { assert false; return }
+    assert n.body.loose.is_empty() && !hangs("forearm") && !hangs("upperarm") && !hangs("earth") && hangs("eartip") && hangs("tail")
+}
+
+/// The first loose joint against the chest.
+priv fn turn_of(rows:Vec<f32>) -> f64 { length3(spin_of(after(back_turn(turn_in(rows.view_of(),12)),turn_in(rows.view_of(),9*12)))) }
+
+test "hair trails behind a start and comes to rest, without springs it is stiff" {
+    let names=man_with(["Hair_01","Hair_02"],["Prop_01","Prop_02"])
+    let (rows,_)=watch(names.clone(),"@figure 1\n1 1 100 45 100 100 100 100 100 60 0 0 1 100 100 1\n",480,100)
+    let most=0.0f64
+    for r in rows { most=higher(most,turn_of(r)) }
+    assert turn_of(rows[200])<0.01 && most>0.08 && most<0.7
+    let (stiff,_)=watch(move names,"@figure 1\n1 1 100 45 100 100 100 100 100 60 0 0 1 0 100 1\n",480,100)
+    for r in stiff { assert turn_of(r)<0.001 }
+}
+
+test "eyes shut now and then for a moment" {
+    let names=man_with(["Prop_01","Prop_02"],["Prop_03","eyes"])
+    for (tune,some) in [("",true),("@figure 1\n1 1 100 45 100 100 100 100 100 60 0 100 0 100 100 1\n",false)] {
+        let (rows,_)=watch(names.clone(),tune,1600,0)
+        let (shut_,least)=(0i32,1.0f64)
+        for r in rows {
+            let k=load_pose(r.view_of(),12*12)
+            let tall=length3([k[1],k[5],k[9]])
+            if tall<0.5 { shut_+=1 }
+            least=lower(least,tall)
+        }
+        assert if some { shut_>10 && shut_<120 && least<0.12 } else { shut_==0 && least>0.99 }
+    }
+}
+
+/// The largest move of a hand in one tick, from standing into a run and a dash.
+priv fn jump(tune:str) -> f64 {
+    let (s,payload)=world(30,[[0,0,2,0,0]],[[1,1,0,0,0,0,100,0]],tune)
+    let st=fresh(payload,s)
+    let most=0.0f64
+    let last=drawn(mut st,s,0)
+    for k in 0i32..260 {
+        assert play.step(mut s,100,0,if k%120==60 { 4u32 } else { 0u32 })
+        st.tick(s,play.Land {},[],false)
+        let now=drawn(mut st,s,0)
+        let (a,b)=(carry3(load_pose(last.view_of(),10*12),[0.17,0.4,0.0]),carry3(load_pose(now.view_of(),10*12),[0.17,0.4,0.0]))
+        most=higher(most,length3(less(a,b)))
+        last=move now
+    }
+    most
+}
+
+test "a change of clip goes on where the last one was, and can also cut" {
+    let (smooth,cut)=(jump(""),jump("@figure 1\n1 1 100 45 100 100 100 100 100 60 0 100 1 100 0 1\n"))
+    assert smooth<0.08 && cut>1.3*smooth
+}
+
+test "a heel comes down before its ankle reaches the hip, and never with a jump" {
+    let m=man_of(plain_names()) ?? { assert false; return }
+    let l=limb_in(m,m.body.legs[0],m.frames.view_of(),0)
+    // On its toes, and once so far over them that the ankle is in front.
+    for tilt in [0.8f64,1.3] {
+        let s=Step { hold:1.0,at:[l.tip[0],0.0,0.10],weight:1.0,tilt,floor:0.0,plant:1.0,load:1.0 }
+        let pose=foot_pose(l,s)
+        let steep=carry3(pose,l.ankle)[1]
+        let last=[0.0f64;3]
+        for i in 0u64..=200 {
+            // The hips come down onto it.
+            let hip=[l.hip[0],0.48-0.0016*i.to_f64(),0.0]
+            let deep=0.30
+            let f=if hip[1]-steep<deep { heel_down(l,s,pose,hip,deep,0.42) } else { pose }
+            let ankle=carry3(f,l.ankle)
+            for q in [l.heel,l.tip,l.edge[0],l.edge[4]] { assert carry3(f,q)[1]> -0.0005 }
+            if i>0 { assert length3(less(ankle,last))<0.008 }
+            last=ankle
+        }
+        assert last[1]<steep-0.03
+    }
+    // A flat foot has no heel to lower.
+    let s=Step { hold:1.0,at:[l.tip[0],0.0,0.10],weight:1.0,floor:0.0,plant:1.0,load:1.0 }
+    let flat=foot_pose(l,s)
+    assert length3(less(carry3(heel_down(l,s,flat,[l.hip[0],0.2,0.0],0.3,0.42),l.ankle),carry3(flat,l.ankle)))<0.001
+}
+
+test "short legs swing clear of the edge of a high step" {
+    // A step of 0.3 m for somebody 1 m tall. While a sole swings, it neither cuts into a tread nor scrapes over it.
+    let items:Vec<[i32;5]> = [[0,0,2,0,0]]
+    let parts:Vec<[i32;8]> = [[1,1,0,0,0,0,50,0]]
+    for k in 0i32..5 { items.push([4+k,0,1,0,1]); parts.push([k+2,17,0,0,0,0,30,3*k]) }
+    let (s,payload)=world(18,items.view_of(),parts.view_of(),"")
+    let st=fresh(payload,s)
+    let last=[[0.0f64;3];8]
+    let (deep,scraped)=(0.0f64,0i32)
+    for t in 0i32..620 {
+        assert play.step(mut s,100,0,0)
+        st.tick(s,play.Land {},[],false)
+        let now=corners(drawn(mut st,s,0),s.objects[0])
+        for i in 0u64..8 {
+            let ground=0.0f64
+            for k in 0u64..5 {
+                let left=4.0+k.to_f64()-0.9
+                if now[i][0]>left && now[i][0]<left+1.8 && now[i][2].abs()<0.9 { ground=0.3*(k+1).to_f64() }
+            }
+            let gap=now[i][1]-ground
+            deep=higher(deep,-gap)
+            if t>5 && gap<0.005 && now[i][0]-last[i][0]>0.010 { scraped+=1 }
+        }
+        last=now
+    }
+    assert s.objects[0].y>1.4 && deep<0.002 && scraped==0
+}
+
+test "a knee never follows a clip that bends it a little the wrong way" {
+    // Two clips mixed can leave a knee just behind the line from hip to ankle. In a crouch it still points ahead.
+    let (hip,ankle,goal)=([0.0f64,0.5,0.0],[0.0f64,0.06,0.0],[0.0f64,0.2,0.05])
+    let last=[0.0f64;3]
+    for i in 0u64..=60 {
+        let knee=[0.004f64,0.28,0.03-0.0015*i.to_f64()]
+        let pole=knee_pole(hip,knee,ankle,goal,0.0,0.42,[0.0,1.0])
+        let pose=engine.foot_leg(hip,pole,engine.SolePose { point:goal },0.22,0.22,0.0) catch { engine.FootingError { .. } => { assert false; return } }
+        assert pose.knee[2]>0.12
+        if i>0 { assert length3(less(pose.knee,last))<0.02 }
+        last=pose.knee
+    }
+    // A knee that points to the side in its clip still does.
+    let aside=knee_pole(hip,[0.1f64,0.28,-0.02],ankle,goal,0.0,0.42,[0.0,1.0])
+    assert aside[0]>0.3
+}

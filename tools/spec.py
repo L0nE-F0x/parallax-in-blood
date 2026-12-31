@@ -62,6 +62,12 @@ def validate(data, spec):
         value(key, v, spec["properties"][key])
 
 
+# What a text looks like, for refusals only. The published list of tools stays short.
+FORMS = {"moments": 'Use "title", "end", a tick such as "240", or with levels "2-240" and "1-card".',
+         "size": 'Use a size such as "1920x1080".', "revision": "Take it from project_inspect.",
+         "sha256": "Use the 64 hexadecimal digits of the file's SHA-256."}
+
+
 def value(key, v, rule):
     if "anyOf" in rule:
         errors = []
@@ -82,7 +88,9 @@ def value(key, v, rule):
     elif kind == "boolean":
         check(type(v) is bool, f"{key} must be a boolean.")
     elif kind == "string":
-        hint = f"Use one of {', '.join(rule['enum'])}." if "enum" in rule else rule.get("description", "")
+        hint = f"Use one of {', '.join(rule['enum'])}." if "enum" in rule else rule.get("description", "") or FORMS.get(key.split("[")[0], "")
+        if type(v) in (int, float):
+            hint = f'Write it as text, "{v}". {hint}'.strip()
         check(isinstance(v, str) and ("maxLength" not in rule or len(v) <= rule["maxLength"])
               and ("enum" not in rule or v in rule["enum"])
               and ("pattern" not in rule or re.fullmatch(rule["pattern"], v)), f"Invalid {key}. {hint}".strip())

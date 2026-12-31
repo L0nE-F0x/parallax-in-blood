@@ -22,7 +22,7 @@ function readSteps(steps,least,inside=''){
   let ticks=0;
   const rows=steps.map((step,i)=>{
     const where=inside+'step '+(i+1);
-    fields(step,['ticks','x','z','dash','action','jump','turn','tilt'],where);
+    fields(step,['ticks','x','z','dash','action','jump','turn','tilt','pick'],where);
     const {x=0,z=0}=step;
     check(integer(step.ticks,1,MAX_TICKS),where+'.ticks must be 1..'+MAX_TICKS);
     check(integer(x,-100,100)&&integer(z,-100,100),where+' axes must be integers from -100 to 100');
@@ -31,6 +31,8 @@ function readSteps(steps,least,inside=''){
       check(step[name]===undefined||typeof step[name]==='boolean',where+'.'+name+' must be true or false');
       if(step[name])bits|=buttons[name];
     }
+    // An offer of a shop or the bag, in the bits of play/offers.blood.
+    if(step.pick!==undefined){check(integer(step.pick,1,31),where+'.pick must be 1..31');bits|=step.pick<<3;}
     // Where the player looks, in 4096ths of a full turn. The bits are those of play/camera.blood.
     const {turn,tilt=0}=step;
     if(turn!==undefined||step.tilt!==undefined){

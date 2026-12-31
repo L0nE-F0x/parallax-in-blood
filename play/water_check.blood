@@ -1,0 +1,106 @@
+namespace play
+
+// What does not fit together in the rows of the system `water`. Faults stop
+// the game from starting. Doubts are for whoever makes the scene.
+priv fn in_basin(doc:Doc,basin:[i32],id:i32) -> bool {
+    let b=place(doc,basin[0]) ?? return false
+    let p=place(doc,id) ?? return false
+    let (x,z)=((p.x-b.x)*20,(p.z-b.z)*20)
+    x>= -basin[W_WIDTH] && x<basin[W_WIDTH] && z>= -basin[W_LENGTH] && z<basin[W_LENGTH]
+}
+
+priv fn basin_over(doc:Doc,rows:Vec<Vec<i32>>,id:i32) -> Option<u64> {
+    for i in 0u64..rows.len() { if rows[i][W_PART]==PART_BASIN && in_basin(doc,rows[i],id) { return .Some(i) } }
+    .None
+}
+
+priv fn metres_of(tenths:i32) -> str { if tenths%10==0 { "${tenths/10}" } else { "${tenths/10}.${tenths%10}" } }
+
+priv fn water_faults(doc:Doc,mut out:Vec<Issue>) {
+    let rows=doc.systems[doc.table(WATER) ?? return].rows.clone()
+    let cells=0i64
+    let basins=0u64
+    for r in rows {
+        let id=r[0]
+        let name=WATER_PARTS[r[W_PART].to_u64()]
+        if place(doc,id).is_none() { report(mut out,"water",id,"@water names $id, which is no placement. Add it or remove the row.") ; return }
+        let c=if doc.find(id) is .Some(k) { doc.components[k] } else { component(id,SCENERY) }
+        if is_template(c) && r[W_PART]!=PART_FLOAT {
+            report(mut out,"water",id,"$id is a template, which is never in the game, so it cannot be a $name. Use a placement such as a zone.")
+        }
+        if r[W_PART]!=PART_BASIN { continue }
+        basins+=1
+        for side in [W_WIDTH,W_LENGTH] {
+            if r[side]%r[W_GRID]!=0 {
+                let near=std.num.max(1,(r[side]+r[W_GRID]/2)/r[W_GRID])*r[W_GRID]
+                report(mut out,"water",id,"Basin $id is ${metres_of(r[side])} m along ${if side==W_WIDTH { "x" } else { "z" }}, which is no whole number of cells of ${metres_of(r[W_GRID])} m. Use $near, which is ${metres_of(near)} m.")
+            }
+        }
+        cells+=(r[W_WIDTH]/r[W_GRID]).to_i64()*(r[W_LENGTH]/r[W_GRID]).to_i64()
+        if r[W_LEVEL]>r[W_FLOOR]+POND_DEEP { report(mut out,"water",id,"Basin $id is ${metres_of(r[W_LEVEL]-r[W_FLOOR])} m deep. Use at most ${POND_DEEP/10} m of water over its floor.") }
+        for o in rows {
+            if o[W_PART]!=PART_BASIN || o[0]>=id { continue }
+            let (a,b)=(place(doc,id) ?? continue,place(doc,o[0]) ?? continue)
+            if (a.x-b.x).abs()*20<r[W_WIDTH]+o[W_WIDTH] && (a.z-b.z).abs()*20<r[W_LENGTH]+o[W_LENGTH] {
+                report(mut out,"water",id,"Basins ${o[0]} and $id overlap. Use one basin with walls and doors in it, or move them apart and join them with a pipe.")
+            }
+        }
+    }
+    if basins==0 { report(mut out,"water",0,"The water system has no basin. Give a placement the part basin.") }
+    if basins>PONDS { report(mut out,"water",0,"The scene has $basins basins. Use at most $PONDS. Walls and doors divide a basin.") }
+    if rows.len()-basins>WORKS { report(mut out,"water",0,"The water system has ${rows.len()-basins} rows beside basins. Use at most $WORKS.") }
+    if cells>POND_CELLS.to_i64() { report(mut out,"water",0,"All basins together have $cells cells. Use at most $POND_CELLS: a larger grid, or less width and length.") }
+    if !out.is_empty() { return }
+    for r in rows { if r[W_PART]!=PART_BASIN { work_fault(doc,rows,r,mut out) } }
+}
+
+priv fn work_fault(doc:Doc,rows:Vec<Vec<i32>>,r:[i32],mut out:Vec<Issue>) {
+    let id=r[0]
+    let part=r[W_PART]
+    let name=WATER_PARTS[part.to_u64()]
+    let c=if doc.find(id) is .Some(k) { doc.components[k] } else { component(id,SCENERY) }
+    if part==PART_FLOAT {
+        if c[1]!=CRATE && c[1]!=PLATFORM { report(mut out,"water",id,"$id floats, so its role must be crate or platform.") }
+        else if c[1]==PLATFORM && c[2]!=STILL { report(mut out,"water",id,"$id floats and also has the motion ${MOTIONS[c[2].to_u64()]}. Set its motion to still, and the water moves it.") }
+        return
+    }
+    let over=basin_over(doc,rows,id) ?? {
+        report(mut out,"water",id,"The $name $id stands in no basin. Move it over the water, or make a basin larger.")
+        return
+    }
+    let floor=rows[over][W_FLOOR]
+    let least=if floor==0 && doc.table(BEDS).is_some() { -(BED_DEEP*10.0).to_i32() } else { floor+1 }
+    if (part==PART_SOURCE || part==PART_GAUGE || part==PART_FILL) && !within(r[W_LEVEL],least,floor+POND_DEEP) {
+        let what=match part { PART_SOURCE => "stops filling", PART_GAUGE => "waits for", _ => "fills up to" }
+        report(mut out,"water",id,"Set level of the $name $id to the height at which it $what: $least..${floor+POND_DEEP} tenths of a metre over the ground here.")
+    }
+    if part==PART_GAUGE && c[1]!=ZONE { report(mut out,"water",id,"$id is a gauge, so its role must be zone. The water enters it, and rules wait for entered.") }
+    if part==PART_PIPE {
+        if r[W_LINK]==0 || r[W_LINK]==id || basin_over(doc,rows,r[W_LINK]).is_none() {
+            report(mut out,"water",id,"The pipe $id needs its other end. Set link to another placement that stands in a basin.")
+        }
+    }
+}
+
+/// What a scene with this water does at tick 0.
+priv fn water_doubts(doc:Doc,s:State,mut out:Notes) {
+    if !uses(s,WATER) { return }
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        let wet=0u32
+        for iz in 0u32..p.nz {
+            for ix in 0u32..p.nx {
+                if ix>0 && iz>0 && ix+1<p.nx && iz+1<p.nz { continue }
+                if s.parts.water.cells[(p.first+iz*p.nx+ix).to_u64()].h>0.01 { wet+=1 }
+            }
+        }
+        if wet==0 { continue }
+        let row=doc.systems[doc.table(WATER) ?? return].rows.clone()
+        let id=for r in row {
+            if r[W_PART]!=PART_BASIN { continue }
+            let b=place(doc,r[0]) ?? continue
+            if pond_at(s,b.x.to_f64(),b.z.to_f64())==.Some(n) { break r[0] }
+        } else { 0i32 }
+        note(mut out,false,"water_edge",id,"The water of basin $id reaches its edge in $wet cells and stands there as if behind glass. Put walls just inside the edge, or let the basin end where walls stand.")
+    }
+}

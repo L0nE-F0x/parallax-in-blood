@@ -18,25 +18,35 @@
 #define STBI_NO_LINEAR
 #include "stb_image.h"
 
-enum { SLOTS=512, LODS=3, BATCHES=SLOTS*LODS, FLOATS=10, STRIDE=FLOATS*sizeof(float), MAX_MAP=1024 };
+enum { SLOTS=512, LODS=3, BATCHES=SLOTS*LODS, FLOATS=10, STRIDE=FLOATS*sizeof(float), MAX_MAP=2048,
+       TILES=16, TILE=64, PAINT=32, PAINTS=16, PICTURES=PAINTS*4, GLOW_MAP=19, RELIEF_MAP=18 };   // as in regions/simplify.blood
 typedef struct { GLuint array,vertices,elements; GLsizei count; size_t bytes; } Part;
-typedef struct { Part part[LODS]; GLuint maps[2]; int side[2][2]; size_t bytes; float factors[11]; bool ready; } Kind;
-typedef struct { GLuint id; GLint camera,rays,eye,land,look,light,lights,tint,gloss; } Program;
-enum { OBJECT, DEPTH, GROUND, SKY, PROGRAMS };
+// One material: its factors, its pictures or 0, and its indices in each copy.
+typedef struct { float factors[11],cover[12]; GLuint maps[4]; GLsizei count[LODS]; bool cut; } Shade;
+typedef struct { Part part[LODS]; GLuint maps[PICTURES]; int side[PICTURES][2]; Shade shade[PAINTS]; int shades; size_t bytes; bool ready; } Kind;
+typedef struct { GLuint id; GLint camera,rays,eye,land,look,light,lights,tint,gloss,glow,cut,cover,beds,hills,gale; } Program;
+enum { OBJECT, DEPTH, CUT, GROUND, SKY, HOLLOW, HILLY, RISE, PROGRAMS };   // HOLLOW is the ground with beds, HILLY land with a shape and RISE its shadow
 
 static struct {
     bool open,cast;
+    int tiles;          // of the shadow map to draw: 1 near, 2 far
     Kind kinds[SLOTS];
     Program programs[PROGRAMS];
-    GLuint empty,white,ground,depth,target,instances[2];
-    int side;
+    GLuint empty,white,ground,depth,target,heights,instances[2];
+    int side,blocks,hilly;      // squares with heights now
+    unsigned char tile[TILES*TILES];
+    float sharp;
     size_t bytes,capacity[2];
     float land[4],lights[2][16];
     unsigned runs[2][BATCHES*2];
     unsigned draws,triangles;
+    float breath;               // seconds of the wind in the near tile
 } region;
 
 bool regions_active(void) { return region.open; }
+
+static float beds[200];
+void regions_beds(const float *rows) { memcpy(beds,rows,sizeof beds); }
 
 static GLuint stage(const char *source,const char *name,GLenum type) {
     char log[4096],*text=NULL;
@@ -68,7 +78,12 @@ static bool link_program(Program *p,const char *source,const char *vertex,const 
     if(f) glDeleteShader(f);
     GLint ok=0;
     if(p->id) glGetProgramiv(p->id,GL_LINK_STATUS,&ok);
-    if(!ok) return false;
+    if(!ok) {
+        char log[4096]="";
+        if(p->id) glGetProgramInfoLog(p->id,sizeof log,NULL,log);
+        fprintf(stderr,"regions.glsl %s\n%s\n",vertex,log);
+        return false;
+    }
     p->camera=glGetUniformLocation(p->id,"camera");
     p->rays=glGetUniformLocation(p->id,"rays");
     p->eye=glGetUniformLocation(p->id,"eye");
@@ -78,11 +93,17 @@ static bool link_program(Program *p,const char *source,const char *vertex,const 
     p->lights=glGetUniformLocation(p->id,"LIGHTS");
     p->tint=glGetUniformLocation(p->id,"tint");
     p->gloss=glGetUniformLocation(p->id,"gloss");
+    p->glow=glGetUniformLocation(p->id,"glow");
+    p->cut=glGetUniformLocation(p->id,"cut");
+    p->cover=glGetUniformLocation(p->id,"cover");
+    p->beds=glGetUniformLocation(p->id,"beds");
+    p->hills=glGetUniformLocation(p->id,"hills");
+    p->gale=glGetUniformLocation(p->id,"gale");
     glUseProgram(p->id);
     // Units 0 and 1 are free inside the scene pass. The finish pass binds its own.
-    const char *names[]={"albedoMap","surfaceMap","shadowMap","landShadow","groundMap"};
-    const int units[]={0,1,6,LAND_SHADOW,LAND_MAP};
-    for(int i=0;i<5;i++) {
+    const char *names[]={"albedoMap","surfaceMap","shadowMap","landShadow","groundMap","glowMap","reliefMap","heightMap"};
+    const int units[]={0,1,6,LAND_SHADOW,LAND_MAP,GLOW_MAP,RELIEF_MAP,LAND_HEIGHTS};
+    for(int i=0;i<8;i++) {
         GLint at=glGetUniformLocation(p->id,names[i]);
         if(at>=0) glUniform1i(at,units[i]);
     }
@@ -112,6 +133,31 @@ static char *shader_text(const char *name) {
     return source;
 }
 
+static bool link_ground(Program *to,const char *source,GLuint cast) {
+    return link_program(&to[GROUND],source,"GROUND_VERT","GROUND_FRAG",cast) &&
+           link_program(&to[HOLLOW],source,"GROUND_VERT","GROUND_FRAG\n#define BEDS",cast) &&
+           link_program(&to[HILLY],source,"GROUND_VERT\n#define HILLS","GROUND_FRAG\n#define HILLS\n#define BEDS",cast);
+}
+bool regions_repaint(void) {
+    if(!region.open) return true;
+    char *source=shader_text("regions.glsl"),*lighting=shader_text("lighting.frag");
+    GLuint cast=lighting?stage(lighting,NULL,GL_FRAGMENT_SHADER):0;
+    Program next[PROGRAMS]={0};
+    bool ok=source && cast && link_ground(next,source,cast);
+    if(cast) glDeleteShader(cast);
+    SDL_free(source);
+    SDL_free(lighting);
+    const int which[]={GROUND,HOLLOW,HILLY};
+    for(int i=0;i<3;i++) {
+        Program *p=&region.programs[which[i]];
+        GLuint old=ok?p->id:next[which[i]].id;
+        prop_forget_receiver(old);
+        glDeleteProgram(old);
+        if(ok) *p=next[which[i]];
+    }
+    return ok;
+}
+
 int px_region_open(int quality) {
     if(region.open || (unsigned)quality>2) return -1;
     char *source=shader_text("regions.glsl"),*lighting=shader_text("lighting.frag");
@@ -120,7 +166,9 @@ int px_region_open(int quality) {
     region.open=true;
     bool ok=source && cast && link_program(&region.programs[OBJECT],source,"OBJECT_VERT","OBJECT_FRAG",cast) &&
             link_program(&region.programs[DEPTH],source,"DEPTH_VERT","DEPTH_FRAG",0) &&
-            link_program(&region.programs[GROUND],source,"GROUND_VERT","GROUND_FRAG",cast) &&
+            link_program(&region.programs[CUT],source,"CUT_VERT","CUT_FRAG",0) &&
+            link_ground(region.programs,source,cast) &&
+            link_program(&region.programs[RISE],source,"GROUND_VERT\n#define HILLS","RISE_FRAG\n#define BEDS",0) &&
             link_program(&region.programs[SKY],source,"SKY_VERT","SKY_FRAG",cast);
     if(cast) glDeleteShader(cast);
     SDL_free(source);
@@ -131,9 +179,13 @@ int px_region_open(int quality) {
     region.white=image(1,1,white,true,false);
     region.ground=image(1,1,meadow,false,false);
     region.land[2]=1.f;
+    region.blocks=quality?32:16;
     glGenVertexArrays(1,&region.empty);
     glGenBuffers(2,region.instances);
     region.side=quality==0?1024:2048;
+    GLfloat most=1.f;
+    if(quality) glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY,&most);
+    region.sharp=glGetError()==GL_NO_ERROR?fminf(most,quality==2?16.f:8.f):1.f;
     glGenTextures(1,&region.depth);
     glBindTexture(GL_TEXTURE_2D,region.depth);
     glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT24,region.side*2,region.side,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,NULL);
@@ -165,9 +217,9 @@ static void free_kind(Kind *k) {
         if(p->vertices) glDeleteBuffers(1,&p->vertices);
         if(p->elements) glDeleteBuffers(1,&p->elements);
     }
-    for(int i=0;i<2;i++) if(k->maps[i]) glDeleteTextures(1,&k->maps[i]);
+    glDeleteTextures(PICTURES,k->maps);  // ignores zeros
     region.bytes-=k->bytes;
-    *k=(Kind){0};
+    memset(k,0,sizeof *k);
 }
 
 void regions_close(void) {
@@ -177,8 +229,8 @@ void regions_close(void) {
         prop_forget_receiver(region.programs[i].id);
         glDeleteProgram(region.programs[i].id);
     }
-    GLuint textures[]={region.white,region.ground,region.depth};
-    glDeleteTextures(3,textures);
+    GLuint textures[]={region.white,region.ground,region.depth,region.heights};
+    glDeleteTextures(4,textures);
     glDeleteFramebuffers(1,&region.target);
     glDeleteVertexArrays(1,&region.empty);
     glDeleteBuffers(2,region.instances);
@@ -188,13 +240,13 @@ void px_region_close(void) { regions_close(); }
 
 // Runs on a worker. No GL call and no shared state, so a second one is safe.
 // Halves images until they fit into MAX_MAP, then shrink times more.
-int px_region_decode(const unsigned char *data,size_t n,int shrink,unsigned char *out,size_t room,int *size,size_t ns) {
-    if(!data || !n || n>INT32_MAX || shrink<0 || shrink>4 || !out || !size || ns!=2) return -1;
+int px_region_decode(const unsigned char *data,size_t n,int shrink,int most,unsigned char *out,size_t room,int *size,size_t ns) {
+    if(!data || !n || n>INT32_MAX || shrink<0 || shrink>4 || most<1 || most>MAX_MAP || !out || !size || ns!=2) return -1;
     int w=0,h=0,channels=0;
     if(!stbi_info_from_memory(data,(int)n,&w,&h,&channels) || w<1 || h<1 || w>8192 || h>8192) return -1;
     unsigned char *pixels=stbi_load_from_memory(data,(int)n,&w,&h,&channels,4);
     if(!pixels) return -1;
-    while(w>MAX_MAP || h>MAX_MAP || shrink-->0) {
+    while(w>most || h>most || shrink-->0) {
         if(w==1 && h==1) break;
         int hw=w>1?w/2:1,hh=h>1?h/2:1;
         for(int y=0;y<hh;y++) for(int x=0;x<hw;x++) for(int c=0;c<4;c++) {
@@ -257,10 +309,10 @@ int px_region_mesh(int slot,int lod,const float *v,size_t nv,const unsigned *tri
 }
 
 int px_region_texture(int slot,int which,int w,int h) {
-    if(!region.open || (unsigned)slot>=SLOTS || (unsigned)which>1 || w<1 || h<1 || w>MAX_MAP || h>MAX_MAP) return -1;
+    if(!region.open || (unsigned)slot>=SLOTS || (unsigned)which>=PICTURES || w<1 || h<1 || w>MAX_MAP || h>MAX_MAP) return -1;
     Kind *k=&region.kinds[slot];
     if(k->ready || k->maps[which]) return -1;
-    k->maps[which]=image(w,h,NULL,true,which==0);
+    k->maps[which]=image(w,h,NULL,true,which%4==0 || which%4==3);
     k->side[which][0]=w; k->side[which][1]=h;
     size_t bytes=(size_t)w*(size_t)h*16/3;
     k->bytes+=bytes;
@@ -270,7 +322,7 @@ int px_region_texture(int slot,int which,int w,int h) {
 
 // A band of rows. The caller spreads a large image over several frames.
 int px_region_rows(int slot,int which,int first,int rows,const unsigned char *pixels,size_t n) {
-    if(!region.open || (unsigned)slot>=SLOTS || (unsigned)which>1 || !pixels) return -1;
+    if(!region.open || (unsigned)slot>=SLOTS || (unsigned)which>=PICTURES || !pixels) return -1;
     Kind *k=&region.kinds[slot];
     int w=k->side[which][0],h=k->side[which][1];
     if(!k->maps[which] || first<0 || rows<1 || first>h-rows || n!=(size_t)w*(size_t)rows*4) return -1;
@@ -279,18 +331,43 @@ int px_region_rows(int slot,int which,int first,int rows,const unsigned char *pi
     return glGetError()==GL_NO_ERROR?0:-1;
 }
 
-int px_region_ready(int slot,const float *factors,size_t n) {
-    if(!region.open || (unsigned)slot>=SLOTS || !factors || n!=11) return -1;
+int px_region_ready(int slot,const float *paints,size_t n) {
+    if(!region.open || (unsigned)slot>=SLOTS || !paints || !n || n%PAINT || n>PAINT*PAINTS) return -1;
     Kind *k=&region.kinds[slot];
-    for(int i=0;i<LODS;i++) if(!k->part[i].count) return -1;
-    for(int i=0;i<2;i++) if(k->maps[i]) {
+    k->shades=(int)(n/PAINT);
+    for(int i=0;i<k->shades;i++) {
+        const float *p=paints+i*PAINT;
+        Shade *s=&k->shade[i];
+        memcpy(s->factors,p,sizeof s->factors);
+        memcpy(s->cover,p+20,sizeof s->cover);
+        s->cut=p[18]>0.f;
+        for(int j=0;j<4;j++) {
+            if(!(p[11+j]>=-1.f && p[11+j]<(float)PICTURES)) return -1;
+            s->maps[j]=p[11+j]<0.f?0:k->maps[(int)p[11+j]];
+        }
+        for(int j=0;j<LODS;j++) {
+            if(!(p[15+j]>=0.f && p[15+j]<=16777216.f)) return -1;
+            s->count[j]=(GLsizei)p[15+j];
+        }
+    }
+    for(int i=0;i<LODS;i++) {
+        long long sum=0;
+        for(int j=0;j<k->shades;j++) sum+=k->shade[j].count[i];
+        if(!k->part[i].count || sum!=k->part[i].count) return -1;
+    }
+    for(int i=0;i<PICTURES;i++) if(k->maps[i]) {
         glBindTexture(GL_TEXTURE_2D,k->maps[i]);
         glGenerateMipmap(GL_TEXTURE_2D);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR_MIPMAP_LINEAR);
+        if(region.sharp>1.f) glTexParameterf(GL_TEXTURE_2D,GL_TEXTURE_MAX_ANISOTROPY,region.sharp);
     }
-    memcpy(k->factors,factors,sizeof k->factors);
     k->ready=true;
     return glGetError()==GL_NO_ERROR?0:-1;
+}
+
+/// KiB that a model takes on the GPU, or 0.
+int px_region_weight(int slot) {
+    return region.open && (unsigned)slot<SLOTS?(int)((region.kinds[slot].bytes+1023)/1024):0;
 }
 
 int px_region_drop(int slot) {
@@ -322,12 +399,17 @@ static bool batches(int which,const float *data,size_t n,const unsigned *runs,si
 }
 
 /// What the next px_draw shows. An empty list of shadow runs keeps the last map.
+/// lights ends with the tiles to draw: 1 near, 2 far, 3 both. Returns 1 when an
+/// earlier map still waits to be drawn. It stays, and the caller asks again.
 int px_region_frame(const float *shown,size_t n,const unsigned *runs,size_t nr,const float *cast,size_t nc,
                     const unsigned *cast_runs,size_t ncr,const float *lights,size_t nl) {
-    if(!region.open || !lights || nl!=32 || !batches(0,shown,n,runs,nr)) return -1;
+    if(!region.open || !lights || nl!=34 || !batches(0,shown,n,runs,nr)) return -1;
+    if(ncr && region.cast && lights[32]!=3.f) return glGetError()==GL_NO_ERROR?1:-1;
     if(ncr) {
         if(!batches(1,cast,nc,cast_runs,ncr)) return -1;
         memcpy(region.lights,lights,sizeof region.lights);
+        region.tiles=(int)lights[32];
+        region.breath=lights[33];
         region.cast=true;
     }
     return glGetError()==GL_NO_ERROR?0:-1;
@@ -340,7 +422,35 @@ void px_region_stats(unsigned *out,size_t n) {
     out[2]=region.triangles;
 }
 
-static void draw_batches(int which,const Program *p,bool textured) {
+static void pierce(const Program *p,const Shade *s) {
+    const float cut[4]={s->cut?1.f:0.f,1.f/region.sharp,0.f,0.f};
+    glUniform4fv(p->cut,1,cut);
+    if(s->cut) glUniform4fv(p->cover,3,s->cover);
+}
+
+static void paint(const Program *p,const Shade *s) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,s->maps[0]?s->maps[0]:region.white);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D,s->maps[2]?s->maps[2]:region.white);
+    const float *f=s->factors,gloss[4]={f[4],f[5],f[7],s->maps[1]?f[6]:0.f},glow[4]={f[8],f[9],f[10],s->maps[3]?1.f:0.f};
+    if(s->maps[1]) {
+        glActiveTexture(GL_TEXTURE0+RELIEF_MAP);
+        glBindTexture(GL_TEXTURE_2D,s->maps[1]);
+    }
+    if(s->maps[3]) {
+        glActiveTexture(GL_TEXTURE0+GLOW_MAP);
+        glBindTexture(GL_TEXTURE_2D,s->maps[3]);
+    }
+    glUniform4fv(p->tint,1,f);
+    glUniform4fv(p->gloss,1,gloss);
+    glUniform4fv(p->glow,1,glow);
+    pierce(p,s);
+}
+
+// Shadows need no material but for leaves, which come in a pass of their own.
+typedef enum { PICTURE, SOLID, LEAVES } Pass;
+static void draw_batches(int which,const Program *p,Pass pass) {
     glBindBuffer(GL_ARRAY_BUFFER,region.instances[which]);
     for(int i=0;i<BATCHES;i++) {
         unsigned first=region.runs[which][i*2],count=region.runs[which][i*2+1];
@@ -353,23 +463,32 @@ static void draw_batches(int which,const Program *p,bool textured) {
         glVertexAttribPointer(3,4,GL_FLOAT,GL_FALSE,STRIDE,(const void *)(uintptr_t)(first*STRIDE));
         glVertexAttribPointer(4,4,GL_FLOAT,GL_FALSE,STRIDE,(const void *)(uintptr_t)(first*STRIDE+16));
         glVertexAttribPointer(5,2,GL_FLOAT,GL_FALSE,STRIDE,(const void *)(uintptr_t)(first*STRIDE+32));
-        if(textured) {
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D,k->maps[0]?k->maps[0]:region.white);
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D,k->maps[1]?k->maps[1]:region.white);
-            glUniform4fv(p->tint,1,k->factors);
-            float gloss[4]={k->factors[4],k->factors[5],k->factors[7],0.f};
-            glUniform4fv(p->gloss,1,gloss);
+        size_t at=0;
+        for(int j=0;j<k->shades;j++) {
+            const Shade *s=&k->shade[j];
+            GLsizei n=s->count[i%LODS];
+            const void *from=(const void *)(at*sizeof(GLuint));
+            at+=(size_t)n;
+            if(!n || (pass==SOLID && s->cut) || (pass==LEAVES && !s->cut)) continue;
+            if(pass==PICTURE) paint(p,s);
+            else if(pass==LEAVES) {
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D,s->maps[0]?s->maps[0]:region.white);
+                glUniform4fv(p->tint,1,s->factors);
+                pierce(p,s);
+            } else while(j+1<k->shades && !k->shade[j+1].cut) {     // neighbours go at once
+                n+=k->shade[++j].count[i%LODS];
+                at+=(size_t)k->shade[j].count[i%LODS];
+            }
+            glDrawElementsInstanced(GL_TRIANGLES,n,GL_UNSIGNED_INT,from,(GLsizei)count);
+            region.draws++;
+            region.triangles+=(unsigned)n/3*count;
         }
-        glDrawElementsInstanced(GL_TRIANGLES,part->count,GL_UNSIGNED_INT,NULL,(GLsizei)count);
-        region.draws++;
-        region.triangles+=(unsigned)part->count/3*count;
     }
 }
 
 void regions_shade(int on,int lights,int land) {
-    if(on>=0) glUniform1i(on,region.open);
+    if(on>=0) glUniform1i(on,region.open?region.hilly?2:1:0);
     if(!region.open || (lights<0 && land<0)) return;
     if(lights>=0) glUniformMatrix4fv(lights,2,GL_FALSE,region.lights[0]);
     if(land>=0) glUniform4fv(land,1,region.land);
@@ -377,14 +496,58 @@ void regions_shade(int on,int lights,int land) {
     glBindTexture(GL_TEXTURE_2D,region.depth);
     glActiveTexture(GL_TEXTURE0+LAND_MAP);
     glBindTexture(GL_TEXTURE_2D,region.ground);
+    if(region.hilly) {
+        glActiveTexture(GL_TEXTURE0+LAND_HEIGHTS);
+        glBindTexture(GL_TEXTURE_2D,region.heights);
+    }
     glActiveTexture(GL_TEXTURE0);
 }
 
-static void common(const Program *p,const float *eye,const float *look,const float *camera) {
+// The land has one texel for each line of heights and wraps around every 2048 m,
+// which is more than a host ever shows. No heights make a square flat again.
+int px_region_relief(int rx,int rz,const short *heights,size_t n) {
+    if(!region.open || (n && (!heights || n!=TILE*TILE))) return -1;
+    int x=(rx%TILES+TILES)%TILES,z=(rz%TILES+TILES)%TILES;
+    unsigned char *here=&region.tile[z*TILES+x];
+    if(!n && !*here) return 0;
+    static const short flat[TILE*TILE];
+    if(!region.heights) {
+        void *none=calloc(TILES*TILE*TILES*TILE,sizeof(short));
+        if(!none) return -1;
+        glGenTextures(1,&region.heights);
+        glBindTexture(GL_TEXTURE_2D,region.heights);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_R16I,TILES*TILE,TILES*TILE,0,GL_RED_INTEGER,GL_SHORT,none);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        free(none);
+        region.bytes+=TILES*TILE*TILES*TILE*sizeof(short);
+    }
+    // The middle of the world is the middle of square 0, line 32 of its 64.
+    glBindTexture(GL_TEXTURE_2D,region.heights);
+    glTexSubImage2D(GL_TEXTURE_2D,0,x*TILE,z*TILE,TILE,TILE,GL_RED_INTEGER,GL_SHORT,n?heights:flat);
+    region.hilly+=(n?1:0)-*here;
+    *here=n?1:0;
+    return glGetError()==GL_NO_ERROR?0:-1;
+}
+
+// The rings of squares that make the land, see shaders/regions.glsl.
+static void rise(const Program *p,const float *eye) {
+    const float at[4]={eye[0],eye[2],(float)region.blocks,0};
+    glUniform4fv(p->hills,1,at);
+    glActiveTexture(GL_TEXTURE0+LAND_HEIGHTS);
+    glBindTexture(GL_TEXTURE_2D,region.heights);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP,0,2*(region.blocks+1),52*region.blocks);
+    region.draws++;
+    region.triangles+=(unsigned)(104*region.blocks*region.blocks);
+}
+
+static void common(const Program *p,const float *eye,const float *look,const float *camera,const float *gale) {
     glUseProgram(p->id);
     if(p->eye>=0) glUniform3fv(p->eye,1,eye);
     if(p->land>=0) glUniform4fv(p->land,1,region.land);
+    if(p->gale>=0) glUniform2f(p->gale,gale[0],gale[1]);
     if(p->camera>=0) glUniformMatrix4fv(p->camera,1,GL_FALSE,camera);
+    if(p->beds>=0) glUniform4fv(p->beds,50,beds);
     if(!look) return;
     if(p->look>=0) glUniform4fv(p->look,24,look);
     if(p->lights>=0) {
@@ -420,16 +583,28 @@ int regions_draw(const float *pose,const float *look,float lens,int w,int h) {
         glDepthMask(GL_TRUE);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LESS);
-        glViewport(0,0,region.side*2,region.side);
-        glClear(GL_DEPTH_BUFFER_BIT);
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(1.75f,3.f);
         const float origin[3]={0};
         for(int i=0;i<2;i++) {
+            if(!(region.tiles&1<<i)) continue;
             glViewport(region.side*i,0,region.side,region.side);
+            glScissor(region.side*i,0,region.side,region.side);
+            glEnable(GL_SCISSOR_TEST);
+            glClear(GL_DEPTH_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+            // Trees move in the near tile alone. The far one is drawn too seldom.
+            const float gale[2]={region.breath,i?0.f:prop_gale()[1]};
             // The clip volume ends at the tile, so neither cascade bleeds.
-            common(&region.programs[DEPTH],origin,NULL,region.lights[i]);
-            draw_batches(1,&region.programs[DEPTH],false);
+            common(&region.programs[DEPTH],origin,NULL,region.lights[i],gale);
+            draw_batches(1,&region.programs[DEPTH],SOLID);
+            common(&region.programs[CUT],origin,NULL,region.lights[i],gale);
+            draw_batches(1,&region.programs[CUT],LEAVES);
+            if(region.hilly) {
+                glBindVertexArray(region.empty);
+                common(&region.programs[RISE],origin,NULL,region.lights[i],gale);
+                rise(&region.programs[RISE],pose);
+            }
         }
         glDisable(GL_POLYGON_OFFSET_FILL);
         glBindFramebuffer(GL_FRAMEBUFFER,(GLuint)fbo);
@@ -440,13 +615,15 @@ int regions_draw(const float *pose,const float *look,float lens,int w,int h) {
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
     glClear(GL_DEPTH_BUFFER_BIT);
-    common(&region.programs[OBJECT],pose,look,camera);
-    draw_batches(0,&region.programs[OBJECT],true);
+    common(&region.programs[OBJECT],pose,look,camera,prop_gale());
+    draw_batches(0,&region.programs[OBJECT],PICTURE);
     glBindVertexArray(region.empty);
-    common(&region.programs[GROUND],pose,look,camera);
-    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    const Program *ground=&region.programs[region.hilly?HILLY:beds[0]>0.f?HOLLOW:GROUND];
+    common(ground,pose,look,camera,prop_gale());
+    if(region.hilly) rise(ground,pose);
+    else glDrawArrays(GL_TRIANGLE_STRIP,0,4);
     glDepthFunc(GL_LEQUAL);
-    common(&region.programs[SKY],pose,look,camera);
+    common(&region.programs[SKY],pose,look,camera,prop_gale());
     float rays[9];
     for(int i=0;i<3;i++) { rays[i]=right[i]*tx; rays[3+i]=up[i]*ty; rays[6+i]=ahead[i]; }
     glUniformMatrix3fv(region.programs[SKY].rays,1,GL_FALSE,rays);

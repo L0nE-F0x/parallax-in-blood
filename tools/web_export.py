@@ -23,6 +23,7 @@ else:
 check = pm.check
 MODEL_BYTES = 32 << 20
 TOTAL_BYTES = 48 << 20
+ROOM = 4 << 20          # Sounds in a single file leave at least this for the models.
 MP3_SECONDS = 240
 MODULE = re.compile(r"""\bfrom\s*['"](\.\.?/[A-Za-z0-9_./-]+\.js)['"]""")
 MUSIC = 'browser.mp3'
@@ -201,12 +202,12 @@ def store(package):
         if not package:
             return encode(mime, raw)
         ext = {'model/gltf-binary':'glb','audio/mpeg':'mp3','audio/wav':'wav','application/wasm':'wasm','application/octet-stream':'bin',
-               'font/woff2':'woff2','image/svg+xml':'svg','image/png':'png'}[mime]
+               'font/woff2':'woff2','font/ttf':'ttf','font/otf':'otf','font/woff':'woff','image/svg+xml':'svg','image/png':'png','image/jpeg':'jpg'}[mime]
         return package.asset(ext, raw)
     return resource
 
 
-def dress(base, folder, page, css, package, resource):
+def dress(base, folder, page, css, package, resource, notes=''):
     """Bring the style, fonts and their licences into the page."""
     for font in ('anton-400-normal', 'barlow-700-normal', 'barlow-900-italic'):
         name = font+'.woff2'
@@ -222,7 +223,7 @@ def dress(base, folder, page, css, package, resource):
     if './mark.svg' in page:
         page = page.replace('./mark.svg', resource('image/svg+xml', (folder/'mark.svg').read_bytes()))
     licenses = '\n'.join((base/'arcade'/(font+'-LICENSE.txt')).read_text(encoding='utf8') for font in ('anton','barlow'))
-    return page.replace('</body>', '<pre hidden>'+html.escape(licenses)+'</pre></body>')
+    return page.replace('</body>', '<pre hidden>'+html.escape(licenses)+'</pre>'+notes+'</body>')
 
 
 def seal(base, entry, page, document, package, destination):
@@ -244,6 +245,31 @@ def seal(base, entry, page, document, package, destination):
         output.flush()
         os.fsync(output.fileno())
     return dict(size=len(data), sha256=hashlib.sha256(data).hexdigest())
+
+
+def packing():
+    if __package__:
+        from . import web_pack
+    else:
+        import web_pack
+    return web_pack
+
+
+def plain(raw):
+    return packing().unpack(raw) if raw[:4] == packing().MAGIC else raw
+
+
+def model_file(resource, raw):
+    return resource('model/gltf-binary' if plain(raw) is raw else 'application/octet-stream', raw)
+
+
+def sharp(resource, later):
+    """The real pictures of a model that comes with small ones, for browser/play/packed.js."""
+    rows = []
+    for image, raw in later:
+        width, height = packing().web_fit.pictures_size(raw)
+        rows.append(dict(image=image, bytes=len(raw), width=width, height=height, uri=resource('image/png' if raw[:4] == b'\x89PNG' else 'image/jpeg', raw)))
+    return dict(sharp=rows) if rows else {}
 
 
 def play_check(base, project, folder=None, proof=None):
@@ -298,32 +324,94 @@ def music_and_voices(project):
     return found, cues
 
 
-def world_files(sdk, project, path, resource):
-    """The large world beside a scene, for browser/play/world.js. Nothing for a game that is only a scene."""
+def around(project, path):
+    """The large world beside a scene, checked, with its rows. None for a game that is only a scene."""
     if __package__:
         from . import regions
     else:
         import regions
     world = regions.Regions(project.root, path.relative_to(project.root).as_posix())
     if not (world.folder/regions.INDEX).exists():
-        return {}
+        return None
     problems = world.problems()
     check(not problems, problems[0] if problems else '')
-    _, rows = world.index()
+    return regions, world, world.index()[1]
+
+
+def shown_in(land):
+    """{slot: centimetres} of the highest thing of each model in a large world. A meadow has no single things."""
+    regions, world, rows = land
+    slot, height = (list(regions.FIELDS).index(k) for k in ('slot', 'height'))
+    most = {int(s): 100 for m in world.meadows for s in m['slots']}
+    for row in rows.values():
+        most.update({int(s): max(most.get(int(s), 0), 1) for s in row[-1].split(',') if s != '-'})   # A square can hold only heights.
+    for key in rows:
+        lines = pm.read(world.folder/regions.filename(key), regions.SCENE_LIMIT).split(b'\n')
+        # The things come after the heights.
+        count, _, heights = map(int, lines[1].split())
+        for line in lines[2+heights:2+heights+count]:
+            row = line.split(b' ', 9)
+            most[int(row[slot])] = max(most[int(row[slot])], int(row[height]))
+    return most
+
+
+def fitted(sdk, project, lands, wanted=None, others=0):
+    """The models that this game can show, as small as asked or needed. See tools/web_fit.py.
+
+    Returns {slot: bytes} and the report, and remembers both for the check of the finished files."""
+    if __package__:
+        from . import web_fit
+    else:
+        import web_fit
+    heights, scene, hero, ground = {}, set(), set(), set()
+    for _, _, level in project.levels:
+        components = (level.game or pm.game_scene.Game()).components
+        for item in level.instances:
+            scene.add(item['slot'])
+            heights[item['slot']] = max(heights.get(item['slot'], 1), item['height']*100)
+            if components.get(item['id'], {}).get('role') == 'player':
+                hero.add(item['slot'])
+        # A picture of the ground lies right under the camera. Its model has to be there, though nothing stands in the level.
+        for row in pm.game_module().soils(level):
+            scene.add(row['slot'])
+            hero.add(row['slot'])
+            ground.add(row['slot'])
+            heights[row['slot']] = max(heights.get(row['slot'], 1), row['size'])
+    for land in filter(None, lands):
+        for slot, height in shown_in(land).items():
+            heights[slot] = max(heights.get(slot, 1), height)
+    rows = [dict(slot=slot, name=project.slots[slot], raw=browser_model(sdk/'browser', pm.read(path, pm.MODEL_LIMIT)), metres=heights[slot]/100,
+                 hero=slot in hero, scene=slot in scene) for slot, path in enumerate(project.models()) if slot in heights]
+    models, report = web_fit.fit(sdk, rows, wanted, TOTAL_BYTES-others, web_fit.WIDE if any(lands) else web_fit.ALL)
+    if ground and report is None:
+        # Pictures of the ground are photographs three at a time. They keep their size and are written again as JPEG.
+        light, report = web_fit.fit(sdk, [row for row in rows if row['slot'] in ground], TOTAL_BYTES, TOTAL_BYTES)
+        models.update(light)
+    for slot, raw in models.items():
+        check(len(raw) <= MODEL_BYTES, f"{project.slots[slot]} takes {len(raw)/2**20:.0f} MiB. One model of a browser game can take {MODEL_BYTES >> 20} MiB. Ask for a smaller model_mb.")
+    project.web_models = models, scene
+    return models, report
+
+
+def world_files(sdk, land, count, models, resource, split, shown, scene):
+    """The files of a large world, for browser/play/world.js."""
+    regions, world, rows = land
     blob = 'application/octet-stream'
     out = dict(index=resource(blob, pm.read(world.folder/regions.INDEX, regions.INDEX_LIMIT)),
                rules=resource('application/wasm', (sdk/'browser/regions/regions.wasm').read_bytes()),
                sectors={k: resource(blob, bytes(v)) for k, v in regions.sectors_of(world, rows).items()}, models=[])
-    # The rules compare a model with its hash in the index, so it goes along unchanged.
-    for model in project.models():
-        raw = pm.read(model, pm.MODEL_LIMIT)
-        out['models'].append(dict(file=resource('model/gltf-binary', raw), sha256=hashlib.sha256(raw).hexdigest()))
+    # The index holds no picture of a model, only its reach, so it stays as it is. The page compares the
+    # exported file with this hash. A model that nothing shows stays at home.
+    for slot in range(count):
+        raw = models.get(slot) if slot in shown else None
+        first, later = split.get(slot, (raw, ()))
+        out['models'].append(raw and dict(file=model_file(resource, first), sha256=hashlib.sha256(plain(first)).hexdigest(), bytes=len(first), **(dict(shared=True) if slot in scene else {}), **sharp(resource, later)))
     if (world.folder/regions.GROUND).exists():
         out['ground'] = resource('image/png', pm.read(world.folder/regions.GROUND, regions.GROUND_LIMIT))
     return dict(land=out)
 
 
-def build_game(sdk, project, payload, destination, output_format='html', replay=None, *, backend='webgl2', gpu_effects=False, gpu_contacts=False, gpu_cull=False, shadow_lamp=None, weather_transition=None):
+def build_game(sdk, project, payload, destination, output_format='html', replay=None, *, backend='webgl2', gpu_effects=False, gpu_contacts=False, gpu_cull=False, gpu_light=True, shadow_lamp=None, weather_transition=None, model_mb=None):
     """Write the project object that browser/play/README.md describes, and the page that reads it."""
     if gpu_cull:
         check(backend == "webgpu" and pm.world_module().in_game(project),
@@ -357,36 +445,41 @@ def build_game(sdk, project, payload, destination, output_format='html', replay=
             rows.append(dict(id=item['id'], slot=item['slot'], height=item['height'], **({} if tint == 'none' else {'tint': tint})))
         return dict(placements=rows, texts=[game.texts.get(i, '') for i in range(max(game.texts, default=-1)+1)],
                     settings=game.setting_values(), light=scene.light,
+                    **({"soils": sorted({row['slot'] for row in game_tools.soils(scene)})} if game_tools.soils(scene) else {}),
                     **({"ruleIds": game.rule_ids} if game.rule_ids else {}),
                     **({"starterControls": True} if game.texts.get(5) in CONTROL_HELP.values() else {}),
                     **(dict(lamps=[[int(v) for v in row.split()] for row in game.lamp_rows()]) if game.lamps else {}))
     parts, sizes = [level(scene) for _, _, scene in project.levels], []
-    used, assets = {row['slot'] for part in parts for row in part['placements']}, []
-    for slot, path in enumerate(project.models()):
-        if slot in used:
-            raw = pm.read(path, MODEL_BYTES)
-            sizes.append((slot, project.slots[slot], len(raw)))
-            check(sum(s[2] for s in sizes) <= TOTAL_BYTES,
-                  f"The models of a browser game can take {TOTAL_BYTES/2**20:.0f} MiB together. The largest are "
-                  + ', '.join(f"slot {s} {n} ({b/2**20:.1f} MiB)" for s, n, b in sorted(sizes, key=lambda s: -s[2])[:4])
-                  + '. Use fewer or smaller models, or one model for several placements.')
-            assets.append(dict(slot=slot, uri=resource('model/gltf-binary', browser_model(base, raw)),
-                               **project.scene.materials[slot], glow=0, **skinned(sdk, path, raw)))
-    for part, (_, path, _) in zip(parts, project.levels):
-        part.update(world_files(sdk, project, path, resource))
-    large = any('land' in part for part in parts)
+    lands = [around(project, path) for _, path, _ in project.levels]
+    large = any(lands)
     check(not large or package, 'A game in a large world is exported as a folder. Use format=folder.')
     # A replay is for pictures, and its private copy of the project has no sound files.
     heard, cues = music_and_voices(project) if replay is None else ([], {})
-    if package is None:
-        weights = sorted([(len(raw), row['name']) for row, _, raw, _ in heard] + [(s[2], s[1]) for s in sizes], reverse=True)
-        check(not heard or sum(w[0] for w in weights) <= TOTAL_BYTES,
-              f"A game in one file can take {TOTAL_BYTES/2**20:.0f} MiB of models and sounds. The largest are "
-              + ', '.join(f"{n} ({b/2**20:.1f} MiB)" for b, n in weights[:4]) + '. Export it as a folder with format=folder.')
-    audio = dict(sounds=[dict(id=row['id'], uri=resource(mime, raw), type=mime, kind=row['kind'], volume=row['volume'],
-                              seconds=round(seconds, 3)) for row, mime, raw, seconds in heard]) if heard else {}
+    voices = sum(len(raw) for _, _, raw, _ in heard) if package is None else 0
+    if voices and voices > TOTAL_BYTES-ROOM:
+        weights = sorted([(len(raw), row['name']) for row, _, raw, _ in heard], reverse=True)
+        raise ValueError(f"A game in one file can take {TOTAL_BYTES/2**20:.0f} MiB of models and sounds. The largest sounds are "
+                         + ', '.join(f"{n} ({b/2**20:.1f} MiB)" for b, n in weights[:4]) + '. Export it as a folder with format=folder.')
+    models, fitting = fitted(sdk, project, lands, model_mb and model_mb << 20, voices)
+    used, assets = project.web_models[1], []
+    inhabitants = [shown_in(land).keys() if land else () for land in lands]
+    # A folder brings the title early. A replay is for pictures, so it has everything at once.
+    split = packing().pack_all(sdk, models) if package and replay is None else {}
+    for slot, path in enumerate(project.models()):
+        if slot in models:
+            sizes.append((slot, project.slots[slot], len(models[slot])))
+        if slot in used:
+            first, later = split.get(slot, (models[slot], ()))
+            assets.append(dict(slot=slot, bytes=len(first), uri=model_file(resource, first), **sharp(resource, later),
+                               **project.scene.materials[slot], glow=0, **skinned(sdk, path, models[slot])))
+    for part, land, found in zip(parts, lands, inhabitants):
+        if land:
+            part.update(world_files(sdk, land, len(project.slots), models, resource, split, found, used))
+    audio = dict(sounds=[dict(id=row['id'], uri=resource(mime, raw), type=mime, name=row['file'].rsplit('/', 1)[-1], kind=row['kind'], volume=row['volume'],
+                              seconds=round(seconds, 3), **{k: row[k] for k in ('near', 'far') if k in row}) for row, mime, raw, seconds in heard]) if heard else {}
     own = pm.code_module().module(sdk, project)
     data = dict(mode='play', world='grid', name=project.doc['project'], **audio, **(dict(cues=cues) if cues else {}),
+                **(dict(look='cinematic') if project.doc.get('look') == 'cinematic' else {}),
                 wasm=resource('application/wasm', own or (folder/'play.wasm').read_bytes()),
                 payload=resource('application/octet-stream', pm.read(payload, 65536 if len(parts) == 1 else 786492)), assets=assets,
                 **(parts[0] if len(parts) == 1 else
@@ -397,6 +490,8 @@ def build_game(sdk, project, payload, destination, output_format='html', replay=
         data['gpu_contacts'] = True
     if gpu_cull:
         data['gpu_cull'] = True
+    if not gpu_light:
+        data['gpu_light'] = False
     if shadow_lamp is not None:
         game_tools.validate_shadow_lamp(project, shadow_lamp)
         data['shadow_lamp'] = shadow_lamp
@@ -407,10 +502,16 @@ def build_game(sdk, project, payload, destination, output_format='html', replay=
         data['replay'] = replay
     title = html.escape(''.join(parts[0]['texts'][:1]) or project.doc['project'])
     page = (folder/'index.html').read_text(encoding='utf8').replace('<title>Parallax Play</title>', '<title>'+title+'</title>')
-    page = dress(base, folder, page, (folder/'style.css').read_text(encoding='utf8'), package, resource)
+    letters, notes = pm.font_module().web(project.root, project.doc, pm.read, resource)
+    page = dress(base, folder, page, letters((folder/'style.css').read_text(encoding='utf8')), package, resource, notes)
     document = json.dumps(data, ensure_ascii=True, allow_nan=False, separators=(',', ':'))
+    weights = [(row, mime, len(raw), len(raw) if package else len(entry['uri']),
+                entry['uri'] if package else row['id'])
+               for (row, mime, raw, _), entry in zip(heard, audio.get('sounds', []), strict=True)]
     return dict(target='browser', mode='game', **seal(base, 'play', page, document, package, destination),
-                **(dict(note='Large worlds are not meant for phones yet.') if large else {}), **game_tools.weigh(sizes))
+                **(dict(note='Large worlds are not meant for phones yet.') if large else {}), **game_tools.weigh(sizes),
+                **game_tools.asset_use(project, sizes, weights),
+                **(dict(fitted=fitting) if fitting else {}))
 
 
 def verify_game(sdk, project, built, payload, plan, run, words):
@@ -433,14 +534,28 @@ def verify_game(sdk, project, built, payload, plan, run, words):
         data, files = json.loads(raw[1]), [page]
         shipped = base64.b64decode(data['payload'].partition(',')[2], validate=True)
     check(shipped == payload.read_bytes(), 'The exported rules differ from the project.')
-    models = list(project.models())
+    if __package__:
+        from . import web_fit
+    else:
+        import web_fit
+    models, sources = project.web_models[0], list(project.models())
     for asset in data['assets']:
         uri = asset['uri']
         raw = files[uri] if folder else base64.b64decode(uri.partition(',')[2], validate=True)
         # Base64 hides a path from the scan of the page. An imported model can name the folder it came from.
-        game_tools.clean(f"The model in slot {asset['slot']}", raw, words)
-        check(raw == browser_model(sdk/'browser', pm.read(models[asset['slot']], MODEL_BYTES)),
-              f"The exported model in slot {asset['slot']} differs from the project.")
+        game_tools.clean(f"The model in slot {asset['slot']}", plain(raw), words)
+        later = [(row['image'], files[row['uri']]) for row in asset.get('sharp', ())]
+        check(packing().whole(plain(raw), later, models[asset['slot']]), f"The exported model in slot {asset['slot']} is damaged.")
+    for slot, raw in models.items():
+        own = browser_model(sdk/'browser', pm.read(sources[slot], pm.MODEL_LIMIT))
+        game_tools.clean(f"The model in slot {slot}", raw, words)
+        check(raw == own or web_fit.same_shape(own, raw), f"The exported model in slot {slot} has another shape than in the project.")
+    for part in data.get('levels', [data]):
+        for slot, row in enumerate(part.get('land', {}).get('models', [])):
+            if row:
+                raw = plain(files[row['file']])
+                check(hashlib.sha256(raw).hexdigest() == row['sha256'] and
+                      packing().whole(raw, [(p['image'], files[p['uri']]) for p in row.get('sharp', ())], models[slot]), 'A model of the large world is damaged.')
     for row, sound in zip(music_and_voices(project)[0], data.get('sounds', []), strict=True):
         raw = files[sound['uri']] if folder else base64.b64decode(sound['uri'].partition(',')[2], validate=True)
         game_tools.clean(f"The sound {row[0]['name']}", raw, words)

@@ -221,7 +221,9 @@ test "New game asks once when a run in a later level would be left" {
         h.choice=1
         assert host_key(mut h,KEY_ACCEPT) is .Begin
         h.disk_level=3
-        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.ask && h.news.contains("level 3") && host_numbers(h)[2]==2
+        assert host_key(mut h,KEY_ACCEPT) is .Nothing && h.ask && host_numbers(h)[2]==2
+        let numbers=host_numbers(h)
+        assert host_lines(h,mut numbers).contains("level 3")
         assert host_key(mut h,KEY_ACCEPT) is .Begin
         // Moving on takes the question back.
         assert host_key(mut h,KEY_DOWN) is .Nothing && !h.ask

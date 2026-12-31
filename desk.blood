@@ -1,0 +1,50 @@
+namespace parallax
+
+// The mixing desk of the players. Built-in sounds, music and files come
+// together here at 48 kHz, for the speaker and for project_replay alike, so
+// what an agent measures is what a player hears.
+pub struct Desk {
+    wide:[soundfile.Wide;2] = [soundfile.Wide {},soundfile.Wide {}]
+    echo:soundfile.Echo = soundfile.Echo {}
+    loud:f32 = 0.0                     // of the echo, now
+    effects:f32 = 1.0                  // the volume of the built-in sounds, now
+    part:Vec<f32> = []
+    end:soundfile.Limiter = soundfile.Limiter {}
+}
+
+/// The room of a scene. Another space begins empty, so nothing of the last
+/// level hangs in the air.
+pub fn desk_room(mut d:Desk,mut clips:Clips,room:[i32;9]) {
+    clips.ducked=room[play.R_DUCK].to_f32()*0.01
+    clips.cross=room[play.R_CROSS].to_f32()*0.1
+    let loud=room[play.R_ECHO].to_f32()*0.01
+    if d.echo.space!=room[play.R_SPACE] {
+        d.echo=soundfile.echo_new(room[play.R_SPACE],48000.0)
+        d.loud=loud
+    }
+    // An echo that is off costs nothing.
+    d.loud=if d.loud<loud { std.num.min(loud,d.loud+0.2) } else { std.num.max(loud,d.loud-0.05) }
+}
+
+/// One block of 10.7 ms. `low` holds the built-in sounds and `tune` the composed
+/// music, 256 frames at 24 kHz each, `tune` empty without any. `built` gets the
+/// built-in sounds of the result, `level` is the step of the music: title, game or menu.
+pub fn desk_mix(mut d:Desk,low:[f32],tune:[f32],mut clips:Clips,level:f32,hold:bool,audible:bool,mut out:[f32],mut built:[f32]) {
+    let n=out.len()
+    soundfile.widen(mut d.wide[0],low,mut built)
+    let by=(clips.faders.effects-d.effects)/n.to_f32()
+    for i in 0u64..n { d.effects+=by; built[i]*=d.effects; out[i]=built[i] }
+    d.effects=clips.faders.effects
+    clips_mix(mut clips,level,hold,audible,mut out)
+    if d.echo.space>0 && d.loud>0.0 {
+        for i in 0u64..n/2 { clips.send[i]+=0.5*(built[2*i]+built[2*i+1]) }
+        soundfile.echo_add(mut d.echo,clips.send.view_of(),d.loud,mut out)
+    }
+    if tune.is_empty() { return }
+    if d.part.is_empty() { d.part=Vec.filled(n,0.0f32) }
+    soundfile.widen(mut d.wide[1],tune,mut d.part.view_of_mut())
+    for i in 0u64..n { out[i]+=d.part[i] }
+    if clips.work.metered { for i in 0u64..n { clips.work.power[0]+=(d.part[i]*d.part[i]).to_f64() } }
+}
+
+pub fn desk_end(mut d:Desk,mut out:[f32]) { soundfile.limit(mut d.end,mut out) }

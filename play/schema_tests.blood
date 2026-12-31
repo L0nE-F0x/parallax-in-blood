@@ -14,7 +14,10 @@ test "every default lies inside its own range" {
 test "tables agree with the enumerations and the reserved columns" {
     assert COLUMN_HIGH[1].to_u64()+1==ROLES.len() && COLUMN_HIGH[2].to_u64()+1==MOTIONS.len()
     assert RULE_HIGH[0].to_u64()+1==EVENTS.len() && RULE_HIGH[3].to_u64()+1==ACTIONS.len()
-    assert RULE_HIGH[6].to_u64()+1==MESSAGES_END && MAX_TEXTS==ITEM_TEXT+4 && ITEM_TEXT==TIME_TIP_TEXT+1 && SETTING_LOW[1]==0
+    assert RULE_HIGH[6].to_u64()+1==MESSAGES_END && SHOP_TEXT==ITEM_TEXT+4 && ITEM_TEXT==TIME_TIP_TEXT+1 && SETTING_LOW[1]==0
+    assert BAG_TEXT==SHOP_TEXT+1 && CLOSE_TEXT==BAG_TEXT+1 && TEXT_SET==LANGUAGE_TEXT+1 && MENU_TEXT==2*TEXT_SET && MAX_TEXTS==MENU_TEXT+2*MENU_WORDS
+    for i in 0u64..TEXT_SET { assert text_limit(i)==text_limit(i+TEXT_SET) }
+    assert text_limit(MAX_TEXTS)==0
     for i in 0u64..SETTINGS {
         assert SETTING_NAMES[i].is_empty()==(i>=RESERVED)
         if i>=RESERVED { assert SETTING_LOW[i]==0 && SETTING_HIGH[i]==0 }

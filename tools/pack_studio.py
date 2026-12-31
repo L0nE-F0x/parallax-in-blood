@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -19,7 +20,8 @@ import px_release as release
 import verify_native
 
 PLATFORM = "linux-x86_64"
-PROGRAMS = ("parallax", "forge", "survey", "play", "character", "sound", "player")
+STUDIO_VERSION = "0.1.0-beta.2"
+PROGRAMS = ("parallax", "forge", "survey", "play", "character", "sound", "picture", "player")
 # The runtime is linked into both editions. Keep Blood's notices even when
 # omitting the compiler. These bytes come from the pinned Linux 0.0.26 archive.
 NOTICES = {
@@ -37,6 +39,12 @@ set -eu
 launcher=$(readlink -f -- "$0")
 sdk="${launcher%/*}/parallax"
 : "${PARALLAX_HOME:=${XDG_DATA_HOME:-$HOME/.local/share}/Parallax}"
+# After ./start, show the games that the coding agent makes, unless this library already holds some.
+games="${HOME-}/ParallaxGames"
+if [ -z "${PARALLAX_PROJECTS-}" ] && [ -f "$games/.parallax/games.json" ] &&
+    [ -z "$(ls -A -- "${PARALLAX_HOME%/}/Projects" 2>/dev/null)" ]; then
+    PARALLAX_PROJECTS=$(cd -- "$games" && pwd -P)
+fi
 : "${PARALLAX_PROJECTS:=${PARALLAX_HOME%/}/Projects}"
 for dir in "$PARALLAX_HOME" "$PARALLAX_PROJECTS"; do
     case "$dir" in
@@ -52,6 +60,11 @@ if [ "${1-}" = --mcp ]; then
 fi
 if [ "$#" -eq 0 ]; then set -- --hub; fi
 exec "$sdk/bin/parallax" "$@"
+"""
+START = """#!/bin/sh
+# Connect your coding agent to Parallax: ./start, ./start claude, ./start studio
+export PARALLAX_START="$0"
+exec "$(dirname -- "$(readlink -f -- "$0")")/parallax/start" "$@"
 """
 
 
@@ -136,7 +149,15 @@ def write_archive(app, output):
     return release.sha256_file(output)
 
 
-def build(folder, compiler=None):
+def preview(app, source):
+    """Playwright with its licence, so that agents see web pages without an installation."""
+    for name in ("playwright", "playwright-core"):
+        if not all((source.parent / name / part).is_file() for part in ("package.json", "LICENSE", "NOTICE")):
+            raise ValueError(f"Expected the package {name} with its notices beside {source}")
+        shutil.copytree(source.parent / name, app / "browser-preview/node_modules" / name)
+
+
+def build(folder, compiler=None, playwright=None):
     if release.host() != PLATFORM:
         raise ValueError(f"Build the prebuilt Studio on {PLATFORM}")
     if not stat.S_ISDIR(folder.lstat().st_mode):
@@ -157,13 +178,24 @@ def build(folder, compiler=None):
             if not (sdk / notice).is_file() or not (sdk / notice).stat().st_size:
                 raise ValueError(f"Missing release notice {notice}")
         version, pin = release.sdk_versions(sdk)
-        report = {"engine_version": version, "platform": PLATFORM, "kit_sha256": digest,
+        report = {"studio_version": STUDIO_VERSION, "engine_version": version, "platform": PLATFORM, "kit_sha256": digest,
                   "blood_toolchain": pin, "programs": programs(sdk),
                   "compiler_archive_sha256": toolchain(stage, app, pin, compiler)}
         (app / "BUILD.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="ascii")
         launcher = app / "Parallax"
         launcher.write_text(LAUNCHER, encoding="ascii")
         launcher.chmod(0o755)
+        (app / "start").write_text(START, encoding="ascii")
+        (app / "start").chmod(0o755)
+        # A manual download should open with the same first steps as the website.
+        guide = (sdk / "ONBOARDING.md").read_text(encoding="utf-8")
+        (app / "README.md").write_text(guide.replace("](tools/", "](parallax/tools/"), encoding="utf-8")
+        # An agent that is only told where Parallax is looks here first.
+        note = (sdk / "CLAUDE.md").read_text(encoding="utf-8").replace("(AGENTS.md)", "(parallax/AGENTS.md)")
+        for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md"):
+            (app / name).write_text(note, encoding="utf-8")
+        if playwright:
+            preview(app, playwright)
         archive = stage / name
         digest = write_archive(app, archive)
         os.replace(archive, target)
@@ -174,9 +206,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, metavar="ARCHIVE",
                         help="Also ship the original pinned Blood 0.0.26 Linux x86_64 toolchain.")
+    parser.add_argument("--playwright", type=Path, metavar="FOLDER",
+                        help="Also ship Playwright from this folder, for pictures of web pages.")
     args = parser.parse_args()
     try:
-        path, digest = build(pack.ROOT / "bin", args.compiler)
+        path, digest = build(pack.ROOT / "bin", args.compiler, args.playwright)
     except (OSError, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
         raise SystemExit(f"Could not pack Studio. Run make all bin/player first. {error}") from error
     print(f"{digest}  bin/{path.name}")

@@ -5,6 +5,7 @@ namespace playtest
 // resolves human-facing labels against the same project revision.
 priv fn frame_input(h:Hold) -> str {
     let word="{\"x\":${h.x},\"z\":${h.z},\"dash\":${h.keys&play.DASH!=0},\"action\":${h.keys&play.ACTION!=0},\"jump\":${h.keys&play.JUMP!=0}"
+    if play.pick_of(h.keys)>0 { word.push(",\"pick\":${play.pick_of(h.keys)}") }
     if play.units_of(h.keys) is .Some(pair) { word.push(",\"turn\":${pair.0},\"tilt\":${pair.1}") }
     word.push("}")
     word
@@ -16,6 +17,8 @@ priv fn frame_objective(q:play.Objective,s:play.State) -> str {
         if q.win&(1i32<<i.to_i32())!=0 { need.push("\"${play.WINS[i]}\"") }
     }
     let word="{\"requires\":[${std.text.join(need,",")}],\"required_left\":${q.required_left},\"left\":${ids_json(q.left)}"
+    let target=play.guide_target(s)
+    if target.0>0 { word.push(",\"guide\":{\"id\":${target.0},\"source\":${target.1}}") }
     if q.left_more>0 { word.push(",\"left_more\":${q.left_more}") }
     if q.win&play.WIN_GOAL!=0 { word.push(",\"goal_open\":${q.goal_open}") }
     if q.win&play.WIN_COLLECT!=0 { word.push(",\"collected\":${s.collected},\"total\":${s.total}") }
@@ -86,6 +89,7 @@ priv fn frame_events(s:play.State,log:play.HitLog) -> str {
         let word="{\"event\":\"$kind\""
         if e.code>=play.E_SOUND_AT && e.code<=play.E_SOUND_END { word.push(",\"sound\":${e.id}") }
         else if e.code==play.EVENT_MESSAGE { word.push(",\"text\":${e.id}") }
+        else if e.code==play.EVENT_BUY { word.push(",\"rule\":${e.id-1}") }
         else if e.id>0 { word.push(",\"id\":${e.id}") }
         if e.code!=play.E_SOUND && e.code!=play.E_SOUND_END {
             word.push(",\"at\":{\"x\":${e.x},\"y\":${e.y},\"z\":${e.z}}")
@@ -155,25 +159,122 @@ priv fn frame_bursts(track:play.BurstTrack) -> str {
     ",\"particle_bursts\":{\"added\":${track.added},\"dropped\":${track.dropped},\"active\":[${std.text.join(layers,",")}]}"
 }
 
+/// Own effects: what is in the air, and how much gave way or found no room.
+priv fn frame_effects(t:play.EffectTrack) -> str {
+    if t.active==0 && t.dropped==0 && t.cleared==0 { return "" }
+    let list:Vec<str> = []
+    for i in 0u64..t.active.to_u64() {
+        let f=t.layers[i]
+        let why=if f.event==0 { "" } else { ",\"blow\":\"${play.EVENTS[f.event.to_u64()]}\"" }
+        list.push("{\"rule\":${f.rule},\"tick\":${f.tick},\"effect\":${f.effect},\"object_id\":${f.object},\"seed\":${f.seed},\"x\":${f.at.x},\"y\":${f.at.y},\"z\":${f.at.z}$why}")
+    }
+    ",\"effects\":{\"added\":${t.added},\"particles\":${t.particles},\"budget\":${play.EFFECT_BUDGET},\"dropped\":${t.dropped},\"asked_in_all\":${t.asked_all},\"dropped_in_all\":${t.dropped_all},\"cleared\":${t.cleared},\"active\":[${std.text.join(list,",")}]}"
+}
+
 priv fn frame_removals(s:play.State) -> str {
-    let data=[0u32;192]
+    let data=[0u32;384]
     let n=play.removed_scenery(s,mut data)
     if n==0 { return "" }
     let rows:Vec<str> = []
     for i in 0u64..n.to_u64() {
         let k=i*3
         let at=data[k].to_i32()
-        rows.push("{\"rule\":${data[k+2]},\"object_id\":${data[k+1]},\"square\":[${at%64-32},${at/64-32}]}")
+        rows.push("{\"rule\":${if data[k+2]<64 { "${data[k+2]}" } else { "null" }},\"object_id\":${data[k+1]},\"square\":[${at%64-32},${at/64-32}]}")
     }
     ",\"removed_scenery\":[${std.text.join(rows,",")}]"
 }
 
-priv fn inspect_row(before:play.State,s:play.State,h:Hold,log:play.HitLog,bursts:play.BurstTrack,words:play.Doc) -> str {
+// Only one expanded trail per tick. Other contacts and physical corrections
+// remain available separately. A possible rule and a fired rule are distinct.
+priv fn frame_path(before:play.State,s:play.State,path:play.DoorPath,opening:bool) -> str {
+    let word="{\"kind\":\"door\",\"id\":${path.id},\"open_at_contact\":$opening,\"open_after\":${path.open},\"solid_after\":${path.solid}"
+    word.push(",\"ready\":${path.ready},\"linked\":${path.linked}")
+    word.push(",\"hint\":${quote(play.door_hint(path,opening))}")
+    let rows:Vec<str> = []
+    for link in path.links {
+        rows.push("{\"id\":${link.id},\"role\":\"${play.ROLES[link.role.to_u64()]}\",\"ready\":${link.ready},\"visible\":${link.visible}}")
+    }
+    word.push(",\"links\":[${std.text.join(rows,",")}]")
+    rows.clear()
+    for id in path.zones { rows.push("{\"id\":$id}") }
+    word.push(",\"zones\":[${std.text.join(rows,",")}],\"zones_more\":${path.zones_more}")
+    rows.clear()
+    for a in path.rules {
+        let times=if play.rule_use(before,s,a.index.to_u64()) is .Some(fired) { fired.times } else { 0u32 }
+        let item="{\"rule\":${a.index},\"event\":\"${play.EVENTS[a.event.to_u64()]}\",\"action\":\"${play.ACTIONS[a.action.to_u64()]}\",\"count\":${a.count},\"times\":$times"
+        if a.event==play.ON_PHASE { item.push(",\"phase\":${a.phase}") }
+        if a.subject!=0 { item.push(",\"subject_id\":${a.subject}") }
+        item.push("}")
+        rows.push(move item)
+    }
+    word.push(",\"rules\":[${std.text.join(rows,",")}],\"rules_more\":${path.rules_more}}")
+    word
+}
+
+priv fn frame_obstruction(before:play.State,s:play.State,log:play.HitLog) -> str {
+    let rows:Vec<str> = []
+    let trail=""
+    for hit in log.solids {
+        let word="{\"id\":${hit.id},\"role\":\"${play.ROLES[hit.role.to_u64()]}\",\"push_x\":${hit.dx},\"push_z\":${hit.dz}"
+        if hit.streamed { word.push(",\"streamed\":true") }
+        if hit.source!=0 && hit.source!=hit.id { word.push(",\"source_id\":${hit.source}") }
+        word.push("}")
+        rows.push(move word)
+    }
+    let out=""
+    if !rows.is_empty() { out.push(",\"collisions\":[${std.text.join(rows,",")}]") }
+    if log.solids_more>0 { out.push(",\"collisions_more\":${log.solids_more}") }
+    if play.contacted_gate(s,log) is .Some(gate) {
+        let (id,role)=gate
+        if role==play.GOAL {
+            trail="{\"kind\":\"goal\",\"id\":$id,\"open_at_contact\":false,\"open_after\":${s.goal_open==1}}"
+        } else if play.door_path(s,id) is .Some(path) {
+            let opening=for hit in log.solids { if hit.id==id && hit.role==play.DOOR { break hit.opening } } else { false }
+            trail=frame_path(before,s,path,opening)
+        }
+    }
+    if trail.is_empty() && !log.solids.is_empty() {
+        let hit=log.solids[0]
+        trail="{\"kind\":\"solid\",\"id\":${hit.id},\"streamed\":${hit.streamed}}"
+    }
+    if !trail.is_empty() { out.push(",\"trail\":$trail") }
+    out
+}
+
+// What a step with "pick" can take on the next tick: the shop underfoot, then the bag.
+priv fn offers_json(s:play.State) -> str {
+    if s.status!=play.PLAYING { return "" }
+    let here=play.shop_here(s)
+    let rows:Vec<str> = []
+    for place in [here,0u32] {
+        if place==0 && here==0 && !rows.is_empty() { break }
+        for o in play.offers(s,place) {
+            let state=["ready","short","taken","no_use","away"][o.state.to_u64()]
+            let word="{\"pick\":${o.number},\"rule\":${o.rule},\"subject_id\":$place,\"state\":\"$state\""
+            if o.slot>=0 { word.push(",\"slot\":\"${["A","B","C","D"][o.slot.to_u64()]}\",\"price\":${o.price},\"missing\":${o.missing}") }
+            word.push("}")
+            rows.push(move word)
+        }
+    }
+    if rows.is_empty() { "" } else { ",\"offers\":[${std.text.join(rows,",")}]" }
+}
+
+priv fn inspect_row(before:play.State,r:Run,own:[u8],h:Hold,bursts:play.BurstTrack,effects:play.EffectTrack,story:play.LightTrack,words:play.Doc) -> str {
+    let s=r.s
+    let log=r.hit_log
     let f=play.observe_tick(before,s)
     let p=f.player
     let input=if s.tick==0 { "null" } else { frame_input(h) }
-    let out="{\"tick\":${s.tick},\"digest\":\"${hex(play.digest(s))}\",\"input\":$input,\"status\":\"${status_word(s.status)}\""
+    let out="{\"tick\":${s.tick},\"digest\":\"${hex(digest_of(r))}\",\"input\":$input,\"status\":\"${status_word(s.status)}\""
     out.push(",\"health\":${s.health},\"lives\":${s.lives},\"score\":${s.score},\"phase\":${s.phase},\"time_left\":${s.time_left}")
+    if gamerun.OWN_CODE {
+        out.push(",\"game_bytes\":${r.g[0].own.len()}")
+        if s.tick>0 {
+            if own_difference(own,r.g[0].own) is .Some(delta) {
+                out.push(",\"game_change\":{\"field\":\"${delta.field}\",\"left\":${delta.left},\"right\":${delta.right}}")
+            }
+        }
+    }
     out.push(inventory_json(s))
     // Only the authored hints. Host notices, gate overrides and menu text
     // can replace them, so this is not a claim about the pixels on screen.
@@ -189,11 +290,13 @@ priv fn inspect_row(before:play.State,s:play.State,h:Hold,log:play.HitLog,bursts
         let slot=["A","B","C","D"][item.slot.to_u64()]
         out.push(",\"inventory_shortage\":{\"rule\":${item.rule},\"subject_id\":${item.subject},\"slot\":\"$slot\",\"required\":${item.required},\"have\":${item.have},\"missing\":${item.required-item.have},\"spends\":${item.spends}}")
     }
+    out.push(offers_json(s))
     out.push(",\"player\":{\"id\":${p.id},\"x\":${p.x},\"y\":${p.y},\"z\":${p.z},\"vx\":${f.vx},\"vy\":${f.vy},\"vz\":${f.vz},\"grounded\":${f.grounded}")
     if f.support>0 { out.push(",\"support_id\":${f.support}") }
     out.push("},\"objective\":${frame_objective(f.objective,s)}")
     out.push(frame_changes(before,s))
     out.push(frame_contacts(log))
+    out.push(frame_obstruction(before,s,log))
     if log.landing>0 {
         out.push(",\"landing\":{\"speed_tenths\":${log.landing},\"surface_id\":${log.surface}}")
     }
@@ -203,6 +306,12 @@ priv fn inspect_row(before:play.State,s:play.State,h:Hold,log:play.HitLog,bursts
     }
     out.push(frame_actions(f))
     out.push(frame_bursts(bursts))
+    out.push(frame_effects(effects))
+    if play.has_story(s) {
+        let light=story.current
+        let thunder=if play.thunder_due(story) { "true" } else { "false" }
+        out.push(",\"story_light\":{\"from\":${light[0]},\"to\":${light[1]},\"share\":${light[2]},\"flash\":${play.flash_share(story,false)},\"calm_flash\":${play.flash_share(story,true)},\"thunder\":$thunder}")
+    }
     out.push(frame_removals(s))
     out.push(frame_events(s,log))
     out.push(loss_json(s))

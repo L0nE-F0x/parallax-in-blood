@@ -24,13 +24,25 @@ flat out vec3 tint;
 out vec3 pigment; // vertex colour, blended over the triangle
 uniform sampler2D joints; // three texels per joint, one row per object
 uniform int rig;          // first row of this model, or -1
+uniform vec2 gale;
+uniform float sway; // of this model, 1 as usual and 0 for what is no plant
+#include wind.glsl
 mat3x4 pose() {
     // Rows of an affine matrix, blended over the four joints of this vertex.
     mat3x4 m=mat3x4(0.);
-    int row=rig+gl_InstanceID;
+    int row=model[0].w>0.?int(model[2].w):rig+gl_InstanceID;
+    // Somebody in a crowd mixes two rows of a sheet while its gait changes.
+    int older=(row>>12)&255;
+    float left=float(row>>20)/16.;
+    row&=4095;
+    older+=row&~255;
     for(int i=0;i<4;i++) {
         int at=int(bones[i])*3;
-        for(int k=0;k<3;k++) m[k]+=weights[i]*texelFetch(joints,ivec2(at+k,row),0);
+        for(int k=0;k<3;k++) {
+            vec4 now=texelFetch(joints,ivec2(at+k,row),0);
+            if(left>0.) now=mix(now,texelFetch(joints,ivec2(at+k,older),0),left);
+            m[k]+=weights[i]*now;
+        }
     }
     return m;
 }
@@ -47,16 +59,19 @@ void main() {
     }
     local=point;
     pos=(model*vec4(at,1.)).xyz;
+    if(sway>0. && gale.y>0.) pos+=sway*swaying(pos-model[3].xyz,model[3].xyz,length(model[1].xyz),gale);
     foot=model[3].y;
     n=transpose(inverse(mat3(model)))*facing;
     tex=uv;
     activeProp=0;
-    if(gl_InstanceID<128) activeProp=int((selected[gl_InstanceID/32]>>(gl_InstanceID%32))&1u);
+    // A row beyond the placements has its colour in the bottom row of its matrix.
+    bool extra=model[0].w>0.;
+    if(gl_InstanceID<128 && !extra) activeProp=int((selected[gl_InstanceID/32]>>(gl_InstanceID%32))&1u);
     tint=vec3(1.);
     opens=0;
-    if(kind==0 && gl_InstanceID<128) {
-        uint rgb=tints[gl_InstanceID/4][gl_InstanceID%4];
-        opens=int(rgb>>24);
+    if(kind==0 && (extra || gl_InstanceID<128)) {
+        uint rgb=extra?uint(model[0].w)-1u+(uint(model[1].w)<<24):tints[gl_InstanceID/4][gl_InstanceID%4];
+        opens=int(rgb>>24); // see veiled in look.glsl
         rgb&=0xffffffu;
         if(rgb!=0xffffffu) {
             vec3 s=vec3((rgb>>16)&255u,(rgb>>8)&255u,rgb&255u)/255.;

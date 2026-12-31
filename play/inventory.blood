@@ -10,6 +10,17 @@ priv fn inventory_contact(s:State,subject:i32) -> bool {
     s.role[zone]==ZONE && present(s,zone) && is(s.live[zone],INSIDE)
 }
 
+/// An earlier rule can move the player after the contact pass. Use the
+/// current position for both the prompt and an explicit choice.
+priv fn still_at_zone(s:State,subject:i32) -> bool {
+    if !inventory_contact(s,subject) { return false }
+    let zone=(subject-1).to_u64()
+    let me=s.player.to_u64()
+    let p=s.objects[me]
+    let r=if is_solid(s,zone) { s.reach[me]+SOLID_REACH } else { s.reach[me] }
+    stands_on(s,zone) || (overlaps(p.y,s.tall[me],s.objects[zone].y,s.tall[zone]) && touches(s,zone,p.x,p.z,r))
+}
+
 /// Rules run in their authored order. A debit and its action are one rule.
 /// The subject is an optional zone sampled by this tick's ordinary contact
 /// pass. Failed tests leave both stock and the rule's one-shot latch untouched.
@@ -31,6 +42,7 @@ pub fn inventory_mask(s:State) -> u32 {
         let action=rule(s,i,3)
         if inventory_event(event) { mask|=bit(((event-HAS_A)%4).to_u64()) }
         if inventory_action(action) { mask|=bit((action-ADD_A).to_u64()) }
+        if offer_event(event) && offer_slot(event)>=0 { mask|=bit(offer_slot(event).to_u64()) }
     }
     mask
 }
@@ -57,17 +69,10 @@ pub fn inventory_shortage(s:State) -> Option<ItemShortage> {
         if !inventory_event(event) || s.seen[i]!=0 { continue }
         let subject=rule(s,i,1)
         let count=rule(s,i,2)
-        if !inventory_contact(s,subject) || !within(count,1,ITEM_LIMIT.to_i32()) { continue }
+        if !still_at_zone(s,subject) || !within(count,1,ITEM_LIMIT.to_i32()) { continue }
         let slot=((event-HAS_A)%4).to_u64()
         let have=s.inventory[slot]
         if have>=count.to_u32() { continue }
-        // A teleport after the trigger pass can leave an old INSIDE bit.
-        // Only offer help while still touching or standing on this zone.
-        let zone=(subject-1).to_u64()
-        let me=s.player.to_u64()
-        let p=s.objects[me]
-        let r=if is_solid(s,zone) { s.reach[me]+SOLID_REACH } else { s.reach[me] }
-        if !stands_on(s,zone) && (!overlaps(p.y,s.tall[me],s.objects[zone].y,s.tall[zone]) || !touches(s,zone,p.x,p.z,r)) { continue }
         return .Some(ItemShortage { rule:i.to_u32(),subject:placed_id(s,subject),slot:slot.to_u32(),
                                    required:count.to_u32(),have,spends:event>=SPEND_A })
     }

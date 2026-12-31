@@ -1,26 +1,44 @@
 namespace parallax
 
 test "replay audio stops at its bounded work limit before another block" {
-    let p=ReplayMix { first:0,stop:4,work:MIX_BUDGET-CLIP_BLOCK }
+    let p=ReplayMix { first:0,stop:4,work:MIX_BUDGET-CLIP_BLOCK/2 }
     begin_wave(mut p)
-    assert mix_to(mut p,256) && p.cursor==256 && p.work==MIX_BUDGET
-    assert !mix_to(mut p,512) && p.cursor==256
-    assert p.wave.len()==soundfile.HEADER+4*CLIP_BLOCK
-    assert p.high==0 && p.clipped==0
+    assert mix_to(mut p,512) && p.cursor==512 && p.work==MIX_BUDGET
+    assert !mix_to(mut p,1024) && p.cursor==512
+    assert p.wave.len()==soundfile.HEADER+4*(CLIP_BLOCK-soundfile.LOOK)
+    assert p.high==0 && p.held==0
 }
 
-test "replay audio measures overload before writing clamped 16 bit samples" {
+test "replay audio writes 48 kHz stereo and says where the limiter worked" {
     let p=ReplayMix { first:0,stop:1 }
     begin_wave(mut p)
     for f in 0u64..MIX_TICK {
-        put_sample(mut p,if f==10 { 1.8f32 } else { 0.0f32 },f,0)
-        put_sample(mut p,if f==15 { -1.5f32 } else { 0.0f32 },f,1)
+        put_sample(mut p,if f==10 { 0.9f32 } else { 0.0f32 },f,0)
+        put_sample(mut p,if f==15 { -0.5f32 } else { 0.0f32 },f,1)
     }
-    assert p.high==32767 && p.raw_peak==1.8 && p.clipped==2 && p.peak_frame==10
-    assert p.first_clip==10 && p.meters.stereo[0].clipped==1 && p.meters.stereo[1].clipped==1
+    assert p.high==29490 && p.peak_frame==10 && p.meters.stereo[1].peak==16384
     let seen=soundfile.measure(p.wave.view_of()) ?? { assert false; return }
-    assert seen.form.frames==MIX_TICK && seen.form.channels==2 && seen.form.rate==24000
-    assert seen.peak==32767 && seen.silence_start==10
+    assert seen.form.frames==MIX_TICK && seen.form.channels==2 && seen.form.rate==48000
+    assert seen.silence_start==10
+    let loud=clip_of(1,EFFECT,48000,1,Vec.filled(9000,32767i32).view_of())
+    let q=ReplayMix { first:2,stop:8,clips:Clips { files:[] } }
+    begin_wave(mut q)
+    for i in 0i32..4 { let f=loud.clone(); f.id=i+1; q.clips.files.push(move f) }
+    for i in 0i32..16 { assert clip_start(mut q.clips,i%4+1,0.0,1.0,1.0) }
+    assert mix_to(mut q,8*MIX_TICK+soundfile.LOOK) && q.wave.len()==soundfile.HEADER+4*6*MIX_TICK
+    assert q.raw_peak>5.0 && q.lowest<0.2 && q.held>0 && q.first_held==2 && q.high<=31130
+}
+
+test "replay audio says where the rest of the mix covers a voice" {
+    let meters=ReplayMeters {}
+    meter_parts(mut meters,3,[9.0,0.0,0.0,0.0],0.0)
+    assert meters.spoken==0
+    meter_parts(mut meters,4,[1.0,1.0,4.0,1.0],0.5)
+    assert meters.spoken==1 && meters.covered==0
+    meter_parts(mut meters,5,[2.0,1.0,4.0,1.0],0.5)
+    assert meters.spoken==2 && meters.covered==1 && meters.first_covered==5
+    let said=parts_report(meters)
+    assert said.contains("\"music\":true") && said.contains("\"voice_covered\":1,\"first_covered_tick\":5")
 }
 
 test "replay audio can isolate every built-in event, including nonreplaceable sounds" {
@@ -33,7 +51,7 @@ test "replay audio can isolate every built-in event, including nonreplaceable so
         let h=PlayHost {}
         mix_cue(mut p,h,code,0,0.0)
         assert p.requests==1 && p.sound.active>0
-        assert mix_to(mut p,30*MIX_TICK)
+        assert mix_to(mut p,30*MIX_TICK+soundfile.LOOK)
         assert p.high>33
     }
     assert cue_filter("").is_none() && cue_filter("menu").is_none()

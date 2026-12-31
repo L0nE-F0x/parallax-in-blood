@@ -16,7 +16,7 @@ svg{display:block;stroke:currentColor;stroke-width:2.4;stroke-linecap:round;stro
 #shade{opacity:0;transition:opacity .35s}
 [data-mode=menu] #shade,[data-mode=boot] #shade{opacity:1;background:linear-gradient(90deg,rgba(var(--deep),.94),rgba(var(--deep),.72) 30%,rgba(var(--deep),.12) 58%,transparent 70%),linear-gradient(0deg,rgba(var(--deep),.6),transparent 26%)}
 :is([data-mode=stopped],[data-mode=error]) #shade{opacity:1;background:rgb(var(--deep))}
-:is([data-mode=paused],[data-mode=help],[data-mode=ask]) #shade{opacity:1;background:radial-gradient(ellipse at 50% 45%,rgba(var(--deep),.35),rgba(var(--deep),.82))}
+:is([data-mode=paused],[data-mode=help],[data-mode=ask],[data-mode=shop]) #shade{opacity:1;background:radial-gradient(ellipse at 50% 45%,rgba(var(--deep),.35),rgba(var(--deep),.82))}
 :is([data-mode=won],[data-mode=lost],[data-mode=next]) #shade{opacity:1;background:linear-gradient(90deg,rgba(var(--deep),.8),rgba(var(--deep),.3) 55%,transparent 75%)}
 #danger{opacity:0;box-shadow:inset 0 0 min(22vw,190px) 10px #ff2a3c}
 
@@ -52,13 +52,71 @@ h2{font:400 clamp(34px,7.4vh,62px)/1.02 Anton,Impact,sans-serif;text-transform:u
 #copy{font-size:1.08em;line-height:1.5;color:#e9edf6;white-space:pre-line;min-width:0;overflow-wrap:anywhere}
 [data-mode=lost] #copy{text-wrap:balance}
 #card nav{margin-top:clamp(14px,3.4vh,28px)}
+/* Pause has the most buttons: two in a row, so the card needs no scrolling. */
+@media(min-height:481px){[data-mode=paused] #card nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 14px;align-items:stretch}[data-mode=paused] #resume{grid-column:1/-1}[data-mode=paused] #card .plain{width:auto;max-width:none;min-width:0;overflow-wrap:anywhere}}
 #facts{display:flex;flex-wrap:wrap;gap:4px 34px;margin-top:1em}#facts:empty,#keys:empty{display:none}
 #facts div{min-width:84px}#facts dt{font-size:.82em;color:#c3cbdd}#facts dd{font:italic 900 1.9em/1.1 Barlow,sans-serif;font-variant-numeric:tabular-nums}
 #facts .best dd{color:var(--glow)}
 #next{margin-top:1.1em;color:var(--glow);font-size:1.08em}#best{margin-top:.9em;color:#c3cbdd}#best b{color:var(--glow);font-weight:inherit}:is(#next,#best):empty{display:none}:is(#next,#best):not(:empty)~nav{margin-top:clamp(12px,2.4vh,20px)}
 #keys{list-style:none;padding:0;margin-top:1.1em;display:grid;grid-template-columns:auto 1fr;gap:8px 16px;align-items:center}
 #keys svg{width:1.5em;height:1.5em}#keys li{display:contents}#keys b{justify-self:start;padding:.16em .62em;border-radius:6px;background:rgba(255,255,255,.14);box-shadow:inset 0 -2px 0 rgba(0,0,0,.3);white-space:nowrap}
+#mix{margin-top:1.1em;display:grid;grid-template-columns:auto 1fr 2.4em;gap:2px 16px;align-items:center}#mix:empty{display:none}#mix label{display:contents}
+#mix input{width:100%;min-height:32px;margin:0;accent-color:var(--accent);touch-action:none}#mix input:focus-visible{outline:3px solid #fff;outline-offset:1px;border-radius:6px}#mix output{text-align:right}
+
+/* The shop and the bag */
+#shop{left:50%;top:50%;transform:translate(-50%,-50%);width:min(680px,calc(100vw - 28px));max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px);display:flex;flex-direction:column;gap:clamp(8px,2vh,16px);padding:clamp(14px,3.4vh,28px) clamp(14px,3.4vw,32px);background:rgba(var(--deep),.95);border-radius:14px;border-top:6px solid var(--accent);box-shadow:0 26px 80px rgba(0,0,0,.5)}
+#shop header{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:2px 20px}#shop h2{margin:0;font-size:clamp(28px,6vh,48px);min-width:0}
+#purse{color:var(--glow);font-size:1.12em;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;white-space:pre-wrap}
+/* The sound button stays in reach, and the goods stay clear of it. */
+@media(max-width:1020px){#shop header{padding-right:56px}}
+#shop header,#choiceControls{flex:none}
+#shop h2{overflow-wrap:anywhere}
+#shop.large{width:min(860px,calc(100vw - 28px));font-size:1.28em}
+#shop.large h2{font-size:clamp(32px,7vh,56px)}
+#choiceControls{display:flex;flex-direction:row;align-items:stretch;gap:12px}
+#choiceControls button{flex:1;display:block;min-width:0;min-height:46px;text-align:center;overflow-wrap:anywhere;line-height:1.15;padding:6px 10px;transform:none}
+#choiceControls button::before{transform:none;border-radius:10px}
+#choiceControls #choiceSize{flex:0 0 clamp(54px,12vw,100px);font-weight:bold}
+#choiceControls button:focus-visible{color:var(--on-accent)}
+#choiceControls button:focus-visible::before{background:var(--accent)}
+#shop.large .ware{min-height:70px}
+#shop .ware{grid-template-columns:minmax(0,1fr) fit-content(42%)}
+#shop .ware:has(strong:empty):has(em:empty){grid-template-columns:minmax(0,1fr);column-gap:0}
+#shop .ware strong:empty{display:none}
+#wares{scroll-padding-block:5px;overscroll-behavior:contain;flex:0 1 auto;min-height:0;overflow:auto;align-items:stretch;gap:8px;padding:5px;margin:0 -5px;touch-action:pan-y}
+.ware{flex:none;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 16px;align-items:center;min-height:58px;padding:8px 16px;border-radius:10px;background:rgba(255,255,255,.1);text-align:left;touch-action:pan-y}
+.ware>*{overflow-wrap:anywhere}.ware b{font-weight:700;font-size:1.12em;line-height:1.25}.ware small{grid-column:1;grid-row:2;font-size:.94em;line-height:1.3;color:#d3daea}
+.ware strong{grid-column:2;grid-row:1;text-align:right;color:var(--glow);font-variant-numeric:tabular-nums}.ware em{grid-column:2;grid-row:2;text-align:right;font-style:normal;font-size:.94em;color:#ffc3c9}
+.ware :is(small,em):empty{display:none}.ware strong:has(+em:empty){grid-row:1/span 2}.ware:has(small:empty) b{grid-row:1/span 2}
+.ware:hover{background:rgba(255,255,255,.18)}.ware:focus-visible{outline:none;background:var(--accent);color:var(--on-accent);box-shadow:0 0 0 3px rgb(var(--deep)),0 0 0 5px #fff}.ware:focus-visible *{color:inherit}
+.ware[aria-disabled=true]{cursor:default}.ware[aria-disabled=true]:not(:focus-visible) :is(b,small,strong){color:#aeb7ca}
+/* The controls. They look like the shop. */
+#controls{left:50%;top:50%;transform:translate(-50%,-50%);width:min(620px,calc(100vw - 28px));max-height:calc(100vh - 20px);max-height:calc(100dvh - 20px);display:flex;flex-direction:column;gap:clamp(8px,2vh,16px);padding:clamp(14px,3.4vh,28px) clamp(14px,3.4vw,32px);background:rgba(var(--deep),.95);border-radius:14px;border-top:6px solid var(--accent);box-shadow:0 26px 80px rgba(0,0,0,.5)}
+#controls[hidden]{display:none}#controls h2{margin:0;font-size:clamp(28px,6vh,48px)}
+#binds{scroll-padding-block:5px;overscroll-behavior:contain;flex:0 1 auto;min-height:0;overflow:auto;align-items:stretch;gap:6px;padding:5px;margin:0 -5px;touch-action:pan-y}#binds:empty{display:none}
+.bind{flex:none;display:grid;grid-template-columns:minmax(0,1fr) auto 2.6em;gap:0 14px;align-items:center;min-height:44px;padding:4px 16px;border-radius:10px;background:rgba(255,255,255,.1);text-align:left;touch-action:pan-y}
+.bind>*{overflow-wrap:anywhere}.bind strong{text-align:right}.bind em{text-align:right;font-style:normal;color:#d3daea}.bind.asks strong{grid-column:2/span 2}.bind.asks em{display:none}
+.bind:hover{background:rgba(255,255,255,.18)}.bind:focus-visible{outline:none;background:var(--accent);color:var(--on-accent);box-shadow:0 0 0 3px rgb(var(--deep)),0 0 0 5px #fff}.bind:focus-visible *{color:inherit}
+#bindTools{flex:none;display:flex;flex-flow:row wrap;align-items:stretch;gap:12px}
+#bindTools button{flex:1 1 0;display:block;min-width:min(130px,100%);min-height:46px;text-align:center;overflow-wrap:anywhere;line-height:1.15;padding:6px 10px;transform:none}
+#bindTools button::before{transform:none;border-radius:10px}
+#bindTools button:focus-visible{color:var(--on-accent)}#bindTools button:focus-visible::before{background:var(--accent)}
+/* What is heard, with an arrow to its side */
+#captions{position:absolute;right:var(--r);bottom:calc(var(--b) + 12vh);display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:min(340px,46vw);font-weight:700}
+#captions span{display:flex;align-items:center;gap:.6em;padding:.35em .9em;border-radius:18px;background:rgba(var(--deep),.86);overflow-wrap:anywhere}
+#captions .left::before,#captions .right::after{content:'';flex:none;border:.36em solid transparent}
+#captions .left::before{border-left:0;border-right:.55em solid var(--glow)}#captions .right::after{border-right:0;border-left:.55em solid var(--glow)}
+[data-touch] #captions{bottom:calc(var(--b) + 190px)}
+/* Upright, the messages stand over the stick and take the whole width. */
+@media(max-aspect-ratio:1/1){[data-touch] #captions{bottom:calc(var(--b) + 176px + 10em)}}
+#enter{position:absolute;z-index:2;left:50%;bottom:calc(var(--b) + 5vh + 4.4em);transform:translateX(-50%);display:flex;align-items:center;gap:.7em;min-height:52px;max-width:min(420px,70vw);padding:.4em 1.3em .4em .6em;border-radius:26px;background:rgba(var(--deep),.86);box-shadow:inset 0 0 0 2px var(--accent);font-size:1.12em}
+#enter b{display:grid;place-items:center;min-width:1.9em;height:1.9em;border-radius:9px;background:var(--accent);color:var(--on-accent)}#enter span{overflow-wrap:anywhere}
+[data-touch]:not([data-keyboard]) #enter{padding-left:1.3em}[data-touch]:not([data-keyboard]) #enter b{display:none}
+[data-touch] #enter{bottom:calc(var(--b) + 176px + 4em)}
+body:has(#bag:not([hidden])) #figures{right:calc(var(--r) + 164px)}
 [data-mode=lost] #card{border-top-color:#ff4d5e}[data-mode=lost] #eyebrow{color:#ff9aa4}
+[data-mode=boot] #menu>:not(h1){visibility:hidden}
+[data-mode=boot] #shade{background:rgb(var(--deep))}
 #load{position:absolute;left:var(--l);bottom:calc(var(--b) + 8px);max-width:min(560px,86vw);font-size:1.1em;z-index:4}
 body:not([data-mode=boot]):not([data-mode=error]) #load{display:none}
 [data-mode=error] #load{left:50%;bottom:auto;top:50%;transform:translate(-50%,-50%);background:rgb(var(--deep));padding:1.4em;border-radius:12px;border-top:6px solid #ff4d5e}
@@ -66,7 +124,7 @@ body:not([data-mode=boot]):not([data-mode=error]) #load{display:none}
 /* In play */
 #hud{position:absolute;inset:0;pointer-events:none;z-index:1}
 #aim{position:absolute;left:50%;top:50%;width:6px;height:6px;margin:-3px;border-radius:50%;background:#fffffff0;box-shadow:0 0 0 2px #0008}
-body:not([data-mode=play]):not([data-mode=paused]) #hud,body:not([data-mode=play]) #touch,body:not([data-mode=play]) #arrow,body:not([data-mode=play]) #notes,body:not([data-mode=play]) #toast,body:not([data-mode=play]) #lesson,body:not([data-mode=play]) #pause,[data-mode=boot] #corner,[data-mode=error] #corner{display:none}
+body:not([data-mode=play]):not([data-mode=paused]) #hud,body:not([data-mode=play]) #touch,body:not([data-mode=play]) #arrow,body:not([data-mode=play]) #notes,body:not([data-mode=play]) #toast,body:not([data-mode=play]) #lesson,body:not([data-mode=play]) :is(#pause,#bag,#enter),[data-mode=boot] #corner,[data-mode=error] #corner{display:none}
 #vitals,#objective,#figures{position:absolute;top:var(--t);background:rgba(var(--deep),.66);border-radius:12px;padding:8px 14px}
 #vitals{left:var(--l);display:flex;align-items:center;gap:12px;min-height:44px;flex-wrap:wrap;max-width:calc(50vw - min(20vw,220px) - var(--l) - 10px)}
 #hearts{display:flex;gap:4px}#hearts svg{width:23px;height:23px;fill:#ff5468;stroke:none;transition:transform .2s,fill .2s}
@@ -127,7 +185,7 @@ body:not([data-mode=play]):not([data-mode=paused]) #hud,body:not([data-mode=play
  #tagline{margin:.8em 0 1.1em}#menu nav{align-items:stretch}#menu :is(.big,.plain){width:100%;max-width:520px}
  #record{margin-top:.8em}
  #objective{top:calc(var(--t) + var(--vitals,44px) + 10px);max-width:calc(100vw - 28px);width:max-content}
- #figures{right:calc(var(--r) + 106px);font-size:1.3em;padding:8px 11px;gap:10px}#vitals{padding:8px 10px;gap:8px}#hearts svg{width:19px;height:19px}#hearts{gap:2px}
+ #figures{right:calc(var(--r) + 106px);font-size:1.3em;padding:8px 11px;gap:10px}body:has(#bag:not([hidden])) #figures{right:calc(var(--r) + 162px);max-width:calc(100vw - var(--r) - var(--l) - 212px)}#vitals{padding:8px 10px;gap:8px}#hearts svg{width:19px;height:19px}#hearts{gap:2px}
  #vitals{max-width:min(44vw,var(--room,44vw))}#hearts{flex-wrap:wrap}
  #figures{max-width:calc(100vw - var(--r) - var(--l) - 156px);flex-wrap:wrap;justify-content:flex-end;row-gap:4px}
  #debug{top:150px}
@@ -146,10 +204,16 @@ body:not([data-mode=play]):not([data-mode=paused]) #hud,body:not([data-mode=play
  #menu nav{flex-flow:row wrap}#menu :is(.big,.plain){min-width:150px}
  h2{font-size:32px}#card{padding:14px 26px;width:min(640px,96vw)}#card nav{flex-flow:row wrap;margin-top:12px}#card :is(.big,.plain){min-width:140px}
  #keys{gap:4px 12px;margin-top:.6em;grid-template-columns:auto 1fr auto 1fr}#facts{margin-top:.4em}
+ #mix{margin-top:.5em;grid-template-columns:auto 1fr 2.2em auto 1fr 2.2em}
+ #enter,[data-touch] #enter{bottom:calc(var(--b) + 4.6em);min-height:44px}#shop{padding:10px 18px}#shop h2{font-size:26px}.ware{min-height:46px;padding:5px 14px}#shop .plain{min-height:44px}
  #objective{max-width:32vw}[data-touch] #toast{bottom:calc(var(--b) + 6px);max-width:44vw}
  [data-touch] #toast.between{padding:.5em .6em;font-size:1em}
 }
-@media(max-height:480px) and (min-aspect-ratio:1/1){#vitals{max-width:calc(34vw - var(--l) - 10px)}}
+@media(max-height:480px) and (min-aspect-ratio:1/1){
+ /* Only the readouts shrink. Keep the neighbouring tap targets full size. */
+ #vitals,#figures{min-height:0;padding-block:3px}
+ #vitals{max-width:calc(34vw - var(--l) - 10px)}
+}
 @media(min-aspect-ratio:1/1){
  [data-touch] #toast.between{left:var(--centre);bottom:calc(var(--b) + 6px);max-width:min(620px,var(--gap));text-wrap:balance}
  #objective.compact{left:var(--centre);max-width:min(440px,40vw,var(--gap));width:max-content}
@@ -158,3 +222,25 @@ body:not([data-mode=play]):not([data-mode=paused]) #hud,body:not([data-mode=play
 @media(prefers-reduced-motion:reduce){*,::before,::after{transition:none!important;animation:none!important}}
 /* Tool previews show one exact moment. */
 [data-still] *,[data-still] ::before,[data-still] ::after{transition:none!important;animation:none!important;caret-color:transparent}
+
+
+@media(max-height:460px) {
+  #shop.large h2{font-size:30px}
+  #shop header{gap:2px 10px}
+  #shop.large .ware{min-height:60px}
+  #shop .ware{padding:6px 10px;column-gap:8px}
+}
+@media(max-width:480px) {
+  #choiceControls{gap:9px}
+  #choiceControls button{font-size:1em;padding:7px 5px}
+  #shop .ware{column-gap:10px;padding:10px}
+}
+
+/* Make room for long language names on a narrow or short title screen.
+   The layout of a project in one language stays unchanged. */
+#titleLanguage,#pauseLanguage{overflow-wrap:anywhere}
+@media(max-height:530px),(orientation:portrait){
+  #menu:has(#titleLanguage:not([hidden])) nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+  #menu:has(#titleLanguage:not([hidden])) :is(.big,.plain){width:100%;min-width:0;min-height:44px;padding-inline:10px;transform:none}
+  #menu:has(#titleLanguage:not([hidden])) #continue[hidden]+#start{grid-column:span 2}
+}

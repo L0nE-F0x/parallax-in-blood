@@ -29,7 +29,7 @@ priv fn touch_all(mut s:State,mut log:HitLog) {
     if s.magnet_until>s.tick { pull_pickups(mut s) }
     for i in 0u64..s.count.to_u64() {
         let role=s.role[i]
-        if i==me || role==SHOT || role==SCENERY || role==PLATFORM || role==CRATE || role==DOOR || !present(s,i) { continue }
+        if i==me || role==SHOT || role==SCENERY || role==PLATFORM || role==CRATE || role==DOOR || !present(s,i) || (role==ZONE && gauges(s,i)) { continue }
         let r=s.reach[me]
         // A solid keeps the player out, so contact reaches a little further.
         // Other danger is a little smaller than it looks, reward is not.
@@ -197,7 +197,7 @@ priv fn press(mut s:State,i:u64,by_player:bool) {
     if !held {
         let more=if is_solid(s,i) { SOLID_REACH } else { 0.0 }
         for k in 0u64..s.count.to_u64() {
-            if s.role[k]==CRATE && present(s,k) && overlaps(s.objects[k].y,s.tall[k],s.objects[i].y,s.tall[i]) &&
+            if (s.role[k]==CRATE || is_loose(s,k)) && present(s,k) && overlaps(s.objects[k].y-0.02,s.tall[k],s.objects[i].y,s.tall[i]) &&
                 touches(s,i,s.objects[k].x,s.objects[k].z,smaller(s.half_x[k],s.half_z[k])+more) { held=true }
         }
     }
@@ -215,13 +215,17 @@ priv fn press(mut s:State,i:u64,by_player:bool) {
     }
 }
 
+// One definition for unlocking during play and explaining a blocked route.
+priv fn link_pending(s:State,i:u64) -> bool {
+    s.role[i]==KEY && !is(s.live[i],COUNTED) || s.role[i]==SWITCH && !is(s.live[i],OPEN)
+}
+
 /// Open a door once every key and switch linked to it has fired.
 priv fn try_door(mut s:State,link:i32) {
     if link<=0 { return }
     for i in 0u64..s.base.to_u64() {
         if s.link[i]!=link || has(s.flags[i],TEMPLATE) { continue }
-        if s.role[i]==KEY && !is(s.live[i],COUNTED) { return }
-        if s.role[i]==SWITCH && !is(s.live[i],OPEN) { return }
+        if link_pending(s,i) { return }
     }
     set_door(mut s,(link-1).to_u64(),true)
 }

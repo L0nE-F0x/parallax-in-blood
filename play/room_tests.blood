@@ -1,0 +1,96 @@
+namespace play
+
+priv fn roomy(row:[i32]) -> Doc {
+    let d=world_of(0)
+    let r:Vec<i32> = []
+    for n in row { r.push(n) }
+    d.systems=[Table { kind:ROOM,rows:[move r] }]
+    d
+}
+
+test "a room changes no state, dump or digest, and survives the payload" {
+    let d=roomy([5,120,80,10,20,0,30,50,40])
+    let s=begin(d)
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    assert room_in(bytes.view_of())==[5,120,80,10,20,0,30,50,40]
+    assert write_systems(d.systems)=="@room 1\n5 120 80 10 20 0 30 50 40\n"
+    d.systems=[]
+    let t=begin(d)
+    assert s.parts.used==0 && room_of(d)==PLAIN_ROOM
+    for k in 0i32..200 {
+        assert step(mut s,if k<150 { 100 } else { 0 },50,0) && step(mut t,if k<150 { 100 } else { 0 },50,0)
+        let _=behind(s,Land {},9.0,1.0,0.0)
+        assert digest(s)==digest(t)
+    }
+    assert dump(s)==dump(t)
+}
+
+test "a lower system number may be missing, and one from a newer kit is refused" {
+    assert system_named("room")==ROOM && ROOM==10
+    let why=""
+    let doc=Doc {}
+    assert read_systems(["@room 1","1 100 100 0 0 0 0 35 15"],0,mut doc,mut why) && why.is_empty()
+    let other=Doc {}
+    assert !read_systems(["@rooms 1","1 100 100 0 0 0 0 35 15"],0,mut other,mut why)
+    assert !read_systems(["@room 1","6 100 100 0 0 0 0 35 15"],0,mut other,mut why) && why.contains("space")
+}
+
+test "a wall holds a sound back, its edge half of it, and nothing around it" {
+    let d=world_of(0)
+    let w=add(mut d,WALL,4,0,0,3)
+    let s=begin(d)
+    let me=s.player.to_u64()
+    s.half_x[(w-1).to_u64()]=0.2
+    s.half_z[(w-1).to_u64()]=3.0
+    s.reach[(w-1).to_u64()]=3.1
+    s.sin_yaw[(w-1).to_u64()]=0.0
+    s.cos_yaw[(w-1).to_u64()]=1.0
+    s.objects[me].x=0.0
+    s.objects[me].z=0.0
+    let land=Land {}
+    assert behind(s,land,9.0,0.5,0.0)>0.95
+    let edge=behind(s,land,8.0,0.5,6.2)
+    assert edge>0.1 && edge<0.95
+    assert behind(s,land,9.0,0.5,20.0)==0.0 && behind(s,land,-9.0,0.5,0.0)==0.0 && behind(s,land,2.0,0.5,0.0)==0.0
+    // Over the top, and a sound on the wall itself.
+    assert behind(s,land,9.0,30.0,0.0)==0.0 && behind(s,land,4.0,1.0,0.0)==0.0
+    let last=0.0f64
+    for k in 0i32..90 {
+        let v=behind(s,land,8.0,0.5,9.0-k.to_f64()*0.1)
+        assert (v-last).abs()<0.36
+        last=v
+    }
+}
+
+test "wind follows the weather, rain falls only in rain, insects sing at night" {
+    let r=[1i32,100,100,100,100,0,100,35,15]
+    let calm=beds(r,0.0,0.0,0.0,10.0)
+    let storm=beds(r,1.0,0.0,1.0,10.0)
+    let night=beds(r,0.0,1.0,0.0,10.0)
+    assert calm[0]>0.05 && storm[0]>calm[0]*1.5 && calm[1]==0.0 && storm[1]==1.0 && calm[2]==0.0 && night[2]==1.0
+    for k in 0i32..600 {
+        let v=beds(r,1.0,1.0,1.0,k.to_f64())
+        for x in v { assert x>=0.0 && x<=1.0 }
+        assert beds(PLAIN_ROOM,1.0,1.0,1.0,k.to_f64())==[0.0,0.0,0.0]
+    }
+}
+
+// A setting of the sound never keeps a game from starting. project_check gives a hint.
+test "a bed of water without a basin is silent" {
+    for i in check(roomy([0,100,100,0,0,50,0,35,15])) { assert i.code!="room" }
+}
+
+test "a stream in the ground is heard at its bank, louder where it runs, and not from afar" {
+    let (s,_)=flood(stream_doc(-2))
+    soak(mut s,600)
+    let still=brook(s)
+    // The player is some 5 m from the bank, and the sound is in the bed between them.
+    assert still[3]>0.05 && still[3]<0.3 && still[2]<6.0 && still[1]<0.0 && still[1]> -1.3
+    s.objects[s.player.to_u64()].z=3.0
+    let close=brook(s)[3]
+    assert close>still[3]
+    for n in 0u64..s.parts.water.cells.len() { put_flow(mut s.parts.water.cells[n],0.6,0.0) }
+    assert brook(s)[3]>close*2.0
+    s.objects[s.player.to_u64()].z=60.0
+    assert brook(s)[3]==0.0
+}

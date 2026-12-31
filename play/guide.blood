@@ -1,0 +1,40 @@
+namespace play
+
+/// The nearest useful objective, as (live instance ID, authored source ID).
+/// No route or line of sight is implied. A host projects this one point and
+/// draws a bearing only outside the useful part of a moving camera's view.
+/// No allocations, changes to simulation, or dependence on a render backend.
+pub fn guide_target(s:State) -> (u32,u32) {
+    if !alive(s) || s.player>=s.count || s.count>128 { return (0,0) }
+    let me=s.objects[s.player.to_u64()]
+    let escort=false
+    for i in 0u64..s.count.to_u64() {
+        if s.role[i]==ALLY && present(s,i) && is(s.live[i],FOLLOWING) && outstanding(s,i) { escort=true; break }
+    }
+    let best=(0u32,0u32)
+    let near=0.0f64
+    for i in 0u64..s.count.to_u64() {
+        if !present(s,i) || has(s.flags[i],TEMPLATE) || has(s.flags[i],OPTIONAL) { continue }
+        let role=s.role[i]
+        if role==KEY {
+            if is(s.live[i],COUNTED) { continue }
+            let link=s.link[i]
+            if link>0 && link.to_u32()<=s.count && is(s.live[(link-1).to_u64()],OPEN) { continue }
+        } else if role==GOAL {
+            // A following ally needs a goal even before the player can exit.
+            if !escort && (s.goal_open==0 || !outstanding(s,i)) { continue }
+        } else {
+            if role!=PICKUP && role!=ALLY && role!=ENEMY { continue }
+            if !outstanding(s,i) || (role==ALLY && is(s.live[i],FOLLOWING)) { continue }
+        }
+        let target=s.objects[i]
+        let dx=target.x-me.x
+        let dz=target.z-me.z
+        let d=dx*dx+dz*dz
+        if best.0==0 || d<near || (d==near && target.id<best.0) {
+            near=d
+            best=(target.id,target.source)
+        }
+    }
+    best
+}

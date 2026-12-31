@@ -5,7 +5,7 @@
 import {readFileSync,writeFileSync} from 'node:fs';
 const text=name=>readFileSync(new URL('../../shaders/'+name,import.meta.url),'utf8');
 const [base,...parts]=text('look.glsl').split(/^\/\/# /m),named=new Map(parts.map(p=>[p.slice(0,p.indexOf('\n')),p.slice(p.indexOf('\n')+1)]));
-const source=text('regions.glsl').replace(/^#include look\.glsl (.*)$/m,(_,names)=>[base,...names.trim().split(' ').map(n=>{
+const source=text('regions.glsl').replace('#include wind.glsl',()=>text('wind.glsl')).replace(/^#include look\.glsl (.*)$/m,(_,names)=>[base,...names.trim().split(' ').map(n=>{
   if(!named.has(n))throw new Error('look.glsl has no part '+n);
   return named.get(n);
 })].join('\n'));

@@ -67,7 +67,7 @@ priv fn history_mark(scene:str) -> str {
 // A marked snapshot follows its scene file across renames of the level
 // and changes in play order. Do not guess where an unmarked save belongs.
 priv fn history_for(name:str,mark:str,several:bool) -> bool {
-    if name.len()==37 && name.ends_with(".json") {
+    if (name.len()==37 && name.ends_with(".json")) || (name.len()==46 && name.ends_with("$LEVEL_MARK.json")) {
         return history_token("${name[0..32]}.pxs")
     }
     if name.ends_with(".pxw") && (name.len()==36 || name.len()==45) {
@@ -91,7 +91,7 @@ priv fn history_names(path:str,mark:str,several:bool,reserve:u64) -> Option<Vec<
         let .Some(d)=entry else { break }
         if index+reserve>=HISTORY_SLOTS { return .None }
         if reserve>0 { continue }
-        if (d.name_len!=36 && d.name_len!=37 && d.name_len!=45) || (d.dtype!=0 && d.dtype!=8) { continue }
+        if (d.name_len!=36 && d.name_len!=37 && d.name_len!=45 && d.name_len!=46) || (d.dtype!=0 && d.dtype!=8) { continue }
         let name=widget_text(scratch.view_range(d.name_off,d.name_off+d.name_len))
         if history_for(name,mark,several) { names.push(move name) }
     }
@@ -235,7 +235,7 @@ priv fn history_stage(p:Project,mut j:Journey,mut draft:Draft,older:str) -> str 
         return "Cannot create the draft. Check for an earlier recovery draft, another editor or a full disk."
     }
     remember_scene(mut j)
-    let state=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover }
+    let state=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover,far:j.editor.far.clone() }
     restore_edit(mut j,move state)
     ""
 }
@@ -630,6 +630,10 @@ priv fn history_keep(p:Project,scene:bool) -> Option<HistoryTicket> needs { std.
 }
 
 priv fn history_begin(p:Project,scene:bool,slot:i32) -> Option<HistoryTicket> needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    history_record(p,scene,slot,"")
+}
+
+priv fn history_record(p:Project,scene:bool,slot:i32,list:str) -> Option<HistoryTicket> needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
     // Follow the same host and scene boundaries as the history reader.
     if p.root.is_empty() || std.os.target() is .Windows || (scene && !stable_scene(p.original)) {
         return .Some(HistoryTicket {})
@@ -645,13 +649,13 @@ priv fn history_begin(p:Project,scene:bool,slot:i32) -> Option<HistoryTicket> ne
     let refs=if scene {
         let index=history_index(p.root,p.scene)?
         if index.is_empty() { "" } else { "${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(index)))}\n" }
-    } else { history_refs(p,slot)? }
+    } else if !list.is_empty() { list.clone() } else { history_refs(p,slot)? }
     let _=history_names(dir,"",false,if refs.is_empty() { 1u64 } else { 2u64 })?
     let stamp=std.sys.Clock.wall().ns
     let digits="$stamp"
     if digits.len()>19 || stamp<0 { return .None }
     let salt=std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$stamp/${std.perf.now_ns()}")))
-    let marker=if scene && p.levels.len()>1 { "-${history_mark(p.scene)}" } else { "" }
+    let marker=if !list.is_empty() { LEVEL_MARK } else if scene && p.levels.len()>1 { "-${history_mark(p.scene)}" } else { "" }
     let suffix=if scene { ".pxs" } else { ".json" }
     let pad="0".repeat(19-digits.len())
     let name="$pad$digits-${salt[0..12]}$marker$suffix"
@@ -672,7 +676,7 @@ priv fn history_finish(ticket:HistoryTicket,now:str) needs { std.sys.Fs,std.sys.
 }
 
 priv fn studio_save(mut p:Project,j:Journey) -> bool needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
-    if !project_dirty(p,j) { return project_save(mut p,j) }
+    if !scene_dirty(p,j) { return project_save(mut p,j) }
     let ticket=history_keep(p,true) ?? { p.problem=HISTORY_BLOCKED; return false }
     let saved=project_save(mut p,j)
     history_finish(ticket,p.original)

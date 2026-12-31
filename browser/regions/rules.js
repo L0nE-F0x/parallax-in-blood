@@ -4,6 +4,34 @@ export const LOAD=1,CANCEL=2,PLACE=3,DROP=4,MODEL_LOAD=5,MODEL_DROP=6;
 export const NAMES=['tick','loading','arrived','live','placements','used','peak','holes','blocked','starved','spare',
   'loads','drops','cancels','failures','dead','modelsLive','modelsBusy','clear'];
 
+// ground.png as an image that knows where it lies. A chunk behind the header
+// says so (tools/ground_map.py), and without one it covers the squares.
+export async function groundPicture(bytes){
+  const v=new DataView(bytes.buffer??bytes,bytes.byteOffset??0,bytes.byteLength);
+  const image=await createImageBitmap(new Blob([bytes],{type:'image/png'}),{premultiplyAlpha:'none',colorSpaceConversion:'none'});
+  if(v.byteLength>=57&&v.getUint32(33)===12&&v.getUint32(37)===0x7078506c&&v.getInt32(49)>0)
+    image.place=[41,45,49].map(at=>v.getInt32(at)/1000);
+  return image;
+}
+// The exact numbers of an unpremultiplied picture. A 2D canvas would lose the
+// colours where alpha is 0, and in ground.png all four mean something.
+export function pixels(image){
+  const canvas=typeof OffscreenCanvas==='undefined'?document.createElement('canvas'):new OffscreenCanvas(1,1);
+  const gl=canvas.getContext('webgl2');
+  if(!gl)return null;
+  const {width,height}=image,data=new Uint8Array(width*height*4);
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,image);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,gl.createFramebuffer());
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,gl.getParameter(gl.TEXTURE_BINDING_2D),0);
+  gl.readPixels(0,0,width,height,gl.RGBA,gl.UNSIGNED_BYTE,data);
+  const good=!gl.getError();
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return good?data:null;
+}
+
+export const PAINT=32,PICTURES=64;
+
 export async function loadRules(source){
   const bytes=source instanceof Uint8Array||source instanceof ArrayBuffer?source:await (await fetch(source)).arrayBuffer();
   const {instance}=await WebAssembly.instantiate(bytes,{});
@@ -32,6 +60,7 @@ export class Rules {
   bytes(p,n){return new Uint8Array(this.e.memory.buffer,p,n);}
   f64(p,n){return new Float64Array(this.e.memory.buffer,p,n);}
   f32(p,n){return new Float32Array(this.e.memory.buffer,p,n);}
+  i16(p,n){return new Int16Array(this.e.memory.buffer,p,n);}
   u32(p,n){return new Uint32Array(this.e.memory.buffer,p,n);}
   i32(p,n){return new Int32Array(this.e.memory.buffer,p,n);}
   alloc(n,keep=true){
@@ -64,18 +93,48 @@ export class Rules {
       this.rows.push({rx,rz,count,bytes});
     }
     this.cells=Math.min(cells,Math.max(1,regions));
+    this.fine=!!sight&&!least&&!!this.e.px_region_fine(this.world,sight,memory);
     this.shrink=sight?this.e.px_region_shrink(this.world,sight,memory,least):least;
     this.itemCount=this.cells*this.cellItems;
     this.stream=this.alloc(this.sizes.stream);
     this.items=this.alloc(this.itemCount*this.sizes.item);
     // Visible instances can never outnumber what is resident twice over.
     this.most=Math.min(65536,this.itemCount);
+    // Meadows. See regions/meadow.blood.
+    this.each=0;
+    if(this.e.px_region_lawn){
+      this.lawn=this.alloc(this.e.px_region_abi(10));
+      this.each=this.e.px_region_lawn(this.world,this.lawn);
+      if(this.each){
+        this.plantCount=this.each*this.e.px_region_abi(12);
+        this.plants=this.alloc(this.plantCount*this.e.px_region_abi(11));
+        this.most=Math.min(65536,this.itemCount+this.e.px_region_abi(13));
+      }
+    }
+    // Heights around the camera, 0 for flat land. See regions/relief.blood.
+    this.span=this.e.px_region_land?.(this.world)??0;
+    if(this.span){this.high=this.alloc(this.span*this.span*2);this.tile=this.alloc(8192);}
     this.scratch=this.alloc(this.most*8);
     this.shown=this.alloc(this.most*this.stride*4);
     this.runs=this.alloc(this.batches*8);
-    if(!this.e.px_region_begin(this.stream,this.cells,this.shrink))throw new Error('The world needs room for a region.');
+    if(!this.e.px_region_begin(this.stream,this.cells,this.shrink,+this.fine))throw new Error('The world needs room for a region.');
     this.projected=0;
     return this.info;
+  }
+  // Corner and width of the ground map in metres, see placed().
+  pictured(image){
+    const {minX,minZ,maxX}=this.info;
+    return image?.place??[minX*128-64,minZ*128-64,(maxX-minX+1)*128];
+  }
+  // The ground map tells the meadows where roads, water and woods are.
+  setGround(image){
+    if(!this.each||this.mapped===image)return;
+    const data=pixels(image);
+    if(!data||image.width!==image.height)return;
+    this.map=this.alloc(data.length);this.mapSize=data.length;this.mapSide=image.width;
+    this.bytes(this.map,data.length).set(data);
+    this.mapped=image;
+    this.e.px_region_lawn(this.world,this.lawn); // everything grows again
   }
   restart(){
     if(!this.e.px_region_restart(this.stream))throw new Error('Open a world before restarting the stream.');
@@ -85,13 +144,14 @@ export class Rules {
   // Reapplying an identical list preserves cached shadows and visibility.
   projectGame(snapshot){
     const count=snapshot===null?0:snapshot?.count;
+    this.#projectActors(snapshot?.actors??null);
     if(count===0&&!this.projected)return;
     if(!this.e.px_region_projection)throw new Error('Rebuild regions.wasm to use remove_scenery.');
     const n=count*3;
-    if(!Number.isInteger(count)||count<0||count>64||(n&&(!(snapshot.data instanceof Uint32Array)||snapshot.data.length<n)))
+    if(!Number.isInteger(count)||count<0||count>128||(n&&(!(snapshot.data instanceof Uint32Array)||snapshot.data.length<n)))
       throw new Error('Invalid streamed removal list.');
     if(n){
-      if(this.projection?.buffer!==this.e.memory.buffer)this.projection=this.u32(this.small,192);
+      if(this.projection?.buffer!==this.e.memory.buffer)this.projection=this.u32(this.small,384);
       for(let i=0;i<n;i++)this.projection[i]=snapshot.data[i];
     }
     const code=this.e.px_region_projection(this.stream,this.world,this.small,n);
@@ -99,15 +159,25 @@ export class Rules {
     // Keep the checked identity and rule pairs for optional inspection.
     // Neither Wasm module lends memory beyond its next call.
     if(n){
-      this.gameRows??=new Uint32Array(192);
+      this.gameRows??=new Uint32Array(384);
       for(let i=0;i<n;i++)this.gameRows[i]=snapshot.data[i];
     }
     this.projected=count;
   }
+  // Things in the squares that the game draws itself or that are gone, one bit each.
+  #projectActors(bits){
+    if(!bits&&!this.acting)return;
+    if(!this.e.px_region_actors)throw new Error('Rebuild regions.wasm to use the streaming system.');
+    if(bits)this.u32(this.small,512).set(bits);
+    const code=this.e.px_region_actors(this.stream,this.world,this.small,bits?512:0);
+    if(code)throw new Error(this.reason(code));
+    this.acting=!!bits;
+  }
   gameRemoval(id){
     for(let i=0;i<this.projected*3;i+=3)if(this.gameRows[i+1]===id){
-      const key=this.gameRows[i];
-      return {square:[key%64-32,(key>>6)-32],rule:this.gameRows[i+2]};
+      const key=this.gameRows[i],rule=this.gameRows[i+2];
+      // 64: an earlier level that shares this world removed it.
+      return {square:[key%64-32,(key>>6)-32],rule:rule<64?rule:null};
     }
     return null;
   }
@@ -164,7 +234,7 @@ export class Rules {
   }
   arrive(row){return this.e.px_region_arrive(this.stream,row)===1;}
   lost(row){return this.e.px_region_lost(this.stream,row)===1;}
-  modelReady(slot){return this.e.px_region_model_ready(this.stream,slot)===1;}
+  modelReady(slot,kib=0){return this.e.px_region_model_ready(this.stream,slot,kib)===1;}
   modelLost(slot){return this.e.px_region_model_lost(this.stream,this.world,slot)===1;}
   // Check a region's bytes and decode them into its cell.
   place(row,cell,data){
@@ -172,6 +242,11 @@ export class Rules {
     const code=this.lend(data,(p,n)=>this.e.px_region_read(this.world,row,p,n,at,this.cellItems));
     this.e.px_region_placed(this.stream,this.world,row,code);
     return code;
+  }
+  // The heights in a region's bytes, 64 by 64 for the GPU. Without bytes the region is flat.
+  relief(row,data){
+    if(!this.lend(data??new Uint8Array(),(p,n)=>this.e.px_region_relief(this.world,row,p,n,this.high,this.span*this.span,this.tile,4096)))return null;
+    return this.i16(this.tile,4096);
   }
   ready(x,z,radius){return this.e.px_region_near(this.stream,this.world,x,z,radius)===1;}
   // Number of solids now in this.solidList, -1 while a region is missing. Foot
@@ -200,7 +275,14 @@ export class Rules {
   }
   // The result is a view of Wasm memory: use it before the next call.
   cull(c){
-    const n=this.e.px_region_cull(this.stream,this.world,this.items,this.itemCount,this.camera(c),19,this.scratch,this.most*2,
+    if(this.each&&!c.disc){
+      this.f64(this.small,5).set([...this.pictured(this.mapped),c.eye[0],c.eye[2]]);
+      this.e.px_region_sprout(this.lawn,this.stream,this.world,this.items,this.itemCount,this.map??16,this.map?this.mapSize:0,this.mapSide??0,
+        this.small,5,this.high??16,this.span*this.span,this.plants,this.plantCount);
+    }
+    const n=this.each?this.e.px_region_cull_all(this.stream,this.world,this.items,this.itemCount,this.lawn,this.plants,this.plantCount,
+      this.camera(c),19,this.scratch,this.most*2,this.shown,this.most*this.stride,this.runs,this.batches*2)
+      :this.e.px_region_cull(this.stream,this.world,this.items,this.itemCount,this.camera(c),19,this.scratch,this.most*2,
       this.shown,this.most*this.stride,this.runs,this.batches*2);
     return {count:n,data:this.f32(this.shown,n*this.stride),runs:this.u32(this.runs,this.batches*2)};
   }
@@ -217,10 +299,26 @@ export class Rules {
       return this.i32(p,count).slice();
     }finally{this.free(p,count*4);}
   }
+  setSway(slot,percent){return this.e.px_region_sway(this.world,slot,percent)===1;}
+  setMatter(slot,words){
+    if(!words)return;
+    this.matterWords??=words.length;
+    this.matter??=this.alloc(this.info.slots*words.length*4);
+    this.u32(this.matter+slot*words.length*4,words.length).set(words);
+  }
+  // Before cull: what covers the camera goes out of the way. hero is the place
+  // of the player and their height, 0 to keep everything.
+  cover(c,hero,tick){
+    if(!this.matter||!hero.every(Number.isFinite))return;
+    const ticks=tick>=(this.looked??0)?tick-(this.looked??0):1200;this.looked=tick;
+    const at=this.camera(c);
+    this.f64(at+160,4).set(hero);
+    this.e.px_region_cover(this.stream,this.world,this.items,this.itemCount,this.matter,this.info.slots*this.matterWords,at,19,at+160,4,ticks);
+  }
   cascades(c,sun,map){
     const p=this.camera(c),q=this.small+256,out=this.small+512;
     this.f64(q,3).set(sun);
-    this.e.px_region_cascades(p,19,q,3,map,out,32);
+    this.e.px_region_cascades(p,19,q,3,map,this.high??16,this.span*this.span,out,32);
     return this.f32(out,32).slice();
   }
   tourSeconds(){return this.e.px_region_tour_seconds(this.world);}
@@ -235,24 +333,35 @@ export class Rules {
       this.scratch,this.most*2,this.shown,this.most*this.stride));
   }
   // Meshes, material and encoded images of one model, as copies.
+  // paints has a row of PAINT numbers for each material, see regions/simplify.blood.
+  // images[material*4+kind] is a picture as it lies in the file, or empty.
   model(slot,glb){
     return this.lend(glb,(p,n)=>{
-      const info=this.small,factors=this.small+64;
-      const call=(v,vn,i,ni,b,bn)=>this.e.px_region_model(this.world,slot,p,n,v,vn,i,ni,b,bn,factors,11,info,16);
+      const info=this.small,paints=this.small+1024,words=13+PICTURES*2;
+      const call=(v,vn,i,ni,b,bn)=>this.e.px_region_model(this.world,slot,p,n,v,vn,i,ni,b,bn,paints,PAINT*16,info,words);
       let code=call(16,0,16,0,16,0);
       if(code===2)throw new Error(`Model ${slot} changed since the world was indexed.`);
       if(code!==1)throw new Error(`Model ${slot} is not a supported GLB.`);
-      const a=this.u32(info,16).slice();
-      const floats=a[8]+a[9],words=a[10]+a[11],bytes=Math.max(1,a[13]+a[15]);
-      const v=this.alloc(floats*4,false),i=this.alloc(words*4,false),b=this.alloc(bytes,false);
+      const a=this.u32(info,words).slice();
+      const at=Array.from({length:a[12]*4},(_,k)=>[a[13+k*2],a[14+k*2]]);
+      const floats=a[8]+a[9],count=a[10]+a[11],bytes=at.reduce((sum,[,size])=>sum+size,1);
+      const v=this.alloc(floats*4,false),i=this.alloc(count*4,false),b=this.alloc(bytes,false);
       try{
-        code=call(v,floats,i,words,b,bytes);
+        code=call(v,floats,i,count,b,bytes);
         if(code!==1)throw new Error(`Model ${slot} could not be decoded.`);
         const meshes=[0,1,2].map(k=>({vertices:this.f32(v+a[k*4]*4,a[k*4+1]).slice(),indices:this.u32(i+a[k*4+2]*4,a[k*4+3]).slice()}));
-        const images=[12,14].map(k=>this.bytes(b+a[k],a[k+1]).slice());
-        return {meshes,images,factors:this.f32(factors,11).slice()};
-      }finally{this.free(v,floats*4);this.free(i,words*4);this.free(b,bytes);}
+        // Where its leaves are, see regions/veil.blood. Read from the full mesh, all materials.
+        const cells=this.e.px_region_matter(this.world,slot,16,0,16,0,16,0),m=this.alloc(cells*4,false);
+        this.e.px_region_matter(this.world,slot,v+a[0]*4,a[1],i+a[2]*4,a[3],m,cells);
+        const matter=this.u32(m,cells).slice();this.free(m,cells*4);
+        const images=at.map(([first,size])=>this.bytes(b+first,size).slice());
+        return {meshes,images,matter,paints:this.f32(paints,a[12]*PAINT).slice()};
+      }finally{this.free(v,floats*4);this.free(i,count*4);this.free(b,bytes);}
     });
+  }
+  // Factors for the alpha of the smaller copies of a picture with holes, or null.
+  coverage(alpha,width,height,solid){
+    return this.lend(alpha,(p,n)=>this.e.px_region_coverage(p,n,width,height,solid,this.small,12)?this.f32(this.small,12).slice():null);
   }
   hash(data){
     this.lend(data,(p,n)=>this.e.px_region_hash(p,n,this.small,32));

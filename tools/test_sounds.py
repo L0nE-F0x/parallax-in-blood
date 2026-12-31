@@ -21,7 +21,7 @@ ROW = {"id": 3, "name": "Old door", "file": "sounds/old_door_" + "a" * 16 + ".wa
 
 
 def tone(seconds=0.5, rate=24000, channels=1, level=0.5):
-    one = [int(32767 * level * math.sin(i * 0.1)) for i in range(int(seconds * rate))]
+    one = [max(-32768, min(32767, int(32767 * level * math.sin(i * 0.1)))) for i in range(int(seconds * rate))]
     return array.array("h", [v for v in one for _ in range(channels)]).tobytes()
 
 
@@ -98,6 +98,19 @@ class ImportTests(unittest.TestCase):
         with patch.object(sounds.shutil, "which", return_value=None):
             for raw, file in ((b"ID3" + bytes(99), "a.mp3"), (b"OggS" + bytes(99), "a.ogg"), (wav(tone(), rate=96000), "a.wav")):
                 self.assertIn("ffmpeg is not installed. Install ffmpeg, or export the sound as WAV", refuse(raw, file))
+
+    def test_flac_aiff_and_m4a(self):
+        tool = shutil.which("ffmpeg")
+        if not tool:
+            self.skipTest("ffmpeg is not installed")
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "a.wav").write_bytes(wav(tone()))
+            for name in ("a.flac", "a.aif", "a.m4a"):
+                run = subprocess.run([tool, "-v", "error", "-i", f"{folder}/a.wav", f"{folder}/{name}"], capture_output=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                raw, done = sounds.convert(Path(folder, name).read_bytes(), name, "effect")
+                self.assertAlmostEqual(sounds.facts(raw, len(raw))["seconds"], .5, delta=.1)
+                self.assertRegex(done, "^(FLAC|AIFF|M4A) to 16 bit WAV with ffmpeg, 24000 Hz$")
 
     def test_ffmpeg_turns_the_rest_into_the_one_form(self):
         tool = shutil.which("ffmpeg")

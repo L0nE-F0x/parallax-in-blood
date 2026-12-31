@@ -1,6 +1,6 @@
 // Preloaded into a desktop player by tools/test_live.py. It plays a script of
-// gamepad, keyboard and mouse input, gives the program a clock that moves 1/60
-// second per frame, and writes down every frame and every sound sample. Two
+// gamepad, keyboard and mouse input, runs a 60 Hz clock unless LIVE_HZ is set,
+// and writes down every frame and every sound sample. Two
 // programs that follow the same rules then leave the same files.
 //   LIVE_SCRIPT lines of "frame verb a b c", LIVE_OUT a folder
 #define _GNU_SOURCE
@@ -18,13 +18,24 @@ typedef struct { int frame; char verb[8]; int a,b,c; } Step;
 static Step steps[512];
 static bool on;
 static int count,at,frame;
+static int hz,stalls;
+static long long delay_ms;
+// A stall adds an entire frame of its own. Use absolute boundaries so
+// rounding a 30 or 144 Hz interval never loses a tick at a whole second.
+static long long frame_ns(void) {
+    long long n=frame-stalls;
+    return delay_ms*1000000+(hz?(n*1000000000+hz-1)/hz:n*16666667);
+}
+static long long sample_clock(void) {
+    return delay_ms*48+(long long)(frame-stalls)*48000/(hz?hz:60);
+}
 static uintptr_t low,high;          // the program itself, not its libraries
 static SDL_Joystick *pad;
 static SDL_JoystickID pad_id;
 static bool keys[SDL_SCANCODE_COUNT];
 static FILE *frames,*sound,*mouse;
 static long long put;               // bytes of sound handed over
-static int first_sound=-1;
+static long long first_sound=-1;
 static FILE *queue_profile;
 static int poll_frame=-1;
 static long long played;
@@ -50,6 +61,13 @@ static int program(struct dl_phdr_info *info,size_t size,void *data) {
 __attribute__((constructor)) static void start(void) {
     const char *script=getenv("LIVE_SCRIPT"),*folder=getenv("LIVE_OUT");
     if(!script || !folder) return;
+    const char *rate=getenv("LIVE_HZ");
+    if(rate) {
+        if(!strcmp(rate,"30")) hz=30;
+        else if(!strcmp(rate,"60")) hz=60;
+        else if(!strcmp(rate,"144")) hz=144;
+        else { fprintf(stderr,"live: choose 30, 60 or 144 Hz\n"); _exit(99); }
+    }
     on=true;
     dl_iterate_phdr(program,NULL);
     FILE *f=fopen(script,"r");
@@ -77,7 +95,7 @@ int clock_gettime(clockid_t id,struct timespec *t) {
     if(!real) real=next("clock_gettime");
     uintptr_t from=(uintptr_t)__builtin_return_address(0);
     if(!on || id!=CLOCK_MONOTONIC || from<low || from>=high) return real(id,t);
-    long long ns=1000000000LL*100+frame*16666667LL;
+    long long ns=1000000000LL*100+frame_ns();
     t->tv_sec=ns/1000000000; t->tv_nsec=ns%1000000000;
     return 0;
 }
@@ -85,7 +103,7 @@ int clock_gettime(clockid_t id,struct timespec *t) {
 // ---- Sound ----------------------------------------------------------------
 bool SDL_PutAudioStreamData(SDL_AudioStream *s,const void *data,int bytes) {
     if(on) {
-        if(first_sound<0) first_sound=frame;
+        if(first_sound<0) first_sound=sample_clock();
         put+=bytes;
         return fwrite(data,1,bytes,sound)==(size_t)bytes;
     }
@@ -93,12 +111,12 @@ bool SDL_PutAudioStreamData(SDL_AudioStream *s,const void *data,int bytes) {
 }
 int SDL_GetAudioStreamQueued(SDL_AudioStream *s) {
     if(!on) return ((int(*)(SDL_AudioStream*))next("SDL_GetAudioStreamQueued"))(s);
-    long long left=first_sound<0?0:put-(frame-first_sound)*400LL*8; // 24000 frames a second
+    long long left=first_sound<0?0:put-(sample_clock()-first_sound)*8; // 48000 frames a second
     if(queue_profile) {
         // Only change the simulated audio device. Input and simulation keep the
         // identical frame clock. Report negative sample counts before clamping.
         if(poll_frame!=frame) {
-            int take=frame<20||frame>=84?400:frame<32?1280:frame<44?1760:frame<56?2240:2700;
+            int take=frame<20||frame>=84?800:frame<32?2560:frame<44?3520:frame<56?4480:5400;
             if(first_sound>=0) played+=take;
             fprintf(queue_profile,"%d %lld\n",frame,put/8-played);
             poll_frame=frame;
@@ -128,10 +146,15 @@ SDL_Window *SDL_GetKeyboardFocus(void) {
 }
 
 static void play(const Step *s,SDL_Window *window) {
+    static bool held;
     SDL_Event e;
     SDL_zero(e); // ={0} would clear only the first member
     SDL_WindowID id=SDL_GetWindowID(window);
-    if(!strcmp(s->verb,"pad") && s->a) {
+    if(!strcmp(s->verb,"stall")) {
+        if(s->a<1 || s->a>5000 || frame<=stalls) { fprintf(stderr,"live: bad stall\n"); _exit(99); }
+        stalls++;
+        delay_ms+=s->a;
+    } else if(!strcmp(s->verb,"pad") && s->a) {
         SDL_VirtualJoystickDesc d;
         SDL_INIT_INTERFACE(&d);
         d.type=SDL_JOYSTICK_TYPE_GAMEPAD; d.naxes=SDL_GAMEPAD_AXIS_COUNT; d.nbuttons=15; d.name="Live test pad";
@@ -150,11 +173,13 @@ static void play(const Step *s,SDL_Window *window) {
         SDL_PushEvent(&e);
     } else if(!strcmp(s->verb,"move")) {
         e.type=SDL_EVENT_MOUSE_MOTION; e.motion.windowID=id; e.motion.x=s->a; e.motion.y=s->b;
+        e.motion.state=held?SDL_BUTTON_LMASK:0;
         SDL_PushEvent(&e);
     } else if(!strcmp(s->verb,"turn")) {        // counts of a mouse that is held
         e.type=SDL_EVENT_MOUSE_MOTION; e.motion.windowID=id; e.motion.xrel=s->a; e.motion.yrel=s->b;
         SDL_PushEvent(&e);
     } else if(!strcmp(s->verb,"mouse")) {       // x, y, down
+        held=s->c!=0;
         e.type=s->c?SDL_EVENT_MOUSE_BUTTON_DOWN:SDL_EVENT_MOUSE_BUTTON_UP;
         e.button.windowID=id; e.button.button=1; e.button.down=s->c!=0; e.button.clicks=1; e.button.x=s->a; e.button.y=s->b;
         SDL_PushEvent(&e);

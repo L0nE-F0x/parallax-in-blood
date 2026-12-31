@@ -1,0 +1,165 @@
+namespace play
+
+// One boat from a pond through a sluice and down a brook into a bay, and what
+// the water does on the way. All of it is one basin of 64 m along x: a pond of
+// 14 m, the gate at -14, a brook of 6 m and from 10 on a bay of 26 m. Slot 0
+// is a cube, 1 the player, 2 the gate, 3 a boat of 2 x 1 x 3 m, 4 a pillar of 1.5 m.
+priv const HARBOUR:[i32;10] = [5000,5000,2500,2000,1250,10000,10000,15000,7500,7500]
+
+/// `opens` in tenths of a second, 0 never.
+priv fn bay_doc(boat:i32,opens:i32,pillar:bool) -> Doc {
+    let d=world_of(0)
+    d.items[0].x= -30
+    d.items[0].z=14
+    d.settings[21]=0
+    d.settings[22]=0
+    let basin=add(mut d,ZONE,0,0,0,1)
+    let r=wet_row(basin,PART_BASIN,-10)
+    r[W_WIDTH]=640
+    r[W_LENGTH]=280
+    r[W_GRID]=10
+    let rows:Vec<Vec<i32>> = []
+    rows.push(move r)
+    let high=add(mut d,ZONE,-24,0,0,1)
+    rows.push(wet_row(high,PART_FILL,-1))
+    let gate=add(mut d,DOOR,-14,0,2,4)
+    if opens>0 { d.rules.push([9,0,opens,1,gate,0,0]) }
+    let systems:Vec<Table> = []
+    if boat==0 {
+        let b=add(mut d,PLATFORM,-24,0,3,1)
+        let q=wet_row(b,PART_FLOAT,0)
+        q[W_WEIGHT]=40
+        rows.push(move q)
+    } else {
+        // 6 m³, 2400 kg: 40 percent of its volume in water as well.
+        let b=add(mut d,CRATE,-24,0,3,1)
+        systems.push(Table { kind:BODIES,rows:[body_row(b,2400,0)] })
+    }
+    let up=add(mut d,ZONE,-29,0,0,3)
+    let spring=wet_row(up,PART_SOURCE,-1)
+    spring[W_FLOW]=50
+    rows.push(move spring)
+    let down=add(mut d,ZONE,29,0,0,3)
+    let mouth=wet_row(down,PART_DRAIN,-10)
+    mouth[W_FLOW]=80
+    rows.push(move mouth)
+    if pillar { let p=add(mut d,WALL,-4,0,4,2); let _=p }
+    systems.push(Table { kind:WATER,rows:move rows })
+    systems.push(Table { kind:BEDS,rows:[[0,-240,0,140,30,0],[0,-170,0,70,25,0],[0,-60,0,60,20,0],[0,60,0,60,20,0],[0,200,0,260,30,0]] })
+    d.systems=move systems
+    d
+}
+
+/// Cubic metres in a second through the plane of cells at x.
+priv fn through_x(s:State,x:f64) -> f64 {
+    let p=s.parts.water.pond[0]
+    let i=((x-p.x)/p.step).to_u32()
+    let sum=0.0f64
+    for iz in 0u32..p.nz { let c=column(s.parts.water,(p.first+iz*p.nx+i).to_u64()); sum+=c.h*c.vx*p.step }
+    sum
+}
+
+/// The most that the water of a scene may gain or lose in m³ for each m³ that it has.
+priv const SPILLED:f64 = 0.000000001
+
+test "a gate across a brook holds its water back to the bit, down to the bed, and so does a wall" {
+    for role in [DOOR,WALL] {
+        let d=bay_doc(0,0,false)
+        d.components[3][1]=role
+        // Without spring and mouth.
+        for r in 0u64..d.systems.len() { if d.systems[r].kind==WATER { let keep:Vec<Vec<i32>> = [q.clone() for q in d.systems[r].rows if q[W_PART]!=PART_SOURCE && q[W_PART]!=PART_DRAIN]; d.systems[r].rows=move keep } }
+        let s=State {}
+        assert start(mut s,encode(d,HARBOUR) ?? [],1)
+        assert near_to(water_at(s,-17.0,0.0).level,-0.1,0.000001) && near_to(water_at(s,-11.0,0.0).level,-1.0,0.000001)
+        if role==DOOR { assert s.objects[3].y< -2.0 }
+        let first=s.clone()
+        for _ in 0i32..1200 { assert step(mut s,0,0,0) }
+        for k in 0u64..s.parts.water.used.to_u64() {
+            // Under the boat it moves a little.
+            if (k%64)<17 { continue }
+            assert s.parts.water.cells[k].h==first.parts.water.cells[k].h && s.parts.water.cells[k].vx==0
+        }
+        assert near_to(water_at(s,-17.0,0.0).level,-0.1,0.002) && near_to(water_at(s,-11.0,0.0).level,-1.0,0.000001)
+    }
+}
+
+test "the same boat lies as deep in a pond, a brook and a bay, goes as fast as the water, and none is lost" {
+    // A raft of 40 percent, then a loose body of 2400 kg for its 6 m³: both lie 0.4 m deep.
+    for boat in [0i32,1] {
+        let s=State {}
+        assert start(mut s,encode(bay_doc(boat,20,false),HARBOUR) ?? [],1)
+        let b=4u64
+        let seen=[0i32;3]
+        for t in 0i32..6600 {
+            assert step(mut s,0,0,0)
+            let w=s.parts.water
+            assert pond_error(w).abs()<SPILLED*(w.began+w.added)
+            if t<240 { continue }
+            let p=s.objects[b]
+            let here=water_at(s,p.x,p.z)
+            assert here.there && (here.level-p.y-0.4).abs()<0.06
+            if t<600 { continue }
+            assert (s.step_x[b]/DT-here.vx).abs()<0.25
+            seen[if p.x< -14.0 { 0 } else if p.x<8.0 { 1 } else { 2 }]+=1
+        }
+        // Pond, brook and bay, each for a while, and calm at the end.
+        assert seen[0]>600 && seen[1]>600 && seen[2]>600
+        let p=s.objects[b]
+        let here=water_at(s,p.x,p.z)
+        assert (here.level-p.y-0.4).abs()<0.005 && (s.step_x[b]/DT-here.vx).abs()<0.02
+    }
+}
+
+test "what falls into the water comes up as high as its weight says, in a pond, a brook and a bay" {
+    for x in [-26i32,-6,22] {
+        let d=bay_doc(1,10,false)
+        let c=add(mut d,CRATE,x,if x==22 { 4 } else { 0 },0,1)
+        put(mut d,c,13,30)
+        for i in 0u64..d.systems.len() { if d.systems[i].kind==BODIES { d.systems[i].rows.push(body_row(c,650,0)) } }
+        let s=State {}
+        assert start(mut s,encode(d,HARBOUR) ?? [],1)
+        for _ in 0i32..900 { assert step(mut s,0,0,0) }
+        let k=(placed_at(s,c)-1).to_u64()
+        let h=s.parts.loose.body[k].center
+        let here=water_at(s,h[0],h[2])
+        // Its middle is 15 cm under the surface: 650 kg in a cubic metre.
+        assert here.there && near_to(here.level-h[1],0.15,0.03)
+    }
+}
+
+test "water parts evenly round a pillar, runs faster beside it and slower behind, and as much comes out as goes in" {
+    let s=State {}
+    assert start(mut s,encode(bay_doc(0,10,true),HARBOUR) ?? [],1)
+    for _ in 0i32..18000 { assert step(mut s,0,0,0) }
+    let at=[-12.0f64,-8.0,0.0,4.0]
+    let much=[0.0f64;4]
+    let v=[0.0f64;5]
+    let ticks=4800.0
+    let (added,drained,volume)=(s.parts.water.added,s.parts.water.drained,pond_volume(s.parts.water))
+    for _ in 0i32..4800 {
+        assert step(mut s,0,0,0)
+        for k in 0u64..4 { much[k]+=through_x(s,at[k])/ticks }
+        for (k,x,z) in [(0u64,-8.0f64,0.0f64),(1,-4.0,1.7),(2,-4.0,-1.7),(3,-2.2,0.0),(4,-4.0,0.0)] { v[k]+=water_at(s,x,z).vx/ticks }
+    }
+    let w=s.parts.water
+    // To the last digit in the balance, and within a tenth by what passes in each place.
+    assert (pond_volume(w)-volume-(w.added-added)+(w.drained-drained)).abs()<SPILLED*volume
+    let into=(w.added-added)/40.0
+    for k in 0u64..4 { assert (much[k]-into).abs()<0.1*into }
+    assert (v[1]-v[2]).abs()<0.02*v[1] && v[1]>1.3*v[3] && v[1]>1.3*v[0] && v[4]==0.0
+}
+
+test "a save in the middle of a dam that breaks goes on to the same bits" {
+    for boat in [0i32,1] {
+        let bytes=encode(bay_doc(boat,20,true),HARBOUR) ?? []
+        for at in [239i32,300,900] {
+            let s=State {}
+            assert start(mut s,bytes,1)
+            for _ in 0i32..at { assert step(mut s,0,0,0) }
+            let back=State {}
+            assert load(mut back,dump(s),bytes)
+            for _ in 0i32..400 { assert step(mut s,0,0,0) && step(mut back,0,0,0) }
+            assert digest(s)==digest(back) && pond_error(back.parts.water).abs()<SPILLED*back.parts.water.began
+        }
+    }
+}

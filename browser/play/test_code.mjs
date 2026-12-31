@@ -13,16 +13,28 @@ const STATE=41512,RUN=STATE+16+65536;
 
 function guest(){
   const api=new WebAssembly.Instance(module).exports;
+  assert.ok(api.px_remaining instanceof WebAssembly.Global,'the custom page has a loop counter');
   api.__wasm_call_ctors?.();
   const size=api.px_abi(1),state=api.blood_alloc(size,16);
   const put=bytes=>{const at=api.blood_alloc(bytes.length,16);new Uint8Array(api.memory.buffer,at,bytes.length).set(bytes);return at;};
   return {size,
     start(data,seed){const at=put(data),ok=api.px_start(state,at,data.length,seed);api.blood_free(at,data.length);return ok;},
-    tick:(x,z,keys)=>api.px_tick(state,x,z,keys),
+    tick(x,z,keys){
+      const ok=api.px_tick(state,x,z,keys),remaining=api.px_remaining.value;
+      assert.ok(remaining>0&&remaining<1_640_000,'each tick spends its own default allowance');
+      return ok;
+    },
     load(save,data){const a=put(save),b=put(data),ok=api.px_load(state,a,save.length,b,data.length);api.blood_free(a,save.length);api.blood_free(b,data.length);return ok;},
     digest:()=>[1,0].map(h=>(api.px_digest(state,h)>>>0).toString(16).padStart(8,'0')).join(''),
-    bytes:()=>new Uint8Array(api.memory.buffer,state,size).slice(),
-    used:()=>new DataView(api.memory.buffer).getUint32(state+STATE,true)};
+    // A save leaves out the optional systems that a game does not use.
+    bytes(){
+      const n=api.px_dump_size(state),at=api.blood_alloc(n,16);
+      assert.equal(api.px_dump(state,at,n),n);
+      const out=new Uint8Array(api.memory.buffer,at,n).slice();
+      api.blood_free(at,n);
+      return out;
+    },
+    used:()=>new DataView(api.memory.buffer).getUint32(state+size-65552,true)};
 }
 
 // The controls of `play trace`.
@@ -43,8 +55,8 @@ try{
   for(const name of payloads)for(const seed of [1,7]){
     const data=new Uint8Array(readFileSync(name)),want=JSON.parse(execFileSync(play,['trace',name,String(seed),'3000','100']));
     const g=guest(),got=[];
-    assert.equal(g.size,RUN);
     assert.equal(g.start(data,seed),1);
+    assert.equal(g.bytes().length,RUN);
     let steps=[],n=0,other=null;
     for(const [x,z,keys] of controls(seed,3000)){
       assert.equal(g.tick(x,z,keys),1,'tick '+n);

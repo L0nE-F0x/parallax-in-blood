@@ -394,6 +394,8 @@ sys.exit(px.main(["upgrade-project", sys.argv[1]]))
             self.assertEqual(legacy, release.copy_host(root / "old", root / "legacy-slot", legacy))
             full = release.copy_host(source, root / "full", with_survey=True)
             self.assertEqual(set(full), set(release.AGENT_BINARIES))
+            import pack_studio
+            self.assertEqual({n.removesuffix(".exe") for n in release.STUDIO_BINARIES}, set(pack_studio.PROGRAMS))
             with self.assertRaisesRegex(ValueError, "Invalid host"):
                 release.copy_host(source, root / "extra", {**full, "unrelated": "0" * 64})
             (root / "full" / release.SURVEY_BINARY).write_bytes(b"changed")

@@ -233,7 +233,7 @@ function primitive(file,part,palette,images,budget){
   check(!mat.extensions&&!mat.normalTexture&&!mat.occlusionTexture&&!mat.emissiveTexture&&
     typeof pbr==='object'&&!Array.isArray(pbr)&&!pbr.extensions&&!pbr.metallicRoughnessTexture&&
     (mat.alphaMode??'OPAQUE')==='OPAQUE','expected opaque colour material');
-  const color=pbr.baseColorFactor??[1,1,1,1],roughness=pbr.roughnessFactor??.8,metallic=pbr.metallicFactor??0,emission=mat.emissiveFactor??[0,0,0];
+  const color=pbr.baseColorFactor??[1,1,1,1],roughness=pbr.roughnessFactor??1,metallic=pbr.metallicFactor??0,emission=mat.emissiveFactor??[0,0,0];
   check(vector(color,4)&&vector(emission,3)&&[...color,...emission,roughness,metallic].every(x=>Number.isFinite(x)&&x>=0&&x<=1),'invalid material');
   const geometry={p:new Float32Array(positions.length),n:new Float32Array(normals.length),
     c,uv,i:new Uint16Array(indexes),dynamic:true,version:0};

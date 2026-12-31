@@ -17,6 +17,8 @@ typedef struct {
     int joints,samples;
     Take takes[RIG_TAKES];
     float *frames;              // sample x joint x 12, model height 1
+    float *crowd;               // SHEET poses that a host made for crowds, or NULL
+    float ways[2];              // and how far their walk and run loops go, in model heights
 } Rig;
 
 typedef struct {
@@ -164,4 +166,42 @@ static bool cast_update(Cast *cast,const int *rows,const int *slots,const float 
         if(late) p->age=late;
     }
     return true;
+}
+
+// Hundreds of figures share one sheet of poses for each model, which is made
+// once: rows of standing, walking and running. A figure picks its rows from the
+// body heights it has walked, so its steps fit the way at any speed, like the player's.
+// host/actors.blood and browser/skin/cast.js have the same.
+enum { SHEET=256, SHEET_FAR=4096 };
+static const int gait_take[3]={CLIP_IDLE,CLIP_MOVE,CLIP_RUN},gait_first[3]={0,48,160},gait_many[3]={48,112,96};
+static double sheet_cycle(const Take *t,int k,int many) {
+    return t->mode==TAKE_HOLD || t->mode==TAKE_ONCE?1.:(double)k/many;
+}
+static void sheet_pose(const Rig *rig,int row,float *out) {
+    size_t n=(size_t)rig->joints*12;
+    if(rig->crowd) { memcpy(out,rig->crowd+(size_t)row*n,n*sizeof *out); return; }
+    int g=row<gait_first[1]?0:row<gait_first[2]?1:2;
+    rig_sample(rig,gait_take[g],sheet_cycle(&rig->takes[gait_take[g]],row-gait_first[g],gait_many[g]),out);
+}
+// How far a figure is in the loop of a gait, in rows.
+static double gait_at(const Rig *rig,int g,double heights,double seed,double ticks) {
+    const Take *t=&rig->takes[gait_take[g]];
+    double way=rig->crowd && g?rig->ways[g-1]:t->stride;
+    return wrap(seed+(t->mode==TAKE_STRIDE?heights/way:ticks/t->ticks))*gait_many[g];
+}
+static int gait_row(int g,double at) { return gait_first[g]+(int)(at+.5)%gait_many[g]; }
+// look: body heights walked, gait + 4 x the one before + how far it has
+// changed, seed, tick. Two rows of the sheet that starts at `first` and the share
+// of the second in 16 parts, in one number that a float holds exactly: the older
+// gait while a change lasts, else the next row of the loop, so slow steps are smooth.
+static int gait_code(const Rig *rig,int first,const float *look) {
+    int code=(int)look[1],now=(code&3)-1,before=(code>>2)-1;
+    double at=gait_at(rig,now,look[0],look[2],look[3]);
+    double u=look[1]-code;
+    int left=(int)((1.-u*u*(3.-2.*u))*16.+.5);
+    if(before>=0 && before!=now && left>0)
+        return first+gait_row(now,at)+SHEET_FAR*(gait_row(before,gait_at(rig,before,look[0],look[2],look[3]))+SHEET*(left>15?15:left));
+    int from=gait_first[now],many=gait_many[now],row=(int)at<many?(int)at:many-1,next=from+(row+1)%many;
+    int part=(int)((at-row)*16.+.5);
+    return first+(part>15?next:from+row+(part>0?SHEET_FAR*(next+SHEET*part):0));
 }

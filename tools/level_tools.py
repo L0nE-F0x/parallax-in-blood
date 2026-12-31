@@ -2,10 +2,12 @@
 
 player.levels reads and checks the list. Project.levels holds its scenes, and Project.open chooses the one that
 the other tools work on."""
-import copy
+import hashlib
 import json
 import os
 import re
+import tempfile
+from pathlib import Path
 
 if __package__:
     from . import game_scene, game_tools, project_mcp as pm
@@ -17,6 +19,131 @@ else:
     from spec import check
 
 MOST = 12
+# A tagged manifest cannot fall back to a full manifest restore when its
+# receipt is missing. Same format and names as Studio in studio_history.blood.
+LIST_MARK = "-1e7e1570"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def list_hash(doc):
+    # Neither path nor level name may contain a tab or newline.
+    return digest("".join(f"{file}\t{name or 'Level 1'}\n" for file, name in pm.levels(doc)).encode())
+
+
+def link_hash(old, old_root, now, now_root, meta):
+    """Pin exactly the scenes leaving or joining the list, plus its order and link map.
+
+    Unchanged levels may still be edited independently. The order and file
+    bytes here match Studio's link_history_hash in level_recovery.blood.
+    """
+    raw = b""
+    if "prefabs" in now:
+        text = meta.decode("utf-8")
+        _, start, end = game_tools.field(text, "prefabs")
+        raw = text[start:end].encode()
+    state = f"{list_hash(now)}\n{digest(raw)}\n"
+    left, right = ([file for file, _ in pm.levels(doc)] for doc in (old, now))
+    for names, kept, root in ((left, right, old_root), (right, left, now_root)):
+        for name in names:
+            if name in kept:
+                continue
+            path = pm.resource(root, name, ".pxs")
+            check(not os.path.lexists(path.with_suffix(".world")), "A changed linked level has its own world. Review its scenes first.")
+            state += f"{name}\t{digest(pm.read(path, pm.GAME_LIMIT))}\n"
+    return digest(state.encode())
+
+
+def receipt(before, after):
+    if before.doc.get("prefabs") != after.doc.get("prefabs"):
+        expected = link_hash(before.doc, before.root, after.doc, after.root, after.meta)
+        return f"PARALLAX LINKS 1\n{digest(before.meta)}\n{expected}\n{digest(after.meta)}\n".encode()
+    return f"PARALLAX LEVELS 1\n{digest(before.meta)}\n{list_hash(after.doc)}\n{digest(after.meta)}\n".encode()
+
+
+def others(doc):
+    return {k: v for k, v in doc.items() if k not in ("levels", "scene")}
+
+
+def check_space(folder):
+    check(pm.storage(folder)["remaining"] >= 2, ".mcp-history needs space for the level list and its receipt. Archive older pairs first.")
+
+
+def restore_list(project, staged, path, previous, doc):
+    """Undo only the list, with an overlap check. Keep unrelated changes and the latest scene bytes."""
+    try:
+        proof = pm.read(pm.history_receipt_path(path), 256)
+    except (OSError, ValueError):
+        raise ValueError("Missing or unreadable level list receipt. Recover the matching .json.refs file first.") from None
+    check(re.fullmatch(rb"PARALLAX (?:LEVELS|LINKS) 1\n(?:[0-9a-f]{64}\n){3}", proof)
+          and proof.splitlines()[1].decode() == digest(previous), "Damaged level list receipt. Restore the matching pair.")
+    kind, _, expected, exact = proof.decode().splitlines()
+    linked = kind == "PARALLAX LINKS 1"
+    if linked:
+        check(doc.get("prefabs") != project.doc.get("prefabs")
+              and link_hash(doc, project.root, project.doc, project.root, project.meta) == expected,
+              "A linked scene or its group list changed after this update. Restore the newer edits first. No level was replaced.")
+    else:
+        check(list_hash(project.doc) == expected and doc.get("prefabs") == project.doc.get("prefabs"),
+              "The level list changed since that edit. Undo the newer list edit first or review the current list.")
+    check(project.doc.get("play") == doc.get("play") == "game", "Level history belongs to a game.")
+    rows = [{"scene": file, "name": name or "Level 1"} for file, name in pm.levels(doc)]
+    for row in rows:
+        if row["scene"] not in project.files():
+            bring_back(project.root, staged, row["scene"])
+            if linked:
+                ident = {s["id"] for s in project.sounds}
+                for used, what, _ in pm.sounds.named(pm.read(staged.root / row["scene"], pm.GAME_LIMIT)):
+                    check(not used or used in ident, f"{row['name']} needs sound #{used} for {what}. Restore the sound first.")
+    before, after = others(doc), others(project.doc)
+    if linked:
+        before.pop("prefabs", None)
+        after.pop("prefabs", None)
+    if exact == digest(project.meta) and before == after:
+        (staged.root / "parallax.json").write_bytes(previous)
+    else:
+        write_list(staged, rows)
+        if linked:
+            target = staged.root / "parallax.json"
+            data = target.read_bytes()
+            target.write_bytes(game_tools.set_field(data, project.doc, "prefabs", doc["prefabs"])
+                               if "prefabs" in doc else game_tools.drop_field(data, "prefabs"))
+    return previous, proof, {}
+
+
+def bring_back(root, staged, file):
+    """Reattach an existing file with its own squares, without writing to either on disk."""
+    check(os.path.lexists(root / file), f"There is no scene {file} in this project.")
+    source = pm.resource(root, file, ".pxs")
+    raw = pm.read(source, pm.GAME_LIMIT)
+    pm.Scene.parse(raw, len(staged.slots))
+    target = staged.root / file
+    target.parent.mkdir(exist_ok=True, parents=True)
+    target.write_bytes(raw)
+    pm.world_module().stage_scene(source, target)
+
+
+def recheck_added(original, candidate, reattaching):
+    """New and detached levels are outside the live revision during a preview."""
+    for file in sorted(set(candidate.files()) - set(original.files())):
+        source = original.root / file
+        for parent in Path(file).parents:
+            if os.path.lexists(original.root / parent):
+                pm.directory(original.root / parent)
+        if not reattaching:
+            check(not os.path.lexists(source) and not os.path.lexists(source.with_suffix(".world")),
+                  "New level path is now occupied. Retry to choose another name.")
+            continue
+        target = candidate.root / file
+        check(pm.read(source, pm.GAME_LIMIT) == target.read_bytes(), "Detached level changed during preview. Retry.")
+        pm.world_module().stage_scene(source, target, verify=True)
+
+
+def listing(project):
+    return [{"level": n, "name": row[0], "scene": file}
+            for n, (row, file) in enumerate(zip(project.levels, project.files()), 1)]
 
 
 def write_list(staged, rows):
@@ -42,55 +169,59 @@ def new_file(root, staged, name):
     raise ValueError("Give this level another name.")
 
 
-def bare(scene):
-    """The player, look and settings of a scene, and nothing else."""
-    scene = copy.deepcopy(scene)
-    game = scene.game or game_scene.Game()
-    game.components = {i: part for i, part in game.components.items() if part["role"] == "player"}
-    game.rules, game.texts, game.lamps, scene.game = [], {}, {}, game
-    game.rule_ids, game.next_rule_id = [], 1
-    scene.instances = [row for row in scene.instances if row["id"] in game.components]
-    check(scene.instances, "Level 1 has no player to begin with. Copy a level instead, or give level 1 a player first.")
-    return scene
+def draft(sdk, staged, source, layout):
+    """Use Studio's Blood operation on a private, normalised scene, including older layouts."""
+    with tempfile.TemporaryDirectory(dir=staged.root.parent) as tmp:
+        file = Path(tmp) / "source.pxs"
+        file.write_bytes(staged.levels[source - 1][2].encode(gameplay=True))
+        models = list(staged.models())[:game_scene.SLOTS] if layout == "starter" else []
+        report = game_tools.play(sdk, "draft", layout, file, *models)
+    text = report.pop("text", None)
+    check(isinstance(text, str) and report.get("layout") == layout, game_scene.REBUILD)
+    return text.encode("utf-8"), {"source": source, **report}
 
 
-def change(root, staged, args):
+def change(sdk, root, staged, args):
     """Apply one action to the private copy. root is the saved project, which keeps the files of removed levels."""
     game_tools.game_only(staged)
     action, count = args["action"], len(staged.levels)
     rows = [{"scene": path.relative_to(staged.root).as_posix(), "name": name or "Level 1"} for name, path, _ in staged.levels]
     needs = {"add": {"name"}, "copy": {"level", "name"}, "rename": {"level", "name"}, "move": {"level", "to"}, "remove": {"level"}}[action]
-    takes = needs | {"add": {"to", "scene"}, "copy": {"to"}}.get(action, set())
-    given = args.keys() & {"level", "name", "to", "scene"}
+    takes = needs | {"add": {"to", "scene", "layout", "level"}, "copy": {"to"}}.get(action, set())
+    given = args.keys() & {"level", "name", "to", "scene", "layout"}
     check(needs <= given <= takes, f"{action} needs {' and '.join(sorted(needs))}"
           + (f" and can take {' and '.join(sorted(takes - needs))}" if takes - needs else "") + ".")
     if "level" in args:
         check(args["level"] <= count, few(count))
+    check("scene" not in args or not {"level", "layout"} & args.keys(),
+          "To restore a scene omit level and layout. Those choose a source for a new draft.")
     at = args.get("level", 0) - 1
     said = {}
     if action in ("add", "copy"):
         check(count < MOST, f"A game has at most {MOST} levels.")
+        to = args.get("to", count + 1)
+        check(to <= count + 1, f"The new level can take place 1 to {count + 1}.")
         if "scene" in args:
             path = args["scene"]
             check(all(row["scene"] != path for row in rows), f"{path} is a level already.")
-            check(os.path.lexists(root / path), f"There is no scene {path} in this project.")
-            raw = pm.read(pm.resource(root, path, ".pxs"), pm.GAME_LIMIT)
+            bring_back(root, staged, path)
         else:
             path = new_file(root, staged, args["name"])
-            raw = staged.levels[at][1].read_bytes() if action == "copy" else bare(staged.levels[0][2]).encode(gameplay=True)
-        pm.Scene.parse(raw, len(staged.slots))
-        target = staged.root / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(raw)
-        if action == "copy":
-            pm.world_module().copy(staged.levels[at][1], target)
-        to = args.get("to", count + 1)
-        check(to <= count + 1, f"The new level can take place 1 to {count + 1}.")
+            if action == "copy":
+                raw = staged.levels[at][1].read_bytes()
+            else:
+                raw, said["draft"] = draft(sdk, staged, args.get("level", 1), args.get("layout", "player"))
+            pm.Scene.parse(raw, len(staged.slots))
+            target = staged.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            if action == "copy":
+                pm.world_module().copy(staged.levels[at][1], target)
         rows.insert(to - 1, {"scene": path, "name": args["name"]})
         said["level"] = to
         if action == "add" and "scene" not in args:
-            said["next"] = (f"The new level has the player, look and settings of level 1 and nothing else. Fill it with "
-                            f"project_patch level={to}, then see project_check level={to}.")
+            said["next"] = (f"See draft for kept, omitted and new IDs and cleared links. "
+                            f"Use project_patch level={to}, then project_check level={to}.")
     elif action == "rename":
         rows[at]["name"] = args["name"]
         said["level"] = at + 1
@@ -146,5 +277,5 @@ def playtest(sdk, project, args, folder):
                       "trouble and left.")
     return {"winnable": winnable, "warnings": warnings, "advice": advice, "styles": styles, "levels": rows,
             "runs": [{"style": style, "seed": seed, "status": game_tools.outcome(run), "level": run["level"],
-                      "seconds": game_tools.seconds(run["ticks"]), "score": run["score"], "digest": run["digest"], **game_tools.loss(run)}
+                      "seconds": game_tools.seconds(run["ticks"]), "score": run["score"], "digest": run["digest"], **game_tools.loss(run), **game_tools.forgotten(run)}
                      for (style, seed), run in zip(jobs, runs)]}

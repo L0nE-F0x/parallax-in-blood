@@ -1,21 +1,26 @@
 """Project stdio protocol and storage tests. Set PARALLAX_MCP_GL_TEST=1 for the native workflow."""
 import base64
+import contextlib
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 import zlib
 
 if __package__:
-    from . import parallax_mcp as bridge, project_mcp as project, team
+    from . import connect, parallax_mcp as bridge, project_mcp as project, team
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import connect
     import parallax_mcp as bridge
     import project_mcp as project
     import team
@@ -78,6 +83,214 @@ def sample_png(pixels=(), padding=0, kind=0):
         rows[start:start + 4] = bytes(value)
     return (review.PNG + review._chunk(b"IHDR", header)
             + review._chunk(b"IDAT", zlib.compress(rows + bytes(padding))) + review._chunk(b"IEND", b""))
+
+
+@unittest.skipUnless(os.name == "posix", "Requires POSIX directory locking")
+class Access(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.library = self.tmp / "My games"
+        self.library.mkdir()
+        self.marker = self.library / ".parallax" / "games.json"
+        self.token = "abc0" * 8
+        self.record = {"made_by": "px start", "library_id": self.token, "destination_id": project.destination_id(self.library),
+                       "engine": str(SDK), "clients": {"codex": "author"}}
+        self.enterContext(patch.dict(os.environ, PARALLAX_PROJECTS=str(self.library)))
+        for key in (*connect.MANAGED, *connect.ROLE_FLAGS, "PARALLAX_WEB_PREVIEW"):
+            os.environ.pop(key, None)
+
+    def server(self, one_shot=False, **env):
+        with patch.dict(os.environ, env):
+            server = bridge.Server(one_shot=one_shot)
+        server.handle(request("initialize"))
+        return server
+
+    def test_list_opt_in_role_session_and_legacy(self):
+        server = self.server()
+        listing = server.handle(request("tools/list"))
+        self.assertLess(len(json.dumps(listing, separators=(",", ":"))), 70000)
+        spec = next(t["inputSchema"] for t in listing["result"]["tools"] if t["name"] == "project_list")
+        self.assertEqual(spec["properties"]["include_access"], {"type": "boolean"})
+        original = server.handle(tool("list"))
+        self.assertEqual(original["result"]["content"][0]["text"], '{"projects":[],"more":false}')
+        self.assertEqual(server.handle(tool("list", include_access=False)), original)
+        self.assertTrue(server.handle(tool("list", include_access=1))["result"]["isError"])
+        for worker, lead, role in (("0", "0", "author"), ("0", "1", "lead"), ("1", "1", "worker")):
+            # The effective role is fixed at launch, even when both flags were set.
+            session = self.server(True, PARALLAX_PROPOSALS_ONLY=worker, PARALLAX_REVIEW_LEAD=lead)
+            page = session.handle(tool("list", include_access=True))["result"]["structuredContent"]
+            self.assertEqual(page["access"], dict(role=role, session="one-shot", library_id=None,
+                                                  destination_id=project.destination_id(self.library)))
+        self.assertEqual(list(self.library.iterdir()), [])
+
+    def test_identity_across_pages_and_identical_copies(self):
+        self.marker.parent.mkdir()
+        self.marker.write_text(json.dumps(self.record))
+        server = self.server()
+        names = [f"P{i:02}" for i in range(65)]
+        for name in names:
+            (self.library / name).mkdir()
+        with patch.object(project, "Project"):
+            first = server.handle(tool("list", include_access=True))["result"]["structuredContent"]
+            last = server.handle(tool("list", after=names[63], include_access=True))["result"]["structuredContent"]
+        access = first["access"]
+        self.assertEqual(first, dict(projects=names[:64], more=True, access=access))
+        self.assertEqual(last, dict(projects=names[64:], more=False, access=access))
+        self.assertEqual(access["library_id"], self.token)
+        self.assertRegex(access["destination_id"], "^[0-9a-f]{32}$")
+        copy = self.tmp / "Other" / ".parallax" / "games.json"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(self.marker.read_bytes())
+        client = Stdio(self, copy.parent.parent)
+        result = client.call("list", include_access=True)
+        self.assertNotIn(str(self.tmp), json.dumps(result))
+        other = result["structuredContent"]["access"]
+        self.assertEqual(other, dict(access, destination_id=project.destination_id(copy.parent.parent)))
+        self.assertEqual(other["session"], "persistent")
+        self.assertNotEqual(other["destination_id"], access["destination_id"])
+
+    def test_invalid_or_linked_markers_do_not_identify_a_library(self):
+        self.marker.parent.mkdir()
+        valid = json.dumps(self.record)
+        for text in ("{", "[]", valid.replace(self.token, self.token.upper()), valid + " " * 65536, valid.replace(self.token, "bad"),
+                     valid.replace("px start", "other"), '{"library_id":"wrong",' + valid[1:]):
+            self.marker.write_text(text)
+            self.assertIsNone(project.library_id(self.library))
+        self.marker.unlink()
+        os.mkfifo(self.marker)
+        self.assertIsNone(project.library_id(self.library))
+        self.marker.unlink()
+        outside = self.tmp / "games.json"
+        outside.write_text(valid)
+        self.marker.symlink_to(outside)
+        self.assertIsNone(project.library_id(self.library))
+        self.marker.unlink()
+        self.marker.parent.rmdir()
+        self.marker.parent.symlink_to(self.tmp)
+        self.assertIsNone(project.library_id(self.library))
+
+    def test_managed_session_rechecks_config_and_marker_before_writes(self):
+        self.marker.parent.mkdir()
+        self.marker.write_text(json.dumps(self.record))
+        entry = connect.server_entry(self.library)
+        entry["env"].update(PARALLAX_CLIENT="codex", PARALLAX_LIBRARY_ID=self.token,
+                            PARALLAX_DESTINATION_ID=project.destination_id(self.library))
+        client = connect.CLIENTS["codex"]
+        path = connect.target(client, self.library, None)
+        path.parent.mkdir()
+        initial = connect.edited(client, "", entry)[0]
+        path.write_text(initial)
+        server = self.server(**entry["env"])
+        page = server.handle(tool("list", include_access=True))["result"]["structuredContent"]
+        self.assertEqual(page["access"]["role"], "author")
+        base = server.handle(tool("create", project="First", template="harbor", include_image=False))["result"]["structuredContent"]
+        scene = self.library / "First" / "scene.pxs"
+        before = scene.read_bytes()
+
+        def refuses(stale):
+            result = stale.handle(tool("patch", project="First", revision=base["revision"], operations=[ADD],
+                                       include_image=False))["result"]
+            self.assertTrue(result["isError"])
+            self.assertIn("run setup and restart", result["content"][0]["text"])
+            self.assertEqual(scene.read_bytes(), before)
+
+        for key in connect.MANAGED:
+            refuses(self.server(**{k: v for k, v in entry["env"].items() if k != key}))
+        refuses(self.server(True, **dict(entry["env"], PARALLAX_DESTINATION_ID="0" * 32)))
+        path.write_text(initial.replace("parallax_mcp.py", "elsewhere.py"))
+        refuses(server)
+        path.write_text("{ malformed")
+        refuses(server)
+        path.write_text(initial)
+        for change in ({"destination_id": "0" * 32}, {"library_id": "b" * 32}, {"engine": str(self.tmp)}):
+            self.marker.write_text(json.dumps({**self.record, **change}))
+            refuses(server)
+        self.marker.write_text(json.dumps(self.record))
+        entry["env"]["PARALLAX_PROPOSALS_ONLY"] = "1"
+        path.write_text(connect.edited(client, initial, entry)[0])
+        refuses(server)
+        self.marker.write_text(json.dumps(dict(self.record, clients={"codex": "worker"})))
+        refuses(server)
+        worker = self.server(**entry["env"])
+        self.assertNotIn("project_patch", worker.tools)
+        self.assertEqual(worker.handle(tool("list"))["result"]["structuredContent"]["projects"], ["First"])
+        path.write_text(initial)
+        refuses(server)
+        self.marker.unlink()
+        refuses(server)
+
+    def test_a_restart_of_the_computer_changes_neither_folder_nor_revision(self):
+        """Btrfs, a memory disk and some drives get another device number with each start."""
+        def restarted(info):
+            fields = {k: getattr(info, k) for k in dir(info) if k.startswith("st_")}
+            return types.SimpleNamespace(**fields | {"st_dev": info.st_dev + 7})
+
+        lstat, status, opened = Path.lstat, Path.stat, os.fstat
+        after = [patch.object(Path, "lstat", lambda path: restarted(lstat(path))),
+                 patch.object(Path, "stat", lambda path, **kw: restarted(status(path, **kw))),
+                 patch.object(os, "fstat", lambda file: restarted(opened(file)))]
+        self.marker.parent.mkdir()
+        self.marker.write_text(json.dumps(self.record))
+        made = self.server().handle(tool("create", project="First", template="harbor", include_image=False))
+        revision = made["result"]["structuredContent"]["revision"]
+        # An ID that an earlier kit wrote holds the device number of its day.
+        info = self.library.stat()
+        legacy = hashlib.sha256(os.fsencode(self.library) + f"\0{info.st_dev}:{info.st_ino}".encode()).hexdigest()[:32]
+        self.assertNotEqual(legacy, project.destination_id(self.library))
+        for saved, proof in [(self.record["destination_id"], {}), (legacy, {}), (legacy, {"verified_destination": self.record["destination_id"]})]:
+            entry = connect.server_entry(self.library)
+            entry["env"].update(PARALLAX_CLIENT="codex", PARALLAX_LIBRARY_ID=self.token, PARALLAX_DESTINATION_ID=saved)
+            path = connect.target(connect.CLIENTS["codex"], self.library, None)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(connect.edited(connect.CLIENTS["codex"], "", entry)[0])
+            self.marker.write_text(json.dumps(dict(self.record, destination_id=saved, **proof)))
+            for restart in ([], after):
+                with contextlib.ExitStack() as stack:
+                    for change in restart:
+                        stack.enter_context(change)
+                    server = self.server(**entry["env"])
+                    page = server.handle(tool("list", include_access=True))["result"]
+                    self.assertEqual(project.Project(self.library / "First").revision, revision)
+                    if restart and saved == legacy and not proof:
+                        # A device change alone cannot distinguish a reboot from
+                        # a replacement drive for an unverified legacy marker.
+                        self.assertTrue(page.get("isError"))
+                        self.assertIn("Cannot verify", page["content"][0]["text"])
+                    else:
+                        self.assertFalse(page.get("isError"), page["content"][0]["text"])
+                        self.assertEqual(page["structuredContent"]["access"]["destination_id"], saved)
+            if proof:
+                # Even if an old device number comes back, the recorded
+                # filesystem identity is now authoritative.
+                changed = types.SimpleNamespace(f_fsid=os.statvfs(self.library).f_fsid + 1)
+                with patch.object(os, "statvfs", return_value=changed):
+                    page = server.handle(tool("list", include_access=True))["result"]
+                    self.assertTrue(page.get("isError"))
+        # The place and the folder itself still count, for both kinds of ID.
+        other = self.tmp / "Other"
+        shutil.copytree(self.library, other)
+        for saved in (self.record["destination_id"], legacy):
+            self.assertNotEqual(project.destination_id(other, saved), saved)
+        self.library.rename(self.tmp / "Aside")
+        other.rename(self.library)
+        for saved in (self.record["destination_id"], legacy):
+            self.assertNotEqual(project.destination_id(self.library, saved), saved)
+
+    def test_managed_one_shot_reads_each_folder_config_format(self):
+        self.marker.parent.mkdir()
+        for key in ("codex", "claude-code", "opencode"):
+            spec = connect.CLIENTS[key]
+            entry = connect.server_entry(self.library, "worker")
+            entry["env"].update(PARALLAX_CLIENT=key, PARALLAX_LIBRARY_ID=self.token,
+                                PARALLAX_DESTINATION_ID=self.record["destination_id"])
+            path = connect.target(spec, self.library, None)
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(connect.edited(spec, "", entry)[0])
+            self.marker.write_text(json.dumps(dict(self.record, clients={key: "worker"})))
+            server = self.server(True, **entry["env"])
+            page = server.handle(tool("list", include_access=True))["result"]["structuredContent"]
+            self.assertEqual(page["access"], dict(role="worker", session="one-shot", library_id=self.token,
+                                                  destination_id=self.record["destination_id"]))
 
 
 class PixelTests(unittest.TestCase):
@@ -809,7 +1022,7 @@ class Storage(unittest.TestCase):
             self.assertEqual(report["error"], "stale_revision")
         self.assertFalse((self.root / ".mcp-history").exists())
         self.assertEqual(len(self.call("history", baselines=True)["baselines"]), 2)
-        self.assertFalse(list(self.library.glob(".mcp-*")))
+        self.assertFalse([p for p in self.library.iterdir() if p.name.startswith((".mcp-", ".parallax-work-"))])
 
     def test_diagnose_invalid_content_and_gate_sequence(self):
         self.meta.write_text(json.dumps({**json.loads(self.meta.read_bytes()), "play": "circuit"}))
@@ -1084,7 +1297,7 @@ class Storage(unittest.TestCase):
         self.assertEqual(self.call("inspect"), before)
         self.assertEqual(self.scene.read_bytes(), original)
         self.assertFalse((self.root / ".mcp-history").exists())
-        self.assertFalse(list(self.library.glob(".mcp-*")))
+        self.assertFalse([p for p in self.library.iterdir() if p.name.startswith((".mcp-", ".parallax-work-"))])
         self.render.assert_not_called()
 
     def test_playtest_timeouts_invalid_proof_and_concurrent_change(self):
@@ -1552,7 +1765,37 @@ class PlayerIntegration(unittest.TestCase):
         self.assertTrue((packaged / run("inspect")["assets"][2]["model"]).is_file())
         self.assertFalse((packaged / "main.blood").exists())
         self.assertFalse(list(library.rglob("script_was_run")))
-        self.assertFalse(list(library.glob(".mcp-*")))
+        self.assertFalse([p for p in library.iterdir() if p.name.startswith((".mcp-", ".parallax-work-"))])
+
+
+class MessageTests(unittest.TestCase):
+    def test_a_file_that_cannot_be_used_is_named_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "empty.glb").touch()
+            (root / "big.glb").write_bytes(b"12345")
+            (root / "one.glb").write_bytes(b"1")
+            os.link(root / "one.glb", root / "two.glb")
+            (root / "link.glb").symlink_to("big.glb")
+            for name, words in (("empty.glb", "is empty"), ("big.glb", "has 5 bytes. The most is 4"), ("one.glb", "hard link"),
+                                ("link.glb", "not a regular file"), ("gone.glb", "is missing. Put a file with this name back")):
+                with self.assertRaisesRegex(ValueError, f"{name} .*{words}"):
+                    project.regular(root / name, 4)
+            # Callers that expect a missing file still can.
+            with self.assertRaises(FileNotFoundError):
+                project.regular(root / "gone.glb", 4)
+
+    def test_undo_says_which_snapshots_come_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            names = [f"{n:019}-{n:012x}.{('json', 'pxw', 'pxs')[n % 3]}" for n in range(30)]
+            for name in names:
+                Path(tmp, name).touch()
+                Path(tmp, name + ".refs").touch()
+            said = project.newer(Path(tmp, names[26]))
+            self.assertEqual(said, f"First revert the newer ones, in this order: {names[29]}, {names[28]}, {names[27]}. "
+                                   "After project_model_remove use the list undo of its answer.")
+            self.assertIn("and 5 more", project.newer(Path(tmp, names[0])))
+            self.assertIn("newer snapshot", project.newer(Path(tmp, names[29])))
 
 
 if __name__ == "__main__":

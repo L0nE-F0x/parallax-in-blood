@@ -160,8 +160,9 @@ priv fn project_combine(mut p:Project,mut j:Journey,mut draft:Draft) -> str need
     if !stable_scene(p.original) || !stable_scene(original) { return "Combine needs object IDs in both scenes (v4 or newer)." }
     let (scene,settings)=validated_layout(j,original,true,p.slots) ?? return "Repair the saved scene first."
     if !valid_game_scene(p.manifest,scene) { return "Repair the saved game first." }
-    let saved=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover }
+    let saved=EditState { scene:move scene,exposure:settings.exposure,sun:settings.sun,cover:settings.cover,far:p.saved.far.clone() }
     let result=saved.clone()
+    result.far=j.editor.far.clone()
     let why=combine_edits(p.saved,edit_state(j),mut result)
     if !why.is_empty() { return why }
     let view=settings

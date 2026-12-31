@@ -48,7 +48,7 @@ const complete=(gl,i,result)=>Object.assign(gl.queries[i],{ready:true,result});
 function check(){
   const plain=mock();
   const cast={limit:5,top:3,list:new Map([[1,0],[2,2]]),joints:4,dirty:true,
-    fill(){this.dirty=false;return this.top;}};
+    fill(){this.dirty=false;return this.top;},height:5,fillSheets(){}};
   const game=new Stage(canvas(plain),{cast});
   game.batches.push({count:2,gpu:{parts:[],buffer:{}},data:new Float32Array(10*ROW)});
   game.decals.count=2;game.sprites.count=4;

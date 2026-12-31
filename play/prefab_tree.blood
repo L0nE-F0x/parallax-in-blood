@@ -1,0 +1,162 @@
+namespace play
+
+/// One source or copy in a project-local list of distinct scene files.
+/// The file number is opaque. It is never used as an operating system path.
+pub struct PrefabSite {
+    pub scene:i32
+    pub key:i32 = 0
+    pub ids:Vec<i32> = []
+    pub rules:Vec<i32> = []
+}
+
+pub struct PrefabGroup {
+    pub name:str
+    pub source:PrefabSite
+    pub copies:Vec<PrefabSite> = []
+}
+
+priv fn link_intersects(a:PrefabSite,b:PrefabSite) -> bool {
+    if a.scene!=b.scene { return false }
+    for id in a.ids { if b.ids.contains(id) { return true } }
+    for id in a.rules { if b.rules.contains(id) { return true } }
+    false
+}
+
+priv fn link_site_valid(s:PrefabSite) -> bool {
+    if s.scene<1 || s.ids.is_empty() || s.ids.len()>32 || s.rules.len()>16 { return false }
+    let placed:Set<i32> = []
+    let rules:Set<i32> = []
+    for id in s.ids { if !within(id,1,ID_LIMIT) || placed.contains(id) { return false }; placed.insert(id) }
+    for id in s.rules { if !within(id,1,ID_LIMIT) || rules.contains(id) { return false }; rules.insert(id) }
+    true
+}
+
+/// An object may belong to one source and one copy. To nest a group,
+/// the source must include an entire copy, including its ordered rules.
+/// Visit affected sources from child to parent, only once even at a join.
+pub fn prefab_order(groups:Vec<PrefabGroup>,start:str,mut why:str) -> Option<Vec<str>> {
+    why=""
+    if groups.len()>32 { why="A project holds up to 32 linked groups."; return .None }
+    let names:Vec<str> = []
+    let keys:Set<i32> = []
+    let copies:Vec<PrefabSite> = []
+    let parents:Vec<Vec<u64>> = []
+    let incoming=Vec.filled(groups.len(),0i32)
+    let affected=Vec.filled(groups.len(),false)
+    for i in 0u64..groups.len() {
+        let g=groups[i]
+        if g.name.is_empty() || g.name.len()>24 || names.contains(g.name) || g.source.key!=0 || !link_site_valid(g.source) {
+            why="Give each linked group a unique name and source IDs."
+            return .None
+        }
+        names.push(g.name.clone())
+        parents.push([])
+        affected[i]=g.name==start
+        for j in 0u64..i {
+            if link_intersects(g.source,groups[j].source) {
+                why="A source ID belongs to two linked groups, ${groups[j].name} and ${g.name}. Choose a copy to nest instead."
+                return .None
+            }
+        }
+        for m in g.copies {
+            if copies.len()>=128 || !within(m.key,1,ID_LIMIT) || keys.contains(m.key) || !link_site_valid(m) ||
+               m.ids.len()!=g.source.ids.len() || m.rules.len()!=g.source.rules.len() {
+                why="Check the placement and rule IDs of copy ${m.key} in ${g.name}. A project holds 128 copies."
+                return .None
+            }
+            keys.insert(m.key)
+            for other in copies {
+                if link_intersects(m,other) {
+                    why="Copies ${m.key} and ${other.key} share an object or rule. Release one before linking."
+                    return .None
+                }
+            }
+            copies.push(m.clone())
+            for k in 0u64..groups.len() {
+                let parent=groups[k].source
+                if !link_intersects(m,parent) { continue }
+                for id in m.ids {
+                    if !parent.ids.contains(id) {
+                        why="${groups[k].name} needs all of ${g.name} copy ${m.key}. Include placement #$id."
+                        return .None
+                    }
+                }
+                for id in m.rules {
+                    if !parent.rules.contains(id) {
+                        why="${groups[k].name} needs all of ${g.name} copy ${m.key}. Include rule #$id."
+                        return .None
+                    }
+                }
+                if !parents[i].contains(k) { parents[i].push(k); incoming[k]+=1 }
+            }
+        }
+    }
+    if !start.is_empty() && !names.contains(start) { why="Choose an existing linked source."; return .None }
+    let order:Vec<str> = []
+    for _ in 0u64..groups.len() {
+        let at=for i in 0u64..groups.len() { if incoming[i]==0 { break i } } else {
+            let blocked=for i in 0u64..groups.len() { if incoming[i]>0 { break i } } else { 0u64 }
+            why="Linked groups form a cycle affecting ${names[blocked]}. Release a nested copy before updating."
+            return .None
+        }
+        incoming[at]= -1
+        if affected[at] { order.push(names[at].clone()) }
+        for parent in parents[at] {
+            incoming[parent]-=1
+            if affected[at] { affected[parent]=true }
+        }
+    }
+    .Some(move order)
+}
+
+priv const LINK_BROKEN:str = "Check the linked groups in Changes. The project needs a valid list of source and copy IDs."
+
+priv fn link_site_problem(row:std.json.Value,file:str,doc:Doc,where:str) -> str {
+    let name=(row.get_view("file") ?? return LINK_BROKEN).as_str() ?? return LINK_BROKEN
+    if name!=file { return "" }
+    for field in ["ids","rules"] {
+        let rules=field=="rules"
+        let ids=row.get_view(field) ?? return LINK_BROKEN
+        if !ids.is_array() || ids.len()>(if rules { 16u64 } else { 32u64 }) || (!rules && ids.len()==0) { return LINK_BROKEN }
+        for k in 0u64..ids.len() {
+            let id=(ids.at_view(k) ?? return LINK_BROKEN).as_i64() ?? return LINK_BROKEN
+            if id<1 || id>2147483646 { return LINK_BROKEN }
+            if rules {
+                let found=if doc.rule_ids.is_empty() { id.to_u64()<=doc.rules.len() } else { doc.rule_ids.contains(id.to_i32()) }
+                if !found { return "$where needs rule #$id. Undo the removal or release the link first." }
+            } else if link_item(doc,id.to_i32()).is_none() {
+                return "$where needs placement #$id. Undo the removal or release the link first."
+            }
+        }
+    }
+    ""
+}
+
+/// A free scene edit may change any property, but must leave the linked
+/// identities in place. This also applies when restoring a released copy.
+/// File labels are compared only. They are never opened here.
+pub fn prefab_refs(raw:str,file:str,doc:Doc) -> str {
+    if raw.is_empty() { return "" }
+    let links=std.json.Value.parse(raw) ?? return LINK_BROKEN
+    if (links.get_view("schema") ?? return LINK_BROKEN).as_i64()!=.Some(1i64) { return LINK_BROKEN }
+    let .Object { keys,values }=links.get("sets") ?? .Null else { return LINK_BROKEN }
+    if keys.len()>32 { return LINK_BROKEN }
+    let total=0u64
+    for i in 0u64..keys.len() {
+        let entry=values[i]
+        if keys[i].len()>24 { return LINK_BROKEN }
+        let why=link_site_problem(entry,file,doc,"${keys[i]} source")
+        if !why.is_empty() { return why }
+        let copies=entry.get_view("members") ?? return LINK_BROKEN
+        total+=copies.len()
+        if !copies.is_array() || total>128 { return LINK_BROKEN }
+        for k in 0u64..copies.len() {
+            let row=copies.at_view(k) ?? return LINK_BROKEN
+            let key=(row.get_view("key") ?? return LINK_BROKEN).as_i64() ?? return LINK_BROKEN
+            if key<1 || key>2147483646 { return LINK_BROKEN }
+            let issue=link_site_problem(row,file,doc,"${keys[i]} copy $key")
+            if !issue.is_empty() { return issue }
+        }
+    }
+    ""
+}

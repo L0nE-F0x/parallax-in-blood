@@ -1,5 +1,21 @@
 # Parallax on the road
 
+## Inspect a slow frame · 30 December 2026
+
+Run the built-in routes with the release executable. The default replay draws to a hidden window. Add `PARALLAX_GL41=1` for the 4.1 compatibility path.
+
+```sh
+./bin/parallax --islands --replay --quality high --profile
+./bin/parallax --crossing --replay --quality high --profile
+./bin/parallax --stars 1000000 --replay --quality high --profile
+```
+
+The `Worst` line gives the zero-based frame, wall time and four CPU stages in nanoseconds. The three `Overlap` lines mark the first frame on each descent where both orbit and terrain are visible. Their frame numbers follow the camera. Stage totals can be below wall time because commands, timers and other work can fall outside a stage. Draw includes the blocking one-pixel read on hidden replays. GPU results arrive later and appear in the aggregate profile.
+
+Blood callers can read a completed frame with `engine.sample_at(prof, frame)`. It returns `.Some(FrameSample)` with `frame`, `wall_ns` and `stage_ns` indexed by `engine.STAGE_SIM`, `STAGE_STREAM`, `STAGE_CULL` and `STAGE_DRAW`. Requests for an unfinished or expired frame return `.None`. The profiler retains its existing 16–4,096 sample window. Reading one sample needs no sorting or allocation.
+
+On AC power with a GeForce RTX 4050 Laptop, NVIDIA 620.85.02 and Blood 0.0.26, the first blend at frame 182 took 17.18–17.58 ms in two High runs with empty shader caches. Drawing orbit into its blend target avoids a full-resolution colour copy. Releasing the shadow program before clearing terrain depth removed a separate first-use stall. At 1600 × 900 on OpenGL 4.3, the slowest frames of three fresh runs were 7.12, 6.96 and 7.14 ms. Two repeat runs peaked at 6.72 and 6.78 ms. All five covered 1,260 frames each. Peak process RSS was below 264 MiB. These are SDL offscreen measurements. A separate capture pass matched 21 original frames byte for byte on both OpenGL profiles.
+
 ## Coastal depth and GPU timing · 28 December 2026
 
 The renderer draws opaque terrain and trees first, then shades sky and water where the cleared depth remains. The full-screen triangle uses equality at the far depth and leaves the depth buffer intact. Transparent actors, snow and postprocessing keep their original order. Use `PARALLAX_SKY_FIRST=1` to restore the original order for a driver comparison. Both paths keep the same models, terrain, storm, detail, shaders and output size.
@@ -48,6 +64,19 @@ Both draw orders produced byte-identical PNGs on each GPU for the starting view,
 
 Separate instrumented High runs collected 112 rows each with zero misses and eight pending. Median terrain and sky went from 42.66 to 24.83 ms on Intel and from 5.42 to 2.77 ms on RTX. With the new order, Intel history and mist cost 7.04 ms, finishing 4.54 ms and shadow work 1.16 ms. The RTX figures were 1.19, 0.51 and 0.20 ms. Stage boundaries include driver scheduling and timestamp overhead. Independently computed medians need not add to total frame time. Investigate mist and terrain next, including movement near the waterline.
 
+### Measure presentation on a fixed route
+
+```sh
+./bin/parallax --islands --replay --present --quality high --profile
+./bin/parallax --crossing --replay --present --quality balanced --fps 60 --profile
+```
+
+`--present` opens a real window and times swaps instead of reading a pixel. It works only with `--replay` on the three routes above. The default uses the display interval. `--fps 30` and `--fps 60` select the software limiter. The camera and game inputs still use the recorded time steps. Running a replay faster can shorten its duration. A window size change aborts the benchmark so a run always uses one resolution. Close the window or press Escape to cancel. With SDL offscreen, omit `--present`.
+
+The `Present replay` line confirms the exact measured count. Frame zero is swap 25 after 24 warmup draws, so frame 182 is swap 207. Checks after the timed route, including both sides of each crossing, stay outside the presentation log. The stage timer for draw includes the limiter and swap. See `Present limiter`, `Present swap` and `Present gpu` separately. A swap return says when the driver handed control back. It cannot tell when the panel displayed the frame.
+
+One observed High island replay through Xwayland on the RTX laptop at 1600 × 900 reported 143.89 Hz with swap interval 1. All 1,260 intervals stayed below 16.67 ms. Median and worst were 6.94 and 13.55 ms. Three exceeded 1.5 display periods. The slowest interval spent 13.34 ms in the swap. The same route on Intel integrated graphics under a virtual Wayland compositor at 60 Hz had a 24.56 ms median and missed the 60 fps target. These two setups use different displays and drivers.
+
 ## Windowed timing on 28 December 2026
 
 Open the same new Rime Sound project at its default Tempest start. These commands exercise the live event loop with a finite run. Omit `prime-run` on the integrated GPU. Use `--quality low --fps 30` for the lighter profile.
@@ -60,7 +89,7 @@ PARALLAX_PRESENT=1 SDL_VIDEO_DRIVER=x11 prime-run ./bin/parallax --play-project 
 
 The optional [presentation log](graphics/present.h) measures wall time between SDL swap returns. `before_draw` includes input, simulation and streaming before the host draw call. `draw` includes submission and any driver waits in that call. `limiter` is time spent at the software cap, and `swap` covers SDL_GL_SwapWindow. The GPU column uses delayed GL_TIME_ELAPSED samples matched to the original swap. GPU work overlaps CPU time. The newest queries may be pending at exit. No forced GPU drain occurs. The existing Blood profile has its own window and counts presentation inside draw.
 
-The first 24 swaps warm up. Up to 10,000 subsequent samples are retained. A hitch exceeds 1.5 times the cap period, or the initial display period when uncapped (60 Hz fallback for unknown refresh). The separate 16,666,667 ns counter is sensitive to even small variations at a 60 FPS cap. A noninteractive benchmark or replay produces no presentation log.
+The first 24 swaps warm up. Up to 10,000 subsequent samples are retained. A hitch exceeds 1.5 times the cap period, or the initial display period when uncapped (60 Hz fallback for unknown refresh). The separate 16,666,667 ns counter is sensitive to even small variations at a 60 FPS cap. A hidden benchmark or replay produces no presentation log.
 
 ### Recorded results
 

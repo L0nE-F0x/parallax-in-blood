@@ -2,7 +2,7 @@
 // voices, loops and music. PLAY.md section 15 says how they sound, and the
 // desktop player does the same. Everything here is placed on the clock of the
 // audio context, so a test can render it without a device.
-const LEVEL=.35,SHOTS=16,DUCKED=.35,CROSS=1.5,CLICK=.01;
+const LEVEL=.35,SHOTS=16,SAME=4,CLICK=.01,GLIDE=.043;
 // Long music is decoded in pieces of a few seconds, each with a margin on both
 // sides that the decoder may spoil. In 1/25 s every rate has whole frames.
 const PIECE=4,MARGIN=1/25,OVERLAP=.01,AHEAD=6,LONG=20;
@@ -10,19 +10,30 @@ const PIECE=4,MARGIN=1/25,OVERLAP=.01,AHEAD=6,LONG=20;
 const BUDGET=96<<20;
 const NEW=0,LOADING=1,READY=2,BROKEN=3;
 
-// Full volume up to 4 m, silence from 40 m.
-export const near=metres=>{const v=Math.max(0,1-Math.max(0,metres-4)/36);return v*v;};
+// Full volume up to 4 m, silence from 40 m, or what the sound says itself.
+export const near=(metres,from=4,to=40)=>{const v=Math.max(0,1-Math.max(0,metres-from)/(to-from));return v*v;};
+// The curve of a crossfade: two pieces in the middle of it keep their power.
+const soft=f=>f*(2-f);
+
+// A value that follows something that moves, half of the way in 30 ms.
+class Glide{
+  constructor(param,value){this.param=param;param.value=value;this.to=value;}
+  go(value,t){if(Math.abs(value-this.to)<1e-4&&value!==0||value===this.to)return;this.to=value;this.param.setTargetAtTime(value,t,GLIDE);}
+}
 
 // A volume that moves in straight lines and knows where it is. A new line starts
 // from there, also in browsers that cannot hold a value on the audio clock.
 export class Ramp{
-  constructor(param,value){this.param=param;param.value=value;this.from=this.to=value;this.start=this.end=0;}
+  constructor(param,value,shape=null){this.param=param;this.shape=shape;param.value=value;this.from=this.to=value;this.start=this.end=0;}
   at(t){return t>=this.end?this.to:t<=this.start?this.from:this.from+(this.to-this.from)*(t-this.start)/(this.end-this.start);}
   go(value,seconds,t){
     if(value===this.to)return;
     const now=this.at(t),p=this.param;
     this.from=now;this.to=value;this.start=t;this.end=t+seconds;
-    p.cancelScheduledValues(t);p.setValueAtTime(now,t);p.linearRampToValueAtTime(value,this.end);
+    p.cancelScheduledValues(t);
+    if(!this.shape){p.setValueAtTime(now,t);p.linearRampToValueAtTime(value,this.end);return;}
+    p.setValueAtTime(this.shape(now),t);
+    for(let i=1;i<=12;i++)p.linearRampToValueAtTime(this.shape(now+(value-now)*i/12),t+seconds*i/12);
   }
   // Stay at the value of this moment.
   hold(t){
@@ -70,24 +81,40 @@ async function decode(context,blob,form,ranges){
 
 // An effect, a voice or a loop that sounds now.
 class Clip{
-  constructor(context,out,file,{pan=0,near=1,speed=1,around=false},t){
+  // `send` takes what the room answers. `loud` stands in for a distance.
+  constructor(context,out,file,how,t,send=null){
     const c=context,s=this.source=c.createBufferSource(),amp=c.createGain(),split=c.createChannelSplitter(2),join=this.join=c.createChannelMerger(2);
-    this.file=file;this.speed=speed;this.held=this.ending=this.over=false;
+    const {speed=1,around=false}=how;
+    this.file=file;this.at=how.at??null;this.speed=speed;this.held=this.ending=this.over=false;
     // Both sides are there for a file with one channel too.
     amp.channelCount=2;amp.channelCountMode='explicit';
     s.buffer=file.buffer;s.loop=around;s.playbackRate.value=speed;
     const from=file.ring?MARGIN:0;
     if(from){s.loopStart=from;s.loopEnd=from+file.form.frames/file.form.rate;}
-    s.connect(amp).connect(split);
-    const k=near*file.volume/100;
-    this.sides=[1-pan,1+pan].map((v,i)=>{const g=c.createGain();split.connect(g,i);g.connect(join,0,i);return new Ramp(g.gain,k*v);});
+    let tail=s.connect(amp);
+    const {sides,sent,hertz}=this.#worth(how);
+    if(how.dull!==undefined){
+      // The treble that walls keep. Q is in decibels here: a plain slope.
+      const f=c.createBiquadFilter();
+      f.type='lowpass';f.Q.value=-3.0103;this.veil=new Glide(f.frequency,hertz);tail=tail.connect(f);
+    }
+    tail.connect(split);
+    this.sides=sides.map((v,i)=>{const g=c.createGain();split.connect(g,i);g.connect(join,0,i);return new Glide(g.gain,v);});
+    if(send){this.wet=c.createGain();this.sent=new Glide(this.wet.gain,sent);tail.connect(this.wet).connect(send);}
     this.amp=new Ramp(amp.gain,1);
     join.connect(out);
-    s.onended=()=>{this.over=true;join.disconnect();};
+    s.onended=()=>{this.over=true;join.disconnect();this.wet?.disconnect();};
     // The attack belongs to the file, so nothing fades in.
     s.start(t,from);
   }
-  place({pan,near},t){const k=near*this.file.volume/100;this.sides[0].go(k*(1-pan),CLICK,t);this.sides[1].go(k*(1+pan),CLICK,t);}
+  #worth({pan=0,metres=0,dull=0,loud}){
+    const f=this.file,all=f.volume/100,d=loud??near(metres,f.near,f.far),k=all*d*(1-.6*dull);
+    return {sides:[k*(1-pan),k*(1+pan)],sent:all*Math.sqrt(d)*(1-.35*dull),hertz:20000*.035**dull};
+  }
+  place(how,t){
+    const {sides,sent,hertz}=this.#worth(how);
+    this.sides.forEach((s,i)=>s.go(sides[i],t));this.sent?.go(sent,t);this.veil?.go(hertz,t);
+  }
   // A held sound stands still where it is and goes on from there.
   hold(on,t){
     if(on===this.held||this.ending)return;
@@ -146,15 +173,59 @@ export class Mixer{
   // `rows` is {id, uri, type, kind, volume, seconds}.
   constructor(context,out,tunes,rows=[],load=uri=>fetch(uri)){
     const c=this.context=context,gain=(value,to)=>{const g=c.createGain();g.gain.value=value;g.connect(to);return g;};
-    this.ducks=[];
+    this.ducks=[];this.ducked=.35;this.cross=1.5;
     const duck=to=>{const g=gain(1,to);this.ducks.push(new Ramp(g.gain,1));return g;};
-    this.out=gain(LEVEL,out);this.around=duck(this.out);
-    this.steps=[gain(0,duck(this.out)),gain(0,duck(tunes))];
+    this.out=gain(LEVEL,out);this.end=out;
+    // A fader for each part, in the order of `fade`.
+    this.faders=[[gain(1,this.out),gain(1,tunes)],[gain(1,this.out)],[gain(1,this.out)],[gain(1,this.out)]];
+    const [[files,composed],[effects],[voices],[ambience]]=this.faders;
+    this.effects=effects;this.voices=voices;this.around=duck(effects);
+    this.steps=[gain(0,duck(files)),gain(0,duck(composed)),gain(0,duck(ambience))];
+    // What goes into the room. The built-in sounds come to `wet` as well.
+    this.wet=c.createGain();
+    const sends=gain(LEVEL,this.wet),part=i=>{const g=gain(1,sends);this.faders[i].push(g);return g;};
+    this.sendEffects=part(1);this.sendVoices=part(2);this.sendAround=duck(this.sendEffects);
+    this.space=0;this.hall=null;this.beds=new Map();this.source=null;
     this.load=load;this.files=new Map(rows.map(r=>[r.id,{...r,state:NEW,buffer:null,used:0}]));
     this.shots=[];this.loops=new Map();this.tracks=[];this.want=null;this.voice=null;this.held=false;this.clock=0;
     // What is being fetched or decoded, for tests that wait for it.
     this.waiting=new Set();
     this.wait(this.#prepare());
+  }
+  // The nine numbers of a scene's room. `echo(space,rate)` gives its answer to a click.
+  room(words,echo){
+    const c=this.context,t=c.currentTime;
+    this.ducked=words[7]/100;this.cross=Math.max(.01,words[8]/10);
+    if(words[0]!==this.space){
+      this.space=words[0];
+      if(this.hall){this.wet.disconnect(this.hall.fold);this.hall.level.disconnect();this.hall=null;}
+      const v=this.space?echo?.(this.space,c.sampleRate):null;
+      if(v){
+        const fold=c.createConvolver(),level=c.createGain(),buffer=c.createBuffer(2,v[0].length,c.sampleRate);
+        v.forEach((side,i)=>buffer.copyToChannel(side,i));
+        fold.channelCount=1;fold.channelCountMode='explicit';fold.normalize=false;fold.buffer=buffer;
+        this.wet.connect(fold).connect(level).connect(this.end);this.hall={fold,level};
+      }
+    }
+    this.hall?.level.gain.setTargetAtTime(words[1]/100,t,.02);
+  }
+  // Volumes of music, effects, voices and ambience, 0 to 1.
+  fade(values,t){this.faders.forEach((list,i)=>list.forEach(g=>g.gain.setTargetAtTime(values[i],t,.02)));}
+  // Wind, rain, insects and water, 0 to 1, and the side of the water. Null ends all.
+  airs(v,t){
+    if(!v){for(const clip of this.beds.values())clip.end(.3,t);this.beds.clear();return;}
+    for(let k=0;k<4;k++){
+      let clip=this.beds.get(k);
+      if(!clip){
+        if(!(v[k]>0)||!this.source)continue;
+        const key='air '+k;
+        if(!this.files.has(key))this.files.set(key,{id:key,kind:'air',type:'audio/wav',ring:true,volume:100,state:NEW,buffer:null,used:0,make:()=>this.source.bed(k)});
+        const f=this.files.get(key);
+        if(!this.#ready(f))continue;
+        this.beds.set(k,clip=new Clip(this.context,this.steps[2],f,{around:true,loud:0},t));
+      }
+      clip.place({loud:v[k],pan:k===3?v[4]:0},t);
+    }
   }
   wait(promise){this.waiting.add(promise);promise.finally(()=>this.waiting.delete(promise));return promise;}
   // Effects first, then voices, as many as may stay in memory.
@@ -171,7 +242,7 @@ export class Mixer{
     if(f.state!==NEW)return f.done;
     f.state=LOADING;
     const read=async()=>{
-      const r=await this.load(f.uri);
+      const r=f.make?{ok:true,blob:async()=>new Blob([f.make()])}:await this.load(f.uri);
       if(!r.ok)throw new Error('missing');
       if(f.kind==='music'&&f.type==='audio/wav'&&f.seconds>LONG){
         f.blob=await r.blob();f.form=form(await f.blob.slice(0,44).arrayBuffer(),f.blob.size);f.first=await piece(this.context,f,0);
@@ -196,7 +267,7 @@ export class Mixer{
   // The sounds that were not heard for the longest time make room.
   #evict(kept){
     const size=f=>f.buffer.length*f.buffer.numberOfChannels*4,busy=new Set([...this.shots,...this.loops.values()].map(c=>c.file));
-    const all=[...this.files.values()].filter(f=>f.buffer&&f.kind!=='music').sort((a,b)=>a.used-b.used);
+    const all=[...this.files.values()].filter(f=>f.buffer&&f.kind!=='music'&&f.kind!=='air').sort((a,b)=>a.used-b.used);
     let sum=all.reduce((n,f)=>n+size(f),0);
     for(const f of all){
       if(sum<=BUDGET)return;
@@ -225,8 +296,14 @@ export class Mixer{
   #shoot(f,how,t){
     const live=this.shots.filter(s=>!s.ending&&!s.over);
     if(live.length>=SHOTS)live.find(s=>s.file.kind==='effect')?.end(CLICK,t);
-    this.shots.push(new Clip(this.context,this.out,f,how,t));
+    const same=f.kind==='effect'?live.filter(s=>s.file===f&&!s.ending):[];
+    if(same.length>=SAME)same[0].end(.03,t);
+    // Who speaks from everywhere is a narrator and in no room.
+    const voice=f.kind==='voice';
+    this.shots.push(new Clip(this.context,voice?this.voices:this.effects,f,how,t,voice?how.at?this.sendVoices:null:this.sendEffects));
   }
+  // Sounds with a place stay there while the player moves on.
+  follow(place,t){for(const s of this.shots)if(s.at&&!s.ending&&!s.over)s.place(place(s.at,s),t);}
   // End an effect or a voice that still runs. 0 ends all of them.
   stop(id,t){
     for(const s of this.shots)if(!id||s.file.id===id)s.end(CLICK,t);
@@ -241,8 +318,8 @@ export class Mixer{
     for(const [key,[id,object]] of wanted){
       const f=this.#ring(id),clip=this.loops.get(key);
       if(f?.kind!=='effect'||!clip&&!this.#ready(f))continue;
-      const at=object?place(object-1):{pan:0,near:1};
-      if(clip)clip.place(at,t);else this.loops.set(key,new Clip(this.context,this.around,f,{...at,around:true},t));
+      const at=object?place(object-1):{};
+      if(clip)clip.place(at,t);else this.loops.set(key,new Clip(this.context,this.around,f,{...at,around:true},t,object?this.sendAround:null));
     }
   }
   // Another run or level begins. Only the music goes on.
@@ -267,7 +344,7 @@ export class Mixer{
     if(!key||this.tracks.some(k=>k.key===key))return;
     const node=this.context.createGain();
     node.connect(this.steps[want?0:1]);
-    this.tracks.push({key,node,f:want?f:null,fade:new Ramp(node.gain,first?1:0),player:want?null:tune.open(node),begun:false});
+    this.tracks.push({key,node,f:want?f:null,fade:new Ramp(node.gain,first?1:0,soft),player:want?null:tune.open(node),begun:false});
   }
   #open(k){
     const c=this.context,level=c.createGain();
@@ -282,7 +359,7 @@ export class Mixer{
     // The old piece goes on until the new one is here, or never comes.
     if(!next||next.begun||next.f.state===BROKEN)for(const k of this.tracks){
       const to=k===next?1:0;
-      k.fade.go(to,CROSS*Math.abs(to-k.fade.at(t)),t);
+      k.fade.go(to,this.cross*Math.abs(to-k.fade.at(t)),t);
     }
     this.tracks=this.tracks.filter(k=>{
       if(k===next||k.begun&&k.fade.at(t)>0)return true;
@@ -301,8 +378,8 @@ export class Mixer{
     }
     this.shots=this.shots.filter(s=>!s.over);
     if(!this.held){
-      const to=this.shots.some(s=>s.file.kind==='voice'&&!s.ending)?DUCKED:1;
-      for(const d of this.ducks)d.go(to,Math.abs(to-d.at(t))/(1-DUCKED)*(to<1?.3:.8),t);
+      const to=this.shots.some(s=>s.file.kind==='voice'&&!s.ending)?this.ducked:1;
+      for(const d of this.ducks)d.go(to,Math.abs(to-d.at(t))/Math.max(.01,1-this.ducked)*(to<1?.3:.8),t);
     }
     this.#turn(t);
   }

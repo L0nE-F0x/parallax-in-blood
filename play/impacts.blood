@@ -16,13 +16,15 @@ pub fn loss_reason(s:State) -> u32 {
 }
 
 /// A level may explain a confirmed loss. A scripted ending keeps only its own headline.
-pub fn loss_tip(s:State,d:Doc) -> str {
+pub fn loss_tip(s:State,d:Doc) -> str { loss_tip_in(s,d,false) }
+
+pub fn loss_tip_in(s:State,d:Doc,alternate:bool) -> str {
     let (index,fallback)=match loss_reason(s) {
         LOSS_DAMAGE => (DAMAGE_TIP_TEXT,"No health left.")
         LOSS_TIME => (TIME_TIP_TEXT,"Time ran out.")
         _ => return ""
     }
-    let tip=d.text(index).trim()
+    let tip=d.line(index,alternate)
     if tip.is_empty() { fallback } else { tip }
 }
 
@@ -33,7 +35,8 @@ pub const HIT_FALL:u32 = 4
 pub const HIT_GROUND:u32 = 5
 pub const HIT_RULE:u32 = 6
 pub const HIT_TIME:u32 = 7
-pub const HIT_KINDS:[str;8] = ["unknown","hazard","enemy","shot","fall","ground","rule","time_limit"]
+pub const HIT_GAME:u32 = 8
+pub const HIT_KINDS:[str;9] = ["unknown","hazard","enemy","shot","fall","ground","rule","time_limit","game"]
 
 /// Pairs with an EVENT_HIT, whose id names the responsible placement. For a
 /// shot or a spawned enemy, contact names the actual object at the instant
@@ -57,6 +60,9 @@ pub struct HitLog {
     pub inspect_contacts:bool = false
     pub contacts:Vec<TickContact> = []
     pub contacts_more:u32 = 0
+    /// Only actual horizontal corrections, separate from trigger contacts.
+    pub solids:Vec<Obstruction> = []
+    pub solids_more:u32 = 0
     /// A walking contact, even if no rule is listening on that side.
     pub foot:u32 = 0             // 0 no step, 1 left, 2 right
     pub landing:u32 = 0          // downward speed in tenths of a metre per second
@@ -68,6 +74,8 @@ priv fn clear_hits(mut log:HitLog) {
     log.missed=0
     if !log.contacts.is_empty() { log.contacts.clear() }
     log.contacts_more=0
+    if !log.solids.is_empty() { log.solids.clear() }
+    log.solids_more=0
     log.foot=0
     log.surface=0
     log.landing=0

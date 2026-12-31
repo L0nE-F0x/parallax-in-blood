@@ -1,0 +1,1208 @@
+namespace play
+
+// People beyond the object table: up to 512 in 16 groups, who walk between
+// places of the scene, around everything solid, around each other and out of
+// the way of the player. They are no objects: rules and shots do not see them,
+// and hosts draw them from the rows of extras.blood.
+//
+// Steering is that of engine/crowd_step.blood: everyone looks a second ahead,
+// keeps to the right of oncoming people and slides along what is in the way.
+// Two things differ. A decision holds for BEAT ticks, so a quarter of the
+// people decide in each tick. And geometry is any solid of the scene or of a
+// square, so ways come from a search over a grid (crowd_ways.blood) and not
+// from a graph of corners. Only the corners ahead of a person are kept.
+//
+// Places and speeds are whole numbers of 1/262144 m. A person walks evenly
+// from decision to decision, so its place in any tick follows exactly.
+pub const PEOPLE:u64 = 512
+pub const GROUPS:u64 = 16
+priv const PLACES:u64 = 4
+priv const CROWD_ROW:u64 = 16
+priv const FIX:f64 = 262144.0
+priv const BEAT:u32 = 4
+priv const GROW:u32 = 40                // ticks to come in or to leave
+priv const WAKES:f64 = 150.0            // metres. A group farther from the player stands still
+priv const LOOK:f64 = 3.2               // metres ahead that a person looks at others
+/// What draws a person has an ID of its own: this minus its number.
+pub const PERSON_ID:i32 = -4000001
+
+// Columns of a row.
+priv const G_FIGURE:u64 = 0
+priv const G_COUNT:u64 = 1
+priv const G_MOOD:u64 = 2
+priv const G_PLACE:u64 = 3
+priv const G_AREA:u64 = 7
+priv const G_SPEED:u64 = 8
+priv const G_SPACING:u64 = 9
+priv const G_PAUSE:u64 = 10
+priv const G_THROUGH:u64 = 11
+priv const G_FEARS:u64 = 12
+priv const G_DISTANCE:u64 = 13
+priv const G_PHASE:u64 = 14
+priv const G_THEN:u64 = 15
+
+pub const MOODS:[str;4] = ["wander","commute","gather","leave"]
+pub const FEARS:[str;4] = ["nobody","player","enemies","both"]
+priv const M_WANDER:i32 = 0
+priv const M_COMMUTE:i32 = 1
+priv const M_GATHER:i32 = 2
+priv const M_LEAVE:i32 = 3
+
+priv fn crowd_system() -> System {
+    System { name:"crowd",key:"index",most:GROUPS,
+        note:"Walking group. 512 people total",
+        fields:[whole("figure",0,ID_LIMIT,0,"","Model placement, usually template").as_id(),
+                whole("count",1,512,40,"","People"),
+                pick("mood",MOODS,0,"Wander freely, commute in order, gather at second (or only) place, leave by nearest end"),
+                whole("place",0,ID_LIMIT,0,"","First place, e.g. zone").as_id(),
+                whole("second",0,ID_LIMIT,0,"","").as_id(),
+                whole("third",0,ID_LIMIT,0,"","").as_id(),
+                whole("fourth",0,ID_LIMIT,0,"","").as_id(),
+                whole("area",0,500,0,"0.1 m","Place radius. 0 uses its size"),
+                whole("speed",3,50,13,"0.1 m/s",""),
+                whole("spacing",0,200,40,"cm","Gap"),
+                whole("pause",0,600,20,"0.1 s","At each place"),
+                yes_no("through",0,"Exit last, enter first"),
+                pick("fears",FEARS,0,"Flee from"),
+                whole("distance",10,300,50,"0.1 m","Fear radius"),
+                whole("phase",0,9999,0,"","Use then in this phase. 0 never"),
+                pick("then",MOODS,0,"")] }
+}
+
+priv fn pick(name:str,names:[str],usual:i32,note:str) -> Field {
+    Field { name:name.clone(),kind:"enum",high:names.len().to_i32()-1,usual,names:[n.clone() for n in names],note:note.clone() }
+}
+priv fn Field.as_id(move f:Field) -> Field { f.kind="id"; move f }
+
+// `act` of a person: what it does in bits 0 to 2, then
+priv const AWAY:u32 = 0                 // not in the world
+priv const COMING:u32 = 1               // grows at the first place
+priv const GOING:u32 = 2
+priv const STAYING:u32 = 3
+priv const LEAVING:u32 = 4
+priv const PLACE_AT:u32 = 3             // bits 3, 4: the place it goes to or is at
+priv const CORNER_AT:u32 = 5            // bits 5, 6: corners left in `way`
+priv const ASKS:u32 = 128               // needs a way
+priv const SEES:u32 = 256               // the last part leads straight to where it wants to be
+priv const FEARFUL:u32 = 512            // runs from something
+priv const STUCK_AT:u32 = 16            // from bit 16: decisions without getting on
+
+@repr(C) @derive(Copy)
+pub struct Person {
+    pub x:i32 = 0                       // where it is at tick `due`
+    pub z:i32 = 0
+    pub dx:i32 = 0                      // for each tick until then
+    pub dz:i32 = 0
+    pub due:u32 = 0
+    pub until:u32 = 0                   // tick when what it does is over
+    pub walked:u32 = 0                  // 1/65536 m
+    pub yaw:i32 = 0                     // at `due`, 65536 to a turn
+    pub turn:i32 = 0                    // for each tick until then
+    pub to_x:i32 = 0                    // where it wants to be
+    pub to_z:i32 = 0
+    pub way:[i32;4] = [0;4]             // up to two corners before that
+    pub act:u32 = 0
+}
+
+@repr(C)
+pub struct Crowd {
+    pub count:u32 = 0
+    pub groups:u32 = 0
+    pub dice:u32 = 1
+    pub spare:u32 = 0
+    pub rows:[i32;256] = [0;256]        // as in the scene, with places in the table + 1 for IDs
+    pub mood:[u32;16] = [0;16]          // what each group does now
+    pub gate:[u32;16] = [0;16]          // tick when the next one may come in
+    pub asked:[u32;64] = [0;64]         // for each place of a group, when ways to it were last looked for
+    pub people:[Person;512] = [Person {};512]
+}
+
+priv fn visit_crowd(mut t:Tape,mut c:Crowd) {
+    t.word(mut c.count)
+    t.word(mut c.groups)
+    t.word(mut c.dice)
+    t.word(mut c.spare)
+    t.numbers(mut c.rows)
+    t.words(mut c.mood)
+    t.words(mut c.gate)
+    t.words(mut c.asked)
+    for i in 0u64..PEOPLE {
+        t.number(mut c.people[i].x)
+        t.number(mut c.people[i].z)
+        t.number(mut c.people[i].dx)
+        t.number(mut c.people[i].dz)
+        t.word(mut c.people[i].due)
+        t.word(mut c.people[i].until)
+        t.word(mut c.people[i].walked)
+        t.number(mut c.people[i].yaw)
+        t.number(mut c.people[i].turn)
+        t.number(mut c.people[i].to_x)
+        t.number(mut c.people[i].to_z)
+        t.numbers(mut c.people[i].way)
+        t.word(mut c.people[i].act)
+    }
+}
+
+@inline priv fn fixed(v:f64) -> i32 { limit((v*FIX).round(),-2000000000.0,2000000000.0).to_i32() }
+@inline priv fn metric(n:i32) -> f64 { n.to_f64()/FIX }
+
+@inline priv fn doing(p:Person) -> u32 { p.act&7 }
+@inline priv fn place_no(p:Person) -> u64 { ((p.act>>PLACE_AT)&3).to_u64() }
+@inline priv fn corners(p:Person) -> u32 { (p.act>>CORNER_AT)&3 }
+@inline priv fn stuck(p:Person) -> u32 { p.act>>STUCK_AT }
+priv fn act_of(what:u32,place:u64,extra:u32) -> u32 { what|(place.to_u32()<<PLACE_AT)|extra }
+
+/// Where a person is in this tick.
+priv fn stand_x(p:Person,tick:u32) -> i32 { if p.due>tick { p.x-p.dx*(p.due-tick).to_i32() } else { p.x } }
+priv fn stand_z(p:Person,tick:u32) -> i32 { if p.due>tick { p.z-p.dz*(p.due-tick).to_i32() } else { p.z } }
+
+priv fn luck(mut c:Crowd) -> f64 {
+    let x=c.dice
+    x=x^(x<<13)
+    x=x^(x>>17)
+    x=x^(x<<5)
+    c.dice=x
+    (x%1000000).to_f64()*0.000001
+}
+
+/// A trait that a person keeps, 0 up to 1.
+@overflow(wrap)
+priv fn trait_of(i:u64,which:u32) -> f64 {
+    let h=(i.to_u32()+1)*2654435761+which*3266489917
+    h=(h^(h>>15))*2246822519
+    ((h^(h>>13))%4096).to_f64()/4096.0
+}
+
+/// What all of a group share in a tick.
+@derive(Copy)
+priv struct Folk {
+    first:u64 = 0
+    count:u64 = 0
+    places:u64 = 0
+    mood:i32 = 0
+    only:i32 = -1                       // the one place they use now, see routine.blood
+    far:f64 = 0.0                       // from the player
+    awake:bool = false
+    r:f64 = 0.3
+    tall:f64 = 1.7
+    pace:f64 = 1.3
+    gap:f64 = 0.4
+    fears:i32 = 0
+    fright:f64 = 0.0
+}
+
+/// Everybody in this tick. `x` is now and `ex` where the last decision ends.
+/// The ends of any two never overlap, and that is what keeps people apart.
+priv struct Throng {
+    folk:[Folk;16] = [Folk {};16]
+    x:[f64;512] = [0.0;512]
+    z:[f64;512] = [0.0;512]
+    ex:[f64;512] = [0.0;512]
+    ez:[f64;512] = [0.0;512]
+    vx:[f64;512] = [0.0;512]
+    vz:[f64;512] = [0.0;512]
+    wx:[f64;512] = [0.0;512]        // where to it wants to go, as a velocity
+    wz:[f64;512] = [0.0;512]
+    r:[f64;512] = [0.0;512]
+    here:[bool;512] = [false;512]
+    // Buckets of 3 m cells, people in the order of their numbers.
+    first:[u32;1025] = [0;1025]
+    order:[u32;512] = [0;512]
+    // The player, enemies and others of the table that people walk around.
+    bodies:[u32;128] = [0;128]
+    some:u64 = 0
+}
+
+priv const CELL:f64 = 4.0
+priv fn cell_at(v:f64) -> i32 { (v/CELL).floor().to_i32() }
+@overflow(wrap)
+priv fn bucket(x:i32,z:i32) -> u64 { ((x.to_u32()*73856093)^(z.to_u32()*19349663)).to_u64()&1023 }
+
+priv fn group_row(c:Crowd,g:u64,k:u64) -> i32 { c.rows[g*CROWD_ROW+k] }
+
+/// The mood that the phase of the game asks for.
+priv fn mood_now(s:State,c:Crowd,g:u64) -> i32 {
+    let phase=group_row(c,g,G_PHASE)
+    if phase>0 && s.phase==phase.to_u32() { group_row(c,g,G_THEN) } else { group_row(c,g,G_MOOD) }
+}
+
+/// The area of place k: the thing itself, or a circle around it.
+priv fn area_of(s:State,c:Crowd,g:u64,k:u64) -> Block {
+    let i=(group_row(c,g,G_PLACE+k)-1).to_u64()
+    let b=block_of(s,i)
+    let area=group_row(c,g,G_AREA)
+    if area>0 {
+        let r=tenths(area)
+        return Block { x:b.x,z:b.z,half_x:r,half_z:r,reach:r,tall:b.tall,round:true }
+    }
+    b
+}
+
+/// Distance from the middle of the ways of a group, so far groups can rest.
+priv fn group_far(s:State,c:Crowd,g:u64,places:u64) -> f64 {
+    let me=s.player.to_u64()
+    let (x,z)=(s.objects[me].x,s.objects[me].z)
+    let best=1000000.0f64
+    for k in 0u64..places {
+        let a=area_of(s,c,g,k)
+        let b=area_of(s,c,g,(k+1)%places)
+        let (dx,dz)=(b.x-a.x,b.z-a.z)
+        let long=squared(dx,dz)
+        let t=if long>0.0 { limit(((x-a.x)*dx+(z-a.z)*dz)/long,0.0,1.0) } else { 0.0 }
+        best=smaller(best,distance(x-a.x-dx*t,z-a.z-dz*t)-a.reach)
+    }
+    best
+}
+
+priv fn folk_of(s:State,c:Crowd,g:u64,first:u64) -> Folk {
+    let figure=(group_row(c,g,G_FIGURE)-1).to_u64()
+    let places=0u64
+    for k in 0u64..PLACES { if group_row(c,g,G_PLACE+k)>0 { places+=1 } }
+    let fears=group_row(c,g,G_FEARS)
+    let (mood,only)=stage_of(s,c,g)
+    let far=group_far(s,c,g,places)
+    Folk { first,count:group_row(c,g,G_COUNT).to_u64(),places,mood,only,far,awake:far<WAKES,
+        r:shoulders(s,figure),tall:s.tall[figure],
+        pace:tenths(group_row(c,g,G_SPEED)),gap:group_row(c,g,G_SPACING).to_f64()/100.0,
+        fears,fright:tenths(group_row(c,g,G_DISTANCE)) }
+}
+
+/// Half the width of a person. A radius on the figure decides. Otherwise it is
+/// the narrow side of the model, because arms can be out.
+priv fn shoulders(s:State,i:u64) -> f64 {
+    if is(s.live[i],ROUND) { return limit(s.reach[i],0.12,1.2) }
+    limit(smaller(s.half_x[i],s.half_z[i])*1.3,larger(0.12,s.tall[i]*0.13),smaller(1.2,larger(0.12,s.tall[i]*0.3)))
+}
+
+priv fn gather_folk(s:State,c:Crowd,mut t:Throng) {
+    let first=0u64
+    for g in 0u64..c.groups.to_u64() {
+        t.folk[g]=folk_of(s,c,g,first)
+        first+=t.folk[g].count
+    }
+}
+
+/// Is this a solid thing on its way, such as a cart, a sliding wall or a ball?
+priv fn drives(s:State,i:u64) -> bool {
+    (s.step_x[i]!=0.0 || s.step_z[i]!=0.0 || turn_of(s,i)!=0.0) && is_solid(s,i) && !one_way(s,i)
+}
+
+/// Is this something that people step aside for? Other solids they slide along.
+priv fn in_the_way(s:State,i:u64) -> bool {
+    let role=s.role[i]
+    if i==s.player.to_u64() { return alive(s) }
+    present(s,i) && (role==ENEMY || role==ALLY || role==TURRET || role==SPAWNER || role==HAZARD || drives(s,i)) && (risen(s) || (s.objects[i].y>-0.5 && s.objects[i].y<1.6))
+}
+
+priv fn pace_of(f:Folk,p:Person,i:u64) -> f64 {
+    let pace=f.pace*(0.86+0.28*trait_of(i,1))
+    if (p.act&FEARFUL)!=0 { smaller(5.5,larger(3.0,pace*2.4)) } else { pace }
+}
+
+/// The velocity that a person would have if nobody were in its way.
+priv fn wish(p:Person,x:f64,z:f64,pace:f64,now:(f64,f64)) -> (f64,f64) {
+    if doing(p)!=GOING { return (0.0,0.0) }
+    if (p.act&ASKS)!=0 {
+        // On in the same direction until a way is found, a little slower.
+        let v=distance(now.0,now.1)
+        return if v>0.1 { (now.0/v*pace*0.6,now.1/v*pace*0.6) } else { (0.0,0.0) }
+    }
+    let last=corners(p)==0
+    let dx=(if last { metric(p.to_x) } else { metric(p.way[0]) })-x
+    let dz=(if last { metric(p.to_z) } else { metric(p.way[1]) })-z
+    let d=distance(dx,dz)
+    let v=if last && (p.act&FEARFUL)==0 { smaller(pace,d*2.0+0.25) } else { pace }
+    (dx/larger(0.01,d)*v,dz/larger(0.01,d)*v)
+}
+
+priv fn draw_near(s:State,c:Crowd,mut t:Throng) {
+    for g in 0u64..c.groups.to_u64() {
+        let f=t.folk[g]
+        for i in f.first..f.first+f.count {
+            let p=c.people[i]
+            t.here[i]=doing(p)!=AWAY
+            t.r[i]=f.r
+            t.x[i]=metric(stand_x(p,s.tick))
+            t.z[i]=metric(stand_z(p,s.tick))
+            t.ex[i]=metric(p.x)
+            t.ez[i]=metric(p.z)
+            // Whoever has rested for a while has no speed.
+            let going=p.due+BEAT>=s.tick
+            t.vx[i]=if going { metric(p.dx)*120.0 } else { 0.0 }
+            t.vz[i]=if going { metric(p.dz)*120.0 } else { 0.0 }
+            let want=wish(p,t.x[i],t.z[i],pace_of(f,p,i),(t.vx[i],t.vz[i]))
+            t.wx[i]=want.0
+            t.wz[i]=want.1
+        }
+    }
+    let n=c.count.to_u64()
+    let count=[0u32;1025]
+    for i in 0u64..n { if t.here[i] { count[bucket(cell_at(t.ex[i]),cell_at(t.ez[i]))+1]+=1 } }
+    for k in 0u64..1024 { count[k+1]+=count[k] }
+    t.first=count
+    for i in 0u64..n {
+        if !t.here[i] { continue }
+        let k=bucket(cell_at(t.ex[i]),cell_at(t.ez[i]))
+        t.order[count[k].to_u64()]=i.to_u32()
+        count[k]+=1
+    }
+    t.some=0
+    for i in 0u64..s.count.to_u64() {
+        if in_the_way(s,i) {
+            t.bodies[t.some]=i.to_u32()
+            t.some+=1
+        }
+    }
+}
+
+/// The people whose last known end lies in the nine cells around a point, in
+/// a fixed order. Someone who decided in this tick moved a hand's breadth.
+priv fn neighbours(t:Throng,x:f64,z:f64,skip:u64,mut out:[u32]) -> u64 {
+    let n=0u64
+    let (cx,cz)=(cell_at(x),cell_at(z))
+    let seen=[2000u64;9]
+    let used=0u64
+    for dz in -1i32..2 {
+        for dx in -1i32..2 {
+            let k=bucket(cx+dx,cz+dz)
+            // Two of the cells can share a bucket.
+            let twice=for m in 0u64..used { if seen[m]==k { break true } } else { false }
+            if twice { continue }
+            seen[used]=k
+            used+=1
+            for m in t.first[k].to_u64()..t.first[k+1].to_u64() {
+                let j=t.order[m].to_u64()
+                if j==skip || !t.here[j] || (t.ex[j]-x).abs()>LOOK+0.5 || (t.ez[j]-z).abs()>LOOK+0.5 { continue }
+                out[n]=j.to_u32()
+                n+=1
+            }
+        }
+    }
+    n
+}
+
+/// How one gives way to another, as in engine/crowd_step.blood: apart when too
+/// close, and past each other on the right before it comes to that.
+priv fn give_way(gap_x:f64,gap_z:f64,va:(f64,f64),vb:(f64,f64),span:f64,space:f64) -> (f64,f64) {
+    let d=larger(0.01,distance(gap_x,gap_z))
+    let rel_x=va.0-vb.0
+    let rel_z=va.1-vb.1
+    let px=0.0f64
+    let pz=0.0f64
+    if d<span+space {
+        let k= -6.0*(span+space-d)/(space+0.1)/d*0.4
+        px=gap_x*k
+        pz=gap_z*k
+    }
+    let closing=gap_x*rel_x+gap_z*rel_z
+    if closing<=0.0 { return (px,pz) }
+    let time=smaller(0.95,closing/larger(0.001,squared(rel_x,rel_z)))
+    let side_x= -rel_z
+    let side_z=rel_x
+    let u=distance(side_x,side_z)
+    if u<=0.01 { return (px,pz) }
+    let miss=distance(gap_x-rel_x*time,gap_z-rel_z*time)
+    let safe=span+smaller(0.54,space+0.14)
+    if miss<safe {
+        let same=va.0*vb.0+va.1*vb.1>=0.0
+        let side=if same && side_x*gap_x+side_z*gap_z>0.05*u { -1.0 } else { 1.0 }
+        let force=(safe-miss)/safe*(2.2-1.3*time)*side/u
+        px+=side_x*force
+        pz+=side_z*force
+    }
+    (px,pz)
+}
+
+/// Can somebody stand there without touching a solid?
+priv fn free_of_solids(s:State,near:Solids,x:f64,z:f64,r:f64,tall:f64) -> bool {
+    let (ax,az)=slide(s,near,x,z,r,floor_at(s,near.land,x,z),tall,MAX_OBJECTS)
+    (ax-x).abs()+(az-z).abs()<0.0005 && !between(s,near,x,z,r,tall)
+}
+
+/// Two solids that overlap can push somebody to and fro, back to the same point.
+priv fn between(s:State,near:Solids,x:f64,z:f64,r:f64,tall:f64) -> bool {
+    let feet=floor_at(s,near.land,x,z)+STEP_UP
+    let body=larger(0.05,tall-STEP_UP)
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if one_way(s,k) { continue }
+        let b=block_of(s,k)
+        if way_out(b,x,z,r).2>0.05 && overlaps(feet,body,b.y,b.tall) { return true }
+    }
+    for b in blocks_in(near.land,x-r,z-r,x+r,z+r) { if way_out(b,x,z,r).2>0.05 && overlaps(feet,body,b.y,b.tall) { return true } }
+    false
+}
+
+priv fn free_of_people(t:Throng,x:f64,z:f64,r:f64,skip:u64,list:[u32]) -> bool {
+    for j in list {
+        let k=j.to_u64()
+        let span=r+t.r[k]
+        if k!=skip && t.here[k] && squared(x-t.ex[k],z-t.ez[k])<span*span { return false }
+    }
+    true
+}
+
+/// The nearest place to (x, z) that a person coming from `from` can take:
+/// beside solids and beside where the others are going to be. .None when there
+/// is none, and then it stays with its last decision.
+priv fn settle_at(s:State,near:Solids,t:Throng,i:u64,from:(f64,f64),to:(f64,f64),tall:f64,list:[u32]) -> Option<(f64,f64)> {
+    let r=t.r[i]
+    let (dx,dz)=(to.0-from.0,to.1-from.1)
+    let parts=(distance(dx,dz)/(r*0.5)).to_i32()+1
+    let (x,z)=from
+    for _ in 0i32..parts {
+        let (ax,az)=slide(s,near,x+dx/parts.to_f64(),z+dz/parts.to_f64(),r,floor_at(s,near.land,x,z),tall,MAX_OBJECTS)
+        if near.land.hills && !climbs_to(near.land,x,z,ax,az,ground_at(near.land,x,z)) { break }
+        x=ax
+        z=az
+    }
+    let met=false
+    for j in list {
+        let k=j.to_u64()
+        let span=r+t.r[k]
+        let ox=x-t.ex[k]
+        let oz=z-t.ez[k]
+        let d=squared(ox,oz)
+        if d>=span*span { continue }
+        // Slide along the other instead of losing the whole step.
+        let long=d.sqrt()
+        if long<0.0001 { return .None }
+        x=t.ex[k]+ox/long*(span+0.0001)
+        z=t.ez[k]+oz/long*(span+0.0001)
+        met=true
+    }
+    if met && (!free_of_solids(s,near,x,z,r,tall) || !free_of_people(t,x,z,r-0.00001,i,list)) { return .None }
+    .Some((x,z))
+}
+
+/// Take it down: person i is at (x, z) after `ticks`.
+priv fn walk_to(mut c:Crowd,mut t:Throng,i:u64,tick:u32,x:f64,z:f64,ticks:u32) {
+    let from=(fixed(t.x[i]),fixed(t.z[i]))
+    let n=ticks.to_i32()
+    c.people[i].dx=(fixed(x)-from.0)/n
+    c.people[i].dz=(fixed(z)-from.1)/n
+    c.people[i].x=from.0+c.people[i].dx*n
+    c.people[i].z=from.1+c.people[i].dz*n
+    c.people[i].due=tick+ticks
+    let far=distance(metric(c.people[i].dx),metric(c.people[i].dz))*ticks.to_f64()
+    c.people[i].walked=((c.people[i].walked.to_u64()+(far*65536.0+0.5).to_u64())%4294967296).to_u32()
+    t.ex[i]=metric(c.people[i].x)
+    t.ez[i]=metric(c.people[i].z)
+    t.vx[i]=metric(c.people[i].dx)*120.0
+    t.vz[i]=metric(c.people[i].dz)*120.0
+}
+
+/// Nobody moves on, but what was decided is walked to its end.
+priv fn stand(mut c:Crowd,mut t:Throng,i:u64,tick:u32) {
+    if c.people[i].due>tick { return }
+    c.people[i].dx=0
+    c.people[i].dz=0
+    c.people[i].turn=0
+    c.people[i].due=tick
+    t.vx[i]=0.0
+    t.vz[i]=0.0
+}
+
+priv fn head_for(mut c:Crowd,i:u64,yaw:f64,most:f64,ticks:u32) {
+    // yaw in parts of a turn. The shorter way round, evenly over the ticks.
+    let was=c.people[i].yaw
+    let gap=(yaw*65536.0).to_i32()-was
+    if gap>32768 { gap-=65536 }
+    if gap< -32768 { gap+=65536 }
+    let far=(most*65536.0).to_i32()
+    let n=ticks.to_i32()
+    let step=std.num.clamp(gap,-far,far)/n
+    c.people[i].turn=step
+    c.people[i].yaw=((was+step*n)%65536+65536)%65536
+}
+
+// ---- What to do next -------------------------------------------------------
+
+/// A free point in the area of place k, or its nearest edge.
+priv fn point_in(s:State,near:Solids,mut c:Crowd,f:Folk,g:u64,k:u64) -> (f64,f64) {
+    let b=area_of(s,c,g,k)
+    let x=b.x
+    let z=b.z
+    for _ in 0i32..8 {
+        let a=luck(mut c)*2.0-1.0
+        let e=luck(mut c)*2.0-1.0
+        if b.round && a*a+e*e>1.0 { continue }
+        let (ox,oz)=world(b,a*larger(0.0,b.half_x-f.r),e*larger(0.0,b.half_z-f.r))
+        x=b.x+ox
+        z=b.z+oz
+        if free_of_solids(s,near,x,z,f.r,f.tall) { return (x,z) }
+    }
+    slide(s,near,x,z,f.r,floor_at(s,near.land,x,z),f.tall,MAX_OBJECTS)
+}
+
+/// The stand of person n of a gathering: evenly around the middle, with the
+/// space that the group likes, however small the place is.
+priv fn stand_in_ring(s:State,near:Solids,c:Crowd,f:Folk,g:u64,k:u64,n:u64) -> (f64,f64) {
+    let b=area_of(s,c,g,k)
+    let each=2.0*f.r+f.gap
+    let wide=larger(0.2,b.half_x-f.r)
+    let deep=larger(0.2,b.half_z-f.r)
+    let grow=larger(1.0,(f.count.to_f64()*each*each*1.2/(3.1416*wide*deep)).sqrt())
+    let out=((n.to_f64()+0.5)/f.count.to_f64()).sqrt()*grow
+    let (sin,cos)=sin_cos(n.to_f64()*0.3819660112501051)
+    let (ox,oz)=world(b,cos*out*wide,sin*out*deep)
+    slide(s,near,b.x+ox,b.z+oz,f.r,floor_at(s,near.land,b.x+ox,b.z+oz),f.tall,MAX_OBJECTS)
+}
+
+/// Where a gathering meets: the second place, or the only one.
+priv fn meeting(f:Folk) -> u64 { if f.only>=0 { f.only.to_u64() } else if f.places>1 { 1u64 } else { 0u64 } }
+
+/// A new goal that suits the mood.
+priv fn set_out(s:State,near:Solids,mut c:Crowd,f:Folk,g:u64,i:u64,next:bool) {
+    let k=place_no(c.people[i])
+    let to=(0.0f64,0.0f64)
+    if f.mood==M_GATHER {
+        k=meeting(f)
+        to=stand_in_ring(s,near,c,f,g,k,i-f.first)
+    } else {
+        if f.mood==M_COMMUTE { if next { k=(k+1)%f.places } }
+        else if f.only>=0 { k=f.only.to_u64() }
+        else if f.mood==M_WANDER { k=std.num.min((luck(mut c)*f.places.to_f64()).to_u64(),f.places-1) }
+        else {
+            // Out at the nearer end.
+            let a=area_of(s,c,g,0)
+            let b=area_of(s,c,g,f.places-1)
+            let (x,z)=(metric(c.people[i].x),metric(c.people[i].z))
+            k=if squared(b.x-x,b.z-z)<squared(a.x-x,a.z-z) { f.places-1 } else { 0u64 }
+        }
+        to=point_in(s,near,mut c,f,g,k)
+    }
+    c.people[i].to_x=fixed(to.0)
+    c.people[i].to_z=fixed(to.1)
+    c.people[i].act=act_of(GOING,k,ASKS)
+}
+
+/// Whoever has arrived stays a while, or goes out of the world here.
+priv fn arrive(s:State,mut c:Crowd,f:Folk,g:u64,i:u64) {
+    let k=place_no(c.people[i])
+    let out=f.mood==M_LEAVE || (f.mood==M_COMMUTE && group_row(c,g,G_THROUGH)==1 && k==f.places-1)
+    let wait=if out { GROW } else { (tenths(group_row(c,g,G_PAUSE))*120.0*(0.5+luck(mut c))).to_u32()+1 }
+    c.people[i].act=act_of(if out { LEAVING } else { STAYING },k,0)
+    c.people[i].until=s.tick+wait
+}
+
+/// Somebody comes in at the first place, if there is room.
+priv fn come_in(s:State,near:Solids,mut c:Crowd,mut t:Throng,f:Folk,g:u64,i:u64) {
+    if f.mood==M_LEAVE || s.tick<c.gate[g] || s.tick<c.people[i].until { return }
+    c.gate[g]=s.tick+12
+    // With a timetable people come out where they went in.
+    let k=if uses(s,ROUTINE) && group_row(c,g,G_THROUGH)==0 { place_no(c.people[i]) } else { 0u64 }
+    let (x,z)=point_in(s,near,mut c,f,g,k)
+    let list=[0u32;512]
+    let n=neighbours(t,x,z,i,mut list)
+    if !free_of_solids(s,near,x,z,f.r,f.tall) || !free_of_people(t,x,z,f.r+0.1,i,list[0..n]) || touches_body(s,t,x,z,f.r) { return }
+    let next=area_of(s,c,g,f.places-1)
+    c.people[i]=Person { x:fixed(x),z:fixed(z),due:s.tick,until:s.tick+GROW,act:act_of(COMING,k,0),
+                         yaw:(wrap_turn(atan2(next.x-x,next.z-z)/TURN)*65536.0).to_i32()%65536 }
+    t.here[i]=true
+    t.x[i]=x
+    t.z[i]=z
+    t.ex[i]=x
+    t.ez[i]=z
+}
+
+priv fn touches_body(s:State,t:Throng,x:f64,z:f64,r:f64) -> bool {
+    for n in 0u64..t.some {
+        let k=t.bodies[n].to_u64()
+        let span=r+smaller(s.reach[k],2.0)+0.2
+        if squared(x-s.objects[k].x,z-s.objects[k].z)<span*span { return true }
+    }
+    false
+}
+
+/// The nearest thing that this group runs from, and how far it is.
+priv fn threat(s:State,t:Throng,f:Folk,x:f64,z:f64) -> (f64,f64,f64) {
+    let best=(0.0f64,0.0f64,1000000.0f64)
+    if f.fears==0 { return best }
+    for n in 0u64..t.some {
+        let k=t.bodies[n].to_u64()
+        let player=k==s.player.to_u64()
+        if !(if player { (f.fears&1)!=0 } else { (f.fears&2)!=0 && s.role[k]==ENEMY }) { continue }
+        let d=distance(s.objects[k].x-x,s.objects[k].z-z)
+        if d<best.2 { best=(s.objects[k].x,s.objects[k].z,d) }
+    }
+    best
+}
+
+priv const HURRY:f64 = 3.2              // m/s out of the way of a cart
+priv const NOTICE:f64 = 1.6             // s before it is there
+
+/// The velocity to the nearer side of what drives at somebody, or none.
+priv fn dodge(s:State,t:Throng,x:f64,z:f64,r:f64,i:u64) -> (f64,f64) {
+    let best=(0.0f64,0.0f64)
+    let soon=NOTICE
+    for n in 0u64..t.some {
+        let k=t.bodies[n].to_u64()
+        if k==s.player.to_u64() || !drives(s,k) { continue }
+        let speed=distance(s.step_x[k],s.step_z[k])*120.0
+        if speed<0.5 { continue }
+        let b=block_of(s,k)
+        let u=(s.step_x[k]*120.0/speed,s.step_z[k]*120.0/speed)
+        let gap=(x-b.x,z-b.z)
+        let ahead=gap.0*u.0+gap.1*u.1
+        let aside=gap.0*u.1-gap.1*u.0
+        if ahead<=0.0 { continue }
+        // Half its length and width as seen along its way.
+        let (lx,lz)=local(b,u.0,u.1)
+        let long=if b.round { b.reach } else { b.half_x*lx.abs()+b.half_z*lz.abs() }
+        let wide=if b.round { b.reach } else { b.half_x*lz.abs()+b.half_z*lx.abs() }
+        let time=(ahead-long-r)/speed
+        if time>=soon || aside.abs()>wide+r+0.2 { continue }
+        soon=time
+        let to=if aside.abs()<0.05 { if i%2==0 { 1.0 } else { -1.0 } } else if aside>0.0 { 1.0 } else { -1.0 }
+        best=(u.1*to*HURRY,-u.0*to*HURRY)
+    }
+    best
+}
+
+/// Away from it, turning aside where a wall is.
+priv fn run_from(s:State,near:Solids,mut c:Crowd,f:Folk,i:u64,x:f64,z:f64,danger:(f64,f64,f64)) {
+    let d=larger(0.05,danger.2)
+    let ax=(x-danger.0)/d
+    let az=(z-danger.1)/d
+    let lean=trait_of(i,5)*0.12-0.06
+    let to=(x+ax*2.0,z+az*2.0)
+    for n in 0i32..7 {
+        let side=((n+1)/2).to_f64()*0.1*(if (n%2==0)==(i%2==0) { 1.0 } else { -1.0 })
+        let (sin,cos)=sin_cos(side+lean)
+        let dx=ax*cos+az*sin
+        let dz=az*cos-ax*sin
+        if clear_line(s,near,x,z,x+dx*4.0,z+dz*4.0,f.r,floor_at(s,near.land,x,z),f.tall,MAX_OBJECTS) {
+            to=(x+dx*6.0,z+dz*6.0)
+            break
+        }
+    }
+    c.people[i].to_x=fixed(to.0)
+    c.people[i].to_z=fixed(to.1)
+    c.people[i].until=s.tick+48
+    c.people[i].act=act_of(GOING,place_no(c.people[i]),SEES|FEARFUL)
+}
+
+/// Take the corners one by one.
+priv fn turn_corner(mut c:Crowd,i:u64,x:f64,z:f64) {
+    let left=corners(c.people[i])
+    if left==0 { return }
+    let w=c.people[i].way
+    let d=distance(metric(w[0])-x,metric(w[1])-z)
+    // Past the corner counts as well, for those whom others keep off it.
+    let (nx,nz)=if left>1 { (metric(w[2]),metric(w[3])) } else { (metric(c.people[i].to_x),metric(c.people[i].to_z)) }
+    let past=d<1.6 && (nx-metric(w[0]))*(x-metric(w[0]))+(nz-metric(w[1]))*(z-metric(w[1]))>0.0
+    if d>=0.45 && !past { return }
+    left-=1
+    c.people[i].way=[w[2],w[3],0,0]
+    let rest=c.people[i].act&(4294967295^(3u32<<CORNER_AT))
+    // The last corner that is known. From here it needs to look again.
+    if left==0 && (rest&SEES)==0 { rest=rest|ASKS }
+    c.people[i].act=rest|(left<<CORNER_AT)
+}
+
+priv fn count_stuck(mut c:Crowd,i:u64,yes:bool) -> u32 {
+    let n=stuck(c.people[i])
+    n=if yes { std.num.min(n+1,60000u32) } else if n>0 { n-1 } else { 0 }
+    c.people[i].act=(c.people[i].act&65535)|(n<<STUCK_AT)
+    n
+}
+
+/// One decision of one person: what to do, where to, and a step of BEAT ticks.
+priv fn decide(s:State,near:Solids,mut c:Crowd,mut t:Throng,g:u64,i:u64) {
+    let f=t.folk[g]
+    if doing(c.people[i])==AWAY { come_in(s,near,mut c,mut t,f,g,i); return }
+    let x=t.x[i]
+    let z=t.z[i]
+    if doing(c.people[i])==LEAVING {
+        stand(mut c,mut t,i,s.tick)
+        if s.tick>=c.people[i].until {
+            let k=place_no(c.people[i])
+            let wait=(tenths(group_row(c,g,G_PAUSE))*120.0*(0.5+luck(mut c))).to_u32()
+            c.people[i]=Person { x:c.people[i].x,z:c.people[i].z,due:s.tick,until:s.tick+wait,act:act_of(AWAY,k,0) }
+            t.here[i]=false
+        }
+        return
+    }
+    if doing(c.people[i])==COMING {
+        stand(mut c,mut t,i,s.tick)
+        if s.tick>=c.people[i].until { set_out(s,near,mut c,f,g,i,true) }
+        return
+    }
+    let danger=threat(s,t,f,x,z)
+    let afraid=(c.people[i].act&FEARFUL)!=0
+    if danger.2<f.fright*(if afraid { 1.4 } else { 1.0 }) {
+        if !afraid || s.tick>=c.people[i].until { run_from(s,near,mut c,f,i,x,z,danger) }
+        afraid=true
+    } else if afraid && s.tick>=c.people[i].until {
+        afraid=false
+        set_out(s,near,mut c,f,g,i,false)
+    }
+    let what=doing(c.people[i])
+    if what==STAYING && s.tick>=c.people[i].until && f.mood!=M_GATHER {
+        set_out(s,near,mut c,f,g,i,true)
+        what=GOING
+    }
+    let to_x=metric(c.people[i].to_x)
+    let to_z=metric(c.people[i].to_z)
+    // Pushed off its stand, it goes back.
+    if what==STAYING && f.mood==M_GATHER && distance(to_x-x,to_z-z)>1.2 {
+        c.people[i].act=act_of(GOING,place_no(c.people[i]),ASKS)
+        what=GOING
+    }
+    let pace=pace_of(f,c.people[i],i)
+    if what==GOING {
+        turn_corner(mut c,i,x,z)
+        if corners(c.people[i])==0 && !afraid && (c.people[i].act&ASKS)==0 && distance(to_x-x,to_z-z)<0.3 { arrive(s,mut c,f,g,i) }
+        what=doing(c.people[i])
+    }
+    let want=wish(c.people[i],x,z,pace,(t.vx[i],t.vz[i]))
+    t.wx[i]=want.0
+    t.wz[i]=want.1
+    let list=[0u32;512]
+    let n=neighbours(t,x,z,i,mut list)
+    // Whoever stands lets itself be moved, but does not mind company.
+    let still=what!=GOING
+    let space=if still { f.gap*0.35 } else { f.gap }
+    let by=(0.0f64,0.0f64)
+    for m in 0u64..n {
+        let k=list[m].to_u64()
+        let gap=(t.x[k]-x,t.z[k]-z)
+        if squared(gap.0,gap.1)>LOOK*LOOK { continue }
+        let p=give_way(gap.0,gap.1,want,(t.wx[k],t.wz[k]),f.r+t.r[k],space)
+        by=(by.0+p.0,by.1+p.1)
+    }
+    for m in 0u64..t.some {
+        let k=t.bodies[m].to_u64()
+        let gap=(s.objects[k].x-x,s.objects[k].z-z)
+        let r=smaller(s.reach[k],2.0)
+        if squared(gap.0,gap.1)>(LOOK+r)*(LOOK+r) { continue }
+        let v=if k==s.player.to_u64() { (s.vel_x,s.vel_z) } else { (s.step_x[k]*120.0,s.step_z[k]*120.0) }
+        let p=give_way(gap.0,gap.1,want,v,f.r+r,larger(space,0.3))
+        // Others can come from any side. The player and hunters do not give way.
+        by=(by.0+p.0*2.0,by.1+p.1*2.0)
+    }
+    if still && squared(by.0,by.1)<0.16 { by=(0.0,0.0) }
+    let v=(want.0+by.0,want.1+by.1)
+    let top=if still { 0.9 } else { pace*1.05 }
+    let aside=dodge(s,t,x,z,f.r,i)
+    if aside!=(0.0,0.0) {
+        v=(aside.0+by.0*0.3,aside.1+by.1*0.3)
+        top=HURRY
+        still=false
+        afraid=true
+    }
+    let long=distance(v.0,v.1)
+    if long>top { v=(v.0*top/long,v.1*top/long) }
+    // A body has weight: speed changes by at most so much in a beat.
+    let change=(v.0-t.vx[i],v.1-t.vz[i])
+    let most=if afraid { 0.4 } else { 0.2 }
+    let jerk=distance(change.0,change.1)
+    if jerk>most { v=(t.vx[i]+change.0*most/jerk,t.vz[i]+change.1*most/jerk) }
+    if still && squared(v.0,v.1)<0.0025 { v=(0.0,0.0) }
+    let time=BEAT.to_f64()*DT
+    if v.0==0.0 && v.1==0.0 && c.people[i].due<=s.tick {
+        stand(mut c,mut t,i,s.tick)
+    } else if settle_at(s,near,t,i,(x,z),(x+v.0*time,z+v.1*time),f.tall,list[0..n]) is .Some(q) {
+        // Something has closed around it, such as a door.
+        if distance(q.0-x,q.1-z)>SWIFTEST*BEAT.to_f64() { slip_away(s,mut c,mut t,i); return }
+        walk_to(mut c,mut t,i,s.tick,q.0,q.1,BEAT)
+    } else { stand(mut c,mut t,i,s.tick) }
+    let speed=distance(t.vx[i],t.vz[i])
+    if speed>0.25 { head_for(mut c,i,wrap_turn(atan2(t.vx[i],t.vz[i])/TURN),if afraid { 0.09 } else { 0.045 },BEAT) }
+    else if still && f.mood==M_GATHER {
+        let b=area_of(s,c,g,meeting(f))
+        head_for(mut c,i,wrap_turn(atan2(b.x-x,b.z-z)/TURN),0.02,BEAT)
+    } else { c.people[i].turn=0 }
+    if what!=GOING || (c.people[i].act&FEARFUL)!=0 { return }
+    // Those who do not get on count it, ask again, and in the end do something else.
+    let lost=count_stuck(mut c,i,speed<pace*0.25)
+    if lost<30 { return }
+    let b=area_of(s,c,g,place_no(c.people[i]))
+    if corners(c.people[i])==0 && (stands_in(b,x,z,f.r) || distance(to_x-x,to_z-z)<1.5) {
+        // The stand is taken. Here is as good.
+        if f.mood==M_GATHER {
+            c.people[i].to_x=c.people[i].x
+            c.people[i].to_z=c.people[i].z
+        }
+        arrive(s,mut c,f,g,i)
+    } else if lost==30 || lost==90 { c.people[i].act=(c.people[i].act&(4294967295^(SEES|(3u32<<CORNER_AT))))|ASKS }
+    else if lost>240 { set_out(s,near,mut c,f,g,i,true) }
+}
+
+// ---- The tick --------------------------------------------------------------
+
+/// After the player has moved. Everything follows from the state and the world.
+priv fn crowd(mut s:State,near:Solids) {
+    if !uses(s,CROWD) { return }
+    let c=s.parts.crowd.clone()
+    let t=Throng {}
+    gather_folk(s,c,mut t)
+    if s.tick==1 && !near.land.is_empty() { off_the_scenery(s,near,mut c,mut t) }
+    for g in 0u64..c.groups.to_u64() {
+        let f=t.folk[g]
+        if uses(s,ROUTINE) && f.far>=NEARS { c.mood[g]=AFAR; continue }
+        if c.mood[g]==stage_no(f) { continue }
+        if uses(s,ROUTINE) && (!f.awake || c.mood[g]==AFAR) {
+            // They went there while the player was away.
+            c.mood[g]=stage_no(f)
+            draw_near(s,c,mut t)
+            place_folk(s,near,mut c,mut t,f,g)
+            continue
+        }
+        // The phase has changed what they want. Nobody turns in the same moment.
+        c.mood[g]=stage_no(f)
+        for i in f.first..f.first+f.count {
+            let what=doing(c.people[i])
+            if what!=GOING && what!=STAYING { continue }
+            c.people[i].act=act_of(STAYING,place_no(c.people[i]),c.people[i].act&FEARFUL)
+            c.people[i].until=s.tick+(trait_of(i,3)*120.0).to_u32()
+            // A gathering waits for nothing, so its people start from here.
+            if f.mood==M_GATHER { set_out(s,near,mut c,f,g,i,false) }
+        }
+    }
+    draw_near(s,c,mut t)
+    make_way(s,near,mut c,mut t)
+    let n=c.count.to_u64()
+    // From both ends in turn, so nobody is always first.
+    let back=(s.tick/BEAT)%2==1
+    for g in 0u64..c.groups.to_u64() {
+        let f=t.folk[g]
+        if !f.awake { continue }
+        for k in 0u64..f.count {
+            let i=if back { f.first+f.count-1-k } else { f.first+k }
+            if (i+s.tick.to_u64())%BEAT.to_u64()==0 { decide(s,near,mut c,mut t,g,i) }
+        }
+    }
+    if n>0 && s.tick%6==3 { find_ways(s,near,mut c,t) }
+    bump_into(mut s,near,mut c,mut t)
+    s.parts.crowd=move c
+}
+
+priv const CAUGHT:f64 = 0.12            // metres into something that moves, when there is no way out
+priv const SWIFTEST:f64 = 0.099          // metres that a person moves in a tick. A save accepts no more
+
+/// Whoever has no way out is gone in a moment.
+priv fn slip_away(s:State,mut c:Crowd,mut t:Throng,i:u64) {
+    stand(mut c,mut t,i,s.tick)
+    c.people[i].act=act_of(LEAVING,place_no(c.people[i]),0)
+    c.people[i].until=s.tick+GROW
+}
+
+/// What drives into people takes them along or pushes them aside. Whoever is
+/// caught before a wall goes, and comes in again later.
+priv fn make_way(s:State,near:Solids,mut c:Crowd,mut t:Throng) {
+    let moved=false
+    for n in 0u64..near.count {
+        let k=near.list[n].to_u64()
+        if !drives(s,k) { continue }
+        let b=block_of(s,k)
+        for g in 0u64..c.groups.to_u64() {
+            let f=t.folk[g]
+            if !f.awake { continue }
+            for i in f.first..f.first+f.count {
+                let what=doing(c.people[i])
+                if what==AWAY || what==LEAVING { continue }
+                let x=metric(stand_x(c.people[i],s.tick))
+                let z=metric(stand_z(c.people[i],s.tick))
+                let out=way_out(b,x,z,f.r)
+                if out.2<=0.0 || !overlaps(floor_at(s,near.land,x,z)+STEP_UP,larger(0.05,f.tall-STEP_UP),b.y,b.tall) { continue }
+                moved=true
+                // Straight out, or past those who are in the way there.
+                let left=out.2
+                for part in [0.0f64,0.11,-0.11,0.2,-0.2] {
+                    let (sin,cos)=sin_cos(part)
+                    shove(s,near,mut c,mut t,i,(out.0*cos+out.1*sin,out.1*cos-out.0*sin),smaller(left/cos+0.001,SWIFTEST),f.tall,3)
+                    left=way_out(b,metric(c.people[i].x),metric(c.people[i].z),f.r).2
+                    if left<0.01 { break }
+                }
+                if left>CAUGHT { slip_away(s,mut c,mut t,i) }
+            }
+        }
+    }
+    if moved { draw_near(s,c,mut t) }
+}
+
+/// The start knew nothing about the squares.
+priv fn off_the_scenery(s:State,near:Solids,mut c:Crowd,mut t:Throng) {
+    draw_near(s,c,mut t)
+    for g in 0u64..c.groups.to_u64() {
+        let f=t.folk[g]
+        if !f.awake { continue }
+        for i in f.first..f.first+f.count {
+            if !t.here[i] || free_of_solids(s,near,t.x[i],t.z[i],f.r,f.tall) { continue }
+            let list=[0u32;512]
+            let (x,z)=slide(s,near,t.x[i],t.z[i],f.r,floor_at(s,near.land,t.x[i],t.z[i]),f.tall,MAX_OBJECTS)
+            let n=neighbours(t,x,z,i,mut list)
+            t.here[i]=free_of_solids(s,near,x,z,f.r,f.tall) && free_of_people(t,x,z,f.r+0.01,i,list[0..n])
+            c.people[i].x=fixed(x)
+            c.people[i].z=fixed(z)
+            t.ex[i]=x
+            t.ez[i]=z
+            // No room beside it either: it comes in later at the first place.
+            if !t.here[i] { c.people[i].act=act_of(AWAY,0,0) }
+        }
+    }
+}
+
+/// The player and people share the way: they yield, and the player is slowed.
+priv fn bump_into(mut s:State,near:Solids,mut c:Crowd,mut t:Throng) {
+    let me=s.player.to_u64()
+    if !alive(s) || s.objects[me].y-floor_at(s,near.land,s.objects[me].x,s.objects[me].z)>1.6 { return }
+    let mine=s.reach[me]
+    let list=[0u32;512]
+    let n=neighbours(t,s.objects[me].x,s.objects[me].z,PEOPLE,mut list)
+    // Even a full lane gives way in the end: a quarter of each step is left.
+    let budget=distance(s.step_x[me],s.step_z[me])*0.75+0.002
+    for m in 0u64..n {
+        let i=list[m].to_u64()
+        let what=doing(c.people[i])
+        if what==AWAY || what==LEAVING { continue }
+        let g=for k in 0u64..c.groups.to_u64() { if i<t.folk[k].first+t.folk[k].count { break k } } else { continue }
+        let f=t.folk[g]
+        if s.objects[me].y-floor_at(s,near.land,s.objects[me].x,s.objects[me].z)>f.tall { continue }
+        // Where it is now, also when it has just decided.
+        let x=metric(stand_x(c.people[i],s.tick))
+        let z=metric(stand_z(c.people[i],s.tick))
+        let span=mine+f.r
+        let gap=(x-s.objects[me].x,z-s.objects[me].z)
+        let d=distance(gap.0,gap.1)
+        if d>=span { continue }
+        let out=if d>0.001 { (gap.0/d,gap.1/d) } else { (0.0-s.face_z,s.face_x) }
+        // It steps aside at a walk. Past that the player has to wait.
+        shove(s,near,mut c,mut t,i,out,smaller((span-d)*0.85,3.0*DT),f.tall,3)
+        if s.settings[0]!=0 { continue }
+        let left=span-distance(metric(c.people[i].x)-s.objects[me].x,metric(c.people[i].z)-s.objects[me].z)
+        let back=smaller(left*0.6,budget)
+        if back<=0.0 { continue }
+        budget-=back
+        let (px,pz)=slide(s,near,s.objects[me].x-out.0*back,s.objects[me].z-out.1*back,mine,s.objects[me].y,s.tall[me],me)
+        s.step_x[me]+=px-s.objects[me].x
+        s.step_z[me]+=pz-s.objects[me].z
+        s.objects[me].x=px
+        s.objects[me].z=pz
+        let into=s.vel_x*out.0+s.vel_z*out.1
+        if into>0.0 {
+            s.vel_x-=out.0*into*0.3
+            s.vel_z-=out.1*into*0.3
+        }
+    }
+}
+
+/// Move person i by `far` at once. In a dense crowd those behind it go first.
+priv fn shove(s:State,near:Solids,mut c:Crowd,mut t:Throng,i:u64,out:(f64,f64),far:f64,tall:f64,deep:i32) {
+    let x=metric(stand_x(c.people[i],s.tick))
+    let z=metric(stand_z(c.people[i],s.tick))
+    let (to_x,to_z)=(x+out.0*far,z+out.1*far)
+    let list=[0u32;512]
+    let n=neighbours(t,x,z,i,mut list)
+    if deep>0 {
+        for m in 0u64..n {
+            let k=list[m].to_u64()
+            let span=t.r[i]+t.r[k]
+            let gap=(t.ex[k]-to_x,t.ez[k]-to_z)
+            let d=distance(gap.0,gap.1)
+            // Only those ahead. The others are left behind anyway.
+            if d>=span || d<0.01 || gap.0*out.0+gap.1*out.1<=0.0 { continue }
+            shove(s,near,mut c,mut t,k,(gap.0/d,gap.1/d),span-d+0.0002,tall,deep-1)
+        }
+    }
+    t.x[i]=x
+    t.z[i]=z
+    if settle_at(s,near,t,i,(x,z),(to_x,to_z),tall,list[0..n]) is .Some(q) {
+        if distance(q.0-x,q.1-z)>SWIFTEST { return }
+        walk_to(mut c,mut t,i,s.tick,q.0,q.1,1)
+        c.people[i].due=s.tick
+        c.people[i].turn=0
+    }
+}
+
+// ---- Tick 0 ----------------------------------------------------------------
+
+/// The people of tick 0 stand where a day like this would have them.
+priv fn start_crowd(mut s:State,doc:Doc,rows:Vec<Vec<i32>>) {
+    let c=Crowd { groups:rows.len().to_u32() }
+    c.dice=((s.seed.to_u64()*2654435761+40503)%4294967291+1).to_u32()
+    for g in 0u64..rows.len() {
+        for k in 0u64..CROWD_ROW {
+            let v=rows[g][k]
+            if k==G_FIGURE || (k>=G_PLACE && k<G_PLACE+PLACES) {
+                let id=v
+                v=for i in 0u64..doc.items.len() { if doc.items[i].id==id { break i.to_i32()+1 } } else { 0 }
+            }
+            c.rows[g*CROWD_ROW+k]=v
+        }
+        c.count+=rows[g][G_COUNT].to_u32()
+    }
+    let near=Solids {}
+    gather(s,mut near)
+    let t=Throng {}
+    gather_folk(s,c,mut t)
+    // Nobody is in the world yet. This finds the player and the others.
+    draw_near(s,c,mut t)
+    for g in 0u64..c.groups.to_u64() {
+        let f=t.folk[g]
+        c.mood[g]=stage_no(f)
+        place_folk(s,near,mut c,mut t,f,g)
+    }
+    s.parts.crowd=move c
+}
+
+/// What `mood` keeps of a group: its mood and the only place it has now.
+priv fn stage_no(f:Folk) -> u32 { (f.mood+(f.only+1)*4).to_u32() }
+
+/// Put a group where its mood has it at this time.
+priv fn place_folk(s:State,near:Solids,mut c:Crowd,mut t:Throng,f:Folk,g:u64) {
+    for i in f.first..f.first+f.count { t.here[i]=false }
+    for i in f.first..f.first+f.count {
+        let home=if f.only>=0 { f.only.to_u64() } else { 0u64 }
+        c.people[i]=Person { x:c.people[i].x,z:c.people[i].z,due:s.tick,until:s.tick,walked:c.people[i].walked,
+                             yaw:(trait_of(i,4)*65535.0).to_i32(),act:act_of(AWAY,home,0) }
+        if f.mood==M_LEAVE { continue }
+        for tries in 0i32..16 {
+            let (x,z,k)=first_spot(s,near,mut c,f,g,i,tries==0)
+            if !free_of_solids(s,near,x,z,f.r,f.tall) || touches_body(s,t,x,z,f.r+0.8) { continue }
+            let taken=for j in 0u64..c.count.to_u64() {
+                let span=f.r+t.r[j]+0.02
+                if t.here[j] && squared(t.ex[j]-x,t.ez[j]-z)<span*span { break true }
+            } else { false }
+            if taken { continue }
+            t.here[i]=true
+            t.ex[i]=x
+            t.ez[i]=z
+            c.people[i].x=fixed(x)
+            c.people[i].z=fixed(z)
+            let to=if f.mood==M_GATHER { (x,z) } else { point_in(s,near,mut c,f,g,k) }
+            c.people[i].to_x=fixed(to.0)
+            c.people[i].to_z=fixed(to.1)
+            c.people[i].act=if f.mood==M_GATHER { act_of(STAYING,k,0) } else { act_of(GOING,k,ASKS) }
+            break
+        }
+    }
+}
+
+/// A place to start from, and the number of the place it is on its way to.
+priv fn first_spot(s:State,near:Solids,mut c:Crowd,f:Folk,g:u64,i:u64,best:bool) -> (f64,f64,u64) {
+    if f.mood==M_GATHER {
+        let k=meeting(f)
+        let (x,z)=if best { stand_in_ring(s,near,c,f,g,k,i-f.first) } else { point_in(s,near,mut c,f,g,k) }
+        return (x,z,k)
+    }
+    let legs=if f.places<2 { 0u64 } else if group_row(c,g,G_THROUGH)==1 || f.places==2 { f.places-1 } else { f.places }
+    if f.mood==M_WANDER || legs==0 {
+        let k=if f.only>=0 { f.only.to_u64() } else { std.num.min((luck(mut c)*f.places.to_f64()).to_u64(),f.places-1) }
+        let (x,z)=point_in(s,near,mut c,f,g,k)
+        return (x,z,k)
+    }
+    // Somewhere on the way, in both directions where people also come back.
+    let k=std.num.min((luck(mut c)*legs.to_f64()).to_u64(),legs-1)
+    let a=area_of(s,c,g,k)
+    let b=area_of(s,c,g,(k+1)%f.places)
+    let part=luck(mut c)
+    let wide=limit(smaller(larger(a.half_x,a.half_z),larger(b.half_x,b.half_z)),0.5,4.0)
+    let x=a.x+(b.x-a.x)*part+(luck(mut c)*2.0-1.0)*wide
+    let z=a.z+(b.z-a.z)*part+(luck(mut c)*2.0-1.0)*wide
+    let home=f.places==2 && group_row(c,g,G_THROUGH)==0 && luck(mut c)<0.5
+    (x,z,if home { k } else { (k+1)%f.places })
+}
+
+// ---- Loaded states ---------------------------------------------------------
+
+/// Can a game with this tick 0 have come to such a crowd?
+priv fn sound_crowd(s:State,o:State) -> bool {
+    let c=s.parts.crowd
+    if c.count!=o.parts.crowd.count || c.groups!=o.parts.crowd.groups || c.rows!=o.parts.crowd.rows || c.dice==0 || c.spare!=0 { return false }
+    let n=c.count.to_u64()
+    let far=9000*FIX.to_i64()
+    let first=0u64
+    let r=[0.0f64;512]
+    for g in 0u64..GROUPS {
+        if c.mood[g]>(if uses(s,ROUTINE) { AFAR } else { 3u32 }) || c.gate[g].to_u64()>s.tick.to_u64()+12 { return false }
+        if g>=c.groups.to_u64() { continue }
+        let f=folk_of(o,o.parts.crowd,g,first)
+        for i in first..first+f.count {
+            if place_no(c.people[i])>=f.places { return false }
+            r[i]=f.r
+        }
+        first+=f.count
+    }
+    for w in c.asked { if w>s.tick { return false } }
+    for i in 0u64..PEOPLE {
+        let p=c.people[i]
+        if i>=n {
+            if p.x!=0 || p.z!=0 || p.dx!=0 || p.dz!=0 || p.due!=0 || p.until!=0 || p.walked!=0 || p.yaw!=0 || p.turn!=0 ||
+               p.to_x!=0 || p.to_z!=0 || p.way!=[0;4] || p.act!=0 { return false }
+            continue
+        }
+        for v in [p.x,p.z,p.to_x,p.to_z,p.way[0],p.way[1],p.way[2],p.way[3]] { if v.to_i64().abs()>far { return false } }
+        // 12 m/s, and a turn in a second.
+        if p.dx.to_i64().abs()>26214 || p.dz.to_i64().abs()>26214 || p.turn.to_i64().abs()>2000 || !within(p.yaw,0,65535) ||
+           p.due.to_u64()>s.tick.to_u64()+BEAT.to_u64() || p.until.to_u64()>s.tick.to_u64()+20000 || doing(p)>LEAVING || corners(p)>2 ||
+           (p.act&0xfc00)!=0 { return false }
+    }
+    // No two of them stand in one place, now or where they are going to be.
+    for i in 0u64..n {
+        if doing(c.people[i])==AWAY { continue }
+        for j in 0u64..i {
+            if doing(c.people[j])==AWAY { continue }
+            let span=(r[i]+r[j])*0.98
+            if squared(metric(c.people[i].x)-metric(c.people[j].x),metric(c.people[i].z)-metric(c.people[j].z))<span*span { return false }
+        }
+    }
+    true
+}
+
+// ---- For hosts and tools ---------------------------------------------------
+
+/// How a row names the figure, see play/extras.blood.
+priv fn own_row(s:State,i:u64) -> f32 {
+    if s.objects[i].id<=16777216 { s.objects[i].id.to_f32() } else { -1.0f32-i.to_f32() }
+}
+
+/// Gait and walked metres are for figures. A host lets the steps follow the
+/// metres, so they fit the way whatever the speed.
+priv fn crowd_extras(s:State,mut e:Extras) {
+    let c=s.parts.crowd
+    let first=0u64
+    for g in 0u64..c.groups.to_u64() {
+        let figure=(group_row(c,g,G_FIGURE)-1).to_u64()
+        let fast=larger(1.9,tenths(group_row(c,g,G_SPEED))*1.5)
+        for i in first..first+group_row(c,g,G_COUNT).to_u64() {
+            let p=c.people[i]
+            let what=doing(p)
+            // Everybody keeps a row, because hosts mix rows of the same number.
+            if what==AWAY {
+                e.add([0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,0.0f32,1.0f32,0.0f32,own_row(s,figure),(PERSON_ID-i.to_i32()).to_f32(),1.0f32,0.0f32])
+                continue
+            }
+            let size=s.size[figure]*(0.94+0.12*trait_of(i,2))
+            let left=if p.due>s.tick { (p.due-s.tick).to_i32() } else { 0i32 }
+            let grown=if what!=COMING && what!=LEAVING { 1.0 } else {
+                let t=limit((if p.until>s.tick { p.until-s.tick } else { 0u32 }).to_f64()/GROW.to_f64(),0.0,1.0)
+                larger(0.01,if what==COMING { 1.0-t } else { t })
+            }
+            let speed=if left>0 || p.due+1>=s.tick { distance(metric(p.dx),metric(p.dz))*120.0 } else { 0.0 }
+            let walked=p.walked.to_f64()/65536.0-distance(metric(p.dx),metric(p.dz))*left.to_f64()
+            let (sin,cos)=sin_cos((p.yaw-p.turn*left).to_f64()/131072.0)
+            e.add([metric(p.x-p.dx*left).to_f32(),0.0f32,metric(p.z-p.dz*left).to_f32(),0.0f32,sin.to_f32(),0.0f32,cos.to_f32(),
+                   (size*grown).to_f32(),own_row(s,figure),(PERSON_ID-i.to_i32()).to_f32(),
+                   (if speed<0.06 { 1.0f32 } else if speed>fast { 3.0f32 } else { 2.0f32 }),(larger(0.0,walked)/larger(0.05,size)).to_f32()])
+        }
+        first+=group_row(c,g,G_COUNT).to_u64()
+    }
+}
+
+/// How many people of a group are in the world, and how many of these stand.
+pub fn crowd_now(s:State,group:u64) -> (u32,u32) {
+    let c=s.parts.crowd
+    if !uses(s,CROWD) || group>=c.groups.to_u64() { return (0,0) }
+    let first=0u64
+    for g in 0u64..group { first+=group_row(c,g,G_COUNT).to_u64() }
+    let (here,still)=(0u32,0u32)
+    for i in first..first+group_row(c,group,G_COUNT).to_u64() {
+        if doing(c.people[i])==AWAY { continue }
+        here+=1
+        if doing(c.people[i])!=GOING { still+=1 }
+    }
+    (here,still)
+}

@@ -31,7 +31,7 @@ test "text is measured and unknown characters show" {
     assert glyph(.Sans,0xe9)==(95+0xe9-160)*7
     assert glyph(.Sans,8211)==191*7
     assert glyph(.Sans,0x4e00)==glyph(.Sans,'?')
-    assert measure(.Sans,48.0,"  ")==(2.0*244.0)/16.0
+    assert Ui {}.measure(.Sans,48.0,"  ")==(2.0*244.0)/16.0
 }
 
 test "numbers and colours of the display" {
@@ -49,7 +49,7 @@ test "the score tally includes optional points while its bar stays full" {
     assert unit(5.0f32/4.0f32)==1.0f32
     let large=goal_tally(2147483646,1000000,true)
     assert large=="2147483646 / 1000000"
-    assert measure(.Bold,17.0,large)+measure(.Sans,17.0,"This level")+42.0<420.0
+    assert Ui {}.measure(.Bold,17.0,large)+Ui {}.measure(.Sans,17.0,"This level")+42.0<420.0
 }
 
 test "the display refuses numbers and lines that do not fit" {
@@ -57,8 +57,10 @@ test "the display refuses numbers and lines that do not fit" {
     let info=[0i32;40]
     let ask=std.bytes.of_str("Name\nGoal")
     assert h.take(info,ask.view_of()) && h.on && h.text.len()==12 && h.text[1]=="Goal"
-    info[P_MENU]=6
+    info[P_MENU]=MENU_CONTROLS+1
     assert !h.take(info,ask.view_of())
+    info[P_MENU]=MENU_SHOP
+    assert h.take(info,ask.view_of())
     info[P_MENU]=MENU_CARD
     assert h.take(info,ask.view_of()) && !h.take(info[0..39],ask.view_of())
     let lines="1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
@@ -67,8 +69,35 @@ test "the display refuses numbers and lines that do not fit" {
     assert h.take([],[]) && !h.on
 }
 
+test "a shop page is taken whole or not at all, and an old one goes when nothing is in reach" {
+    let h=Hud {}
+    let near=[0i32;14]
+    near[0]=1
+    near[1]=1
+    assert h.take_shop(near,std.bytes.of_str("Fox stall\nBag\nCoins 8").view_of()) && h.wares.len()==3 && h.wares[0]=="Fox stall"
+    h.info[P_MENU]=MENU_SHOP
+    let open=near
+    open[2]=2
+    open[5]=2 // Close
+    let page="Fox stall\nBag\nCoins 8\nPotion\nheals\n3 Coins\n\nOld map\n\nSold\n\nClose\n"
+    assert h.take_shop(open,std.bytes.of_str(page).view_of()) && h.wares.len()==13 && h.wares[10].is_empty() && h.shop[5]==2
+    // One line too few or too many, a choice that is not there, too many rows.
+    assert !h.take_shop(open,std.bytes.of_str("Fox stall\nBag\nCoins 8\nPotion").view_of())
+    assert !h.take_shop(open,std.bytes.of_str("$page\nmore").view_of())
+    open[5]=4
+    assert !h.take_shop(open,std.bytes.of_str(page).view_of())
+    open[5]=0
+    open[2]=7
+    assert !h.take_shop(open,std.bytes.of_str(page).view_of()) && !h.take_shop(near[0..13],std.bytes.of_str("a\nb\nc").view_of())
+    // A refused page leaves the last good one.
+    assert h.wares.len()==13 && h.shop[2]==2
+    h.info[P_MENU]=MENU_NONE
+    assert h.take_shop([0i32;14],[]) && h.wares.is_empty() && h.shop[0]==0
+}
+
 test "records in one line" {
     let h=Hud {}
+    h.lines=play.MENU_DEFAULTS.to_vec()
     assert h.records()==""
     h.info[P_BEST]=1240
     assert h.records()=="" // a game without points shows no score
@@ -138,13 +167,78 @@ test "a rig that would read outside its frames is refused" {
 
 test "keys in a menu choose, keys in a game act" {
     let c=Controls {}
-    assert c.key(true,' ',0,false) is .Some(900) && c.tapped==0
-    assert c.key(false,' ',0,false) is .Some(0) && c.tapped==1
-    assert c.key(false,ESCAPE,0,false) is .Some(901) && c.key(false,ESCAPE,0,true) is .Some(0)
-    assert c.key(false,'s',0x40,false) is .None   // Control+S
-    assert c.key(true,'p',0,false) is .Some(906) && c.key(false,'p',0,true) is .Some(0)
-    assert c.key(true,KEY_DOWN,0,true) is .Some(905)
-    assert c.key(false,F11,0,false) is .None && c.key(true,'f',0,false) is .None
+    let keys=Hud {}.keys
+    assert c.key(keys,true,44,' ',0,false) is .Some(900) && c.tapped==0
+    assert c.key(keys,false,44,' ',0,false) is .Some(0) && c.tapped==1
+    assert c.key(keys,false,41,ESCAPE,0,false) is .Some(901) && c.key(keys,false,41,ESCAPE,0,true) is .Some(0)
+    assert c.key(keys,false,22,'s',0x40,false) is .None   // Control+S
+    assert c.key(keys,true,19,'p',0,false) is .Some(906) && c.key(keys,false,19,'p',0,true) is .Some(0)
+    assert c.key(keys,true,81,KEY_DOWN,0,true) is .Some(905)
+    assert c.key(keys,false,68,F11,0,false) is .None && c.key(keys,true,9,'f',0,false) is .None
+}
+
+test "chosen keys act by their place, and a row that asks takes the next one" {
+    let c=Controls {}
+    let h=Hud {}
+    // Jump on K, attack on Space, the bag on V, and the usual second keys.
+    h.keys[6]=14
+    h.keys[8]=44
+    h.keys[9]=25
+    assert c.key(h.keys,false,14,'k',0,false) is .Some(0) && c.tapped==1
+    assert c.key(h.keys,false,44,' ',0,false) is .Some(0) && c.tapped==5
+    // J belongs to E. Right Shift stays with left Shift.
+    assert c.key(h.keys,false,13,'j',0,false) is .Some(0) && c.tapped==5
+    assert c.key(h.keys,false,229,0x400000e5,0,false) is .Some(0) && c.tapped==7
+    assert c.key(h.keys,false,25,'v',0,false) is .Some(BAG) && !(c.key(h.keys,false,5,'b',0,false) is .Some(BAG))
+    // Space still accepts in a menu. While a row asks, every key but Escape is an answer.
+    assert c.key(h.keys,true,44,' ',0,false) is .Some(900)
+    h.keys[1]=0
+    assert c.key(h.keys,true,44,' ',0,false) is .Some(20244) && c.key(h.keys,true,19,'p',0,false) is .Some(20219)
+    assert c.key(h.keys,true,44,' ',0,true) is .Some(0) && c.key(h.keys,true,41,ESCAPE,0,false) is .Some(901)
+    // Pad buttons: jump and attack changed places.
+    h.keys[1]= -1
+    h.keys[10]=2
+    h.keys[12]=0
+    c.tapped=0
+    assert h.pad_down(mut c,false,2) is .Some(0) && c.tapped==1 && h.pad_down(mut c,false,3) is .Some(BAG)
+    assert h.pad_down(mut c,true,0) is .None && h.pad_down(mut c,true,1) is .None
+    h.keys[1]=2
+    assert h.pad_down(mut c,true,9) is .Some(20809) && h.pad_down(mut c,true,6) is .Some(901)
+}
+
+test "the words of the menus come as numbers and lines" {
+    let h=Hud {}
+    let lines:Vec<str> = []
+    for i in 0u64..L_ROWS { lines.push("w$i") }
+    let text=std.bytes.of_str(std.text.join(lines,"\n"))
+    let info=h.keys
+    assert h.take_words(info,text) && h.word(play.WORD_PAUSED)=="w5" && h.word(500).is_empty()
+    // Two rows need six lines more.
+    info[0]=2
+    assert !h.take_words(info,text)
+    for i in 0u64..6 { lines.push("r$i") }
+    text=std.bytes.of_str(std.text.join(lines,"\n"))
+    assert h.take_words(info,text) && h.word(L_ROWS+4)=="r4"
+    info[0]=13
+    assert !h.take_words(info,text)
+    info[0]=2
+    info[4]=0
+    assert !h.take_words(info,text) && !h.take_words(info[0..13],text) && h.keys[4]==22
+    assert capital("# left")=="" && capital("Level # of #")=="LEVEL" && capital("Zeit")=="ZEIT"
+}
+
+test "a mouse on a volume names the row and its value" {
+    let h=Hud {}
+    h.info[P_MENU]=MENU_PAUSED
+    h.info[P_CHOICE]=5
+    h.info[P_MIX]=0xda3aa   // music, voices and ambience: 10, 3, 10
+    h.buttons[5]=[100.0,50.0,166.0,16.0]
+    assert volume_rows(h.info[P_MIX])==3 && volume_at(h.info[P_MIX],1)==(2,3) && volume_at(h.info[P_MIX],2)==(3,10)
+    assert h.slide(2,120.0) is .None && h.slide(6,120.0) is .None
+    assert (h.slide(5,0.0) ?? 0)==SLIDE+22 && (h.slide(5,999.0) ?? 0)==SLIDE+32 && (h.slide(5,155.0+41.5) ?? 0)==SLIDE+27
+    assert h.slid(SLIDE+32) && !h.slid(SLIDE+31) && !h.slid(SLIDE+21)
+    h.info[P_MENU]=MENU_NONE
+    assert h.slide(5,120.0) is .None
 }
 
 test "fields of an event" {
@@ -158,7 +252,7 @@ test "fields of an event" {
 
 test "inventory display accepts four bounded counters and clears them for a legacy host" {
     let h=Hud {}
-    let info=[0i32;45]
+    let info=[0i32;46]
     info[P_INVENTORY]=5
     info[P_STOCK]=2
     info[P_STOCK+2]=9999
@@ -174,4 +268,88 @@ test "inventory display accepts four bounded counters and clears them for a lega
     info[P_STOCK+3]=10000
     assert !h.take(info,full.view_of()) && h.info[P_STOCK+3]==0
     assert h.take(info[0..40],std.bytes.of_str(lines).view_of()) && h.text.len()==12 && h.info[P_INVENTORY]==0
+}
+
+test "the letters of a game are checked before they are used" {
+    let sheet=Vec.filled(12+FONT_CHARS*20+2048*8,0u8)
+    let head=[80u8,88,70,49,0,0,0,0,225,0,8,0]
+    for i in 0u64..12 { sheet[i]=head[i] }
+    assert game_glyphs(sheet.view_of()) is .Some
+    assert half([0x34u8,0x12],0)==0x1234 && small(254)==-2
+    let at=12u64
+    for v in [2u8,0,2,0,4,4,255,0,16,0] { sheet[at]=v; at+=1 }
+    assert game_glyphs(sheet.view_of()) is .Some
+    sheet[17]=5
+    assert game_glyphs(sheet.view_of()) is .None
+    sheet[17]=4
+    sheet[10]=9
+    assert game_glyphs(sheet.view_of()) is .None
+    assert game_glyphs(sheet.view_of()[0u64..200u64]) is .None
+}
+
+test "choice pages reject extra rows, buttons, mismatched footers and truncated labels" {
+    let h=Hud {}
+    let hud=[0i32;40]
+    hud[P_MENU]=MENU_SHOP
+    assert h.take(hud,std.bytes.of_str("Title").view_of())
+    let flags=[0i32;14]
+    flags[0]=1
+    flags[2]=1
+    flags[12]=1
+    flags[13]=1
+    let page=std.bytes.of_str("River\nBag\n\nCross\nBy boat\n\n\nClose\nIndonesia")
+    assert h.take_shop(flags,page.view_of()) && h.wares[8]=="Indonesia"
+    flags[5]=4
+    assert !h.take_shop(flags,page.view_of())
+    flags[5]=3
+    assert h.take_shop(flags,page.view_of())
+    flags[13]=0
+    flags[5]=1
+    assert !h.take_shop(flags,page.view_of())
+    flags[13]=1
+    assert !h.take_shop(flags,page[0..page.len()-9])
+    flags[2]=5
+    assert !h.take_shop(flags,page.view_of())
+    flags[12]=0
+    flags[2]=6
+    assert !h.take_shop(flags,page.view_of())
+    assert h.wares[8]=="Indonesia" && h.shop[2]==1
+}
+
+test "language switch accepts one bounded line on the title and pause only" {
+    let h=Hud {}
+    let hud=[0i32;40]
+    let flags=[0i32;14]
+    flags[13]=1
+    let line=std.bytes.of_str("Indonesia")
+    for menu in [MENU_PAUSED,MENU_TITLE,MENU_NONE,MENU_WON,MENU_LOST,MENU_CARD] {
+        hud[P_MENU]=menu
+        assert h.take(hud,std.bytes.of_str("Orchard").view_of())
+        assert h.take_shop(flags,line.view_of())==(menu==MENU_PAUSED || menu==MENU_TITLE)
+        assert !h.take_shop(flags,std.bytes.of_str("One\nTwo").view_of())
+        assert !h.take_shop(flags,std.bytes.of_str("More than sixteen").view_of())
+        assert !h.take_shop(flags,[])
+        flags[0]=1
+        assert !h.take_shop(flags,std.bytes.of_str("One\nTwo\n").view_of())
+        flags[0]=0
+    }
+}
+
+test "a direction marker is bounded and loading an old display clears it" {
+    let h=Hud {}
+    let n=[0i32;62]
+    n[P_GUIDE]=780
+    assert h.take(n,[]) && h.info[P_GUIDE]==780
+    n[61]=16385
+    assert !h.take(n,[]) && h.info[61]==0
+    n[61]= -1
+    assert !h.take(n,[]) && h.info[61]==0
+    assert !h.take(n[0..61],[])
+    n[40]=1
+    assert !h.take(n[0..46],[])
+    n[40]=0
+    assert h.take(n[0..46],[]) && h.info[P_GUIDE]==0
+    n[61]=45
+    assert h.take(n,[]) && h.info[61]==45
+    assert h.take(n[0..40],[]) && h.info[P_GUIDE]==0 && h.info[61]==0
 }

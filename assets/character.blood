@@ -33,6 +33,33 @@ pub struct Part {
     pub same: [i32;4] = [-1i32;4]  // Earlier part that already holds this map
 }
 
+/// The materials of a model, for hosts that draw each with its own pictures.
+pub fn materials(m: Model) -> u64 { std.num.max(1u64,m.skin.parts.len()) }
+
+/// How many indices each of them has, one after the other.
+pub fn material_counts(m: Model) -> Vec<u32> {
+    if m.skin.parts.len()<2 { return [m.indices.len().to_u32()] }
+    [m.skin.parts[i].count.to_u32() for i in 0u64..m.skin.parts.len()]
+}
+
+pub fn material_factors(m: Model, part: u64) -> [f32] {
+    if part==0 { m.factors.view_of() } else { m.skin.parts[part].factors.view_of() }
+}
+
+/// A picture as it lies in the file: 0 colour, 1 relief, 2 surface, 3 glow.
+/// Empty when the material has none of that kind, or shares an earlier one.
+pub fn picture(m: Model, part: u64, kind: u64) -> [u8] {
+    if part==0 { return match kind { 0 => m.albedo.view_of(), 1 => m.normal.view_of(), 2 => m.orm.view_of(), _ => m.emissive.view_of() } }
+    match kind { 0 => m.skin.parts[part].albedo.view_of(), 1 => m.skin.parts[part].normal.view_of(),
+                 2 => m.skin.parts[part].orm.view_of(), _ => m.skin.parts[part].emissive.view_of() }
+}
+
+/// Where that picture is: material * 4 + kind, or -1 when there is none.
+pub fn picture_at(m: Model, part: u64, kind: u64) -> i32 {
+    let at=if part>0 && m.skin.parts[part].same[kind]>=0 { m.skin.parts[part].same[kind].to_u64() } else { part }
+    if picture(m,at,kind).is_empty() { -1 } else { (at*4+kind).to_i32() }
+}
+
 pub struct Skin {
     pub bind: Vec<f32> = []     // position, normal, uv in the file's units
     pub binding: Vec<u8> = []   // 4 u8 joints, 4 u16 weights, 4 u16 linear RGBA
@@ -42,6 +69,7 @@ pub struct Skin {
     pub parts: Vec<Part> = []
     pub clips: Vec<str> = []
     pub shown: u64 = 8          // Clips the Studio preview cycles through
+    pub skeleton: Skeleton = Skeleton {}
 }
 
 /// First sample, steps, ticks and mode of each take, and the strides.
@@ -441,7 +469,8 @@ priv fn read_paint(doc: std.json.Cursor, id: u64) -> Paint fails { std.json.Bad,
             paint.factors[3]=rgba[3].to_f32()
         }
         let mapped=paint.maps[2]>=0
-        paint.factors[4]=factor(pbr,"roughnessFactor",if mapped { 1.0 } else { 0.7 },1.0)?
+        // Exporters leave the value out when it is glTF's own default, 1.
+        paint.factors[4]=factor(pbr,"roughnessFactor",1.0,1.0)?
         paint.factors[5]=factor(pbr,"metallicFactor",if mapped { 1.0 } else { 0.0 },1.0)?
     }
     if mat.get_field("normalTexture")? is .Some(tex) {
@@ -751,6 +780,7 @@ priv fn read_character(doc: std.json.Cursor, bytes: [u8], mut source: RigSource)
     }
     skin.bind=move flesh.bind
     skin.binding=move flesh.binding
+    skin.skeleton=skeleton_of(doc,book,flesh.joints)?
     if source.requested {
         source.book=move book
         source.joints=move flesh.joints

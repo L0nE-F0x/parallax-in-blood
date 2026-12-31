@@ -32,11 +32,12 @@ pub fn carry(s:State) -> [u8;128] {
     out
 }
 
-/// Tick 0 of a level. 128 zero bytes are a new run, the same as `start`. False,
+/// Tick 0 of a level. 128 zero bytes are a new run, the same as `start`. What
+/// kept_after says about the worlds may follow them. False,
 /// with s unchanged, for a payload that start refuses or bytes that carry
 /// cannot have made.
 pub fn enter(mut s:State,payload:[u8],seed:u32,carried:[u8]) -> bool {
-    if carried.len()!=CARRY { return false }
+    if carried.len()<CARRY { return false }
     let words=[std.bytes.load_u32_le(carried,i*4) for i in 0u64..CARRY/4]
     let next=State {}
     if !start(mut next,payload,seed) { return false }
@@ -50,6 +51,7 @@ pub fn enter(mut s:State,payload:[u8],seed:u32,carried:[u8]) -> bool {
         let most=next.settings[14].to_u32()
         next.health=if words[2]==0 { most } else { std.num.min(words[2],most) }
     } else { for w in words { if w!=0 { return false } } }
+    if !recall(mut next,carried[CARRY..carried.len()]) { return false }
     s=move next
     true
 }

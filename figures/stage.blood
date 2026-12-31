@@ -1,0 +1,1075 @@
+namespace figures
+
+// All figures of a running game. A host names its models once, calls `tick`
+// after every tick of the rules, and before it draws asks for the pose of each
+// figure where it draws it. What a figure remembers (feet, springs, fades)
+// follows from the states it was shown and nothing else, so the same game gives
+// the same poses. It is never saved: a loaded game starts with quiet feet.
+priv const MOST_FIGURES:u64 = 128
+priv const STILL:f64 = 0.06     // m/s. Below this a walk would tread on the spot
+priv const FREE:i32 = 0
+priv const LOCKED:i32 = 1
+priv const STEPPING:i32 = 2
+
+/// A foot in the world, as it is drawn.
+@derive(Copy)
+priv struct Put {
+    at:[f64;3] = [0.0;3]        // the point of the sole that carries
+    weight:f64 = 0.5
+    way:f64 = 0.0               // where the sole points, like Object.yaw
+    up:[f64;3] = [0.0,1.0,0.0]
+    floor:f64 = -1000.0
+    plant:f64 = 0.0
+    load:f64 = 0.0
+    clear:f64 = 0.0             // metres that it may come lower, see bend
+    free:f64 = 0.0              // 1 for one high in the air, which swings as in the clip
+}
+
+@derive(Copy)
+priv struct Foot {
+    mode:i32 = 0
+    support:u32 = 0
+    tip:[f64;3] = [0.0;3]       // where it stands or left, on the support, in its own space
+    way:[f64;3] = [0.0;3]
+    up:[f64;3] = [0.0,1.0,0.0]
+    off:[f64;2] = [0.0;2]       // what is left of an old place in the air, in metres
+    turn:f64 = 0.0
+    // A step, from 0 to 1 of its way
+    done:f64 = 0.0
+    lasts:f64 = 0.0             // ticks, for a step of someone who stands
+    goal:[f64;2] = [0.0;2]      // of the tip against the body, in metres
+    fresh:bool = false          // the step has no goal yet
+    next:bool = false           // it goes to the stance after the one that the clip is in
+    push:[f64;2] = [0.0;2]      // metres that it still flew on with its old speed, see throw_of
+    fly:[f64;2] = [0.0;2]       // metres of the last tick
+    high:f64 = 0.0              // what it had over the ground when it began
+    lift:Ease = Ease {}         // height of the ground under the step, softened
+    early:bool = false          // down before the clip says so
+    load:f64 = 0.0
+    on:i32 = -1                 // the point of the sole that it stood on, and where that was, see roll_of
+    mark:[f64;2] = [0.0;2]
+    put:Put = Put {}
+}
+
+/// What is drawn between two ticks.
+@derive(Copy)
+priv struct Shape {
+    lift:f64 = 0.0              // metres, over the place that the rules give
+    press:f64 = 0.0             // metres that the knees give
+    lean:[f64;2] = [0.0;2]
+    hit:[f64;2] = [0.0;2]
+    look:[f64;2] = [0.0;2]
+    sag:[f64;2] = [0.0;2]       // model heights
+    yaw:f64 = 0.0
+    tall:f64 = 1.0
+    hold:f64 = 0.0
+    puts:[Put;4] = [Put {};4]
+    live:[f64;4] = [0.0;4]      // breath, weight aside, both of them at all, lids
+}
+
+priv struct Fig {
+    id:u32
+    slot:u64
+    part:u64                    // in Stage.cast
+    seen:u32 = 0
+    drawn:bool = false          // it has a pose of the last tick
+    // The clip, as in host/actors.blood
+    clip:u64 = 0
+    since:i32 = 0
+    shown:u64 = 0
+    age:i32 = 0
+    fade_at:i32 = 0
+    fade:f64 = 0.0
+    from:Vec<f32> = []          // see shift.blood
+    cycle:f64 = 0.0             // steps walked, in loops
+    went:f64 = 0.0              // of them in the last tick
+    act:u64 = 9                 // a blow or a hit over a walk, 9 for none
+    act_age:i32 = 0
+    act_share:f64 = 0.0
+    step_long:f64 = 1.0
+    way:f64 = 0.0               // of the walk against the look
+    back:bool = false
+    calm:i32 = 0                // ticks without walking
+    // The body
+    at:[f64;3] = [0.0;3]
+    yaw:f64 = 0.0
+    tall:f64 = 1.0
+    grounded:bool = true
+    support:u32 = 0
+    space:[f64;12] = [0.0;12]   // of the support in the last tick
+    speed:f64 = 0.0
+    rise:f64 = 0.0              // m/s of the last tick
+    quick:[f64;2] = [0.0;2]
+    spin:f64 = 0.0              // radians a second
+    went_by:[f64;2] = [0.0;2]   // metres of the last tick over what carries it
+    slow:[f64;2] = [0.0;2]
+    rest:f64 = 0.0              // how much lower the clip should stand, in model heights
+    lift:Ease = Ease {}
+    press:Ease = Ease {}
+    lean:[Ease;2] = [Ease {};2]
+    hit:[Ease;2] = [Ease {};2]
+    look:[Ease;2] = [Ease {};2]
+    sag:[Ease;2] = [Ease {};2]
+    hurt:bool = false
+    alive:i32 = 0               // ticks that it has been shown
+    still:f64 = 0.0             // 1 for someone who has stood for a while
+    breath:f64 = 0.0
+    tired:f64 = 0.0
+    air:[f64;3] = [0.0;3]       // softened speed in the world
+    sway:Vec<[Ease;3]> = []     // see life.blood
+    sway_was:Vec<[f64;3]> = []
+    target:u32 = 0
+    feet:[Foot;4] = [Foot {};4]
+    was:Shape = Shape {}
+    now:Shape = Shape {}
+}
+
+pub struct Stage {
+    priv cast:Vec<play.Figure> = []
+    priv models:Vec<Option<Model>> = []
+    priv figs:Vec<Fig> = []
+    priv at:u32 = 0
+    priv turn:u32 = 0
+}
+
+pub fn open(payload:[u8]) -> Stage {
+    let s=Stage { cast:play.figures_of(payload) }
+    for _ in 0u64..play.MAX_SLOTS { s.models.push(.None) }
+    s
+}
+
+/// Another level: other placements, the same models.
+pub fn Stage.enter(mut st:Stage,payload:[u8]) {
+    st.cast=play.figures_of(payload)
+    st.figs=[]
+}
+
+/// Returns how many legs the model has, 0 when it is no figure.
+pub fn Stage.model(mut st:Stage,slot:u64,move m:Option<Model>) -> u32 {
+    if slot>=st.models.len() { return 0 }
+    let legs=if m is .Some(k) { k.legs().to_u32() } else { 0u32 }
+    st.models[slot]=move m
+    st.figs=[]
+    legs
+}
+
+/// The same from the plain arrays of a page: joint names, one a line, and the
+/// tables of assets.motion_table.
+pub fn Stage.load(mut st:Stage,slot:u32,names:[u8],parents:[i32],inverse:[f32],bind:[f32],skin:[u8],weights:[u16],frames:[f32],takes:[i32],strides:[f32],made:u32) -> u32 {
+    let text=std.text.from_utf8(names.to_vec()) ?? return 0
+    let bones=Bones { names:text.split("\n"),parents:parents.to_vec(),inverse:inverse.to_vec() }
+    st.model(slot.to_u64(),read_model(bones,bind,skin,weights,frames,takes,strides,made))
+}
+
+pub fn Stage.is_empty(st:Stage) -> bool {
+    for m in st.models { if m.is_some() { return false } }
+    true
+}
+
+// ---- Samples -------------------------------------------------------------
+
+@overflow(wrap)
+priv fn unlike(id:u32) -> f64 {
+    let h=id*2654435761
+    ((h^(h>>15))&0xffff).to_f64()/65536.0
+}
+
+/// Part of a take that a figure shows, 0 up to 1.
+priv fn cycle_of(m:Model,take:u64,id:u32,age:i32,cycle:f64) -> f64 {
+    let t=m.takes[take]
+    if t.mode==STRIDE { return part_of(t.beat+cycle) }
+    let u=age.to_f64()/t.ticks.to_f64()
+    if t.mode==LOOP { part_of(u+(if take==IDLE { unlike(id) } else { 0.0 })) } else { lower(1.0,u) }
+}
+
+priv fn sample_at(m:Model,take:u64,cycle:f64) -> (u64,f64) {
+    let t=m.takes[take]
+    let at=bound(cycle,0.0,1.0)*t.steps.to_f64()
+    let i=std.num.min(at.to_u64(),t.steps-1)
+    (t.first+i,at-i.to_f64())
+}
+
+/// One take alone, at a part of its loop.
+priv fn take_pose(m:Model,take:u64,cycle:f64,mut out:[f32]) {
+    let n=m.joints*12
+    let (i,k)=sample_at(m,take,cycle)
+    let a=m.frames.view_of()[i*n..(i+2)*n]
+    let part=k.to_f32()
+    for j in 0u64..n { out[j]=a[j]+(a[n+j]-a[j])*part }
+}
+
+/// The clip of a figure with what is left of the one before.
+priv fn clip_pose(m:Model,f:Fig,mut out:[f32]) {
+    take_pose(m,f.shown,cycle_of(m,f.shown,f.id,f.age,f.cycle),mut out)
+    shift_pose(m,f.from.view_of(),f.fade_at.to_f64(),f.fade,mut out)
+}
+
+priv fn carries(m:Model,f:Fig,i:u64) -> bool {
+    let (at,k)=sample_at(m,f.shown,cycle_of(m,f.shown,f.id,f.age,f.cycle))
+    (m.touch[if k<0.5 { at } else { at+1 }]>>i.to_u8())&1!=0
+}
+
+/// Direction from heel to tip on the ground, as a yaw.
+priv fn sole_way(l:Limb) -> f64 { play.atan2(l.tip[0]-l.heel[0],l.tip[2]-l.heel[2]) }
+
+// ---- Which take ----------------------------------------------------------
+
+priv fn gait_of(m:Model,speed:f64,tall:f64,shown:u64) -> u64 {
+    if speed<STILL { return IDLE }
+    let (w,r)=(m.takes[MOVE],m.takes[RUN])
+    if w.first==r.first || w.mode!=STRIDE || r.mode!=STRIDE { return MOVE }
+    let edge=(w.stride/w.ticks.to_f64()*(r.stride/r.ticks.to_f64())).sqrt()*120.0*tall
+    if speed>edge*(if shown==RUN { 0.9 } else { 1.1 }) { RUN } else { MOVE }
+}
+
+priv fn show(mut f:Fig,m:Model,tune:play.Tune,take:u64,late:i32) {
+    if take==f.shown { return }
+    // Both movements now and a tick earlier. `choose` has already counted this tick.
+    let n=m.joints*12
+    let old=Vec.filled(n,0.0f32)
+    let was=Vec.filled(n,0.0f32)
+    let age=std.num.max(0i32,f.age-1)
+    take_pose(m,f.shown,cycle_of(m,f.shown,f.id,age,f.cycle),mut old.view_of_mut())
+    shift_pose(m,f.from.view_of(),(f.fade_at-1).to_f64(),f.fade,mut old.view_of_mut())
+    take_pose(m,f.shown,cycle_of(m,f.shown,f.id,std.num.max(0i32,age-1),part_of(f.cycle-f.went)),mut was.view_of_mut())
+    shift_pose(m,f.from.view_of(),higher(0.0,(f.fade_at-2).to_f64()),f.fade,mut was.view_of_mut())
+    let before=m.takes[f.shown].mode
+    f.age=late
+    // A walk starts with the foot that is further behind.
+    f.shown=take
+    if m.takes[take].mode==STRIDE && before==STRIDE { f.cycle=nearest_phase(m,f) }
+    else if m.takes[take].mode==STRIDE {
+        let first=if unlike(f.id)<0.5 { 0u64 } else { 1u64 }
+        let (s,c)=turned(f.yaw+f.way)
+        let gap=(f.feet[0].put.at[0]-f.feet[1].put.at[0])*s+(f.feet[0].put.at[2]-f.feet[1].put.at[2])*c
+        if gap.abs()>0.05*f.tall { first=if gap<0.0 { 0u64 } else { 1u64 } }
+        f.cycle=passes(m,take,first)
+    }
+    let now=Vec.filled(n,0.0f32)
+    let next=Vec.filled(n,0.0f32)
+    let t=m.takes[take]
+    let pace=if t.mode==STRIDE { f.speed/(t.stride*f.tall*f.step_long*120.0) } else { 0.0 }
+    take_pose(m,take,cycle_of(m,take,f.id,late,f.cycle),mut now.view_of_mut())
+    take_pose(m,take,cycle_of(m,take,f.id,late+1,part_of(f.cycle+(if f.back { -pace } else { pace }))),mut next.view_of_mut())
+    f.from=shift_between(m,old.view_of(),was.view_of(),now.view_of(),next.view_of())
+    f.fade=SHIFTS[take]*tune.blend
+    f.fade_at=1
+    if f.fade<=1.0 { f.from=[] }
+}
+
+/// Where in the loop, counted from the beat, foot i swings past the other one,
+/// which stands under the body. That is how a step begins from standing.
+priv fn passes(m:Model,take:u64,i:u64) -> f64 {
+    let t=m.takes[take]
+    let leg=m.body.legs[i^1]
+    let near=1e9
+    let best=0.0
+    for n in 0u64..t.steps {
+        if (m.touch[t.first+n]>>(i^1).to_u8())&1==0 { continue }
+        let l=limb_in(m,leg,m.frames.view_of(),(t.first+n)*m.joints*12)
+        let z=(sole_at(l,0.5)[2]-leg.home[2]).abs()
+        if z<near { near=z; best=part_of(n.to_f64()/t.steps.to_f64()-t.beat) }
+    }
+    best
+}
+
+/// Where in the loop of the take that starts now the feet are most like they
+/// are, so a walk becomes a run without a shuffle.
+priv fn nearest_phase(m:Model,f:Fig) -> f64 {
+    let t=m.takes[f.shown]
+    let (s,c)=turned(f.yaw+f.way)
+    let legs=m.body.legs.len()
+    let best=1e9
+    let out=f.cycle
+    for n in 0u64..t.steps {
+        let cost=0.0
+        for i in 0u64..legs {
+            let k=f.feet[i]
+            let l=limb_in(m,m.body.legs[i],m.frames.view_of(),(t.first+n)*m.joints*12)
+            let z=(sole_at(l,k.put.weight)[2]-m.body.legs[i].home[2])*f.step_long
+            let now=((k.put.at[0]-f.at[0])*s+(k.put.at[2]-f.at[2])*c)/f.tall-m.body.legs[i].home[2]
+            let on=(m.touch[t.first+n]>>i.to_u8())&1!=0
+            cost+=(z-now)*(z-now)/(m.long*m.long)+(if on!=(k.mode==LOCKED) { 0.15 } else { 0.0 })
+        }
+        if cost<best { best=cost; out=part_of(n.to_f64()/t.steps.to_f64()-t.beat) }
+    }
+    out
+}
+
+priv fn choose(mut f:Fig,m:Model,tune:play.Tune,clip:u64) {
+    let fresh=clip!=f.clip
+    f.since=if fresh { 0i32 } else { std.num.min(f.since+1,1000000i32) }
+    f.clip=clip
+    f.age=std.num.min(f.age+1,1000000i32)
+    f.fade_at=std.num.min(f.fade_at+1,1000i32)
+    if !f.from.is_empty() && f.fade_at.to_f64()>=f.fade { f.from=[] }
+    f.act_age=std.num.min(f.act_age+1,1000000i32)
+    let t=m.takes[clip]
+    let gait=gait_of(m,f.speed,f.tall,f.shown)
+    let over=clip==IDLE || clip==MOVE || (t.mode==ONCE && f.since>=t.ticks.to_i32())
+    let both=(clip==ATTACK || clip==HURT) && !over && gait!=IDLE && f.grounded && m.body.head>=0 && tune.layers
+    if both && f.act_share<=0.0 { f.act=clip; f.act_age=f.since }
+    if both { f.act=clip }
+    let playing=both && f.act_age+8<t.ticks.to_i32()
+    f.act_share=bound(f.act_share+(if playing { 0.17 } else { -0.10 }),0.0,1.0)
+    if over || both { show(mut f,m,tune,gait,if over && clip!=IDLE && clip!=MOVE { f.since-t.ticks.to_i32() } else { 0i32 }) }
+    else if clip!=f.shown { show(mut f,m,tune,clip,f.since) }
+    else if fresh && t.mode!=LOOP && t.mode!=STRIDE { f.age=0 }
+}
+
+// ---- One tick ------------------------------------------------------------
+
+/// After each tick of the rules, or with nothing new behind a menu.
+pub fn Stage.tick(mut st:Stage,s:play.State,land:play.Land,extras:[f32],reset:bool) {
+    if st.is_empty() { return }
+    let fresh=reset || s.tick<st.at
+    if fresh { st.figs=[] }
+    let moved=fresh || s.tick!=st.at
+    st.at=s.tick
+    st.turn=if st.turn==4294967295 { 0u32 } else { st.turn+1 }
+    let slabs=slabs_of(s,extras)
+    for i in 0u64..s.count.to_u64() {
+        let o=s.objects[i]
+        if (o.flags&1)!=0 || !(o.scale>0.0) { continue }
+        let at=find_fig(st.figs,o.id,i)
+        let part=if at is .Some(k) { st.figs[k].part } else { find_part_of(st.cast,o.source) ?? continue }
+        let c=st.cast[part]
+        if c.id!=o.source || !c.tune.on || c.slot>=st.models.len() || st.models[c.slot].is_none() { continue }
+        if at is .None && st.figs.len()>=MOST_FIGURES { continue }
+        let k=at ?? { st.figs.push(Fig { id:o.id,slot:c.slot,part }); st.figs.len()-1 }
+        let turn=st.turn
+        st.figs[k].seen=turn
+        if st.models[c.slot] is .Some(m) { fig_tick(mut st.figs[k],m,c,s,land,slabs,i,moved) }
+    }
+    let turn=st.turn
+    st.figs.retain({ f => f.seen==turn })
+}
+
+priv fn find_fig(figs:Vec<Fig>,id:u32,hint:u64) -> Option<u64> {
+    if hint<figs.len() && figs[hint].id==id { return .Some(hint) }
+    for i in 0u64..figs.len() { if figs[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn find_part_of(cast:Vec<play.Figure>,source:u32) -> Option<u64> {
+    for i in 0u64..cast.len() { if cast[i].id==source { return .Some(i) } }
+    .None
+}
+
+priv fn fig_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,land:play.Land,slabs:Vec<Slab>,i:u64,moved:bool) {
+    let o=s.objects[i]
+    let tune=c.tune
+    let tall=c.height*o.scale
+    let leg=m.long*tall
+    let clip=((o.flags/256)%16).to_u64()
+    if clip>7 { clip=0 }
+    let here=[o.x,o.y,o.z]
+    let far=length3(less(here,f.at))
+    let first=!f.drawn || far>2.0
+    let g=ground_near(s,land,slabs,i,0.8*tall+0.6)
+    let body=floor_at(g,o.x,o.z,o.y+0.08)
+    if !body.some || o.y-body.y>0.12 {
+        // Its middle hangs over an edge while the rules still hold it.
+        for d in [[1.0f64,0.0],[-1.0,0.0],[0.0,1.0],[0.0,-1.0]] {
+            let r=0.9*s.reach[i]
+            let b=floor_at(g,o.x+d[0]*r,o.z+d[1]*r,o.y+0.08)
+            if b.some && (!body.some || b.y>body.y) { body=b }
+        }
+    }
+    let is_player=i==s.player.to_u64()
+    let hovers=!is_player && !(body.some && o.y-body.y<0.12)
+    let grounded=if is_player { !play.aloft(s,i) } else { !hovers }
+
+    // Speed over what carries it. Who rides a platform stands still.
+    let carried=f.at
+    let support=if grounded { body.id } else { 0u32 }
+    let space=support_pose(s,slabs,support) ?? whole_pose()
+    if !first && grounded && f.grounded && support==f.support && support!=0 { carried=carry3(space,carry3(undo(f.space),f.at)) }
+    let v=if first || !moved { [0.0f64;3] } else { [(here[0]-carried[0])*120.0,(here[1]-carried[1])*120.0,(here[2]-carried[2])*120.0] }
+    let speed=(v[0]*v[0]+v[2]*v[2]).sqrt()
+    let (sin,cos)=turned(o.yaw)
+    if first {
+        let clean=Fig { id:f.id,slot:f.slot,part:f.part,seen:f.seen,drawn:true,clip,shown:clip,cycle:unlike(f.id),hurt:(o.flags&4)!=0,grounded,support,space,yaw:o.yaw,tall,at:here,breath:unlike(f.id),alive:(unlike(f.id)*4000.0).to_i32() }
+        f=move clean
+        if clip==MOVE { f.shown=IDLE }
+    } else {
+        // Knees and body take what the rules do at once.
+        if f.grounded && grounded && v[1].abs()>1.2 { f.lift.at=bound(f.lift.at-v[1]/120.0,-0.9*leg,0.9*leg) }
+        if grounded && !f.grounded && moved {
+            let fall=higher(0.0,-f.rise)
+            f.press.going+=lower(fall,11.0)*0.62*tune.landing
+        }
+        f.speed+=(speed-f.speed)*(if speed<STILL && moved { 0.5 } else { 0.3 })
+    }
+    let spin=if first || !moved { 0.0 } else { bound(around(o.yaw-f.yaw)*120.0,-9.0,9.0) }
+    let whirl=(spin-f.spin)*0.2
+    f.spin+=whirl
+    f.went_by=[v[0]/120.0,v[2]/120.0]
+    f.at=here
+    f.tall=tall
+    f.yaw=o.yaw
+    f.rise=if moved { v[1] } else { 0.0 }
+    let landed=grounded && !f.grounded
+    f.grounded=grounded
+    f.support=support
+    f.space=space
+    if f.speed>STILL {
+        // Backwards is the same walk the other way round.
+        let way=around(play.atan2(v[0],v[2])-o.yaw)
+        let limit_=if f.back { 1.3 } else { 1.9 }
+        if speed>STILL {
+            f.back=way.abs()>limit_
+            if f.back { way=around(way+TURN*0.5) }
+            f.way=around(f.way+around(way-f.way)*0.12)
+        }
+        f.calm=0
+    } else { f.way*=0.9; f.calm=std.num.min(f.calm+1,100000i32) }
+    if !first { choose(mut f,m,tune,clip) }
+    let pace=walk_on(mut f,m,tune)
+
+    // Springs
+    f.lift=settle(f.lift,0.0,20.0,1.0)
+    f.press=settle(f.press,0.0,15.0,0.75)
+    f.press.at=bound(f.press.at,-0.05*leg,0.42*leg)
+    for k in 0u64..2 {
+        let w=if grounded { v[k*2] } else { f.quick[k] }
+        f.quick[k]+=(w-f.quick[k])*0.16
+        f.slow[k]+=(f.quick[k]-f.slow[k])*0.055
+    }
+    let (px,pz)=(f.quick[0]-f.slow[0],f.quick[1]-f.slow[1])
+    let ahead=px*sin+pz*cos
+    let aside=px*cos-pz*sin
+    // A long body on four legs would dip its head to the ground.
+    let give=(if m.body.legs.len()==4 { 0.022 } else { 0.075 })*tune.lean*(if f.shown==DIE || f.shown==DASH && !m.takes[DASH].made { 0.0 } else { 1.0 })
+    let rush=if f.shown==DASH && m.takes[DASH].made { 3.2*give } else { 0.0 }
+    f.lean[0]=settle(f.lean[0],bound(ahead*give,-0.24,0.26)+rush,13.0,0.9)
+    f.lean[1]=settle(f.lean[1],bound(aside*give*1.2,-0.24,0.24),13.0,0.9)
+    let hurt=(o.flags&4)!=0
+    if hurt && !f.hurt && moved { flinch(mut f,m,s,i,tune,sin,cos) }
+    f.hurt=hurt
+    for k in 0u64..2 { f.hit[k]=settle(f.hit[k],0.0,15.0,0.42) }
+    look_tick(mut f,m,c,s,i,sin,cos)
+    let live=live_tick(mut f,m,tune)
+    {
+        let push=[0.0f64;3]
+        for k in 0u64..3 {
+            let d=if first || !moved { 0.0 } else { bound((v[k]-f.air[k])*0.3,-1.5,1.5) }
+            push[k]=d
+            f.air[k]=if first { v[k] } else { f.air[k]+d }
+        }
+        let own=[push[0]*cos-push[2]*sin,push[1],push[0]*sin+push[2]*cos]
+        let wind=[f.air[0]*cos-f.air[2]*sin,f.air[1],f.air[0]*sin+f.air[2]*cos]
+        sway_tick(mut f,m,own,wind,whirl,tune.springs,live[2])
+    }
+
+    body_tick(mut f,m,tune,s,slabs,g,pace,first,landed,if f.shown==DIE || hovers { 0.0 } else { tune.feet },live)
+}
+
+/// Feet and hips of this tick, and with them all that is drawn of it.
+priv fn body_tick(mut f:Fig,m:Model,tune:play.Tune,s:play.State,slabs:Vec<Slab>,g:Ground,pace:f64,first:bool,landed:bool,hold:f64,live:[f64;4]) {
+    let old=f.now
+    let rest=if hold>0.0 { m.takes[f.shown].under } else { 0.0 }
+    f.rest=if first { rest } else { f.rest+(rest-f.rest)*0.12 }
+    let shape=Shape { yaw:f.yaw,tall:f.tall,lift:f.lift.at-f.rest*f.tall,press:f.press.at,lean:[f.lean[0].at,f.lean[1].at],hit:[f.hit[0].at,f.hit[1].at],look:[f.look[0].at,f.look[1].at],live }
+    shape.hold=if first { hold } else { bound(hold,old.hold-0.10,old.hold+0.10) }
+
+    let limbs=[Limb {};4]
+    let rows=Vec.filled(m.joints*12,0.0f32)
+    clip_pose(m,f,mut rows.view_of_mut())
+    let hips=hips_of(m,f,tune)
+    for k in 0u64..m.body.legs.len() {
+        limbs[k]=limb_in(m,m.body.legs[k],rows.view_of(),0)
+        foot_tick(mut f,m,s,slabs,g,limbs[k],k,pace,first,landed,hips)
+        shape.puts[k]=f.feet[k].put
+    }
+    let b=bend_of(m,shape,limbs,f.at,f.yaw,f.tall,hips)
+    let sag=if shape.hold>0.5 && f.grounded { sags(m,limbs,b) } else { [0.0f64;2] }
+    for k in 0u64..2 {
+        f.sag[k]=if first { Ease { at:sag[k] } } else { settle(f.sag[k],sag[k],26.0,1.0) }
+        shape.sag[k]=f.sag[k].at
+    }
+    f.was=if first { shape } else { old }
+    f.now=shape
+}
+
+/// Who walks lets go of a foot before the hips sink far. Higher and they bob and the
+/// other leg folds up, lower and short legs hardly touch the ground.
+priv fn hips_of(m:Model,f:Fig,tune:play.Tune) -> f64 {
+    if m.takes[f.shown].mode!=STRIDE { return tune.hips }
+    tune.hips*blend(if m.body.legs.len()==4 { 0.3 } else { 0.4 },0.2,haste(m,f))
+}
+
+/// 1 for somebody whose legs hardly keep up. Then the clip leads and the feet hold less.
+priv fn haste(m:Model,f:Fig) -> f64 {
+    soft((f.speed/(m.long*f.tall)-10.0)/18.0)
+}
+
+/// Go on in the loop of a walk. Returns loops a tick.
+priv fn walk_on(mut f:Fig,m:Model,tune:play.Tune) -> f64 {
+    let t=m.takes[f.shown]
+    if t.mode!=STRIDE { f.step_long+=(1.0-f.step_long)*0.1; f.went=0.0; return 0.0 }
+    let loop_=t.stride*f.tall
+    let usual=loop_*120.0/t.ticks.to_f64()
+    // Half of a change of speed goes into longer steps, half into quicker ones.
+    let want=bound((f.speed/usual).sqrt(),0.35,if f.shown==MOVE { 1.35 } else { 1.2 })*tune.stride
+    // Legs only blur past so many steps in a second. From there on leaps get longer.
+    let most=4.2*bound((1.6/f.tall).sqrt(),0.8,1.7)/t.steps_in
+    want=higher(want,f.speed/(loop_*most))
+    f.step_long+=(want-f.step_long)*0.15
+    let pace=lower(f.speed/(loop_*f.step_long),1.25*most)/120.0
+    if f.speed/(loop_*f.step_long)>1.25*most { f.step_long=f.speed/(loop_*1.25*most) }
+    f.went=if f.back { -pace } else { pace }
+    f.cycle=part_of(f.cycle+f.went)
+    pace
+}
+
+/// The body gives way in the direction of the blow.
+priv fn flinch(mut f:Fig,m:Model,s:play.State,i:u64,tune:play.Tune,sin:f64,cos:f64) {
+    let from=s.player.to_u64()
+    if i==from {
+        for k in 0u64..std.num.min(s.event_count.to_u64(),play.MAX_EVENTS) {
+            if s.events[k].code!=play.EVENT_HIT { continue }
+            for j in 0u64..s.count.to_u64() { if s.objects[j].id==s.events[k].id { from=j } }
+        }
+    }
+    let (dx,dz)=(s.objects[i].x-s.objects[from].x,s.objects[i].z-s.objects[from].z)
+    let far=(dx*dx+dz*dz).sqrt()
+    if from==i || far<0.01 { dx= -sin; dz= -cos; far=1.0 }
+    // A clip of its own says most of it already.
+    let power=4.6*tune.flinch*(if m.takes[HURT].made { 1.0 } else { 0.55 })
+    f.hit[0].going+=power*(dx*sin+dz*cos)/far
+    f.hit[1].going+=power*(dx*cos-dz*sin)/far
+}
+
+// ---- Looking -------------------------------------------------------------
+
+priv fn worth_a_look(role:i32,by:i32) -> f64 {
+    if by==play.PLAYER {
+        match role {
+            play.ENEMY | play.TURRET => 1.0
+            play.PICKUP | play.KEY | play.POWER | play.ALLY => 0.7
+            play.GOAL | play.CHECKPOINT | play.SWITCH => 0.5
+            _ => 0.0
+        }
+    } else if role==play.PLAYER { 1.0 } else { 0.0 }
+}
+
+priv fn pick_target(f:Fig,c:play.Figure,s:play.State,i:u64,sin:f64,cos:f64) -> u32 {
+    let o=s.objects[i]
+    let role=play.role_at(s,i)
+    if role==play.PLAYER { if play.speaker(s) is .Some(k) { return s.objects[k].id } }
+    let best=0u32
+    let near=1.0f64
+    for k in 0u64..s.count.to_u64() {
+        let p=s.objects[k]
+        if k==i || (p.flags&1)!=0 { continue }
+        let worth=worth_a_look(play.role_at(s,k),role)
+        if worth==0.0 { continue }
+        let (dx,dz)=(p.x-o.x,p.z-o.z)
+        let far=(dx*dx+dz*dz).sqrt()
+        // Nobody notices what is behind, and looks on at what is already seen.
+        let side=(dx*cos-dz*sin).abs()
+        let front=dx*sin+dz*cos
+        if far<0.3 || front< -0.3*far && !(p.id==f.target && front> -0.55*far) || (p.y-o.y).abs()>4.0+side { continue }
+        let d=far/(c.tune.sight*worth)*(if p.id==f.target { 0.8 } else { 1.0 })
+        if d<near { near=d; best=p.id }
+    }
+    best
+}
+
+priv fn look_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,i:u64,sin:f64,cos:f64) {
+    let goal=[0.0f64;2]
+    if m.body.head>=0 && c.tune.look>0.0 {
+        if c.tune.look_at!=0 { f.target=c.tune.look_at }
+        else if (s.tick+f.id)%12==0 || f.target==0 && s.tick<2 { f.target=pick_target(f,c,s,i,sin,cos) }
+        let busy=f.shown==DASH || f.shown==HURT || f.shown==CHEER || f.shown==ATTACK || f.shown==DIE || f.act_share>0.0
+        if f.target!=0 && !busy {
+            for k in 0u64..s.count.to_u64() {
+                let p=s.objects[k]
+                if p.id!=f.target || (p.flags&1)!=0 || k==i { continue }
+                let eye=carry3(load_pose(m.frames.view_of(),m.body.head.to_u64()*12),m.bind[m.body.head.to_u64()])
+                let (dx,dz)=(p.x-f.at[0],p.z-f.at[2])
+                let dy=p.y+(if play.walks(play.role_at(s,k)) { 0.82 } else { 0.5 })*s.tall[k]-f.at[1]-eye[1]*f.tall
+                let flat=(dx*dx+dz*dz).sqrt()
+                let yaw=play.atan2(dx*cos-dz*sin,dx*sin+dz*cos)
+                if yaw.abs()>2.3 || flat<0.05 { continue }
+                let share=c.tune.look*(if f.shown==IDLE { 1.0 } else { 0.75 })
+                goal=[bound(yaw,-1.15,1.15)*share,bound(-play.atan2(dy,higher(flat,0.4)),-0.6,0.65)*share]
+            }
+        }
+        if f.target==0 && f.shown==IDLE { goal=glance(f,m,c.tune); for k in 0u64..2 { goal[k]*=c.tune.look } }
+    }
+    for k in 0u64..2 { f.look[k]=settle(f.look[k],goal[k],9.0,1.0) }
+}
+
+// ---- Feet ----------------------------------------------------------------
+
+/// Put a foot down where it is.
+priv fn lock(mut t:Foot,s:play.State,slabs:Vec<Slab>,floor:Floor,at:[f64;3],weight:f64,way:f64,sole:f64) -> bool {
+    let space=support_pose(s,slabs,floor.id) ?? return false
+    let (sin,cos)=turned(way)
+    let tip=plus([at[0],floor.y,at[2]],[sin,-(sin*floor.up[0]+cos*floor.up[2])/floor.up[1],cos],(1.0-weight)*sole)
+    let back=undo(space)
+    let turn_=back
+    for r in 0u64..3 { turn_[r*4+3]=0.0 }
+    t.mode=LOCKED
+    t.support=floor.id
+    t.tip=carry3(back,tip)
+    t.way=carry3(turn_,[sin,0.0,cos])
+    t.up=carry3(turn_,floor.up)
+    true
+}
+
+/// Where a locked foot is now, for this weight. None when its support is gone.
+priv fn locked_at(t:Foot,s:play.State,slabs:Vec<Slab>,weight:f64,sole:f64) -> Option<Put> {
+    let space=support_pose(s,slabs,t.support) ?? return .None
+    let tip=carry3(space,t.tip)
+    let turn_=space
+    for r in 0u64..3 { turn_[r*4+3]=0.0 }
+    let (d,up)=(carry3(turn_,t.way),carry3(turn_,t.up))
+    let way=play.atan2(d[0],d[2])
+    let (sin,cos)=turned(way)
+    let at=plus(tip,[sin,-(sin*up[0]+cos*up[2])/up[1],cos],-(1.0-weight)*sole)
+    .Some(Put { at,weight,way,up,floor:at[1] })
+}
+
+/// A point of the sole along and across the foot, from the tip it would have flat.
+priv fn mark_of(l:Limb,k:u64,weight:f64,sole:f64) -> [f64;2] {
+    let (s,c)=turned(sole_way(l))
+    let d=less(if k==0 { l.heel } else if k==1 { l.tip } else { l.edge[k-2] },sole_at(l,weight))
+    [d[2]*c+d[0]*s+(weight-1.0)*sole,d[0]*c-d[2]*s]
+}
+
+/// A round sole rolls. What touches the ground must not move while the foot
+/// tips over it, so the place of the foot moves instead.
+priv fn roll_of(mut t:Foot,l:Limb,weight:f64,leg:Leg,tall:f64) {
+    if t.on>=0 {
+        let m=mark_of(l,t.on.to_u64(),weight,leg.sole)
+        let (a,b)=(bound(t.mark[0]-m[0],-0.1*leg.sole,0.1*leg.sole)*tall,bound(t.mark[1]-m[1],-0.1*leg.sole,0.1*leg.sole)*tall)
+        let side=cross3(t.up,t.way)
+        t.tip=plus(plus(t.tip,t.way,a),side,b)
+    }
+    let least=1e9f64
+    for k in 0u64..7 {
+        let y=(if k==0 { l.heel } else if k==1 { l.tip } else { l.edge[k-2] })[1]
+        if y<least-1e-6 { least=y; t.on=k.to_i32() }
+    }
+    t.mark=mark_of(l,t.on.to_u64(),weight,leg.sole)
+}
+
+/// Leave a place at rest and come to rest at the next one.
+priv fn glide(u:f64) -> f64 { let t=bound(u,0.0,1.0); t*t*t*(10.0-t*(15.0-6.0*t)) }
+
+/// The way of something that starts with speed 1 and gives it up until 1.
+priv fn throw_of(u:f64) -> f64 { u-u*u*u*(6.0-u*(8.0-3.0*u)) }
+
+/// Take the foot off the ground it stands on, or go on from where it is in the air.
+priv fn lift_foot(mut t:Foot,lasts:f64) {
+    t.mode=STEPPING
+    t.done=0.0
+    t.lasts=lasts
+    t.fresh=true
+    t.high=0.0
+    t.push=[0.0;2]
+    t.early=false
+}
+
+/// The same for a foot that hangs over `floor` without a place of its own.
+priv fn catch_foot(mut t:Foot,s:play.State,slabs:Vec<Slab>,floor:Floor,base:f64,sole:f64,lasts:f64) {
+    let put=t.put
+    let ground=if floor.some { floor } else { Floor { some:true,y:base } }
+    let high=higher(0.0,put.at[1]-ground.y)
+    if !lock(mut t,s,slabs,ground,put.at,put.weight,put.way,sole) { let _=lock(mut t,s,slabs,Floor { some:true,y:base },put.at,put.weight,put.way,sole) }
+    lift_foot(mut t,lasts)
+    t.high=high
+    t.lift=Ease { at:ground.y }
+    let most=0.12*higher(sole,0.1)*lasts
+    t.push=[bound(t.fly[0]*lasts,-most,most),bound(t.fly[1]*lasts,-most,most)]
+}
+
+priv fn foot_tick(mut f:Fig,m:Model,s:play.State,slabs:Vec<Slab>,g:Ground,l:Limb,i:u64,pace:f64,first:bool,landed:bool,drop:f64) {
+    let old=f.feet[i].put.at
+    foot_step(mut f,m,s,slabs,g,l,i,pace,first,landed,drop)
+    let now=f.feet[i].put.at
+    f.feet[i].fly=if first { [0.0;2] } else { [now[0]-old[0],now[2]-old[2]] }
+}
+
+priv fn foot_step(mut f:Fig,m:Model,s:play.State,slabs:Vec<Slab>,g:Ground,l:Limb,i:u64,pace:f64,first:bool,landed:bool,drop:f64) {
+    let leg=m.body.legs[i]
+    let t=f.feet[i]
+    let tall=f.tall
+    let long=leg.long*tall
+    let sole=leg.sole*tall
+    let wide=leg.wide*tall
+    let weight=weight_of(l,leg)
+    let p=sole_at(l,weight)
+    let walking=m.takes[f.shown].mode==STRIDE
+    if t.next && !(t.mode==STEPPING && walking && beat_now(m,f,i,pace,false).on) { t.next=false }
+    let beat=if walking { beat_now(m,f,i,pace,t.next) } else { Beat {} }
+    // Longer or shorter steps than the clip, and into the way that it walks.
+    let home=plus(leg.home,[0.0,0.0,1.0],(weight-0.5)*leg.sole)
+    let (ds,dc)=turned(f.way)
+    let (ex,ez)=((p[0]-home[0]),(p[2]-home[2])*(if walking { lower(f.step_long,1.5) } else { 1.0 }))
+    let q=[home[0]+ex*dc+ez*ds,p[1],home[2]+ez*dc-ex*ds]
+    let air=higher(0.0,l.heel[1]+l.tip[1])*0.5
+    if !f.grounded && m.takes[JUMP].made && f.shown==JUMP {
+        // Pull the knees up in a jump that no clip shows.
+        let k=soft(f.age.to_f64()/16.0)*leg.long
+        q=plus(q,if i%2==0 { [0.0,0.30,0.20] } else { [0.0,0.16,-0.22] },k)
+    }
+    let (sin,cos)=turned(f.yaw)
+    let want=[f.at[0]+(q[0]*cos+q[2]*sin)*tall,f.at[1]+q[1]*tall,f.at[2]+(q[2]*cos-q[0]*sin)*tall]
+    let way=f.yaw+sole_way(l)
+    let (ws,wc)=turned(way)
+    let most=f.at[1]+higher(0.36,0.4*long)
+    let least=f.at[1]-0.85*long
+    // A foot that a clip drags over the floor steps instead.
+    let low_=f.shown!=DASH && f.shown!=JUMP && !walking && low_of(l)-f.rest<leg.home[1]+0.02
+    let carrying=if beat.some { beat.on } else { low_ || carries(m,f,i) }
+    let down=f.grounded && (first || carrying) && f.shown!=DIE
+    let size=bound((tall/1.5).sqrt(),0.7,1.6)
+
+    if first {
+        t=Foot {}
+        let floor=under(g,want,way,weight,sole,wide,most)
+        if down && floor.some && floor.y>least && lock(mut t,s,slabs,floor,want,weight,way,sole) { t.load=1.0; t.early=true }
+    }
+    if t.mode==LOCKED { roll_of(mut t,l,weight,leg,tall) } else { t.on=-1 }
+    if t.mode==LOCKED {
+        let now=if f.grounded { locked_at(t,s,slabs,weight,sole) } else { Option<Put>.None }
+        if now is .Some(put) {
+            let turn_=around(put.way-way)
+            let free=(put.at[1]-f.at[1]).abs()>1.0*long || f.shown==DIE
+            if beat.some {
+                if beat.on { t.early=false }
+                let (bs,bc)=turned(put.way)
+                let tip=tip_of(put.at,weight,sole,bs,bc)
+                let (x,z)=(beat.s.x*tall,beat.s.z*tall)
+                let gap=[tip[0]-f.at[0]-x*cos-z*sin,tip[2]-f.at[2]-z*cos+x*sin]
+                let far=(gap[0]*gap[0]+gap[1]*gap[1]).sqrt()
+                free=free || (!beat.on && !t.early) || far>higher(1.3*beat.half*beat.travel*tall,0.62*long+0.3*sole) || turn_.abs()>1.1 || strained(f,l,put,sin,cos,long,drop)
+                if free {
+                    // Too little of this stance is left to come down in it again.
+                    t.next=beat.on && beat.rest<26.0*size
+                    lift_foot(mut t,0.0)
+                }
+            } else {
+                let gap=[put.at[0]-want[0],put.at[2]-want[2]]
+                let far=(gap[0]*gap[0]+gap[1]*gap[1]).sqrt()
+                if !free && down {
+                    // Stand comfortably: at once when it is far off, later when it is a little.
+                    let quiet=f.calm>30
+                    let bad=higher(far/((if quiet { 0.09 } else { 0.30 })*long),turn_.abs()/(if quiet { 0.30 } else { 0.75 }))
+                    free=bad>1.0 && may_step(f,i,m.body.legs.len())
+                } else { free=true }
+                if free { lift_foot(mut t,(22.0+16.0*lower(1.0,far/long))*size) }
+            }
+            t.load=lower(1.0,t.load+0.12)
+            t.lift=Ease { at:put.at[1] }
+            t.put=Put { plant:lower(1.0,t.put.plant+0.2),load:t.load,..put }
+        } else { t.mode=FREE; t.off=[t.put.at[0]-want[0],t.put.at[2]-want[2]]; t.turn=around(t.put.way-way) }
+        if t.mode==LOCKED { f.feet[i]=t; return }
+    }
+    let steps=f.grounded && f.shown!=DIE && (beat.some || carrying)
+    if t.mode==FREE && steps && !(landed && down) {
+        // Somebody comes down, or gets up. The next step begins where the foot is.
+        let over=under(g,t.put.at,t.put.way,t.put.weight,sole,wide,most)
+        if t.put.at[1]-f.at[1]<0.5*long { catch_foot(mut t,s,slabs,if over.some && over.y>least { over } else { Floor {} },f.at[1],sole,16.0*size) }
+    }
+    if t.mode==STEPPING {
+        if !steps { t.mode=FREE; t.off=[t.put.at[0]-want[0],t.put.at[2]-want[2]]; t.turn=around(t.put.way-way) }
+        else {
+            // Ticks that are left, but no foot comes down at once or hangs in the air.
+            let left=higher(1.0,if beat.some { higher((1.0-t.done)*(if beat.on { 14.0 } else { 9.0 })*size,lower(beat.left,(1.0-t.done)*62.0*size)) } else { (1.0-t.done)*higher(t.lasts,14.0*size) })
+            let goal=tip_of([want[0]-f.at[0],0.0,want[2]-f.at[2]],weight,sole,ws,wc)
+            let end_way=way
+            if beat.some {
+                // Where the body will be then, and its hip over the middle of the stance.
+                let turn_=bound(f.spin*left/120.0,-0.7,0.7)
+                let (hs,hc)=turned(turn_*0.5)
+                let (ys,yc)=turned(f.yaw+turn_)
+                let (gs,gc)=turned(f.yaw+turn_+f.way)
+                let k=left/120.0
+                let out=ahead_of(beat,left)*tall
+                let (x,z)=(beat.s.x*tall,beat.s.z*tall)
+                goal=[(f.quick[0]*hc+f.quick[1]*hs)*k+x*yc+z*ys+out*gs,0.0,(f.quick[1]*hc-f.quick[0]*hs)*k+z*yc-x*ys+out*gc]
+                end_way+=turn_
+            }
+            {
+                // Somebody turned back while the foot was almost down: another step from here.
+                let (gx,gz)=(goal[0]+f.went_by[0]-t.goal[0],goal[2]+f.went_by[1]-t.goal[1])
+                let wide_=if t.done>0.6 { 0.35*long } else { higher(0.5*long,0.4*beat.travel*tall) }
+                if !t.fresh && t.done>0.3 && gx*gx+gz*gz>wide_*wide_ {
+                    catch_foot(mut t,s,slabs,Floor { some:true,y:t.lift.at },f.at[1],sole,18.0*size)
+                    left=higher(14.0*size,left)
+                }
+            }
+            if t.fresh { t.goal=[goal[0],goal[2]]; t.fresh=false }
+            else {
+                // The goal stays where it is in the world while the body comes nearer.
+                let (x,z)=(t.goal[0]-f.went_by[0],t.goal[1]-f.went_by[1])
+                let rate=0.3*(1.0-soft((t.done-0.6)*3.5))
+                t.goal=[x+(goal[0]-x)*rate,z+(goal[2]-z)*rate]
+            }
+            t.done=lower(1.0,t.done+(1.0-t.done)/left)
+            if left<=1.0 { t.done=1.0 }
+            let u=t.done
+            let start=locked_at(t,s,slabs,1.0,sole) ?? t.put
+            let k=glide(u)
+            let turn_way=t.put.way+bound(around(end_way-t.put.way)*lower(1.0,3.0/left)*lower(soft(u*3.0),1.0-soft((u-0.7)*4.0)),-0.3,0.3)
+            let (sn,cs)=turned(turn_way)
+            let on_=throw_of(u)
+            let tip=[blend(start.at[0],f.at[0]+t.goal[0],k)+t.push[0]*on_,0.0,blend(start.at[2],f.at[2]+t.goal[1],k)+t.push[1]*on_]
+            if beat.some {
+                // At a dash the body flies further in a step than any leg reaches back.
+                let (cx,cz)=(f.at[0]+beat.s.x*tall*cos+beat.s.z*tall*sin,f.at[2]+beat.s.z*tall*cos-beat.s.x*tall*sin)
+                let (rx,rz)=(tip[0]-cx,tip[2]-cz)
+                let r=(rx*rx+rz*rz).sqrt()
+                let most_=1.2*long+0.6*sole
+                if r>most_ { let k_=(most_+0.2*long*(r-most_)/(r-most_+0.2*long))/r; tip=[cx+rx*k_,0.0,cz+rz*k_] }
+            }
+            if beat.some {
+                // On its way a foot swings as in the clip. Only where it leaves and lands is made up.
+                let part=0.5*soft((lower(u,1.0-u)-0.10)*4.0)
+                tip=[blend(tip[0],want[0]+sn*(1.0-weight)*sole,part),0.0,blend(tip[2],want[2]+cs*(1.0-weight)*sole,part)]
+            }
+            let at=[tip[0]-sn*(1.0-weight)*sole,0.0,tip[2]-cs*(1.0-weight)*sole]
+            // The ground it goes to, and what it has to get over on the way.
+            let end=under(g,[f.at[0]+t.goal[0]-sn*(1.0-weight)*sole,0.0,f.at[2]+t.goal[1]-cs*(1.0-weight)*sole],turn_way,weight,sole,wide,most)
+            let here=under(g,at,turn_way,weight,sole,wide,most)
+            let y1=if end.some && end.y>least { end.y } else { f.at[1] }
+            let y0=start.at[1]
+            // Over whatever lies on the way, and early enough.
+            let top=y1
+            if here.some && here.y>top && here.y>least { top=here.y }
+            for part in [0.3f64,0.65] {
+                let q=floor_at(g,blend(tip[0],f.at[0]+t.goal[0],part),blend(tip[2],f.at[2]+t.goal[1],part),most)
+                if q.some && q.y>top && q.y>least { top=q.y }
+            }
+            t.lift=settle(t.lift,top,bound(480.0/left,30.0,66.0),1.0)
+            if u>=1.0 { t.lift=Ease { at:top } }
+            // As high as the clip lifts it, and never a shuffle.
+            let rush=soft((f.speed/tall-1.0)/3.0)
+            let arch=4.0*u*(1.0-u)
+            let least_=arch*arch.sqrt()*((if beat.some { blend(0.10,0.20,rush) } else { 0.10 })*long+0.12*(y1-y0).abs())
+            let shown=higher(0.0,low_of(l)-(if beat.some { beat.s.low } else { leg.home[1] }))*tall*soft(lower(u,1.0-u)*5.0)
+            let high=(least_*least_+shown*shown).sqrt()+t.high*(1.0-soft(u*1.5))
+            high+=0.4*long*soft((f.step_long-1.8)/2.0)*soft(u*6.0)*soft((1.0-u)*6.0)
+            {
+                // Not so high that the leg folds up under a low body.
+                let (hx,hz)=(f.at[0]+(l.hip[0]*cos+l.hip[2]*sin)*tall-at[0]-(l.ankle[2]-p[2])*sn*tall,f.at[2]+(l.hip[2]*cos-l.hip[0]*sin)*tall-at[2]-(l.ankle[2]-p[2])*cs*tall)
+                let least=leg.fold*long
+                let room=higher(0.12*long,f.at[1]+(l.hip[1]+f.now.sag[i/2]-(l.ankle[1]-low_of(l)))*tall+f.now.lift-f.now.press-higher(0.0,least*least-hx*hx-hz*hz).sqrt()-t.lift.at)
+                if high>0.7*room { let over=high-0.7*room; high=0.7*room+0.3*room*over/(over+0.3*room) }
+            }
+            // Where the clip pushes its toes through the ground, a foot led by them would whip
+            // the ankle about in haste. So on its way it swings as in the clip.
+            let loose=soft((leg.dip-0.045)*35.0)
+            let free=if beat.some { loose*lower(1.0,2.0*haste(m,f))*soft(4.0*high/long)*soft(lower(u,1.0-u)*5.0) } else { 0.0 }
+            t.load=if u>0.8 { higher(t.load-0.15,lower(1.0,(u-0.8)*5.0)) } else { higher(0.0,t.load-0.15) }
+            let up=if end.some { end.up } else { [0.0f64,1.0,0.0] }
+            // Over what lies right under it, however low the leg would like it, and in time for the next edge.
+            let over=clear_of(g,at,[f.at[0]+t.goal[0]-start.at[0],f.at[2]+t.goal[1]-start.at[2]],u,(1.0-u)/left,turn_way,weight,sole,wide,least,most,long)
+            let floor=if u>=1.0 { y1 } else { higher(t.lift.at+high,over) }
+            let ground=if here.some && here.y>least { higher(t.lift.at,here.y) } else { t.lift.at }
+            t.put=Put { at:[at[0],floor,at[2]],weight,way:turn_way,up:between3(t.put.up,up,if u>=1.0 { 1.0 } else { 0.25 }),floor,plant:lower(1.0,t.put.plant+0.2),load:t.load,clear:higher(0.0,floor-ground-0.15*long),free }
+            if u>=1.0 {
+                if end.some && end.y>least && lock(mut t,s,slabs,end,at,weight,turn_way,sole) { t.early=true }
+                else { catch_foot(mut t,s,slabs,Floor {},f.at[1],sole,16.0*size) }
+            }
+            f.feet[i]=t
+            return
+        }
+    }
+    // In the air: on the way of the clip, over whatever is below.
+    let keep=if f.grounded { 0.8 } else { 0.9 }
+    if !down { for a in 0u64..2 { t.off[a]*=keep }; t.turn*=keep }
+    let at=[want[0]+t.off[0],want[1],want[2]+t.off[1]]
+    // A dash is a leap close over the ground.
+    if f.grounded && f.shown==DASH { at[1]+=0.22*long*lower(1.0,(f.age+1).to_f64()/3.0) }
+    let low=under(g,at,way,weight,sole,wide,if f.grounded { most } else { f.at[1]+0.1 })
+    let base=f.at[1]
+    if !f.grounded && f.rise<0.0 && low.some {
+        // Reach for the ground before the rules touch it.
+        at[1]=low.y+higher(0.0,at[1]-low.y)*soft((base-low.y)/(0.8*long))
+    }
+    let solid=low.some && low.y>least
+    if solid && at[1]<low.y { at[1]=low.y }
+    t.lift=Ease { at:base }
+    t.load=higher(0.0,t.load-0.2)
+    t.put=Put { at,weight,way:way+t.turn,up:if solid { between3(t.put.up,low.up,0.2) } else { between3(t.put.up,[0.0,1.0,0.0],0.2) },
+        floor:if solid { low.y } else { -1000.0 },plant:higher(0.0,t.put.plant-0.2),load:t.load,clear:if solid { higher(0.0,at[1]-low.y-0.15*long) } else { 0.5*long } }
+    if down && solid {
+        if landed || at[1]-low.y<0.05*long+air*tall*0.5 {
+            if lock(mut t,s,slabs,low,at,weight,way+t.turn,sole) { t.early=true; t.load=higher(t.load,0.5) }
+        } else { catch_foot(mut t,s,slabs,low,base,sole,18.0*size) }
+    }
+    f.feet[i]=t
+}
+
+/// How high a step at `u` of its way `go` has to be so that the sole clears what is
+/// under it now and in the next ticks. It never climbs faster than a leg can lift.
+priv fn clear_of(g:Ground,at:[f64;3],go:[f64;2],u:f64,rate:f64,way:f64,weight:f64,sole:f64,wide:f64,least:f64,most:f64,long:f64) -> f64 {
+    let arch=4.0*u*(1.0-u)
+    let gap=0.06*long*arch*arch.sqrt()
+    let out= -1e9
+    for n in [0.0f64,3.0,6.0] {
+        let more=glide(u+n*rate)-glide(u)
+        let q=under(g,[at[0]+go[0]*more,0.0,at[2]+go[1]*more],way,weight,sole,wide,most)
+        if q.some && q.y>least { out=higher(out,q.y+gap-0.06*long*n) }
+    }
+    out
+}
+
+/// Would the hips have to sink too far to keep this foot down in a walk?
+priv fn strained(f:Fig,l:Limb,put:Put,sin:f64,cos:f64,long:f64,drop:f64) -> bool {
+    let d=less(l.ankle,sole_at(l,put.weight))
+    let up=d[1]
+    let (s,c)=turned(sole_way(l))
+    let along=d[2]*c+d[0]*s
+    let (ws,wc)=turned(put.way)
+    let (x,z)=(l.hip[0]*cos+l.hip[2]*sin,l.hip[2]*cos-l.hip[0]*sin)
+    let (dx,dz)=(f.at[0]+(x-along*ws)*f.tall-put.at[0],f.at[2]+(z-along*wc)*f.tall-put.at[2])
+    let dy=f.at[1]+(l.hip[1]-f.rest)*f.tall-1.15*drop*long-put.at[1]-up*f.tall
+    dy>0.0 && dx*dx+dy*dy+dz*dz>long*long
+}
+
+/// One foot at a time, or on four legs one and the opposite one.
+priv fn may_step(f:Fig,i:u64,legs:u64) -> bool {
+    for k in 0u64..legs { if k!=i && f.feet[k].mode==STEPPING && !(legs==4 && k==3-i) { return false } }
+    true
+}
+
+/// The floor under the whole sole. An edge under one corner carries the foot.
+priv fn under(g:Ground,at:[f64;3],way:f64,weight:f64,sole:f64,wide:f64,most:f64) -> Floor {
+    let (s,c)=turned(way)
+    let best=floor_at(g,at[0],at[2],most)
+    // A little more all round, since a sole is no exact box.
+    let more=0.06*sole
+    for d in [-weight*sole-more,(1.0-weight)*sole+more] { for e in [-wide-more,wide+more] {
+        let k=floor_at(g,at[0]+s*d+c*e,at[2]+c*d-s*e,most)
+        if k.some && (!best.some || k.y>best.y+0.004) && k.up[1]>0.999 { best=k }
+    } }
+    best
+}
+
+// ---- Drawing -------------------------------------------------------------
+
+/// The shape as numbers in model space, for a figure drawn at `at`.
+priv fn bend_of(m:Model,p:Shape,limbs:[Limb;4],at:[f64;3],yaw:f64,tall:f64,hips:f64) -> Bend {
+    let (s,c)=turned(yaw)
+    let b=Bend { rise:(p.lift-p.press)/tall,sag:p.sag,drop:hips*m.long,lean:p.lean }
+    let crouch=higher(0.0,p.press)/(tall*m.long)
+    b.spine=[0.6*p.hit[0]+0.7*crouch-0.35*p.lean[0],0.6*p.hit[1]-0.3*p.lean[1],0.0]
+    b.nod=[0.5*p.hit[0]-0.45*crouch-0.4*p.lean[0],0.5*p.hit[1]-0.5*p.lean[1]]
+    b.look=p.look
+    breathe(m,mut b,p.live)
+    for i in 0u64..m.body.legs.len() {
+        let k=p.puts[i]
+        let (dx,dy,dz)=(k.at[0]-at[0],k.at[1]-at[1],k.at[2]-at[2])
+        b.feet[i]=Step { hold:p.hold,at:[(dx*c-dz*s)/tall,dy/tall,(dz*c+dx*s)/tall],weight:k.weight,
+            turn:around(k.way-yaw-sole_way(limbs[i])),up:[k.up[0]*c-k.up[2]*s,k.up[1],k.up[2]*c+k.up[0]*s],
+            floor:if k.floor< -900.0 { -1000.0 } else { (k.floor-at[1])/tall },plant:k.plant,load:k.load,clear:k.clear/tall,free:k.free }
+    }
+    b
+}
+
+/// The chest fills, and the hips go over one foot while the shoulders stay level.
+priv fn breathe(m:Model,mut b:Bend,live:[f64;4]) {
+    let four=m.body.legs.len()==4
+    let (up,side)=(live[0]*(if four { 0.4 } else { 1.0 }),live[1]*(if four { 0.4 } else { 1.0 }))
+    b.spine[0]-=0.040*up
+    b.nod[0]+=0.028*up
+    b.rise+=0.003*up
+    b.side=0.055*m.long*side
+    b.spine[1]-=0.035*side
+    b.nod[1]+=0.020*side
+}
+
+priv fn mix2(a:[f64;2],b:[f64;2],k:f64) -> [f64;2] { [blend(a[0],b[0],k),blend(a[1],b[1],k)] }
+
+priv fn mix_shape(a:Shape,b:Shape,k:f64) -> Shape {
+    let o=Shape { lift:blend(a.lift,b.lift,k),press:blend(a.press,b.press,k),lean:mix2(a.lean,b.lean,k),hit:mix2(a.hit,b.hit,k),
+        look:mix2(a.look,b.look,k),sag:mix2(a.sag,b.sag,k),yaw:a.yaw+around(b.yaw-a.yaw)*k,tall:blend(a.tall,b.tall,k),hold:blend(a.hold,b.hold,k) }
+    for i in 0u64..4 { o.live[i]=blend(a.live[i],b.live[i],k) }
+    for i in 0u64..4 {
+        let (p,q)=(a.puts[i],b.puts[i])
+        o.puts[i]=Put { at:between3(p.at,q.at,k),weight:blend(p.weight,q.weight,k),way:p.way+around(q.way-p.way)*k,up:between3(p.up,q.up,k),
+            floor:if p.floor< -900.0 || q.floor< -900.0 { q.floor } else { blend(p.floor,q.floor,k) },plant:blend(p.plant,q.plant,k),load:blend(p.load,q.load,k),clear:blend(p.clear,q.clear,k),free:blend(p.free,q.free,k) }
+    }
+    o
+}
+
+/// The pose of a figure that a host draws with its feet at x y z, turned by
+/// yaw and `tall` metres high, `alpha` of the way through the last tick.
+/// Returns its joints, or 0 when it is no figure and keeps its old pose.
+pub fn Stage.pose(mut st:Stage,id:u32,x:f64,y:f64,z:f64,yaw:f64,tall:f64,alpha:f64,mut out:[f32]) -> u32 {
+    let k=find_fig(st.figs,id,0) ?? return 0
+    if !st.figs[k].drawn || !(tall>0.001) { return 0 }
+    let .Some(m)=st.models[st.figs[k].slot] else { return 0 }
+    if out.len()<m.joints*12 { return 0 }
+    fig_pose(st.figs[k],m,hips_of(m,st.figs[k],st.cast[st.figs[k].part].tune),[x,y,z],yaw,tall,alpha,mut out)
+    m.joints.to_u32()
+}
+
+priv fn fig_pose(f:Fig,m:Model,hips:f64,at:[f64;3],yaw:f64,tall:f64,alpha:f64,mut out:[f32]) {
+    clip_pose(m,f,mut out)
+    if f.act_share>0.0 { act_over(m,f,mut out) }
+    let shape=mix_shape(f.was,f.now,bound(alpha,0.0,1.0))
+    // A host may turn a figure to the title camera or let it grow into view.
+    // Then its feet go along.
+    let (over,size)=(around(yaw-shape.yaw),tall/shape.tall)
+    if over.abs()>1e-6 || (size-1.0).abs()>1e-6 {
+        let (s,c)=turned(over)
+        for i in 0u64..m.body.legs.len() {
+            let p=shape.puts[i]
+            let d=less(p.at,at)
+            p.at=plus(at,[d[0]*c+d[2]*s,d[1],d[2]*c-d[0]*s],size)
+            p.up=[p.up[0]*c+p.up[2]*s,p.up[1],p.up[2]*c-p.up[0]*s]
+            p.way+=over
+            if p.floor> -900.0 { p.floor=at[1]+(p.floor-at[1])*size }
+            shape.puts[i]=p
+        }
+        shape.lift*=size
+        shape.press*=size
+        // The head follows somebody only from where the rules see the body.
+        let still=1.0-soft(over.abs()/0.6)
+        shape.look=[shape.look[0]*still,shape.look[1]*still]
+    }
+    let limbs=[Limb {};4]
+    for i in 0u64..m.body.legs.len() { limbs[i]=limb_in(m,m.body.legs[i],out,0) }
+    let b=bend_of(m,shape,limbs,at,yaw,tall,hips)
+    bend(m,mut out,b,sway_of(m,f,bound(alpha,0.0,1.0)))
+    blink(m,mut out,shape.live[3])
+}
+
+/// A blow or a hit from the waist up while the legs walk on.
+priv fn act_over(m:Model,f:Fig,mut out:[f32]) {
+    let t=m.takes[f.act]
+    let (i,k)=sample_at(m,f.act,lower(1.0,f.act_age.to_f64()/t.ticks.to_f64()))
+    let n=m.joints*12
+    let now=Vec.filled(n,0.0f32)
+    for j in 0u64..n { now[j]=m.frames[i*n+j]+(m.frames[(i+1)*n+j]-m.frames[i*n+j])*k.to_f32() }
+    // Front legs hang on the chest of an animal, so only its neck and head strike.
+    let first=if m.body.spine.is_empty() { m.body.head.to_u64() } else if m.body.legs.len()==4 { m.body.spine[m.body.spine.len()-1] } else { m.body.spine[0] }
+    let anchor=m.parents[first]
+    let hip=if anchor>=0 { anchor.to_u64() } else { first }
+    let upper:Vec<bool> = Vec.filled(m.joints,false)
+    let leg:Vec<bool> = Vec.filled(m.joints,false)
+    for l in m.body.legs { leg[l.thigh]=true }
+    let base=load_pose(out,hip*12)
+    // The hips of the walk, but turned as the blow turns them.
+    let its=load_pose(now.view_of(),hip*12)
+    let pivot=carry3(base,m.bind[hip])
+    let away=undo(its)
+    let stand=load_pose(m.frames.view_of(),hip*12)
+    let bent=posed_turn(chain(its,undo(stand)))
+    let put=chain(turn_at(mix_turn([0.0,0.0,0.0,1.0],bent,0.75),pivot,[0.0;3]),chain(base,away))
+    for j in m.body.order {
+        let up=m.parents[j]
+        upper[j]=j==first || (up>=0 && upper[up.to_u64()] && !leg[j])
+        if !upper[j] { continue }
+        let (a,b)=(load_pose(out,j*12),chain(put,load_pose(now.view_of(),j*12)))
+        for r in 0u64..12 { out[j*12+r]=blend(a[r],b[r],soft(f.act_share)).to_f32() }
+    }
+}

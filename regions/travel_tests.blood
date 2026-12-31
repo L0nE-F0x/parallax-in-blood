@@ -1,0 +1,165 @@
+namespace regions
+
+// Twenty times out and home again: round a room, down a street, up into a
+// flight that turns back, and away by a teleport. Every read takes its own time.
+// Slot 0 of a square is its house. The files say at every frame what is right.
+
+/// What a square holds, as its file says.
+priv fn truth_of(data:Sample,w:World) -> Vec<Item> {
+    let out=Vec.filled(w.regions.to_u64()*CELL_ITEMS,Item {})
+    for row in 0u64..w.regions.to_u64() {
+        let first=row*CELL_ITEMS
+        assert read_region(w,row,data.files[row],mut out[first..first+CELL_ITEMS])==OK
+    }
+    out
+}
+
+/// No square that is drawn or walked on may hold anything but its own things, and none owns the cell of another.
+priv fn nothing_stale(h:Host,truth:[Item]) {
+    let owned=0u32
+    for c in 0u64..h.s.cells.to_u64() {
+        let o=h.s.owner[c].to_u64()
+        if o==0 { continue }
+        owned+=1
+        let row=o-1
+        assert h.s.cell[row].to_u64()==c+1
+        if h.s.state[row]!=LIVE { continue }
+        for i in 0u64..h.w.rows[row].count.to_u64() {
+            let (a,b)=(h.items[c*CELL_ITEMS+i],truth[row*CELL_ITEMS+i])
+            assert a.id==b.id && a.x==b.x && a.y==b.y && a.z==b.z && a.yaw==b.yaw && a.slot==b.slot && a.height==b.height
+        }
+    }
+    assert owned==h.s.loading+h.s.arrived+h.s.live
+}
+
+@derive(Copy)
+priv struct Way {
+    x:f64 = 0.0
+    z:f64 = 0.0
+    path:u64 = 1469598103934665603
+    ticks:u32 = 0
+    waits:u32 = 0
+    longest:u32 = 0         // frames that one wait took
+    waiting:u32 = 0
+    shown:f64 = 0.0
+}
+
+/// The files say where a wall is, loaded or not. A thing lies in its own square, at most 9 m wide.
+priv fn free_of_walls(w:World,truth:[Item],x:f64,z:f64,radius:f64) -> bool {
+    for rz in near_grid(z,-14.0)..=near_grid(z,14.0) {
+        for rx in near_grid(x,-14.0)..=near_grid(x,14.0) {
+            let at=w.at[square(rx,rz)].to_u64()
+            if at==0 { continue }
+            for i in 0u64..w.rows[at-1].count.to_u64() {
+                let p=truth[(at-1)*CELL_ITEMS+i]
+                if (p.flags&SOLID)==0 { continue }
+                let m=w.models[p.slot.to_u64()]
+                let (sin,cos)=turn(p.yaw,900)
+                let h=p.height.to_f64()/100.0
+                let b=Solid { x:p.x.to_f64()/100.0,z:p.z.to_f64()/100.0,half_x:m.half_x.to_f64()*h/10000.0,half_z:m.half_z.to_f64()*h/10000.0,sin,cos,top:h }
+                if push_out(b,x,z,radius)!=(x,z) { return false }
+            }
+        }
+    }
+    true
+}
+
+/// One frame in the air, or with `until` on foot: up to two ticks of rules, which wait for solids and never go without.
+priv fn go_on(mut h:Host,mut t:Way,data:Sample,truth:[Item],vx:f64,vz:f64,until:u32,delay:u32,mut near:[Solid]) {
+    let v=View { x:t.x,z:t.z,vx,vz,sight:448.0 }
+    frame(mut h,data,v,delay,3)
+    if h.now%4==0 { nothing_stale(h,truth) }
+    t.shown=haze(t.shown,h.s,v.sight,1.0/60.0)
+    for row in 0u64..h.w.regions.to_u64() {
+        if h.s.state[row]!=LIVE && t.shown>64.0 { assert away(h.w.rows[row],t.x,t.z)>t.shown-1.0 }
+    }
+    if until==0 { t.x+=vx/60.0; t.z+=vz/60.0; t.ticks+=2; return }
+    for _ in 0u64..2 {
+        if t.ticks==until { return }
+        let (x,z,code)=walk(h.s,h.w,h.items,t.x,t.z,vx/120.0,vz/120.0,0.5,0.0,2.0,mut near)
+        assert code!=FULL
+        if code==MISSING { t.waits+=1; t.waiting+=1; t.longest=std.num.max(t.longest,t.waiting); return }
+        t.waiting=0
+        t.x=x
+        t.z=z
+        t.ticks+=1
+        for n in [(x*4096.0).round().to_i64(),(z*4096.0).round().to_i64()] { mix(mut t.path,(n%1000000007+1000000007).to_u32()) }
+        assert free_of_walls(h.w,truth,x,z,0.49)
+    }
+}
+
+/// On foot until so many ticks are done, however long that takes.
+priv fn stroll(mut h:Host,mut t:Way,data:Sample,truth:[Item],vx:f64,vz:f64,ticks:u32,delay:u32,mut near:[Solid]) {
+    let end=t.ticks+ticks
+    let frames=0u32
+    while t.ticks<end { go_on(mut h,mut t,data,truth,vx,vz,end,delay,mut near); frames+=1; assert frames<ticks+20000 }
+}
+
+priv fn twenty(data:Sample,most:u32) -> Way {
+    let h=host(data,256)
+    let truth=truth_of(data,h.w)
+    let near=[Solid {};128]
+    let t=Way { x:6.0,z:-9.0 }
+    let rng=41u32
+    for n in 0u32..20 {
+        // A delay of its own for each part of the way, from none to `most` frames for a read.
+        let late=[0u32;4]
+        for k in 0u64..4 { late[k]=if most==0 { let _=roll(mut rng); 0u32 } else { roll(mut rng)%(most+1) } }
+        let home=(t.x,t.z)
+        // Round the room.
+        for (vx,vz) in [(5.0f64,0.0f64),(0.0,5.0),(-5.0,0.0),(0.0,-5.0)] { stroll(mut h,mut t,data,truth.view_of(),vx,vz,30,late[0],mut near) }
+        // Down the street, over the edges of squares, and back before the end. Every other time by car.
+        let speed:f64=if n%2==0 { 14.0 } else { 50.0 }
+        let side:f64=if n%4<2 { 1.0 } else { -1.0 }
+        for turn_back in [1.0f64,-1.0,1.0,-1.0] { stroll(mut h,mut t,data,truth.view_of(),speed*side*turn_back,speed*0.3*turn_back,150+n*4,late[1],mut near) }
+        // Up and away, a turn on the spot, and home at the same speed.
+        for back in [1.0f64,-1.0] {
+            for _ in 0u32..80+n*6 { go_on(mut h,mut t,data,truth.view_of(),240.0*back,(n.to_f64()-10.0)*12.0*back,0,late[2],mut near) }
+        }
+        // Somewhere else at once, with hardly time to look, and home the same way.
+        for k in 0u32..3 {
+            t.x=1300.0-(roll(mut rng)%2600).to_f64()
+            t.z=1300.0-(roll(mut rng)%2600).to_f64()
+            t.waiting=0
+            // Out of a wall there first, as the rules do after a teleport.
+            for _ in 0u32..200 { if free_of_walls(h.w,truth.view_of(),t.x,t.z,0.5) { break }; t.x+=0.5 }
+            stroll(mut h,mut t,data,truth.view_of(),3.0,2.0,1+k*(n%5)*9,late[3],mut near)
+        }
+        t.x=home.0
+        t.z=home.1
+        t.waiting=0
+        stroll(mut h,mut t,data,truth.view_of(),0.5,0.0,2,late[3],mut near)
+        assert free_of_walls(h.w,truth.view_of(),t.x,t.z,0.49)
+    }
+    // Once everything has come, home is as full as after a first visit, and nothing is left behind.
+    let v=View { x:t.x,z:t.z,sight:448.0 }
+    for _ in 0u32..1200 { frame(mut h,data,v,0,5); nothing_stale(h,truth.view_of()) }
+    let first=host(data,256)
+    for _ in 0u32..1200 { frame(mut first,data,v,0,5) }
+    assert h.s.holes==0 && h.s.blocked==0 && h.s.loading==0 && h.errors==0 && h.s.failures==0
+    // What was read and is out of sight by now waits for its turn, should the way lead there again.
+    for row in 0u64..h.w.regions.to_u64() { if h.s.state[row]==ARRIVED { assert away(h.w.rows[row],t.x,t.z)>v.sight } }
+    for row in 0u64..h.w.regions.to_u64() { if first.s.state[row]==LIVE { assert h.s.state[row]==LIVE } }
+    for k in 0u64..h.w.slots.to_u64() { if first.s.model[k]==LIVE { assert h.s.model[k]==LIVE } }
+    assert h.s.loads==h.s.live+h.s.arrived+h.s.drops+h.s.cancels
+    t
+}
+
+/// The same way with reads that take up to one second and up to five.
+priv fn late_or_not(data:Sample) {
+    let still=twenty(data,0)
+    for most in [60u32,300] {
+        let t=twenty(data,most)
+        assert t.path==still.path && t.x==still.x && t.z==still.z && t.ticks==still.ticks
+        // No wait is longer than its read.
+        assert t.longest<=most+4
+    }
+}
+
+test "twenty ways out and home by foot, car, flight and teleport, with nothing stale and no wall missing" {
+    late_or_not(sample(24,24,77))
+}
+
+test "the same twenty ways where every place has models of its own" {
+    late_or_not(rich(24))
+}

@@ -717,7 +717,8 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       await m.evaluate(()=>{
         const real=AudioNode.prototype.connect;window.meter=null;
         AudioNode.prototype.connect=function(to,...more){
-          if(to===this.context.destination&&!window.meter){window.meter=this.context.createAnalyser();window.meter.fftSize=32768;real.call(this,window.meter);}
+          // The limiter takes the place of its stand-in once it is loaded.
+          if(to===this.context.destination){if(!window.meter){window.meter=this.context.createAnalyser();window.meter.fftSize=32768;}real.call(this,window.meter);}
           return real.call(this,to,...more);
         };
         window.loud=()=>{const d=new Float32Array(32768);window.meter?.getFloatTimeDomainData(d);return Math.sqrt(d.reduce((s,v)=>s+v*v,0)/d.length);};
@@ -735,7 +736,7 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
         const {Sound}=await import('px/play/sound.js'),real=AudioNode.prototype.connect,sleep=ms=>new Promise(done=>setTimeout(done,ms));
         let meter;
         AudioNode.prototype.connect=function(to,...more){
-          if(to===this.context.destination&&!meter){meter=this.context.createAnalyser();meter.fftSize=32768;real.call(this,meter);}
+          if(to===this.context.destination){if(!meter||meter.context!==this.context){meter=this.context.createAnalyser();meter.fftSize=32768;}real.call(this,meter);}
           return real.call(this,to,...more);
         };
         const read=()=>{const d=new Float32Array(meter.fftSize);meter.getFloatTimeDomainData(d);let peak=0,sum=0;for(const v of d){peak=Math.max(peak,Math.abs(v));sum+=v*v;}return {peak:+peak.toFixed(3),rms:+Math.sqrt(sum/d.length).toFixed(4)};};
@@ -884,6 +885,22 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
     },
     // Sound files, rendered without a device. A file with one constant value
     // shows the volume of every moment as a number.
+    async volumes(){
+      const c=await context(DESK),p=await visit(c,file('meadow').at),kept=()=>p.evaluate(()=>localStorage.getItem('parallax.play.volumes'));
+      const rows=()=>p.$$eval('#mix label',list=>list.map(l=>l.innerText.replace(/\s+/g,' ').trim())),values=()=>p.$$eval('#mix output',list=>list.map(o=>o.textContent));
+      await p.keyboard.press('Enter');await until(p,'play');await wait(300);await p.keyboard.press('Escape');await until(p,'paused');
+      assert.deepEqual(await rows(),['Music 100','Effects 100']);assert.equal(await kept(),null);assert.deepEqual(await layout(p),[]);
+      // Up from Resume is the last volume. Left and right turn it, up and down leave it.
+      await p.keyboard.press('ArrowUp');for(let i=0;i<3;i++)await p.keyboard.press('ArrowLeft');
+      assert.deepEqual(await values(),['100','70']);await p.keyboard.press('ArrowRight');
+      await p.keyboard.press('ArrowUp');for(let i=0;i<12;i++)await p.keyboard.press('ArrowLeft');
+      assert.deepEqual(await values(),['0','80']);assert.equal(await kept(),'0 8 10 10');await png(p,'volumes');
+      await p.keyboard.press('ArrowDown');await p.keyboard.press('ArrowDown');await p.keyboard.press('Enter');assert.equal(await is(p),'play');
+      const at=await visit(c,file('meadow').at);await at.keyboard.press('Enter');await until(at,'play');await wait(300);await at.keyboard.press('Escape');await until(at,'paused');
+      assert.deepEqual(await at.$$eval('#mix output',list=>list.map(o=>o.textContent)),['0','80']);
+      await at.locator('#mix input').first().fill('5');assert.equal(await at.evaluate(()=>localStorage.getItem('parallax.play.volumes')),'5 8 10 10');await c.close();
+    },
+
     async files(){
       const c=await context(DESK),p=await visit(c,file('meadow').at);
       const got=await p.evaluate(async()=>{
@@ -911,12 +928,12 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
         const row=(id,kind,seconds,data,more={})=>({id,kind,seconds,data,uri:'f'+id,...more}),flat=(v,s,rate=24000)=>wav(rate,1,s,()=>v);
         const none=m=>m.screen(1,false,0),out={};
         out.place=(await render(2,[row(1,'effect',1,flat(.8,1),{volume:50}),row(2,'effect',1,wav(44100,2,1,(t,k)=>k?-.4:.8))],
-          [[0,none],[.1,(m,t)=>{m.play(1,{pan:.5,near:.25},t);}],[1.2,(m,t)=>{m.play(2,{pan:-.25,near:1},t);}]])).at(.05,.15,1.05,1.15,1.5);
+          [[0,none],[.1,(m,t)=>{m.play(1,{pan:.5,metres:22},t);}],[1.2,(m,t)=>{m.play(2,{pan:-.25},t);}]])).at(.05,.15,1.05,1.15,1.5);
         // A file that rises from 0 to 1 tells where it is.
         out.held=(await render(4,[row(1,'effect',2,wav(24000,1,2,t=>t/2)),row(2,'effect',.5,flat(.5,.5))],
-          [[0,none],[0,(m,t)=>{m.play(1,{pan:0,near:1},t);}],[.5,(m,t)=>m.screen(.32,true,t)],[1.5,(m,t)=>m.screen(1,false,t)]])).at(.45,.6,1.4,2,2.9,3.2).map(v=>v[0]);
+          [[0,none],[0,(m,t)=>{m.play(1,{},t);}],[.5,(m,t)=>m.screen(.32,true,t)],[1.5,(m,t)=>m.screen(1,false,t)]])).at(.45,.6,1.4,2,2.9,3.2).map(v=>v[0]);
         out.loop=(await render(3,[row(1,'effect',.5,wav(24000,1,.5,t=>.2+t))],
-          [[0,none],...Array.from({length:120},(_,i)=>[i/60,(m,t)=>m.repeat([0,1,1],()=>({pan:0,near:i<60?1:.25}),t)]),[2,(m,t)=>m.repeat([0,0,0],null,t)]])).at(.25,.75,.99,1.25,1.75,2.1).map(v=>v[0]);
+          [[0,none],...Array.from({length:120},(_,i)=>[i/60,(m,t)=>m.repeat([0,1,1],()=>({pan:0,metres:i<60?0:22,dull:0}),t)]),[2,(m,t)=>m.repeat([0,0,0],null,t)]])).at(.25,.75,.99,1.25,1.75,2.1).map(v=>v[0]);
         // The same loop, looked at where its end meets its start: a steady tone stays steady.
         const seam=await render(3,[row(1,'effect',.5,wav(44100,1,.5,t=>.8*Math.sin(2*Math.PI*440*t)))],[[0,none],[0,(m,t)=>m.repeat([0,1,0],null,t)],[.1,(m,t)=>m.repeat([0,1,0],null,t)]]);
         let first=seam.l.findIndex(v=>v!==0),wrong=0;
@@ -924,6 +941,13 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
         out.seam=+(20*Math.log10(Math.max(wrong,1e-9))).toFixed(1);
         out.music=(await render(9,[row(1,'music',2,flat(.4,2)),row(2,'music',2,flat(.8,2))],
           [[0,none],[0,m=>m.music(1,null)],[3,m=>m.music(2,null)],[6,m=>m.screen(.32,true,m.context.currentTime)]])).at(2,3.767,5,8).map(v=>v[0]);
+        // A wall takes 8 dB of a low tone and nearly all of a high one.
+        out.wall=[];
+        for(const hz of [200,6000]){
+          const got=await render(1.2,[row(1,'effect',1,wav(48000,1,1,t=>.5*Math.sin(2*Math.PI*hz*t)))],[[0,none],[0,(m,t)=>m.play(1,{metres:0,dull:0,at:[0,0,0]},t)],[.4,(m,t)=>m.follow(()=>({pan:0,metres:0,dull:1}),t)]]);
+          const level=t=>Math.sqrt(got.l.slice(t*RATE,(t+.1)*RATE).reduce((s,v)=>s+v*v,0));
+          out.wall.push(+(level(.85)/level(.2)).toFixed(4));
+        }
         const tune={key:'tune',open:to=>{const s=to.context.createConstantSource();s.offset.value=.5;s.connect(to);return {begin:t=>s.start(t),pump(){},end(){s.stop();}};}};
         out.voice=(await render(6,[row(1,'voice',2,flat(0,2)),row(2,'effect',1,flat(.4,1))],
           [[0,none],[0,m=>m.music(0,tune)],...Array.from({length:300},(_,i)=>[i/60,(m,t)=>{if(i===120)m.play(1,{},t);m.repeat([0,2,0],null,t);}])])).at(1.9,2.15,2.9,4.4,4.95).map(v=>v[0]);
@@ -937,17 +961,29 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
           const worst=[got.l,got.r].map((d,k)=>{const w=want.getChannelData(k);let m=0;for(let i=2.5*RATE;i<d.length;i++)m=Math.max(m,Math.abs(d[i]/.35-w[i-from]));return +(20*Math.log10(Math.max(m,1e-9))).toFixed(1);});
           out.long[rate+' Hz, '+channels]=worst;
         }
+        // Eight loud tones at once, from a page that was opened as a file.
+        {
+          const {limiter}=await import('px/play/limit.js'),c=new OfflineAudioContext(2,RATE*2,RATE),all=limiter(c,c.destination);
+          out.worklet=!!await all.ready;
+          for(let i=0;i<8;i++){const o=c.createOscillator(),g=c.createGain();o.frequency.value=220*(i+1);g.gain.value=.4;o.connect(g).connect(all);o.start(.5);o.stop(1);}
+          const quiet=c.createConstantSource();quiet.offset.value=.25;quiet.connect(all);quiet.start();
+          const d=(await c.startRendering()).getChannelData(0);
+          out.limit=[d.reduce((m,v)=>Math.max(m,Math.abs(v)),0),d[RATE/4],d[RATE*2-9]];
+        }
         return out;
       });
       fs.writeFileSync(path.join(out,'files.json'),JSON.stringify(got,null,1));
+      assert.ok(got.worklet,'the limiter found no worklet');
+      assert.ok(got.limit[0]>.9&&got.limit[0]<=.9501&&got.limit[1]===.25&&Math.abs(got.limit[2]-.25)<.001,'the limiter: '+got.limit);
       const close=(a,b,what)=>a.flat().forEach((v,i)=>assert.ok(Math.abs(v-b.flat()[i])<.002,what+': '+JSON.stringify(a)+' and not '+JSON.stringify(b)));
       const k=.35;
       close(got.place,[[0,0],[.8*.125*.5*k,.8*.125*1.5*k],[.8*.125*.5*k,.8*.125*1.5*k],[0,0],[.8*1.25*k,-.4*.75*k]],'place and volume');
+      assert.ok(got.wall[0]>.33&&got.wall[0]<.45&&got.wall[1]<.02,'behind a wall: '+got.wall);
       close(got.held,[.225*k,0,0,.505*k,.955*k,0],'held where it was');
       // It starts one frame late, since its file is read then.
       const v=.45-896/48000;close(got.loop,[v*k,v*k,(v+.24)*k,v*k*.25,v*k*.25,0],'a loop goes round and moves');
       assert.ok(got.seam<-70,'the seam of a loop: '+got.seam+' dB');
-      close(got.music,[.4*k,.6*k,.8*k,.8*.32*k],'music crosses over');
+      close(got.music,[.4*k,.9*k,.8*k,.8*.32*k],'music crosses over');
       // The way back begins when the page hears that the voice is over.
       const all=.5+.4*k,[back]=got.voice.splice(3,1);
       close(got.voice,[all,.675*all,.35*all,all],'music and loops under a voice');assert.ok(back>.6*all&&back<.69*all,'the way back: '+back/all);

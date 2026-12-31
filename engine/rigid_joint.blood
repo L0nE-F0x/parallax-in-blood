@@ -1,0 +1,177 @@
+namespace engine
+
+// Hinges, pins, ropes and springs between loose bodies. What can give way, a
+// rope, a spring, a motor and a stop, is solved here, row by row beside the
+// contacts of rigid.blood. What never does is in rigid_direct.blood.
+
+/// Angle in radians of the point (x, y), exact to 1e-6 without a library
+/// that could differ between hosts.
+priv fn plain_angle(x:f64,y:f64) -> f64 {
+    if x==0.0 && y==0.0 { return 0.0 }
+    let steep=y.abs()>x.abs()
+    let t=if steep { x.abs()/y.abs() } else { y.abs()/x.abs() }
+    // Half the angle first, which keeps the series short.
+    let k=t/(1.0+(1.0+t*t).sqrt())
+    let q=k*k
+    let a=2.0*k*(1.0-q*(0.3333333333333333-q*(0.2-q*(0.14285714285714285-q*(0.1111111111111111-q*(0.09090909090909091-q*0.07692307692307693))))))
+    if steep { a=1.5707963267948966-a }
+    if x<0.0 { a=3.141592653589793-a }
+    if y<0.0 { -a } else { a }
+}
+
+priv fn turned3(q:[f64;4],v:[f64;3]) -> [f64;3] {
+    let u=[q[0],q[1],q[2]]
+    let t=scale3(bx(u,v),2.0)
+    plus3(plus3(v,t,q[3]),bx(u,t),1.0)
+}
+
+/// How far a joint has turned: a as seen from b, in radians.
+pub fn joint_angle(a:BoxBody,b:BoxBody,j:RigidJoint) -> f64 {
+    let axis=turned3(b.rotation,j.axis_b)
+    let from=turned3(b.rotation,j.side_b)
+    let to=turned3(a.rotation,j.side)
+    plain_angle(bd(from,to),bd(axis,bx(from,to)))
+}
+
+/// Both ends of a joint in the world.
+pub fn joint_ends(a:BoxBody,b:BoxBody,j:RigidJoint) -> ([f64;3],[f64;3]) {
+    (plus3(a.center,turned3(a.rotation,j.at),1.0),plus3(b.center,turned3(b.rotation,j.to),1.0))
+}
+
+// Frames of the tick have the inertia, which hardly turns in a tick. Arms and
+// axes are taken anew, because a joint shows every millimetre.
+priv struct JointNow {
+    ma:f64
+    mb:f64
+    r:[f64;3]
+    s:[f64;3]
+    apart:[f64;3]
+}
+
+priv fn joint_now(boxes:[BoxBody],frames:Vec<BodyFrame>,j:RigidJoint) -> JointNow {
+    let (a,b)=(boxes[j.a],boxes[j.b])
+    let r=turned3(a.rotation,j.at)
+    let s=turned3(b.rotation,j.to)
+    JointNow { ma:frames[j.a].inv_mass,mb:frames[j.b].inv_mass,r,s,apart:sub3(plus3(b.center,s,1.0),plus3(a.center,r,1.0)) }
+}
+
+/// Give a the impulse and b its opposite.
+priv fn joint_push(mut boxes:[BoxBody],frames:Vec<BodyFrame>,j:RigidJoint,now:JointNow,p:[f64;3]) {
+    if now.ma>0.0 {
+        boxes[j.a].velocity=plus3(boxes[j.a].velocity,p,now.ma)
+        boxes[j.a].spin=plus3(boxes[j.a].spin,angular_delta(frames[j.a],bx(now.r,p)),1.0)
+    }
+    if now.mb>0.0 {
+        boxes[j.b].velocity=plus3(boxes[j.b].velocity,p,-now.mb)
+        boxes[j.b].spin=plus3(boxes[j.b].spin,angular_delta(frames[j.b],bx(now.s,p)),-1.0)
+    }
+}
+
+priv fn joint_twist(mut boxes:[BoxBody],frames:Vec<BodyFrame>,j:RigidJoint,p:[f64;3]) {
+    if frames[j.a].inv_mass>0.0 { boxes[j.a].spin=plus3(boxes[j.a].spin,angular_delta(frames[j.a],p),1.0) }
+    if frames[j.b].inv_mass>0.0 { boxes[j.b].spin=plus3(boxes[j.b].spin,angular_delta(frames[j.b],p),-1.0) }
+}
+
+/// Two directions across an axis, the same for the same axis.
+priv fn across(axis:[f64;3]) -> ([f64;3],[f64;3]) {
+    let edge=if axis[0].abs()<0.7 { [1.0f64,0.0,0.0] } else { [0.0f64,1.0,0.0] }
+    let t=bx(axis,edge)
+    let u=scale3(t,1.0/bd(t,t).sqrt())
+    (u,bx(axis,u))
+}
+
+priv fn line_of(apart:[f64;3],mut long:f64) -> [f64;3] {
+    long=bd(apart,apart).sqrt()
+    if long>1e-9 { scale3(apart,1.0/long) } else { [0.0,-1.0,0.0] }
+}
+
+/// The impulses of the last step once more, for what they still hold.
+priv fn joint_begin(mut boxes:[BoxBody],frames:Vec<BodyFrame>,mut j:RigidJoint) {
+    let now=joint_now(boxes,frames,j)
+    if j.kind==JOINT_ROPE || j.kind==JOINT_SPRING {
+        let long=0.0f64
+        let line=line_of(now.apart,mut long)
+        joint_push(mut boxes,frames,j,now,scale3(line,j.push[0]))
+        return
+    }
+    joint_push(mut boxes,frames,j,now,[j.push[0],j.push[1],j.push[2]])
+    if j.kind!=JOINT_HINGE { return }
+    let axis=turned3(boxes[j.b].rotation,j.axis_b)
+    let (u,v)=across(axis)
+    joint_twist(mut boxes,frames,j,plus3(plus3(scale3(u,j.push[3]),v,j.push[4]),axis,j.push[5]+j.push[6]))
+}
+
+priv fn joint_solve(mut boxes:[BoxBody],frames:Vec<BodyFrame>,mut j:RigidJoint,mend:bool) {
+    let h=RIGID_H
+    let (fa,fb)=(frames[j.a],frames[j.b])
+    if fa.inv_mass==0.0 && fb.inv_mass==0.0 { return }
+    if j.kind==JOINT_HINGE { hinge_drive(mut boxes,frames,mut j,mend) }
+    if j.kind==JOINT_HINGE || j.kind==JOINT_PIN { return }
+    let now=joint_now(boxes,frames,j)
+    let speed=relative_speed(boxes[j.a],boxes[j.b],now.r,now.s)
+    let long=0.0f64
+    let line=line_of(now.apart,mut long)
+    let row=body_row(fa,fb,now.r,now.s,line)
+    let old=j.push[0]
+    if j.kind==JOINT_ROPE {
+        // Slack may run out within the step, and no sooner.
+        let slack=j.length-long
+        // One that gives way takes itself back in a quarter of a second, as far as its strength goes.
+        let target=if slack>0.0 { slack/h } else if mend { std.num.max(slack*0.2/h,-3.0) } else if j.strong>0.0 { std.num.max(slack*4.0,-3.0) } else { 0.0 }
+        j.push[0]=std.num.max(0.0,old+(bd(line,speed)-target)*row.mass)
+        if j.strong>0.0 { j.push[0]=std.num.min(j.push[0],j.strong*h) }
+    } else {
+        // A spring as an implicit row, which stays calm however stiff it is.
+        let soft=1.0/(h*(j.damp+h*j.stiff))
+        let bias=(long-j.length)*h*j.stiff*soft
+        j.push[0]=old+(bd(line,speed)+bias-soft*old)/(1.0/row.mass+soft)
+    }
+    joint_push(mut boxes,frames,j,now,scale3(line,j.push[0]-old))
+}
+
+priv fn joint_long(boxes:[BoxBody],j:RigidJoint) -> f64 {
+    let (p,o)=joint_ends(boxes[j.a],boxes[j.b],j)
+    let d=sub3(o,p)
+    bd(d,d).sqrt()
+}
+
+/// What a joint had to hold in this tick, from the sum of its pushes. A jerk
+/// on something rigid lasts an instant and is as strong as one likes. So a rope
+/// pulls no harder than it can and gives way meanwhile. It tears when it still
+/// gets longer past a twentieth and 2 cm. The rest goes by the mean of the tick.
+priv fn joint_load(boxes:[BoxBody],mut j:RigidJoint,sum:[f64;3],was:f64) {
+    j.load=bd(sum,sum).sqrt()/(RIGID_H*RIGID_STEPS.to_f64())
+    if j.strong<=0.0 { return }
+    if j.kind!=JOINT_ROPE { j.torn=j.load>j.strong; return }
+    let now=joint_long(boxes,j)
+    j.torn=now>was && now>j.length*1.05+0.02
+}
+
+/// The motor and the stops. The rest of a hinge is in rigid_direct.blood.
+priv fn hinge_drive(mut boxes:[BoxBody],frames:Vec<BodyFrame>,mut j:RigidJoint,mend:bool) {
+    let h=RIGID_H
+    let (fa,fb)=(frames[j.a],frames[j.b])
+    let axis=turned3(boxes[j.b].rotation,j.axis_b)
+    let inverse=bd(axis,angular_delta(fa,axis))+bd(axis,angular_delta(fb,axis))
+    if inverse<1e-30 { return }
+    if j.force>0.0 {
+        let spin=bd(axis,sub3(boxes[j.a].spin,boxes[j.b].spin))
+        let old=j.push[5]
+        j.push[5]=std.num.clamp(old+(j.turn-spin)/inverse,-j.force*h,j.force*h)
+        joint_twist(mut boxes,frames,j,scale3(axis,j.push[5]-old))
+    }
+    if !j.limited { return }
+    // One slot for both stops, since only one can be reached at a time.
+    let angle=joint_angle(boxes[j.a],boxes[j.b],j)
+    let spin=bd(axis,sub3(boxes[j.a].spin,boxes[j.b].spin))
+    let old=j.push[6]
+    let (under,over)=(angle-j.low,j.high-angle)
+    if under<over {
+        let target=if under>0.0 { -under/h } else if mend { std.num.min(-under*0.2/h,4.0) } else { 0.0 }
+        j.push[6]=std.num.max(0.0,old+(target-spin)/inverse)
+    } else {
+        let target=if over>0.0 { over/h } else if mend { std.num.max(over*0.2/h,-4.0) } else { 0.0 }
+        j.push[6]=std.num.min(0.0,old+(target-spin)/inverse)
+    }
+    joint_twist(mut boxes,frames,j,scale3(axis,j.push[6]-old))
+}

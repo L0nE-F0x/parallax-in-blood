@@ -1,0 +1,364 @@
+namespace parallax
+
+// Changes of the large world on their way into its files, and what other
+// programs do to the same files in the meantime. See studio_far.blood.
+
+priv fn metres(cm:i32) -> str {
+    let n=cm.abs()
+    let part=n%100
+    "${if cm<0 { "-" } else { "" }}${n/100}.${part/10}${part%10}"
+}
+
+priv fn degrees(tenths:i32) -> str { "${if tenths<0 { "-" } else { "" }}${tenths.abs()/10}.${tenths.abs()%10}" }
+
+/// What project_patch has to do to get from one list to the other, and which
+/// IDs its new things have here.
+priv fn far_operations(from:Vec<FarEdit>,to:Vec<FarEdit>,mut made:Vec<i32>) -> str {
+    let out:Vec<str> = []
+    let adds:Vec<FarEdit> = []
+    let all=to.clone()
+    // What the wish no longer mentions goes back to how it was.
+    for e in from { if far_at(to,e.id) is .None { let back=e; back.now=e.was; all.push(back) } }
+    for e in all {
+        let old=if far_at(from,e.id) is .Some(i) { from[i].now } else { e.was }
+        let t=e.now
+        if t==old || (t.gone && old.gone) { continue }
+        if t.gone { out.push("{\"op\":\"remove\",\"id\":${e.id}}"); continue }
+        if old.gone { adds.push(e); continue }
+        let text="{\"op\":\"edit\",\"id\":${e.id}"
+        if t.x!=old.x { text.push(",\"x\":${metres(t.x)}") }
+        if t.z!=old.z { text.push(",\"z\":${metres(t.z)}") }
+        if t.y!=old.y { text.push(",\"y\":${metres(t.y)}") }
+        if t.height!=old.height { text.push(",\"height\":${metres(t.height)}") }
+        if t.yaw!=old.yaw { text.push(",\"yaw\":${degrees(t.yaw)}") }
+        text.push("}")
+        out.push(move text)
+    }
+    // Their new IDs go up in this order, as they do in a square.
+    adds.sort_by_key { e => e.id }
+    for e in adds {
+        let t=e.now
+        made.push(e.id)
+        out.push("{\"op\":\"add\",\"like\":${if e.like>0 { e.like } else { e.id }},\"x\":${metres(t.x)},\"z\":${metres(t.z)},\"y\":${metres(t.y)},\"height\":${metres(t.height)},\"yaw\":${degrees(t.yaw)},\"pitch\":${degrees(t.pitch)},\"roll\":${degrees(t.roll)},\"slot\":${t.slot},\"solid\":${play.has(t.flags,1)},\"shadow\":${!play.has(t.flags,2)},\"hidden\":${play.has(t.flags,4)}}")
+    }
+    let text="["
+    for i in 0u64..out.len() { if i>0 { text.push(",") }; text.push(out[i]) }
+    text.push("]")
+    text
+}
+
+/// The real ID of a new thing. Both sides go up.
+priv fn far_named(names:Vec<(i32,i32)>,id:i32) -> i32 {
+    let (low,past)=(0u64,names.len())
+    while low<past {
+        let mid=(low+past)/2
+        if names[mid].0==id { return names[mid].1 }
+        if names[mid].0<id { low=mid+1 } else { past=mid }
+    }
+    id
+}
+
+// After saving: the new things have their real IDs, and every step of undo
+// says for all of them where it wants them, since the file is another one now.
+priv fn far_settle(mut list:Vec<FarEdit>,saved:Vec<FarEdit>,names:Vec<(i32,i32)>) {
+    if !names.is_empty() {
+        for i in 0u64..list.len() { list[i].id=far_named(names,list[i].id); list[i].like=far_named(names,list[i].like) }
+        far_order(mut list)
+    }
+    let fresh:Vec<FarEdit> = []
+    for e in saved { if far_at(list,e.id) is .None { let same=e; same.now=e.was; fresh.push(same) } }
+    for e in fresh { list.push(e) }
+    far_order(mut list)
+}
+
+priv struct FarSaved {
+    names:Vec<(i32,i32)> = []   // the real ID of each new thing
+    before:str = ""             // the hash of the index that it changed
+    lost:u64 = 0                // edits of things that another program had removed
+}
+
+/// Save what is changed in the large world. Without a lock, the tool takes it.
+/// A reason when it was refused, and then nothing is changed.
+priv fn far_save(mut p:Project,mut j:Journey,mut done:FarSaved) -> str needs { Desktop } {
+    let made:Vec<i32> = []
+    let wish=far_operations(p.saved.far,j.editor.far,mut made)
+    if wish=="[]" { return "" }
+    let answer=Vec.filled(262144,0u8)
+    let n=Desktop.world_edit(p.root,p.scene,wish,mut answer.view_of_mut())
+    if n<=0 { return "Saving the large world needs Python 3." }
+    let odd="The answer of tools/studio_world.py cannot be read."
+    let doc=std.json.Value.parse(std.text.from_utf8(answer.slice(0,n.to_u64())) ?? return odd) ?? return odd
+    if !json_true(doc,"ok") { return level_word(doc,"reason") }
+    let added=doc.get_view("added") ?? return odd
+    if added.len()!=made.len() { return odd }
+    let names:Vec<(i32,i32)> = []
+    for i in 0u64..made.len() {
+        let id=(added.at_view(i) ?? return odd).as_i64() ?? return odd
+        names.push((made[i],id.to_i32()))
+    }
+    done.before=level_word(doc,"before")
+    j.editor.far_pick=far_named(names,j.editor.far_pick)
+    for i in 0u64..j.editor.far_more.len() { j.editor.far_more[i]=far_named(names,j.editor.far_more[i]) }
+    if doc.get_view("missing") is .Some(gone) {
+        for i in 0u64..gone.len() {
+            let id=(gone.at_view(i) ?? break).as_i64() ?? break
+            if far_at(j.editor.far,id.to_i32()) is .Some(k) { j.editor.far[k].now.gone=true; done.lost+=1 }
+        }
+    }
+    let saved=j.editor.far.clone()
+    far_settle(mut saved,[],names)
+    far_settle(mut j.editor.far,saved,names)
+    for i in 0u64..j.editor.undo.len() { far_settle(mut j.editor.undo[i].far,saved,names) }
+    for i in 0u64..j.editor.redo.len() { far_settle(mut j.editor.redo[i].far,saved,names) }
+    p.saved.far=j.editor.far.clone()
+    done.names=move names
+    j.editor.far_open=0
+    j.editor.revision+=1
+    ""
+}
+
+/// Take over the index that far_save has just written. What is on screen is
+/// what the file says now, so nothing is loaded again. False: open it anew.
+priv fn far_renew(mut s:Surround,root:str,done:FarSaved) -> bool needs { std.sys.Fs } {
+    // Another program was faster. Its changes are only in the files.
+    if s.hosts.is_empty() || done.lost>0 || done.before!=std.enc.hex_32(s.hash) { return false }
+    let w=match world_index(root,s.folder) { .Ok(index) => index, .Err(_) => return false }
+    let old=s.hosts[0].world
+    if w[0].regions!=old.regions || w[0].slots!=old.slots || w[0].land!=old.land || w[0].actors!=old.actors || w[0].meadows!=old.meadows { return false }
+    for n in 0u64..w[0].regions.to_u64() {
+        let (a,b)=(w[0].rows[n],old.rows[n])
+        if a.rx!=b.rx || a.rz!=b.rz || a.acting!=b.acting { return false }
+        let at:Option<u64> = for i in 0u64..s.hosts[0].kept.len() { if s.hosts[0].kept[i].row==n { break .Some(i) } } else { .None }
+        if at is .None { if a.hash!=b.hash { return false } }
+        else if a.count!=b.count { return false }
+    }
+    for i in 0u64..s.hosts[0].kept.len() {
+        let n=s.hosts[0].kept[i].row
+        s.hosts[0].kept[i].place=w[0].rows[n]
+        if !s.hosts[0].kept[i].here { continue }
+        let first=(s.hosts[0].stream.cell[n]-1).to_u64()*regions.CELL_ITEMS
+        for k in first..first+w[0].rows[n].count.to_u64() {
+            s.hosts[0].items[k].id=far_named(done.names,s.hosts[0].items[k].id)
+        }
+        s.hosts[0].kept[i].items=s.hosts[0].items.view_of()[first..first+w[0].rows[n].count.to_u64()].to_vec()
+    }
+    s.hash=w[0].hash
+    s.hosts[0].world=w.pop() ?? return false
+    s.far_turn+=1
+    true
+}
+
+/// Scene first, then the large world. What to say about it.
+priv fn far_save_all(mut p:Project,mut j:Journey,mut s:Surround) -> str needs { Desktop,std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    // Another program may have a newer scene. That is no reason to refuse
+    // the plants when the scene has no change of its own.
+    let both=scene_dirty(p,j)
+    if both {
+        let lock=Desktop.project_lock(p.root)
+        if lock<0 { return "Project busy or unavailable. Try Save again." }
+        let ok=studio_save(mut p,j)
+        Desktop.project_unlock(lock)
+        if !ok { return short_text("Save refused. ${p.problem}") }
+    }
+    let done=FarSaved {}
+    let why=far_save(mut p,mut j,mut done)
+    if !why.is_empty() { return short_text("${if both { "The scene is saved. The" } else { "The" }} large world is not saved. $why") }
+    let _=far_renew(mut s,p.root,done)
+    if done.lost>0 { return "Saved. ${far_things(done.lost)} you had changed had already been removed by another program." }
+    if both { "Saved scene and large world" } else { "Saved large world" }
+}
+
+priv fn far_things(n:u64) -> str { if n==1 { "1 thing" } else { "$n things" } }
+
+/// Can the game run over what is not saved? A reason when it cannot.
+priv fn far_playable(p:Project,j:Journey,hosts:Vec<RegionHost>) -> str {
+    if hosts.is_empty() || !far_dirty(p,j) { return "" }
+    for e in j.editor.far {
+        if e.now==e.was { continue }
+        for t in [e.was,e.now] {
+            if t.gone { continue }
+            let n=far_home(hosts[0].world,t)
+            if play.has(t.flags,regions.ACTS.to_i32()) || n<0 || hosts[0].stream.state[n.to_u64()]!=regions.LIVE {
+                return "Save first. {save} writes your changes in the large world."
+            }
+        }
+    }
+    ""
+}
+
+// ---- Another program changes the same world --------------------------------
+
+/// Which loaded squares have been compared with the changes of Studio.
+priv struct FarWatch {
+    hash:[u8;32] = [0u8;32]
+    checked:Vec<bool> = []
+    known:Vec<FarEdit> = []     // each thing that any list speaks about; `was` is how the file had it
+}
+
+priv fn far_field(mine:i32,old:i32,file:i32) -> i32 { if mine==old { file } else { mine } }
+
+/// The file says something else about this thing than before. What nobody
+/// changed in Studio follows the file, field by field.
+priv fn far_merged(mine:FarThing,old:FarThing,file:FarThing) -> FarThing {
+    if mine==old { return file }
+    if mine.gone || file.gone { return FarThing {} }
+    if old.gone { return mine }
+    FarThing { x:far_field(mine.x,old.x,file.x),y:far_field(mine.y,old.y,file.y),z:far_field(mine.z,old.z,file.z),
+               height:far_field(mine.height,old.height,file.height),yaw:far_field(mine.yaw,old.yaw,file.yaw),
+               pitch:file.pitch,roll:file.roll,slot:file.slot,flags:file.flags,template:file.template,gone:false }
+}
+
+priv fn far_follow(mut list:Vec<FarEdit>,id:i32,old:FarThing,file:FarThing) {
+    let i=far_at(list,id) ?? return
+    list[i].now=far_merged(list[i].now,old,file)
+    list[i].was=file
+}
+
+priv fn far_known(p:Project,j:Journey) -> Vec<FarEdit> {
+    let all:Vec<FarEdit> = []
+    // How the file has it: what was saved last, else how the first change found it.
+    for e in p.saved.far { if e.id<FAR_NEW { let k=e; k.was=e.now; all.push(k) } }
+    for e in j.editor.far { if e.id<FAR_NEW && far_at(p.saved.far,e.id) is .None { all.push(e) } }
+    far_order(mut all)
+    let steps:Vec<FarEdit> = []
+    for s in j.editor.undo { for e in s.far { if e.id<FAR_NEW && far_at(all,e.id) is .None { steps.push(e) } } }
+    for s in j.editor.redo { for e in s.far { if e.id<FAR_NEW && far_at(all,e.id) is .None { steps.push(e) } } }
+    far_order(mut steps)
+    let last= -1i32
+    for e in steps { if e.id!=last { all.push(e); last=e.id } }
+    far_order(mut all)
+    all
+}
+
+/// Compare the squares that have come in with what Studio knows, and take over
+/// what others did. Edits stay, also in every step of undo. How many edits
+/// lost the thing that they were about.
+priv fn far_watch(mut w:FarWatch,mut p:Project,mut j:Journey,s:Surround) -> u64 {
+    if s.hosts.is_empty() { w.checked=[]; return 0 }
+    let h=s.hosts[0]
+    let rows=h.world.regions.to_u64()
+    if w.hash!=s.hash || w.checked.len()!=rows { w.hash=s.hash; w.checked=Vec.filled(rows,false); w.known=[] }
+    let new:Vec<u64> = []
+    for row in 0u64..rows {
+        let live=h.stream.state[row]==regions.LIVE
+        if live && !w.checked[row] { new.push(row) }
+        w.checked[row]=live
+    }
+    if new.is_empty() { return 0 }
+    w.known=far_known(p,j)
+    if w.known.is_empty() { return 0 }
+    let lost=0u64
+    let changed=false
+    for row in new {
+        let kept:Option<u64> = for i in 0u64..h.kept.len() { if h.kept[i].row==row && h.kept[i].here { break .Some(i) } } else { .None }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        let items=if kept is .Some(i) { h.kept[i].items.clone() }
+                  else { h.items.view_of()[first..first+h.world.rows[row].count.to_u64()].to_vec() }
+        for q in items {
+            let i=far_at(w.known,q.id) ?? continue
+            let file=far_thing(h,row,q)
+            let old=w.known[i].was
+            if file==old { continue }
+            far_adopt(mut p,mut j,q.id,old,file)
+            w.known[i].was=file
+            changed=true
+        }
+        for i in 0u64..w.known.len() {
+            let e=w.known[i]
+            if e.was.gone || far_home(h.world,e.was)!=row.to_i32() || far_seek(items,0,items.len(),e.id) is .Some { continue }
+            // Not here any more. It may have moved to another square.
+            if far_elsewhere(h,e.id,row) { continue }
+            let mine=if far_at(j.editor.far,e.id) is .Some(k) { j.editor.far[k].now } else { e.was }
+            if mine!=e.was && !mine.gone { lost+=1 }
+            far_adopt(mut p,mut j,e.id,e.was,FarThing {})
+            w.known[i].was=FarThing {}
+            changed=true
+        }
+    }
+    if changed { j.editor.revision+=1 }
+    lost
+}
+
+priv fn far_adopt(mut p:Project,mut j:Journey,id:i32,old:FarThing,file:FarThing) {
+    far_follow(mut p.saved.far,id,old,file)
+    far_follow(mut j.editor.far,id,old,file)
+    for i in 0u64..j.editor.undo.len() { far_follow(mut j.editor.undo[i].far,id,old,file) }
+    for i in 0u64..j.editor.redo.len() { far_follow(mut j.editor.redo[i].far,id,old,file) }
+}
+
+/// Does the file of another loaded square have it?
+priv fn far_elsewhere(h:RegionHost,id:i32,but:u64) -> bool {
+    for row in 0u64..h.world.regions.to_u64() {
+        if row==but || h.stream.state[row]!=regions.LIVE { continue }
+        let kept:Option<u64> = for i in 0u64..h.kept.len() { if h.kept[i].row==row && h.kept[i].here { break .Some(i) } } else { .None }
+        if kept is .Some(i) { if far_seek(h.kept[i].items,0,h.kept[i].items.len(),id) is .Some { return true }; continue }
+        let first=(h.stream.cell[row]-1).to_u64()*regions.CELL_ITEMS
+        if far_seek(h.items,first,h.world.rows[row].count.to_u64(),id) is .Some { return true }
+    }
+    false
+}
+
+// ---- The recovery draft ----------------------------------------------------
+
+priv const FAR_DRAFT:str = "PARALLAX LARGE WORLD 1\n"
+
+priv fn far_numbers(t:FarThing) -> [i32;11] { [t.x,t.y,t.z,t.height,t.yaw,t.pitch,t.roll,t.slot,t.flags,t.template,if t.gone { 1 } else { 0 }] }
+
+/// What is not saved, for the end of the draft: a line for each thing with
+/// its ID, whose name it has, how the file has it and how it should be.
+priv fn far_draft(p:Project,j:Journey) -> str {
+    let list:Vec<FarEdit> = []
+    for e in j.editor.far {
+        let was=if far_at(p.saved.far,e.id) is .Some(i) { p.saved.far[i].now } else { e.was }
+        if was==e.now || (was.gone && e.now.gone) { continue }
+        list.push(FarEdit { id:e.id,like:e.like,was,now:e.now })
+    }
+    for e in p.saved.far { if far_at(j.editor.far,e.id) is .None && e.now!=e.was { list.push(FarEdit { id:e.id,like:e.like,was:e.now,now:e.was }) } }
+    far_order(mut list)
+    far_lines(list)
+}
+
+priv fn far_lines(list:Vec<FarEdit>) -> str {
+    if list.is_empty() { return "" }
+    let out=FAR_DRAFT.clone()
+    for e in list {
+        out.push("${e.id} ${e.like}")
+        for t in [e.was,e.now] { for v in far_numbers(t) { out.push(" $v") } }
+        out.push("\n")
+    }
+    out
+}
+
+/// The scene of a draft and its changes of the large world. Nothing when they
+/// are damaged.
+priv fn far_drafted(text:str,slots:i32) -> Option<(str,Vec<FarEdit>)> {
+    let at=text.find("\n$FAR_DRAFT") ?? return .Some((text.clone(),[]))
+    let list:Vec<FarEdit> = []
+    let rest=text[at+1+FAR_DRAFT.len()..text.len()].clone()
+    for line in rest.split("\n") {
+        if line.is_empty() { continue }
+        let v:Vec<i32> = []
+        for word in line.split(" ") { v.push(std.num.parse_i32(word) ?? return .None) }
+        if v.len()!=24 || v[0]<=0 || v[1]<0 || list.len()>=FAR_MOST*2 { return .None }
+        let e=FarEdit { id:v[0],like:v[1],was:far_read(v,2,slots) ?? return .None,now:far_read(v,13,slots) ?? return .None }
+        if !list.is_empty() && list[list.len()-1].id>=e.id { return .None }
+        list.push(e)
+    }
+    .Some((text[0..at+1].clone(),move list))
+}
+
+priv fn far_read(v:Vec<i32>,i:u64,slots:i32) -> Option<FarThing> {
+    let t=FarThing { x:v[i],y:v[i+1],z:v[i+2],height:v[i+3],yaw:v[i+4],pitch:v[i+5],roll:v[i+6],slot:v[i+7],flags:v[i+8],template:v[i+9],gone:v[i+10]==1 }
+    let edge=regions.SIZE*regions.SPAN*50
+    if t.x.abs()>edge || t.z.abs()>edge || t.y.abs()>200000 || t.height<1 || t.height>20000 || t.yaw<0 || t.yaw>=3600 ||
+       t.pitch.abs()>1800 || t.roll.abs()>1800 || t.slot<0 || t.slot>=slots || t.flags<0 || t.flags>65535 { return .None }
+    .Some(t)
+}
+
+/// Bring back what the draft had. It joins the step of undo that is there.
+priv fn far_regain(mut j:Journey,list:Vec<FarEdit>) {
+    if list.is_empty() { return }
+    far_write(mut j.editor.far,list)
+    j.editor.far_next=std.num.max(j.editor.far_next,std.num.max(FAR_NEW,list[list.len()-1].id+1))
+    j.editor.revision+=1
+}

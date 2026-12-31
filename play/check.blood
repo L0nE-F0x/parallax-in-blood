@@ -4,32 +4,63 @@ namespace play
 // refuses it. `check` adds what surely cannot work in a runnable scene.
 // `warnings` has what looks wrong but may be meant, or depends on how the game
 // is played. Codes are stable. Messages tell an agent what to change.
-pub fn check(doc:Doc) -> Vec<Issue> {
+pub fn check(doc:Doc) -> Vec<Issue> { check_for(doc,false) }
+
+/// A project with its own tick may supply behavior missing from the scene.
+/// This only changes advice about runnable scenes. It never executes code.
+pub fn check_for(doc:Doc,own:bool) -> Vec<Issue> {
     let out=faults(doc)
     if !out.is_empty() { return out }
-    survey(doc).sure
+    survey_for(doc,own).sure
 }
 
 /// What check and check_placed are not sure about. Empty while there are faults.
-pub fn warnings(doc:Doc,extents:[i32]) -> Vec<Issue> {
+pub fn warnings(doc:Doc,extents:[i32]) -> Vec<Issue> { warnings_for(doc,extents,false) }
+
+pub fn warnings_for(doc:Doc,extents:[i32],own:bool) -> Vec<Issue> {
     if !faults(doc).is_empty() { return [] }
-    let out=survey(doc).doubts
+    let out=survey_for(doc,own).doubts
     for issue in survey_placed(doc,extents).doubts { out.push(issue.clone()) }
     out
 }
 
 priv struct Notes {
+    own:bool = false
     sure:Vec<Issue> = []
     doubts:Vec<Issue> = []
 }
 
+// Only claims that a hook can overturn. Empty objectives that automatically
+// finish a game, malformed settings and bad links keep their usual severity.
+priv fn in_code(code:str,id:i32) -> str {
+    match code {
+        "no_win" => "The scene has no win condition. Check that the game code calls w.win() on a reachable path."
+        "no_lose" => "The scene has no way to lose. Check the loss condition in game code, such as w.lose()."
+        "door_never_opens" => "Nothing in the scene opens door $id. Check for w.open($id,true) in game code."
+        "never_shown" => "$id starts inactive. Check that game code shows it with w.show($id,true)."
+        "no_door" => "$id has no linked door or scene rule. Check that game code reacts to it."
+        "no_attack" => "The player has no attack in the scene. Check how game code handles defeat, such as w.hurt()."
+        "cannot_move" => "The scene disables movement. Verify movement or another way to play in game code."
+        "too_high" => "$id is above the normal jump. Check how game code lets the player reach it."
+        _ => ""
+    }
+}
+
 priv fn note(mut n:Notes,sure:bool,code:str,id:i32,message:str) {
+    if n.own && sure {
+        let hint=in_code(code,id)
+        if !hint.is_empty() { report_at(mut n.doubts,code,id,hint,-1,true); return }
+    }
     if sure { report(mut n.sure,code,id,message) } else { report(mut n.doubts,code,id,message) }
 }
 
 priv fn report(mut out:Vec<Issue>,code:str,id:i32,message:str) {
+    report_at(mut out,code,id,message,-1,false)
+}
+
+priv fn report_at(mut out:Vec<Issue>,code:str,id:i32,message:str,rule:i32,verify_code:bool) {
     // One broken template can break a hundred links. Keep the list readable.
-    if out.len()<40 { out.push(Issue { code:code.clone(),id,message:message.clone() }) }
+    if out.len()<40 { out.push(Issue { code:code.clone(),id,message:message.clone(),rule,verify_code }) }
 }
 
 priv fn role_of(doc:Doc,id:i32) -> i32 {
@@ -75,6 +106,14 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
     }
     if !out.is_empty() { return out }
 
+    system_faults(doc,mut out)
+    if out.is_empty() { bed_faults(doc,mut out) }
+    if out.is_empty() { water_faults(doc,mut out) }
+    loose_faults(doc,mut out)
+    crowd_faults(doc,mut out)
+    routine_faults(doc,mut out)
+    if out.is_empty() { effect_faults(doc,mut out) }
+    if !out.is_empty() { return out }
     let players=0i32
     for c in doc.components {
         if c[1]==SHOT && !is_template(c) {
@@ -130,6 +169,7 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
             report(mut out,"no_template",hand,"The setting held names $hand, the model in the hand. Give that placement a component with the template flag, so it is not in the level as well. Role scenery fits.")
         }
     }
+    let offers=0i32
     for i in 0u64..doc.rules.len() {
         let r=doc.rules[i]
         for k in 0u64..RULE_COLUMNS {
@@ -144,8 +184,11 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
             6 => "a zone, goal or checkpoint"
             _ => ""
         }
-        if r[1]>0 && !wanted.is_empty() && !takes_part(r[0],role) {
+        if r[1]>0 && !wanted.is_empty() && !takes_part(r[0],role) && !streamed_subject(doc,r) {
             report(mut out,"rule_target",r[1],"Rule $i waits for ${EVENTS[r[0].to_u64()]} on ${r[1]}. Name $wanted, or 0 for any.")
+        }
+        if blow_event(r[0]) && r[1]!=0 {
+            report(mut out,"rule_target",r[1],"Rule $i waits for ${EVENTS[r[0].to_u64()]}, which is about the player and whatever it meets. Set subject to 0.")
         }
         if surface_event(r[0]) {
             if r[0]==LANDING && r[2]>400 { report(mut out,"range",0,"Rule $i needs a minimum landing speed from 0 to 400 tenths of a metre per second.") }
@@ -162,6 +205,18 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
                 report(mut out,"rule_target",r[1],"Rule $i needs a zone for the trade, or 0 to check inventory anywhere.")
             }
         }
+        if offer_event(r[0]) {
+            offers+=1
+            if offers==MOST_OFFERS+1 { report(mut out,"offers",0,"The rules make more than $MOST_OFFERS offers. A level can have $MOST_OFFERS.") }
+            if offer_slot(r[0])>=0 && !within(r[2],1,ITEM_LIMIT.to_i32()) {
+                report(mut out,"range",0,"Rule $i needs a price from 1 to $ITEM_LIMIT. Use choose for something free.")
+            }
+            if offer_slot(r[0])<0 && r[2]!=0 { report(mut out,"range",0,"Rule $i is a free choice, so its count must be 0. Use buy_a to buy_d for a price.") }
+            if r[1]!=0 && role!=ZONE {
+                report(mut out,"rule_target",r[1],"Rule $i needs a zone for the shop, or 0 for the bag, which opens anywhere.")
+            }
+            if r[6]<6 { report(mut out,"offer_label",r[1],"Rule $i is an offer and needs words. Set its text to a message from 6 to 31.") }
+        }
         if r[0]==ON_PHASE && r[1]>RULE_HIGH[5] {
             report(mut out,"range",0,"In rule $i, the event phase has subject ${r[1]}. That is the number of the phase: use 1..${RULE_HIGH[5]}, or 0 for any.")
         }
@@ -173,11 +228,25 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
             let also=match r[3] { STOP_SOUND => ", or 0 for every loop", SET_MUSIC => ", 0 for the soundtrack of the scene, or -1 for silence", _ => "" }
             report(mut out,"range",0,"In rule $i, ${ACTIONS[r[3].to_u64()]} has value ${r[5]}. Use the number of a sound, 1..$MOST_SOUNDS$also.")
         }
-        if r[3]==REMOVE_SCENERY && (r[4]<=0 || !within(r[5],0,4095)) {
+        if r[3]==RESTORE_SCENERY && doc.table(STREAMING).is_none() {
+            report(mut out,"rule_target",r[4],"Rule $i restores scenery, which needs the streaming system. Add it to this level.")
+        }
+        if world_action(r[3]) && (r[4]<=0 || !within(r[5],0,4095)) {
             report(mut out,"scenery_target",r[4],"Rule $i needs a positive streamed placement ID and a square number from 0 to 4095. Use (rz+32)*64+rx+32.")
         }
-        if r[3]==PARTICLE_BURST && !within(r[5],0,8) {
-            report(mut out,"range",r[4],"In rule $i choose a particle burst preset from 0 to 8.")
+        if light_action(r[3]) && r[5]<0 {
+            report(mut out,"range",0,"Rule $i needs a lighting duration of 0..9999 tenths of a second. Use 0 for an immediate change.")
+        }
+        if r[3]==FLASH && r[5]!=0 {
+            report(mut out,"range",0,"Rule $i flashes once. Set value to 0.")
+        }
+        if (light_action(r[3]) || r[3]==FLASH) && r[4]!=0 {
+            report(mut out,"rule_target",r[4],"Rule $i lights the whole scene. Set object to 0.")
+        }
+        if r[3]==PARTICLE_BURST && !within(r[5],0,OWN_EFFECT+EFFECT_MOST.to_i32()-1) {
+            report(mut out,"range",r[4],"In rule $i choose a particle burst preset from 0 to 8, or $OWN_EFFECT and more for an effect of your own.")
+        } else if r[3]==PARTICLE_BURST && r[5]>=OWN_EFFECT && effect_row(doc.systems,r[5]-OWN_EFFECT+1).is_none() {
+            report(mut out,"rule_target",r[4],"Rule $i starts effect ${r[5]-OWN_EFFECT+1}, and no row describes it. Add one to effects, or choose a preset.")
         }
         let object=role_of(doc,r[4])
         let needs=match r[3] {
@@ -199,6 +268,7 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
     if loops.len()>MOST_LOOPS {
         report(mut out,"loops",0,"The rules name ${loops.len()} different loops. A scene can have $MOST_LOOPS, counting sound and object together. Use music for one of them, or one loop in fewer places.")
     }
+    figure_faults(doc,mut out)
     out
 }
 
@@ -347,6 +417,8 @@ priv fn facts_of(doc:Doc) -> Facts {
             _ => {}
         }
     }
+    for row in crowd_rows(doc) { if row[G_PHASE]>0 { f.awaited.insert(row[G_PHASE]) } }
+    for row in routine_rows(doc) { f.awaited.insert(row[R_PHASE]) }
     f
 }
 
@@ -359,8 +431,21 @@ priv fn keyboard_help(text:str) -> bool {
        text.contains("Space jumps") || text.contains("Space hops") || text.contains("Space to ")
 }
 
-priv fn survey(doc:Doc) -> Notes {
-    let out=Notes {}
+/// A shot from a spawner has no direction and is nobody's. It is gone at once,
+/// but first it strikes what stands on the same spot, for a player without an
+/// attack too. See move_shots.
+priv fn drops_shots(doc:Doc,c:[i32;15]) -> bool { c[1]==SPAWNER && role_of(doc,c[3])==SHOT }
+
+/// Is there anything that a shot can hurt?
+priv fn has_target(doc:Doc) -> bool {
+    for c in doc.components { if fights(c[1]) && full_health(c)>0 { return true } }
+    false
+}
+
+priv fn survey(doc:Doc) -> Notes { survey_for(doc,false) }
+
+priv fn survey_for(doc:Doc,own:bool) -> Notes {
+    let out=Notes { own }
     for index in 0u64..doc.texts.len() {
         let opening=index==2 && doc.text(34).trim().is_empty()
         if (index==1 || opening || index==34 || (index>=5 && index<=31)) && keyboard_help(doc.texts[index]) {
@@ -381,6 +466,7 @@ priv fn survey(doc:Doc) -> Notes {
     let goals=0i32
     let allies=0i32
     let raised=false
+    let strays=false   // shots that defeat without the player
     let player=[0i32;15]
     let start=Item {}
     for c in doc.components {
@@ -400,6 +486,9 @@ priv fn survey(doc:Doc) -> Notes {
     }
     for c in doc.components {
         let live=!is_template(c)
+        if has(c[11],IMPORTANT) && (live || !streams(c[1]) || doc.table(STREAMING).is_none()) {
+            note(mut out,false,"no_effect",c[0],"${c[0]} is important, which only says what a large world with streaming remembers first about copies of a template. Remove the flag, or make ${c[0]} a template that things in the world name in acts.")
+        }
         if !live && !f.emitted.contains(c[0]) { continue }
         if c[1]==HAZARD || c[1]==ENEMY || c[1]==TURRET || c[1]==SHOT { loses=true }
         if pays(c) {
@@ -409,8 +498,11 @@ priv fn survey(doc:Doc) -> Notes {
         if c[1]==PLATFORM || c[1]==CRATE || c[1]==WALL || c[1]==DOOR || has(c[11],SOLID) { raised=true }
         if !live { continue }
         if c[1]==GOAL { goals+=1 }
-        if c[1]==SPAWNER && role_of(doc,c[3])==SHOT {
-            note(mut out,true,"no_effect",c[0],"${c[0]} spawns ${c[3]}, which is a shot. A shot needs a direction, so nothing appears. Make ${c[0]} a turret, or spawn something else.")
+        if drops_shots(doc,c) {
+            if !has(c[11],INACTIVE) || f.shown.contains(c[0]) { strays=true }
+            let hits=has_target(doc)
+            let what=if hits { "strikes only what stands on the same spot" } else { "there is nothing it could hit" }
+            note(mut out,!hits,"no_effect",c[0],"${c[0]} spawns ${c[3]}, which is a shot. Without a direction it is gone at once, and $what. Make ${c[0]} a turret, or spawn something else.")
         }
         if required(c) {
             if c[1]==PICKUP || c[1]==ALLY { pickups+=1 }
@@ -450,14 +542,19 @@ priv fn survey(doc:Doc) -> Notes {
         note(mut out,only,"no_goal",0,"Winning needs a goal and nothing has the goal role.$still Add one or remove goal from win.")
     }
     if has(win,WIN_DEFEAT) && enemies>0 && f.most[8]==0 {
-        note(mut out,only,"no_attack",0,"Winning needs enemies defeated, but the player has no attack.$still Set attack to dash, shoot, melee or stomp, or let a rule give one with set_attack.")
+        let how=if strays { " Only shots from a spawner can defeat them, and only on its own spot." } else { still.clone() }
+        note(mut out,only && !strays,"no_attack",0,"Winning needs enemies defeated, but the player has no attack.$how Set attack to dash, shoot, melee or stomp, or let a rule give one with set_attack.")
     }
     if has(win,WIN_SCORE) {
         if s[20]==0 { note(mut out,!work,"score_unreachable",0,"Winning needs target_score, which is 0. $empty Set it to the points a good run earns.") }
         // A combo multiplies points by at most 9.
         let most=if s[25]>0 { points*9 } else { points }
         if !endless && s[20].to_i64()>most {
-            note(mut out,only,"score_unreachable",0,"target_score is ${s[20]}, but everything in the scene is worth $most at most.$still Lower it or raise some values.")
+            if own {
+                report_at(mut out.doubts,"score_unreachable",0,"The scene supplies at most $most of ${s[20]} points. Verify the rest in game code with w.add_score().",-1,true)
+            } else {
+                note(mut out,only,"score_unreachable",0,"target_score is ${s[20]}, but everything in the scene is worth $most at most.$still Lower it or raise some values.")
+            }
         }
     }
     if allies>0 && goals==0 {

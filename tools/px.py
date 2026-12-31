@@ -2,6 +2,8 @@
 """Parallax SDK manager: diagnostics, project scaffolding, release feeds, and atomic slot updates."""
 
 import argparse
+from contextlib import contextmanager
+import errno
 import json
 import os
 from pathlib import Path
@@ -212,7 +214,7 @@ test "terrain generation and pyramid-DDA raycast" {{
 
 WEB_STARTERS = ("vale", "relay", "keeper")
 # Finished small games from tools/starter_games.py, and the short one agents start from.
-GAMES = ("game", "escape", "arena", "climb", "runner", "wide")
+GAMES = ("game", "valley", "escape", "arena", "climb", "runner", "wide")
 
 
 def cmd_new(args):
@@ -336,9 +338,8 @@ def cmd_new(args):
         atomic_write_text(staged / "main.blood", render_starter_main(pkg_name, args.world == "grid"))
         atomic_write_text(staged / "game_tests.blood", render_starter_tests(pkg_name, args.world == "grid"))
         atomic_write_json(staged / "parallax.json", manifest)
-        if args.template == "wide":
-            import region_world
-            region_world.surround(ROOT, staged, **starter_games.WIDE)
+        if args.template in GAMES[1:] and args.template in starter_games.LANDS:
+            starter_games.LANDS[args.template](ROOT, staged)
         if args.template in WEB_STARTERS:
             import web_starters
             web_starters.populate(sdk_root, staged, args.template)
@@ -375,8 +376,8 @@ def cmd_release_manifest(args):
 
 def cmd_bundle(args):
     """Assemble and sign a relocatable directory. The private key never ships."""
-    if args.with_survey and not args.with_host:
-        raise ValueError("--with-survey requires --with-host")
+    if (args.with_survey or args.with_studio) and not args.with_host:
+        raise ValueError("--with-survey and --with-studio require --with-host")
     out = Path(args.out).resolve()
     if out.exists():
         raise ValueError(f"Bundle destination already exists: {out}")
@@ -406,7 +407,7 @@ def cmd_bundle(args):
         }
         if args.with_host:
             manifest["host"] = release.copy_host(Path(args.with_host), bundle / "bin",
-                                                 with_survey=args.with_survey)
+                                                 with_survey=args.with_survey, with_studio=args.with_studio)
         atomic_write_json(feed, manifest)
         release.openssl_signature(feed, args.sign_key, sign=True)
         os.replace(bundle, out)
@@ -426,16 +427,47 @@ def load_hub_state(hub_dir):
     return data
 
 
-def install_slot_impl(kit_path, expected_sha256, version, blood_version, hub_dir, activate=True,
-                      compiler=None, binaries=None):
-    hub_dir = Path(hub_dir).resolve()
-    if not re.fullmatch(release.VERSION, version) or not re.fullmatch(release.VERSION, blood_version):
-        raise ValueError("Invalid engine or Blood version")
-    state = load_hub_state(hub_dir)
-    engines_dir = hub_dir / "engines"
+STAGING = ".staging-held-"
+
+
+@contextmanager
+def one_installer(engines_dir):
+    """One process at a time changes a home. What a killed one left half unpacked is removed first."""
     if engines_dir.is_symlink():
         raise ValueError("Expected a local engines directory")
     engines_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+    held = os.open(engines_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Another installation is still working in this home. Try again when it has finished.") from None
+        # Only folders with this name are made under the lock, so nobody works in them now.
+        # Older installers use other names and no lock. Theirs stay.
+        for left in engines_dir.glob(STAGING + "*"):
+            if left.is_dir() and not left.is_symlink():
+                shutil.rmtree(left)
+        yield
+    finally:
+        os.close(held)
+
+
+def install_slot_impl(kit_path, expected_sha256, version, blood_version, hub_dir, activate=True,
+                      compiler=None, binaries=None):
+    if not re.fullmatch(release.VERSION, version) or not re.fullmatch(release.VERSION, blood_version):
+        raise ValueError("Invalid engine or Blood version")
+    hub_dir = Path(hub_dir).resolve()
+    with one_installer(hub_dir / "engines"):
+        return install_held(kit_path, expected_sha256, version, blood_version, hub_dir, activate, compiler, binaries)
+
+
+def install_held(kit_path, expected_sha256, version, blood_version, hub_dir, activate, compiler, binaries):
+    state = load_hub_state(hub_dir)
+    engines_dir = hub_dir / "engines"
     slot_dir = engines_dir / version
     record = {"blood_toolchain": blood_version, "kit_sha256": expected_sha256, "path": str(slot_dir)}
     compiler_rel = Path(".blood-tools") / blood_version / ("blood.exe" if os.name == "nt" else "blood")
@@ -451,7 +483,7 @@ def install_slot_impl(kit_path, expected_sha256, version, blood_version, hub_dir
     state["slots"][version] = record
     if activate or not state.get("active"):
         state["active"] = version
-    with tempfile.TemporaryDirectory(dir=engines_dir, prefix=".staging-") as temp:
+    with tempfile.TemporaryDirectory(dir=engines_dir, prefix=STAGING) as temp:
         stage = Path(temp)
         copy = stage / "kit.tar.gz"
         shutil.copyfile(kit_path, copy)
@@ -467,8 +499,7 @@ def install_slot_impl(kit_path, expected_sha256, version, blood_version, hub_dir
             if binaries:
                 release.copy_host(compiler.parent / "bin", inner / "bin", binaries)
         # A hard exit after publishing bypasses TemporaryDirectory cleanup.
-        # Release this operation's archive copies before that point. Never
-        # prune other staging folders, which may belong to a live installer.
+        # Release this operation's archive copies before that point.
         copy.unlink()
         if compiler:
             (stage / release.compiler_metadata(blood_version)["filename"]).unlink()
@@ -533,6 +564,36 @@ def cmd_update(args):
     slot_dir, digest = install_slot_impl(kit_path, feed["kit_sha256"], ver, bver, hub_dir, activate=True,
                                          compiler=compiler, binaries=feed.get("host"))
     print(f"Updated hub to Parallax {ver} (Blood {bver}) -> {slot_dir} | SHA-256 {digest} | slots={sorted(state['slots'].keys() | {ver})}")
+    return 0
+
+
+def cmd_use(args):
+    """Go back to a version that is installed already, or on again. Needs no release file and deletes nothing."""
+    hub_dir = Path(args.home).resolve()
+    if not (hub_dir / "engines").is_dir():
+        raise ValueError(f"No installed versions in {hub_dir}")
+    if not args.version:
+        state = load_hub_state(hub_dir)
+        for version, record in sorted(state["slots"].items()):
+            print(f"{'*' if version == state.get('active') else ' '} {version}  Blood {record.get('blood_toolchain')}")
+        return 0
+    with one_installer(hub_dir / "engines"):
+        state = load_hub_state(hub_dir)
+        record, slot_dir = state["slots"].get(args.version), hub_dir / "engines" / args.version
+        if record is None or not re.fullmatch(release.VERSION, args.version):
+            raise ValueError(f"Version {args.version} is not installed. Installed: {', '.join(sorted(state['slots'])) or 'none'}")
+        if slot_dir.is_symlink() or not slot_dir.is_dir():
+            raise ValueError(f"The files of version {args.version} are gone. Apply its release file again.")
+        if release.sdk_versions(slot_dir) != (args.version, record.get("blood_toolchain")):
+            raise ValueError(f"The files in {slot_dir} are of another version")
+        programs = record.get("host") or {}
+        if programs and frozenset(programs) not in release.PROGRAM_SETS:
+            raise ValueError("Malformed list of installed programs")
+        for name, digest in programs.items():
+            release.verify_file(slot_dir / "bin" / name, digest)
+        state["active"] = args.version
+        atomic_write_json(hub_dir / "state.json", state)
+    print(f"Now using Parallax {args.version} (Blood {record['blood_toolchain']}) -> {slot_dir}")
     return 0
 
 
@@ -697,6 +758,29 @@ def cmd_web(args):
     return 0
 
 
+def plainly(step, args):
+    import start
+    try:
+        return getattr(start, step)(args)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+        print(f"Parallax may not write to {error.filename}. An agent in a sandbox needs the person's permission for this "
+              "command. Otherwise choose another place with --folder.", file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(error, file=sys.stderr)  # For somebody who never heard of px.
+        return 1
+
+
+def cmd_start(args):
+    return plainly("run", args)
+
+
+def cmd_call(args):
+    return plainly("call", args)
+
+
 def cmd_connect(args):
     import connect
     return connect.run(args)
@@ -726,13 +810,39 @@ def build_parser():
     d.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     d.set_defaults(func=cmd_doctor)
 
+    s = sub.add_parser("start", help="Make a games folder, connect your coding agent to it and open the agent or Studio")
+    s.add_argument("what", nargs="?", choices=("claude", "codex", "gemini", "agy", "opencode", "cursor", "studio"),
+                   help="Open this afterwards")
+    s.add_argument("--folder", metavar="DIR", help="Where your games live (default ~/ParallaxGames)")
+    s.add_argument("--yes", action="store_true", help="Confirm an unfamiliar folder only. Does not grant edit access.")
+    s.add_argument("--client", help="Configure one client without opening it, e.g. codex or claude")
+    s.add_argument("--role", choices=("author", "worker"), help="Edit games or only propose changes. Repairs retain the existing role.")
+    s.add_argument("--allow-upgrade", action="store_true", help="Explicitly confirm a change from worker to author")
+    s.add_argument("--relink-folder", action="store_true",
+                   help="After verifying a changed drive, reconnect only the named client at the same path. Requires --folder, --client and --role.")
+    s.add_argument("--plain", action="store_true", help="Use line-by-line numbered choices in an interactive terminal")
+    s.add_argument("--agent", action="store_true", help="For a coding agent: ask nothing and end with what it has to know")
+    s.add_argument("--message", action="store_true", help="Print a message to paste into your agent. Changes nothing")
+    s.set_defaults(func=cmd_start)
+
+    k = sub.add_parser("call", help="Use one tool of the MCP server without a connection. Without a name, list the tools")
+    k.add_argument("tool", nargs="?", help="Such as project_list. Without arguments, show what it takes")
+    k.add_argument("arguments", nargs="?", help="A JSON object, or - to read it from the standard input")
+    k.add_argument("--folder", required=True, metavar="DIR", help="Exact games folder from setup")
+    k.add_argument("--client", required=True, help="Client selected during setup")
+    k.add_argument("--role", required=True, choices=("author", "worker"), help="Expected approved role")
+    k.add_argument("--library-id", required=True, help="Library identifier printed by setup")
+    k.set_defaults(func=cmd_call)
+    # Keep usage diagnostics plain even on Python 3.14 with stderr attached to a TTY.
+    p.color = s.color = k.color = False
+
     c = sub.add_parser("connect", help="Show how to connect a coding agent, set one up, or try what works")
     c.add_argument("client", nargs="?", help="Print the settings for this client only")
     c.add_argument("--write", metavar="CLIENT", help="Add Parallax to this client's settings, after showing the change")
     c.add_argument("--check", action="store_true", help="Start the server as a client does and try every part")
     c.add_argument("--projects", metavar="DIR", help="Project library (default PARALLAX_PROJECTS, else projects/ beside bin/)")
-    c.add_argument("--role", choices=("author", "worker", "lead"), default="author",
-                   help="author edits (default), worker only proposes, lead also approves")
+    c.add_argument("--role", choices=("author", "worker", "lead"),
+                   help="author edits, worker only proposes, lead also approves. Omit to keep an existing role.")
     place = c.add_mutually_exclusive_group()
     place.add_argument("--folder", metavar="DIR", help="With --write: only for agents opened in this folder")
     place.add_argument("--config", metavar="FILE", help="With --write: change this file")
@@ -756,6 +866,8 @@ def build_parser():
     bundle.add_argument("--out", required=True, help="New output directory")
     bundle.add_argument("--with-survey", action="store_true",
                         help="Also include the native terrain survey for project MCP tools")
+    bundle.add_argument("--with-studio", action="store_true",
+                        help="Include every program that making and handing out games needs")
     bundle.add_argument("--with-host", nargs="?", const=str(ROOT / "bin"), metavar="BIN_DIR",
                         help="Include this host's release parallax and forge binaries (default bin/)")
     bundle.add_argument("--sign-key", required=True, help="Private signing key (OpenSSL Ed25519 PEM)")
@@ -793,6 +905,11 @@ def build_parser():
     up.add_argument("--public-key", default=os.environ.get("PARALLAX_UPDATE_KEY") or None,
                     help="Trusted PEM key for detached signatures (default PARALLAX_UPDATE_KEY)")
     up.set_defaults(func=cmd_update)
+
+    use = sub.add_parser("use", help="Go back to an installed version without its release file, or list what is installed")
+    use.add_argument("version", nargs="?", help="Such as 0.1.0. Without it, list the installed versions")
+    use.add_argument("--home", required=True, help="Parallax hub home directory")
+    use.set_defaults(func=cmd_use)
 
     cp = sub.add_parser("copy-project", help="Copy a project to a new folder, without its exports and history")
     cp.add_argument("project", help="Project directory containing parallax.json")

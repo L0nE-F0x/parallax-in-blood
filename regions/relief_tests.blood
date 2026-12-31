@@ -1,0 +1,31 @@
+namespace regions
+
+test "whole numbers give one height, with halves rounded up" {
+    let g=Vec.filled(HEIGHTS*HEIGHTS,0i16)
+    g[0]=100i16
+    g[1]=201i16
+    g[65]= -100i16
+    g[66]=50i16
+    assert land_at(g.view_of(),-6400,-6400)==100 && land_at(g.view_of(),-6200,-6400)==201 && land_at(g.view_of(),-6200,-6200)==50
+    assert land_at(g.view_of(),-6300,-6400)==151 && land_at(g.view_of(),-6300,-6300)==51 && land_at(g.view_of(),-6400,-6300)==0
+    assert land_at(g.view_of(),6400,6400)==0 && land_at([],5,5)==0
+}
+
+priv fn bumpy(i:i32,k:i32) -> i16 { ((i*37+k*91)%700-300).to_i16() }
+
+test "the heights for a picture say what the rules say, across every seam" {
+    let high=Vec.filled(RELIEF_SPAN*RELIEF_SPAN,0i16)
+    for rz in -1i32..1 { for rx in -1i32..1 {
+        let g:Vec<i16> = []
+        for k in 0i32..65 { for i in 0i32..65 { g.push(bumpy(rx*64+i,rz*64+k)) } }
+        relief_put(mut high.view_of_mut(),rx,rz,relief_tile(g.view_of()).view_of())
+        for n in 0i32..60 {
+            // Not on the last lines: they belong to squares that are not here.
+            let (x,z)=(n*197%12600,n*431%12600)
+            let here=relief_at(high.view_of(),(rx*128-64).to_f32()+x.to_f32()*0.01f32,(rz*128-64).to_f32()+z.to_f32()*0.01f32)
+            assert (here*100.0f32-land_at(g.view_of(),x-6400,z-6400).to_f32()).abs()<1.5f32
+        }
+    } }
+    relief_put(mut high.view_of_mut(),-1,-1,[])
+    assert relief_at(high.view_of(),-130.0f32,-130.0f32)==0.0f32 && relief_at([],1.0f32,1.0f32)==0.0f32
+}

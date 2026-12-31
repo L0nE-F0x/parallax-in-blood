@@ -23,14 +23,17 @@ pub fn encode_in(doc:Doc,extents:[i32],world:[u8;32]) -> Option<Vec<u8>> {
     if !fits_models(doc,extents) || scenery_target(doc,world).is_some() { return .None }
     let b=std.bytes.Bytes.with_capacity(16384)
     let inside=world!=[0u8;32]
-    for n in [MAGIC,if inside { 2u32 } else { 1u32 },doc.items.len().to_u32(),doc.components.len().to_u32(),
+    let version=if !doc.systems.is_empty() { 3u32 } else if inside { 2u32 } else { 1u32 }
+    for n in [MAGIC,version,doc.items.len().to_u32(),doc.components.len().to_u32(),
         doc.rules.len().to_u32(),(extents.len()/2).to_u32()] { b.push_u32_le(n) }
     for n in doc.settings { b.push_u32_le(n.to_u32()) }
     for n in extents { b.push_u32_le(n.to_u32()) }
     for p in doc.items { for n in [p.x,p.z,p.height,p.yaw,p.slot,p.id] { b.push_u32_le(n.to_u32()) } }
     for c in doc.components { for n in c { b.push_u32_le(n.to_u32()) } }
     for r in doc.rules { for n in r { b.push_u32_le(n.to_u32()) } }
-    if inside { b.push_bytes(world) }
+    // Version 3 always has room for the hash, zeros without a world.
+    if version>1 { b.push_bytes(world) }
+    if version==3 { push_systems(mut b,doc) }
     .Some(std.bytes.Bytes.into_vec(move b))
 }
 
@@ -42,21 +45,30 @@ priv const WORLD_WORDS:u64 = 8
 /// that is only a scene.
 pub fn world_hash(payload:[u8]) -> [u8;32] {
     let out=[0u8;32]
-    if payload.len()<(HEADER+WORLD_WORDS)*4 || word(payload,1)!=2 { return out }
-    for i in 0u64..32 { out[i]=payload[payload.len()-32+i] }
+    if payload.len()<(HEADER+WORLD_WORDS)*4 || !within(word(payload,1),2,3) { return out }
+    let at=scene_words(payload) ?? return out
+    if payload.len()<(at+WORLD_WORDS)*4 { return out }
+    for i in 0u64..32 { out[i]=payload[at*4+i] }
     out
+}
+
+/// Words up to the end of the rules, the same in every version.
+priv fn scene_words(d:[u8]) -> Option<u64> {
+    let n=[word(d,2),word(d,3),word(d,4),word(d,5)]
+    if !within(n[0],1,128) || !within(n[1],0,128) || !within(n[2],0,64) || !within(n[3],1,24) { return .None }
+    .Some(HEADER+n[3].to_u64()*2+n[0].to_u64()*6+n[1].to_u64()*COLUMNS+n[2].to_u64()*RULE_COLUMNS)
 }
 
 /// The exact inverse. Nothing from outside is trusted: sizes come first, then
 /// the same faults that encode refuses.
 priv fn unpack(d:[u8]) -> Option<(Doc,Vec<i32>)> {
     if d.len()<HEADER*4 || d.len()>65536 || d.len()%4!=0 { return .None }
-    if std.bytes.load_u32_le(d,0)!=MAGIC || !within(word(d,1),1,2) { return .None }
-    let inside=word(d,1)==2
+    if std.bytes.load_u32_le(d,0)!=MAGIC || !within(word(d,1),1,3) { return .None }
+    let version=word(d,1)
+    let inside=version>1 && world_hash(d)!=[0u8;32]
     let n=[word(d,2),word(d,3),word(d,4),word(d,5)]
-    if !within(n[0],1,128) || !within(n[1],0,128) || !within(n[2],0,64) || !within(n[3],1,24) { return .None }
-    let size=HEADER+n[3].to_u64()*2+n[0].to_u64()*6+n[1].to_u64()*COLUMNS+n[2].to_u64()*RULE_COLUMNS
-    if d.len()!=(size+(if inside { WORLD_WORDS } else { 0 }))*4 || (inside && world_hash(d)==[0u8;32]) { return .None }
+    let size=(scene_words(d) ?? return .None)+(if version>1 { WORLD_WORDS } else { 0 })
+    if (if version==3 { d.len()<=size*4 } else { d.len()!=size*4 }) || (version==2 && !inside) { return .None }
     let doc=Doc {}
     for i in 0u64..SETTINGS { doc.settings[i]=word(d,6+i) }
     let at=HEADER
@@ -85,6 +97,7 @@ priv fn unpack(d:[u8]) -> Option<(Doc,Vec<i32>)> {
         doc.rules.push(row)
         at+=RULE_COLUMNS
     }
+    if version==3 && !take_systems(d,size,mut doc) { return .None }
     if !faults(doc).is_empty() || (!inside && scenery_target(doc,[0u8;32]).is_some()) { return .None }
     .Some((move doc,move extents))
 }

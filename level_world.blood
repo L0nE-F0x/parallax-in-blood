@@ -1,0 +1,98 @@
+namespace parallax
+
+// A level may own a streamed world beside the scene. Only the project
+// manifest makes the new pair live. Read and verify one square at a time.
+priv fn level_cleanup(written:Vec<str>) needs { std.sys.Fs,std.sys.Stdio,std.os.Libc } {
+    if written.is_empty() { return }
+    for i in 1u64..written.len() { discard_import(written[i]) }
+    // Never recurse into a directory another program may be filling.
+    std.os.rmdir(written[0]) ?? { std.sys.Stdio.eprintln("Check the incomplete world copy in ${written[0]}.") }
+}
+
+priv fn level_bytes(root:str,relative:str,limit:u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let file=project_file(root,relative)?
+    let stat=std.sys.Fs.lstat(file) ?? return .None
+    if !(stat.kind is .File) || stat.nlink!=1 || stat.len==0 || stat.len>limit { return .None }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(file,limit) ?? return .None
+    if (std.sys.Fs.lstat(file) ?? return .None)!=stat { return .None }
+    .Some(move data)
+}
+
+// Same header limits as tools/regions.py. The renderer decodes the PNG.
+priv fn level_ground(data:[u8]) -> bool {
+    if data.len()<34 { return false }
+    let signature=[137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8]
+    for i in 0u64..8 { if data[i]!=signature[i] { return false } }
+    for i in 16u64..20 { if data[i]!=data[i+4] { return false } }
+    let side=data[18].to_u32()*256+data[19].to_u32()
+    data[16]==0 && data[17]==0 && side>=16 && side<=1024 && data[24]==8 && data[25]==6
+}
+
+priv fn level_inventory(folder:str,expected:u64) -> bool needs { std.os.Libc } {
+    let dir=std.os.DirFd.open_dir_nofollow(folder) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    let cursor=std.os.DirCursor.new()
+    let scratch=std.bytes.Bytes.zeroed(8192u64)
+    for i in 0u64..expected+1 {
+        let entry=cursor.next(dir,mut scratch,8192u64) ?? return false
+        if entry is .None { return i==expected }
+    }
+    false
+}
+
+// An empty destination checks a detached level before reattaching it.
+priv fn level_world(p:Project,scene:str,to:str,mut written:Vec<str>) -> str needs { std.sys.Fs,std.sys.Stdio,std.os.Libc } {
+    let folder=world_folder(scene)
+    if (try std.sys.Fs.lstat("${p.root}/$folder")) is .Err(e) {
+        return if e.kind is .NotFound { "" } else { "Cannot read the folder $folder." }
+    }
+    let issue="Check $folder/index.pxr before using this level."
+    let source=project_file(p.root,folder) ?? return issue
+    let index="$folder/index.pxr"
+    let stamp=invite_stamp(p.root,index) ?? return issue
+    let raw=level_bytes(p.root,index,regions.INDEX_BYTES) ?? return issue
+    let world=regions.new_world()
+    let code=regions.read_index(mut world[0],raw.view_of())
+    if code!=regions.OK { return "$issue ${regions.reason(code)}" }
+    if world[0].slots.to_i32()!=p.slots { return "Refresh $folder/index.pxr for the current models first." }
+    let png="$folder/ground.png"
+    let ground=square_stamp(p.root,png) ?? return "Cannot read $png."
+    let n=world[0].regions.to_u64()
+    let expected=n+if ground.is_empty() { 1u64 } else { 2u64 }
+    if !level_inventory(source,expected) { return "The files of $folder do not match its index. Check the world first." }
+    let copy= !to.is_empty()
+    let dest=if copy { "${p.root}/${world_folder(to)}" } else { "" }
+    let full="Cannot save a complete world copy. Check space and permissions."
+    if copy {
+        std.sys.Fs.create_dir_mode(dest,448) ?? return full
+        written.push(dest.clone())
+    }
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    for i in 0u64..n {
+        let row=world[0].rows[i]
+        let file="${row.rx}_${row.rz}.pxs"
+        let bytes=level_bytes(p.root,"$folder/$file",regions.SCENE_BYTES) ?? return "Cannot read $folder/$file."
+        let valid=regions.read_region(world[0],i,bytes.view_of(),mut items.view_of_mut())
+        if valid!=regions.OK { return "$folder/$file ${regions.reason(valid)}" }
+        if copy {
+            if !write_new("$dest/$file",bytes.view_of()) { return full }
+            written.push("$dest/$file")
+        }
+    }
+    if !ground.is_empty() {
+        let bytes=level_bytes(p.root,png,8388608) ?? return "Cannot read $png."
+        if !level_ground(bytes.view_of()) { return "Check $png. It must be a square RGBA PNG, 16 to 1024 pixels wide." }
+        if copy {
+            if !write_new("$dest/ground.png",bytes.view_of()) { return full }
+            written.push("$dest/ground.png")
+        }
+    }
+    if invite_stamp(p.root,index)!=.Some(stamp.clone()) || square_stamp(p.root,png)!=.Some(ground.clone()) {
+        return "The world changed while reading. Review this level and try again."
+    }
+    if copy {
+        if !write_new("$dest/index.pxr",raw.view_of()) { return full }
+        written.push("$dest/index.pxr")
+    }
+    ""
+}

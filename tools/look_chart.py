@@ -106,7 +106,7 @@ def toy():
             + struct.pack("<II", len(data), 0x004E4942) + data, model_kit.placement(1.75))
 
 
-def build(folder, parts, title, places, ready=None, **settings):
+def build(folder, parts, title, places, ready=None, look="cinematic", **settings):
     """Write a game project from models and a function that places them."""
     models = dict(ready or {})
     for name, made in parts.items():
@@ -121,7 +121,7 @@ def build(folder, parts, title, places, ready=None, **settings):
     (folder / "scene.pxs").write_bytes(game_starter.scene(title, ops, len(models)))
     keys = ["model", "second", *(f"asset{i}" for i in range(2, 24))]
     (folder / "parallax.json").write_text(json.dumps({
-        "schema": 1, "project": "lookchart", "world": "grid", "look": "cinematic", "play": "game", "engine_version": "0.1.0",
+        "schema": 1, "project": "lookchart", "world": "grid", "look": look, "play": "game", "engine_version": "0.1.0",
         "blood_toolchain": "0.0.24", "min_opengl": "4.1", "sdk_packages": [], "scene": "scene.pxs",
         **dict(zip(keys, names))}), encoding="ascii")
     return pm.Project(folder)

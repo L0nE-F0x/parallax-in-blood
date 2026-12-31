@@ -1,0 +1,31 @@
+namespace regions
+
+/// An editor put this thing somewhere else in the square of r: turn it, and let
+/// the bounds and the models of the row hold it as well. They only ever grow,
+/// so what the file says about the others stays true.
+pub fn seat(mut r:Row,m:Model,mut p:Item) {
+    p.spin=spin_of(p)
+    let (low,high)=reach(m,p)
+    let at=[(p.x-r.rx*SIZE*100).to_f64()*0.01,p.y.to_f64()*0.01,(p.z-r.rz*SIZE*100).to_f64()*0.01]
+    r.min_x=std.num.min(r.min_x,(at[0]+low[0]-0.001).floor().to_i32())
+    r.min_y=std.num.min(r.min_y,(at[1]+low[1]-0.001).floor().to_i32())
+    r.min_z=std.num.min(r.min_z,(at[2]+low[2]-0.001).floor().to_i32())
+    r.max_x=std.num.max(r.max_x,(at[0]+high[0]+0.001).ceil().to_i32())
+    r.max_y=std.num.max(r.max_y,(at[1]+high[1]+0.001).ceil().to_i32())
+    r.max_z=std.num.max(r.max_z,(at[2]+high[2]+0.001).ceil().to_i32())
+    put(mut r.used,p.slot.to_u64())
+}
+
+/// The eight corners of its turned box, for a frame around it: x, y, z in metres.
+pub fn corners(m:Model,p:Item) -> [[f64;3];8] {
+    let t=turned(p)
+    let h=p.height.to_f64()*0.01
+    let (hx,hz)=(m.half_x.to_f64()/10000.0*h,m.half_z.to_f64()/10000.0*h)
+    let out=[[0.0f64;3];8]
+    for i in 0u64..8 {
+        let q=[if i&1!=0 { hx } else { -hx },if i&4!=0 { h } else { 0.0 },if i&2!=0 { hz } else { -hz }]
+        let at=[p.x.to_f64()*0.01,p.y.to_f64()*0.01,p.z.to_f64()*0.01]
+        for k in 0u64..3 { out[i][k]=at[k]+t[k][0]*q[0]+t[k][1]*q[1]+t[k][2]*q[2] }
+    }
+    out
+}

@@ -15,14 +15,14 @@ priv struct Checked { ok:bool = true, rows:Vec<Verdict> = [], payloads:Vec<Vec<u
 priv struct Verdict { doc:Option<play.Doc>, issues:Vec<play.Issue>, warnings:Vec<play.Issue> }
 
 /// Every level by itself, then their order. `end` is behind the last model.
-priv fn inspect_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<Checked> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn inspect_levels(args:Vec<str>,end:u64,worlds:Vec<Place>,own:bool) -> Option<Checked> needs { std.sys.Fs, std.sys.Stdio } {
     let n=scenes_in(args)
     if n>play.MAX_LEVELS { return no_levels("A game has at most ${play.MAX_LEVELS} levels, and these are $n scenes.") }
     let extents=read_extents(args[n+1..end]) ?? return .None
     let out=Checked {}
     for i in 1u64..n+1 {
         let text=read_scene(args[i]) ?? return no_levels("That was level $i.")
-        let (issues,warnings,payload)=inspect(text,extents,worlds,i.to_u32()) ?? return .None
+        let (issues,warnings,payload)=inspect(text,extents,worlds,i.to_u32(),own) ?? return .None
         if payload is .Some(bytes) { out.payloads.push(bytes.clone()) } else { out.ok=false }
         out.rows.push(Verdict { doc:play.parse(text),issues,warnings })
     }
@@ -118,13 +118,21 @@ priv fn levels_check_json(c:Checked) -> str {
     "{\"ok\":${c.ok},\"levels\":[${std.text.join([check_json(v.issues,v.warnings).trim() for v in c.rows],",")}],\"issues\":[],\"warnings\":[$order]}\n"
 }
 
-priv fn check_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
-    let c=inspect_levels(args,end,worlds) ?? return .None
+priv fn check_levels(args:Vec<str>,end:u64,worlds:Vec<Place>,own:bool) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let c=inspect_levels(args,end,worlds,own) ?? return .None
+    if own { return .Some(levels_check_json(c)) }
+    let brought=play.Brought {}
+    for i in 0u64..c.rows.len() {
+        let .Some(doc)=c.rows[i].doc.clone() else { brought=play.Brought.unknown(); continue }
+        add_unreached(mut c.rows[i].issues,mut c.rows[i].warnings,doc,brought)
+        if !c.rows[i].issues.is_empty() { c.ok=false }
+        brought.after(doc)
+    }
     .Some(levels_check_json(c))
 }
 
 priv fn pack_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
-    let c=inspect_levels(args,end,worlds) ?? return .None
+    let c=inspect_levels(args,end,worlds,gamerun.OWN_CODE) ?? return .None
     let file:Option<Vec<u8>> = if c.payloads.len()==c.rows.len() { play.join_levels(c.payloads) } else { .None }
     let .Some(bytes)=file else {
         std.sys.Stdio.eprintln(levels_check_json(c))
@@ -134,19 +142,32 @@ priv fn pack_levels(args:Vec<str>,end:u64,worlds:Vec<Place>) -> Option<str> need
 }
 
 /// Where a run is, and the game being played there.
-priv struct Course { file:Vec<u8>, count:u32, at:play.Place = play.Place {}, s:play.State = play.State {} }
+priv struct Course {
+    file:Vec<u8>
+    count:u32
+    at:play.Place = play.Place {}
+    s:play.State = play.State {}
+    // Only present when continuing a custom game. Even an empty Game
+    // has already run its begin at tick zero in a save.
+    current:Option<Vec<u8>> = .None
+}
 
 /// The start of the run, or the place of a save. None after a message.
 priv fn open_course(file:Vec<u8>,seed:u32,resume:Option<str>) -> Option<Course> needs { std.sys.Fs, std.sys.Stdio } {
     let c=Course { file:file.clone(),count:play.level_spans(file).len().to_u32() }
-    let why=if gamerun.OWN_CODE { "game: Own code works in a game with one level so far. Take out the other levels, or the folder game." } else { play.levels_error(file) }
+    let why=play.levels_error(file)
     if why.is_empty() {
         if resume is .Some(path) {
             let save=std.sys.Fs.read_regular_bounded(path,PLAN_LIMIT) ?? {
                 std.sys.Stdio.eprintln("Cannot read the save.")
                 return .None
             }
-            if !play.read_run(mut c.s,mut c.at,save,file) { why=play.run_error(save,file) }
+            let r=gamerun.Run.new()
+            why=gamerun.read_course(mut r,mut c.at,save,file)
+            if why.is_empty() {
+                c.s=r.w.state().to_owned()
+                if gamerun.OWN_CODE { c.current=.Some(r.own.clone()) }
+            }
         } else if !play.enter_level(mut c.s,file,c.at,seed) { why="The payload is not valid. Make one with play pack." }
     }
     if why.is_empty() { return .Some(move c) }
@@ -157,12 +178,31 @@ priv fn open_course(file:Vec<u8>,seed:u32,resume:Option<str>) -> Option<Course> 
 /// Is there a level after this won one?
 priv fn goes_on(c:Course,s:play.State) -> bool { s.status==play.WON && c.at.level<c.count }
 
-/// Into the next level with what `s` carries. All levels use the seed of the run.
-priv fn next_level(mut c:Course,s:play.State) -> bool {
-    let at=play.onward(c.at,s)
-    if !play.enter_level(mut c.s,c.file,at,s.seed) { return false }
+/// Into the next level with what the player earned. Keep the run seed.
+priv fn next_level(mut c:Course,r:Run) -> bool {
+    let at=if gamerun.OWN_CODE { gamerun.onward(c.at,r.g[0]) } else { play.onward(c.at,r.s) }
+    if !play.enter_level(mut c.s,c.file,at,r.s.seed) { return false }
+    c.current=.None
     c.at=at
     true
+}
+
+priv fn at_level(c:Course,mut land:play.Land,every:u32) -> Run {
+    let r=Run { s:c.s.clone(),every }
+    if !gamerun.OWN_CODE { return move r }
+    if c.current is .Some(now) {
+        r.g.push(gamerun.Run { w:play.World.from(c.s.clone()),level:c.at.level,own:now.clone() })
+    } else {
+        let game=gamerun.Run.new()
+        if gamerun.open_level(mut game,c.s.clone(),c.at,mut land)==1 { r.s=game.w.state().to_owned() }
+        else if game.problem.is_empty() { game.problem="Level ${c.at.level} is missing part of its large world." }
+        r.g.push(move game)
+    }
+    r
+}
+
+priv fn save_level(c:Course,r:Run) -> Vec<u8> {
+    if gamerun.OWN_CODE { gamerun.write_course(r.g[0],c.at,c.file) } else { play.write_run(r.s,c.at,c.file) }
 }
 
 /// LEVEL-TICK, such as 2-600.
@@ -175,10 +215,11 @@ priv fn moment_of(text:str,count:u32) -> Option<(u32,u32)> {
 }
 
 /// The report of the whole run around those of its levels. `s` is the last state.
-priv fn run_json(c:Course,s:play.State,rows:Vec<str>,more:str) -> str {
+priv fn run_json(c:Course,r:Run,rows:Vec<str>,more:str) -> str {
+    let s=r.s
     let out="{\"status\":\"${status_word(s.status)}\",\"level\":${c.at.level},\"level_count\":${c.count}${loss_json(s)}"
     out.push(",\"ticks\":${play.run_ticks(c.at,s)},\"score\":${play.run_score(c.at,s)},\"health\":${s.health},\"lives\":${s.lives}")
-    out.push(",\"digest\":\"${hex(play.digest(s))}\",\"levels\":[${std.text.join(rows,",")}]$more}\n")
+    out.push(",\"digest\":\"${hex(digest_of(r))}\",\"levels\":[${std.text.join(rows,",")}]$more}\n")
     out
 }
 
@@ -208,15 +249,15 @@ priv fn replay_levels(args:Vec<str>,file:Vec<u8>,seed:u32,every:u32,worlds:Vec<P
     let plan=match read_level_plan(text,c.count.to_u64()) { .Fine { plan } => plan, .Wrong { why } => { return problem(why) } }
     let rows:Vec<str> = []
     let saved=false
-    let last=play.State {}
-    loop {
+    let last=loop {
         let land=land_for(level_payload(file,c.at.level),worlds,c.at.level) ?? return .None
-        let run=Run { s:c.s.clone(),every }
+        let run=at_level(c,mut land,every)
+        if code_failed(run) { return problem(refusal(run)) }
         let entry=if every>0 && run.s.tick==0 { mark(mut run); entry_json(run.s) } else { "" }
         let skip=run.s.tick
         let at=0u32
         if state is .Some(path) && save_at==(c.at.level,run.s.tick) {
-            if !write_file(path,play.write_run(run.s,c.at,file)) { return .None }
+            if !write_file(path,save_level(c,run)) { return .None }
             saved=true
         }
         let k=(c.at.level-1).to_u64()
@@ -226,23 +267,22 @@ priv fn replay_levels(args:Vec<str>,file:Vec<u8>,seed:u32,every:u32,worlds:Vec<P
                 at+=1
                 if at<=skip { continue }
                 if ended(run) { break }
-                if !advance_in(mut run,mut land,h.x,h.z,h.keys) { return problem("The runtime refused its own state. Please report this plan.") }
+                if !advance_in(mut run,mut land,h.x,h.z,h.keys) { return problem(refusal(run)) }
                 if state is .Some(path) && save_at==(c.at.level,run.s.tick) {
-                    if !write_file(path,play.write_run(run.s,c.at,file)) { return .None }
+                    if !write_file(path,save_level(c,run)) { return .None }
                     saved=true
                 }
             }
             if ended(run) { break }
         }
         rows.push(report(run,",\"level\":${c.at.level}$entry").trim())
-        last=run.s.clone()
-        if !goes_on(c,last) { break }
-        if !next_level(mut c,last) { return problem("The runtime refused to start level ${c.at.level+1}. Please report this plan.") }
+        if !goes_on(c,run.s) { break move run }
+        if !next_level(mut c,run) { return problem("The runtime refused to start level ${c.at.level+1}. Please report this plan.") }
     }
     if state.is_some() && !saved { return problem("The run did not reach $word, so nothing was saved.") }
     let more=""
     if plan.status.is_some() || plan.min_score.is_some() {
-        let met=(plan.status ?? status_word(last.status))==status_word(last.status) && play.run_score(c.at,last).to_u64()>=(plan.min_score ?? 0)
+        let met=(plan.status ?? status_word(last.s.status))==status_word(last.s.status) && play.run_score(c.at,last.s).to_u64()>=(plan.min_score ?? 0)
         more=",\"as_planned\":$met"
     }
     .Some(run_json(c,last,rows,more))
@@ -260,49 +300,56 @@ priv const LEVELS_WORK:u64 = SERIES_WORK-10*LAZY_WORK
 priv fn allowance(purse:u64,after:u64) -> u64 { std.num.min(WORK,purse-std.num.min(after*LATER_WORK,purse/(after+1)*after)) }
 
 /// The test player through the levels until it does not win one.
-priv fn play_levels(mut c:Course,name:str,seed:u32,last:u32,mut purse:u64) -> Vec<Pilot> {
+priv fn play_levels(mut c:Course,mut lands:Vec<play.Land>,name:str,seed:u32,last:u32,mut purse:u64) -> Vec<Pilot> {
     let out:Vec<Pilot> = []
     loop {
         let work=allowance(purse,(c.count-c.at.level).to_u64())
-        let p=play_once(c.s,name,seed,last,work)
+        let k=(c.at.level-1).to_u64()
+        let run=at_level(c,mut lands[k],0)
+        let p=play_prepared(move run,std.mem.replace(mut lands[k],play.Land {}),name,seed,last,work)
+        if gamerun.OWN_CODE { p.arrival=c.at.clone() }
+        lands[k]=std.mem.replace(mut p.land,play.Land {})
         purse-=work-p.work
         p.part=work<WORK
-        let s=p.run.s.clone()
+        let another=!code_failed(p.run) && goes_on(c,p.run.s) && next_level(mut c,p.run)
         out.push(move p)
-        if !goes_on(c,s) || !next_level(mut c,s) { return out }
+        if !another { return out }
     }
 }
 
-priv fn pilot_levels(file:Vec<u8>,name:str,seed:Option<u32>,many:u32,last:u32,out:Option<str>,resume:Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn pilot_levels(file:Vec<u8>,name:str,seed:Option<u32>,many:u32,last:u32,out:Option<str>,resume:Option<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     let resumed=resume.is_some()
     let c=open_course(file,seed ?? 1,resume) ?? return .None
     // The hands of the run that was saved, unless told otherwise. Then a level
     // goes the same way from its save as in the whole run.
     let hands=seed ?? c.s.seed
+    let lands:Vec<play.Land> = []
+    for level in 1u32..c.count+1 { lands.push(land_for(level_payload(file,level),worlds,level) ?? return .None) }
     if many>0 {
         if hands>4294967295-many { return problem("--seed is too high for that many --seeds.") }
-        return .Some(several_levels(c,name,hands,many,last,resumed))
+        return several_levels(c,mut lands,name,hands,many,last,resumed)
     }
     let first=c.at.level
     let purse=LEVELS_WORK
-    let games=play_levels(mut c,name,hands,last,mut purse)
+    let games=play_levels(mut c,mut lands,name,hands,last,mut purse)
+    if code_failed(games[games.len()-1].run) { return problem(refusal(games[games.len()-1].run)) }
     if out is .Some(path) {
-        for p in games { if p.run.steps.len()>MAX_STEPS { return problem("The plan needs more than $MAX_STEPS steps for one level. Use fewer --ticks.") } }
-        if !write_file(path,std.bytes.of_str(level_plan_json([p.run.steps.clone() for p in games]))) { return .None }
+        for n in 0u64..games.len() { if games[n].run.steps.len()>MAX_STEPS { return problem("The plan needs more than $MAX_STEPS steps for one level. Use fewer --ticks.") } }
+        if !write_file(path,std.bytes.of_str(level_plan_json([games[n].run.steps.clone() for n in 0u64..games.len()]))) { return .None }
     }
     let rows:Vec<str> = []
     let level=first
-    for p in games {
+    for n in 0u64..games.len() {
         let idle=Idle {}
-        note_run(mut idle,p.run)
-        rows.push(report(p.run,",\"level\":$level${ending_json(p)}${idle_json(idle,p.run.s)}${warnings_json(level_payload(file,level),p.run.s,last,[],c.count.to_u64())}").trim())
+        note_run(mut idle,games[n].run)
+        rows.push(report(games[n].run,",\"level\":$level${ending_json(games[n])}${idle_json(idle,games[n].run.s)}${warnings_json(level_payload(file,level),games[n].run.s,last,[],c.count.to_u64(),mut lands[(level-1).to_u64()],games[n].arrival)}").trim())
         level+=1
     }
-    let end=games[games.len()-1]
-    let more=reason_json(end)
+    let end=games.len()-1
+    let more=reason_json(games[end])
     // Nobody has seen these, which is not the same as losing them.
     if c.at.level<c.count { more.push(",\"not_played\":[${std.text.join(["$n" for n in c.at.level+1..c.count+1],",")}]") }
-    .Some(run_json(c,end.run.s,rows,more))
+    .Some(run_json(c,games[end].run,rows,more))
 }
 
 priv fn level_payload(file:Vec<u8>,level:u32) -> Vec<u8> {
@@ -315,7 +362,7 @@ priv fn level_payload(file:Vec<u8>,level:u32) -> Vec<u8> {
 /// The same style with several seeds. A whole run comes before the next seed,
 /// and one that the purse cuts short does not count, except the first. From a save the game keeps its own seed
 /// and only the hands differ.
-priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:bool) -> str {
+priv fn several_levels(from:Course,mut lands:Vec<play.Land>,name:str,first:u32,many:u32,last:u32,resumed:bool) -> Option<str> needs { std.sys.Stdio } {
     let rows:Vec<str> = []
     let kinds:Set<str> = []
     let won=0u32
@@ -323,16 +370,18 @@ priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:
     let reached:[u32;12] = [0;12]
     let beaten:[u32;12] = [0;12]
     let idles=[Idle {} for _ in 0i32..12]
+    let arrivals=[play.Place { level:0 } for _ in 0i32..12]
     let purse=LEVELS_WORK
     let played=0u32
     for n in 0u32..many {
         // Not begun when it would likely be cut short: as dear as the runs before.
         if n>0 && purse<(LEVELS_WORK-purse)/played.to_u64() { break }
-        let c=Course { file:from.file.clone(),count:from.count,at:from.at.clone(),s:from.s.clone() }
+        let c=from.clone()
         if !resumed && !play.enter_level(mut c.s,c.file,c.at,first+n) { break }
-        let games=play_levels(mut c,name,first+n,last,mut purse)
-        let end=games[games.len()-1]
-        let short=end.cut && end.run.s.status!=play.WON
+        let games=play_levels(mut c,mut lands,name,first+n,last,mut purse)
+        let end=games.len()-1
+        if code_failed(games[end].run) { return problem(refusal(games[end].run)) }
+        let short=games[end].cut && games[end].run.s.status!=play.WON
         if short && n>0 { break }
         played+=1
         let hurt=0u32
@@ -340,6 +389,7 @@ priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:
         for k in 0u64..games.len() {
             let i=(begun-1).to_u64()+k
             let r=games[k].run
+            if gamerun.OWN_CODE && reached[i]==0 { arrivals[i]=games[k].arrival.clone() }
             reached[i]+=1
             if r.s.status==play.WON { beaten[i]+=1 }
             note_run(mut idles[i],r)
@@ -347,9 +397,9 @@ priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:
             kind.push(hex(likeness_of(r)))
         }
         let _=kinds.insert(kind)
-        let s=end.run.s
+        let s=games[end].run.s
         if s.status==play.WON { won+=1 }
-        let reason=reason_json(end)
+        let reason=reason_json(games[end])
         rows.push("{\"seed\":${first+n},\"status\":\"${status_word(s.status)}\",\"level\":${c.at.level},\"ticks\":${play.run_ticks(c.at,s)},\"score\":${play.run_score(c.at,s)},\"health\":${s.health},\"damage_taken\":$hurt${loss_json(s)}$reason}")
         // The next seed would have less to spend and say less.
         if short { break }
@@ -359,9 +409,9 @@ priv fn several_levels(from:Course,name:str,first:u32,many:u32,last:u32,resumed:
         let payload=level_payload(from.file,i.to_u32()+1)
         let s=play.State {}
         let _=play.start(mut s,payload,1)
-        levels.push("{\"level\":${i+1},\"reached\":${reached[i]},\"won\":${beaten[i]}${idle_json(idles[i],s)}${warnings_json(payload,s,last,[idle_warning(idles[i],s),not_played(i.to_u32()+1,begun,reached[i])],from.count.to_u64())}}")
+        levels.push("{\"level\":${i+1},\"reached\":${reached[i]},\"won\":${beaten[i]}${idle_json(idles[i],s)}${warnings_json(payload,s,last,[idle_warning(idles[i],s),not_played(i.to_u32()+1,begun,reached[i])],from.count.to_u64(),mut lands[i],arrivals[i])}}")
     }
-    "{\"style\":${quote(name)},\"won\":$won,\"of\":$played,\"different\":${kinds.len()},\"level_count\":${from.count},\"runs\":[${std.text.join(rows,",")}],\"levels\":[${std.text.join(levels,",")}],\"warnings\":[${short_runs(played,many,first) ?? ""}]}\n"
+    .Some("{\"style\":${quote(name)},\"won\":$won,\"of\":$played,\"different\":${kinds.len()},\"level_count\":${from.count},\"runs\":[${std.text.join(rows,",")}],\"levels\":[${std.text.join(levels,",")}],\"warnings\":[${short_runs(played,many,first) ?? ""}]}\n")
 }
 
 priv fn short_runs(played:u32,many:u32,first:u32) -> Option<str> {

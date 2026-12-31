@@ -22,6 +22,16 @@ pub struct FrameStats {
     pub stage_mean_ns: [u64; 4] = [0u64; 4]
 }
 
+/// CPU wall and stage timings for one completed frame, numbered from zero.
+/// Asynchronous GPU results can arrive several frames late and are included
+/// only in the summary. They cannot be attributed to the current CPU frame.
+@derive(Copy)
+pub struct FrameSample {
+    pub frame: u64
+    pub wall_ns: u64
+    pub stage_ns: [u64; 4]
+}
+
 pub struct Profiler {
     priv capacity: u64
     priv budget_ns: u64
@@ -70,6 +80,20 @@ pub fn end_frame(mut p: Profiler, frame_ns: u64, gpu_ns: u64) {
     if p.count < p.capacity { p.count += 1 }
     p.frames += 1
     if p.budget_ns > 0 && frame_ns > p.budget_ns { p.hitches += 1 }
+}
+
+/// Read a completed frame without allocating or sorting. A missing sample
+/// has either fallen out of the window or has yet to be committed.
+pub fn sample_at(p: Profiler, frame: u64) -> Option<FrameSample> {
+    if frame >= p.frames { return .None }
+    let age = p.frames - frame
+    if age > p.count { return .None }
+    let slot = (p.cursor + p.capacity - age) % p.capacity
+    let stages = [0u64; 4]
+    for s in 0u64..STAGE_COUNT {
+        stages[s] = p.stages[slot * STAGE_COUNT + s]
+    }
+    .Some(FrameSample { frame, wall_ns: p.samples[slot], stage_ns: stages })
 }
 
 priv fn percentile(sorted: Vec<u64>, num: u64, den: u64) -> u64 {

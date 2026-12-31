@@ -84,3 +84,22 @@ test "Saved square at 512 placements respects the shared history budget" {
     assert log.rows[HISTORY_LIMIT-1].removed_id>0
     assert !history_square(mut log,31,-32,"",text.replace("512 0 0\n","513 0 0\n"))
 }
+
+test "Studio measures the land on the same triangles as the rules" {
+    let l=play.Land { hills:true }
+    let n=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    let ground:Vec<i16> = []
+    let heights=surface.grid_map()
+    for k in 0i32..65 { for i in 0i32..65 {
+        let high=(i*i*7+k*k*3+i*k)%900-200
+        ground.push(high.to_i16())
+        heights[((k+992)*2049+i+992).to_u64()]=surface.GRID_Y.to_f32()+high.to_f32()*0.01
+    } }
+    l.put(n,[])
+    l.shape(n,ground.view_of())
+    for k in 0i32..400 {
+        let x=(k%20).to_f64()*6.1-58.3
+        let z=(k/20).to_f64()*5.9-55.7
+        assert (surface.height(heights,x,z)-surface.GRID_Y-play.ground_seen(l,x,z)).abs()<0.00001
+    }
+}

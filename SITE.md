@@ -6,6 +6,28 @@ Rotate, move, resize, select another model or undo a change. The report updates 
 
 The strip represents an assumed entrance. Check the asset's orientation before treating it as the actual doorway. The audit is advisory. It never saves, moves a model, blocks a valid edit or changes the simulation.
 
+## In a game
+
+A game has no island. There **Check** asks the rules themselves, on the first tick, so it knows the same ground, hollows, water, walls and streamed scenery that a player meets. It also says **Outside the play area**. A level that cannot start yet has no answer, and **Play** says why. While a large world loads, the report follows as soon as the squares below are there.
+
+Agents ask with `project_audit_site` and get what Studio shows. This works in a game, in a large world, for a thing of its squares and for a free scene on the grid:
+
+```json
+{"project": "hills", "revision": "REV", "id": 7, "near": 25}
+```
+
+`near` also lists up to 8 places within so many metres where the same thing would be clear together with the strip before it, the nearest first. Each has `x`, `z`, `distance`, `low` and `high`. Move the thing there with an `edit`.
+
+A road, a brook or a path is checked before it is made. Give `through` instead of `id`, with the points that you would give to `paint` or `stream`. The check follows the same curve, `width` metres wide:
+
+```json
+{"project": "hills", "revision": "REV", "through": [[-40, 0], [10, 25], [70, 20]], "width": 4}
+```
+
+`way` has `length`, `low`, `high`, the steepest `grade`, the deepest water `deep` and `clear`. If it is not clear, `trouble` names each bad stretch: `from` and `to` in metres along the way, its first place `x` and `z`, `why` (`steep`, `flooded`, `blocked`, `outside`) and the `blocker`. A way may have 24 points and about 8 km.
+
+With `operations` both look at a proposal. They change nothing.
+
 For a repeatable capture of the third building in a fresh Rime Sound Tempest project, run the command below. The PNG includes the Workbench and its project path. Check it for private directory names before sharing.
 
 ```sh
@@ -61,7 +83,11 @@ Here the lighthouse has ID 1. Move it to X = −228 in the operations, repeat th
 | `flooded` | Any ground below the 0.5 m placement margin above sea level. |
 | `steep` | Grade above 0.5. This is an authoring guideline. |
 | `blocker` | Lowest ID of an overlapping placement. Zero means no overlap. Shared edges alone are clear. |
-| `clear` | All three checks pass in this area. |
+| `deep` | Games only: the deepest water in metres. `flooded` is more than 0.05. |
+| `outside` | Games only: a part lies beyond the play area. |
+| `clear` | All checks pass in this area. |
+
+In a game `blocker` is the lowest number of a thing that stands in the way at its height. Zones, templates, floors up to 0.35 m, which a player steps onto, and whatever hangs above are not in the way. Things of a large world have their own large numbers. What moves counts where it starts.
 
 Survey clips the actual 2 m terrain triangles against each rotated rectangle. Only triangles with positive intersection area contribute slope. Tiny overlaps are ignored for numerical stability (twice area ≤ 1e−10 m² for terrain and separation margin 1e−9 m for model boxes). Each placement uses its normalized model's maximum absolute X and Z times authored height. The overlap check is horizontal and ignores openings, vertical separation and runtime actors. A passing result does not guarantee a level foundation, a traversable route or mission completion. Check gameplay separately.
 

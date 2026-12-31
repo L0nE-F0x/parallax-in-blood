@@ -15,9 +15,9 @@ uniform int LIGHTS;
 #define TIME look[0].w
 #define SUN_WAY look[1].xyz
 #define SHADE look[1].w
-#define SUN look[2].rgb
+#define SUN (CINEMA?look[2].rgb*1.3:look[2].rgb)
 #define EXPOSURE look[2].w
-#define ABOVE look[3].rgb
+#define ABOVE (CINEMA?look[3].rgb*.8:look[3].rgb)
 #define NIGHT look[3].w
 #define BELOW look[4].rgb
 #define FOG look[4].w
@@ -36,6 +36,16 @@ uniform int LIGHTS;
 #define DEPTH look[19].w
 #define RAIN_TIME look[22].w
 #define RAIN look[23].w
+// The cinematic look. SATURATION is 0 in the classic look and 1 is as picked.
+// SHAFTS and BLOOM are shares of the usual strength.
+#define SATURATION look[10].w
+#ifdef CLASSIC
+#define CINEMA false
+#else
+#define CINEMA (SATURATION>0.)
+#endif
+#define SHAFTS look[20].w
+#define BLOOM look[21].w
 const int LAMPS=6; // xyz and radius from look[12], colours from look[18]
 
 // Whole numbers, so every GPU draws the same patches and stars.
@@ -46,13 +56,64 @@ float value(vec2 p){
   return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
 }
 float speckle(vec2 p){return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715))));}
+// Loose stones, one to a cell and wholly inside it, so no neighbour is asked.
+// Slope in xy, tone in z, cover in w. `share` of the cells have one, `px` is a
+// pixel in cells. They fade out where they would be smaller than a few pixels.
+vec4 stones(vec2 p,float share,float px){
+  float seen=1.-smoothstep(.12,.3,px);
+  vec2 i=floor(p),f=p-i;
+  if(seen<=0.||hash(i+91.)>share)return vec4(0.);
+  float size=mix(.16,.44,hash(i+57.)),turn=hash(i+23.)*6.283;
+  vec2 d=(f-mix(vec2(size),vec2(1.-size),vec2(hash(i+13.),hash(i+29.))))/size;
+  float c=cos(turn),s=sin(turn);
+  vec2 e=vec2(c*d.x-s*d.y,(s*d.x+c*d.y)*1.35);
+  float r=sqrt(length(e*e)),edge=px/size+.12; // rounder than a square, flatter than a ball
+  return vec4(d*r*r,hash(i+71.),1.-smoothstep(1.-edge,1.,r))*seen;
+}
+// Gravel in bare earth, as relief for the sun and lamps and as a change of tone.
+vec3 gravel(vec3 c,vec2 p,float px,float share,inout vec3 n){
+  vec2 q=mat2(.8,.6,-.6,.8)*p;
+  // Clods between the stones.
+  float near=(1.-smoothstep(.012,.06,px))*min(1.,share*2.2);
+  if(near>0.){
+    vec2 e=q*11.;
+    float a=value(e),x=value(e+vec2(.35,0.))-a,z=value(e+vec2(0.,.35))-a;
+    n.xz-=vec2(.8*x+.6*z,-.6*x+.8*z)*.9*near;c*=1.+.5*(a-.5)*near;
+  }
+  vec4 grit=stones(p*17.+3.,min(1.,share*1.5),px*17.),big=stones(q*4.6,share*.75,px*4.6);
+  vec3 grey=vec3(dot(c,vec3(.33)))*vec3(1.08,1.,.9);
+  c=mix(c,mix(c,grey,.6)*(.68+.7*grit.z),.75*grit.w);
+  c=mix(c,mix(c,grey,.75)*(.68+.6*big.z),big.w);
+  n.xz+=grit.xy*grit.w*.8+vec2(.8*big.x+.6*big.y,-.6*big.x+.8*big.y)*big.w*1.1;
+  n=normalize(n);
+  return c;
+}
+
+// Bare earth in a meadow, 0 to 1. It is rare, has bays and tongues instead of a
+// round outline, and comes more often where the land leans. Ground and grass ask alike.
+float bareAt(vec2 p,float lean){
+  float more=.34*smoothstep(.03,.2,lean);
+  float place=value(p*.13+31.);
+  if(place+more<.6)return 0.;
+  vec2 q=p+3.4*vec2(value(p*.43+3.),value(p*.43+57.));
+  return smoothstep(.69,.93,.62*place+.38*value(q*.8)+more);
+}
 
 // Khronos PBR Neutral: colours stay as they were picked and only highlights
 // above .76 roll off. It takes a little white out of dark colours, which makes
 // them deep and rich. All of it turns black holes into shadows, so DEPTH says
 // how much, always below 1.
+// The cinematic look first adds a little contrast around middle grey and cools
+// the shadows. Hues stay where they were picked.
+vec3 graded(vec3 c){
+  float y=max(1e-4,dot(c,vec3(.2126,.7152,.0722)));
+  c=max(vec3(0.),mix(vec3(y),c,SATURATION*1.05));
+  c*=clamp(pow(y/.3,.16),.7,1.07);
+  return c*mix(vec3(.985,.998,1.03),vec3(1.012,1.,.98),smoothstep(.02,.3,y));
+}
 vec3 curve(vec3 c){
   c=max(c,vec3(0.));
+  if(CINEMA)c=graded(c);
   float x=min(c.r,min(c.g,c.b));
   c-=DEPTH*(x<.08?x-6.25*x*x:.04);
   float peak=max(c.r,max(c.g,c.b));
@@ -102,6 +163,46 @@ float spotlight(vec3 p,vec3 n,vec3 toLight,float edge){
               textureLod(spotDepth,s+e,0.)+textureLod(spotDepth,s-e,0.));
 }
 #endif
+#ifdef PX_SHADES
+// Six sides of a cube around up to four lamps, one lamp to a row. The hosts
+// draw them for the cinematic look, play/shades.blood chooses.
+#ifdef GL_ES
+uniform highp sampler2DShadow lampDepth;
+layout(std140) uniform Shades{vec4 shades[4];};
+#else
+uniform sampler2DShadow lampDepth;
+uniform vec4 shades[4]; // light from 1, weight, near, reach
+#endif
+vec4 lampSide(vec3 q){ // across, up, forward and the number of the side
+  vec3 a=abs(q);
+  if(a.x>=a.y&&a.x>=a.z)return q.x>0.?vec4(q.z,q.y,a.x,0.):vec4(-q.z,q.y,a.x,1.);
+  if(a.y>=a.z)return q.y>0.?vec4(q.x,q.z,a.y,2.):vec4(-q.x,q.z,a.y,3.);
+  return q.z>0.?vec4(-q.x,q.y,a.z,4.):vec4(q.x,q.y,a.z,5.);
+}
+float lampShade(int i,vec3 n,vec3 toLight){
+  if(!CINEMA)return 1.;
+  for(int row=0;row<4;row++){
+    vec4 s=shades[row];
+    if(int(s.x)!=i+1)continue;
+    float size=float(textureSize(lampDepth,0).y)*.25,k=1.-8./512.;
+    float far=max(abs(toLight.x),max(abs(toLight.y),abs(toLight.z))),texel=2.*far/(size*k);
+    float slope=1.-clamp(dot(n,toLight)*inversesqrt(dot(toLight,toLight)+1e-6),0.,1.);
+    vec4 side=lampSide(n*texel*(.7+1.6*slope)-toLight);
+    if(side.z<=s.z||side.z>=s.w)return 1.;
+    vec2 at=side.xy/side.z*k*.5+.5;
+    float level=(s.w-s.z*s.w/side.z)/(s.w-s.z)-.0004,e=1./size,seen=0.;
+    // Eight filtered reads on a spiral, held inside this side.
+    vec2 way=vec2(1.,0.);
+    for(int j=0;j<8;j++){
+      vec2 q=clamp(at+way*(2.2*e*sqrt((float(j)+.5)/8.)),vec2(.75*e),vec2(1.-.75*e));
+      way=mat2(-.7373688,.6754903,-.6754903,-.7373688)*way;
+      seen+=.125*textureLod(lampDepth,vec3((q+vec2(side.w,float(row)))*vec2(1./6.,.25),level),0.);
+    }
+    return mix(1.,seen,s.y);
+  }
+  return 1.;
+}
+#endif
 vec3 lamps(vec3 p,vec3 n){
   vec3 c=vec3(0.);
   for(int i=0;i<LAMPS;i++){
@@ -119,6 +220,9 @@ vec3 lamps(vec3 p,vec3 n){
     if(b.w>-1.5)fall*=smoothstep(b.w,e.w,-dot(d,e.xyz)*near);
 #ifdef PX_SPOT
     if(i+1==SPOT_SLOT&&fall>0.)fall*=spotlight(p,n,d*near,b.w);
+#endif
+#ifdef PX_SHADES
+    if(fall>.001)fall*=lampShade(i,n,d);
 #endif
     c+=b.rgb*fall;
   }
@@ -138,8 +242,17 @@ float landing(vec2 cell,out vec2 hit,out float strength){
 
 //# shade
 float shadowAt(vec3 p,vec3 n);
-float sunlit(vec3 p,vec3 n){return mix(1.,shadowAt(p,n),SHADE);}
+float sunlit(vec3 p,vec3 n){return mix(1.,shadowAt(p,n),CINEMA?.4+.6*SHADE:SHADE);}
 
+// Light from everywhere. The ground gives back the colour it has where the sun
+// reaches it, most to what is low and faces down.
+vec3 around(vec3 n,float high){
+  if(!CINEMA)return mix(BELOW,ABOVE,.5+.5*n.y);
+  vec3 soil=SOIL*(ABOVE*.8+SUN*(.62*max(0.,SUN_WAY.y)));
+  vec3 low=mix(BELOW*.66,soil,.42/(1.+.3*max(0.,high)));
+  float side=1.-abs(n.y);
+  return mix(low,ABOVE*1.04,.5+.5*n.y)+HORIZON*(.04*side*side)*(1.-.6*NIGHT);
+}
 //# goal
 // A closed goal can include an emissive marker in the model itself. Tone
 // down its brightest materials without hiding the shape or changing assets.
@@ -153,6 +266,9 @@ vec3 waitingGoal(vec3 lit,vec3 glow){
 //# surface
 // A model at `at` in colour c. `foot` is the height it stands at, `cavity` 1
 // or a baked occlusion.
+// How much light comes through from the other side, 0..1. A shader with leaves
+// sets it before it asks for the light.
+float thin=0.;
 vec3 surfaceLight(vec3 at,vec3 n,vec3 v,vec3 c,float rough,float metal,float cavity,float foot){
   // Water darkens porous materials and smooths the upper faces first.
   if(RAIN!=0.){
@@ -161,10 +277,16 @@ vec3 surfaceLight(vec3 at,vec3 n,vec3 v,vec3 c,float rough,float metal,float cav
     rough*=1.-.55*wet;
   }
   rough=clamp(rough,.09,1.);
-  float nl=max(dot(n,SUN_WAY),0.),nv=max(dot(n,v),.02),sun=nl>0.?nl*sunlit(at,n):0.;
+  float nl=max(dot(n,SUN_WAY),0.),nv=max(dot(n,v),.02);
+#ifdef CLASSIC
+  float sun=nl>0.?nl*sunlit(at,n):0.;
+#else
+  // One look at the shadow serves the lit face and what shines through a leaf.
+  float side=dot(n,SUN_WAY),lit=side>0.||(thin>0.&&CINEMA)?sunlit(at,side>0.?n:-n):0.,sun=nl*lit;
+#endif
   // An object is darker at its foot, which seats it on the floor.
   float settle=cavity*mix(.58,1.,smoothstep(0.,.55,at.y-foot));
-  vec3 ambient=mix(BELOW,ABOVE,.5+.5*n.y)*settle,glow=lamps(at,n);
+  vec3 ambient=around(n,at.y)*settle,glow=lamps(at,n);
   vec3 h=normalize(v+SUN_WAY);
   float a=rough*rough,nh=max(dot(n,h),0.),d=nh*nh*(a*a-1.)+1.;
   float lobe=a*a/(d*d*(.5+rough)*4.*max(.12,pow(max(dot(SUN_WAY,h),0.),2.)));
@@ -174,6 +296,13 @@ vec3 surfaceLight(vec3 at,vec3 n,vec3 v,vec3 c,float rough,float metal,float cav
   vec3 color=c*(1.-metal)*(ambient+SUN*sun+glow);
   color+=min(lobe,6.)*f0*SUN*sun+mirror*fresnel*settle*(1.-.45*rough);
   color+=c*metal*(ambient*.35+glow*.6);
+#ifndef CLASSIC
+  // The sun behind a leaf shines through it, yellower and brightest towards it.
+  if(CINEMA&&thin>0.&&side<0.){
+    float glare=pow(max(0.,dot(-v,SUN_WAY)),6.);
+    color+=thin*c*vec3(1.12,1.1,.62)*SUN*(lit*(.7*glare*sqrt(-side)-.5*side));
+  }
+#endif
   // A soft edge of sky light separates actors from a busy floor.
   return color+ABOVE*c*(.42*pow(1.-nv,3.)*(.4+.6*max(0.,n.y+.3)));
 }
@@ -195,6 +324,11 @@ bool opened(vec3 p,vec2 pixel,bool inside){
   float cut=(1.-smoothstep(.48,.95,off))*smoothstep(.15,.5,(far-along)/HERO_TALL)*smoothstep(.02,.2,(p.y-HERO.y)/HERO_TALL);
   return cut>speckle(pixel);
 }
+
+// The same for something that covers the view as a whole. A tag holds what a
+// model does in front of the player (1 opens, 2 is a closed goal) plus 4 for
+// each of 31 steps in which it goes away.
+bool veiled(int tag,vec2 pixel){return float(tag>>2)>speckle(pixel)*31.;}
 
 //# cast
 // Both players use orthographic light cameras, with different spans and depths.
@@ -249,6 +383,43 @@ float castFilter(vec3 s,float size,float depth){
   float ratio=clamp((1.-farLit)/max(1.-soft,.001),0.,1.);
   return mix(textureLod(shadowMap,s,0.),soft,.2+.8*ratio);
 }
+// The cinematic sun: sharp where a thing touches the ground, softer the farther
+// away it is. One fixed spiral of samples, so there is no grain, and an edge
+// stays where it is while the camera moves. `slope` is how the depth of the
+// receiving plane changes for one texel, `metre` one metre of depth, and `wide`
+// the texels in a metre.
+float softSun(highp sampler2DShadow map,vec3 s,vec2 texel,vec4 area,vec2 slope,float metre,float wide){
+  const mat2 turn=mat2(-.7373688,.6754903,-.6754903,-.7373688);
+  float reach=min(20.,.30*wide),near=0.,mid=0.,far=0.;
+  vec2 way=vec2(1.,0.);
+  for(int i=0;i<8;i++){
+    vec2 o=way*(reach*(float(i)+.3)/8.);way=turn*way;
+    near+=1.-textureLod(map,vec3(clamp(s.xy+o*texel,area.xy,area.zw),s.z+dot(slope,o)),0.);
+  }
+  if(near<=0.)return 1.;
+  way=vec2(1.,0.);
+  for(int i=0;i<4;i++){
+    vec2 o=way*(reach*(float(i)+.3)/4.);way=turn*way;
+    vec3 q=vec3(clamp(s.xy+o*texel,area.xy,area.zw),s.z+dot(slope,o));
+    mid+=1.-textureLod(map,q-vec3(0.,0.,.5*metre),0.);
+    far+=1.-textureLod(map,q-vec3(0.,0.,2.5*metre),0.);
+  }
+  // From the shares of near and far blockers to a mean distance in metres.
+  float away=.12+min(6.,2.*(.9*mid+5.*far)/near);
+  float r=clamp(away*(.028+.03*max(0.,CLOUDS-.35))*wide,1.1,reach),lit=0.;
+  for(int i=0;i<16;i++){
+    vec2 o=way*(r*sqrt((float(i)+.5)/16.));way=turn*way;
+    lit+=textureLod(map,vec3(clamp(s.xy+o*texel,area.xy,area.zw),s.z+dot(slope,o)),0.);
+  }
+  return lit*.0625;
+}
+// Depth of a plane with this normal for one texel to the right and up.
+vec2 planeSlope(mat4 frame,vec3 n,float texel){
+  vec3 x=vec3(frame[0].x,frame[1].x,frame[2].x),y=vec3(frame[0].y,frame[1].y,frame[2].y),z=vec3(frame[0].z,frame[1].z,frame[2].z);
+  float span=length(z),into=dot(n,z)/span;
+  if(abs(into)<.15)into=into<0.?-.15:.15;
+  return -vec2(dot(n,x)/length(x),dot(n,y)/length(y))/into*(texel*.5*span);
+}
 // XYZ are the biased comparison coordinates, W the filtered visibility.
 // A negative X marks a receiver facing away (-1) or beyond this map (-2).
 vec4 castPoint(vec3 p,vec3 n){
@@ -271,7 +442,8 @@ vec4 castPoint(vec3 p,vec3 n){
   float depth=.5*length(vec3(frame[0].z,frame[1].z,frame[2].z));
   s.z-=.30*texel*depth;
   float rim=max(abs(s.x-.5),abs(s.y-.5));
-  return vec4(s,mix(castFilter(s,size,depth),1.,smoothstep(.42,.5,rim)));
+  float seen=CINEMA&&size>=1536.?softSun(shadowMap,s,vec2(1./size),vec4(0.,0.,1.,1.),planeSlope(frame,n,texel),depth,1./texel):castFilter(s,size,depth);
+  return vec4(s,mix(seen,1.,smoothstep(.42,.5,rim)));
 }
 float castAt(vec3 p,vec3 n){return castPoint(p,n).w;}
 
@@ -341,6 +513,15 @@ float landTile(vec3 q,float which){
 }
 // Moving the receiver along its normal by a texel or two removes acne from
 // slopes. The far tile has texels four times as wide.
+float landSoft(vec3 q,float which,vec3 n){
+  mat4 frame=landLights[int(which)];
+  vec2 texel=1./vec2(textureSize(landShadow,0));
+  float m=2./(length(vec3(frame[0].x,frame[1].x,frame[2].x))*float(textureSize(landShadow,0).y));
+  float metre=.5*length(vec3(frame[0].z,frame[1].z,frame[2].z));
+  q.x=(q.x+which)*.5;
+  return softSun(landShadow,q,texel,vec4(.5*which+texel.x,0.,.5*which+.5-texel.x,1.),planeSlope(frame,n,m),metre,1./m);
+}
+#ifdef CLASSIC
 float landShade(vec3 p,vec3 n){
   vec3 q=.5+.5*(landLights[0]*vec4(p+n*.07,1.)).xyz,e=abs(q-.5);
   if(max(e.x,max(e.y,e.z))<.488)return landTile(q,0.);
@@ -349,6 +530,124 @@ float landShade(vec3 p,vec3 n){
   float edge=max(e.x,max(e.y,e.z));
   return edge>=.49?1.:mix(landTile(q,1.),1.,smoothstep(.40,.49,edge));
 }
+#else
+float landShade(vec3 p,vec3 n){
+  float which=0.;
+  vec3 q=.5+.5*(landLights[0]*vec4(p+n*.07,1.)).xyz,e=abs(q-.5);
+  if(max(e.x,max(e.y,e.z))>=.488){
+    which=1.;
+    q=.5+.5*(landLights[1]*vec4(p+n*.34,1.)).xyz;
+    e=abs(q-.5);
+  }
+  float edge=max(e.x,max(e.y,e.z));
+  if(which>0.&&edge>=.49)return 1.;
+  float seen=CINEMA&&textureSize(landShadow,0).y>=1536?landSoft(q,which,n):landTile(q,which);
+  return which>0.?mix(seen,1.,smoothstep(.40,.49,edge)):seen;
+}
+#endif
+
+//# hills
+// Land with a shape. One texel holds the height of each line of heights in
+// whole centimetres, wrapped around every 2048 m. A program defines HILLS
+// before it takes in this file, and one without it draws flat ground at y 0.
+uniform highp isampler2D heightMap;
+float landLine(ivec2 c){return float(texelFetch(heightMap,(c+32)&1023,0).r)*.01;}
+// The two triangles of play/terrain.blood.
+float landHigh(vec2 p){
+  vec2 c=floor(p*.5),f=p*.5-c;
+  ivec2 i=ivec2(c);
+  float b=landLine(i+ivec2(1,0)),d=landLine(i+ivec2(0,1));
+  if(f.x+f.y<=1.){float a=landLine(i);return a+f.x*(b-a)+f.y*(d-a);}
+  float e=landLine(i+ivec2(1,1));
+  return e+(1.-f.x)*(d-e)+(1.-f.y)*(b-e);
+}
+// 1 less the height of the normal, over four metres.
+float landLean(vec2 p){
+  vec2 s=vec2(landHigh(p+vec2(2.,0.))-landHigh(p-vec2(2.,0.)),landHigh(p+vec2(0.,2.))-landHigh(p-vec2(0.,2.)))*.25;
+  return 1.-inversesqrt(1.+dot(s,s));
+}
+
+//# soil
+// The creator's own pictures on the ground, see play/soils.blood. A program
+// takes this part in before `map` and `ground`, and pays nothing until it
+// defines SOILS. One layer of the three pictures for each surface:
+// colour, relief, and occlusion with roughness.
+#ifdef SOILS
+uniform highp sampler2DArray soilColour,soilRelief,soilMatter;
+// Two rows for grass, woods, path and steep: tiles per metre, strength, relief
+// or 0, 1 with a picture of the matter and 2 more to hide the repeat. Then the
+// tint and the layer.
+uniform vec4 soils[8];
+// How the ground and its height change from one pixel to the next.
+vec2 soilX=vec2(0.),soilY=vec2(0.),soilRise=vec2(0.);
+float soilOn(int which){return soils[which*2].y;}
+// The colour of a surface at p metres. n gets its relief along x and up the
+// picture, matter its occlusion and roughness.
+vec3 soilAt(int which,vec2 p,vec2 dx,vec2 dy,out vec2 n,out vec2 matter){
+  vec4 a=soils[which*2],b=soils[which*2+1];
+  vec2 q=p*a.x;dx*=a.x;dy*=a.x;
+  n=vec2(0.);matter=vec2(1.,.9);
+  float layer=b.w,k=0.;
+  vec2 o=vec2(0.),t=vec2(0.);
+  bool roam=a.w>1.5;
+  // Two copies of the picture from different places, and between them the one
+  // that is more of a colour. No eye finds the step from one tile to the next.
+  if(roam){
+    float at=value(q*.62+layer*17.)*5.+value(q*.21+3.)*4.;
+    float i=floor(at);
+    k=at-i;
+    o=vec2(hash(vec2(i,layer)),hash(vec2(i+31.,layer)));
+    t=vec2(hash(vec2(i+1.,layer)),hash(vec2(i+32.,layer)));
+  }
+  vec3 c=textureGrad(soilColour,vec3(q+o,layer),dx,dy).rgb;
+  if(roam){
+    vec3 e=textureGrad(soilColour,vec3(q+t,layer),dx,dy).rgb;
+    k=smoothstep(.25,.75,k+.35*dot(e-c,vec3(1.)));
+    c=mix(c,e,k);
+  }
+  if(a.z>0.){
+    vec2 r=textureGrad(soilRelief,vec3(q+o,layer),dx,dy).xy;
+    if(roam)r=mix(r,textureGrad(soilRelief,vec3(q+t,layer),dx,dy).xy,k);
+    n=(r*2.-1.)*a.z;
+  }
+  if(mod(a.w,2.)>.5){
+    matter=textureGrad(soilMatter,vec3(q+o,layer),dx,dy).rg;
+    if(roam)matter=mix(matter,textureGrad(soilMatter,vec3(q+t,layer),dx,dy).rg,k);
+  }
+  return c*b.rgb*matter.x;
+}
+float soilGloss(float rough){return .5*(1.-rough)*(1.-rough);}
+// A surface that lies flat over c. `share` is how much of it is here.
+vec3 soilOver(int which,vec3 c,vec2 p,float share,inout vec3 n,inout float gloss){
+  share*=soilOn(which);
+  if(share<=.002)return c;
+  vec2 r,matter;
+  vec3 e=soilAt(which,p,soilX,soilY,r,matter);
+  n=normalize(mix(n,vec3(r.x,1.,-r.y),share));
+  gloss=mix(gloss,soilGloss(matter.y),share);
+  return mix(c,e,share);
+}
+// The same on a wall of land with the normal m, seen from the side.
+vec3 soilWall(vec3 c,vec3 at,vec3 m,float share,inout vec3 n,inout float gloss){
+  share*=soilOn(3);
+  if(share<=.002)return c;
+  float side=smoothstep(.35,.65,abs(m.x)/max(1e-4,abs(m.x)+abs(m.z)));
+  vec3 e=vec3(0.),bump=vec3(0.);
+  float rough=0.;
+  vec2 r,matter;
+  if(side<.999){
+    e+=(1.-side)*soilAt(3,vec2(at.x,-at.y),vec2(soilX.x,-soilRise.x),vec2(soilY.x,-soilRise.y),r,matter);
+    bump+=(1.-side)*vec3(r.x,r.y,0.);rough+=(1.-side)*matter.y;
+  }
+  if(side>.001){
+    e+=side*soilAt(3,vec2(at.z,-at.y),vec2(soilX.y,-soilRise.x),vec2(soilY.y,-soilRise.y),r,matter);
+    bump+=side*vec3(0.,r.y,r.x);rough+=side*matter.y;
+  }
+  n=normalize(n+bump*share);
+  gloss=mix(gloss,soilGloss(rough),share);
+  return mix(c,e,share);
+}
+#endif
 
 //# map
 // The ground map of a large world: metres to the middle of a road (up to 32),
@@ -360,22 +659,51 @@ uniform vec4 land;
 #define MAP_THERE true
 #endif
 // How well grass grows here.
+// Roads and water go on for as far as they are known, and not along the edge of the picture.
+vec4 ended(vec4 m,vec2 p){
+  float away=length(max(max(land.xy-p,p-land.xy-land.z),0.));
+  return m-vec4(away/32.,0.,away/64.,0.);
+}
 float fertile(vec2 p){
   if(!(MAP_THERE))return 1.;
-  vec4 m=textureLod(groundMap,(p-land.xy)/land.z,0.);
+  vec4 m=ended(textureLod(groundMap,(p-land.xy)/land.z,0.),p);
   return smoothstep(3.2,5.,(1.-m.r)*32.)*step((m.b-.5)*64.,-7.)*(1.-smoothstep(.15,.5,m.a));
 }
 vec3 mapped(vec3 c,vec2 p,vec2 w,inout vec3 n,inout float gloss){
-  vec4 m=texture(groundMap,(p-land.xy)/land.z);
+  vec4 m=ended(texture(groundMap,(p-land.xy)/land.z),p);
   float mid=value(p*.31+9.),fine=mix(value(p*2.7),.5,smoothstep(.12,.5,max(w.x,w.y)));
   c*=.82+.36*m.g;
   // Needles and old leaves under the trees.
   float woods=smoothstep(.1,.62,m.a+.22*(mid-.5));
+#ifdef SOILS
+  vec3 litter=(dot(c,vec3(.33))*vec3(1.05,.8,.42)+c*.25)*(.62+.3*mid+.2*fine);
+  c=mix(c,litter,woods*(1.-soilOn(1)));
+  c=soilOver(1,c,p,woods,n,gloss);
+#else
   c=mix(c,(dot(c,vec3(.33))*vec3(1.05,.8,.42)+c*.25)*(.62+.3*mid+.2*fine),woods);
+#endif
   float road=(1.-m.r)*32.+(mid-.5)*1.3+(fine-.5)*.5;
+  float px=max(w.x,w.y),middle=(1.-m.r)*32.;
   vec3 earth=mix(vec3(.30,.215,.13),vec3(.40,.31,.20),fine)*(.74+.35*mid);
+  float bare=1.-smoothstep(3.,4.3,road);
+  if(bare>0.){
+    // Wheels press two tracks and push the gravel to the sides.
+    float track=(1.-smoothstep(.2,.75,abs(middle-1.05-.3*(mid-.5))))*(1.-smoothstep(.3,1.2,px));
+    earth*=1.-.17*track;
+#ifdef SOILS
+    float own=soilOn(2);
+    if(own<1.)earth=gravel(earth,p,px,bare*mix(.62,.12,track)*(1.-own),n);
+    earth=soilOver(2,earth,p,1.,n,gloss)*(1.-.12*track*own);
+#else
+    earth=gravel(earth,p,px,bare*mix(.62,.12,track),n);
+#endif
+  }
   earth=mix(earth,c,.35*(1.-smoothstep(.25,.95,road)));
-  c=mix(earth,c,smoothstep(3.,4.3,road));
+  // The edge is not a blur: one tuft after another stands in the earth, and shades it.
+  float tufts=mix(.55*value(p*6.3+7.)+.45*value(p*17.),.5,smoothstep(.03,.15,px)),soft=.08+2.*px;
+  float open=bare*1.1-.05-tufts;
+  earth*=1.-.35*(1.-smoothstep(0.,.3,open))*(1.-smoothstep(.02,.1,px));
+  c=mix(c,earth,bare>0.?smoothstep(-soft,soft,open):0.);
   float depth=(m.b-.5)*64.+(mid-.5)*2.2+(fine-.5)*.5;
   c=mix(c,vec3(.46,.38,.25)*(.8+.35*fine),smoothstep(-6.5,-2.5,depth));
   float wet=smoothstep(-.6,.5,depth);
@@ -408,7 +736,171 @@ vec3 skyView(vec3 d){
   return beam+mix(c,mix(HORIZON*1.05+SUN*.12,vec3(dot(HORIZON,vec3(.33))),.3),cloud*mix(.7,.22,NIGHT));
 }
 
+//# bed
+#ifdef HILLS
+// What the ground pass knows about the land at its pixel. Hollows and all that
+// is drawn on the ground count from there.
+float landY=0.;
+vec3 landN=vec3(0.,1.,0.);
+#endif
+// Hollows in the ground for streams and ponds. bedDeep() is hollow() of
+// play/beds.blood, line for line, so a picture and the rules agree. The rows are
+// from bed_rows() there. A program without this part draws flat ground.
+uniform vec4 beds[50];
+int bedRow[12];         // the pieces of a curve that dig here, and how deep they may
+float bedMost[12];
+int bedCount=0;
+vec3 bedHit=vec3(0.);   // the ground that the eye sees, not bent by water
+float bedHash(ivec2 c){
+  uint h=uint(c.x)*374761393u+uint(c.y)*668265263u;
+  h=(h^(h>>13u))*1274126177u;
+  return float((h^(h>>16u))&65535u)/65535.;
+}
+float bedNoise(vec2 p){
+  vec2 i=floor(p),f=p-i;
+  ivec2 c=ivec2(i);
+  f=f*f*(3.-2.*f);
+  return mix(mix(bedHash(c),bedHash(c+ivec2(1,0)),f.x),mix(bedHash(c+ivec2(0,1)),bedHash(c+ivec2(1,1)),f.x),f.y);
+}
+// The piece that ends at row i: where it begins, or -1 when none ends here.
+int bedStart(int i,int count){
+  if(beds[4+i].z>=0.)return i-1;
+  return i+1>=count||beds[5+i].z<0.?i:-1;
+}
+float bedAlong(vec2 p,vec2 a,vec2 e){
+  float l=dot(e,e);
+  return l>1e-6?clamp(dot(p-a,e)/l,0.,1.):0.;
+}
+// Collects what lies within `far` metres. Call it before bedDeep. In a wide pond
+// more pieces reach a place than there is room for: those that may dig deepest stay.
+void bedNear(vec2 p,float far){
+  bedCount=0;
+  int count=int(beds[0].x);
+  if(count==0||any(lessThan(p+far,beds[1].xy))||any(greaterThan(p-far,beds[1].zw)))return;
+  for(int i=0;i<count;i++){
+    int j=bedStart(i,count),k=bedCount;
+    if(j<0)continue;
+    vec4 a=beds[4+j],b=beds[4+i];
+    vec2 e=b.xy-a.xy;
+    float t=bedAlong(p,a.xy,e),wide=far+1.5*max(abs(a.z),abs(b.z));
+    vec2 d=p-a.xy-e*t;
+    float off=dot(d,d);
+    if(off>=wide*wide)continue;
+    wide=far+mix(abs(a.z),abs(b.z),t);
+    float side=1.-off/(wide*wide),most=side>0.?mix(mod(a.w,8.),mod(b.w,8.),t)*side*side*(3.-2.*side):side;
+    if(k<12)bedCount++;
+    else{
+      k=0;
+      for(int q=1;q<12;q++)if(bedMost[q]<bedMost[k])k=q;
+      if(bedMost[k]>=most)continue;
+    }
+    bedRow[k]=i;bedMost[k]=most;
+  }
+}
+float bedDeep(vec2 p){
+  if(bedCount==0)return 0.;
+  int count=int(beds[0].x);
+  float fine=bedNoise(vec2(p.x*1.1+40.,p.y*1.1)),wander=.65*bedNoise(p*.37)+.35*fine-.5,deep=0.;
+  for(int k=0;k<bedCount;k++){
+    int i=bedRow[k];
+    vec4 a=beds[4+bedStart(i,count)],b=beds[4+i];
+    vec2 e=b.xy-a.xy;
+    float t=bedAlong(p,a.xy,e),ra=floor(a.w/8.),rb=floor(b.w/8.),rough=mix(ra,rb,t)*.01;
+    vec2 d=p-a.xy-e*t;
+    float wide=mix(abs(a.z),abs(b.z),t)*(1.+rough*.9*wander),side=1.-dot(d,d)/(wide*wide);
+    if(side>0.)deep=max(deep,mix(a.w-8.*ra,b.w-8.*rb,t)*(1.-.3*rough*fine)*side*side*(3.-2.*side));
+  }
+  return deep;
+}
+// The water level of the stream that digs deepest where bedNear looked, or -99.
+float bedLevel(){
+  int line=0,k=0;
+  for(int q=1;q<bedCount;q++)if(bedMost[q]>bedMost[k])k=q;
+  int last=bedRow[k];
+  for(int i=1;i<=last;i++)if(beds[4+i].z<0.)line++;
+  return beds[2+(line>>2)][line&3];
+}
+// What the eye sees through the point p of the plane y=0: the place on the
+// ground whose colour it gets, bent where the ray enters water.
+vec3 bedSeen(vec2 p,out float level){
+  level=-99.;
+  bedHit=vec3(p.x,0.,p.y);
+#ifdef HILLS
+  vec3 ray=normalize(bedHit-EYE+vec3(0.,landY,0.));
+  // Down is away from the land, which may lean.
+  ray.y+=dot(landN.xz,ray.xz)/landN.y;
+#else
+  vec3 ray=normalize(bedHit-EYE);
+#endif
+  if(int(beds[0].x)==0||ray.y>-.004)return bedHit;
+  bedNear(p,0.);
+  float gap=bedDeep(p),was=0.,y=0.,most=beds[0].y;
+  if(gap<=0.)return bedHit;
+  vec2 run=ray.xz/-ray.y;
+  float reach=min(most*length(run),30.)*.5;
+  bedNear(p+normalize(run+1e-6)*reach,reach);
+  // Short steps first: a flat ray leaves through the near side of the bank.
+  for(int i=1;i<=10;i++){
+    float t=float(i)*.1;
+    y=most*t*mix(t,1.,.45);
+    float next=bedDeep(p+run*y)-y;
+    if(next<=0.){
+      y=mix(was,y,gap/(gap-next));
+      break;
+    }
+    gap=next;was=y;
+  }
+  bedHit=vec3(p.x+run.x*y,-y,p.y+run.y*y);
+  level=bedLevel();
+  if(level<=-y)return bedHit;
+  float air=max(-level,0.),t=TIME;
+  vec2 q=p+run*air;
+  vec2 stir=(vec2(value(q*2.3+vec2(t*.5,t*.2)),value(q*2.3+vec2(9.-t*.3,t*.4)))-.5)*.16;
+  vec3 bent=refract(ray,normalize(vec3(stir.x,1.,stir.y)),.75);
+  run=bent.xz/max(-bent.y,.2);
+  float under=y-air;
+  for(int i=0;i<3;i++)under=max(0.,mix(under,bedDeep(q+run*under)-air,.75));
+  q+=run*under;
+  return vec3(q.x,-bedDeep(q),q.y);
+}
+vec3 bedNormal(vec2 p,float deep){
+  const float e=.07;
+  return normalize(vec3(bedDeep(p+vec2(e,0.))-deep,e,bedDeep(p+vec2(0.,e))-deep));
+}
+// Mud, sand and pebbles instead of what grows on the flat, wet up to a hand
+// above the water, with drifting light below it.
+void bedPaint(vec3 at,float level,float px,vec3 slope,inout vec3 c,inout vec3 n,inout float gloss){
+  vec2 p=at.xz;
+  float deep=-at.y,under=level-at.y,patches=value(p*.83+3.),fine=mix(value(p*5.3),.5,smoothstep(.08,.3,px));
+  float bare=smoothstep(.02,.2,deep+.16*(patches-.5));
+  vec3 up=vec3(0.,1.,0.),earth=mix(vec3(.21,.155,.095),vec3(.40,.33,.22),.6*patches+.4*fine);
+  vec3 bump=up;
+  earth=gravel(earth,p,px,.25+.5*smoothstep(.35,.7,patches),bump);
+  c=mix(c,earth,bare);
+  n=normalize(slope+(mix(n,bump,bare)-up));
+  float damp=level<-90.?0.:1.-smoothstep(.04,.2,-under+.1*(fine-.5));
+  c*=mix(1.,.5,damp);
+  gloss=mix(gloss,under>0.?0.:.5,damp*bare);
+  if(under<=0.)return;
+  // Light gathers in a net of thin lines, here more and there less.
+  float t=TIME;
+  vec2 bend=p+.22*vec2(value(p*2.9+t*.4),value(p*2.9+vec2(7.,-t*.4)));
+  float net=1.-smoothstep(0.,.2+px,abs(value(bend*2.7+t*.33)-value(bend*2.7-t*.29+9.)));
+  net=.25*net+net*net*net;
+  c*=1.+1.1*net*smoothstep(.25,.7,value(p*.7-t*.1))*exp(-under*.8)*smoothstep(0.,.15,under)*clamp(1.4-px*6.,0.,1.);
+  // Red light is gone first.
+  c*=exp(-under*vec3(.62,.24,.2));
+}
+
 //# ground
+// How far the land leans, 0 on the flat.
+#ifndef LEAN
+#ifdef HILLS
+#define LEAN(p) (1.-landN.y)
+#else
+#define LEAN(p) 0.
+#endif
+#endif
 // Antialiased line around multiples of a cell size.
 float rule(vec2 p,float cell,float width,vec2 w){
   vec2 d=abs(fract(p/cell-.5)-.5)*cell;
@@ -561,6 +1053,9 @@ vec3 lamplight(vec3 at,vec3 ray,float film){
 #ifdef PX_SPOT
     if(i+1==SPOT_SLOT&&fall>0.)fall*=spotlight(at,vec3(0,1,0),l,ink.w);
 #endif
+#ifdef PX_SHADES
+    if(fall>.001)fall*=lampShade(i,vec3(0,1,0),d);
+#endif
     float spread=(1.-dot(l,ray))*mix(25.,140.,film);
     shine+=ink.rgb*fall/(1.+spread*spread);
   }
@@ -568,16 +1063,31 @@ vec3 lamplight(vec3 at,vec3 ray,float film){
 }
 // One thin stroke in the floor itself, so the feet, steps and walls occlude
 // it. HERO_TALL is zero for title, first person and non-playing views.
-vec3 footMark(vec3 color,vec2 delta,float radius,vec2 w,float px,float rim,float dry){
+vec3 footMark(vec3 color,vec2 delta,float radius,vec2 w,float px,float rim,float dry,float high){
   if(HERO_TALL<=0.||px>=.09||radius>.68||radius<.44||dry<=0.)return color;
   // Project the pixel footprint onto the radius. Integrate the 24 mm line
   // over that width and fade it away as the ground recedes.
   float width=dot(abs(delta),w)/radius;
   float line=clamp((.012+.5*width-abs(radius-.558))/width,0.,min(1.,.024/width));
-  float cover=(1.-smoothstep(.045,.09,px))*(1.-smoothstep(.02,.40,abs(HERO.y)));
+  float cover=(1.-smoothstep(.045,.09,px))*(1.-smoothstep(.02,.40,abs(high)));
   cover*=smoothstep(0.,.2,HERO_TALL)*(1.-smoothstep(-.35,-.14,rim))*dry;
   float tone=.34+.46*smoothstep(.03,.33,dot(color,vec3(.213,.715,.072)));
   return mix(color,ACCENT*tone,.52*line*cover);
+}
+
+// Drifting water of one colour, for ground style 4 and for the basins of
+// `pool`. Returns how much of it a bright web covers.
+float waterSkin(vec2 p,float px,float mid,inout vec3 c,out vec3 n){
+  float t=TIME,e=.22;
+  vec2 a=p*.42+vec2(t*.13,t*.09),b=p*.9-vec2(t*.17,-t*.12);
+  float h=value(a)+.5*value(b),hx=value(a+vec2(e,0))+.5*value(b+vec2(e*2.1,0)),hz=value(a+vec2(0,e))+.5*value(b+vec2(0,e*2.1));
+  n=normalize(vec3((h-hx)*.55*mid,1.,(h-hz)*.55*mid));
+  c*=mix(.72,1.24,smoothstep(.35,1.15,h));
+  // Light gathers in a drifting web, brighter in patches. Rough water foams.
+  float web=1.-smoothstep(0.,.07+px*.8,abs(value(p*1.05+t*.23)-value(p*1.05-t*.19+9.)));
+  float patches=smoothstep(.25,.8,value(p*.19+t*.03));
+  c+=(c*.9+.012)*web*(.25+.75*patches)*mid;
+  return web*patches;
 }
 
 // The ground at p, which is `w` metres wide on a pixel. PLAY.md names the styles.
@@ -585,7 +1095,14 @@ vec3 groundLight(vec2 p,vec2 w){
   float px=max(w.x,w.y),fine=clamp(1.4-px*9.,0.,1.),mid=clamp(1.4-px*1.6,0.,1.);
   int style=int(STYLE+.5);
   bool harm=style>=16;style&=15;
-  vec3 at=vec3(p.x,0.,p.y),c=SOIL,n=vec3(0,1,0),extra=vec3(0.);
+#ifdef BEDS
+  float level;
+  vec3 at=bedSeen(p,level),slope=at.y<0.?bedNormal(at.xz,-at.y):vec3(0.,1.,0.);
+  p=at.xz;
+#else
+  vec3 at=vec3(p.x,0.,p.y);
+#endif
+  vec3 c=SOIL,n=vec3(0,1,0),extra=vec3(0.);
   float gloss=0.,wide=value(p*.045+7.)*.6+value(p*.13)*.4;
   vec2 q=abs(p-BOUNDS.xy)-BOUNDS.zw;
   // A side with no limit never draws an edge.
@@ -609,9 +1126,39 @@ vec3 groundLight(vec2 p,vec2 w){
     float clump=value(p*.35),blades=value(vec2(p.x*9.+value(p*3.)*3.,p.y*3.2));
     c=mix(c*vec3(.72,.84,.68),c*vec3(1.16,1.1,.84),wide*.62+clump*.38);
     c*=1.+(.2*blades-.1)*fine;
-    // Bare earth is as bright as the grass around it, day or night.
-    float dirt=smoothstep(.77,.86,value(p*.21+31.));
-    c=mix(c,dot(c,vec3(.33))*vec3(1.7,1.13,.62)*(.8+.4*value(p*4.)),dirt*.45);
+    // Strands of short grass, dark at the root, where a pixel can hold them.
+    float strands=1.-smoothstep(.011,.03,px);
+    if(strands>0.){
+      vec2 e=vec2(p.x*.92+p.y*.39,p.y*.92-p.x*.39);
+      float turf=.55*value(vec2(p.x*22.+blades*4.,p.y*6.))+.45*value(vec2(e.x*30.-clump*9.,e.y*8.+blades*3.));
+      c*=1.+strands*(mix(-.16,.11,smoothstep(.22,.72,turf)));
+      // Single blades up close: the higher of two crossing layers, with lighter tips.
+      float hair=1.-smoothstep(.005,.013,px);
+      if(hair>0.){
+        vec2 o=vec2(p.x*.88-p.y*.47,p.y*.88+p.x*.47);
+        float tip=smoothstep(.34,.86,max(value(vec2(e.x*58.+blades*5.,e.y*13.)),value(vec2(o.x*51.-blades*4.,o.y*12.)+37.)));
+        c*=1.+hair*(mix(vec3(-.34,-.30,-.30),vec3(.34,.24,.06),tip));
+      }
+    }
+#ifdef SOILS
+    c=soilOver(0,c,p,1.,n,gloss)*mix(1.,.9+.2*wide,soilOn(0));
+#endif
+    float bare=bareAt(p,LEAN(p));
+#ifdef SOILS
+    bare*=1.-soilOn(0);    // a picture has its own bare spots
+#endif
+    if(bare>0.){
+      // Towards the middle one tuft after another is missing.
+      float tufts=mix(.55*value(p*6.3+blades)+.45*value(p*17.),.5,smoothstep(.03,.15,px)),soft=.08+2.*px;
+      float open=bare*1.25-tufts,dirt=smoothstep(-soft,soft,open);
+      // Earth is as bright as the grass around it, day or night.
+      vec3 bump=n,earth=dot(c,vec3(.33))*vec3(1.62,1.12,.68)*(.78+.4*value(p*2.3));
+      earth=gravel(earth,p,px,.45*bare,bump);
+      // It lies a little lower, in the shade of the blades around it.
+      earth*=1.-.4*(1.-smoothstep(.0,.3,open))*(1.-smoothstep(.02,.1,px));
+      c=mix(c,earth,dirt*.92);
+      n=mix(n,bump,dirt);
+    }
   }else if(style==3){
     c*=.9+.2*wide;
     c=mix(c,c*1.55+.012,rule(p,1.,.012,w)*.5*fine);
@@ -620,16 +1167,8 @@ vec3 groundLight(vec2 p,vec2 w){
     if(arena>.5)ring+=band(m.y,.035,px)*step(rim,0.)*step(3.,r)*step(abs(m.x),BOUNDS.z);
     extra+=ACCENT*ring*.4;gloss=.5;
   }else if(style==4){
-    float t=TIME,e=.22;
-    vec2 a=p*.42+vec2(t*.13,t*.09),b=p*.9-vec2(t*.17,-t*.12);
-    float h=value(a)+.5*value(b),hx=value(a+vec2(e,0))+.5*value(b+vec2(e*2.1,0)),hz=value(a+vec2(0,e))+.5*value(b+vec2(0,e*2.1));
-    n=normalize(vec3((h-hx)*.55*mid,1.,(h-hz)*.55*mid));
-    c*=mix(.72,1.24,smoothstep(.35,1.15,h));
-    // Light gathers in a drifting web, brighter in patches. Rough water foams.
-    float web=1.-smoothstep(0.,.07+px*.8,abs(value(p*1.05+t*.23)-value(p*1.05-t*.19+9.)));
-    float patches=smoothstep(.25,.8,value(p*.19+t*.03));
-    c+=(c*.9+.012)*web*(.25+.75*patches)*mid;
-    if(harm)c=mix(c,vec3(.72,.84,.87),web*patches*.55*mid);
+    float web=waterSkin(p,px,mid,c,n);
+    if(harm)c=mix(c,vec3(.72,.84,.87),web*.55*mid);
     if(!harm)disturbedWater(p,px,n,c,extra);
     gloss=.92;
   }else if(style==6){
@@ -643,6 +1182,9 @@ vec3 groundLight(vec2 p,vec2 w){
     float spark=step(.9935,hash(p*21.))*fine;
     extra+=vec3(1.)*spark*.55*max(0.,sin(TIME*1.7+hash(p*21.+9.)*40.));gloss=.12;
   }
+#ifdef SOILS
+  if(style!=2&&style!=4)c=soilOver(0,c,p,1.,n,gloss);
+#endif
   if(harm&&style!=4){
     // Dark crust over a glow in the ground's own colour.
     float t=TIME;
@@ -655,6 +1197,9 @@ vec3 groundLight(vec2 p,vec2 w){
   }
 #ifdef GROUND_MAP
   c=mapped(c,p,w,n,gloss);
+#endif
+#ifdef BEDS
+  if(at.y<0.)bedPaint(at,level,px,slope,c,n,gloss);
 #endif
   if(arena>.5){
     c=mix(c,c*(style==7?vec3(.86,.9,.97):vec3(.62,.66,.74)),beyond*.75);
@@ -672,12 +1217,32 @@ vec3 groundLight(vec2 p,vec2 w){
     c*=1.-wet*(.38+.31*film);
     gloss=mix(gloss,.42+.52*film,wet);
   }
+  float high=HERO.y;
+#ifdef HILLS
+  // What grows holds on to a slope up to here. Steeper ones show earth and rock.
+  float steep=smoothstep(.80,.60,landN.y+.09*(wide-.5))*(style==2||style==7||style==6?1.:0.);
+  if(steep>0.&&at.y>-.01){
+    float layer=value(vec2((p.x+p.y)*.23,landY*1.7+wide*3.)),chip=mix(value(p*1.9+landY),.5,smoothstep(.2,.7,px));
+    vec3 rock=mix(vec3(.21,.185,.155),vec3(.40,.37,.33),.55*layer+.45*chip);
+#ifdef SOILS
+    c=mix(c,rock,steep*(1.-soilOn(3)));
+    n=normalize(n+vec3(chip-.5,0.,layer-.5)*.7*steep*(1.-soilOn(3))*mid);
+    c=soilWall(c,vec3(p.x,landY,p.y),landN,steep,n,gloss);
+#else
+    c=mix(c,rock,steep);
+    n=normalize(n+vec3(chip-.5,0.,layer-.5)*.7*steep*mid);
+#endif
+  }
+  n=normalize(vec3(n.x+landN.x,n.y*landN.y,n.z+landN.z));
+  at.y+=at.y<0.?landHigh(p):landY;
+  high=length(p-HERO.xz)<3.?HERO.y-landHigh(HERO.xz):9.;
+#endif
   float shadow=sunlit(at,n),nl=max(dot(n,SUN_WAY),0.);
   vec3 v=normalize(EYE-at),pool=lamps(at,n);
   // Contact darkening under the player keeps jumps readable.
   float radius=length(p-HERO.xz);
-  float under=radius/max(.2,HERO.w*1.35),drop=(1.-smoothstep(.15,1.,under))*.5*clamp(1.-HERO.y*.16,.35,1.);
-  vec3 color=c*(mix(BELOW,ABOVE,.94)+SUN*(nl*shadow)+pool)*(1.-drop);
+  float under=radius/max(.2,HERO.w*1.35),drop=(1.-smoothstep(.15,1.,under))*.5*clamp(1.-high*.16,.35,1.);
+  vec3 color=c*((CINEMA?around(n,9.):mix(BELOW,ABOVE,.94))+SUN*(nl*shadow)+pool)*(1.-drop);
   if(gloss>0.){
     float f=.03+.97*pow(1.-max(dot(n,v),0.),5.);
     vec3 r=reflect(-v,n);
@@ -688,10 +1253,77 @@ vec3 groundLight(vec2 p,vec2 w){
       color+=lamplight(at,r,film)*wet*(.28+1.25*film)*(.40+.60*f)*(1.-drop);
     }
   }
-  return hazed(footMark(color,p-HERO.xz,radius,w,px,rim,dry)+extra,at);
+  return hazed(footMark(color,p-HERO.xz,radius,w,px,rim,dry,high)+extra,at);
+}
+
+//# pool
+// The surface of a basin, from play/pool_mesh.blood. `w` is the pixel in
+// metres, `run` the flow in m/s, `shore` the metres to a wall, below zero on
+// falling water. rgb is light before the tone curve, a how much it covers.
+float foamGrain(vec2 p){return .6*value(p*3.1+TIME*.21)+.4*value(p*7.7-TIME*.17);}
+vec4 poolLight(vec3 at,vec2 w,float depth,vec2 run,float foam,float shore,vec4 ink,vec2 slope){
+  // Without a colour of its own it is like the water around the scene.
+  bool falling=shore<-.5,dug=ink.a>1.5&&!falling;
+  vec3 tint=fract(ink.a*.5)>.2&&int(STYLE+.5)==4?SOIL:ink.rgb;
+  float px=max(w.x,w.y),mid=clamp(1.4-px*1.6,0.,1.);
+#ifdef BEDS
+  // Over a hollow the depth is exact at every pixel, and so is the shore.
+  if(dug){bedNear(at.xz,0.);depth=at.y+bedDeep(at.xz);}
+#ifdef LAND_UNDER
+  if(dug)depth-=LAND_UNDER(at.xz);
+#endif
+#endif
+  // Falling water runs down its sheet.
+  vec2 p=falling?vec2((at.x+at.z)*2.6,at.y*.7+TIME*2.6):at.xz;
+  if(falling)run=vec2(0.);
+  // The pattern goes with the flow for a while and starts again under a second
+  // one, so it never stretches. Patches start at different times.
+  float turn=TIME*.45+value(at.xz*.21)*2.,a=fract(turn),b=fract(turn+.5),k=abs(1.-2.*a);
+  vec2 pa=p-run*(a-.5)/.45,pb=p-run*(b-.5)/.45;
+  vec3 c=tint,n;
+  waterSkin(pa,px,mid,c,n);
+  if(dug)c=mix(tint,c,.45);
+  float grain=foamGrain(pa);
+  if(dot(run,run)>.0001){
+    vec3 cb=tint,nb;
+    waterSkin(pb,px,mid,cb,nb);
+    c=mix(c,cb,k);n=mix(n,nb,k);
+    grain=mix(grain,foamGrain(pb),k);
+  }
+  n=normalize(n+vec3(slope.x,0.,slope.y)*.8);
+  // Water laps at walls and around whoever stands in it.
+  float lap=.035+.05*value(at.xz*1.9+vec2(TIME*.31,-TIME*.23));
+  float line=falling?0.:1.-smoothstep(lap,lap+.05+px,shore);
+  // On a bank the water only leaves flecks behind.
+  if(dug)line=max(line,.55*(1.-smoothstep(lap*.3,lap*.6+.03,depth))*smoothstep(.42,.68,value(at.xz*5.3+vec2(TIME*.2,0.))));
+  if(HERO_TALL>0.&&at.y>HERO.y+.05&&at.y<HERO.y+HERO_TALL){
+    float ring=distance(at.xz,HERO.xz)-HERO.w;
+    line=max(line,(1.-smoothstep(lap,lap+.07+px,abs(ring)))*.8);
+  }
+  float white=max(smoothstep(1.02-foam,1.42-foam,grain+.35)*min(1.,foam*1.6),line*(.35+.65*grain));
+  // Dense foam still has light and dark in it.
+  white*=.62+.55*grain;
+  c=mix(c,vec3(.72,.84,.87),min(1.,white)*.85);
+  float shadow=sunlit(at,n),nl=max(dot(n,SUN_WAY),0.);
+  vec3 v=normalize(EYE-at),near=lamps(at,n),r=reflect(-v,n);
+  float f=.03+.97*pow(1.-clamp(dot(n,v),0.,1.),5.);
+  vec3 color=c*(mix(BELOW,ABOVE,.94)+SUN*(nl*shadow)+near);
+  color+=skyAt(vec3(r.x,abs(r.y),r.z))*f*.92+near*.11;
+  color+=SUN*shadow*1.29*pow(max(dot(r,SUN_WAY),0.),90.);
+  // Shallow water shows its floor, deep water its own colour.
+  float body=falling?.45:mix(.42,.94,1.-exp(-depth*1.1));
+  if(dug)body=mix(.06,.9,1.-exp(-depth*.85));
+  return vec4(hazed(color,at),max(max(body,f),min(1.,white)*.92)*smoothstep(0.,dug?.035:.07,depth));
 }
 
 //# grass
+#ifndef LEAN
+#define LEAN(p) 0.
+#endif
+// How high the player is above the ground.
+#ifndef HERO_UP
+#define HERO_UP HERO.y
+#endif
 // Tufts wrap around the focus, so a fixed number covers a level of any size.
 // `blade` is across, height and bend, `tuft` x z in 0..1, turn and size.
 // The height of the result is below zero where nothing grows.
@@ -700,7 +1332,12 @@ vec3 grassAt(vec3 blade,vec4 tuft,out vec3 paint){
   vec2 home=tuft.xy*patchSize,p=home+patchSize*floor((FOCUS.xz-home)/patchSize+.5);
   float away=distance(p,FOCUS.xz)/patchSize*2.,clump=smoothstep(.3,.62,value(p*.32));
   float grow=tuft.w*clump*(1.-smoothstep(.78,.98,away));
-  if(smoothstep(.77,.86,value(p*.21+31.))>.3)grow=0.;
+  grow*=1.-smoothstep(.25,.6,bareAt(p,LEAN(p)));
+#ifdef BEDS
+  // The banks are bare.
+  bedNear(p,0.);
+  grow*=1.-smoothstep(.0,.04,bedDeep(p));
+#endif
 #ifdef GROUND_MAP
   grow*=fertile(p);
 #endif
@@ -708,9 +1345,15 @@ vec3 grassAt(vec3 blade,vec4 tuft,out vec3 paint){
   vec3 v=vec3(blade.x*c-blade.z*s,blade.y,blade.x*s+blade.z*c)*grow*.42;
   v.xz+=vec2(sway,sway*.6)*blade.y*blade.y*grow;
   vec2 push=p-HERO.xz;float near=1.-smoothstep(.2,1.05,length(push));
-  if(HERO.y<.6){v.xz+=normalize(push+1e-3)*near*.34*blade.y;v.y*=1.-.55*near;}
+  if(HERO_UP<.6){v.xz+=normalize(push+1e-3)*near*.34*blade.y;v.y*=1.-.55*near;}
   float bloom=step(.93,fract(tuft.z*7.13))*step(.9,blade.y);
-  vec3 root=SOIL*vec3(.62,.76,.55),tip=SOIL*mix(vec3(1.35,1.32,.8),vec3(1.05,1.25,.95),fract(tuft.z*3.7));
+  vec3 dirt=SOIL;
+#ifdef SOILS
+  // Blades in the mean colour of the picture they grow from.
+  vec4 sod=soils[1];
+  if(soilOn(0)>0.)dirt=mix(dirt,textureLod(soilColour,vec3(.5,.5,sod.w),16.).rgb*sod.rgb,soilOn(0));
+#endif
+  vec3 root=dirt*vec3(.62,.76,.55),tip=dirt*mix(vec3(1.35,1.32,.8),vec3(1.05,1.25,.95),fract(tuft.z*3.7));
   paint=mix(mix(root,tip,blade.y),mix(vec3(1.,.85,.35),vec3(1.,.55,.7),step(.5,fract(tuft.z*31.))),bloom);
   return grow>.02?vec3(p.x+v.x,v.y,p.y+v.z):vec3(0.,-1.,0.);
 }
@@ -805,4 +1448,149 @@ vec4 gateMark(vec2 p,bool lock){
   float a=1.-smoothstep(-aa,aa,edge-outline);
   float fill=1.-smoothstep(-aa,aa,max(edge,-hole));
   return vec4(mix(vec3(.005,.012,.028),face,fill),a);
+}
+
+//# near
+// The half-width pass between the scene and the finish of a cinematic game: how
+// open each point is to its surroundings, the sun in the haze before it, and what
+// outshines white. The host declares the picture, its depth and its lens, see
+// shaders/near.frag. The browser has its own depth range and its floor at y=0.
+#ifdef GL_ES
+#define SUN_SPACE sunSpace
+#else
+#define SUN_SPACE lightSpace
+#endif
+#ifndef FLOOR_Y
+#define FLOOR_Y 1.
+#endif
+#ifndef AHEAD
+#define AHEAD(d) (.1/max(1e-5,1.00001-(d)))
+#endif
+#ifndef NEAR_TAPS
+#define NEAR_TAPS 8
+#define NEAR_SHUT .36
+#define NEAR_STEPS 20
+#endif
+// Every 4 x 4 block holds sixteen turns and sixteen offsets, each once. The
+// finish averages exactly one block, so no grain is left over.
+const int turns[16]=int[](0,8,2,10,12,4,14,6,3,11,1,9,15,7,13,5);
+const int pushes[16]=int[](5,14,3,9,11,0,13,6,2,8,15,4,12,7,1,10);
+float ahead(vec2 at){return AHEAD(textureLod(sceneDepth,at,0.).r);}
+vec3 viewed(vec2 at){return ahead(at)*vec3((at*2.-1.)*lens*vec2(aspect,1.),1.);}
+
+// Blades of the lawn mark themselves with this alpha. They are too thin to
+// count here and would leave dark specks.
+bool blade(vec2 at){return abs(textureLod(image,at,0.).a-.5)<.02;}
+float open(vec2 at,vec2 size,float grain,float push) {
+    if(blade(at)) return 1.;
+    vec3 p=viewed(at);
+    vec2 e=1./size;
+    // The nearer neighbour on each axis lies on the same surface.
+    vec3 r=viewed(at+vec2(e.x,0.))-p,l=p-viewed(at-vec2(e.x,0.));
+    vec3 u=viewed(at+vec2(0.,e.y))-p,d=p-viewed(at-vec2(0.,e.y));
+    vec3 n=normalize(cross(abs(u.z)<abs(d.z)?u:d,abs(r.z)<abs(l.z)?r:l));
+    const float reach=1.3;
+    float wide=min(.5*size.y*reach/(lens*p.z),.16*size.y);
+    if(wide<2.) return 1.;
+    float shut=0.;
+    for(int i=0;i<NEAR_TAPS;i++) {
+        float a=6.2831853*(grain+float(i)*.38196601),t=(float(i)+push)/float(NEAR_TAPS);
+        vec2 q=at+vec2(cos(a),sin(a))*(1.5+wide*t*t)*e;
+        if(any(lessThan(q,e))||any(greaterThan(q,1.-e))) continue;
+        q=(floor(q*size)+.5)*e;
+        if(blade(q)) continue;
+        vec3 gap=viewed(q)-p;
+        float far=length(gap);
+        shut+=max(0.,dot(gap,n)/max(far,1e-4)-.09)*(1.-smoothstep(.25*reach,reach,far));
+    }
+    return 1.-min(.8,shut*NEAR_SHUT)*smoothstep(2.,8.,wide);
+}
+float sunIn(vec3 p) {
+    vec3 s=(SUN_SPACE*vec4(p,1.)).xyz*.5+.5;
+    float seen=1.;
+    if(all(greaterThan(s,vec3(0.)))&&all(lessThan(s,vec3(1.)))) seen=textureLod(shadowMap,s,0.);
+#if !defined(GL_ES) || defined(LANDED)
+    if(landOn==0) return seen;
+    for(int i=0;i<2;i++) {
+        vec3 q=.5+.5*(landLights[i]*vec4(p,1.)).xyz,e=abs(q-.5);
+        if(max(e.x,max(e.y,e.z))<.49) return min(seen,textureLod(landShadow,vec3((q.x+float(i))*.5,q.yz),0.));
+    }
+#endif
+    return seen;
+}
+// The haze of the scene carries the light, so clear air shows none. Its colour
+// already holds the usual share of sun, so air in the shade takes some away.
+float sunbeams(vec3 ray,float far,float push) {
+    if(FOG<=0.||SHAFTS<=0.||SUN_WAY.y<=.02) return 0.;
+    float stop=min(far,55.),sum=0.;
+    const int steps=NEAR_STEPS;
+    for(int i=0;i<steps;i++) {
+        // Close steps near the eye, where a beam is wide on the screen.
+        float a=(float(i)+push)/float(steps),t=stop*a*(.35+.65*a);
+        vec3 p=eye+ray*t;
+        if(p.y<FLOOR_Y) break;
+        sum+=(sunIn(p)-.7)*(.35+1.3*a)*exp(-FOG*t);
+    }
+    float toward=max(0.,dot(ray,SUN_WAY));
+    sum*=SHAFTS*FOG*stop/float(steps);
+    return sum>0.?sum*(.5+1.6*pow(toward,4.)):sum;
+}
+vec4 hot(vec2 at) {
+    vec3 c=min(textureLod(image,at,0.).rgb*EXPOSURE,vec3(12.));
+    float peak=max(c.r,max(c.g,c.b)),over=max(0.,peak-1.02)/max(peak,.001);
+    // Weighing by brightness keeps one hot pixel from flickering.
+    return vec4(c*over,1.)/(1.+peak*over);
+}
+void nearLight(out vec4 near,out vec4 blaze) {
+    vec2 size=vec2(textureSize(sceneDepth,0));
+    ivec2 cell=ivec2(gl_FragCoord.xy)&3;
+    int k=cell.x+4*cell.y;
+    float grain=(float(turns[k])+.5)/16.,push=(float(pushes[k])+.5)/16.;
+    vec2 at=(floor(gl_FragCoord.xy)*2.+.5)/size;
+    float depth=textureLod(sceneDepth,at,0.).r,z=ahead(at);
+    vec3 ray=basis*vec3((at*2.-1.)*lens*vec2(aspect,1.),1.);
+    float far=length(ray);
+    near=vec4(sunbeams(ray/far,depth>=1.?1000.:z*far,push),depth>=1.?1.:mix(open(at,size,grain,push),1.,mist(eye-vec3(0.,FLOOR_Y,0.)+ray*z)),min(z,60000.),0.);
+    vec2 e=1./size;
+    vec4 c=hot(at+e*.5)+hot(at+e*vec2(-1.5,.5))+hot(at+e*vec2(.5,-1.5))+hot(at+e*vec2(-1.5,-1.5));
+    blaze=vec4(BLOOM>0.?c.rgb/c.w:vec3(0.),1.);
+}
+
+//# airy
+// Puts what the part near found into the finished picture.
+#ifndef AHEAD
+#define AHEAD(d) (.1/max(1e-5,1.00001-(d)))
+#endif
+// Sun in the haze, open share. The average of one 4 x 4 block of the small
+// picture, from what lies at the same depth.
+vec2 nearAt(vec2 at) {
+    vec2 size=vec2(textureSize(nearLight,0)),full=vec2(textureSize(sceneDepth,0));
+    float z=AHEAD(textureLod(sceneDepth,at,0.).r);
+    ivec2 low=ivec2(floor(at*full*.5-1.5)),most=ivec2(size)-1;
+    vec2 sum=vec2(0.),any=vec2(0.);
+    float total=0.;
+    for(int i=0;i<16;i++) {
+        vec4 v=texelFetch(nearLight,clamp(low+ivec2(i&3,i>>2),ivec2(0),most),0);
+        float off=(v.z-z)/(.035*z+.02),w=1./(1.+off*off*off*off);
+        sum+=w*v.xy; total+=w; any+=v.xy;
+    }
+    return total>.05?sum/total:any/16.;
+}
+// A wide tent hides the squares of the small levels.
+vec3 glowAt(vec2 at,float level) {
+    vec2 e=.75*exp2(level)/vec2(textureSize(blaze,0));
+    return .25*(textureLod(blaze,at+e,level).rgb+textureLod(blaze,at-e,level).rgb
+               +textureLod(blaze,at+vec2(e.x,-e.y),level).rgb+textureLod(blaze,at-vec2(e.x,-e.y),level).rgb);
+}
+vec3 aired(vec3 c,vec2 at) {
+    vec2 near=nearAt(at);
+    // What shines or stands in full sun needs its corners less.
+    float bright=smoothstep(.35,1.3,dot(c,vec3(.2126,.7152,.0722))*EXPOSURE);
+    c*=mix(near.y,1.,.55*bright);
+    // Roll off, so that a bank of beams never burns out the ground.
+    float beam=near.x>0.?near.x/(1.+1.5*near.x):0.;
+    c=c*(near.x<0.?max(.72,1.+.9*near.x):1.-.3*beam)+SUN*(beam*(1.-.6*bright));
+    vec3 halo=.30*glowAt(at,1.)+.28*glowAt(at,2.)+.24*glowAt(at,3.)+.18*glowAt(at,4.5);
+    c+=halo*(.55*BLOOM/EXPOSURE);
+    return c;
 }

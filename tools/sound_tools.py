@@ -8,6 +8,7 @@ One sound from anywhere on this computer into a project, as Studio does it, with
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -98,10 +99,11 @@ def change(sdk, root, staged, args):
     rows, cues = sounds.listing(staged.doc)
     rows, cues = {row["id"]: dict(row) for row in rows}, dict(cues)
     needs = {"make": {"preset"}, "add": {"file", "kind"}, "change": {"id"}, "remove": {"id"}}.get(action, set())
-    takes = needs | {"make": {"id", "name", "volume", "pitch", "ms", "seed"}, "add": {"id", "name", "volume", "sha256"}, "change": {"name", "volume", "kind"}}.get(action, set())
+    takes = needs | {"make": {"id", "name", "volume", "near", "far", "pitch", "ms", "seed"}, "add": {"id", "name", "volume", "near", "far", "sha256"}, "change": {"name", "volume", "kind", "near", "far"}}.get(action, set())
     for item in given:
         check(needs <= item.keys() <= takes, f"{action} needs {' and '.join(sorted(needs))} for each sound"
-              + (f" and can take {', '.join(sorted(takes - needs))}" if takes - needs else "") + ".")
+              + (f" and can take {', '.join(sorted(takes - needs))}" if takes - needs else "") + "."
+              + (f" It does not take {', '.join(sorted(item.keys() - takes))}." if item.keys() - takes else ""))
     ids = [item["id"] for item in given if "id" in item]
     check(len(set(ids)) == len(ids), "Name each sound once.")
     if action not in ("add", "make"):
@@ -118,7 +120,8 @@ def change(sdk, root, staged, args):
     elif action == "change":
         for item in given:
             row = rows[item["id"]]
-            row.update({k: item[k] for k in ("name", "volume", "kind") if k in item})
+            row.update({k: item[k] for k in ("name", "volume", "kind", "near", "far") if k in item})
+            reach(row)
             if "kind" in item:
                 path = root / row["file"]
                 size = size_of(root, staged, row["file"])
@@ -172,10 +175,21 @@ def add(sdk, root, staged, rows, item, taken, ready=None):
     seen = measured(sdk, here, kind)
     row["volume"] = item.get("volume", old.get("volume", seen.get("volume", USUAL)))
     if done:
-        row["original"] = put(root, staged, stem, raw, suffix.lower())
+        row["original"] = put(root, staged, stem, raw, sounds.known(raw))
+    row.update({k: v for source in (old, item) for k, v in source.items() if k in ("near", "far")})
+    reach(row)
     rows[ident] = row
     found = {**seen, **sounds.facts(data, len(data)), **({"converted": done} if done else {}), **row}
     return {**found, **({"advice": told} if (told := advice(kind, seen)) else {})}
+
+
+def reach(row):
+    """Leave the usual distances out, so that a manifest only says what somebody chose."""
+    near, far = row.get("near", sounds.NEAR), row.get("far", sounds.FAR)
+    check(near < far, f"{row['name']}: near ({near} m) must be below far ({far} m).")
+    for key, usual in (("near", sounds.NEAR), ("far", sounds.FAR)):
+        if row.get(key) == usual:
+            del row[key]
 
 
 def put(root, staged, name, raw, suffix):
@@ -222,7 +236,48 @@ def bring(root, staged):
                 pm.write_new(staged.root / file, pm.resource(root, file, Path(file).suffix))
 
 
-def findings(root, project):
+def mistakes(sdk, root, project, rows):
+    """What a player would hear as wrong, measured in the files that this game uses."""
+    names, found, loud = {n for raw in project.raws for n, _, _ in sounds.named(raw)}, [], {}
+    names |= set(sounds.listing(project.doc)[1].values())
+
+    def warn(row, code, message, **more):
+        found.append({**more, "code": code, "sound": row["id"], "message": f"Sound {row['id']} {row['name']} {message}"})
+    for row in rows:
+        seen = measured(sdk, root / row["file"], row["kind"]) if row["id"] in names else {}
+        if not seen:
+            continue
+        if seen["loudness_db"] is None:
+            warn(row, "sound_silent", "is a silent file. Import another one.")
+            continue
+        if seen["clipped"] > seen["seconds"] * 20:
+            warn(row, "sound_clipped", f"has {seen['clipped']} samples at full scale and may be distorted. A lower volume does not help. Import a quieter original.")
+        if row["kind"] == "music" and seen["channels"] == 1:
+            warn(row, "music_mono", "is music in mono. It has no width. Import a stereo version if there is one.")
+        if not row["volume"]:
+            continue
+        over = 20 * math.log10(row["volume"] / seen["volume"])
+        if over >= 6:
+            warn(row, "sound_loud", f"is {over:.0f} dB above the usual level of {row['kind']}. Volume {seen['volume']} suits the other sounds.")
+        loud[row["id"]] = seen["loudness_db"] + 20 * math.log10(row["volume"] / 100)
+    kinds, several = {row["id"]: row for row in rows}, len(project.levels) > 1
+    for level, (raw, (_, _, scene)) in enumerate(zip(project.raws, project.levels), 1):
+        used = {n for n, _, action in sounds.named(raw) if action != "stop" and n in loud}
+        voices = [n for n in used if kinds[n]["kind"] == "voice"]
+        music = [n for n in used if kinds[n]["kind"] == "music"]
+        if not voices or not music:
+            continue
+        # The room says how much of the music is left while somebody speaks.
+        left = (scene.game.systems.get("room") or [{}])[0].get("duck", 35)
+        low, high = min(voices, key=loud.get), max(music, key=loud.get)
+        gap = loud[low] - loud[high] - 20 * math.log10(left / 100) if left else math.inf
+        if gap < 3:
+            warn(kinds[low], "voice_covered", f"is hard to understand under music {high} {kinds[high]['name']}: only {gap:.0f} dB above it. "
+                 "Lower the music, or duck in the room. project_replay with audio reports voice_covered.", **({"level": level} if several else {}))
+    return found
+
+
+def findings(root, project, sdk=None):
     """What project_check says about sounds: damaged files are issues, and numbers without a sound are silent."""
     issues, warnings, kinds, several = [], [], {}, len(project.levels) > 1
     rows, cues = sounds.listing(project.doc)
@@ -248,6 +303,8 @@ def findings(root, project):
         for ident, what, action in sounds.named(raw):
             if action != "stop":
                 look(ident, what[0].upper() + what[1:], action, level)
+    if sdk and not issues:
+        warnings += mistakes(sdk, root, project, rows)
     return {"issues": issues, "warnings": warnings}
 
 
@@ -262,7 +319,7 @@ def bring_in(sdk, root, path, kind=None, name=None, ident=None):
     kind = kind or rows[ident]["kind"]
     file = path.name if path.name.isascii() else "sound" + path.suffix
     check(path.is_file(), f"{file} is not there any more, or it is not a file.")
-    check(re.fullmatch(r"\.(wav|mp3|ogg)", path.suffix, re.I), "Choose a WAV, MP3 or OGG file.")
+    check(re.fullmatch(r"\.(wav|mp3|ogg|flac|aiff?|m4a)", path.suffix, re.I), "Choose a WAV, MP3, OGG, FLAC, AIFF or M4A file.")
     with open(path, "rb") as f:
         raw = f.read(sounds.ORIGINAL_LIMIT + 1)
     check(len(raw) <= sounds.ORIGINAL_LIMIT, f"{file} is larger than {sounds.ORIGINAL_LIMIT >> 20} MiB.")
@@ -297,7 +354,7 @@ def main():
                 **{k: found[k] for k in ("id", "file", "kind", "volume", "seconds", "advice") if k in found}}
     except (OSError, ValueError, KeyError, RecursionError) as error:
         # A sentence of these tools is for people. Everything else is not.
-        known = type(error) is ValueError
+        known = isinstance(error, ValueError) and not isinstance(error, (UnicodeError, json.JSONDecodeError))
         said = {"ok": False, "message": str(error) if known else "The sound could not be saved. Look at the space on the disk and the rights of the project folder."}
     said["message"] = said["message"].encode("ascii", "replace").decode()[:199]
     print(json.dumps(said))

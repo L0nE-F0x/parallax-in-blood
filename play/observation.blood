@@ -67,14 +67,18 @@ pub fn rule_use(before:State,s:State,i:u64) -> Option<RuleUse> {
 // Comparison only needs the previous counters, not a copy of both full states.
 priv fn rule_after(seen:[u32],s:State,i:u64) -> Option<RuleUse> {
     if i>=MAX_RULES || i>=s.rule_count.to_u64() || seen[i]>=s.seen[i] { return .None }
+    .Some(rule_description(s,i,if rule(s,i,0)==ON_PHASE { 1u32 } else { s.seen[i]-seen[i] }))
+}
+
+priv fn rule_description(s:State,i:u64,times:u32) -> RuleUse {
     let kind=rule(s,i,0)
     let sub=rule(s,i,1)
     let phase=kind==ON_PHASE
-    .Some(RuleUse { index:i.to_u32(),times:if phase { 1u32 } else { s.seen[i]-seen[i] },event:kind,
-                    subject:if phase { 0u32 } else { placed_id(s,sub) },phase:if phase { sub } else { 0i32 },
+    RuleUse { index:i.to_u32(),times,event:kind,
+                    subject:if phase { 0u32 } else if sub<0 { (-sub).to_u32() } else { placed_id(s,sub) },phase:if phase { sub } else { 0i32 },
                     count:rule(s,i,2),action:rule(s,i,3),
-                    object:if rule(s,i,3)==REMOVE_SCENERY { rule(s,i,4).to_u32() } else { placed_id(s,rule(s,i,4)) },
-                    value:rule(s,i,5),text:rule(s,i,6) })
+                    object:if world_action(rule(s,i,3)) { rule(s,i,4).to_u32() } else { placed_id(s,rule(s,i,4)) },
+                    value:rule(s,i,5),text:rule(s,i,6) }
 }
 
 /// Compact progress for HUDs, agents and editors. required_left counts

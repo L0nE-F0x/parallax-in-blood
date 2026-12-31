@@ -134,6 +134,12 @@ static void read_config(void) {
     fprintf(stderr,"Grid clipboard begin\n%s\nGrid clipboard end\n",json);
     SDL_free(json);
 }
+static void read_message(void) {
+    char *text=SDL_GetClipboardText();
+    require_flow(text && *text,"copy the message for an agent");
+    fprintf(stderr,"Agent message begin\n%s\nAgent message end\n",text);
+    SDL_free(text);
+}
 // Sample empty panel space in the actual frame. Both styles keep the
 // topbar dark, while the Hub background and inspector change together.
 static void check_theme(bool hub,bool proof) {
@@ -271,7 +277,7 @@ static bool welcome_flow(SDL_Window *w,const char *phase) {
             require_flow(SDL_SetClipboardText(""),"clear offscreen clipboard");
             activate_button(FLOW_VERSION,"copy version"); break;
         case 8:
-            check_clipboard("Parallax 0.1.0 / Blood 0.0.26");
+            check_clipboard("Parallax Studio 0.1.0-beta.2 / Blood 0.0.26");
             activate_button(FLOW_UPDATES,"Updates tab"); break;
         case 9:
             grid_snapshot("updates");
@@ -545,7 +551,8 @@ static bool grid_flow(SDL_Window *w) {
     bool hub=strstr(SDL_GetWindowTitle(w),"Project Hub")!=NULL;
     bool edit=strstr(SDL_GetWindowTitle(w),"Scene Workbench")!=NULL;
     require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIDDEN)!=0 && (hub || edit),"hidden grid session");
-    require_flow(app.width==1600 && app.height==900,"grid test size");
+    bool small=step>30;  // The last steps read the agent window at the smallest size.
+    require_flow(step==30 || (app.width==(small?800:1600) && app.height==(small?450:900)),"grid test size");
     static int waiting;
     if (step==4 && hub) {
         require_flow(++waiting<1800,"grid creation did not complete");
@@ -588,6 +595,57 @@ static bool grid_flow(SDL_Window *w) {
         case 6: check_theme(false,false); fprintf(stderr,"Editor palette passed\n"); break;
         }
         return SDL_GL_SwapWindow(w);
+    }
+    // Drafts stay local. Verify the actual message in Ink, then inspect the
+    // new saved revision in Proof after leaving the editor and reopening it.
+    static int direct_stage[2];
+    static Uint64 copy_start;
+    if(step==17 || step==23) {
+        bool draft=step==17;
+        int *stage=&direct_stage[draft?0:1];
+        if(*stage<9) {
+            require_flow(edit && app.placing && app.editor[1]==2 && px_studio_state(0)==draft,"F2 changed dirty state");
+            if(draft) require_flow(!memcmp(selection,app.editor,sizeof selection) &&
+                !memcmp(position,app.editor_xyz,sizeof position),"F2 changed draft or selection");
+            require_flow(px_studio_state(6)==0,"F2 controls overflow or overlap");
+            switch((*stage)++) {
+            case 0: key(SDLK_F2,0); break;
+            case 1: key(SDLK_L,0); break;
+            case 2: check_clipboard(SDL_getenv("PARALLAX_PROJECTS")); key(SDLK_RIGHT,0); break;
+            case 3: key(SDLK_RIGHT,0); break;
+            case 4: key(SDLK_2,0); break;
+            case 5: copy_start=SDL_GetTicks(); key(SDLK_C,0); break;
+            case 6: {
+                char *text=SDL_GetClipboardText();
+                if(text && !strcmp(text,SDL_getenv("PARALLAX_PROJECTS"))) {
+                    SDL_free(text);
+                    require_flow(SDL_GetTicks()-copy_start<7000,"F2 saved revision did not arrive");
+                    (*stage)--; break;
+                }
+                require_flow(text && strstr(text,"--client codex --role worker") && strstr(text,"proposal-only access") &&
+                             strstr(text,"project grid_test") && strstr(text,"Compare revision ") &&
+                             !strstr(text,"--allow-upgrade"),"selected worker handoff");
+                fprintf(stderr,"Direct %s message | %s\n",draft?"draft":"saved",text);
+                SDL_free(text);
+                grid_snapshot(draft?"agents-draft":"agents-saved"); key(SDLK_V,0); break;
+            }
+            case 7: {
+                // Both skins use a dark inset. Sample text and background
+                // inside the first prompt row of this 1600 x 900 fixture.
+                unsigned char pixels[220*28][4];
+                int light=0,dark=0;
+                glReadPixels(314,app.height-364,220,28,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+                for(size_t i=0;i<SDL_arraysize(pixels);i++) {
+                    light+=pixels[i][1]>175;
+                    dark+=pixels[i][1]<50;
+                }
+                require_flow(glGetError()==GL_NO_ERROR && light>100 && dark>2000,"prompt foreground contrast");
+                grid_snapshot(draft?"prompt-draft":"prompt-saved"); key(SDLK_ESCAPE,0); break;
+            }
+            case 8: key(SDLK_ESCAPE,0); break;
+            }
+            return SDL_GL_SwapWindow(w);
+        }
     }
     // Find by partial filename and exact entity ID. Reframing the
     // unsaved wall must not add history or remove it from the next undo.
@@ -650,9 +708,9 @@ static bool grid_flow(SDL_Window *w) {
     case 8:
         require_flow(edit && app.placing && !app.editor[1],"tour must block edits");
         key(SDLK_F2,0); break;
-    case 9: grid_snapshot("agents"); key(SDLK_C,0); break;
+    case 9: grid_snapshot("agents"); key(SDLK_P,0); break;
     case 10:
-        read_config();
+        read_config(); grid_snapshot("agents-settings");
         click_at(625,765); key(SDLK_INSERT,0); key(SDLK_ESCAPE,0); break;
     case 11:
         require_flow(edit && app.placing && !app.editor[1],"agent setup must block edits");
@@ -707,9 +765,12 @@ static bool grid_flow(SDL_Window *w) {
         check_theme(true,true);
         require_flow(SDL_SetClipboardText("pending"),"reset offscreen clipboard");
         key(SDLK_F2,0); break;
-    case 27: grid_snapshot("hub-agents"); key(SDLK_C,0); break;
-    case 28: read_config(); key(SDLK_ESCAPE,0); break;
-    case 29:
+    case 27: grid_snapshot("hub-agents"); key(SDLK_P,0); break;
+    case 28: read_config(); key(SDLK_C,0); break;
+    case 29: read_message(); grid_snapshot("hub-agents-copied"); SDL_SetWindowSize(w,800,450); break;
+    case 30: break;
+    case 31: grid_snapshot("hub-agents-small"); key(SDLK_ESCAPE,0); break;
+    case 32:
         require_flow(hub,"exit agent setup");
         fprintf(stderr,"Grid flow reached final Hub\n");
         key(SDLK_ESCAPE,0); break;
@@ -771,7 +832,7 @@ static bool nodes_flow(SDL_Window *w) {
     case 22: key(SDLK_S,SDL_KMOD_CTRL); break;
     case 23: key(SDLK_O,SDL_KMOD_CTRL); break;
     case 24: key(SDLK_F,SDL_KMOD_CTRL); break;
-    case 25: type_text(w,"city/north"); key(SDLK_DOWN,0); break;
+    case 25: type_text(w,"city/north"); key(SDLK_DOWN,0); key(SDLK_DOWN,0); break; // the group itself comes first
     case 26: grid_snapshot("find-group"); key(SDLK_RETURN,0); break;
     case 27:
         require_flow(app.editor[0]==1 && app.editor_xyz[0]==8 && app.editor_xyz[2]==-4 &&
@@ -1141,9 +1202,14 @@ static bool flow_present(SDL_Window *w) {
         break;
     case 8: key(SDLK_ESCAPE,0); break; // cancel first drop
     case 9: push((SDL_Event){.drop={.type=SDL_EVENT_DROP_FILE,.data="models/broken.glb"}}); break;
-    case 10: key(SDLK_RETURN,0); break; // confirm a malformed model
+    case 10: click_on(3342,"replace with a malformed model"); break; // Enter would add
     case 11: push((SDL_Event){.drop={.type=SDL_EVENT_DROP_FILE,.data="models/lookout.glb"}}); break;
-    case 12: key(SDLK_RETURN,0); break; // confirm the valid replacement
+    case 12: { // a valid replacement, taken back and done again
+        static int turn;
+        if(!turn++) { click_on(3342,"replace the model"); return SDL_GL_SwapWindow(w); }
+        if(turn<4) { key(turn==2?SDLK_Z:SDLK_Y,SDL_KMOD_CTRL); return SDL_GL_SwapWindow(w); }
+        break;
+    }
     case 13: key(SDLK_S,SDL_KMOD_CTRL); break;
     case 14: key(SDLK_ESCAPE,0); break;
     case 15: require_flow(hub,"return after save"); click_at(330,360); break; // first library row

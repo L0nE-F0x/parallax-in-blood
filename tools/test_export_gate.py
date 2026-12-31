@@ -28,6 +28,12 @@ class GateTests(GameCase):
         self.assertIn("browser frames", self.refuse("replay", plan=STEP, backend="webgpu", include_image=False))
         self.assertIn("gpu_effects=true", self.refuse("export", revision=rev, target="browser", backend="webgpu", gpu_contacts=True))
         self.assertIn("gpu_effects=true", self.refuse("replay", plan=STEP, gpu_contacts=True))
+        self.assertIn("backend=webgpu", self.refuse("export", revision=rev, target="browser", gpu_light=False))
+        self.assertIn("backend=webgpu", self.refuse("replay", plan=STEP, include_image=True, gpu_light=False))
+        plain = self.call("export", revision=rev, target="browser", format="folder", backend="webgpu", gpu_light=False)
+        folder = (self.library / plain["player"]).parent
+        doc = json.loads((folder / json.loads((folder / "parallax-web.json").read_text())["scene"]).read_text())
+        self.assertEqual((plain["gpu_light"], doc["gpu_light"]), (False, False))
         receipts = []
         for backend in ("webgl2", "webgpu"):
             gpu = backend == "webgpu"
@@ -38,6 +44,7 @@ class GateTests(GameCase):
             doc = json.loads((folder / scene).read_text())
             self.assertEqual((doc["backend"], doc.get("gpu_effects", False)), (backend, gpu))
             self.assertEqual(result["requested_backend"], backend)
+            self.assertEqual((result["gpu_light"], "gpu_light" in doc), (gpu, False))
             self.assertEqual((result["gpu_contacts"], doc.get("gpu_contacts", False)), (gpu, gpu))
             receipts.append((doc["payload"], doc["wasm"], result["checked"]["digest"]))
         self.assertEqual(*receipts)
@@ -70,7 +77,7 @@ class GateTests(GameCase):
             self.refuse_gate(dict(bad, status="won"), revision=second["revision"])
         self.call("level", action="remove", level=2, revision=second["revision"])
         self.call("code", action="write", files=[dict(name="game.blood", text="namespace game\n")])
-        self.assertIn("data-only", self.refuse_gate(gate, "browser", self.call("inspect")["revision"]))
+        self.assertIn("build", self.refuse_gate(gate, "browser", self.call("inspect")["revision"]))
 
     def test_streamed_world_checks_the_authored_route_before_export(self):
         made = self.patch(dict(op="add", x=0.5, z=3, height=2, yaw=0), large_world=True)

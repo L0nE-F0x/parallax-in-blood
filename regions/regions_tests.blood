@@ -103,7 +103,7 @@ priv fn frame(mut h:Host,data:Sample,v:View,delay:u32,seed:u32) {
     }
     for slot in 0u32..h.w.slots {
         let at=h.model_due[slot.to_u64()]
-        if at!=0 && h.now>=at { h.model_due[slot.to_u64()]=0; let _=model_ready(mut h.s,slot) }
+        if at!=0 && h.now>=at { h.model_due[slot.to_u64()]=0; let _=model_ready(mut h.s,slot,0) }
     }
     assert step(mut h.s,h.w,v)
     for i in 0u64..h.s.count.to_u64() {
@@ -182,7 +182,7 @@ test "index is read exactly and damage is refused with its line" {
         (data.index.replace("REGIONS 2","REGIONS 1"),E_OLD),
         (data.index.replace("\n128 16","\n64 16"),E_HEADER),
         (data.index.replace(" 48 0 3"," 47 0 3"),E_TOTAL),
-        (data.index.replace(" 48 0 3"," 48 1 3"),E_GAMEPLAY),
+        (data.index.replace(" 48 0 3"," 48 1 3"),E_TOTAL),
         (data.index.replace(" 3 0 1000"," 3 33 1000"),E_GAMEPLAY),
         (data.index.replace("\n128 16 ","\n128 15 "),E_TOTAL),
         (data.index.replace("\n-1 -2 3","\n-2 -2 3"),E_ORDER),
@@ -190,7 +190,8 @@ test "index is read exactly and damage is refused with its line" {
         (data.index.replace("\n-1 -2 3","\n-1 -2 513"),E_NUMBER),
         (data.index.replace("\n-1 -2 3","\n-1 -2  3"),E_NUMBER),
         (data.index.replace("\n-1 -2 3","\n-01 -2 3"),E_NUMBER),
-        (data.index.replace("\n-1 -2 3 0","\n-1 -2 3 1"),E_GAMEPLAY),
+        (data.index.replace("\n-1 -2 3 0","\n-1 -2 3 1"),E_TOTAL),
+        (data.index.replace("\n-1 -2 3 0","\n-1 -2 3 4"),E_NUMBER),
         (data.index.replace("3000 2000 256","0 2000 256"),E_NUMBER),
         (data.index.replace(" 3 0 0\n"," 3 0 1\n"),E_NUMBER),
         (data.index.replace("0,1,2","0,1,3"),E_SLOT),
@@ -244,7 +245,7 @@ test "a square is read exactly, and what it may not hold" {
         (text.replace(" 0 6399"," -1 6399"),box.clone(),"0,1",E_BOUNDS),
         (text.clone(),"1 0 -72 0 -72 72 8 72","0,1",E_COUNT),
         (text.clone(),"3 0 -72 0 -72 72 8 72","0,1",E_COUNT),
-        (text.replace("\n2 0 0\n","\n2 1 0\n"),box.clone(),"0,1",E_GAMEPLAY),
+        (text.replace("\n2 0 0\n","\n2 1 0\n"),box.clone(),"0,1",E_COUNT),
         (text.replace("\n2 0 0\n","\n2 0 33\n"),box.clone(),"0,1",E_GAMEPLAY),
         (text.replace("SQUARE 1","SQUARE 2"),box.clone(),"0,1",E_HEADER),
         (text.replace(" 6 -"," 8 -"),box.clone(),"0,1",E_NUMBER),
@@ -367,7 +368,7 @@ test "obsolete model requests yield their slots on a district change" {
         if c.kind==MODEL_DROP { stop+=1 }
     }
     assert stop==MAX_BUILDS && start==MAX_BUILDS && h.s.models_busy==MAX_BUILDS
-    assert !model_ready(mut h.s,first) && h.s.used==h.s.loading*CELL_KIB+MAX_BUILDS*1024
+    assert !model_ready(mut h.s,first,0) && h.s.used==h.s.loading*CELL_KIB+MAX_BUILDS*1024
 }
 
 test "an indivisible placement can save a small positive budget across frames" {
@@ -536,7 +537,7 @@ priv fn even_frame(mut h:Host,data:Sample,v:View,delay:u32) {
         let c=h.s.commands[i]
         let row=c.index.to_u64()
         if c.kind==LOAD { h.due[row]=h.now+1+delay }
-        if c.kind==MODEL_LOAD { assert model_ready(mut h.s,c.index) }
+        if c.kind==MODEL_LOAD { assert model_ready(mut h.s,c.index,0) }
         if c.kind==PLACE {
             let first=c.cell.to_u64()*CELL_ITEMS
             assert placed(mut h.s,h.w,c.index,read_region(h.w,row,data.files[row],mut h.items[first..first+CELL_ITEMS]))
@@ -745,7 +746,7 @@ test "hidden things are not drawn and some cast no shadow" {
     let s=Stream {}
     let items=Vec.filled(CELL_ITEMS,Item {})
     let v=View { x:256.0,z:-128.0,sight:128.0,memory:4096 }
-    assert begin(mut s,1,0) && step(mut s,w,v) && arrive(mut s,0) && model_ready(mut s,0) && step(mut s,w,v)
+    assert begin(mut s,1,0) && step(mut s,w,v) && arrive(mut s,0) && model_ready(mut s,0,0) && step(mut s,w,v)
     assert placed(mut s,w,0,read_region(w,0,text,mut items.view_of_mut())) && s.live==1
     let c=Camera { eye:[256.0,3.0,-100.0],sight:128.0,detail:90.0,tan_x:1.0,tan_y:0.6 }
     let scratch=Vec.filled(64,0u32)
@@ -846,6 +847,84 @@ test "far more models than fit keep the near ones and stay in the budget" {
     assert small.s.starved==0 && small.s.holes==0 && small.s.models_live>200
 }
 
+test "every material keeps its own triangles in the coarse copies" {
+    // Two bumpy sheets on the same place, one for each material.
+    let v:Vec<f32> = []
+    let ix:Vec<u32> = []
+    for part in 0u32..2 {
+        let first=(v.len()/8).to_u32()
+        for z in 0u32..60 { for x in 0u32..60 {
+            for f in [x.to_f32()/59.0,((x*7+z*3)%5).to_f32()*0.002,z.to_f32()/59.0,0.0f32,1.0,0.0,0.1,0.1] { v.push(f) }
+        } }
+        for z in 0u32..59 { for x in 0u32..59 {
+            let a=first+z*60+x
+            for k in [a,a+60,a+1,a+1,a+60,a+61] { ix.push(k) }
+        } }
+    }
+    let half=(ix.len()/2).to_u32()
+    let all=levels(v,ix,[half,half])
+    assert all.len()==3
+    for m in all {
+        assert m.counts.len()==2 && m.counts[0]>0 && m.counts[0]+m.counts[1]==m.indices.len().to_u32()
+        // No corner belongs to both.
+        let mine:Set<u32> = []
+        for i in 0u64..m.indices.len() {
+            if i<m.counts[0].to_u64() { let _=mine.insert(m.indices[i]) } else { assert !mine.contains(m.indices[i]) }
+        }
+    }
+    assert all[1].indices.len()<all[0].indices.len()
+    // As one material the result is what simplify always gave.
+    let (one,same)=(simplify(v,ix,14),simplify_parts(v,ix,[ix.len().to_u32()],14))
+    assert one.vertices.len()==same.vertices.len() && one.indices.len()==same.indices.len()
+    assert simplify_parts(v,ix,[half],14).indices.is_empty()
+}
+
+test "foliage keeps some of its cards, larger" {
+    // A crown of 2,000 cards, two triangles each, on a sphere.
+    let v:Vec<f32> = []
+    let ix:Vec<u32> = []
+    for i in 0u32..2000 {
+        let a=i.to_f32()*2.399963
+        let y=1.0-(i.to_f32()+0.5)/1000.0
+        let r=(1.0-y*y).sqrt()
+        let (x,z)=(r*a.cos()*0.5,r*a.sin()*0.5)
+        for (p,q) in [(0.0f32,0.0f32),(1.0,0.0),(1.0,1.0),(0.0,1.0)] {
+            for f in [x+(p-0.5)*0.02,0.5+y*0.5+(q-0.5)*0.02,z,0.0f32,0.0,1.0,p,q] { v.push(f) }
+        }
+        for k in [0u32,1,2,0,2,3] { ix.push(i*4+k) }
+    }
+    let all=levels(v,ix,[ix.len().to_u32()])
+    assert all[1].indices.len()/3<=3000 && all[1].indices.len()/3>=2900
+    assert all[2].indices.len()/3<=500 && all[2].indices.len()/3>=480 && all[2].counts[0]==all[2].indices.len().to_u32()
+    // They cover more of the crown than an equal number of old cards and stay inside.
+    let wide=0.0f32
+    for i in 0u64..all[2].vertices.len()/8 { let y=all[2].vertices[i*8+1]; assert y>= -0.011 && y<=1.011 }
+    for k in 0u64..3 { wide=std.num.max(wide,(all[2].vertices[8+k]-all[2].vertices[k]).abs()) }
+    assert wide>0.04
+    // Leaves of 12 triangles without a picture, like a fern's, go by the grid.
+    let u:Vec<f32> = []
+    let jx:Vec<u32> = []
+    for i in 0u32..400 {
+        for k in 0u32..13 {
+            let (x,z)=((i%20).to_f32()*0.05+(k%2).to_f32()*0.03,(i/20).to_f32()*0.05+(k/2).to_f32()*0.005)
+            for f in [x,0.5f32,z,0.0f32,1.0,0.0,0.03+(i%4).to_f32()*0.03,0.5] { u.push(f) }
+        }
+        for k in 0u32..11 { jx.push(i*13+k); jx.push(i*13+k+1); jx.push(i*13+k+2) }
+    }
+    assert levels(u,jx,[jx.len().to_u32()])[2].indices.len()<jx.len()/2
+}
+
+test "holes keep their share in the smaller copies" {
+    // Thin blades: every fifth column of 64 is solid.
+    let alpha:Vec<u8> = []
+    for y in 0u64..64 { for x in 0u64..64 { alpha.push(if x%5==0 { 255u8 } else { 0u8 }) } }
+    let f=coverage(alpha.view_of(),64,64,1.0)
+    assert f.len()==LEVELS && f[0]==1.0 && f[1]>=1.0 && f[2]>1.2 && f[11]==f[4]
+    // Without a hole there is nothing to keep, and bad input gives nothing.
+    assert coverage(Vec.filled(64u64,255u8).view_of(),8,8,1.0).is_empty()
+    assert coverage(alpha.view_of(),64,63,1.0).is_empty() && coverage(alpha.view_of(),64,64,0.0).is_empty()
+}
+
 test "clustering removes detail but keeps the shape" {
     // Stacked thin boards that just touch, the usual Forge geometry.
     let v:Vec<f32> = []
@@ -886,7 +965,7 @@ test "a heavy model gets light copies for the distance" {
             for n in [i,i+1,i+101,i+1,i+102,i+101] { ix.push(n) }
         }
     }
-    let all=levels(v,ix)
+    let all=levels(v,ix,[ix.len().to_u32()])
     assert all.len()==3 && all[0].indices.len()==60000
     assert all[1].indices.len()/3<=3000 && all[1].indices.len()/3>1000
     assert all[2].indices.len()/3<=500 && all[2].indices.len()/3>100
@@ -918,19 +997,19 @@ test "gameplay projection follows saves, not cell numbers, shadow mode or viewer
     assert active!=initial && change_revision(s)==1 && removed_count(s)==0
     assert project_game(mut s,w,[square,1,4])==OK && change_revision(s)==1
     assert project_game(mut s,w,[square,2,0,square,2,1])==E_PLACEMENT
-    assert project_game(mut s,w,[square,2,0,square,1,64])==E_PLACEMENT
+    assert project_game(mut s,w,[square,2,0,square,1,65])==E_PLACEMENT
     assert project_game(mut s,w,[square,0,2])==E_PLACEMENT
     assert project_game(mut s,w,[square,4294967295,2])==E_PLACEMENT
     assert project_game(mut s,w,[square+1,2,0])==E_PLACEMENT
     assert project_game(mut s,w,[4096u32,2,0])==E_PLACEMENT
     assert project_game(mut s,w,[square,2])==E_SIZE
-    assert project_game(mut s,w,[0u32;195])==E_SIZE
+    assert project_game(mut s,w,[0u32;387])==E_SIZE
     assert digest(s)==active && save_changes(s,w)==original && change_revision(s)==1
     for i in 0u64..3 {
         if i==2 { assert restart_stream(mut s) }
         assert removed(s,0,1) && !removed(s,0,2)
         assert step(mut s,w,v) && arrive(mut s,0)
-        if s.model[0]==LOADING { assert model_ready(mut s,0) }
+        if s.model[0]==LOADING { assert model_ready(mut s,0,0) }
         assert step(mut s,w,v)
         assert placed(mut s,w,0,read_region(w,0,text,mut items.view_of_mut()))
         assert solids(s,w,items,256.0,-128.0,0.2,0.0,1.8,mut near)==0
@@ -974,7 +1053,7 @@ test "removing a placement survives eviction, re-entry and GPU recovery" {
         assert set_removed(mut s,w,items,2,-1,1,true)==E_UNLOADED
         assert solids(s,w,items,256.0,-128.0,0.2,0.0,1.8,mut near)==MISSING
         assert step(mut s,w,v) && arrive(mut s,0)
-        if s.model[0]==LOADING { assert model_ready(mut s,0) }
+        if s.model[0]==LOADING { assert model_ready(mut s,0,0) }
         assert step(mut s,w,v)
         assert placed(mut s,w,0,read_region(w,0,text,mut items.view_of_mut())) && s.live==1
         if i==0 {
@@ -1035,4 +1114,233 @@ test "restoring removed placements validates the whole snapshot before exchange"
         assert stage_changes(mut plan,h.s,h.w,damaged)!=OK
         assert apply_changes(mut h.s,h.w,plan)!=OK && save_changes(h.s,h.w)==full
     }
+}
+
+priv fn acting_index(a:str,b:str,acting:str) -> str {
+    "PARALLAX REGIONS 2\n128 2 5 $acting 3 0 100\n${MODELS}2 -1 3 2 -72 0 -72 72 8 72 ${a.len()} ${hex(std.crypto.sha256(a))} 0\n3 -1 2 1 -72 0 -72 72 8 72 ${b.len()} ${hex(std.crypto.sha256(b))} 0\n"
+}
+
+test "acting things have numbers across squares and give way to the copies in the game" {
+    let a="${HEAD}3 2 0\n1 0 0 0 0 300 0 0 0 1 - -\n2 0 800 0 0 300 0 0 0 1 - -\n5 0 1600 0 0 300 0 0 0 1 - -\n1 40\n5 41\n"
+    let b="${HEAD}2 1 0\n6 0 0 0 0 300 0 0 0 1 - -\n7 0 800 0 0 300 0 0 0 5 - -\n7 40\n"
+    let w=World {}
+    assert read_index(mut w,acting_index(a,b,"3"))==OK && w.actors==3
+    assert w.rows[0].acting==2 && w.rows[1].first_actor==2 && w.rows[1].acting==1
+    let items=Vec.filled(2*CELL_ITEMS,Item {})
+    let out=Vec.filled(CELL_ITEMS,Item {})
+    assert read_region(w,1,b,mut out.view_of_mut())==OK
+    assert out[1].template==40 && actor_of(w.rows[1],out[1])==2 && actor_of(w.rows[1],out[0])== -1 && out[1].flags&(SOLID|HIDDEN)==SOLID|HIDDEN
+    assert (inspect_square(2,-1,std.bytes.of_str(a)) ?? { assert false; return })[2].item.template==41
+    // Rows that name nothing, name it twice or stand in the wrong order.
+    for bad in ["1 40\n4 41\n","5 41\n1 40\n","1 40\n1 41\n","1 0\n5 41\n","1 40\n5 41","1 40\n","1 40\n5 41\n5 41\n"] {
+        let text=a.replace("1 40\n5 41\n",bad)
+        let v=World {}
+        assert read_index(mut v,acting_index(text,b,"3"))==OK && read_region(v,0,text,mut out.view_of_mut())!=OK
+        assert inspect_square(2,-1,std.bytes.of_str(text)).is_none()
+    }
+    let s=Stream {}
+    let scratch=Vec.filled(64,0u32)
+    let shown=Vec.filled(32*STRIDE,0.0f32)
+    let runs=[Run {};1536]
+    let near=[Solid {};8]
+    let c=Camera { eye:[256.0,3.0,-100.0],sight:128.0,detail:90.0,tan_x:1.0,tan_y:0.6 }
+    let v=View { x:256.0,z:-128.0,sight:64.0,memory:4096 }
+    assert begin(mut s,1,0) && project_actors(mut s,w,[])==OK && change_revision(s)==0
+    assert step(mut s,w,v) && arrive(mut s,0)
+    if s.model[0]==LOADING { assert model_ready(mut s,0,0) }
+    assert step(mut s,w,v) && placed(mut s,w,0,read_region(w,0,a,mut items.view_of_mut()))
+    let bits=[0u32;512]
+    for (word,left) in [(0u32,3u32),(1,2),(2,2),(3,1),(4,3)] {
+        bits[0]=word
+        assert project_actors(mut s,w,bits)==OK
+        assert cull(s,w,items,c,mut scratch.view_of_mut(),mut shown.view_of_mut(),mut runs)==left
+        assert solids(s,w,items,256.0,-128.0,0.2,0.0,1.8,mut near)==(if word&1==1 { 0 } else { 1 })
+    }
+    let revision=change_revision(s)
+    assert project_actors(mut s,w,bits)==OK && change_revision(s)==revision && project_actors(mut s,w,[1u32])==E_SIZE
+    assert project_actors(mut s,w,[])==OK && s.away_rows==[0u64;64]
+}
+
+test "the shadow map draws only the tile that moved, and both in turn" {
+    let c=Camera { eye:[0.0,3.0,0.0],forward:[0.0,0.0,-1.0],ground:1.0 }
+    let sun:[f64;3]=[0.48,0.76,0.44]
+    let first=cascades(c,sun,2048.0)
+    assert stale_tiles(first,first,3)==0
+    let near=0u32
+    let far=0u32
+    let both=0u32
+    let drawn=first
+    let last=3u64
+    for step in 1i32..=400 {
+        let walk=c
+        walk.eye=[step.to_f64()*0.1,3.0,0.0]
+        let now=cascades(walk,sun,2048.0)
+        let tiles=stale_tiles(drawn,now,last)
+        assert tiles<3
+        if tiles==0 { continue }
+        if tiles==1 { near+=1 } else { far+=1 }
+        for i in 0u64..32 { if tiles&(1u64<<(i/16).to_u32())!=0 { drawn[i]=now[i] } }
+        if stale_tiles(drawn,now,tiles)!=0 { both+=1; assert stale_tiles(drawn,now,tiles)==3-tiles }
+        last=tiles
+    }
+    // 40 metres: the near tile moves every 1.5 m or less, the far one every 6.
+    assert near>=20 && far>=4 && far*3<near
+    // A light that turns moves both in every frame. Each gets every other one.
+    let turned=cascades(c,[0.50,0.75,0.43],2048.0)
+    assert stale_tiles(first,turned,1)==2 && stale_tiles(first,turned,2)==1
+    assert NEAR_CASTERS>=SHADOW[0]*(0.62+1.415+1.0)+60.0
+}
+
+// Seed 7, one plant on every square metre, 40 m around, 20 to 50 cm, even.
+priv const MEADOW:str = "meadow Lawn 7 100 40 20 50 0 7 0 0 0 2 1 2 1 0 0 5 0\n"
+
+test "a meadow is read exactly" {
+    let data=sample(2,3,7)
+    let w=World {}
+    assert read_index(mut w,"${data.index}$MEADOW")==OK
+    let m=w.meadow[0]
+    assert w.meadows==1 && m.seed==7 && m.density==100 && m.reach==40 && m.low==20 && m.high==50 && m.flags==7
+    assert m.kinds==2 && m.slots[1]==2 && m.holes==1 && m.hole[0][2]==5
+    assert size_of(w.grown)==2 && holds(w.grown,1) && holds(w.grown,2) && lawn_of(w).each==64
+    for text in [MEADOW.replace(" 7 100"," 7 0"),MEADOW.replace(" 7 100"," 7 401"),MEADOW.replace("20 50","50 20"),MEADOW.replace(" 2 1 2"," 2 1 3"),
+                 MEADOW.replace("1 0 0 5 0","2 0 0 5 0"),MEADOW.replace("5 0\n","5 0 \n"),MEADOW.replace("meadow","MEADOW"),
+                 "$MEADOW$MEADOW$MEADOW$MEADOW$MEADOW","$MEADOW\n"] {
+        assert read_index(mut w,"${data.index}$text")!=OK && w.meadows==0 && size_of(w.grown)==0
+    }
+}
+
+priv fn lawn(mut h:Host,data:Sample,map:[u8],side:u32,xs:[f64]) -> (Lawn,Vec<Plant>) {
+    let l=lawn_of(h.w)
+    let plants=Vec.filled(l.each.to_u64()*TILES,Plant {})
+    let v=View { x:0.0,z:0.0,sight:300.0,memory:16384,all:1 }
+    for _ in 0u64..60 { frame(mut h,data,v,2,1) }
+    for x in xs { assert sprout(mut l,h.s,h.w,h.items,map,side,[-256.0f32,-256.0,512.0,0.0],[],x,3.0,mut plants.view_of_mut())==0 }
+    (l,plants)
+}
+
+test "a meadow grows the same from every side and keeps off roads and things" {
+    let data=sample(4,3,7)
+    data.index.push(MEADOW)
+    let h=host(data,16)
+    let none:Vec<u8> = []
+    let before=digest(h.s)
+    let (a,p)=lawn(mut h,data,none.view_of(),0,[0.0])
+    let (b,q)=lawn(mut h,data,none.view_of(),0,[90.0,-60.0,12.0,0.0])
+    let count=0u64
+    for i in 0u64..TILES {
+        if a.tiles[i].ready==0 { continue }
+        // The other walk may have moved on from tiles at the rim.
+        if b.tiles[i].x!=a.tiles[i].x || b.tiles[i].z!=a.tiles[i].z { continue }
+        assert a.tiles[i].count==b.tiles[i].count
+        for j in i*64..i*64+a.tiles[i].count.to_u64() {
+            let (u,v)=(p[j],q[j])
+            assert u.x==v.x && u.z==v.z && u.height==v.height && u.slot==v.slot && u.rank==v.rank && u.tone==v.tone
+            assert u.height>=0.2f32 && u.height<=0.5f32 && (u.slot==1u16 || u.slot==2u16) && u.x*u.x+u.z*u.z>=25.0f32
+            count+=1
+        }
+    }
+    assert count>3500
+    // West of x=0 the map says road.
+    let map=Vec.filled(64*64*4,0u8)
+    for i in 0u64..64*64 { if i%64<32 { map[i*4]=255 } }
+    let (c,r)=lawn(mut h,data,map.view_of(),64,[0.0])
+    let east=0u64
+    for i in 0u64..TILES { for j in i*64..i*64+c.tiles[i].count.to_u64() { assert r[j].x>=0.0f32; east+=1 } }
+    assert east>1500 && east*2<count+400
+    // The camera sees them, shadows and the game do not.
+    let eye=Camera { eye:[0.0,3.0,30.0],sight:300.0,detail:90.0,tan_x:1.0,tan_y:0.6 }
+    let scratch=Vec.filled(40000,0u32)
+    let out=Vec.filled(20000*STRIDE,0.0f32)
+    let runs=[Run {};1536]
+    let bare=cull(h.s,h.w,h.items,eye,mut scratch.view_of_mut(),mut out.view_of_mut(),mut runs)
+    let full=cull_all(h.s,h.w,h.items,a,p,eye,mut scratch.view_of_mut(),mut out.view_of_mut(),mut runs)
+    assert full>bare+300 && holds(h.s.live_set,1) && holds(h.s.live_set,2)
+    eye.disc=1
+    let shade=cull(h.s,h.w,h.items,eye,mut scratch.view_of_mut(),mut out.view_of_mut(),mut runs)
+    assert cull_all(h.s,h.w,h.items,a,p,eye,mut scratch.view_of_mut(),mut out.view_of_mut(),mut runs)==shade
+    let small=Vec.filled(10*STRIDE,0.0f32)
+    eye.disc=0
+    assert cull_all(h.s,h.w,h.items,a,p,eye,mut scratch.view_of_mut(),mut small.view_of_mut(),mut runs)<=10
+    assert before!=0
+}
+
+test "a world without a square is open land, and its meadow grows" {
+    let w=World {}
+    let s=Stream {}
+    let v=View { x:0.0,z:0.0,sight:640.0,memory:65536,time:1000 }
+    assert begin(mut s,256,0) && !step(mut s,w,v)
+    let empty="PARALLAX REGIONS 2\n128 0 0 0 3 0 1000\n$MODELS"
+    assert read_index(mut w,empty)==OK && w.regions==0 && w.min_rx==0 && w.max_rx==0
+    for _ in 0u64..3 { assert step(mut s,w,v) && s.count==0 && s.blocked==0 && s.holes==0 && s.clear.to_f64()>=640.0 }
+    let near=[Solid {};256]
+    let (x,z,code)=walk(s,w,[],1.0,2.0,0.5,0.0,0.4,0.0,1.8,mut near)
+    assert code>=0 && (x-1.5).abs()<1e-9 && z==2.0
+    assert read_index(mut w,"$empty$MEADOW")==OK && begin(mut s,1,0)
+    let asked=0u64
+    assert step(mut s,w,v) && s.blocked==2 && s.count==2 && model_ready(mut s,1,0) && model_ready(mut s,2,0)
+    assert step(mut s,w,v) && s.blocked==0 && s.count==0
+    assert begin(mut s,1,0)
+    for _ in 0u64..5 {
+        assert step(mut s,w,v)
+        for i in 0u64..s.count.to_u64() { if s.commands[i].kind==MODEL_LOAD { assert model_ready(mut s,s.commands[i].index,0); asked+=1 } }
+    }
+    let l=lawn_of(w)
+    let plants=Vec.filled(l.each.to_u64()*TILES,Plant {})
+    let none:Vec<Item> = []
+    assert asked==2 && sprout(mut l,s,w,none,[],0,[0.0f32,0.0,1.0,0.0],[],0.0,0.0,mut plants.view_of_mut())==0
+    let grown=0u32
+    for t in l.tiles { grown+=t.count }
+    assert grown>4000
+}
+
+test "bent blades keep their shape with few triangles" {
+    // 150 blades of ten triangles that lean over by more than a quarter turn.
+    let v:Vec<f32> = []
+    let ix:Vec<u32> = []
+    for b in 0u32..150 {
+        let first=(v.len()/8).to_u32()
+        let (x,z)=((b%15).to_f32()*0.06,(b/15).to_f32()*0.06)
+        for r in 0u32..=5 {
+            let (s,c)=(r.to_f32()*0.33f32).sin_cos()
+            let wide=0.012f32*(1.0f32-r.to_f32()/5.0f32)
+            for side in [-1.0f32,1.0] {
+                for f in [x+side*wide,s*0.5f32,z+(1.0f32-c)*0.5f32,0.0f32,s,0.0f32-c,0.1,0.1+r.to_f32()*0.05f32] { v.push(f) }
+            }
+        }
+        for r in 0u32..5 { let a=first+r*2; for k in [a,a+1,a+2,a+1,a+3,a+2] { ix.push(k) } }
+    }
+    let all=levels(v,ix,[ix.len().to_u32()])
+    assert all[0].indices.len()/3==1500
+    assert all[1].indices.len()/3>=300 && all[1].indices.len()/3<=600
+    assert all[2].indices.len()/3>=75 && all[2].indices.len()/3<=150
+    for m in all {
+        let (low,top)=(1.0f32,0.0f32)
+        for i in 0u64..m.vertices.len()/8 { low=std.num.min(low,m.vertices[i*8+1]); top=std.num.max(top,m.vertices[i*8+1]) }
+        assert low>=0.0f32 && low<0.02f32 && top>0.45f32 && top<=0.501f32
+    }
+}
+
+test "a texture of small islands does not keep a far copy heavy" {
+    // 20,000 triangles on a sphere, each with its own corners and its own patch of the picture.
+    let v:Vec<f32> = []
+    let ix:Vec<u32> = []
+    for r in 0i32..100 { for k in 0i32..100 { for (p,q,o) in [(0i32,1i32,2i32),(1,3,2)] {
+        for j in [p,q,o] {
+            let (a,b)=turn((r+j/2)*2,400)
+            let (c,d)=turn((k+j%2)*4,100)
+            let patch=((r*37+k*11+p*5)%16)
+            for f in [a*d*0.5,0.5+b*0.5,a*c*0.5,a*d,b,a*c,(patch%4).to_f64()*0.25+0.1+(j%2).to_f64()*0.02,(patch/4).to_f64()*0.25+0.1] { v.push(f.to_f32()) }
+            ix.push(ix.len().to_u32())
+        }
+    } } }
+    let all=levels(v,ix,[ix.len().to_u32()])
+    assert all[1].indices.len()/3>1000 && all[1].indices.len()/3<=3750
+    assert all[2].indices.len()/3>150 && all[2].indices.len()/3<=625
+    // Every triangle takes its picture from one patch, and faces out.
+    for m in 1u64..3 { for t in 0u64..all[m].indices.len()/3 {
+        let c=[all[m].indices[t*3].to_u64()*8,all[m].indices[t*3+1].to_u64()*8,all[m].indices[t*3+2].to_u64()*8]
+        let u=[all[m].vertices[c[0]+6],all[m].vertices[c[1]+6],all[m].vertices[c[2]+6]]
+        assert std.num.max(u[0],std.num.max(u[1],u[2]))-std.num.min(u[0],std.num.min(u[1],u[2]))<0.03f32
+        assert (all[m].vertices[c[0]+4]>0.0f32)==(all[m].vertices[c[0]+1]>0.5f32) || (all[m].vertices[c[0]+1]-0.5f32).abs()<0.1f32
+    } }
 }

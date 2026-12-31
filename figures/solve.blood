@@ -1,0 +1,316 @@
+namespace figures
+
+// Bend one sampled pose: the body as a whole, the spine, the head, and legs
+// that reach for given places. Model space throughout.
+@derive(Copy)
+priv struct Step {
+    hold:f64 = 0.0          // 0 follows the clip, 1 puts the foot where it says
+    at:[f64;3] = [0.0;3]    // the point of the sole that carries, see weight
+    weight:f64 = 0.5
+    turn:f64 = 0.0          // about the vertical, on top of the clip
+    tilt:f64 = 0.0          // toes down
+    up:[f64;3] = [0.0,1.0,0.0]
+    floor:f64 = -1000.0     // height of the ground under `at`
+    plant:f64 = 0.0         // 1 also pulls the sole down onto it
+    load:f64 = 0.0          // 1 for a foot that carries: the hips come down until it reaches
+    clear:f64 = 0.0         // how much lower a foot in the air may go
+    free:f64 = 0.0          // 1 for a foot high in the air, which swings as in the clip
+}
+
+@derive(Copy)
+priv struct Bend {
+    rise:f64 = 0.0
+    sag:[f64;2] = [0.0;2]   // at the hind legs, or all of them, and at the front legs
+    drop:f64 = 0.0          // most that the hips may sink
+    lean:[f64;2] = [0.0;2]  // pitch and roll about the ground
+    side:f64 = 0.0          // the hips aside, over one foot
+    spine:[f64;3] = [0.0;3] // pitch, roll and yaw, spread over the spine
+    nod:[f64;2] = [0.0;2]   // pitch and roll of the head
+    look:[f64;2] = [0.0;2]  // yaw and pitch
+    arms:[f64;2] = [0.0;2]  // swing forward, only for a made walk
+    elbow:f64 = 0.0
+    feet:[Step;4] = [Step {};4]
+}
+
+/// Where a foot goes as a rigid piece.
+priv fn foot_pose(l:Limb,s:Step) -> [f64;12] {
+    let p=sole_at(l,s.weight)
+    let q=after(swing([0.0,1.0,0.0],s.up),posture(s.turn,0.0,0.0))
+    if s.tilt!=0.0 { q=after(q,posture(0.0,s.tilt,0.0)) }
+    let f=turn_at(q,p,less(s.at,p))
+    if s.floor< -900.0 { return f }
+    let least=1e9
+    for i in 0u64..7 {
+        let w=carry3(f,if i==0 { l.heel } else if i==1 { l.tip } else { l.edge[i-2] })
+        let ground=s.floor-((w[0]-s.at[0])*s.up[0]+(w[2]-s.at[2])*s.up[2])/s.up[1]
+        least=lower(least,w[1]-ground)
+    }
+    if least<0.0 { f[7]-=least } else { f[7]-=least*s.plant }
+    f
+}
+
+priv fn body_pose(b:Bend) -> [f64;12] { turn_at(posture(0.0,b.lean[0],b.lean[1]),[0.0;3],[b.side,b.rise,0.0]) }
+
+/// Two directions across a line that hangs down: to the side and forward.
+priv fn across(line:[f64;3]) -> ([f64;3],[f64;3]) {
+    let u=plus([0.0;3],line,1.0/higher(1e-9,length3(line)))
+    let side=less([1.0,0.0,0.0],plus([0.0;3],u,u[0]))
+    side=plus([0.0;3],side,1.0/higher(1e-6,length3(side)))
+    (side,cross3(u,side))
+}
+
+/// How a knee lies off the line from hip to ankle, to the side and forward.
+priv fn knee_off(hip:[f64;3],knee:[f64;3],ankle:[f64;3]) -> [f64;2] {
+    let (side,ahead)=across(less(ankle,hip))
+    let off=less(knee,hip)
+    [dot3(off,side),dot3(off,ahead)]
+}
+
+/// Many clips push long toes through the ground. On top of it such a foot would lift its
+/// ankle up to the hip, and the knee would whirl. So the foot turns about its toes, no
+/// further than flat, until the ankle is about as deep under the hip as in the clip.
+priv fn heel_down(l:Limb,s:Step,pose:[f64;12],hip:[f64;3],deep:f64,whole:f64) -> [f64;12] {
+    let line=less(carry3(pose,l.heel),carry3(pose,l.tip))
+    let steep=play.atan2(line[1],(line[0]*line[0]+line[2]*line[2]).sqrt())
+    if steep<=0.0 { return pose }
+    let miss=deep-hip[1]+carry3(pose,l.ankle)[1]
+    let near=hip[1]-deep+0.3*deep*miss/(miss+0.3*deep)
+    // Nor so far that the ankle goes back out of reach.
+    let reach=higher(0.9*whole,length3(less(carry3(pose,l.ankle),hip)))
+    let (low,high)=(0.0f64,1.0f64)
+    for _ in 0u64..8 {
+        let k=(low+high)*0.5
+        let f=foot_pose(l,Step { tilt:s.tilt-steep*k,..s })
+        let to=less(carry3(f,l.ankle),hip)
+        if behind(l,f,line)<0.0 || to[1]+hip[1]>near && length3(to)<reach { low=k } else { high=k }
+    }
+    // An ankle beyond its toes has to rise first. That takes a while, so nothing jumps.
+    let part=blend(1.0,soft(miss/(0.2*deep)),soft(-6.0*behind(l,pose,line)))
+    foot_pose(l,Step { tilt:s.tilt-steep*(low+high)*0.5*part,..s })
+}
+
+/// How far the ankle is behind the toes, from 1 to -1.
+priv fn behind(l:Limb,pose:[f64;12],line:[f64;3]) -> f64 {
+    let over=less(carry3(pose,l.ankle),carry3(pose,l.tip))
+    (over[0]*line[0]+over[2]*line[2])/higher(1e-9,(line[0]*line[0]+line[2]*line[2]).sqrt()*length3(over))
+}
+
+/// Which way a knee bends when its ankle goes to `goal`: as in the clip, seen
+/// along the leg. Wherever the leg swings, the knee goes with it and never flips.
+priv fn knee_pole(hip:[f64;3],knee:[f64;3],ankle:[f64;3],goal:[f64;3],turn:f64,long:f64,usual:[f64;2]) -> [f64;3] {
+    let off=knee_off(hip,knee,ankle)
+    // Two clips mixed can bend a knee a little against its joint. In a crouch it would snap over.
+    let against=lower(0.0,off[0]*usual[0]+off[1]*usual[1])
+    off=[off[0]-against*usual[0],off[1]-against*usual[1]]
+    let far=(off[0]*off[0]+off[1]*off[1]).sqrt()
+    // A straight leg says little. Then a knee goes where it mostly goes.
+    let k=soft(far/(0.10*long))
+    let way=[off[0]*k/higher(1e-9,far)+usual[0]*(1.0-k),off[1]*k/higher(1e-9,far)+usual[1]*(1.0-k)]
+    // About half of the way with its foot, and none if that points backwards.
+    let (s,c)=turned(0.55*turned(turn).0)
+    let line=less(goal,hip)
+    let (side,ahead)=across(line)
+    plus(plus(plus(hip,line,0.5),side,(way[0]*c+way[1]*s)*long),ahead,(way[1]*c-way[0]*s)*long)
+}
+
+/// How far each end of the body has to sink so that its feet reach, by the
+/// verified pelvis solver for a pair of legs. Without a pair on the ground 0.
+priv fn sags(m:Model,limbs:[Limb;4],b:Bend) -> [f64;2] {
+    let out=[0.0f64;2]
+    let whole=body_pose(b)
+    let pairs=m.body.legs.len()/2
+    for k in 0u64..pairs {
+        if b.feet[2*k].hold<0.5 || b.feet[2*k+1].hold<0.5 { continue }
+        let two=[engine.PelvisLeg { hip:[0.0;3],ankle:[0.0;3],pole:[0.0;3],upper:0.1,lower:0.1 };2]
+        for i in 0u64..2 {
+            let l=limbs[2*k+i]
+            let s=b.feet[2*k+i]
+            let hip=carry3(whole,l.hip)
+            let ankle=carry3(foot_pose(l,s),l.ankle)
+            two[i]=engine.PelvisLeg { hip,ankle,pole:knee_pole(hip,carry3(whole,l.knee),carry3(whole,l.ankle),ankle,s.turn,m.long,m.body.legs[2*k+i].knee),
+                upper:length3(less(l.knee,l.hip)),lower:length3(less(l.ankle,l.knee)),flex:[0.0,180.0] }
+        }
+        out[k]=(engine.pelvis_soft(two,b.drop,0.03*m.long,0.03*m.long) catch { engine.FootingError { .. } => continue }).offset
+    }
+    if pairs==1 { out[1]=out[0] }
+    out
+}
+
+priv const STRAIGHT:f64 = 0.985
+priv const FOLDED:f64 = 0.7
+
+/// Highest that a hip may be so that the leg still reaches, no straighter than
+/// it is in the clip or nearly straight: the last degrees of a knee are a jerk.
+priv fn hip_room(l:Limb,hip:[f64;3],ankle:[f64;3]) -> f64 {
+    let whole=length3(less(l.knee,l.hip))+length3(less(l.ankle,l.knee))
+    let far=bound(length3(less(l.ankle,l.hip)),STRAIGHT*whole,0.9995*whole)
+    let (dx,dz)=(hip[0]-ankle[0],hip[2]-ankle[2])
+    ankle[1]+higher(0.0,far*far-dx*dx-dz*dz).sqrt()-hip[1]
+}
+
+/// `rows` holds a sampled pose and gets the bent one.
+/// `sway` turns the loose joints of the body, or is empty.
+priv fn bend(m:Model,mut rows:[f32],b:Bend,sway:Vec<[f64;3]>) {
+    let n=m.joints
+    let legs=m.body.legs.len()
+    let limbs=[Limb {};4]
+    let goals=[whole_pose();4]
+    for i in 0u64..legs {
+        limbs[i]=limb_in(m,m.body.legs[i],rows,0)
+        if b.feet[i].hold>0.0 { goals[i]=foot_pose(limbs[i],b.feet[i]) }
+    }
+    let whole=body_pose(b)
+    let sag=b.sag
+    for i in 0u64..legs {
+        // A planted foot never lifts because the hips are too high.
+        if b.feet[i].load<=0.0 || b.feet[i].hold<1.0 { continue }
+        let room=hip_room(limbs[i],carry3(whole,limbs[i].hip),carry3(goals[i],limbs[i].ankle))
+        if room<sag[i/2] { sag[i/2]=blend(sag[i/2],higher(room,lower(sag[i/2],-1.25*b.drop)),b.feet[i].load) }
+    }
+    if legs==2 { sag[1]=sag[0] }
+    let pitch=0.0
+    let mid=[0.0f64;3]
+    if legs==4 {
+        let (h,f)=(between3(limbs[0].hip,limbs[1].hip,0.5),between3(limbs[2].hip,limbs[3].hip,0.5))
+        mid=carry3(whole,between3(h,f,0.5))
+        let tan=bound((sag[0]-sag[1])/higher(0.05,f[2]-h[2]),-0.7,0.7)
+        pitch=play.atan2(tan,1.0)
+    }
+    let root=chain(turn_at(posture(0.0,pitch,0.0),mid,[0.0,(sag[0]+sag[1])*0.5,0.0]),whole)
+
+    let role:Vec<u8> = Vec.filled(n,0u8)   // 1.. thigh, shin and ankle of each leg
+    for i in 0u64..legs {
+        if b.feet[i].hold<=0.0 { continue }
+        role[m.body.legs[i].thigh]=(i*3+1).to_u8()
+        role[m.body.legs[i].shin]=(i*3+2).to_u8()
+        role[m.body.legs[i].ankle]=(i*3+3).to_u8()
+    }
+    let vertebra=m.body.spine.len()
+    for j in m.body.spine { role[j]=20 }
+    if m.body.head>=0 { role[m.body.head.to_u64()]=21 }
+    if b.arms[0]!=0.0 || b.arms[1]!=0.0 || b.elbow!=0.0 {
+        for k in 0u64..m.body.arms.len() { role[m.body.arms[k][0]]=(22+k).to_u8(); role[m.body.arms[k][1]]=24 }
+    }
+    for k in 0u64..sway.len() { role[m.body.loose[k].joint]=(40+k).to_u8() }
+    let moves:Vec<[f64;12]> = Vec.filled(n,root)
+    let solved=[engine.LegPose { hip:[0.0;3],knee:[0.0;3],ankle:[0.0;3],miss:0.0 };4]
+    let good=[false;4]
+    for j in m.body.order {
+        let up=m.parents[j]
+        let d=if up<0 { root } else { moves[up.to_u64()] }
+        let what=role[j].to_u64()
+        if what>0 && what<=12 {
+            let i=(what-1)/3
+            let l=limbs[i]
+            let s=b.feet[i]
+            let hold=s.hold
+            s.hold*=1.0-s.free
+            match (what-1)%3 {
+                0 => {
+                    let hip=carry3(d,l.hip)
+                    let knee=carry3(d,l.knee)
+                    let ankle=carry3(d,l.ankle)
+                    let goal=between3(ankle,carry3(goals[i],l.ankle),s.hold)
+                    let whole_=length3(less(l.knee,l.hip))+length3(less(l.ankle,l.knee))
+                    if s.load<1.0 {
+                        // A foot in the air need not get there. So its knee never snaps straight.
+                        let edge=bound(length3(less(l.ankle,l.hip)),0.96*whole_,0.995*whole_)
+                        let far=length3(less(goal,hip))
+                        if far>edge {
+                            let more=whole_-edge
+                            let soft_=edge+more*(far-edge)/(far-edge+more)
+                            goal=plus(hip,less(goal,hip),blend(soft_/far,1.0,s.load))
+                        }
+                    }
+                    // Nor does it fold up much tighter than in the clip, where the knee would whirl
+                    // about a foot beside the hip. The foot stays lower instead, over its ground.
+                    let tight=lower(length3(less(l.ankle,l.hip)),FOLDED*whole_)
+                    let deep=0.85*(hip[1]-ankle[1])
+                    if s.hold>0.0 && hip[1]-goal[1]<deep {
+                        goals[i]=heel_down(l,b.feet[i],goals[i],hip,deep,whole_)
+                        goal=between3(ankle,carry3(goals[i],l.ankle),s.hold)
+                    }
+                    // Never so low that it brushes over the ground.
+                    let least=carry3(goals[i],l.ankle)[1]-s.clear
+                    if s.free>0.0 { goal[1]=higher(goal[1],least) }
+                    let gap=length3(less(goal,hip))
+                    if gap<tight {
+                        let more=0.2*tight
+                        let near=tight-more*(tight-gap)/(tight-gap+more)
+                        let (x,z)=(goal[0]-hip[0],goal[2]-hip[2])
+                        let down=goal[1]-(hip[1]-higher(0.0,near*near-x*x-z*z).sqrt())
+                        goal[1]-=higher(0.0,lower(down,goal[1]-least))
+                    }
+                    let (upper,lower_)=(length3(less(l.knee,l.hip)),length3(less(l.ankle,l.knee)))
+                    let pole=knee_pole(hip,knee,ankle,goal,s.turn*s.hold,m.long,m.body.legs[i].knee)
+                    let pose=engine.foot_leg(hip,pole,engine.SolePose { point:goal },upper,lower_,0.0) catch { engine.FootingError { .. } => { moves[j]=d; continue } }
+                    if l.drag[0][3]+l.drag[1][3]>0.0 && s.hold>=1.0 {
+                        // The skin of many soles hangs on the shin as well, which would pull it over the ground.
+                        for _ in 0u64..2 {
+                            let thigh=chain(turn_at(swing(less(knee,hip),less(pose.knee,hip)),hip,[0.0;3]),d)
+                            let shin=chain(turn_at(swing(less(carry3(thigh,l.ankle),pose.knee),less(pose.ankle,pose.knee)),pose.knee,[0.0;3]),thigh)
+                            let off=[0.0f64;3]
+                            for e in 0u64..2 {
+                                let q=[l.drag[e][0],l.drag[e][1],l.drag[e][2]]
+                                off=plus(off,less(carry3(shin,q),carry3(goals[i],q)),l.drag[e][3]*(if e==0 { 1.0-s.weight } else { s.weight }))
+                            }
+                            let next=less(goal,off)
+                            pose=engine.foot_leg(hip,pole,engine.SolePose { point:next },upper,lower_,0.0) catch { engine.FootingError { .. } => { break } }
+                        }
+                    }
+                    solved[i]=pose
+                    good[i]=true
+                    d=chain(turn_at(swing(less(knee,hip),less(pose.knee,hip)),hip,[0.0;3]),d)
+                }
+                1 => if good[i] {
+                    let (knee,ankle)=(solved[i].knee,carry3(d,l.ankle))
+                    d=chain(turn_at(swing(less(ankle,knee),less(solved[i].ankle,knee)),knee,[0.0;3]),d)
+                }
+                _ => if good[i] {
+                    let f=goals[i]
+                    let gone=less(solved[i].ankle,carry3(f,l.ankle))
+                    for r in 0u64..3 { f[r*4+3]+=gone[r] }
+                    if hold>=1.0 { d=f } else {
+                        let (mine,its)=(posed_turn(d),posed_turn(f))
+                        d=turn_at(mix_turn(mine,its,hold),l.ankle,less(solved[i].ankle,l.ankle))
+                    }
+                }
+            }
+        } else if what>=40 {
+            let v=sway[what-40]
+            if dot3(v,v)>1e-9 { d=chain(turn_at(turn_from(v),carry3(d,carry3(load_pose(rows,j*12),m.bind[j])),[0.0;3]),d) }
+        } else if what>=20 {
+            let p=carry3(d,carry3(load_pose(rows,j*12),m.bind[j]))
+            let q=if what==20 {
+                let k=1.0/vertebra.to_f64()
+                posture((b.spine[2]+0.35*b.look[0])*k,(b.spine[0]+0.2*b.look[1])*k,b.spine[1]*k)
+            } else if what==21 {
+                let share=if vertebra==0 { 1.0 } else { 0.65 }
+                posture(b.look[0]*share,b.look[1]*(if vertebra==0 { 1.0 } else { 0.8 })+b.nod[0],b.nod[1])
+            } else if what==24 { posture(0.0,-b.elbow,0.0) } else { posture(0.0,-b.arms[what-22],0.0) }
+            d=chain(turn_at(q,p,[0.0;3]),d)
+        }
+        moves[j]=d
+    }
+    for j in 0u64..n { store_pose(mut rows,j*12,chain(moves[j],load_pose(rows,j*12))) }
+}
+
+/// The quaternion of a rigid pose.
+priv fn posed_turn(m:[f64;12]) -> [f64;4] {
+    let t=m[0]+m[5]+m[10]
+    let q=if t>0.0 { [m[9]-m[6],m[2]-m[8],m[4]-m[1],t+1.0] }
+        else if m[0]>m[5] && m[0]>m[10] { [1.0+m[0]-m[5]-m[10],m[4]+m[1],m[2]+m[8],m[9]-m[6]] }
+        else if m[5]>m[10] { [m[4]+m[1],1.0+m[5]-m[0]-m[10],m[9]+m[6],m[2]-m[8]] }
+        else { [m[2]+m[8],m[9]+m[6],1.0+m[10]-m[0]-m[5],m[4]-m[1]] }
+    unit_turn(q)
+}
+
+priv fn unit_turn(q:[f64;4]) -> [f64;4] {
+    let k=1.0/higher(1e-12,(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]).sqrt())
+    [q[0]*k,q[1]*k,q[2]*k,q[3]*k]
+}
+
+priv fn mix_turn(a:[f64;4],b:[f64;4],k:f64) -> [f64;4] {
+    let s=if a[0]*b[0]+a[1]*b[1]+a[2]*b[2]+a[3]*b[3]<0.0 { -1.0f64 } else { 1.0f64 }
+    unit_turn([blend(a[0],s*b[0],k),blend(a[1],s*b[1],k),blend(a[2],s*b[2],k),blend(a[3],s*b[3],k)])
+}

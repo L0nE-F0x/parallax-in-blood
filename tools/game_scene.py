@@ -6,6 +6,7 @@ names for enumerations, lists for bit sets and #RRGGBB for colours. Whether a ga
 can be won is decided by bin/play, never here.
 """
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -18,17 +19,78 @@ else:
 
 SDK = Path(__file__).resolve().parents[1]
 EXT = ".exe" if os.name == "nt" else ""
-KINDS = ("component", "component_remove", "game", "rule", "rule_remove", "rules_clear", "text", "lamp", "lamp_remove")
-SLOTS, RULES, TEXTS, SETTING_COLUMNS = 24, 64, 41, 48
+KINDS = ("component", "component_remove", "game", "rule", "rule_remove", "rules_clear", "text", "lamp", "lamp_remove", "stream")
+# These name something in a square instead of the scene.
+WORLD_ACTIONS = {"remove_scenery", "restore_scenery"}
+# One thing that acts in a square can be the subject of these.
+ACTOR_EVENTS = {"collected", "defeated"}
+SLOTS, RULES, TEXT_SET, SETTING_COLUMNS = 24, 64, 50, 48
+# The words of the menus come after both sets, each beside its translation.
+MENU_TEXT, MENU_WORDS = 2 * TEXT_SET, 70
+TEXTS = MENU_TEXT + 2 * MENU_WORDS
 TEXT_NAMES = ("title", "goal", "hint", "win", "lose", "instructions")
 HUD_TEXTS = {32: "counter", 33: "goal_open", 34: "touch_hint", 35: "damage_tip", 36: "time_tip",
-             **{37+i: f"item_{slot}" for i, slot in enumerate("abcd")}}
+             **{37+i: f"item_{slot}" for i, slot in enumerate("abcd")}, 41: "shop", 42: "bag",
+             43: "close", 44: "chosen", 45: "sold", 46: "free", 47: "need", 48: "unavailable", 49: "language"}
+
+
+def text_slot(op):
+    """The public shorthand and a stored index name the same field on rebase."""
+    index = op["index"]
+    if op.get("alternate"):
+        check(index < TEXT_SET or index >= MENU_TEXT and index % 2 == 0,
+              "For alternate text use the original index: 0 to 49, or an even one from 100.")
+        index += TEXT_SET if index < TEXT_SET else 1
+    return index
+
+
+def text_name(index):
+    if index >= MENU_TEXT:
+        return ("alternate_" if index % 2 else "") + "menu_" + tables().menu_words[(index - MENU_TEXT) // 2]
+    slot = index % TEXT_SET
+    name = TEXT_NAMES[slot] if slot < len(TEXT_NAMES) else HUD_TEXTS.get(slot, "message")
+    return ("alternate_" if index >= TEXT_SET else "") + name
+
+
 # Rows that name a placement. In other rows the same column is a plain number.
 ITEM_EVENTS = {f"{op}_{slot}" for op in ("has", "spend") for slot in "abcd"}
+# Something to buy or choose. Each offers its action on the screen of a shop or the bag.
+PAID_EVENTS = {f"{op}_{slot}" for op in ("buy", "buy_once") for slot in "abcd"}
+OFFER_EVENTS = PAID_EVENTS | {"choose", "choose_once"}
 ITEM_ACTIONS = {f"add_{slot}" for slot in "abcd"}
-SUBJECT_IDS = ITEM_EVENTS | {"landing", "footstep", "collected", "opened", "pressed", "defeated", "entered", "health"}
+LIGHT_NAMES = ("start", "dawn", "day", "dusk", "night", "storm", "danger")
+STORY_ACTIONS = {f"light_{name}" for name in LIGHT_NAMES} | {"flash"}
+
+
+def switched(before, action, fields):
+    """Rebase must account for implicit edits to a rule's old target and amount."""
+    if before == action or {before, action} <= WORLD_ACTIONS:
+        return fields
+    if before in WORLD_ACTIONS or {before, action} & (STORY_ACTIONS | ITEM_ACTIONS | {"particle_burst"}):
+        return {"value": int(action in ITEM_ACTIONS), "object": 0, **fields}
+    return fields
+
+
+def check_story(row, *, inspect=False):
+    """Only pass bounded numeric evidence and known preset names to a client."""
+    if "story_light" not in row:
+        return
+    look = row["story_light"]
+    caps = {"from": len(LIGHT_NAMES)-1, "to": len(LIGHT_NAMES)-1, "share": 1000, "flash": 1000}
+    keys = set(caps)
+    if inspect:
+        caps["calm_flash"] = 180
+        keys.update(("calm_flash", "thunder"))
+    check(isinstance(look, dict) and set(look) == keys and all(type(look[k]) is int and 0 <= look[k] <= cap for k, cap in caps.items())
+          and (not inspect or type(look["thunder"]) is bool), "Invalid story lighting report. Rebuild the project player.")
+    row["story_light"] = {**look, "previous": LIGHT_NAMES[look["from"]], "target": LIGHT_NAMES[look["to"]]}
+
+
+
+SUBJECT_IDS = ITEM_EVENTS | OFFER_EVENTS | {"landing", "footstep", "collected", "opened", "pressed", "defeated", "entered", "health"}
 OBJECT_IDS = {"open", "close", "show", "hide", "speed", "spawn", "teleport", "play", "loop", "stop", "particle_burst"}
 REBUILD = "Build it with make bin/play, or install a current Parallax SDK."
+PRESETS = 8                             # a higher value of particle_burst is an effect of the author, from effect_1 on
 
 # Advice for tools/list. It explains a field and never states a limit.
 NOTES = {
@@ -67,11 +129,11 @@ NOTES = {
         "cone": "Width of a beam. 0 shines all round", "tilt": "A beam points: 90 down, 0 ahead, -90 up",
         "turn": "Away from the front"},
     "rules": {
-        "event": "When", "subject": "ID, 0 any (health 0 player). Phase number. has_/spend_ zone, 0 anywhere. footstep/landing platform/zone, 0 other ground",
-        "count": "Threshold or 0.1 s. has_/spend_ 1..9999 (default 1), once in row order. footstep 0 both, 1 left, 2 right. landing min 0.1 m/s",
+        "event": "When", "subject": "ID, 0 any (health 0 player). Phase number. has_/spend_ zone, 0 anywhere. buy_/choose zone, 0 bag. footstep/landing platform/zone, 0 other ground",
+        "count": "Threshold or 0.1 s. has_/spend_/buy_ 1..9999 (default 1), has_/spend_ once in row order. footstep 0 both, 1 left, 2 right. landing min 0.1 m/s",
         "action": "Then", "object": "Placement ID. 0 = Player for particle_burst, everywhere for play/loop/stop",
-        "value": "Amount (add_ default +1), setting or burst preset (sparks). set_attack 0..4 none/dash/shoot/melee/stomp. "
-                 "Sound number for play/loop/stop/music. stop 0 all loops. music 0 soundtrack, -1 silence", "text": "Text index for say"},
+        "value": "Amount (add_ +1), burst preset, light_ fade 0..9999 x 0.1s, flash 0. set_attack 0..4 none/dash/shoot/melee/stomp. "
+                 "Sound ID. stop 0 all loops. music 0 soundtrack, -1 silence", "text": "Text index for say, or an offer's 'Name: what it does'"},
 }
 
 
@@ -90,10 +152,10 @@ class Column:
         size = {"enum": self.high - self.low + 1, "bits": self.high.bit_length()}.get(self.kind, 0)
         check(len(self.names) == size and all(isinstance(n, str) and n for n in self.names),
               f"names of {self.name} do not match its range")
-        self.note = ". ".join(filter(None, (self.unit and f"In {self.unit}", NOTES[section].get(self.name))))
+        self.note = ". ".join(filter(None, (self.unit and f"In {self.unit}", row.get("note") or NOTES.get(section, {}).get(self.name))))
         self.water = section == "settings" and self.name in ("wake_strength", "impact_spray")
         self.ripples = self.water and self.name == "wake_strength" and self.low <= -2
-        self.initial = self.load(default)
+        self.usual, self.initial = default, self.load(default)
 
     def load(self, n):
         if self.ripples and n == -2:
@@ -149,6 +211,11 @@ class Tables:
         self.text_limits = doc.get("text_limits")
         check(isinstance(self.text_limits, list) and len(self.text_limits) >= len(TEXT_NAMES)
               and all(type(n) is int and 0 < n <= 200 for n in self.text_limits), "missing text limits")
+        check(doc.get("text_set_size") == TEXT_SET and len(self.text_limits) == TEXTS and
+              self.text_limits[:TEXT_SET] == self.text_limits[TEXT_SET:MENU_TEXT], "missing or mismatched language slots")
+        self.menu_words = doc.get("menu_words")
+        check(isinstance(self.menu_words, list) and len(self.menu_words) == MENU_WORDS and
+              all(isinstance(w, str) and re.fullmatch("[a-z_]+", w) for w in self.menu_words), "missing menu words")
 
         def columns(section):
             rows = doc.get(section)
@@ -161,12 +228,21 @@ class Tables:
             check(needed <= {c.name for c in getattr(self, section)}, f"unexpected {section}")
         check(len(self.settings) <= SETTING_COLUMNS, "too many settings")
 
+        self.systems = {}
+        for row in doc.get("systems", []):
+            check(isinstance(row, dict) and re.fullmatch("[a-z_]{1,24}", str(row.get("name"))) and row.get("key") in ("", "id", "index")
+                  and row["name"] not in KINDS and type(row.get("most")) is int and row["most"] > 0, "invalid system")
+            self.systems[row["name"]] = {**row, "columns": [Column(r, row["name"]) for r in row["fields"]]}
+
+    def columns(self, section):
+        return self.systems[section]["columns"] if section in self.systems else getattr(self, section)
+
     def defaults(self, section):
-        return {c.name: list(c.initial) if c.kind == "bits" else c.initial for c in getattr(self, section)}
+        return {c.name: list(c.initial) if c.kind == "bits" else c.initial for c in self.columns(section)}
 
     def canonical(self, section, record):
         """The one form the scene stores, so that equal values compare equal."""
-        table = {c.name: c for c in getattr(self, section)}
+        table = {c.name: c for c in self.columns(section)}
         return {k: table[k].load(table[k].save(v)) if k in table else v for k, v in record.items()}
 
     def burst_value(self, op, action):
@@ -185,18 +261,42 @@ class Tables:
 
     def operations(self):
         def fields(section):
-            out = {c.name: c.schema() for c in getattr(self, section)}
+            out = {c.name: c.schema() for c in self.columns(section)}
             if section == "rules" and self.bursts:
                 value = out["value"]
-                out["value"] = {"anyOf": [value, choice(*self.bursts)], "description": value.pop("description", "")}
+                presets = self.bursts[:PRESETS + 1]
+                out["value"] = {"anyOf": [value, choice(*presets), *([pattern("effect_([1-9]|1[0-6])")] if len(self.bursts) > len(presets) else [])],
+                                "description": value.pop("description", "")}
             return out
         top = next(c.high for c in self.components if c.name == "link")
         handle = {**integer(-128, top),
                   "description": "ID. -1 first added, -2 second"}
         note = ("0..5 title/goal/hint/win/lose/instructions ("
                 + "/".join(map(str, self.text_limits[:6])) + "). 6..31 say (80). 32 counter (40). "
-                "33 goal_open (60). 34 touch_hint (80, defaults to hint). 35/36 damage_tip/time_tip (56). 37..40 item_a..d (10)")
+                "33 goal_open (60). 34 touch_hint (80, defaults to hint). 35/36 damage_tip/time_tip (56). 37..40 item_a..d (10). "
+                "41/42 shop or choice title/bag (24). 43..46 close/chosen/sold/free (16). 47 need (# is missing amount), "
+                "48 unavailable (24). 49 language name (16). 50..99 are translations of 0..49. "
+                "100+ menu words, blank is English; inspect lists them once 99 is set.")
+        def system(name, row):
+            key = {"id": {"id": handle}, "index": {"index": {**integer(0, row["most"] - 1), "description": "Row count appends"}}}.get(row["key"], {})
+            if name == "ground":
+                key = {"layer": fields(name)["layer"]}
+            return obj({"op": {**choice(name), "description": row["note"]}, **fields(name), **key,
+                        "remove": BOOL if key else {**BOOL, "description": "Take the system away"}}, "op", *key)
         return {
+            # The operation stream writes the rows of beds.
+            **{name: system(name, row) for name, row in self.systems.items() if name != "beds"},
+            **({"stream": obj({
+                "op": {**choice("stream"), "description": "A brook or pond with natural banks. Counts as 3 additions, 1 without flow"},
+                "through": array({"type": "array", "minItems": 2, "maxItems": 4, "items": {"type": "number", "minimum": -1800, "maximum": 1800}}, 1, 24,
+                                 description="Downstream [x,z] in m or [x,z,width,depth]. One point is a pond"),
+                "width": {**integer(5, 1000), "description": "0.1 m, usually 60"}, "depth": {**integer(2, 60), "description": "0.1 m, usually 12"},
+                "level": {**integer(-50, 0), "description": "Water, 0.1 m, usually -2"},
+                "flow": {**integer(0, 200), "description": "0.1 m³/s. Runs gently by itself"},
+                "rough": {**integer(0, 100), "description": "Percent, usually 40"},
+                "tint": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+                "number": {**integer(0, 7), "description": "Dig this one again"},
+                "remove": {**BOOL, "description": "Fill it in"}}, "op")} if {"beds", "water"} <= self.systems.keys() else {}),
             "component": obj({"op": choice("component"), "id": handle, **fields("components")}, "op", "id"),
             "component_remove": obj({"op": choice("component_remove"), "id": handle}, "op", "id"),
             "lamp": obj({"op": {**choice("lamp"), "description": "16 active. High shows beams in fog over 20."},
@@ -205,11 +305,12 @@ class Tables:
             "game": obj({"op": choice("game"), **fields("settings")}, "op"),
             "rule": obj({"op": choice("rule"), "index": {**integer(0, RULES - 1), "description": "Rule count appends. rule_id checks this row"},
                          "rule_id": integer(1, 2147483646), "to": {**integer(0, RULES - 1), "description": "Move to final index"},
-                         "square": array(integer(-32, 31), 2, 2, description="remove_scenery: [rx,rz] for world object ID"),
+                         "square": array(integer(-32, 31), 2, 2, description="remove_scenery, restore_scenery: [rx,rz] for world object ID"),
                          **fields("rules")}, "op", "index"),
             "rule_remove": obj({"op": choice("rule_remove"), "index": integer(0, RULES - 1), "rule_id": integer(1, 2147483646)}, "op", "index"),
             "rules_clear": obj({"op": {**choice("rules_clear"), "description": "Clear all rules. Restart at 0"}}, "op"),
             "text": obj({"op": choice("text"), "index": {**integer(0, TEXTS - 1), "description": note},
+                         "alternate": {**BOOL, "description": "Translate index 0..49. Stored at index + 50. Empty falls back to the original."},
                          "value": {**pattern(r"(?:[!-}](?:[ -}]{0,198}[!-}])?)?"),
                                    "description": "Printable ASCII without ~, no space at either end. Empty clears it"}},
                         "op", "index", "value"),
@@ -217,6 +318,15 @@ class Tables:
 
 
 _state = {"tables": None, "reason": None}
+
+
+def kinds():
+    """The operations that belong to a game. Optional systems bring theirs along."""
+    return (*KINDS, *(_state["tables"].systems if _state["tables"] else ()))
+
+
+def system_names():
+    return tuple(_state["tables"].systems) if _state["tables"] else ()
 
 
 def connect(executable=None):
@@ -261,6 +371,14 @@ def whole(row, columns, what):
     return list(map(int, parts))
 
 
+def fill(row, columns, first):
+    """A row from before the later columns, with their usual values."""
+    given = row.count(" ") + 1
+    if first <= given < len(columns):
+        row += "".join(f" {c.usual}" for c in columns[given:])
+    return row
+
+
 def load(values, columns, what):
     record = {}
     for n, c in zip(values, columns):
@@ -276,12 +394,13 @@ class Game:
         self.settings = tables().defaults("settings")
         self.components, self.rules, self.texts, self.lamps = {}, [], {}, {}
         self.rule_ids, self.next_rule_id = [], 1
+        self.systems = {}  # name: rows in the order of the file
 
     def __bool__(self):
-        return bool(self.components or self.rules or self.next_rule_id > 1 or self.texts or self.lamps or self.settings != tables().defaults("settings"))
+        return bool(self.components or self.rules or self.next_rule_id > 1 or self.texts or self.lamps or self.systems or self.settings != tables().defaults("settings"))
 
     @classmethod
-    def parse(cls, settings, components, rules, texts, ids, lamps=(), identity=()):
+    def parse(cls, settings, components, rules, texts, ids, lamps=(), identity=(), sections=()):
         t, game = tables(), cls()
         values = whole(settings, SETTING_COLUMNS, "settings")
         check(not any(values[len(t.settings):]), "Reserved game settings must be 0.")
@@ -307,7 +426,7 @@ class Game:
         last = -1
         for row in texts:
             index, _, token = row.partition(" ")
-            check(re.fullmatch("[0-9]{1,2}", index) and last < int(index) < TEXTS and re.fullmatch("[!-~]+", token),
+            check(re.fullmatch("[0-9]{1,3}", index) and last < int(index) < TEXTS and re.fullmatch("[!-~]+", token),
                   f"Expected ascending text indexes 0 to {TEXTS - 1} with one token each.")
             last = int(index)
             check(len(token) <= t.text_limit(last), f"Text {last} exceeds {t.text_limit(last)} characters.")
@@ -319,6 +438,23 @@ class Game:
             check(ident in ids, f"Light {ident} has no placement.")
             game.lamps[ident] = load(values, t.lamps, f"Light {ident}")
             last = ident
+        at, names = 0, list(t.systems)
+        while at < len(sections):
+            head = re.fullmatch("@([a-z_]+) ([1-9][0-9]{0,3})", sections[at])
+            check(head and head[1] in t.systems, "The scene uses a system that this version does not know.")
+            name, count = head[1], int(head[2])
+            check(name in names and count <= t.systems[name]["most"] and at + count < len(sections), f"Malformed section @{name}.")
+            names = names[names.index(name) + 1:]
+            columns = t.columns(name)
+            first = t.systems[name].get("first", len(columns))
+            rows = [load(whole(fill(row, columns, first), len(columns), name), columns, f"@{name} {i}") for i, row in enumerate(sections[at + 1:at + 1 + count])]
+            if t.systems[name]["key"] == "id":
+                found = [r["id"] for r in rows]
+                check(found == sorted(set(found)), f"@{name} needs placement IDs in ascending order without repeats.")
+                for ident in found:
+                    check(ident in ids, f"@{name} ID {ident} has no placement. Remove its row or restore the placement.")
+            game.systems[name] = rows
+            at += count + 1
         return game
 
     def count_suffix(self):
@@ -346,6 +482,15 @@ class Game:
         for index in sorted(self.texts):
             yield f"{index} {self.texts[index].replace(' ', '~')}"
         yield from self.lamp_rows()
+        yield from self.system_rows()
+
+    def system_rows(self):
+        t = tables()
+        for name in t.systems:
+            if rows := self.systems.get(name):
+                yield f"@{name} {len(rows)}"
+                for row in rows:
+                    yield " ".join(str(c.save(row[c.name])) for c in t.columns(name))
 
     def lamp_rows(self):
         for ident in sorted(self.lamps):
@@ -357,6 +502,7 @@ class Game:
         plain, empty = t.defaults("components"), t.defaults("rules")
         dark = t.defaults("lamps")
         return {"settings": self.settings,
+                **({"systems": {name: rows[0] if not t.systems[name]["key"] else rows for name, rows in self.systems.items()}} if self.systems else {}),
                 **({"lamps": [{"id": i, "colour": row["colour"], **changed(row, dark)} for i, row in sorted(self.lamps.items())]} if self.lamps else {}),
                 "components": [{"id": i, "role": c["role"], **changed(c, plain)}
                                for i, c in sorted(self.components.items())],
@@ -364,8 +510,15 @@ class Game:
                            **({"value": t.bursts[r["value"]]} if r["action"] == "particle_burst"
                               and 0 <= r["value"] < len(t.bursts) else {})}
                           for i, r in enumerate(self.rules)],
-                "texts": [{"index": i, "name": TEXT_NAMES[i] if i < len(TEXT_NAMES) else HUD_TEXTS.get(i, "message"), "value": text}
-                          for i, text in sorted(self.texts.items())]}
+                "texts": [{"index": i, "name": text_name(i), "value": text}
+                          for i, text in sorted(self.texts.items())],
+                # What a second language still leaves in English.
+                **({"menu_words_left": left} if (left := self.menu_words_left()) else {})}
+
+    def menu_words_left(self):
+        if not self.texts.get(2 * TEXT_SET - 1):
+            return {}
+        return {str(i): text_name(i) for i in range(MENU_TEXT + 1, TEXTS, 2) if i not in self.texts}
 
     def apply(self, op, placed, added):
         """One typed gameplay operation. finish settles the references to placements."""
@@ -373,6 +526,8 @@ class Game:
         if kind in ("rule", "rule_remove") and "rule_id" in op:
             check(op["index"] < len(self.rule_ids) and self.rule_ids[op["index"]] == op["rule_id"],
                   f"Rule ID {op['rule_id']} is not at index {op['index']}. Inspect this level and retry.")
+        if kind in t.systems:
+            return self.change_system(kind, op, placed, added)
         if kind == "game":
             fields = resolve(op, ("shot", "held"), added)
             self.settings.update(t.canonical("settings", {k: fields[k] for k in self.settings if k in fields}))
@@ -409,9 +564,12 @@ class Game:
             row = self.rules[index]
             action = fields.get("action", row["action"])
             event = fields.get("event", row["event"])
-            if event != row["event"] and (event in ITEM_EVENTS or row["event"] in ITEM_EVENTS
+            if event != row["event"] and {event, row["event"]} <= OFFER_EVENTS:
+                # Another good or a free choice at the same place.
+                fields = {"count": max(1, row["count"]) if event in PAID_EVENTS else 0, **fields}
+            elif event != row["event"] and (event in ITEM_EVENTS | OFFER_EVENTS or row["event"] in ITEM_EVENTS | OFFER_EVENTS
                                          or {event, row["event"]} & {"landing", "footstep"}):
-                fields = {"subject": 0, "count": int(event in ITEM_EVENTS), **fields}
+                fields = {"subject": 0, "count": int(event in ITEM_EVENTS | PAID_EVENTS), **fields}
             if event == "landing":
                 check(0 <= fields.get("count", row["count"]) <= 400,
                       "Minimum landing speed is 0..400 tenths of a metre per second.")
@@ -421,19 +579,30 @@ class Game:
             if event in ITEM_EVENTS:
                 check(1 <= fields.get("count", row["count"]) <= 9999,
                       "An inventory rule needs a count from 1 to 9999.")
-            if action == "remove_scenery":
-                check("value" not in op, "Use square [rx,rz] instead of value for remove_scenery.")
-                if row["action"] != action:
+            if event in OFFER_EVENTS:
+                price = fields.get("count", row["count"])
+                check(1 <= price <= 9999 if event in PAID_EVENTS else price == 0,
+                      "A price is a count from 1 to 9999. choose and choose_once are free, so leave count out.")
+                check(6 <= fields.get("text", row["text"]) <= 31,
+                      "An offer needs words. Give it the index of a message from 6 to 31, such as 'Potion: heals one heart'.")
+            if action in WORLD_ACTIONS:
+                check("value" not in op, f"Use square [rx,rz] instead of value for {action}.")
+                if row["action"] not in WORLD_ACTIONS:
                     check("object" in op and "square" in op, "Choose a streamed object ID and its square [rx,rz].")
                 check(fields.get("object", row["object"]) > 0, "Choose the placement ID of scenery in a square.")
                 if "square" in op:
                     fields = {**fields, "value": scenery_value(op["square"])}
             else:
-                check("square" not in op, "Only remove_scenery uses square.")
-            if action != row["action"] and (row["action"] == "remove_scenery" or action in ITEM_ACTIONS or row["action"] in ITEM_ACTIONS
-                                            or "particle_burst" in (action, row["action"])):
-                fields = {"value": int(action in ITEM_ACTIONS), "object": 0, **fields}
+                check("square" not in op, "Only remove_scenery and restore_scenery use square.")
+            fields = switched(row["action"], action, fields)
             fields = t.burst_value(fields, action)
+            if action in STORY_ACTIONS:
+                check(fields.get("object", row["object"]) == 0, "Lighting affects the whole scene. Use object 0.")
+                amount = fields.get("value", row["value"])
+                if action == "flash":
+                    check(amount == 0, "A flash has no duration. Use value 0.")
+                else:
+                    check(type(amount) is int and 0 <= amount <= 9999, "Use 0..9999 tenths of a second for a lighting fade.")
             row.update({k: fields[k] for k in row if k in fields})
             if "to" in op:
                 check(op["to"] < len(self.rules), f"Move to an index from 0 to {len(self.rules) - 1}.")
@@ -447,12 +616,45 @@ class Game:
             self.rules.clear()
             self.rule_ids.clear()
         else:
-            index, text = op["index"], op["value"]
+            index, text = text_slot(op), op["value"]
             check(len(text) <= t.text_limit(index), f"Text {index} is limited to {t.text_limit(index)} characters.")
             if text:
                 self.texts[index] = text
             else:
                 self.texts.pop(index, None)
+
+    def change_system(self, name, op, placed, added):
+        """One row of an optional system. A system with one row has no key."""
+        t = tables()
+        system, columns = t.systems[name], t.columns(name)
+        fields = resolve(op, tuple(c.name for c in columns if c.kind == "id"), added)
+        rows, key = self.systems.get(name, []), system["key"]
+        if key == "id":
+            check(fields["id"] in placed, f"Unknown placement ID {fields['id']}. Add the placement first.")
+            at = next((i for i, r in enumerate(rows) if r["id"] == fields["id"]), len(rows))
+        elif name == "ground":
+            # Each layer has one row, so the layer names it.
+            at = next((i for i, r in enumerate(rows) if r["layer"] == op["layer"]), len(rows))
+            check(at < len(rows) or not op.get("remove"), f"The ground has no picture for {op['layer']}.")
+            check(at < len(rows) or op.get("remove") or "slot" in op, f"Give slot, the model whose picture {op['layer']} shows. "
+                  "A picture in imports/ becomes one with project_add_asset asset=project_file.")
+        else:
+            at = op["index"] if key else 0
+        check(at <= len(rows), f"@{name} has {len(rows)} rows. Use index {len(rows)} to append.")
+        if op.get("remove"):
+            check(at < len(rows), f"There is no such row of {name}.")
+            del rows[at]
+        else:
+            if at == len(rows):
+                check(len(rows) < system["most"], f"A scene has at most {system['most']} rows of {name}.")
+                missing = [c.name for c in columns if c.required and c.name not in op]
+                check(not missing, f"A new row of {name} needs {', '.join(missing)}.")
+                rows.append(t.defaults(name))
+            rows[at].update(t.canonical(name, {k: fields[k] for k in rows[at] if k in fields}))
+            if key == "id":
+                rows.sort(key=lambda r: r["id"])
+        self.systems[name] = rows
+        self.systems = {n: self.systems[n] for n in t.systems if self.systems.get(n)}
 
     def copy(self, news):
         """Copied placements act like the originals. news maps an ID to the ID of its copy."""
@@ -462,11 +664,30 @@ class Game:
                 self.components[new] = {**row, "link": news.get(row["link"], row["link"])}
             if old in self.lamps:
                 self.lamps[new] = dict(self.lamps[old])
+        t = tables()
+        for name, rows in self.systems.items():
+            if t.systems[name]["key"] == "id":
+                links = [c.name for c in t.columns(name) if c.kind == "id"]
+                rows += [{**r, **{k: news.get(r[k], r[k]) for k in links}} for r in rows if r["id"] in news]
+                rows.sort(key=lambda r: r["id"])
+            else:
+                # A row of a list belongs to the first placement that it names, as a joint to what it holds.
+                links = [c.name for c in t.columns(name) if c.kind == "id"]
+                rows += [{**r, **{k: news.get(r[k], r[k]) for k in links}} for r in rows if links and r[links[0]] in news]
+            check(len(rows) <= t.systems[name]["most"], f"A scene has at most {t.systems[name]['most']} rows of {name}.")
 
     def forget(self, ident):
-        """A component leaves with its placement, and links to it become 0."""
+        """A component leaves with its placement, and links to it become 0, see systems_forget in play."""
         self.components.pop(ident, None)
         self.lamps.pop(ident, None)
+        t = tables()
+        for name in list(self.systems):
+            links = [c for c in t.columns(name) if c.kind == "id"]
+            needs = [c.name for c in links if c.low > 0 or (name, c.name) == ("joints", "b")]
+            self.systems[name] = [{**r, **{c.name: 0 for c in links if r[c.name] == ident}}
+                                  for r in self.systems[name] if all(r[k] != ident for k in needs)]
+            if not self.systems[name]:
+                del self.systems[name]
         for row in self.components.values():
             if row["link"] == ident:
                 row["link"] = 0
@@ -492,13 +713,114 @@ class Game:
                 target = rule[field] if names_placement(rule, field) else 0
                 check(target not in removed,
                       f"Rule {i} still uses removed placement {target}. Edit or remove that rule in the same batch.")
-                check(not ruled or not target or target in placed,
+                actor = field == "subject" and rule["event"] in ACTOR_EVENTS and "streaming" in self.systems
+                check(not ruled or not target or target in placed or actor,
                       f"Rule {i} {field} {target} is not a placement in this scene.")
+        if ruled or any(op["op"] == "effects" for op in operations):
+            known = {row["effect"] for row in self.systems.get("effects", [])}
+            for i, rule in enumerate(self.rules):
+                number = rule["value"] - PRESETS if rule["action"] == "particle_burst" else 0
+                check(number <= 0 or number in known, f"Rule {i} starts effect {number}, and no row of effects describes it. "
+                      f"Add {{\"op\":\"effects\",\"index\":{len(known)},\"effect\":{number}}} in the same batch, or choose a preset.")
+
+
+def stream_rows(op):
+    """The points of a stream as (x, z, width, depth) in 0.1 m."""
+    check(op.get("through"), "A stream needs through, a list of points such as [[-20,0],[0,4],[20,0]].")
+    out = []
+    for p in op["through"]:
+        check(len(p) != 3, "A point is [x,z] or [x,z,width,depth].")
+        row = [round(p[0] * 10), round(p[1] * 10), round(p[2]) if len(p) > 2 else op.get("width", 60), round(p[3]) if len(p) > 2 else op.get("depth", 12)]
+        check(max(map(abs, row[:2])) <= 18000, "A stream stays within 1800 m of the middle.")
+        check(5 <= row[2] <= 1000 and 2 <= row[3] <= 60, f"Width {row[2]} or depth {row[3]} is out of range. In 0.1 m a width is 5 to 1000 and a depth 2 to 60.")
+        check(not out or out[-1][:2] != row[:2], f"Two points in a row are both at {p[0]}, {p[1]}. Remove one.")
+        out.append(row)
+    return out
+
+
+def dug(scene, operations):
+    """The operations with every stream written out as what it is made of: rows of beds and water, and a zone to hold them."""
+    if not any(op["op"] == "stream" for op in operations):
+        return operations
+    out, have = [], {n: list(r) for n, r in (scene.game.systems if scene.game else {}).items()}
+    beds, basins, news = [r["stream"] for r in have.get("beds", [])], {r["id"]: r for r in have.get("water", []) if r["part"] == "basin"}, 0
+    old, made = {p["id"]: p.get("group") for p in scene.instances}, set()
+    for i, op in enumerate(operations):
+        if op["op"] != "stream":
+            news += len(op["ids"]) if op["op"] == "copy" else op["op"] == "add"
+            if op["op"] == "remove":
+                old.pop(op["id"], None)
+            if op["op"] in ("remove", "component_remove") or op["op"] == "water" and op.get("remove"):
+                basins.pop(op["id"], None)  # Its cells are free for what follows
+            out.append(op)
+            continue
+        try:
+            number = op.get("number")
+            if number is None:
+                check(not op.get("remove"), "Say which stream to fill in: number, as in the rows of beds.")
+                number = next((n for n in range(8) if n not in beds), None)
+                check(number is not None, "A scene has at most 8 streams and ponds. Remove one, or dig one again with its number.")
+            else:
+                check(number in beds or not op.get("remove"), f"There is no stream {number}.")
+                check(number not in made, f"Stream {number} was dug in this very call. Once is enough.")
+            mine = f"Stream/{number}"
+            for ident in [k for k, group in old.items() if group == mine]:
+                out.append({"op": "remove", "id": ident})
+                old.pop(ident)
+                basins.pop(ident, None)
+            for at in reversed([k for k, n in enumerate(beds) if n == number]):
+                out.append({"op": "beds", "index": at, "remove": True})
+                del beds[at]
+            made.add(number)
+            if op.get("remove"):
+                continue
+            rows, level = stream_rows(op), op.get("level", -2)
+            check(len(beds) + len(rows) <= 46, f"All streams together have at most 46 points. {46 - len(beds)} are left.")
+            least = min(r[3] for r in rows)
+            check(-level * 10 <= least * 6, f"With the water at {level} a depth of {least} is too little: rough banks could fall dry. Use a depth of at least {math.ceil(-level / .6)} or a higher level.")
+            for r in rows:
+                out.append({"op": "beds", "index": len(beds), "stream": number, "x": r[0], "z": r[1], "width": r[2], "depth": r[3], "rough": op.get("rough", 40)})
+                beds.append(number)
+            # The basin lies around it all, in cells as small as there are left.
+            far = [0.75 * r[2] + 5 for r in rows]
+            low = [min(r[k] - f for r, f in zip(rows, far)) for k in (0, 1)]
+            high = [max(r[k] + f for r, f in zip(rows, far)) for k in (0, 1)]
+            centre = [round((a + b) / 20) for a, b in zip(low, high)]
+            half = [max(b - c * 10, c * 10 - a) for a, b, c in zip(low, high, centre)]
+            left = 2048 - sum((r["width"] // r["grid"]) * (r["length"] // r["grid"]) for r in basins.values())
+            sides = lambda grid: [max(1, math.ceil(2 * h / grid)) for h in half]
+            grid = next((g for g in range(5, 81) if math.prod(sides(g)) <= left), None)
+            check(grid and max(sides(grid)) * grid <= 5120, "This stream is too long for one basin, or other water has used up the cells. "
+                  "All water has 2048 cells of up to 8 m, and a basin is at most 512 m long. Make it shorter or two of them.")
+            check(grid <= max(10, min(r[2] for r in rows) // 2), f"With {left} cells left the water could only be told apart every {grid / 10:g} m, too coarse "
+                  f"for a stream {min(r[2] for r in rows) / 10:g} m wide. Make it shorter or wider, or split it in a straighter part and a rest.")
+            def put(x, z, name, size=1):
+                nonlocal news
+                news += 1
+                out.append({"op": "add", "slot": 0, "x": x, "z": z, "height": size, "yaw": 0, "name": name, "group": mine})
+                out.append({"op": "component", "id": -news, "role": "zone"})
+                return -news
+            basin = put(*centre, f"Stream {number}")
+            width, length = (n * grid for n in sides(grid))
+            row = {"part": "basin", "width": width, "length": length, "grid": grid, "level": level, **({"tint": op["tint"]} if "tint" in op else {})}
+            out.append({"op": "water", "id": basin, **row})
+            basins[f"new {number}"] = row
+            # About a third of a metre in a second, through half of width by depth.
+            flow = op.get("flow", max(1, round(sum(r[2] * r[3] for r in rows) / len(rows) / 60)) if len(rows) > 1 else 0)
+            if flow:
+                check(len(rows) > 1, "A pond has no flow. Give a stream two points or more.")
+                flow = min(flow, 200)
+                for part, r, name in (("source", rows[0], "Spring"), ("drain", rows[-1], "Mouth")):
+                    out.append({"op": "water", "id": put(round(r[0] / 10), round(r[1] / 10), name, 4 if r[2] >= 40 else 2), "part": part, "flow": flow,
+                                "level": min(0, level + 2) if part == "source" else level - 2})
+        except ValueError as error:
+            raise ValueError(f"operations[{i}]: {error}") from None
+    return out
 
 
 def rule_view(row):
     """Coordinates are the public form. The numeric value is for the file and simulation."""
-    if row.get("action") != "remove_scenery":
+    if row.get("action") not in WORLD_ACTIONS:
         return row
     result = dict(row)
     number = result.pop("value")
@@ -563,6 +885,8 @@ def delta(old, new):
                        if old.components.get(i) != new.components.get(i)],
         "lamps": [{"id": i, "fields": rows(old.lamps.get(i, {}), new.lamps.get(i, {}), "lamps", ("colour",))}
                   for i in sorted(old.lamps.keys() | new.lamps.keys()) if old.lamps.get(i) != new.lamps.get(i)],
+        "systems": [{"system": name, "before": old.systems.get(name, []), "after": new.systems.get(name, [])}
+                    for name in t.systems if old.systems.get(name) != new.systems.get(name)],
         "game": pair(old.settings, new.settings),
         "rules": sorted(rule_changes, key=lambda r: (r["index"], r["rule_id"])),
         "texts": [{"index": i, "value": [old.texts.get(i, ""), new.texts.get(i, "")]}
@@ -640,6 +964,26 @@ def conflicts(old, new, placed, live, operations, fields):
             else:
                 yield from fields(where, before or {}, now or {}, t.canonical("components", op))
                 yield from target(where, "link", op.get("link", 0))
+        elif kind in t.systems:
+            key = t.systems[kind]["key"]
+            a, b = old.systems.get(kind, []), new.systems.get(kind, [])
+            where = {"scope": kind, **{k: op[k] for k in ("id", "index") if k in op}}
+            for column in t.columns(kind):
+                if column.kind == "id" and column.name in op:
+                    yield from target(where, column.name, op[column.name])
+            if key == "index":
+                # These rows have no identity of their own, so an edit by a peer is settled by a person.
+                if a != b:
+                    yield {**where, "reason": "edited_by_peer"}
+                continue
+            before, now = (next((r for r in rows if not key or r["id"] == op["id"]), None) for rows in (a, b))
+            if op.get("remove"):
+                if before != now:
+                    yield {**where, "reason": "edited_by_peer"}
+            elif before and not now:
+                yield {**where, "reason": "removed_by_peer"}
+            else:
+                yield from fields(where, before or {}, now or {}, t.canonical(kind, {k: v for k, v in op.items() if k not in ("op", "id")}))
         elif kind == "copy":
             for ident in op["ids"]:
                 if old.components.get(ident) != new.components.get(ident):
@@ -674,9 +1018,7 @@ def conflicts(old, new, placed, live, operations, fields):
                 view = {**row, **op}
                 if "square" in op:
                     op = {**op, "value": scenery_value(op["square"])}
-                if view.get("action") != row.get("action") and ("particle_burst" in (view.get("action"), row.get("action"))
-                                                                or row.get("action") == "remove_scenery"):
-                    op = {"value": 0, "object": 0, **op}
+                op = switched(row.get("action"), view.get("action"), op)
                 if isinstance(op.get("value"), str) and op["value"] in t.bursts:
                     op = {**op, "value": t.bursts.index(op["value"])}
                 for field in ("subject", "object"):
@@ -704,7 +1046,7 @@ def conflicts(old, new, placed, live, operations, fields):
             if old.rules != new.rules or old.rule_ids != new.rule_ids:
                 yield {"scope": "rule", "reason": "edited_by_peer"}
         elif kind == "text":
-            index = op["index"]
+            index = text_slot(op)
             yield from fields({"scope": "text", "index": index}, {"value": old.texts.get(index, "")},
                               {"value": new.texts.get(index, "")}, op)
         elif kind == "remove" and op["id"] in live:

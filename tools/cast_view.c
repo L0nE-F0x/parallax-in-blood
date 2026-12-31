@@ -6,6 +6,8 @@
 //   cast_view cast   OUT.ppm MODEL.pxc[:STATE:SHARE] ...  up to 23 side by side, close up
 //   cast_view match  MODEL.pxc              GPU frames against CPU skinning
 //   cast_view bench  MODEL.pxc              1, 16 and 64 characters
+//   cast_view extras MODEL.pxc [OUT.ppm]    extra rows against placements, pixel for pixel
+//   cast_view gaits  MODEL.pxc OUT          the poses that a crowd shares
 //   cast_view poses  MODEL.pxc SCRIPT OUT   matrices after each scripted tick
 #include "../graphics/material.c"
 #include "../graphics/mesh.c"
@@ -68,6 +70,7 @@ static int parts_read(const Pack *p,PackPart *out) {
 }
 
 #include "../graphics/look.h"
+bool look_classic(void) { return false; }
 static GLuint compile(const char *name,GLenum type) {
     char path[4096],log[4096];
     snprintf(path,sizeof path,"%s../shaders/%s",SDL_GetBasePath(),name);
@@ -588,6 +591,58 @@ static int steady(void) {
     return 0;
 }
 
+// A thing must look the same as a placement and as an extra row: shape, light,
+// colour, shadow and rest pose. Then the most rows at once, and none again.
+static int extra_rows(const char *path) {
+    enum { N=5 };
+    const int dye[N+1]={-1,-1,0x3380ff,0x1ff6a00,-1,0x2a0ffc0};
+    static float batch[(N+2)*16],many[EXTRA_LIMIT*16];
+    static int heads[EXTRA_LIMIT*2];
+    int pairs[(N+1)*2]={0,1};
+    float eye[5];
+    light(batch,.55f,3.2f);
+    matrix(batch+16,0,1,0,0,60,1,60);
+    for(int i=1;i<=N;i++) {
+        pairs[2*i]=i%2; pairs[2*i+1]=i+1;
+        matrix(batch+16*(i+1),(float)i*.7f-2.1f,1.f,(i%3)*.5f,3.14159f+i*.4f,1.2f,1.2f,1.2f);
+        if(!(i%2)) { // a leaning box in the air
+            float c=.8f*.4f,s=.6f*.4f,*m=batch+16*(i+1);
+            m[0]=c; m[1]=s; m[2]=0; m[4]=-s; m[5]=c; m[6]=0; m[8]=m[9]=0; m[10]=.4f; m[13]=1.6f;
+        }
+    }
+    size_t shot=(size_t)(width/2)*(height/2)*3;
+    unsigned char *seen[4]={0};
+    look(eye,0,1.75f,0,3.14159f-.62f,-.17f,4.2f);
+    // All as placements, the last three as rows, those three left out.
+    for(int pass=0;pass<3;pass++) {
+        int kept=pass?N-3:N;
+        px_actors(NULL,0);
+        if(px_entities(pairs,(size_t)(kept+1)*2,own,48) || px_tints(dye,(size_t)kept+1)) return fail("scene");
+        for(int i=0;i<3;i++) { heads[2*i]=pairs[2*(N-2+i)]; heads[2*i+1]=dye[N-2+i]; }
+        if(px_extras(heads,pass==1?6:0,batch+16*(N-1),pass==1?48:0)) return fail("extras");
+        glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+        if(!frame(batch,(size_t)kept+1,eye,width,height,0,0)) return fail("draw");
+        seen[pass]=grab();
+        if(pass==1 && path) write_ppm(path,seen[1]);
+    }
+    int apart=0,gone=0;
+    for(size_t i=0;i<shot;i++) { apart+=seen[0][i]!=seen[1][i]; gone+=seen[1][i]!=seen[2][i]; }
+    printf("%d of %zu values differ between placements and rows, %d without the rows\n",apart,shot,gone);
+    if(apart || gone<10000) return fail("rows do not look like placements");
+    for(int i=0;i<EXTRA_LIMIT;i++) {
+        heads[2*i]=i%2; heads[2*i+1]=-1;
+        matrix(many+16*i,(i%64-32)*.5f,1.f,(float)(i/64)*.5f,0,.3f,.3f,.3f);
+    }
+    if(px_extras(heads,EXTRA_LIMIT*2,many,EXTRA_LIMIT*16) || !frame(batch,N-2,eye,width,height,0,0)) return fail("a full table");
+    many[5]=NAN;
+    if(!px_extras(heads,EXTRA_LIMIT*2,many,EXTRA_LIMIT*16) || !px_extras(heads,EXTRA_LIMIT*2+2,many,EXTRA_LIMIT*16+16)) return fail("a bad table was taken");
+    if(px_extras(NULL,0,NULL,0)) return fail("no rows");
+    glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+    if(!frame(batch,N-2,eye,width,height,0,0)) return fail("draw");
+    seen[3]=grab();
+    return memcmp(seen[2],seen[3],shot)?fail("rows left something behind"):0;
+}
+
 // Replay "tick object clip since speed" rows and write every pose as float32.
 static int poses(const Pack *p,const char *script,const char *path) {
     Rig rig={.joints=p->joints,.samples=p->nf/(p->joints*12),.frames=(float*)(uintptr_t)p->frames};
@@ -612,11 +667,39 @@ static int poses(const Pack *p,const char *script,const char *path) {
     return 0;
 }
 
+// The shared poses of a crowd and the rows that figures pick, for test_character.mjs.
+static int gaits(const Pack *p,const char *path) {
+    Rig rig={.joints=p->joints,.samples=p->nf/(p->joints*12),.frames=(float*)(uintptr_t)p->frames};
+    for(int i=0;i<RIG_TAKES;i++) rig.takes[i]=(Take){p->takes[i*4],p->takes[i*4+1],p->takes[i*4+2],p->takes[i*4+3],p->strides[i]};
+    FILE *out=fopen(path,"wb");
+    if(!out) return fail("cannot open the output");
+    static float pose[RIG_JOINTS*12];
+    for(int i=0;i<SHEET;i++) { sheet_pose(&rig,i,pose); fwrite(pose,4,(size_t)rig.joints*12,out); }
+    for(int i=0;i<2000;i++) {
+        // Quarters, eighths and the like are exact in both languages.
+        const float look[4]={i*.375f,(float)(1+i%3+4*(1+i/3%3))+(i%8)*.125f,(i%16)*.0625f,i*7.5f};
+        float code=(float)gait_code(&rig,SHEET,look);
+        fwrite(&code,4,1,out);
+    }
+    // The same with poses and strides from elsewhere.
+    rig.crowd=malloc(4*sizeof(float));
+    rig.ways[0]=1.25f; rig.ways[1]=2.75f;
+    for(int i=0;i<2000;i++) {
+        const float look[4]={i*.375f,(float)(1+i%3+4*(1+i/3%3))+(i%8)*.125f,(i%16)*.0625f,i*7.5f};
+        float code=(float)gait_code(&rig,SHEET,look);
+        fwrite(&code,4,1,out);
+    }
+    free(rig.crowd);
+    fclose(out);
+    return 0;
+}
+
 int main(int argc,char **argv) {
     Pack pack={0};
     bool many=argc>3 && !strcmp(argv[1],"cast");
     if(!many && (argc<3 || !pack_open(argv[2],&pack))) return fail("usage: cast_view sheet|strip|match|bench|poses MODEL.pxc ...");
     if(!strcmp(argv[1],"poses")) return argc==5 && pack.joints?poses(&pack,argv[3],argv[4]):fail("poses needs an animated model, a script and an output");
+    if(!strcmp(argv[1],"gaits")) return argc==4 && pack.joints?gaits(&pack,argv[3]):fail("gaits needs an animated model and an output");
     if(!SDL_Init(SDL_INIT_VIDEO)) return fail(SDL_GetError());
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,1);
@@ -635,6 +718,7 @@ int main(int argc,char **argv) {
     }
     if(!pack.joints || !screen(1920,1080)) return fail("needs an animated model");
     glClearColor(rig_light[20],rig_light[21],rig_light[22],1);
+    if(!strcmp(argv[1],"extras")) return extra_rows(argc>3?argv[3]:NULL);
     int bad=strcmp(argv[1],"bench")?steady():0;
     for(int n=1;n<=64;n=n==1?16:n*4) bad|=compare(&pack,n,!strcmp(argv[1],"bench"));
     return bad;

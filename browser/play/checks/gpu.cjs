@@ -10,12 +10,14 @@ const json=path=>JSON.parse(readFileSync(path));
 const expected=json(join(base,'expect.json')),manifest=json(join(root,'parallax-web.json'));
 const origin='https://parallax.invalid/';
 const copy=process.env.PARALLAX_GPU_CAPTURE==='1';
+assert.ok(/^assets\/[0-9a-f]{64}\.json$/.test(manifest.scene)&&Object.hasOwn(manifest.files,manifest.scene));
+const lighting=json(join(root,manifest.scene)).look==='cinematic'?'gathered':'plain';
 const args=process.env.PARALLAX_GPU_ARGS?.trim().split(/\s+/).filter(Boolean)||
   ['--enable-gpu','--ignore-gpu-blocklist','--use-angle=swiftshader','--use-vulkan=swiftshader',
     '--enable-features=Vulkan','--enable-unsafe-webgpu','--enable-unsafe-swiftshader'];
 const observations=[],reference=new Map();
 const fileHash=bytes=>createHash('sha256').update(bytes).digest('hex');
-const report={args,copy,manifest:fileHash(readFileSync(join(root,'parallax-web.json'))),observations,passed:false};
+const report={args,copy,lighting,manifest:fileHash(readFileSync(join(root,'parallax-web.json'))),observations,passed:false};
 
 async function test(browser,mode){
   const live=mode==='live';
@@ -54,7 +56,10 @@ async function test(browser,mode){
       window.last=JSON.parse(JSON.stringify({tick,status,score,digest,actors,stats,backend}));
     };
   },{missing:absent,broken:probe});
-  await page.goto(origin+'index.html?backend='+(gl?'webgl2':'webgpu')+(copy&&!gl&&!probe?'&present=readback':''));
+  await page.goto(origin+'index.html?backend='+(gl?'webgl2':'webgpu')
+    // The cinematic WebGL picture includes indirect light and glow. Comparing
+    // it to the plain WebGPU picture measures a change of lighting.
+    +(mode==='webgpu'?'&light='+lighting:'')+(copy&&!gl&&!probe?'&present=readback':''));
   await page.waitForFunction(live=>(live?document.body.dataset.mode==='menu':window.parallaxPlay)||document.body.dataset.mode==='error',live,{timeout:60000});
   const display=()=>page.evaluate(()=>({...document.getElementById('view').dataset,
     error:document.body.dataset.mode==='error'?document.getElementById('load').textContent:null}));
@@ -64,7 +69,10 @@ async function test(browser,mode){
   assert.equal(meta.backend,gl||absent||probe?'webgl2':'webgpu',JSON.stringify(meta));
   if(absent||probe)assert.ok(meta.fallback);
   if(probe)assert.match(meta.fallback,/Play shader line/);
-  if(mode==='webgpu')report.capabilities=await page.evaluate(()=>window.capabilities);
+  if(mode==='webgpu'){
+    assert.equal(meta.light,lighting,JSON.stringify(meta));
+    report.capabilities=await page.evaluate(()=>window.capabilities);
+  }
   if(!gl&&!absent&&!probe)assert.equal(meta.presentation,copy?'readback':process.env.PARALLAX_GPU_PRESENT??'direct');
   if(live){
     // Lose the device in actual play with Start held. Reconnecting the pad

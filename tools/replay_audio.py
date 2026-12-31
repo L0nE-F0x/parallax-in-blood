@@ -1,4 +1,4 @@
-"""A bounded, music-free replay of the native effect and voice mixer."""
+"""A bounded replay of the native mixer: the final mix, or one cue alone."""
 import array
 import hashlib
 import json
@@ -18,6 +18,7 @@ else:
 CUES = (*sounds.CUES, "spark", "message", "clock")
 TICKS = 360
 BUDGET = 32 << 20
+MUSIC = 128 << 20
 REBUILD = "Rebuild bin/parallax and bin/play from the same SDK."
 INVALID = "The audio preview disagrees with its replay. " + REBUILD
 
@@ -29,12 +30,15 @@ def _stage(project, folder, cue, sound_root):
         cues = {name: ident for name, ident in cues.items() if name == cue}
     wanted = set(cues.values())
     if not cue:
-        wanted.update(n for n, _, action in sounds.named(project.scene.encode(gameplay=True)) if action in ("play", "loop"))
-    remaining = BUDGET
+        wanted.update(n for n, _, action in sounds.named(project.scene.encode(gameplay=True)) if action != "stop")
+        # Own code can play any of them, and nobody can tell which from its text.
+        wanted.update(row["id"] for row in listed if game_tools.own_code(project))
+    remaining = {False: BUDGET, True: MUSIC}
     files = []
     (folder / "sounds").mkdir()
     for row in listed:
-        if row["id"] not in wanted or row["kind"] == "music":
+        music = row["kind"] == "music"
+        if row["id"] not in wanted:
             continue
         try:
             file = pm.resource(sound_root, row["file"], ".wav")
@@ -43,8 +47,8 @@ def _stage(project, folder, cue, sound_root):
             # Preserve the reference. A missing cue falls back to the native
             # effect, a missing sound requested by a rule stays silent.
             continue
-        pm.check(size <= remaining, "Replay audio exceeds 32 MiB of effects and voices. Select one cue.")
-        remaining -= size
+        pm.check(size <= remaining[music], "Replay music exceeds 128 MiB. Select one cue." if music else "Replay audio exceeds 32 MiB of effects and voices. Select one cue.")
+        remaining[music] -= size
         files.append((row, file, size))
     for row, file, size in files:
         raw = pm.read(file, size)
@@ -57,25 +61,18 @@ def _stage(project, folder, cue, sound_root):
 
 
 def _check_meters(report, samples, first, count):
-    frames = count * 200
+    frames = count * 400
     channels = report.get("stereo")
     pm.check(isinstance(channels, list) and len(channels) == 2, INVALID)
-    clipped = 0
     for side, row in enumerate(channels):
         stream = samples[side::2]
         rms = math.sqrt(sum(x*x for x in stream) / frames)
         pm.check(isinstance(row, dict) and row.get("peak_pcm") == max(map(abs, stream))
-                 and type(row.get("rms_pcm")) in (int, float) and math.isclose(row["rms_pcm"], rms)
-                 and type(row.get("clipped")) is int
-                 and 0 <= row["clipped"] <= sum(abs(x) == 32767 for x in stream), INVALID)
-        clipped += row["clipped"]
-    pm.check(report.get("clipped") == clipped, INVALID)
-    at = report.get("first_clip_frame")
-    if clipped:
-        pm.check(type(at) is int and 0 <= at < frames and report.get("first_clip_tick") == first + at // 200
-                 and max(abs(samples[2*at]), abs(samples[2*at+1])) == 32767, INVALID)
-    else:
-        pm.check(at is None and "first_clip_tick" not in report, INVALID)
+                 and type(row.get("rms_pcm")) in (int, float) and math.isclose(row["rms_pcm"], rms), INVALID)
+    down, blocks, tick = report.get("limited_db"), report.get("limited_blocks"), report.get("first_limited_tick")
+    pm.check(type(down) in (int, float) and -math.inf < down <= 0 and type(blocks) is int and 0 <= blocks <= frames // 512 + 2, INVALID)
+    pm.check((type(tick) is int and first <= tick < first + count and down < 0) if blocks else (tick is None and down == 0), INVALID)
+    report["limited_db"] = round(down, 2)
     overlap = report.get("overlap_ticks")
     pm.check(type(overlap) is int and 0 <= overlap <= count, INVALID)
     quiet = 0
@@ -92,12 +89,24 @@ def _check_meters(report, samples, first, count):
     pm.check(quiet <= overlap, INVALID)
 
 
+def _parts(report, first, count, cue):
+    """How loud music, effects, voices and ambience are, and whether anybody understands the voice."""
+    parts, blocks, covered = report.get("parts"), report.get("voice_blocks"), report.get("voice_covered")
+    pm.check(isinstance(parts, dict) and list(parts) == ["music", "effects", "voices", "ambience"]
+             and all(type(v) in (int, float) and 0 <= v < math.inf for v in parts.values())
+             and report.get("music") is (parts["music"] > 0) and not (cue and (parts["music"] or parts["ambience"] or blocks))
+             and type(blocks) is int and type(covered) is int and 0 <= covered <= blocks <= count * 400 // 512 + 2, INVALID)
+    tick = report.get("first_covered_tick")
+    pm.check(type(tick) is int and first <= tick < first + count if covered else tick is None, INVALID)
+    report["parts"] = {name: round(20 * math.log10(v), 1) if v > 1e-6 else None for name, v in parts.items()}
+
+
 def _measure(report, wav, first, count):
     """Check both sides of the private pipe, including the frame clock."""
-    frames = count * 200
-    pm.check(len(wav) == 44 + frames * 4 and wav[:44] == sounds.header(24000, 2, frames * 4)
-             and report.get("music") is False and report.get("frames") == frames
-             and report.get("rate") == 24000 and report.get("channels") == 2 and report.get("block_frames") == 256, INVALID)
+    frames = count * 400
+    pm.check(len(wav) == 44 + frames * 4 and wav[:44] == sounds.header(48000, 2, frames * 4)
+             and report.get("frames") == frames
+             and report.get("rate") == 48000 and report.get("channels") == 2 and report.get("block_frames") == 512, INVALID)
     samples = array.array("h", wav[44:])
     if sys.byteorder == "big":
         samples.byteswap()
@@ -108,19 +117,19 @@ def _measure(report, wav, first, count):
     pm.check(report.get("peak_pcm") == peak and report.get("silent") is (peak == 0)
              and report.get("peak_frame") == peak_frame and report.get("onset_frame") == onset, INVALID)
     for mark, frame in (("onset_tick", onset), ("peak_tick", peak_frame)):
-        pm.check(report.get(mark) == (first + frame // 200 if frame is not None else None), INVALID)
+        pm.check(report.get(mark) == (first + frame // 400 if frame is not None else None), INVALID)
     report["peak_db"] = round(20 * math.log10(peak / 32768), 2) if peak else None
     report.update(bytes=len(wav), sha256=hashlib.sha256(wav).hexdigest())
     if onset is not None:
-        report["onset_ms"] = round(onset / 24, 3)
+        report["onset_ms"] = round(onset / 48, 3)
 
 
 def _events(report, project, first, count, cue):
     for key in ("requests", "muted", "unavailable", "deferred", "carried_voices", "layers_dropped", "effects_replaced",
-                "voices_interrupted", "clipped", "full_event_ticks"):
+                "voices_interrupted", "full_event_ticks"):
         pm.check(type(report.get(key)) is int and report[key] >= 0, INVALID)
-    pm.check(report["full_event_ticks"] <= count and report["clipped"] <= report["frames"] * 2
-             and type(report.get("peak_before_clamp")) in (float, int) and 0 <= report["peak_before_clamp"] < math.inf, INVALID)
+    pm.check(report["full_event_ticks"] <= count
+             and type(report.get("peak_before_limit")) in (float, int) and 0 <= report["peak_before_limit"] < math.inf, INVALID)
     rows = report.get("events")
     pm.check(isinstance(rows, list) and len(rows) == min(24, report["requests"])
              and report.get("events_more", 0) == report["requests"] - len(rows), INVALID)
@@ -133,9 +142,9 @@ def _events(report, project, first, count, cue):
                  and item.get("event") in (*CUES, "play", "play_at", "stop", "loop", "loop_end")
                  and (not cue or item["event"] == cue) and isinstance(item.get("result"), str), INVALID)
         previous = item["tick"]
-        due = (previous - first) * 200
-        at = (previous * 200 + 255) // 256 * 256 - first * 200
-        pm.check(item.get("mix_frame") == at and item.get("deferred", False) is (at >= count * 200), INVALID)
+        due = (previous - first) * 400
+        at = (previous * 400 + 511) // 512 * 512 - first * 400
+        pm.check(item.get("mix_frame") == at and item.get("deferred", False) is (at >= count * 400), INVALID)
         item.update(frame=due, moment=str(previous))
         for source, labels, key in (("id", names, "name"), ("sound", clips, "sound_name")):
             if source in item:
@@ -172,18 +181,19 @@ def preview(sdk, project, options, payload, path, seed, truth, *, sound_root=Non
         "from": pm.integer(0, game_tools.MAX_TICKS), "ticks": pm.integer(1, TICKS), "cue": pm.choice(*CUES),
     }))
     pm.check(len(project.levels) == 1, "Audio preview needs one level. Give level and replay that level alone.")
-    pm.check(not game_tools.own_code(project), "Audio preview supports data-only games.")
-    pm.check(not pm.world_module().in_game(project), "Audio preview supports grid levels without a streamed world.")
     first, count, cue = options.get("from", 0), options.get("ticks", 120), options.get("cue")
     pm.check(first <= truth["ticks"], f"audio.from is beyond this run. The last tick is {truth['ticks']}.")
+    # The squares stay where they are. The payload pins the hash of their index.
+    world = [str(p := Path(w.partition("=")[2]).resolve().parent), Path(w.partition("=")[2]).name] if (w := next(iter(pm.world_module().folders(project)[1:]), "")) else []
     program = sdk / "bin" / ("parallax" + pm.EXT)
     try:
         with tempfile.TemporaryDirectory(dir=Path(path).parent) as temp:
             folder = Path(temp).resolve()
             _stage(project, folder, cue, pm.directory(project.root if sound_root is None else sound_root))
             (folder / "game.bin").write_bytes(pm.read(payload, 65536))
+            pm.code_module().stage(project.root, folder)    # its hash names the program that was built
             (folder / "plan.json").write_bytes(pm.read(path, 8 << 20))
-            run = subprocess.run([program, "--replay-audio", folder, str(seed), str(first), str(count), cue or "all"],
+            run = subprocess.run([program, "--replay-audio", folder, str(seed), str(first), str(count), cue or "all", *world],
                                  cwd=sdk, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
     except subprocess.TimeoutExpired:
         raise ValueError("The audio preview exceeded 20 seconds. Select one cue or choose an earlier start.") from None
@@ -202,5 +212,6 @@ def preview(sdk, project, options, payload, path, seed, truth, *, sound_root=Non
              and report.get("cue") == cue and report.get("seed") == seed
              and report.get("run_ticks") == truth["ticks"] and report.get("digest") == truth["digest"], INVALID)
     _measure(report, wav, first, count)
+    _parts(report, first, count, cue)
     _events(report, project, first, count, cue)
     return report, wav

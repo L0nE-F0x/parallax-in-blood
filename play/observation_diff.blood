@@ -50,7 +50,9 @@ priv fn FieldWalk.rows(mut m:FieldWalk,table:str,rows:u64,reals:[str],words:[str
     m.field="$table[$row].${m.field}"
 }
 
-priv fn state_field(offset:u64) -> FieldWalk {
+priv fn state_field(offset:u64) -> FieldWalk { any_field(offset,0) }
+
+priv fn any_field(offset:u64,used:u32) -> FieldWalk {
     let m=FieldWalk { want:offset }
     m.group(["tick","status","health","score","collected","total","phase","count","event_count","seed","last_dash","last_action"],UNSIGNED_WORD,1,false)
     m.group(["cooldown","dash","invulnerable"],REAL_WORD,1,false)
@@ -80,6 +82,16 @@ priv fn state_field(offset:u64) -> FieldWalk {
     m.group(["reserve"],UNSIGNED_WORD,16,false)
     if m.field=="reserve[0]" { m.field="footstep_um" }
     if m.field=="reserve[1]" { m.field="footstep_parity" }
+    if m.field=="reserve[2]" { m.field="on_land" }
+    if m.field=="reserve[3]" { m.field="light.previous" }
+    if m.field=="reserve[4]" { m.field="light.target" }
+    if m.field=="reserve[5]" { m.field="light.start_tick" }
+    if m.field=="reserve[6]" { m.field="light.duration_ticks" }
+    if m.field=="reserve[7]" { m.field="light.flash_tick" }
+    if m.field=="reserve[8]" { m.field="blows.blocked" }
+    if m.field=="reserve[9]" { m.field="blows.struck" }
+    if m.field=="reserve[10]" { m.field="blows.missed" }
+    if used!=0 { part_field(mut m,used) }
     move m
 }
 
@@ -99,9 +111,9 @@ priv fn scalar_text(m:FieldWalk,bytes:[u8]) -> str {
 pub fn first_difference(a:State,b:State) -> Option<Difference> {
     let l=dump(a)
     let r=dump(b)
-    for i in 0u64..l.len() {
+    for i in 0u64..std.num.min(l.len(),r.len()) {
         if l[i]==r[i] { continue }
-        let m=state_field(i)
+        let m=any_field(i,a.parts.used)
         let id=if m.object<MAX_OBJECTS { a.objects[m.object].id } else { 0u32 }
         let other_id=if m.object<MAX_OBJECTS { b.objects[m.object].id } else { 0u32 }
         if m.field.is_empty() {
@@ -110,4 +122,112 @@ pub fn first_difference(a:State,b:State) -> Option<Difference> {
         return .Some(Difference { field:m.field.clone(),offset:m.at,left:scalar_text(m,l),right:scalar_text(m,r),id,other_id })
     }
     .None
+}
+
+// In the order of visit_parts.
+priv fn part_field(mut m:FieldWalk,used:u32) {
+    m.group(["systems"],UNSIGNED_WORD,1,false)
+    if is(used,1u32<<STREAMING.to_u32()) {
+        m.group(["streaming.wake","streaming.keep","streaming.awake","streaming.unstick"],UNSIGNED_WORD,1,false)
+        m.group(["streaming.world"],UNSIGNED_WORD,8,false)
+        m.group(["streaming.actor"],UNSIGNED_WORD,MAX_OBJECTS,true)
+        m.group(["streaming.hits"],UNSIGNED_WORD,MAX_RULES,false)
+        m.group(["streaming.gone"],UNSIGNED_WORD,512,false)
+        m.group(["streaming.cleared_count","streaming.forgotten"],UNSIGNED_WORD,1,false)
+        m.group(["streaming.cleared"],UNSIGNED_WORD,2*CLEARED,false)
+        m.spots()
+    }
+    if is(used,1u32<<BODIES.to_u32()) {
+        m.bodies()
+        m.group(["bodies.solid"],UNSIGNED_WORD,4,false)
+        m.group(["bodies.contacts"],UNSIGNED_WORD,2*768,false)
+        m.group(["bodies.push"],SIGNED_WORD,3*768,false)
+    }
+    if is(used,1u32<<JOINTS.to_u32()) {
+        m.group(["joints.count","joints.spare"],UNSIGNED_WORD,1,false)
+        m.group(["joints.rows"],SIGNED_WORD,TIES*TIE_COLUMNS,false)
+        m.group(["joints.push"],SIGNED_WORD,TIES*7,false)
+        m.group(["joints.broken"],UNSIGNED_WORD,TIES,false)
+    }
+    if is(used,1u32<<CROWD.to_u32()) {
+        m.group(["crowd.count","crowd.groups","crowd.dice","crowd.spare"],UNSIGNED_WORD,1,false)
+        m.group(["crowd.rows"],SIGNED_WORD,GROUPS*CROWD_ROW,false)
+        m.group(["crowd.mood","crowd.gate"],UNSIGNED_WORD,GROUPS,false)
+        m.group(["crowd.asked"],UNSIGNED_WORD,GROUPS*PLACES,false)
+        m.people()
+    }
+    if is(used,1u32<<WATER.to_u32()) { m.water() }
+    if is(used,1u32<<BEDS.to_u32()) {
+        m.group(["beds.count","beds.spare"],UNSIGNED_WORD,1,false)
+        m.group(["beds.low_x","beds.low_z","beds.high_x","beds.high_z"],REAL_WORD,1,false)
+        m.table("beds.node",BED_NODES,40,["x","z","half","depth","rough"],[])
+        m.group(["beds.under"],REAL_WORD,POND_CELLS,false)
+    }
+    if is(used,1u32<<ROUTINE.to_u32()) {
+        m.group(["routine.count","routine.spare"],UNSIGNED_WORD,1,false)
+        m.group(["routine.rows"],SIGNED_WORD,ROUTINES*ROUTINE_ROW,false)
+    }
+}
+
+priv fn FieldWalk.water(mut m:FieldWalk) {
+    m.group(["water.basins","water.works","water.cells","water.swims"],UNSIGNED_WORD,1,false)
+    m.group(["water.began","water.added","water.drained"],REAL_WORD,1,false)
+    m.table("water.basin",PONDS,48,["x","z","grid","floor"],["first","nx","nz","tint"])
+    m.table("water.work",WORKS,32,[],["part","placement","link","flow","level","weight","moored","on"])
+    m.group(["water.sail_x","water.sail_y","water.sail_z"],REAL_WORD,MAX_OBJECTS,true)
+    m.table("water.cell",POND_CELLS,24,["bed","depth"],["flow_x","flow_z"])
+}
+
+// A table whose rows have their real numbers before their whole ones.
+priv fn FieldWalk.table(mut m:FieldWalk,name:str,count:u64,size:u64,reals:Vec<str>,words:Vec<str>) {
+    if !m.field.is_empty() { return }
+    let row=(m.want-m.at)/size
+    if row>=count { m.at+=size*count; return }
+    m.at+=size*row
+    m.group(reals,REAL_WORD,1,false)
+    m.group(words,SIGNED_WORD,1,false)
+    m.field="$name[$row].${m.field}"
+}
+
+// Unlike the other tables a spot has its words before its real numbers.
+priv fn FieldWalk.spots(mut m:FieldWalk) {
+    if !m.field.is_empty() { return }
+    let row=(m.want-m.at)/40
+    if row>=SPOTS { m.at+=40*SPOTS; return }
+    m.at+=40*row
+    m.group(["actor"],UNSIGNED_WORD,1,false)
+    m.group(["life"],SIGNED_WORD,1,false)
+    m.group(["tick","important"],UNSIGNED_WORD,1,false)
+    m.group(["x","y","z"],REAL_WORD,1,false)
+    m.field="streaming.left[$row].${m.field}"
+}
+
+priv fn FieldWalk.bodies(mut m:FieldWalk) {
+    if !m.field.is_empty() { return }
+    let bytes=std.mem.size_of<LooseBody>()
+    let row=(m.want-m.at)/bytes
+    if row>=MAX_OBJECTS { m.at+=bytes*MAX_OBJECTS; return }
+    m.at+=bytes*row
+    m.group(["centre"],REAL_WORD,3,false)
+    m.group(["rotation"],REAL_WORD,4,false)
+    m.group(["velocity","spin"],REAL_WORD,3,false)
+    m.group(["yaw"],REAL_WORD,1,false)
+    m.group(["quiet","here","heard","kg"],UNSIGNED_WORD,1,false)
+    m.group(["half"],UNSIGNED_WORD,3,false)
+    m.group(["look"],UNSIGNED_WORD,1,false)
+    m.field="bodies.body[$row].${m.field}"
+    m.object=row
+}
+
+priv fn FieldWalk.people(mut m:FieldWalk) {
+    if !m.field.is_empty() { return }
+    let row=(m.want-m.at)/64
+    if row>=PEOPLE { m.at+=64*PEOPLE; return }
+    m.at+=64*row
+    m.group(["x","z","dx","dz"],SIGNED_WORD,1,false)
+    m.group(["due","until","walked"],UNSIGNED_WORD,1,false)
+    m.group(["yaw","turn","to_x","to_z"],SIGNED_WORD,1,false)
+    m.group(["way"],SIGNED_WORD,4,false)
+    m.group(["act"],UNSIGNED_WORD,1,false)
+    m.field="crowd.people[$row].${m.field}"
 }

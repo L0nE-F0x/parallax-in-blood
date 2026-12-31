@@ -45,6 +45,9 @@ HOST_BINARIES = tuple(name + (".exe" if os.name == "nt" else "") for name in ("p
 
 SURVEY_BINARY = "survey.exe" if os.name == "nt" else "survey"
 AGENT_BINARIES = (*HOST_BINARIES, SURVEY_BINARY)
+# What making, checking, playing and handing out games needs. pack_studio.py ships the same.
+STUDIO_BINARIES = (*AGENT_BINARIES, *(name + (".exe" if os.name == "nt" else "") for name in ("play", "character", "sound", "picture", "player")))
+PROGRAM_SETS = {frozenset(names): names for names in (HOST_BINARIES, AGENT_BINARIES, STUDIO_BINARIES)}
 
 
 def host():
@@ -70,14 +73,15 @@ def check_binary(path):
     raise ValueError(f"Expected a {host()} binary: {path}")
 
 
-def copy_host(source, dest, hashes=None, *, with_survey=False):
+def copy_host(source, dest, hashes=None, *, with_survey=False, with_studio=False):
+    names = STUDIO_BINARIES if with_studio else AGENT_BINARIES if with_survey else HOST_BINARIES
     if hashes is not None:
-        if set(hashes) not in (set(HOST_BINARIES), set(AGENT_BINARIES)):
+        if frozenset(hashes) not in PROGRAM_SETS:
             raise ValueError("Invalid host executable set")
-        with_survey = SURVEY_BINARY in hashes
+        names = PROGRAM_SETS[frozenset(hashes)]
     dest.mkdir()
     result = {}
-    for name in (AGENT_BINARIES if with_survey else HOST_BINARIES):
+    for name in names:
         path = source / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Missing regular release executable: {path}")
@@ -97,11 +101,15 @@ def sha256_file(path):
 
 
 def atomic_write_text(path, content):
+    atomic_write_bytes(path, content.encode("utf-8"))
+
+
+def atomic_write_bytes(path, content):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.tmp-{secrets.token_hex(8)}"
     try:
-        with open(tmp, "x", encoding="utf-8", newline="\n") as f:
+        with open(tmp, "xb") as f:
             f.write(content)
             f.flush()
             os.fsync(f.fileno())
@@ -193,10 +201,10 @@ def read_feed(feed, public_key):
             raise ValueError("Bundle must reference its local kit")
         if "host" in obj:
             binaries = obj["host"]
-            if (not isinstance(binaries, dict) or set(binaries) not in (set(HOST_BINARIES), set(AGENT_BINARIES))
+            if (not isinstance(binaries, dict) or frozenset(binaries) not in PROGRAM_SETS
                     or any(not isinstance(h, str) or not re.fullmatch("[0-9a-f]{64}", h)
                            for h in binaries.values())):
-                raise ValueError("Expected pinned Parallax and Forge executables with optional Survey")
+                raise ValueError("Expected pinned Parallax and Forge executables, optionally with Survey or all programs")
     return obj
 
 

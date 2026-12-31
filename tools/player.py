@@ -21,9 +21,10 @@ import sys
 import tempfile
 
 if __package__:
-    from . import game_code, sounds
+    from . import font_tools, game_code, sounds
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import font_tools
     import game_code
     import sounds
 
@@ -31,10 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 EXT = ".exe" if os.name == "nt" else ""
 SHADERS = """
 clouds.frag history.frag gate.vert gate.frag cosmos.frag finish.frag ground.frag land.frag land.vert landsea.frag
-landtrees.frag landtrees.vert lighting.frag links.frag links.vert path.frag
-path.vert planet.frag planet.vert prop.frag prop.vert screen.vert shadow.frag
+landtrees.frag landtrees.vert lighting.frag near.frag links.frag links.vert path.frag
+path.vert planet.frag planet.vert pool.frag pool.vert prop.frag prop.vert screen.vert shadow.frag
 shadow.vert snow.vert snow.frag spark.frag spark.vert stage.frag stars.frag stars.vert traffic.frag traffic.vert
-ui.frag ui.vert ui_font.bin volume.frag look.glsl
+ui.frag ui.vert ui_font.bin volume.frag look.glsl wind.glsl
 """.split()
 
 
@@ -295,6 +296,14 @@ def stage_project(root, out, cleanup):
                 sounds.verify(row, f.read(44), version[0][2], version[1].hex())
         doc.update(sounds=rows, cues=cues)
         runtime += (*["sounds"] * bool(rows), *["cues"] * bool(cues))
+        wanted, font = font_tools.shipped(doc)
+        for file, (ending, limit) in wanted.items():
+            (data / file).parent.mkdir(exist_ok=True)
+            version, _ = read_source(root, file, ending, limit, target=data / file)
+            snapshot[file] = (ending, limit, version)
+        if font:
+            doc["font"] = font
+            runtime += ("font",)
     (data / "parallax.json").write_text(json.dumps({k: doc[k] for k in runtime if k in doc},
                                                   ensure_ascii=False) + "\n", encoding="utf-8")
     return stage, out, name, snapshot, doc.get("play", "free"), doc.get("world") == "grid"
@@ -307,13 +316,13 @@ def game_keys(*scenes):
     space = "jumps" if jump else "dashes" if dash else "attacks" if act else None
     other = ["Shift dashes."] * dash + ["E, J or the left mouse button attacks."] * act
     return " ".join(["WASD or the arrow keys move." if any(r[0] == 0 for r in rows) else "A and D or the left and right arrow keys move.",
-                     *([f"Space {space}."] if space else []), *other])
+                     *["The mouse looks around."] * any(len(r) > 26 and r[26] > 2 for r in rows), *([f"Space {space}."] if space else []), *other])
 
 
 def inventory(folder):
     """Inventory shipped bytes without including source paths or inferring rights."""
     files = {}
-    review, heard = [], []
+    review, heard, letters = [], [], []
     def visit(directory):
         for item in sorted(directory.iterdir()):
             path = item.relative_to(folder).as_posix()
@@ -336,6 +345,8 @@ def inventory(folder):
                 review.append(path)
             elif item.suffix.lower() == ".wav":
                 heard.append(path)
+            elif item.suffix.lower() == ".font":
+                letters.append(path)
     visit(folder)
     for required in ("bin/player.px", "project/parallax.json", "IMAGE_LICENSE.txt",
                      "FONT_LICENSE.txt", "THIRD_PARTY_LICENSES.md"):
@@ -345,6 +356,7 @@ def inventory(folder):
         raise ValueError("Missing player model inventory")
     return {"schema": 1, "files": files, "model_rights_review_required": review,
             **({"sound_rights_review_required": heard} if heard else {}),
+            **({"font_rights_review_required": letters} if letters else {}),
             "other_review_required": ["engine and game terms", "runtime and platform notices",
                                       "scene and sample rights"]}
 
@@ -374,8 +386,6 @@ def export(root, out=None, host="c", *, shadow_lamp=None, weather_transition=Non
             project_id = root.lstat()
             stage, out, name, snapshot, play, grid = stage_project(root, out, cleanup)
             code = game_code.built_program(root) if play == "game" else None
-            if code and len(levels(json.loads((stage / "project/parallax.json").read_bytes()))) > 1:
-                raise ValueError("Own code works in a game with one level so far. Take out the other levels, or the folder game.")
             parent_id = out.parent.stat()
         if host == "blood" and not grid:
             raise ValueError("The Blood player draws grid projects only. Export this one with --host c.")
@@ -412,7 +422,7 @@ def export(root, out=None, host="c", *, shadow_lamp=None, weather_transition=Non
         # A game draws with programs that older players do not have. Ship every one, so a new
         # shader cannot be forgotten here. The check below draws the first frame with them.
         programs = SHADERS if play != "game" else sorted(
-            {"ui_font.bin", *(p.name for p in (ROOT / "shaders").iterdir() if p.suffix in (".frag", ".vert") or p.name in ("look.glsl", "regions.glsl"))})
+            {"ui_font.bin", *(p.name for p in (ROOT / "shaders").iterdir() if p.suffix in (".frag", ".vert") or p.name in ("look.glsl", "wind.glsl", "regions.glsl"))})
         for asset in programs:
             shutil.copyfile(ROOT / "shaders" / asset, stage / "shaders" / asset)
         shutil.copyfile(ROOT / "graphics/ui_font_license.txt", stage / "FONT_LICENSE.txt")

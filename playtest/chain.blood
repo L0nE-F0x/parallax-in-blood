@@ -14,6 +14,8 @@ priv struct Chain {
     points:bool = false
     leave:u64 = 128                  // touched now, and counts again after stepping off
     comes:bool = false               // something useful happens by itself
+    sleep:[bool;128] = [false;128]   // templates whose copies in a large world help
+    named:Vec<u32> = []              // and single things there, by ID
     due:u32 = 0                      // when the last useful time rule fires
 }
 
@@ -23,6 +25,7 @@ priv fn column(s:play.State,n:u64,k:u64) -> i32 { s.rules[n*7+k] }
 priv fn happened(s:play.State,n:u64) -> u32 {
     let subject=column(s,n,1)
     if subject>0 { return s.times[(subject-1).to_u64()] }
+    if subject<0 { return play.named_count(s,n) }
     match column(s,n,0) { 2 => s.gathered, 3 => s.opened, 4 => s.pressed, 5 => s.beaten, 6 => s.entered, _ => 0 }
 }
 
@@ -33,8 +36,9 @@ priv fn spent(s:play.State,n:u64) -> bool {
     let subject=column(s,n,1)
     // Phase rows may fire again after another phase assignment.
     if event==play.ON_PHASE { return false }
+    if play.offer_event(event) { return play.offer_once(event) && s.seen[n]>0 }
     let about_things=(event>=2 && event<=6) || event==12
-    s.seen[n]>0 && !(about_things && column(s,n,2)==0 && (subject==0 || play.has(s.flags[(subject-1).to_u64()],play.RESPAWNS)))
+    s.seen[n]>0 && !(about_things && column(s,n,2)==0 && (subject<=0 || play.has(s.flags[(subject-1).to_u64()],play.RESPAWNS)))
 }
 
 priv fn is_copy_of(s:play.State,i:u64,t:u64) -> bool { i>=s.base.to_u64() && s.objects[i].source==s.objects[t].id }
@@ -48,7 +52,8 @@ priv fn fatal(s:play.State,i:u64) -> bool {
         if play.inventory_event(event) && subject==i.to_i32()+1 &&
            s.inventory[((event-play.HAS_A)%4).to_u64()]>=column(s,n,2).to_u32() { return true }
         if event<2 || event>6 || happened(s,n)+1<std.num.max(1,column(s,n,2)).to_u32() { continue }
-        if subject==0 { if play.counts_for_any(event,s.role[i]) { return true } }
+        if subject<0 { if s.objects[i].id.to_i32()== -subject { return true } }
+        else if subject==0 { if play.counts_for_any(event,s.role[i]) { return true } }
         else if subject==i.to_i32()+1 || is_copy_of(s,i,(subject-1).to_u64()) { return true }
     }
     false
@@ -88,9 +93,33 @@ priv fn openers(s:play.State) -> Chain {
     }
     for n in 0u64..s.rule_count.to_u64() {
         let action=column(s,n,3)
-        if action==1 || action==3 || action==4 || action==11 || action==13 { ask_rule(mut c,s,n) }
+        if action==1 || action==3 || action==4 || action==11 || action==13 || play.world_action(action) { ask_rule(mut c,s,n) }
     }
     c
+}
+
+/// Get more of a good.
+priv fn ask_stock(mut c:Chain,s:play.State,slot:i32) {
+    for k in 0u64..s.rule_count.to_u64() {
+        if column(s,k,3)==play.ADD_A+slot && column(s,k,5)>0 { ask_rule(mut c,s,k) }
+    }
+}
+
+/// The offer that this player would take now, or 0: one that leads to the win
+/// or opens a way, and a cure for less than half of the health.
+priv fn wanted_offer(s:play.State) -> i32 {
+    let here=play.shop_here(s)
+    let list=play.offers(s,0)
+    if here>0 { for o in play.offers(s,here) { list.push(o) } }
+    if list.is_empty() { return 0 }
+    let win=aims(s)
+    let open=openers(s)
+    for o in list {
+        let n=o.rule.to_u64()
+        if o.state!=play.OFFER_READY { continue }
+        if win.rules[n] || open.rules[n] || (column(s,n,3)==7 && s.health.to_i32()*2<s.settings[14]) { return o.number }
+    }
+    0
 }
 
 /// Make rule n fire.
@@ -100,15 +129,21 @@ priv fn ask_rule(mut c:Chain,s:play.State,n:u64) {
     let event=column(s,n,0)
     let subject=column(s,n,1)
     let count=column(s,n,2)
+    if play.offer_event(event) {
+        let slot=play.offer_slot(event)
+        if slot<0 || s.inventory[slot.to_u64()]>=count.to_u32() {
+            // Go to the shop. There the test player takes the offer, see wanted_offer.
+            if subject>0 { ask(mut c,s,(subject-1).to_u64()) } else { c.comes=true }
+        } else { ask_stock(mut c,s,slot) }
+        return
+    }
     if play.inventory_event(event) {
         let slot=(event-play.HAS_A)%4
         if s.inventory[slot.to_u64()]>=count.to_u32() {
             // Standing in a zone is enough, even if it was visited before.
             if subject>0 { ask(mut c,s,(subject-1).to_u64()) } else { c.comes=true }
         } else {
-            for k in 0u64..s.rule_count.to_u64() {
-                if column(s,k,3)==play.ADD_A+slot && column(s,k,5)>0 { ask_rule(mut c,s,k) }
-            }
+            ask_stock(mut c,s,slot)
         }
         return
     }
@@ -124,6 +159,10 @@ priv fn ask_rule(mut c:Chain,s:play.State,n:u64) {
         return
     }
     match event {
+        2 | 5 if subject<0 => {
+            c.named.push((-subject).to_u32())
+            if play.awake_as(s,(-subject).to_u32()) is .Some(i) { ask(mut c,s,i) }
+        }
         2 | 3 | 4 | 5 | 6 => { if subject>0 { ask_event(mut c,s,event,(subject-1).to_u64()) } else { ask_any(mut c,s,event) } }
         7 => { if s.score<count.to_u32() { ask_points(mut c,s) } }
         9 => {
@@ -139,6 +178,7 @@ priv fn ask_rule(mut c:Chain,s:play.State,n:u64) {
 
 /// Things that have not had the event yet come first. Then the same ones again.
 priv fn ask_any(mut c:Chain,s:play.State,event:i32) {
+    for t in 0u64..s.base.to_u64() { if play.counts_for_any(event,s.role[t]) { ask_sleeping(mut c,s,t) } }
     let some=false
     for round in 0i32..2 {
         for i in 0u64..s.count.to_u64() {
@@ -203,8 +243,17 @@ priv fn ask_rules_with(mut c:Chain,s:play.State,action:i32,object:u64) {
     for n in 0u64..s.rule_count.to_u64() { if column(s,n,3)==action && column(s,n,4)==object.to_i32()+1 { ask_rule(mut c,s,n) } }
 }
 
+/// Copies of this template that stand in the squares of a world.
+priv fn ask_sleeping(mut c:Chain,s:play.State,t:u64) {
+    let role=s.role[t]
+    if !play.has(s.flags[t],play.TEMPLATE) || !play.streams(role) || fatal(s,t) { return }
+    if (role==play.ENEMY || role==play.TURRET || role==play.WALL) && !play.beatable(s,t) { return }
+    c.sleep[t]=true
+}
+
 /// Copies of a template: those around, and the spawners that send more.
 priv fn ask_copies(mut c:Chain,s:play.State,t:u64) {
+    ask_sleeping(mut c,s,t)
     for i in s.base.to_u64()..s.count.to_u64() { if play.here(s,i) && is_copy_of(s,i,t) { ask(mut c,s,i) } }
     for i in 0u64..s.base.to_u64() { if s.role[i]==play.SPAWNER && s.link[i]==t.to_i32()+1 { ask_spawner(mut c,s,i) } }
 }
@@ -245,7 +294,10 @@ priv fn ask_points(mut c:Chain,s:play.State) {
     c.points=true
     for i in 0u64..s.count.to_u64() {
         let role=s.role[i]
-        if play.has(s.flags[i],play.TEMPLATE) { continue }
+        if play.has(s.flags[i],play.TEMPLATE) {
+            if s.value[i]>0 && role!=play.POWER { ask_sleeping(mut c,s,i) }
+            continue
+        }
         // The value of a spawner is a count and that of a power is its kind.
         if role==play.SPAWNER { if s.link[i]>0 && s.value[(s.link[i]-1).to_u64()]>0 { ask_spawner(mut c,s,i) } }
         else if s.value[i]>0 && (role==play.PICKUP || role==play.KEY || role==play.ALLY || role==play.ENEMY || role==play.TURRET || role==play.WALL) { ask(mut c,s,i) }

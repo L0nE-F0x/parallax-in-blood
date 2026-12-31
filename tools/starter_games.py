@@ -1,4 +1,4 @@
-"""Finished games that a new project can start from. Four are small, "wide" is a walk through a large world.
+"""Finished games that a new project can start from. Four are small, "valley" and "wide" have a large world.
 
 Each level is a text map or a short list, so an author can read it and change
 it. Models come from tools/character.py and tools/model_kit.py. Every game
@@ -9,11 +9,13 @@ from functools import cache
 import math
 
 if __package__:
-    from . import character, model_kit, region_world
+    from . import character, greenery, model_kit, region_world, valley_world
 else:
     import character
+    import greenery
     import model_kit
     import region_world
+    import valley_world
 
 
 # Only unchanged starter instructions can be replaced by input-specific help.
@@ -358,7 +360,131 @@ def wide(title):
                         accent="#ffc53d", sky_top="#4f9be0", sky_horizon="#d9efff", fog=6, music="adventure")
 
 
+# The keeper of the beacon, the people of the village and what lives around them.
+KEEPER = {"kind": "humanoid", "name": "Keeper", "accessories": ["scarf", "staff"],
+          "features": {"ears": "fox", "tail": "fluffy", "outfit": "tunic", "hair": "none"},
+          "colors": {"main": "#e8743b", "second": "#fff1dc", "outfit": "#3f7f78", "accent": "#ffc24a", "dark": "#43282c", "hair": "#e8743b"}}
+BAKER = {"kind": "humanoid", "name": "Villager", "mood": "calm",
+         "features": {"ears": "bunny", "tail": "stub", "outfit": "robe", "hair": "none"},
+         "colors": {"main": "#d9c3a5", "second": "#fff6e6", "outfit": "#b5524a", "accent": "#ffe0a0", "dark": "#5a3c30", "hair": "#d9c3a5"}}
+FARMER = {"kind": "humanoid", "name": "Villager", "accessories": ["cap"],
+          "features": {"ears": "none", "outfit": "overalls", "hair": "bob"},
+          "colors": {"outfit": "#4b6aa8", "accent": "#e2b04a", "hair": "#8a5230"}}
+HARE = {"kind": "quadruped", "name": "Hare", "mood": "shy", "features": {"ears": "bunny", "tail": "stub", "pattern": "belly"},
+        "colors": {"main": "#a98662", "second": "#f2e6d2", "accent": "#a98662", "dark": "#5a4030", "hair": "#a98662"}}
+SHADE = {"kind": "blob", "name": "Shade", "mood": "fierce", "features": {"top": "horns", "shape": "drop"},
+         "colors": {"main": "#3d3560", "second": "#7a68b8", "accent": "#9fe8ff", "dark": "#1d1830", "eyes": "#bff4ff"}}
+
+
+def valley(title):
+    """Six lights lie on a walk through a valley at sunset. Whoever brings them all to the beacon lights it."""
+    plan = valley_world
+    level = Level(built("valley"))
+    level.put("Keeper", *plan.START, "Keeper", 180, role="player")
+    fires = [level.put("Fire", *at, name, group="Fires", role="checkpoint") for at, name in zip(plan.FIRES, ("Fire at the brook", "Fire in the wood"))]
+    for fire in fires:
+        level.ops.append({"op": "lamp", "id": fire, "colour": "#ff9a3d", "reach": 110, "strength": 150, "height": 60, "flicker": 40})
+    for i, (x, z) in enumerate(plan.LIGHTS):
+        light = level.put("Light", x, z, f"Light {i + 1}", group="Lights", role="pickup", motion="bob", value=10, lift=6)
+        level.ops.append({"op": "lamp", "id": light, "colour": "#ffd27a", "reach": 75, "strength": 130, "height": 50})
+    goal = level.put("Beacon", *plan.BEACON, "Beacon", size=1.6, role="goal")
+    flame = level.put("Flame", *plan.BEACON, "Beacon flame", size=1.8, lift=94, flags=["inactive"])
+    level.ops.append({"op": "lamp", "id": flame, "colour": "#ffb050", "reach": 420, "strength": 400, "height": 50, "flicker": 30})
+    # The bridge is one flat platform. Its rails are only seen, and two thin walls beside it keep whoever walks on it dry.
+    x, z = plan.BRIDGE
+    level.put("Bridge", x, z, "Bridge", role="platform")
+    for side in (-2, 2):
+        level.put("Rail", x + side, z, "Rail", group="Bridge", role="wall")
+    for x, z, turn in ((-9, 154, 60), (10, 151, 300), (-9, 133, 120), (11, 134, 240)):
+        lamp = level.put("Lamp", x, z, "Street lamp", turn, "Village")
+        level.ops.append({"op": "lamp", "id": lamp, "colour": "#ffc870", "reach": 100, "strength": 110, "height": 86, "front": 14})
+    level.put("Well", 3, 144, "Well", group="Village", role="wall")
+    level.put("Baker", 7, 166, "Oda", 330, "Village")
+    talk = level.put("Fire", 4, 172, "First words", role="zone", radius=90)
+    people = [level.put(name, x, z, name, group="Village", flags=["template"]) for name, x, z in (("Baker", -6, 141), ("Farmer", 9, 143))]
+    square = level.put("Fire", 1, 146, "Village square", role="zone", radius=150)
+    for person, count in zip(people, (3, 3)):
+        level.ops.append({"op": "crowd", "index": sum(op["op"] == "crowd" for op in level.ops), "figure": person, "count": count, "mood": "wander", "place": square, "area": 150})
+    for i, (x, z) in enumerate(((-21, 96), (34, 84), (46, 4), (20, -70))):
+        level.put("Hare", x, z, "Hare", 60 * i, "Animals", motion="wander", range=70, speed=16)
+    for i, (x, z) in enumerate(((12, 112), (-12, 72), (24, 14), (48, -40), (-60, 8), (4, 26))):
+        level.put("Butterfly", x, z, "Butterfly", 0, "Animals", motion="orbit", range=22 + 5 * (i % 3), speed=14 + 2 * (i % 4), angle=70 * i % 360,
+                  lift=9 + 2 * (i % 3), tint=("#ffffff", "#ffd36a", "#9fc2ff")[i % 3])
+    # Shades keep to the far side of the brook. Some walk their way, the others hunt.
+    for i, (x, z, motion, reach, speed, angle) in enumerate((
+            (-26, 0, "patrol", 100, 22, 0), (-46, -18, "chase", 100, 30, 0), (30, -32, "patrol", 120, 24, 60), (56, -86, "chase", 110, 31, 0),
+            (4, -84, "patrol", 110, 26, 40), (-20, -138, "chase", 110, 34, 0), (2, -160, "patrol", 130, 28, 0),
+            (56, -188, "chase", 110, 34, 0), (32, -216, "patrol", 100, 28, 30))):
+        level.put("Shade", x, z, f"Shade {i + 1}", group="Shades", size=1 + .12 * (i % 3), role="enemy", motion=motion, range=reach, speed=speed,
+                  health=1 + (i > 4), value=5, **({"angle": angle} if angle else {}))
+    level.rule("start", "say", text=6)
+    level.rule("entered", "say", subject=talk, text=7)
+    level.rule("entered", "say", subject=fires[0], count=1, text=8)
+    level.rule("collected", "say", count=3, text=9)
+    level.rule("all_collected", "say", text=10)
+    level.rule("entered", "show", subject=goal, object=flame)
+    level.ops += [
+        {"op": "stream", "through": [*map(list, plan.BROOK[:-1]), [*plan.BROOK[-1], 130, 15]], "width": 60, "depth": 11, "level": -2, "flow": 60},
+        # Cells of 4 m are enough for a brook that is 6 m wide, and a quarter of the work.
+        {"op": "water", "id": -level.count - 1, "part": "basin", "width": 1400, "length": 280, "grid": 40, "level": -2},
+        {"op": "atmosphere", "sun_turn": -164, "sun_height": 18, "warmth": 34, "haze": 70, "shafts": 150, "bloom": 115, "saturation": 108},
+        {"op": "room", "space": "outside", "echo": 40, "wind": 45, "water": 75, "insects": 60}]
+    return level.finish({0: title, 1: "Find the six lights and bring them to the beacon", 2: "Shades hunt in the wood. Swing, then step back",
+                         3: "The beacon burns! The whole valley can see it", 4: "The shades put out your light. Start again at the last fire!",
+                         5: CONTROL_HELP["strike"],
+                         6: "The sun is going down, and the beacon is dark",
+                         7: "Oda: Six lights fell into the valley. The first one is by the houses!",
+                         8: "The fire at the brook keeps you safe. You start here again",
+                         9: "Three lights! The paths lead to the others", 10: "All six! Now up to the beacon on the hill"},
+                        win=["collect", "goal"], attack="melee", shot_range=24, shot_cooldown=50, speed=62, jump=12, health=5, lives=3,
+                        bound_x=1300, bound_z=2500, bound_cz=-40, camera="third_person", camera_height=15, camera_distance=66, camera_fov=56,
+                        camera_lag=8, ground="#6f9f45", ground_style="meadow", accent="#ffc24a", sky_top="#3f7fd0", sky_horizon="#ffd39a", fog=8,
+                        music="calm")
+
+
+# What lies around the first scene of a game with a large world.
+LANDS = {"valley": lambda sdk, root: valley_world.surround(sdk, root), "wide": lambda sdk, root: region_world.surround(sdk, root, **WIDE)}
+
 GAMES = {
+    "valley": (valley, (
+        ("Keeper", KEEPER), ("Baker", BAKER), ("Farmer", FARMER), ("Hare", HARE), ("Shade", SHADE),
+        ("Light", [
+            ball((.34, .4, .34), (0, .42, 0), "#ffe08a", glow=1), shape("torus", (.5, .07, .5), (0, .2, 0), "#8a5a34"), shape("torus", (.5, .07, .5), (0, .66, 0), "#8a5a34"),
+            shape("cylinder", (.05, .46, .05), (.21, .43, 0), "#8a5a34", around=4, segments=6),
+            shape("cone", (.5, .22, .5), (0, .8, 0), "#7a4a2c", segments=10), shape("torus", (.18, .04, .18), (0, .96, 0), "#d8b04a", rotate=[90, 0, 0], metallic=.6)]),
+        ("Fire", [
+            shape("rounded_box", (.34, .24, .26), (.72, .1, 0), "#8d8f92", bevel=.08, around=9),
+            shape("cylinder", (.16, 1, .16), (.2, .3, 0), "#6b4a34", rotate=[0, 0, 52], around=5, segments=8),
+            shape("cone", (.55, 1, .55), (0, .62, 0), "#ff8a2e", glow=1, segments=9), shape("cone", (.32, .7, .32), (.06, .6, .05), "#ffd95a", glow=1, segments=8)]),
+        ("Flame", [
+            shape("cone", (1.7, 2.6, 1.7), (0, 1.3, 0), "#ff7a28", glow=1, segments=11), shape("cone", (1.1, 2, 1.1), (.12, 1.15, .1), "#ffd24a", glow=1, segments=9),
+            shape("cone", (.6, 1.3, .6), (.62, .75, 0), "#ff9a3a", glow=1, segments=8, around=3)]),
+        ("Beacon", [
+            shape("cylinder", (6, .3, 6), (0, .15, 0), "#8f8c86", segments=20, bevel=.05), shape("cylinder", (4.8, .3, 4.8), (0, .42, 0), "#9c988f", segments=20, bevel=.05),
+            shape("cylinder", (2.9, 4.2, 2.9), (0, 2.5, 0), "#a8a296", top=.72, segments=14), shape("cylinder", (2.5, .34, 2.5), (0, 4.7, 0), "#8f8c86", segments=14, bevel=.05),
+            shape("rounded_box", (.4, 1.5, .5), (1.15, 1, 0), "#8f8c86", around=6, bevel=.06),
+            shape("cylinder", (.18, 1, .18), (.9, 5.2, 0), "#4a4038", around=4, segments=7),
+            shape("cylinder", (2.6, .7, 2.6), (0, 5.75, 0), "#4a4038", segments=16, top=1), shape("torus", (2.8, .16, 2.8), (0, 6.1, 0), "#6a5a4a"),
+            shape("cylinder", (.2, 1.7, .2), (.35, 6.1, 0), "#6b4a34", rotate=[0, 0, 62], around=6, segments=7),
+            shape("rounded_box", (.9, 1.5, .2), (0, 1.35, 1.32), "#5c3f2d", bevel=.06, rotate=[-6, 0, 0])]),
+        ("Bridge", [
+            shape("rounded_box", (3.1, .12, .62), (0, .24, z / 100), ("#a07a54", "#94704d", "#aa845c")[n % 3], bevel=.03) for n, z in enumerate(range(-526, 540, 66))]
+         + [shape("box", (.24, .2, 11), (1.2, .1, 0), "#6b4a34", mirror="x")]),
+        ("Rail", [
+            shape("rounded_box", (.2, 1.25, .2), (0, .62, z), "#7a573d", bevel=.05) for z in (-5.2, -2.6, 0, 2.6, 5.2)]
+         + [shape("rounded_box", (.16, .14, 10.9), (0, 1.18, 0), "#94704d", bevel=.04), shape("rounded_box", (.1, .1, 10.6), (0, .7, 0), "#8a6847", bevel=.03)]),
+        ("Lamp", [
+            shape("cylinder", (.16, 2.7, .16), (0, 1.35, 0), "#4d3a2e", segments=9), shape("cylinder", (.44, .2, .44), (0, .1, 0), "#8f8c86", segments=9),
+            shape("rounded_box", (.1, .1, .7), (0, 2.6, .25), "#4d3a2e", bevel=.03), shape("rounded_box", (.3, .38, .3), (0, 2.28, .52), "#ffd88a", glow=1, bevel=.05),
+            shape("cone", (.46, .2, .46), (0, 2.55, .52), "#4d3a2e", segments=8)]),
+        ("Well", [
+            shape("rounded_box", (.5, .3, .34), (.88, z, 0), "#9a968e", bevel=.06, around=11, rotate=[0, 0, 0]) for z in (.15, .43, .71)]
+         + [shape("cylinder", (1.6, .06, 1.6), (0, .6, 0), "#2f5a68", segments=18, roughness=.1), shape("rounded_box", (.14, 1.7, .14), (.95, 1.5, 0), "#6b4a34", bevel=.03, mirror="x"),
+            shape("cylinder", (.12, 1.9, .12), (0, 1.75, 0), "#7a573d", rotate=[0, 0, 90], segments=8), shape("wedge", (2.4, .7, .95), (0, 2.6, .46), "#a8483a"),
+            shape("wedge", (2.4, .7, .95), (0, 2.6, -.46), "#a8483a", rotate=[0, 180, 0]), shape("cylinder", (.34, .32, .34), (0, 1.2, 0), "#8a6a4c", segments=10, top=1)]),
+        ("Butterfly", [
+            shape("polygon", (.26, .3, .012), (.14, .2, 0), "#fff3d8", points=[[0, .3], [.5, 1], [1, .9], [.75, .45], [.9, .1], [.45, 0]], rotate=[-62, 0, 0], mirror="x"),
+            shape("capsule", (.04, .24, .04), (0, .2, 0), "#3a2a24", rotate=[90, 0, 0])]))),
     "escape": (escape, (
         ("Fox", FOX), ("Slime", SLIME),
         ("Hedge", [
@@ -467,6 +593,9 @@ def built(game):
             data, report = character.make_character(**spec)
             # Characters are authored at half size. The runner's camera is low, so all heroes stay small.
             models[name] = data, model_kit.placement((1.7 if spec["kind"] != "blob" else 1.8) * report["height"])
+        elif callable(spec):
+            data = spec()
+            models[name] = data, model_kit.placement(greenery.tall(data))
         else:
             data, report = model_kit.package(name, spec)
             models[name] = data, report["place"]

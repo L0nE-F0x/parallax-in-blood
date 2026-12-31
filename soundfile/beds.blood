@@ -1,0 +1,193 @@
+namespace soundfile
+
+// Beds of ambience that the engine makes itself: wind, rain, insects and a
+// brook. Each is one loop without a seam in the form of a project's own files,
+// so both players treat it like a file. Made once, when a scene first wants it.
+pub const WIND:i32 = 0
+pub const RAINFALL:i32 = 1
+pub const INSECTS:i32 = 2
+pub const BROOK:i32 = 3
+pub const BEDS:i32 = 4
+
+priv struct Grain { bits:u32 }
+priv fn Grain.next(mut g:Grain) -> f64 { sound_noise(mut g.bits) }
+priv fn Grain.some(mut g:Grain,low:f64,high:f64) -> f64 { low+(high-low)*(0.5+0.5*g.next()) }
+
+priv fn turn(t:f64) -> f64 { (2.0*std.f64.PI*t).sin() }
+
+pub fn bed_form(kind:i32) -> Wav {
+    match kind {
+        WIND => Wav { rate:24000,channels:2,frames:24000*11 }
+        RAINFALL => Wav { rate:48000,channels:2,frames:48000*7 }
+        INSECTS => Wav { rate:24000,channels:2,frames:24000*12 }
+        _ => Wav { rate:48000,channels:1,frames:48000*7 }
+    }
+}
+
+// Two poles in a row on noise that wanders with `t`, from 0 to 1 around the loop.
+priv fn wind_side(mut g:Grain,n:u64,shift:f64) -> Vec<f64> {
+    let out:Vec<f64> = Vec.with_capacity(n)
+    let (a,b,c,low,ring_a,ring_b)=(0.0f64,0.0f64,0.0f64,0.0f64,0.0f64,0.0f64)
+    for i in 0u64..n {
+        let t=i.to_f64()/(24000.0*11.0)+shift
+        let x=g.next()
+        // The body of the wind.
+        let body=0.030+0.016*turn(3.0*t)+0.008*turn(7.0*t+0.3)
+        a+=body*(x-a)
+        b+=body*(a-b)
+        low+=0.004*(b-low)
+        // A thin whistle that comes and goes.
+        let hz=430.0+130.0*turn(2.0*t+0.1)+60.0*turn(5.0*t)
+        let f=2.0*std.f64.PI*hz/24000.0
+        ring_a+=f*ring_b
+        ring_b+=f*(x-ring_a-0.10*ring_b)
+        c+=0.35*(x-c)
+        let leaves=(c-a)*(0.018+0.014*turn(4.0*t+0.6))
+        out.push((b-low)*(1.0+0.35*turn(3.0*t+0.05))+leaves+ring_b*0.010*(0.5+0.5*turn(2.0*t+0.4)))
+    }
+    out
+}
+
+/// The end goes over into the start, so noise has no seam.
+priv fn close(v:Vec<f64>,n:u64) -> Vec<f64> {
+    let over=v.len()-n
+    let out:Vec<f64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if i<over {
+            let k=(i.to_f64()+0.5)/over.to_f64()*std.f64.PI*0.5
+            out.push(v[i]*k.sin()+v[n+i]*k.cos())
+        } else { out.push(v[i]) }
+    }
+    out
+}
+
+// Short tones anywhere in the loop, over the end into the start.
+priv fn drops(mut g:Grain,mut left:Vec<f64>,mut right:Vec<f64>,rate:f64,count:u64,low:f64,high:f64,rise:f64,shortest:f64,longest:f64,loud:f64) {
+    let n=left.len()
+    for _ in 0u64..count {
+        let at=(g.some(0.0,0.9999999)*n.to_f64()).to_u64()
+        let hz=low*(high/low).pow(g.some(0.0,1.0))/rate
+        let long=shortest*(longest/shortest).pow(g.some(0.0,1.0))*rate
+        let side=g.some(0.15,0.85)
+        // Many are far away and few near.
+        let near=g.some(0.0,1.0)
+        let v=loud*(0.08+near*near*near)
+        let p=0.0f64
+        let level=1.0f64
+        let fall=(-5.0/long).exp()
+        for k in 0u64..long.to_u64() {
+            p+=hz*(1.0+rise*k.to_f64()/long)
+            let x=v*level*turn(p)*std.num.min(1.0,k.to_f64()/12.0)
+            level*=fall
+            let i=(at+k)%n
+            left[i]+=x*(1.0-side)
+            right[i]+=x*side
+        }
+    }
+}
+
+priv fn hiss_side(mut g:Grain,n:u64,low:f64,high:f64,loud:f64) -> Vec<f64> {
+    let out:Vec<f64> = Vec.with_capacity(n)
+    let (a,b,c)=(0.0f64,0.0f64,0.0f64)
+    for _ in 0u64..n {
+        let x=g.next()
+        a+=high*(x-a)
+        b+=low*(a-b)
+        c+=low*(b-c)
+        out.push((a-c)*loud)
+    }
+    out
+}
+
+priv fn cricket(mut left:Vec<f64>,mut right:Vec<f64>,hz:f64,every:u64,pulses:u64,start:u64,side:f64,loud:f64) {
+    let n=left.len()
+    let songs=n/every
+    for s in 0u64..songs {
+        // They rest now and then, each in its own way.
+        if (s*7+start)%11==3 || (s*5+start)%13==6 { continue }
+        for q in 0u64..pulses {
+            let at=start+s*every+q*700
+            for k in 0u64..400 {
+                let shape=turn(k.to_f64()/800.0)
+                let v=loud*shape*shape*(0.75+0.25*q.to_f64()/pulses.to_f64())*turn(hz*k.to_f64()/24000.0)
+                let i=(at+k)%n
+                left[i]+=v*(1.0-side)
+                right[i]+=v*side
+            }
+        }
+    }
+}
+
+/// The loop as a sound file: 44 bytes, then 16 bit samples.
+pub fn bed(kind:i32) -> Vec<u8> {
+    let form=bed_form(kind)
+    let n=form.frames
+    let rate=form.rate.to_f64()
+    let g=Grain { bits:0x5bd1e995^(kind+1).to_u32()*7919 }
+    let left:Vec<f64> = []
+    let right:Vec<f64> = []
+    let loud=0.13f64
+    match kind {
+        WIND => {
+            left=close(wind_side(mut g,n+24000,0.0),n)
+            right=close(wind_side(mut g,n+24000,0.21),n)
+        }
+        RAINFALL => {
+            left=close(hiss_side(mut g,n+24000,0.09,0.62,0.10),n)
+            right=close(hiss_side(mut g,n+24000,0.09,0.62,0.10),n)
+            drops(mut g,mut left,mut right,rate,5200,1600.0,6800.0,0.12,0.002,0.009,0.85)
+            drops(mut g,mut left,mut right,rate,260,420.0,1300.0,0.5,0.008,0.03,0.7)
+        }
+        INSECTS => {
+            loud=0.05
+            left=Vec.filled(n,0.0f64)
+            right=Vec.filled(n,0.0f64)
+            cricket(mut left,mut right,4210.0,14400,3,900,0.22,1.0)
+            cricket(mut left,mut right,4480.0,18000,4,7300,0.80,0.7)
+            cricket(mut left,mut right,3920.0,16000,3,3100,0.62,0.45)
+            cricket(mut left,mut right,4770.0,12000,2,5200,0.40,0.3)
+            for i in 0u64..n {
+                // A far meadow, always there.
+                let t=i.to_f64()/24000.0
+                let hum=0.035*turn(6510.0*t)*(0.55+0.45*turn(43.0*t))*(0.7+0.3*turn(t/6.0))+0.028*turn(5740.0*t)*(0.55+0.45*turn(38.0*t+0.3))*(0.7+0.3*turn(t/4.0+0.2))
+                left[i]+=hum
+                right[i]+=0.8*hum
+            }
+        }
+        _ => {
+            left=close(hiss_side(mut g,n+24000,0.045,0.24,0.35),n)
+            right=Vec.filled(n,0.0f64)
+            for i in 0u64..n {
+                let t=i.to_f64()/n.to_f64()
+                left[i]*=1.0+0.3*turn(9.0*t)+0.22*turn(23.0*t+0.4)
+            }
+            drops(mut g,mut left,mut right,rate,760,260.0,1500.0,0.75,0.012,0.07,0.9)
+            for i in 0u64..n { left[i]+=right[i] }
+        }
+    }
+    let both=form.channels==2
+    let sum=0.0f64
+    for i in 0u64..n { sum+=left[i]*left[i]+(if both { right[i]*right[i] } else { left[i]*left[i] }) }
+    let k=loud*32767.0/(sum/(2*n).to_f64()).sqrt()
+    let out:Vec<u8> = Vec.with_capacity(HEADER+n*(form.channels*2).to_u64())
+    let size=n.to_u32()*form.channels*2
+    effect_tag(mut out,"RIFF")
+    effect_word(mut out,36+size,4)
+    effect_tag(mut out,"WAVEfmt ")
+    for v in [16u32,1|form.channels<<16,form.rate,form.rate*form.channels*2,form.channels*2|16<<16] { effect_word(mut out,v,4) }
+    effect_tag(mut out,"data")
+    effect_word(mut out,size,4)
+    for i in 0u64..n {
+        bed_word(mut out,left[i]*k)
+        if both { bed_word(mut out,right[i]*k) }
+    }
+    out
+}
+
+priv fn bed_word(mut out:Vec<u8>,v:f64) {
+    // Soft above a quarter below full scale, so a rare loud drop never clips.
+    let a=v.abs()
+    let w=if a<=20000.0 { v } else { (20000.0+(a-20000.0)/(1.0+(a-20000.0)/12000.0))*(if v<0.0 { -1.0 } else { 1.0 }) }
+    let s=w.round().to_i32()
+    effect_word(mut out,(if s<0 { s+65536 } else { s }).to_u32(),2)
+}

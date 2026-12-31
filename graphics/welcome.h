@@ -265,8 +265,9 @@ static void samples(float x,float y) {
 }
 // The finished games of tools/starter_games.py. The picture of each one is a
 // sixth of shaders/starters.png, see tools/render_starters.py.
-enum { STARTERS=5 };
+enum { STARTERS=6 };
 static const struct { const char *kind,*name,*title,*line,*brief; } starters[STARTERS]={
+    {"valley","Beacon_Valley","Beacon Valley","Six lights, one sunset, a beacon to light","A walk at sunset"},
     {"escape","Fox_Garden","Fox Garden","Collect everything, slip past the slimes","Collect and escape"},
     {"arena","Slime_Yard","Slime Yard","Hold the yard against every wave","Fight every wave"},
     {"climb","Sky_Climb","Sky Climb","Jump from island to island to the flag","Jump to the flag"},
@@ -320,17 +321,18 @@ static void new_project(void) {
     if(s.starter) free_name(guess,sizeof guess,starters[s.starter-1].name);
     if(!s.options) {
         label(x+204,y+29,14,palette_ui->muted,"Start with a finished game and change it, or build from nothing.");
+        const float step=1030.f/(STARTERS+1),card=step-10;
         for(int i=0;i<STARTERS;i++) {
-            starter_card(i,x+28+172*i,y+72,162,210,s.starter==i+1);
-            hit(x+28+172*i,y+72,162,210,STARTER+i+1);
+            starter_card(i,x+28+step*i,y+72,card,210,s.starter==i+1);
+            hit(x+28+step*i,y+72,card,210,STARTER+i+1);
         }
-        float xx=x+28+172*STARTERS;
-        bool over=inside(xx,y+72,162,210),chosen=!s.starter;
-        horizon_key(xx,y+72,162,210,over,horizon_down(over),chosen);
-        block(xx+81,y+178,30,30,38,false,false);
+        float xx=x+28+step*STARTERS;
+        bool over=inside(xx,y+72,card,210),chosen=!s.starter;
+        horizon_key(xx,y+72,card,210,over,horizon_down(over),chosen);
+        block(xx+card/2,y+178,30,30,38,false,false);
         bold(xx+14,y+236,15,palette_ui->text,"Empty grid");
-        label(xx+14,y+257,12,palette_ui->muted,"Five shapes, 1 m grid");
-        hit(xx,y+72,162,210,STARTER);
+        clipped(xx+14,y+257,card-20,12,palette_ui->muted,"Five shapes");
+        hit(xx,y+72,card,210,STARTER);
     }
     mono(x+28,field,13,palette_ui->muted,"PROJECT NAME");
     horizon_well(x+28,field+25,458,43,true);
@@ -528,34 +530,47 @@ static bool copy_mcp(void) {
         "        \"PARALLAX_PROPOSALS_ONLY\": \"1\"\n      }\n    }\n  }\n}",command,server,library);
     return n>0 && n<(int)sizeof json && SDL_SetClipboardText(json);
 }
-static void agent_setup(void) {
-    float x=s.w/2-383,y=s.h/2-246;
-    const char *issue=mcp_issue();
-    s.nhits=0;
-    ui_rect(0,0,s.w,s.h,0,0x050506d6);
-    horizon_panel(x,y,766,492,14);
-    mono(x+34,y+30,13,palette_ui->accent,"LOCAL MCP  /  PROPOSALS ONLY");
-    ui_label(UI_DISPLAY,x+34,y+90,32,palette_ui->text,"Connect your agents");
-    const char *steps[]={"Copy the settings","Connect a client","Review the edits"};
-    const char *details[]={"Add the parallax entry to mcpServers in your agent client's settings.",
-        "Restart the client. Ask it to list projects, then propose a scene edit.",
-        "Open a saved project and press {review} to compare, approve or reject edits."};
-    for(int k=0;k<3;k++) {
-        char number[8]; SDL_snprintf(number,sizeof number,"%02d",k+1);
-        float yy=y+128+k*67;
-        ui_rect(x+34,yy,40,40,6,palette_ui->selected);
-        mono(x+45,yy+10,14,palette_ui->accent,number);
-        bold(x+91,yy-4,16,palette_ui->text,steps[k]);
-        label(x+91,yy+21,14,palette_ui->muted,with_keys(details[k]));
+// One word for a POSIX shell, as Python's shlex.quote writes it.
+static bool shell_word(char *dest,size_t cap,const char *text) {
+    size_t n=0;
+    bool safe=*text!=0;
+    for(const char *p=text;*p;p++) safe&=SDL_isalnum((unsigned char)*p) || strchr("_@%+=:,./-",*p);
+    if(!safe) { if(cap<3) return false; dest[n++]='\''; }
+    for(const char *p=text;*p;p++) {
+        const char *part=*p=='\''?"'\"'\"'":NULL;
+        size_t size=part?5:1;
+        if((unsigned char)*p<32 || n+size+2>cap) return false;
+        memcpy(dest+n,part?part:p,size); n+=size;
     }
-    ui_rect(x+34,y+330,698,1,0,palette_ui->line);
-    mono(x+34,y+350,12,palette_ui->muted,"LIBRARY");
-    clipped(x+117,y+346,607,14,palette_ui->text,s.directory);
-    clipped(x+34,y+381,696,14,issue || s.copied<0?palette_ui->warning:palette_ui->muted,
-        issue?issue:s.copied<0?"Could not copy settings. Check your clipboard and SDK installation.":
-        s.copied?"Copied. Use the same entry for each client.":"This limits only the MCP connection. Other shell and file access stays unchanged.");
-    button(x+34,y+423,111,42,"Close",CANCEL,false);
-    button(x+507,y+423,225,42,s.copied>0?"Copy again   C":"Copy MCP settings   C",issue?0:COPY_MCP,true);
+    if(!safe) dest[n++]='\'';
+    dest[n]=0;
+    return true;
+}
+// Setup makes a missing library, so only a place that it cannot use is an issue.
+static const char *message_issue(void) {
+    const char *issue=mcp_issue();
+    SDL_PathInfo info;
+    return issue && s.directory[0]=='/' && !SDL_GetPathInfo(s.directory,&info) && !*s.root && !strstr(s.directory,"/../")?NULL:issue;
+}
+// The unselected Hub prompt must match tools/start.py. Copying grants no access.
+static bool setup_prompt(char *text,size_t capacity,const char *client,const char *role) {
+    const char *base=SDL_GetBasePath();
+    char root[4096],start[4110],command[8194],library[8194];
+    SDL_PathInfo info;
+    if(message_issue() || !base || SDL_strlcpy(root,base,sizeof root)>=sizeof root) return false;
+    size_t n=strlen(root);
+    if(n<6 || strcmp(root+n-5,"/bin/")) return false;
+    root[n-5]=0;
+    SDL_snprintf(start,sizeof start,"%s/start",root);
+    if(!SDL_GetPathInfo(start,&info) || info.type!=SDL_PATHTYPE_FILE ||
+       !shell_word(command,sizeof command,start) || !shell_word(library,sizeof library,s.directory)) return false;
+    int size=SDL_snprintf(text,capacity,
+        "Set up Parallax in Blood for me. Studio can stay closed. Show me the games folder and ask whether to edit games "
+        "or only propose changes. Respect my trust decisions. After I agree, run %s --agent --folder %s --client %s "
+        "--role %s with this client's key and the chosen role (author or worker). Follow the checks it prints. Verify the "
+        "folder, role and session through this client before saying ready. Keep my game idea and ask only if it is missing.",
+        command,library,client,role);
+    return size>0 && (size_t)size<capacity;
 }
 // The tray holds every shape as a large picture, in as few rows as it needs,
 // and a last tile that adds a model. It scrolls when they do not fit. What is

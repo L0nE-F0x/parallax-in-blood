@@ -1,0 +1,67 @@
+namespace figures
+
+// Poses that a crowd shares, see SHEET in host/actors.blood: one loop of
+// standing, one of walking and one of running, walked here once by a figure on
+// flat ground. So its people step as cleanly as somebody of the table, at the
+// price of one row.
+pub const SHEET:u64 = 256
+priv const SHEET_ROWS:[[u64;3];3] = [[IDLE,0,48],[MOVE,48,112],[RUN,160,96]]
+priv const PASSER:f64 = 1.7     // metres
+
+/// `rows` gets 256 poses, `strides` the way of a walk and a run loop in model
+/// heights. Returns the joints, or 0 for a model that keeps its clips.
+pub fn Stage.sheet(st:Stage,slot:u64,mut rows:[f32],mut strides:[f32]) -> u32 {
+    if slot>=st.models.len() || strides.len()<2 { return 0 }
+    let off=false
+    for c in st.cast { if c.slot==slot { off=!c.tune.on; if !off { break } } }
+    let .Some(m)=st.models[slot] else { return 0 }
+    if off || rows.len()<SHEET*m.joints*12 { return 0 }
+    for g in 0u64..3 {
+        let (take,first,many)=(SHEET_ROWS[g][0],SHEET_ROWS[g][1],SHEET_ROWS[g][2])
+        let n=m.joints*12
+        let way=stroll(m,take,many,mut rows[first*n..(first+many)*n])
+        if g>0 { strides[g-1]=way.to_f32() }
+    }
+    m.joints.to_u32()
+}
+
+/// One loop of a take on the way ahead. Returns how far it goes.
+priv fn stroll(m:Model,take:u64,many:u64,mut rows:[f32]) -> f64 {
+    let t=m.takes[take]
+    let n=m.joints*12
+    if t.mode!=STRIDE && t.mode!=LOOP {
+        for k in 0u64..many { take_pose(m,take,1.0,mut rows[k*n..(k+1)*n]) }
+        return t.stride
+    }
+    // A shared loop keeps its feet down longer, see hips_of: nobody looks at its hips alone.
+    let (tune,s,g)=(play.Tune { hips:if m.body.legs.len()==4 { 0.45 } else { 0.675 } },play.State {},Ground {})
+    let speed=if t.mode==STRIDE { t.stride*PASSER*120.0/t.ticks.to_f64() } else { 0.0 }
+    let f=Fig { id:0,slot:0,part:0,drawn:true,shown:take,tall:PASSER,speed,quick:[0.0,speed],went_by:[0.0,speed/120.0] }
+    let hips=hips_of(m,f,tune)
+    let (done,last,pace)=(0u64,0.0f64,0.0f64)
+    // Feet and hips settle first.
+    let quiet=if t.mode==STRIDE { 3*t.ticks.to_i32()+60 } else { 120i32 }
+    for tick in 0i32..quiet+4*t.ticks.to_i32()+60 {
+        let before=f.at
+        if tick>0 { f.at[2]+=speed/120.0; f.age+=1; f.calm=tick }
+        pace=walk_on(mut f,m,tune)
+        body_tick(mut f,m,tune,s,[],g,pace,tick==0,false,1.0,[0.0;4])
+        let now=cycle_of(m,take,0,f.age,f.cycle)
+        let step=part_of(now-last)
+        if tick>0 {
+            // Rows between the last tick and this one.
+            let from=(last*many.to_f64()).to_i64()
+            for k in from+1..=((last+step)*many.to_f64()).to_i64() {
+                let row=k.to_u64()%many
+                if tick<quiet || done>=many { continue }
+                let part=bound((k.to_f64()/many.to_f64()-last)/higher(1e-9,step),0.0,1.0)
+                let at=between3(before,f.at,part)
+                fig_pose(f,m,hips,at,0.0,PASSER,part,mut rows[row*n..(row+1)*n])
+                done+=1
+            }
+        }
+        last=now
+        if done>=many { break }
+    }
+    if t.mode==STRIDE && pace>0.0 { speed/120.0/pace/PASSER } else { t.stride }
+}

@@ -34,7 +34,7 @@ priv fn world_save(text:str,folder:str) -> Option<WorldSave> {
         let seen:Set<str> = []
         while keys.next_field()? is .Some(field) {
             let key=field.key_str()?
-            if (key!="scene" && key!="schema" && key!="files") || seen.contains(key) { return .None }
+            if (key!="scene" && key!="schema" && key!="files" && key!="meadows" && key!="ground") || seen.contains(key) { return .None }
             seen.insert(move key)
         }
         if doc.field("schema")?.as_u64()?!=1 { return .None }
@@ -84,7 +84,7 @@ priv fn history_world(root:str,file:str,token:str,saved:str,mut stamps:Vec<Squar
     let prior=world_save(text,folder) ?? return .None
     let log=history_compare(prior.scene,saved,file) ?? return .None
     let index="$folder/index.pxr"
-    let world=regions.World {}
+    let world=regions.new_world()
     let missing=if (try std.sys.Fs.lstat("$root/$folder")) is .Err(e) {
         if !(e.kind is .NotFound) { return .None }
         true
@@ -94,12 +94,12 @@ priv fn history_world(root:str,file:str,token:str,saved:str,mut stamps:Vec<Squar
     } else {
         let stamp=invite_stamp(root,index) ?? return .None
         let data=project_text(root,index,regions.INDEX_BYTES) ?? return .None
-        if regions.read_index(mut world,std.bytes.of_str(data))!=regions.OK { return .None }
+        if regions.read_index(mut world[0],std.bytes.of_str(data))!=regions.OK { return .None }
         stamps.push(SquareStamp { path:index.clone(),stamp:move stamp })
     }
     for cell in prior.cells {
         let after=""
-        let row=regions.row_at(world,cell.rx,cell.rz)
+        let row=regions.row_at(world[0],cell.rx,cell.rz)
         if !missing {
             let stamp=square_stamp(root,cell.path) ?? return .None
             if (row<0)!=stamp.is_empty() { return .None }
@@ -108,7 +108,7 @@ priv fn history_world(root:str,file:str,token:str,saved:str,mut stamps:Vec<Squar
         if row>=0 {
             after=project_text(root,cell.path,regions.SCENE_BYTES) ?? return .None
             let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
-            if regions.read_region(world,row.to_u64(),std.bytes.of_str(after),mut items.view_of_mut())!=regions.OK { return .None }
+            if regions.read_region(world[0],row.to_u64(),std.bytes.of_str(after),mut items.view_of_mut())!=regions.OK { return .None }
         }
         if !history_square(mut log,cell.rx,cell.rz,cell.raw,after) { return .None }
     }

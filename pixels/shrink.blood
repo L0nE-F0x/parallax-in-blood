@@ -1,0 +1,145 @@
+namespace pixels
+
+// Half the size, by averages of four pixels. Light adds up in linear numbers, so colours
+// are averaged there. A normal is made one unit long again. The colour of a pixel counts
+// as much as it can be seen, so nothing behind a cut leaf bleeds into its edge.
+
+pub const COLOUR:u32 = 0
+pub const MAP:u32 = 1
+pub const NORMAL:u32 = 2
+
+priv fn linear(v:u64) -> f32 {
+    let c=v.to_f64()/255.0
+    (if c<=0.04045 { c/12.92 } else { ((c+0.055)/1.055).pow(2.4) }).to_f32()
+}
+priv fn encoded(v:f64) -> u8 {
+    let s=if v<=0.0031308 { v*12.92 } else { 1.055*v.pow(1.0/2.4)-0.055 }
+    std.num.clamp((s*255.0).round(),0.0,255.0).to_u8()
+}
+
+@inline priv fn byte(v:f32) -> u8 { std.num.clamp(v+0.5f32,0.0f32,255.0f32).to_u8() }
+
+/// RGBA pixels at half the width and height, rounded down but at least 1.
+pub fn halve(px:[u8],w:u64,h:u64,kind:u32) -> Vec<u8> {
+    let nw=std.num.max(w/2,1u64)
+    let nh=std.num.max(h/2,1u64)
+    let into:Vec<f32> = Vec.with_capacity(256)
+    for i in 0u64..256 { into.push(linear(i)) }
+    let back:Vec<u8> = Vec.with_capacity(16384)
+    for i in 0u64..16384 { back.push(encoded(i.to_f64()/16383.0)) }
+    let out:Vec<u8> = Vec.with_capacity(nw*nh*4)
+    let lanes=[0.0f32;3]
+    for y in 0u64..nh { for x in 0u64..nw {
+        let a=(y*2*w+x*2)*4
+        let right=if w>1 { 4u64 } else { 0u64 }
+        let down=if h>1 { w*4 } else { 0u64 }
+        let at=[a,a+right,a+down,a+down+right]
+        let alpha=0u32
+        for p in at { alpha+=px[p+3].to_u32() }
+        for k in 0u64..3 {
+            let sum=0.0f32
+            if kind==COLOUR && alpha>0 && alpha<1020 {
+                for p in at { sum+=into[px[p+k].to_u64()]*px[p+3].to_f32() }
+                sum/=alpha.to_f32()
+            } else if kind==COLOUR { for p in at { sum+=into[px[p+k].to_u64()] }; sum*=0.25f32 }
+            else { for p in at { sum+=px[p+k].to_f32() }; sum*=0.25f32 }
+            lanes[k]=sum
+        }
+        if kind==COLOUR { for k in 0u64..3 { out.push(back[(lanes[k]*16383.0f32+0.5f32).to_u64()]) } }
+        else if kind==NORMAL {
+            let x0=lanes[0]-127.5f32
+            let y0=lanes[1]-127.5f32
+            let z0=lanes[2]-127.5f32
+            let long=(x0*x0+y0*y0+z0*z0).sqrt()
+            let k=if long>1.0f32 { 127.5f32/long } else { 1.0f32 }
+            out.push(byte(x0*k+127.5f32))
+            out.push(byte(y0*k+127.5f32))
+            out.push(byte(z0*k+127.5f32))
+        } else { for k in 0u64..3 { out.push(byte(lanes[k])) } }
+        out.push(((alpha+2)/4).to_u8())
+    } }
+    out
+}
+
+/// Does any pixel let something through?
+pub fn clear(px:[u8]) -> bool {
+    for i in 0u64..px.len()/4 { if px[i*4+3]!=255 { break true } } else { false }
+}
+
+// What nobody sees costs nothing. Behind fully clear pixels that touch no visible one lies
+// the average colour of its square of 16, which also keeps the smaller copies clean.
+priv fn quiet(px:[u8],w:u64,h:u64) -> Vec<u8> {
+    let out:Vec<u8> = Vec.with_capacity(px.len())
+    out.push_bytes(px)
+    let all=[0u64;4]
+    for i in 0u64..w*h { if px[i*4+3]>0 { for k in 0u64..3 { all[k]+=px[i*4+k].to_u64() }; all[3]+=1 } }
+    if all[3]==0 { return out }
+    let last=[(all[0]/all[3]).to_u8(),(all[1]/all[3]).to_u8(),(all[2]/all[3]).to_u8()]
+    for by in 0u64..(h+15)/16 { for bx in 0u64..(w+15)/16 {
+        let sum=[0u64;4]
+        for y in by*16..std.num.min(by*16+16,h) { for x in bx*16..std.num.min(bx*16+16,w) {
+            let at=(y*w+x)*4
+            if px[at+3]>0 { for k in 0u64..3 { sum[k]+=px[at+k].to_u64() }; sum[3]+=1 }
+        } }
+        if sum[3]>0 { for k in 0u64..3 { last[k]=(sum[k]/sum[3]).to_u8() } }
+        for y in by*16..std.num.min(by*16+16,h) { for x in bx*16..std.num.min(bx*16+16,w) {
+            let at=(y*w+x)*4
+            if px[at+3]>0 { continue }
+            let near=false
+            for j in std.num.max(y,1u64)-1..std.num.min(y+2,h) { for i in std.num.max(x,1u64)-1..std.num.min(x+2,w) { if px[(j*w+i)*4+3]>0 { near=true } } }
+            if !near { for k in 0u64..3 { out[at+k]=last[k] } }
+        } }
+    } }
+    out
+}
+
+@inline priv fn paeth(a:i32,b:i32,c:i32) -> i32 {
+    let p=a+b-c
+    let pa=(p-a).abs()
+    let pb=(p-b).abs()
+    let pc=(p-c).abs()
+    if pa<=pb && pa<=pc { a } else if pb<=pc { b } else { c }
+}
+
+/// The rows of an RGBA PNG before they are packed. The alpha is exact. Each colour is off by
+/// at most `slack`, chosen so that the differences between neighbours repeat and pack well.
+pub fn png_rows(source:[u8],w:u64,h:u64,slack:i32) -> Vec<u8> {
+    let px=quiet(source,w,h)
+    let step=slack*2+1
+    let line=w*4
+    let out:Vec<u8> = Vec.with_capacity((line+1)*h)
+    // What a reader will have: the written colours, not the original ones.
+    let above:Vec<u8> = Vec.filled(line,0u8)
+    let best:Vec<u8> = []
+    let best_seen:Vec<u8> = []
+    for y in 0u64..h {
+        let least=0xffffffffffffffffu64
+        for filter in 1u8..5u8 {
+            let row:Vec<u8> = Vec.with_capacity(line+1)
+            let seen:Vec<u8> = Vec.with_capacity(line)
+            row.push(filter)
+            let cost=0u64
+            for i in 0u64..line {
+                let a=if i>=4 { seen[i-4].to_i32() } else { 0 }
+                let b=above[i].to_i32()
+                let c=if i>=4 { above[i-4].to_i32() } else { 0 }
+                let guess=match filter { 1 => a, 2 => b, 3 => (a+b)/2, _ => paeth(a,b,c) }
+                let want=px[y*line+i].to_i32()
+                let off=want-guess
+                if i%4!=3 && slack>0 {
+                    let n=(if off<0 { off-slack } else { off+slack })/step*step
+                    if guess+n>=0 && guess+n<=255 { off=n }
+                }
+                seen.push((guess+off).to_u8())
+                row.push((off&255).to_u8())
+                cost+=off.abs().to_u64()
+            }
+            if cost<least { least=cost; best=move row; best_seen=move seen }
+        }
+        out.push_bytes(best.view_of())
+        above=move best_seen
+        best=[]
+        best_seen=[]
+    }
+    out
+}

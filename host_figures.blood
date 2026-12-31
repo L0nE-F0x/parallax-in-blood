@@ -1,0 +1,45 @@
+namespace parallax
+
+// Characters with legs, see figures/. The editor keeps what a file says about
+// its skeleton, a running game what every figure does.
+
+/// The figure in a model file, None for a thing without legs.
+priv fn figure_model(skin:assets.Skin) -> Option<figures.Model> {
+    if skin.joints==0 { return .None }
+    let (bones,weights)=assets.influences(skin)
+    let (takes,strides)=assets.motion_table(skin)
+    let s=skin.skeleton
+    figures.read_model(figures.Bones { names:s.names.clone(),parents:s.parents.clone(),inverse:s.inverse.clone() },skin.bind.view_of(),
+        bones.view_of(),weights.view_of(),skin.frames.view_of(),takes.view_of(),strides.view_of(),assets.unclipped(skin))
+}
+
+priv fn keep_figure(mut e:Editor,slot:u64,skin:assets.Skin) {
+    while e.figures.len()<=slot { e.figures.push(.None) }
+    e.figures[slot]=figure_model(skin)
+}
+
+/// A game starts with the models that the editor holds.
+priv fn host_figures(e:Editor) -> figures.Stage {
+    let st=figures.open([])
+    for i in 0u64..e.figures.len() { if e.figures[i] is .Some(m) { let _=st.model(i,.Some(m.clone())) } }
+    st
+}
+
+priv fn figures_tick(mut h:PlayHost,reset:bool) {
+    if h.figs.is_empty() { return }
+    let extras=play.extras_on(h.state,h.land)
+    h.figs.tick(h.state,h.land,extras.view_of(),reset)
+}
+
+/// Joint matrices of the figures in a picture: pairs of an ID and its joints,
+/// and all rows behind each other.
+priv struct FigureRows { ids:Vec<i32> = [], rows:Vec<f32> = [] }
+
+priv fn figure_row(mut h:PlayHost,mut out:FigureRows,s:Seen,x:f64,y:f64,z:f64,yaw:f64,size:f64,alpha:f64) {
+    if h.figs.is_empty() || s.part<0 || size<=0.001 { return }
+    let at=out.rows.len()
+    for _ in 0u64..figures.MOST_JOINTS*12 { out.rows.push(0.0) }
+    let n=h.figs.pose(s.id,x,y,z,yaw,size,alpha,mut out.rows.slice_mut(at,out.rows.len()))
+    out.rows.truncate(at+n.to_u64()*12)
+    if n>0 { out.ids.push(s.id.to_i32()); out.ids.push(n.to_i32()) }
+}

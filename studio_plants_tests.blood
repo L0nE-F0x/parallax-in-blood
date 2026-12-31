@@ -1,0 +1,62 @@
+namespace parallax
+
+priv fn plant_act(index:i32,deed:Deed,value:i32) -> Act { Act { deed,field:Field { group:PLANT_FIELD,index },value } }
+
+test "the page of the brush keeps its numbers in range, and steps go back the way they came" {
+    let p=Plants {}
+    for index in [P_SIZE,P_VARY,P_DENSE,P_WIDE] {
+        let (low,high)=plant_range(index)
+        for _ in 0i32..90 { assert plant_do(mut p,plant_act(index,.Step,-1),"").is_empty() }
+        assert plant_value(p,index)==low
+        let seen:Vec<i32> = []
+        while plant_value(p,index)<high { seen.push(plant_value(p,index)); let _=plant_do(mut p,plant_act(index,.Step,1),"") }
+        for k in 0u64..seen.len() {
+            let _=plant_do(mut p,plant_act(index,.Step,-1),"")
+            assert plant_value(p,index)==seen[seen.len()-1-k]
+        }
+    }
+    assert plant_do(mut p,plant_act(P_DENSE,.Type,0),"2.5").is_empty() && p.dense==25
+    assert plant_do(mut p,plant_act(P_SIZE,.Type,0),"150%").is_empty() && p.size==150
+    for bad in ["","x","0","-3","9999","nan"] { assert !plant_do(mut p,plant_act(P_WIDE,.Type,0),bad).is_empty() }
+}
+
+test "kinds are chosen and taken back, and the page says what is missing" {
+    let t=Sheet { tab:2,section:S_PLANTS,terrain:true }
+    t.plants.names=["Fir","Oak","Keeper"]
+    t.plants.used=[true,true,false]
+    plant_page(mut t)
+    assert plant_mode(t)==0 && t.text.contains("Click a plant") && t.text.contains("NOT IN THIS WORLD YET\n\nKeeper")
+    let _=plant_do(mut t.plants,plant_act(P_MODE,.Set,PLANT_PAINT),"")
+    t.text=""
+    plant_page(mut t)
+    assert plant_mode(t)==PLANT_PAINT && t.text.contains("Choose one or more kinds")
+    for slot in [1i32,0,1] { let _=plant_do(mut t.plants,plant_act(P_KIND,.Bit,slot),"") }
+    assert t.plants.kinds.len()==1 && t.plants.kinds[0]==0
+    // Only what stands here can be erased, and the brush rests on other pages.
+    let _=plant_do(mut t.plants,plant_act(P_MODE,.Set,PLANT_ERASE),"")
+    t.text=""
+    plant_page(mut t)
+    assert !t.text.contains("Keeper") && t.text.contains("Erase every kind")
+    t.section=S_WORLD
+    assert plant_mode(t)==0
+}
+
+test "a fast stroke leaves no gaps" {
+    let s=PlantStroke { live:true }
+    let way=plant_way(s,30.0,40.0,4.0)
+    assert way.len()==12 && (way[11].0-30.0).abs()<1e-9 && (way[11].1-40.0).abs()<1e-9
+    assert plant_way(s,1.0,1.0,4.0).is_empty() && plant_way(s,1e6,0.0,4.0).len()==40
+}
+
+test "the brush keeps clear of small things of the level, not of its floor" {
+    let j=grid_fixture()
+    j.editor.slots=2
+    j.editor.half_x[0]=0.5
+    j.editor.half_z[0]=0.5
+    j.editor.half_x[1]=20.0
+    j.editor.half_z[1]=20.0
+    j.editor.scene.count=2
+    j.editor.scene.items[0]=Placement { x:0,z:0,id:1,slot:0,height:2 }
+    j.editor.scene.items[1]=Placement { x:5,z:0,id:2,slot:1,height:1 }
+    assert !plant_clear(j,0.5,0.5) && plant_clear(j,4.0,3.0)
+}

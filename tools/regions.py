@@ -36,13 +36,18 @@ INDEX_LIMIT, SCENE_LIMIT, GROUND_LIMIT = 2 << 20, 1 << 18, 8 << 20
 NAME = re.compile(r"(0|-?[1-9][0-9]?)_(0|-?[1-9][0-9]?)\.pxs")
 # New things in squares are numbered from here, so a scene can go on counting its own.
 FIRST_ID = 1000001
+ACTORS = 16384  # things that act, in one world
 FLAGS = {"solid": 1, "shadow": 2, "hidden": 4}  # bit 2 means "casts no shadow"
 # Columns of a square file with their range, and how many of a unit make a metre or a degree.
 FIELDS = {"id": (1, 2147483646, 1), "slot": (0, SLOTS - 1, 1), "x": (-6400, 6399, 100), "y": (-5000, 50000, 100),
           "z": (-6400, 6399, 100), "height": (1, 20000, 100), "yaw": (0, 3599, 10), "pitch": (-1800, 1800, 10),
           "roll": (-1800, 1800, 10), "flags": (0, 7, 1)}
+# Roles that a template for things in squares can have, as in play/roam.blood.
+STREAMS = ("pickup", "power", "hazard", "enemy", "wall", "turret", "crate", "platform")
+# Heights of the land: 65 rows of 65 numbers in a square, two metres apart, in centimetres. See WORLD.md.
+SIDE, CELL, LOWEST, HIGHEST = 65, 2, -5000, 20000
 LABEL = {"name": pm.LABELS["name"], "group": pm.LABELS["group"]}
-EDITS = ("x", "y", "z", "height", "yaw", "pitch", "roll", "slot", "solid", "shadow", "hidden", "name", "group")
+EDITS = ("x", "y", "z", "height", "yaw", "pitch", "roll", "slot", "solid", "shadow", "hidden", "name", "group", "acts")
 
 
 def region_of(units):
@@ -76,11 +81,26 @@ def plain(value, scale):
     return value if scale == 1 else value // scale if value % scale == 0 else value / scale
 
 
-class Region:
-    """One square. Things are in local units, by ID."""
+def land_at(ground, x, z):
+    """The height of the land in a square, in whole centimetres, at a place counted from its middle. The rule of regions.land_at."""
+    if not ground:
+        return 0
+    i, k = (min(max((v + HALF * 100) // 200, 0), SIDE - 2) for v in (x, z))
+    fx, fz, at = x + HALF * 100 - i * 200, z + HALF * 100 - k * 200, k * SIDE + i
+    a, b, c, d = ground[at], ground[at + 1], ground[at + SIDE], ground[at + SIDE + 1]
+    total = 200 * a + fx * (b - a) + fz * (c - a) if fx + fz <= 200 else 200 * d + (200 - fx) * (c - d) + (200 - fz) * (b - d)
+    return (total + 100) // 200
 
-    def __init__(self, items=()):
+
+class Region:
+    """One square. Things are in local units, by ID, and count their height from the ground. No heights: flat."""
+
+    def __init__(self, items=(), ground=None):
         self.items = list(items)
+        self.ground = ground
+
+    def empty(self):
+        return not self.items and not self.ground
 
     @classmethod
     def parse(cls, raw, where="square"):
@@ -91,11 +111,20 @@ class Region:
             lines = text[:-1].split("\n")
             check(lines[0] == "PARALLAX SQUARE 1", "unknown version.")
             counts = numbers(lines[1], 3, "counts", 2)
-            check(not any(counts[1:]), "this version reads scenery on flat ground only.")
-            check(1 <= counts[0] <= PER_REGION and len(lines) == counts[0] + 2,
+            check(counts[2] in (0, SIDE), f"the land needs {SIDE} rows of {SIDE} heights.")
+            check(0 <= counts[1] <= counts[0] <= PER_REGION and (counts[0] or counts[2]) and len(lines) == sum(counts) + 2,
                   f"a square holds 1 to {PER_REGION} things, as counted in line 2.")
+            land, first = [], 0
+            for at, line in enumerate(lines[2:2 + counts[2]], 3):
+                here = first
+                for n, step in enumerate(numbers(line, SIDE, "heights", at)):
+                    here += step
+                    check(LOWEST <= here <= HIGHEST, f"the land at line {at} must be from {LOWEST // 100} to {HIGHEST // 100} m.")
+                    first = here if n == 0 else first
+                    land.append(here)
+            del lines[2:2 + counts[2]]
             items, last = [], 0
-            for at, line in enumerate(lines[2:], 3):
+            for at, line in enumerate(lines[2:2 + counts[0]], 3 + counts[2]):
                 parts = line.rsplit(" ", 2)
                 check(len(parts) == 3, f"missing name or group at line {at}.")
                 labels = {k: v.replace("~", " ") for k, v in zip(LABEL, parts[1:]) if v != "-"}
@@ -107,18 +136,31 @@ class Region:
                 check(item["id"] > last, "IDs must be unique and in order.")
                 last = item["id"]
                 items.append({**item, **labels})
+            by_id, last = {i["id"]: i for i in items}, 0
+            for at, line in enumerate(lines[2 + counts[0]:], 3 + counts[0] + counts[2]):
+                ident, template = numbers(line, 2, "acting thing", at)
+                check(last < ident and ident in by_id and 0 < template <= FIELDS["id"][1],
+                      f"line {at} needs the ID of a thing in this square, in order, and of its template.")
+                by_id[ident]["acts"] = template
+                last = ident
         except (ValueError, IndexError) as error:
             raise ValueError(f"{where}: {error}") from None
-        return cls(items)
+        return cls(items, land or None)
 
     def encode(self):
-        check(1 <= len(self.items) <= PER_REGION, f"A square holds 1 to {PER_REGION} things.")
-        # Things, acting things and rows of ground heights. The last two come later.
-        lines = ["PARALLAX SQUARE 1", f"{len(self.items)} 0 0"]
-        for item in sorted(self.items, key=lambda i: i["id"]):
+        check(len(self.items) <= PER_REGION and not self.empty(), f"A square holds 1 to {PER_REGION} things.")
+        # Things, those of them that act and rows of heights. Those rows come first, each number as the
+        # difference to its left neighbour, the first of a row to the first of the row before.
+        ordered = sorted(self.items, key=lambda i: i["id"])
+        acting = [f"{i['id']} {i['acts']}" for i in ordered if i.get("acts")]
+        lines = ["PARALLAX SQUARE 1", f"{len(ordered)} {len(acting)} {SIDE if self.ground else 0}"]
+        for k in range(0, len(self.ground or ()), SIDE):
+            row = self.ground[k:k + SIDE]
+            lines.append(" ".join(map(str, (row[0] - (self.ground[k - SIDE] if k else 0), *(b - a for a, b in zip(row, row[1:]))))))
+        for item in ordered:
             lines.append(" ".join([*(str(item[k]) for k in FIELDS),
                                    *(item.get(k, "").replace(" ", "~") or "-" for k in LABEL)]))
-        return ("\n".join(lines) + "\n").encode("ascii")
+        return ("\n".join(lines + acting) + "\n").encode("ascii")
 
 
 def numbers(line, count, what, at):
@@ -140,11 +182,14 @@ def shape(m, item):
             for reach in [sum(abs(v) * e for v, e in zip(row, half))]]
 
 
-def model(raw, *, standing=True):
+PICTURES = ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "emissiveTexture")
+
+
+def model(raw, *, standing=True, pictures=PICTURES, points=None):
     """Half extents of a model scaled to one metre tall, its GPU size in KiB (shapes, then images), and its solid parts.
 
     A node whose name starts with "collision" is never drawn. Each mesh in it is one solid box, or an upright
-    cylinder when the name contains "round".
+    cylinder when the name contains "round". points, a list, takes every vertex that is drawn.
     """
     check(len(raw) >= 28 and raw[:4] == b"glTF", "Expected a GLB 2.0 model.")
     size, = struct.unpack_from("<I", raw, 12)
@@ -186,6 +231,8 @@ def model(raw, *, standing=True):
             step = view.get("byteStride", 12)
             for i in range(accessor["count"]):
                 x, y, z = struct.unpack_from("<3f", data, start + i * step)
+                if points is not None and kind is None:
+                    points.append(tuple(world[k] * x + world[4 + k] * y + world[8 + k] * z + world[12 + k] for k in range(3)))
                 for k in range(3):
                     v = world[k] * x + world[4 + k] * y + world[8 + k] * z + world[12 + k]
                     bottom[k], top[k] = min(bottom[k], v), max(top[k], v)
@@ -198,12 +245,14 @@ def model(raw, *, standing=True):
     # Three levels of detail need at most half again. Maps are RGBA with mipmaps,
     # halved until they fit into 1,024 pixels.
     memory, maps = (vertices * 32 + indices * 4) * 3 // 2 + 65536, 0
-    # Only the colour and the surface image are drawn.
+    # Materials share a picture, but not between two kinds of use.
     used = set()
     for material in doc.get("materials", ()):
-        surface = material.get("pbrMetallicRoughness", {})
-        used |= {doc["textures"][surface[k]["index"]]["source"] for k in ("baseColorTexture", "metallicRoughnessTexture") if k in surface}
-    for image in (doc["images"][i] for i in sorted(used)):
+        surface = {**material, **material.get("pbrMetallicRoughness", {})}
+        used |= {(k, doc["textures"][surface[k]["index"]]["source"]) for k in pictures if k in surface}
+    if pictures == PICTURES[:2]:
+        used = {(0, source) for _, source in used}
+    for image in (doc["images"][i] for _, i in sorted(used)):
         view = doc["bufferViews"][image["bufferView"]]
         width, tall = dimensions(data[view.get("byteOffset", 0):][:view["byteLength"]])
         while max(width, tall) > 1024:
@@ -221,7 +270,8 @@ def model(raw, *, standing=True):
               all(type(v) in (int, float) and 0 <= v <= 100 for v in extent),
               "Expected standing extents from bin/character. Rebuild it with make bin/character.")
         half = [max(1, round(v*10000)) for v in extent]
-    check(max(half) <= 1000000, "The model is too wide for its height.")
+    check(max(half) <= 1000000, f"The model reaches {max(half) / 10000:.0f} times its height to one side. The most is 100 times. "
+          "Give it more height, for example with a small part that stands up, or cut it into pieces.")
     check(len(parts) <= PARTS, f"The model has {len(parts)} collision shapes. The most is {PARTS}.")
     middle, most = [(low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2], [half[0], 10000, half[1]]
     solid = []
@@ -249,33 +299,88 @@ def dimensions(data):
 def row(key, region, raw, models):
     """The index line for one square. Bounds are whole metres, rounded outwards. A micrometre does not count."""
     low, high, used = [math.inf] * 3, [-math.inf] * 3, set()
+    if region.ground:
+        low, high = ([-HALF, math.floor(min(region.ground) / 100) - 1, -HALF], [HALF, math.ceil(max(region.ground) / 100) + 1, HALF])
     for item in region.items:
+        foot = land_at(region.ground, item["x"], item["z"])
         check(item["slot"] < len(models), f"{filename(key)}: thing {item['id']} uses model {item['slot']}, "
               f"but the project has {len(models)} models.")
         for axis, (a, b) in enumerate(shape(models[item["slot"]], item)):
-            at = item["xyz"[axis]] / 100
+            at = (item["xyz"[axis]] + (foot if axis == 1 else 0)) / 100
             low[axis] = min(low[axis], math.floor(at + a + 1e-6))
             high[axis] = max(high[axis], math.ceil(at + b - 1e-6))
         check(min(low[0], low[2]) >= -HALF - OVERHANG and max(high[0], high[2]) <= HALF + OVERHANG,
               f"{filename(key)}: thing {item['id']} reaches more than {OVERHANG} m past its square. "
               "Lower its height or move it towards the middle.")
         used.add(item["slot"])
-    return (len(region.items), 0, *low, *high, len(raw), hashlib.sha256(raw).hexdigest(), ",".join(map(str, sorted(used))))
+    return (len(region.items), sum(1 for i in region.items if i.get("acts")), *low, *high, len(raw), hashlib.sha256(raw).hexdigest(), ",".join(map(str, sorted(used))) or "-")
 
 
 MODEL = ("half_x", "half_z", "kib", "maps", "roughness", "metallic")
 
 
-def encode_index(models, rows, next_id):
+def slots_of(entry):
+    """The models in a row of the index."""
+    return {int(slot) for slot in entry[-1].split(",")} if entry[-1] != "-" else set()
+
+
+MEADOWS = 8  # Like regions/meadow.blood.
+HOLES = 16
+AVOID = {"road": 1, "water": 2, "woods": 4}
+MEADOW = {"seed": (0, 999999), "density": (.01, 4), "reach": (10, 120), "low": (.02, 10), "high": (.02, 10), "clump": (0, 100)}
+
+
+def planted(meadow):
+    """Places for plants on one tile of 8 by 8 m."""
+    return math.ceil(math.sqrt(round(meadow["density"] * 100) * 64 / 100)) ** 2
+
+
+def check_meadows(meadows, slots):
+    check(len(meadows) <= MEADOWS, f"A world has at most {MEADOWS} meadows. Remove one, or give one more slots.")
+    for m in meadows:
+        lost = [s for s in m["slots"] if s >= slots]
+        check(not lost, f"Meadow {m['name']} uses model {lost[0] if lost else 0}, but the project has {slots} models.")
+    tile = sum(map(planted, meadows))
+    check(tile <= 256, f"All meadows together plant up to {tile} things on 8 by 8 m. The most is 256, which is density 4 in one meadow. Lower a density.")
+    # Fewer and fewer stand towards the reach, so about four in ten of the circle remain.
+    seen = sum(m["density"] * m["reach"] ** 2 * math.pi * .4 for m in meadows)
+    check(seen <= 30000, f"The meadows would show about {seen:.0f} things around the camera. The most is 30000. Lower density or reach.")
+
+
+def meadow_line(m):
+    flags = sum(bit for key, bit in AVOID.items() if key in m["keep_off"]) + (0 if m["wind"] else 8)
+    area = m["area"] or (0, 0, 0)
+    values = [m["seed"], round(m["density"] * 100), m["reach"], round(m["low"] * 100), round(m["high"] * 100), m["clump"], flags, *area,
+              len(m["slots"]), *m["slots"], len(m["clear"]), *(v for hole in m["clear"] for v in (*hole, 0)[:4])]
+    return f"meadow {m['name']} " + " ".join(map(str, values))
+
+
+def read_meadow(line):
+    word, name, *values = line.split(" ")
+    v = list(map(int, values))
+    check(word == "meadow" and re.fullmatch("[A-Za-z0-9_-]{1,24}", name) and len(v) > 11, "malformed meadow.")
+    kinds = v[10]
+    holes = v[12 + kinds:]
+    check(len(holes) == 4 * v[11 + kinds], "malformed meadow.")
+    return {"name": name, "slots": v[11:11 + kinds], "seed": v[0], "density": v[1] / 100, "reach": v[2], "low": v[3] / 100, "high": v[4] / 100,
+            "clump": v[5], "keep_off": [key for key, bit in AVOID.items() if v[6] & bit], "wind": not v[6] & 8,
+            "area": v[7:10] if v[9] else None, "clear": [holes[i:i + 4] if holes[i + 3] else holes[i:i + 3] for i in range(0, len(holes), 4)]}
+
+
+def encode_index(models, rows, next_id, meadows=(), land=False):
     check(len(models) <= SLOTS, f"A project has at most {SLOTS} models.")
     total = sum(r[0] for r in rows.values())
     check(total <= PLACEMENTS, f"A world holds at most {PLACEMENTS} things.")
-    lines = ["PARALLAX REGIONS 2", f"{SIZE} {len(rows)} {total} 0 {len(models)} 0 {next_id}"]
+    acting = sum(r[1] for r in rows.values())
+    check(acting <= ACTORS, f"In one world at most {ACTORS} things can act.")
+    lines = ["PARALLAX REGIONS 2", f"{SIZE} {len(rows)} {total} {acting} {len(models)} {SIDE if land else 0} {next_id}"]
     check(sum(len(m["parts"]) for m in models) <= ALL_PARTS, f"All models together have at most {ALL_PARTS} collision shapes.")
     for m in models:
         lines.append(" ".join(str(m[k]) for k in MODEL) + f" {len(m['parts'])}")
         lines += [" ".join(map(str, part)) for part in m["parts"]]
     lines += [" ".join(map(str, (*key, *rows[key]))) for key in sorted(rows, key=lambda k: (k[1], k[0]))]
+    check_meadows(meadows, len(models))
+    lines += map(meadow_line, meadows)
     raw = ("\n".join(lines) + "\n").encode("ascii")
     check(len(raw) <= INDEX_LIMIT, "The index is larger than 2 MiB. Use fewer different models in each square.")
     return raw
@@ -288,7 +393,7 @@ def decode_index(raw):
         lines = raw.decode("ascii").split("\n")
         check(lines[0] != "PARALLAX REGIONS 1", "this world has the format of an early test version. Create it again.")
         check(lines[0] == "PARALLAX REGIONS 2", "unknown version.")
-        size, count, _, _, slots, _, next_id = map(int, lines[1].split(" "))
+        size, count, _, _, slots, land, next_id = map(int, lines[1].split(" "))
         check(size == SIZE, f"the grid must be {SIZE} m.")
         models, rows, at = [], {}, 2
         for _ in range(slots):
@@ -300,15 +405,16 @@ def decode_index(raw):
             at += 1 + parts
         for line in lines[at:at + count]:
             parts = line.split(" ")
-            check(len(parts) == 13 and re.fullmatch("[0-9a-f]{64}", parts[11]) and re.fullmatch("[0-9,]+", parts[12]),
+            check(len(parts) == 13 and re.fullmatch("[0-9a-f]{64}", parts[11]) and re.fullmatch("[0-9,]+|-", parts[12]),
                   "malformed row.")
             rx, rz, *values = map(int, parts[:11])
             check(FIRST <= rx <= LAST and FIRST <= rz <= LAST, "square outside the grid.")
             rows[rx, rz] = (*values, *parts[11:])
-        check(encode_index(models, rows, next_id) == raw, "not in canonical form.")
+        meadows = [read_meadow(line) for line in lines[at + count:-1]]
+        check(encode_index(models, rows, next_id, meadows, land) == raw, "not in canonical form.")
     except (ValueError, IndexError) as error:
         raise ValueError(f"{INDEX}: {error} Run tools/regions.py index PROJECT.") from None
-    return models, rows, next_id
+    return models, rows, next_id, meadows, bool(land)
 
 
 class Regions:
@@ -325,16 +431,18 @@ class Regions:
         self.scene = next(scene for _, path, scene in self.project.levels if path == self.path)
         self.folder = self.path.with_suffix(".world")
         self.next_id = FIRST_ID
+        self.land = False  # Does a square have heights?
+        self.meadows = []
 
     def exists(self):
         return (self.folder / INDEX).is_file()
 
     def index(self):
         pm.directory(self.folder)
-        models, rows, self.next_id = decode_index(pm.read(self.folder / INDEX, INDEX_LIMIT))
+        models, rows, self.next_id, self.meadows, self.land = decode_index(pm.read(self.folder / INDEX, INDEX_LIMIT))
         return models, rows
 
-    def models(self, previous=(), *, legacy_unused=()):
+    def models(self, previous=(), *, legacy_unused=(), pictures=PICTURES):
         """Measure the project's models. The look of the first 24 comes from the scene, the others keep theirs."""
         out = []
         for i, path in enumerate(self.project.models()):
@@ -342,11 +450,11 @@ class Regions:
             overrides = {k: look.get(k, -1) for k in ("roughness", "metallic")}
             raw = pm.read(path, pm.MODEL_LIMIT)
             if i in legacy_unused:
-                legacy = {**model(raw, standing=False), **overrides}
+                legacy = {**model(raw, standing=False, pictures=pictures), **overrides}
                 if legacy == previous[i]:
                     out.append(legacy)
                     continue
-            out.append({**model(raw), **overrides})
+            out.append({**model(raw, pictures=pictures), **overrides})
         return out
 
     def read(self, key):
@@ -375,14 +483,16 @@ class Regions:
         """Measure everything again. Squares are read, never written."""
         models = self.models(self.index()[0] if self.exists() else [])
         rows, found = {}, {i["id"] for i in self.scene.instances}
+        self.land = False
         for key in self.files():
             region, raw = self.read(key)
+            self.land |= bool(region.ground)
             for item in region.items:
                 check(item["id"] not in found, f"ID {item['id']} is used twice, once in {filename(key)}.")
                 found.add(item["id"])
             rows[key] = row(key, region, raw, models)
         self.number(rows, found)
-        write(self.folder / INDEX, encode_index(models, rows, self.next_id))
+        write(self.folder / INDEX, encode_index(models, rows, self.next_id, self.meadows, self.land))
         return models, rows
 
     def problems(self):
@@ -393,14 +503,19 @@ class Regions:
             # Older indexes measured animated slots in bind pose. A slot
             # absent from every square can keep that exact old record.
             # Each square's actual usage is checked against its row below.
-            used = {int(slot) for entry in rows.values() for slot in entry[-1].split(",")}
+            used = {slot for entry in rows.values() for slot in slots_of(entry)} | {s for m in self.meadows for s in m["slots"]}
             unused = set(range(len(models))) - used
-            for i, (now, then) in enumerate(zip(self.models(models, legacy_unused=unused), models)):
-                if now != then:
+            fresh, older = self.models(models, legacy_unused=unused), None
+            for i, (now, then) in enumerate(zip(fresh, models)):
+                # First Night and before did not count relief and glow. The
+                # host corrects that when it loads the model.
+                if now != then and older is None:
+                    older = self.models(models, legacy_unused=unused, pictures=PICTURES[:2])
+                if now != then != older[i]:
                     out.append(f"Model slot {i} changed since the index was built. Run tools/regions.py index PROJECT.")
             if len(models) != len(self.project.slots):
                 out.append("The project's models do not match the index.")
-            files, found = self.files(), {i["id"] for i in self.scene.instances}
+            files, found, sides = self.files(), {i["id"] for i in self.scene.instances}, {}
             out += [f"{name}/{filename(k)} is missing." for k in rows if k not in files]
             for key in files:
                 region, raw = self.read(key)
@@ -408,13 +523,21 @@ class Regions:
                     out.append(f"{name}/{filename(key)} is not in the index.")
                 elif row(key, region, raw, models) != rows[key]:
                     out.append(f"{name}/{filename(key)} does not match the index.")
+                if region.ground:
+                    check(self.land, f"{name}/{filename(key)} has heights, and the index says that the world is flat. Run tools/regions.py index PROJECT.")
+                sides[key] = edges(region.ground)
                 twice = found & {i["id"] for i in region.items}
                 out += [f"ID {i} is used twice, once in {name}/{filename(key)}." for i in sorted(twice)]
                 found |= {i["id"] for i in region.items}
+            out += [f"The land has a step between {name}/{filename(key)} and the square at {x}_{z}. Put it right with the operation land, do=smooth."
+                    for key in sides for x, z, mine, other in ((key[0] - 1, key[1], 0, 1), (key[0] + 1, key[1], 1, 0), (key[0], key[1] - 1, 2, 3), (key[0], key[1] + 1, 3, 2))
+                    if FIRST <= min(x, z) and max(x, z) <= LAST and ((x, z) not in sides or key < (x, z)) and sides[key][mine] != sides.get((x, z), FLAT)[other]]
             if max(found, default=0) >= max(self.next_id, self.scene.next_id):
                 out.append("The next ID in the index is too low.")
             if (self.folder / GROUND).exists():
-                ground(pm.read(self.folder / GROUND, GROUND_LIMIT))
+                raw = pm.read(self.folder / GROUND, GROUND_LIMIT)
+                ground(raw)
+                ground_map().place_of(raw)
         except (ValueError, OSError) as error:
             out.append(str(error))
         return out
@@ -423,7 +546,7 @@ class Regions:
         models, rows = self.index()
         xs, zs = [k[0] for k in rows] or [0], [k[1] for k in rows] or [0]
         return {"scene": self.path.relative_to(self.root).as_posix(), "size": SIZE, "squares": len(rows),
-                "things": sum(r[0] for r in rows.values()), "next_id": self.next_id,
+                "things": sum(r[0] for r in rows.values()), "next_id": self.next_id, "meadows": self.meadows,
                 "min": [min(xs) * SIZE - HALF, min(zs) * SIZE - HALF],
                 "max": [max(xs) * SIZE + HALF, max(zs) * SIZE + HALF],
                 "models": [{"slot": i, "model": name, "mib": round((m["kib"] + m["maps"]) / 1024, 1)}
@@ -447,7 +570,10 @@ class Regions:
             if len(found) == len(wanted):
                 break
             raw = pm.read(self.folder / filename(key), SCENE_LIMIT)
-            here = wanted & set(map(int, re.findall(rb"^([0-9]+) ", raw, re.M)[1:]))
+            # The things come after the heights.
+            lines = raw.split(b"\n")
+            count, _, heights = map(int, lines[1].split())
+            here = wanted & {int(line.split(b" ", 1)[0]) for line in lines[2 + heights:2 + heights + count]}
             found.update({i: key for i in here})
         missing = sorted(wanted - set(found))
         check(not missing, f"Unknown ID {missing[0] if missing else 0} in {self.folder.name}.")
@@ -503,6 +629,12 @@ class Regions:
                 if key in op:
                     item[key] = op[key]
             pm.validate({k: item[k] for k in LABEL if k in item}, pm.obj(LABEL))
+            if "acts" in op:
+                item.pop("acts", None)
+                if whole(op["acts"], 0, FIELDS["id"][1], "acts"):
+                    # Asleep it must look like the copy that acts, so the template says how.
+                    pattern = self.template(op["acts"])
+                    item.update(acts=op["acts"], slot=pattern["slot"], height=round(pattern["height"] * 100), pitch=0, roll=0)
             return item
 
         for op in operations:
@@ -523,17 +655,91 @@ class Regions:
         self.store(models, rows, touched)
         return {"added": added, "squares": sorted(map(list, touched)), "things": sum(r[0] for r in rows.values())}
 
+    def basins(self):
+        """The water of the scene as shapes for clear: a box for a basin, circles along a stream. The ground picture does not know it."""
+        systems = self.scene.game.describe().get("systems", {}) if self.scene.game else {}
+        at = {i["id"]: i for i in self.scene.instances}
+        # Widths are tenths of a metre.
+        out = [[round(at[w["id"]]["x"]), round(at[w["id"]]["z"]), math.ceil(w["width"] / 20), math.ceil(w["length"] / 20)]
+               for w in systems.get("water", []) if w["part"] == "basin" and w["id"] in at and not at[w["id"]].get("group", "").startswith("Stream/")][:HOLES]
+        streams = {}
+        for row in systems.get("beds", []):
+            streams.setdefault(row["stream"], []).append([row[k] / 10 for k in ("x", "z", "width")])
+        for n, points in enumerate(streams.values()):
+            room = (HOLES - len(out)) // (len(streams) - n)
+            if not room:
+                break
+            legs = [math.dist(a[:2], b[:2]) for a, b in zip(points, points[1:])]
+            wide = max(p[2] for p in points)
+            many = min(room, math.ceil(sum(legs) / max(wide / 2, 1)) + 1)
+            step = sum(legs) / max(1, many - 1)
+            for c in range(many):
+                left, leg = step * c, 0
+                while leg < len(legs) - 1 and left > legs[leg]:
+                    left -= legs[leg]
+                    leg += 1
+                a, b = points[leg], points[min(leg + 1, len(points) - 1)]
+                part = min(1, left / legs[leg]) if legs else 0
+                x, z, width = (p + (q - p) * part for p, q in zip(a, b))
+                # Banks wander, and between two circles the edge must stay bare too.
+                out.append([round(x), round(z), math.ceil(math.hypot(width * .6, step / 2) + .5)])
+        return out
+
+    def plant(self, op):
+        """Add a meadow, change the one with this name, or take it away. WORLD.md, "Meadows"."""
+        models, rows = self.index() if self.exists() else (self.models(), {})
+        self.number(rows, [i["id"] for i in self.scene.instances])
+        check(re.fullmatch("[A-Za-z0-9_-]{1,24}", op["name"]), "Name a meadow with 1 to 24 letters, digits, _ or -.")
+        old = next((m for m in self.meadows if m["name"] == op["name"]), None)
+        names = ", ".join(m["name"] for m in self.meadows) or "none"
+        if op["op"] == "meadow_remove":
+            check(old, f"There is no meadow {op['name']}. Meadows here: {names}.")
+            self.meadows.remove(old)
+        else:
+            check(old or op.get("slots"), f"A new meadow needs slots, the models that grow there. Meadows here: {names}.")
+            new = {**(old or {"seed": 1, "density": .5, "reach": 60, "low": .3, "high": .6, "clump": 50, "keep_off": ["road", "water"], "wind": True,
+                              "area": None, "clear": []}), **{k: v for k, v in op.items() if k not in ("op", "height")}}
+            if "height" in op:
+                new["low"], new["high"] = op["height"]
+            check(len(set(new["slots"])) == len(new["slots"]), "slots names a model twice.")
+            check(not new["area"] or len(new["area"]) == 3 and new["area"][2] >= 1, "area is [x, z, radius] in whole metres, with a radius of 1 or more.")
+            check(all(len(c) in (3, 4) and all(1 <= size <= 1000 for size in c[2:]) for c in new["clear"]),
+                  "In clear, a circle is [x, z, radius] and a box [x, z, half width, half length], in whole metres from 1 to 1000.")
+            check(new["low"] <= new["high"], "height is [lowest, highest] in metres.")
+            if not old and "clear" not in op and "water" in new["keep_off"]:
+                new["clear"] = self.basins()
+            new["keep_off"] = [k for k in AVOID if k in new["keep_off"]]
+            new["area"] = new["area"] or None
+            if old:
+                self.meadows[self.meadows.index(old)] = new
+            else:
+                self.meadows.append(new)
+        index = encode_index(models, rows, self.next_id, self.meadows, self.land)
+        self.folder.mkdir(exist_ok=True)
+        write(self.folder / INDEX, index)
+
+    def template(self, ident):
+        """The placement in the scene that things in squares can copy while they act."""
+        part = self.scene.game.components.get(ident) if self.scene.game else None
+        check(part and "template" in part["flags"] and part["role"] in STREAMS,
+              f"acts names {ident}, which must be a template in this level's scene with one of the roles {', '.join(STREAMS)}.")
+        item = next(i for i in self.scene.instances if i["id"] == ident)
+        return {"slot": item["slot"], "height": item["height"] * part["scale"] / 100}
+
     def store(self, models, rows, touched):
         """Encode everything first, so a refused edit changes no file."""
         files = {}
         for key, value in touched.items():
-            files[key] = value.encode() if value.items else None
-            if value.items:
+            self.land |= bool(value.ground)
+            files[key] = None if value.empty() else value.encode()
+            if files[key]:
                 rows[key] = row(key, value, files[key], models)
             else:
                 rows.pop(key, None)
-        index = encode_index(models, rows, self.next_id)
+        index = encode_index(models, rows, self.next_id, self.meadows, self.land)
         self.folder.mkdir(exist_ok=True)
+        if self.exists():
+            ground_map().hold(self.folder, decode_index(pm.read(self.folder / INDEX, INDEX_LIMIT))[1], rows)
         for key, raw in files.items():
             if raw is not None:
                 write(self.folder / filename(key), raw)
@@ -597,12 +803,29 @@ class Regions:
                            f"{len(kept)} stayed in the scene."}
 
 
+def ground_map():
+    """Loaded late, because it needs this file."""
+    if __package__:
+        from . import ground_map as module
+    else:
+        import ground_map as module
+    return module
+
+
+FLAT = ([0] * SIDE,) * 4
+
+
+def edges(ground):
+    """West, east, north and south side of a square."""
+    return (ground[::SIDE], ground[SIDE - 1::SIDE], ground[:SIDE], ground[-SIDE:]) if ground else FLAT
+
+
 def world(item, key):
     """A thing in metres and degrees, as operations take it."""
     at = {"x": item["x"] + key[0] * SIZE * 100, "z": item["z"] + key[1] * SIZE * 100}
     out = {k: plain({**item, **at}[k], scale) for k, (_, _, scale) in FIELDS.items() if k != "flags"}
     return {**out, "solid": bool(item["flags"] & 1), "shadow": not item["flags"] & 2, "hidden": bool(item["flags"] & 4),
-            **{k: item[k] for k in LABEL if item.get(k)}}
+            **{k: item[k] for k in (*LABEL, "acts") if item.get(k)}}
 
 
 def write(path, data):
@@ -619,7 +842,7 @@ def ground(raw):
 
 
 SECTOR = 8
-PAGE = ("index.html", "view.js", "layer.js", "source.js", "models.js", "worker.js", "rules.js", "shader.js", "regions.wasm")
+PAGE = ("index.html", "view.js", "layer.js", "sway.js", "source.js", "models.js", "worker.js", "rules.js", "shader.js", "regions.wasm")
 
 
 def sectors_of(regions, rows):

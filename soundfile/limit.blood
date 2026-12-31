@@ -1,0 +1,47 @@
+namespace soundfile
+
+// The last step before the speaker. What stays below the ceiling passes bit
+// for bit, 160 frames later. A peak above it turns the whole mix down in a
+// straight line before it arrives and lets it up again in about 0.1 s.
+// browser/play/limit.js has the same few lines for the browser.
+pub const CEILING:f32 = 0.95
+pub const LOOK:u64 = 160
+priv const PART:u64 = 32              // frames of one straight piece
+priv const PARTS:u64 = 5
+priv const BACK:f32 = 0.006           // of the way back up in one piece
+
+pub struct Limiter {
+    late:[f32;320] = [0.0f32;320]
+    slot:u64 = 0
+    need:[f32;6] = [1.0f32;6]
+    gain:f32 = 1.0
+    pub lowest:f32 = 1.0               // since the caller last set it to 1
+}
+
+/// Interleaved stereo in whole pieces of 32 frames.
+pub fn limit(mut l:Limiter,mut block:[f32]) {
+    let wide=2*PART
+    let at=0u64
+    while at+wide<=block.len() {
+        let peak=0.0f32
+        for i in 0u64..wide { peak=std.num.max(peak,block[at+i].abs()) }
+        for k in 0u64..PARTS { l.need[k]=l.need[k+1] }
+        l.need[PARTS]=if peak>CEILING { CEILING/peak } else { 1.0f32 }
+        let to=l.need[0]
+        for k in 1u64..=PARTS { to=std.num.min(to,1.0-(1.0-l.need[k])*(1.0-0.2*(k-1).to_f32())) }
+        let up=if l.gain>0.9999 { 1.0f32 } else { l.gain+(1.0-l.gain)*BACK }
+        to=std.num.min(to,up)
+        let by=(to-l.gain)/PART.to_f32()
+        let flat=to==1.0 && l.gain==1.0
+        for i in 0u64..wide {
+            let v=l.late[l.slot+i]
+            let g=if flat { 1.0f32 } else { l.gain+by*(i/2+1).to_f32() }
+            l.late[l.slot+i]=block[at+i]
+            block[at+i]=v*g
+        }
+        l.slot=(l.slot+wide)%(wide*PARTS)
+        l.gain=to
+        l.lowest=std.num.min(l.lowest,to)
+        at+=wide
+    }
+}

@@ -1,0 +1,409 @@
+namespace play
+
+// Two squares of a small world: (0,0) with three coins and an enemy, (1,0)
+// with a crate and a wall of plain scenery 7 that nothing acts on.
+priv const HASH:[u8;32] = [7u8;32]
+
+/// Player 1, templates 2 coin, 3 enemy, 4 crate. Wakes at 20 m.
+priv fn wide_world(keep:i32) -> Doc {
+    let d=world_of(0)
+    d.settings[21]=0
+    d.settings[22]=0
+    let coin=add(mut d,PICKUP,0,-1,3,1)
+    let foe=add(mut d,ENEMY,0,-2,1,2)
+    let box=add(mut d,CRATE,0,-3,0,1)
+    for id in [coin,foe,box] { put(mut d,id,11,TEMPLATE) }
+    put(mut d,coin,9,5)
+    put(mut d,foe,10,3)
+    put(mut d,foe,2,CHASE)
+    put(mut d,foe,6,60)
+    d.systems=[Table { kind:STREAMING,rows:[[20,keep]] }]
+    d
+}
+
+priv fn crew_a() -> Vec<Actor> {
+    [Actor { x:3.0,z:0.0,id:1000001,template:2,number:0 },Actor { x:6.0,z:0.0,id:1000002,template:2,number:1 },
+     Actor { x:0.0,z:40.0,id:1000003,template:2,number:2 },Actor { x:0.0,z:-15.0,yaw:1.5,id:1000004,template:3,number:3 }]
+}
+
+priv fn two_squares(load:bool) -> Land {
+    let l=Land {}
+    let a=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    let b=l.announce(1,0,64.0,-64.0,192.0,64.0)
+    l.staff(a,0,4)
+    l.staff(b,4,1)
+    if load { bring(mut l,0); bring(mut l,1) }
+    l
+}
+
+priv fn bring(mut l:Land,n:u64) {
+    if n==0 {
+        l.put(0,[Block { x:6.0,z:0.0,half_x:0.5,half_z:0.5,reach:0.5,tall:1.0,id:1000002,actor:2,round:true }])
+        l.man(0,crew_a())
+    } else {
+        l.put(1,[Block { x:70.0,z:0.0,half_x:1.0,half_z:20.0,reach:20.1,tall:4.0,id:1000007 }])
+        l.man(1,[Actor { x:80.0,z:0.0,id:1000006,template:4,number:4 }])
+    }
+}
+
+priv fn open_world(d:Doc) -> (State,Vec<u8>) {
+    let s=State {}
+    let bytes=encode_in(d,SHAPES,HASH) ?? { assert false; [] }
+    assert start(mut s,bytes,1)
+    (move s,move bytes)
+}
+
+priv fn go(mut s:State,mut l:Land,ticks:i32,x:i32,z:i32) {
+    for _ in 0i32..ticks { assert step_in(mut s,x,z,0,mut l)==1 }
+}
+
+priv fn awake_id(s:State,id:u32) -> Option<u64> {
+    for i in s.base.to_u64()..s.count.to_u64() { if s.objects[i].id==id && (s.live[i]&3)!=0 { return .Some(i) } }
+    .None
+}
+
+test "a scene without systems keeps its payload, dump and size" {
+    let d=world_of(0)
+    let bytes=encode(d,SHAPES) ?? { assert false; [] }
+    assert std.bytes.load_u32_le(bytes,4)==1
+    let s=begin(d)
+    assert dump(s).len()==PLAIN_STATE && state_size(bytes)==PLAIN_STATE && s.parts.used==0
+}
+
+test "systems survive a payload, and damaged tables are refused" {
+    let d=wide_world(1)
+    let (s,bytes)=open_world(d)
+    assert std.bytes.load_u32_le(bytes,4)==3 && world_hash(bytes)==HASH
+    assert s.parts.roam.wake==20 && s.parts.roam.keep==1 && s.parts.roam.world[0]==0x07070707
+    let pair=unpack(bytes) ?? { assert false; return }
+    assert pair.0.systems.len()==1 && pair.0.systems[0].rows==d.systems[0].rows
+    let other=State {}
+    for cut in 1u64..=6 { assert !start(mut other,bytes[0..bytes.len()-cut*4],1) }
+    // Another system, a row too many, a value out of range.
+    for change in [(5u64,9u32),(4u64,2u32),(3u64,3u32),(2u64,900u32),(1u64,2u32)] {
+        let bad=bytes.clone()
+        for k in 0u64..4 { bad[bad.len()-change.0*4+k]=((change.1>>(8*k).to_u32())&255).to_u8() }
+        assert !start(mut other,bad,1)
+    }
+    assert write_systems(d.systems)=="@streaming 1\n20 1\n"
+}
+
+test "actors of a square wake near the player, count for template rules and never come back" {
+    let d=wide_world(0)
+    d.rules.push([ON_COLLECTED,2,2,6,0,100,0])       // two coins of any square: 100 points
+    d.rules.push([ON_COLLECTED,1000002,0,14,0,7,0])  // this very coin: phase 7
+    let (s,bytes)=open_world(d)
+    assert std.text.join([i.message.clone() for i in faults(d)]," ")==""
+    let l=two_squares(true)
+    go(mut s,mut l,1,0,0)
+    // Coin 3 is 40 m away and stays a part of the scenery.
+    assert s.parts.roam.awake==3 && awake_id(s,1000001).is_some() && awake_id(s,1000003).is_none()
+    let foe=awake_id(s,1000004) ?? { assert false; return }
+    assert s.objects[foe].yaw==1.5 && s.life[foe]==3 && s.role[foe]==ENEMY
+    let bits=[0u32;512]
+    assert absent_actors(s,mut bits) && bits[0]==11
+    // The scenery that stands for an awake actor is not solid as well.
+    assert blocks_in(l,5.0,-1.0,7.0,1.0).is_empty()
+    go(mut s,mut l,60,100,0)
+    assert s.score==5 && s.phase==0
+    go(mut s,mut l,80,100,0)
+    assert s.score==110 && s.phase==7 && s.collected==0 && s.total==0
+    assert (s.parts.roam.done[0]&3)==3 && awake_id(s,1000002).is_none()
+    go(mut s,mut l,400,-100,0)
+    assert awake_id(s,1000001).is_none() && awake_id(s,1000002).is_none() && s.score==110
+}
+
+test "a missing square takes the tick back and never changes the outcome" {
+    let (s,bytes)=open_world(wide_world(0))
+    let here=two_squares(true)
+    let (t,_)=open_world(wide_world(0))
+    let late=two_squares(false)
+    let waits=0i32
+    for k in 0i32..900 {
+        assert step_in(mut s,100,0,0,mut here)==1
+        loop {
+            let before=digest(t)
+            if step_in(mut t,100,0,0,mut late)==1 { break }
+            waits+=1
+            assert digest(t)==before && waits<200
+            for n in late.wanted() { bring(mut late,n) }
+        }
+        if k%40==0 { late.drop(0); late.drop(1) }
+        assert digest(s)==digest(t)
+    }
+    assert waits>3
+}
+
+test "an actor that was hurt or moved is found again as it was left" {
+    let (s,bytes)=open_world(wide_world(0))
+    let l=two_squares(true)
+    go(mut s,mut l,1,0,0)
+    let i=awake_id(s,1000004) ?? { assert false; return }
+    s.life[i]=1
+    s.motion[i]=CHASE
+    s.objects[i].x=9.0
+    s.objects[i].z=-12.0
+    s.range[i]=s.range[(s.link[i]).to_u64()]
+    // Walk away until it sleeps, with a save on the way.
+    s.objects[0].z=60.0
+    go(mut s,mut l,7,0,0)
+    assert awake_id(s,1000004).is_none()
+    let k=spot_of(s.parts.roam,4) ?? { assert false; return }
+    assert s.parts.roam.spots[k].life==1 && near_to(s.parts.roam.spots[k].x,9.0,0.6)
+    s.objects[0].z=0.0
+    go(mut s,mut l,7,0,0)
+    let back=awake_id(s,1000004) ?? { assert false; return }
+    assert s.life[back]==1 && near_to(s.objects[back].x,9.0,0.8) && s.home_z[back]== -15.0
+}
+
+test "a save in the middle goes on exactly, also with nothing loaded" {
+    let (s,bytes)=open_world(wide_world(1))
+    let l=two_squares(true)
+    go(mut s,mut l,150,100,30)
+    assert s.parts.roam.awake>0 && (s.parts.roam.done[0]&1)==1
+    let file=write_save(s,bytes)
+    assert file.len()==SAVE_HEAD+state_size(bytes)
+    let origin=State {}
+    assert start(mut origin,bytes,1)
+    assert "${sound_rules(s,origin)} ${sound_player(s,origin)} ${sound_objects(s,origin)} ${sound_parts(s,origin)} ${sound_kept(s.parts.roam)}"=="true true true true true"
+    assert save_error(file,bytes)==""
+    let t=State {}
+    assert read_save(mut t,file,bytes) && digest(t)==digest(s)
+    let cold=two_squares(true)
+    for _ in 0i32..600 {
+        assert step_in(mut s,-60,-80,0,mut l)==1 && step_in(mut t,-60,-80,0,mut cold)==1
+        assert digest(s)==digest(t)
+    }
+    // Impossible ledgers.
+    let u=State {}
+    for k in 0i32..6 {
+        let bad=t.clone()
+        match k {
+            0 => { bad.parts.roam.awake+=1 }
+            1 => { bad.parts.roam.wake=90 }
+            2 => { bad.parts.roam.who[0]=5 }
+            3 => { bad.parts.roam.cleared[3]=1 }
+            4 => { bad.parts.roam.spots[9]=Spot { who:1 } }
+            _ => { bad.parts.roam.world[2]=0 }
+        }
+        assert !load(mut u,dump(bad),bytes)
+    }
+}
+
+test "scenery goes and comes back by rules, in the order in which they fire" {
+    let d=wide_world(0)
+    let square=32*64+33
+    d.rules.push([9,0,5,REMOVE_SCENERY,1000007,square,0])
+    d.rules.push([9,0,20,RESTORE_SCENERY,1000007,square,0])
+    d.rules.push([9,0,30,REMOVE_SCENERY,1000001,square-1,0])
+    d.rules.push([9,0,40,RESTORE_SCENERY,1000001,square-1,0])
+    assert std.text.join([i.message.clone() for i in faults(d)]," ")==""
+    let (s,bytes)=open_world(d)
+    let l=two_squares(true)
+    let rows=[0u32;384]
+    go(mut s,mut l,61,0,0)
+    assert removed_scenery(s,mut rows)==1 && rows[0]==square.to_u32() && rows[1]==1000007 && rows[2]==0
+    assert blocks_in(l,69.0,-1.0,71.0,1.0).is_empty()
+    // Stand where the wall will be. The player ends on top of it, not inside.
+    s.objects[0].x=70.0
+    go(mut s,mut l,240,0,0)
+    assert removed_scenery(s,mut rows)==0 && blocks_in(l,69.0,-1.0,71.0,1.0).len()==1
+    assert s.objects[0].y>=3.9
+    // An actor by the same rules: gone for good, until it is restored.
+    s.objects[0].x=0.0
+    s.objects[0].z=30.0
+    go(mut s,mut l,100,0,0)
+    assert (s.parts.roam.done[0]&1)==1
+    go(mut s,mut l,100,0,0)
+    assert (s.parts.roam.done[0]&1)==0
+}
+
+test "a later level in the same world goes on from what happened" {
+    let first=wide_world(1)
+    first.rules.push([ON_COLLECTED,2,1,9,0,0,0])     // the first coin wins
+    first.rules.push([1,0,0,REMOVE_SCENERY,1000007,32*64+33,0])
+    let a=encode_in(first,SHAPES,HASH) ?? { assert false; [] }
+    // Between them a level in another world, which must not touch the ledger.
+    let b=encode_in(first,SHAPES,[9u8;32]) ?? { assert false; [] }
+    let c=encode_in(wide_world(1),SHAPES,HASH) ?? { assert false; [] }
+    let file=join_levels([a.clone(),b,c]) ?? { assert false; [] }
+    let s=State {}
+    let at=Place {}
+    assert enter_level(mut s,file,at,1)
+    s.parts.roam.forgot=7
+    for level in 1i32..3 {
+        let l=two_squares(true)
+        go(mut s,mut l,120,100,0)
+        assert s.status==WON
+        at=onward(at,s)
+        assert at.kept.len()==KEPT*level.to_u64() && enter_level(mut s,file,at,1)
+        assert s.parts.roam.done[0]==(if level==1 { 0u32 } else { 1u32 }) && s.parts.roam.forgot==(if level==1 { 0u32 } else { 7 })
+        // The save of a run has the ledger too.
+        let save=write_run(s,at,file)
+        assert save[0..8]==KEPT_MAGIC && run_error(save,file).is_empty()
+        let t=State {}
+        let place=Place {}
+        assert read_run(mut t,mut place,save,file) && digest(t)==digest(s) && place.kept==at.kept
+        for cut in [1u64,40,PLAIN_STATE] { assert !read_run(mut t,mut place,save[0..save.len()-cut],file) }
+    }
+    let rows=[0u32;384]
+    assert removed_scenery(s,mut rows)==1 && rows[2]==64
+    // Without `keep` nothing is carried, and the save is the old one.
+    let plain=join_levels([encode_in({ let d=wide_world(0); d.rules.push([1,0,0,9,0,0,0]); d },SHAPES,HASH) ?? [],a]) ?? { assert false; [] }
+    let u=State {}
+    assert enter_level(mut u,plain,Place {},1)
+    let l=two_squares(true)
+    go(mut u,mut l,1,0,0)
+    let next=onward(Place {},u)
+    assert next.kept.is_empty() && enter_level(mut u,plain,next,1) && write_run(u,next,plain)[0..8]==RUN_MAGIC
+}
+
+test "a crowd of actors leaves places for shots, the nearest first" {
+    let (s,bytes)=open_world(wide_world(0))
+    let l=Land {}
+    let n=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    l.staff(n,0,300)
+    l.put(0,[])
+    l.man(0,[Actor { x:4.0+(i%150).to_f64()*0.1,z:if i<150 { 5.0 } else { -5.0 },id:1000001+i,template:4,number:i } for i in 0u32..300])
+    go(mut s,mut l,1,0,0)
+    assert places_left(s)==SPARE_PLACES && s.parts.roam.awake==108
+    assert awake_id(s,1000001).is_some() && awake_id(s,1000150).is_none()
+}
+
+/// 300 things on a field, 6 m apart: an enemy, then crates. The player visits all of them and
+/// changes each, comes back to the first, and says how it is, where the first crate is, and what was forgotten.
+priv fn grand_tour(foe:i32,crate:i32) -> (i32,f64,u32,u32) {
+    let d=wide_world(0)
+    put(mut d,3,2,STILL)
+    put(mut d,3,11,TEMPLATE|foe)
+    put(mut d,4,11,TEMPLATE|crate)
+    let (s,bytes)=open_world(d)
+    let l=Land {}
+    let n=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    l.staff(n,0,300)
+    l.put(0,[])
+    l.man(0,[Actor { x:-57.0+(k%20).to_f64()*6.0,z:-42.0+(k/20).to_f64()*6.0,id:1000001+k,template:if k==0 { 3 } else { 4 },number:k } for k in 0u32..300])
+    let changed=[0u32;512]
+    for row in 0i32..4 {
+        for step in 0i32..5 {
+            s.objects[0].x= -54.0+(if row%2==0 { step } else { 4-step }).to_f64()*24.0
+            s.objects[0].z= -39.0+row.to_f64()*24.0
+            go(mut s,mut l,7,0,0)
+            for i in s.base.to_u64()..s.count.to_u64() {
+                let who=s.parts.roam.who[i]
+                if who==0 || bit_in(changed,who-1) { continue }
+                bit_set(mut changed,who-1,true)
+                if who==1 { s.life[i]=1 } else { s.objects[i].x+=1.0 }
+            }
+        }
+    }
+    let all=0u32
+    for w in changed { all+=w.popcount() }
+    s.objects[0].x= -54.0
+    s.objects[0].z= -39.0
+    go(mut s,mut l,7,0,0)
+    let first=awake_id(s,1000001) ?? { assert false; return (0,0.0,0,0) }
+    let crate_at=awake_id(s,1000002) ?? { assert false; return (0,0.0,0,0) }
+    let t=State {}
+    assert load(mut t,dump(s),bytes) && digest(t)==digest(s)
+    (s.life[first],s.objects[crate_at].x-s.home_x[crate_at],s.parts.roam.forgot,all)
+}
+
+test "what is important is remembered first, and what is forgotten is counted" {
+    // Nothing matters more: what was left longest ago is as the world has it.
+    let (life,off,forgot,all)=grand_tour(0,0)
+    assert all==300 && life==3 && off==0.0 && forgot>=44
+    // The enemy matters, so a crate goes in its place.
+    let (kept,gone,same,_)=grand_tour(IMPORTANT,0)
+    assert kept==1 && gone==0.0 && same==forgot
+    // All matter: again the oldest goes.
+    let (old,_,_,_)=grand_tour(IMPORTANT,IMPORTANT)
+    assert old==3
+}
+
+test "a full memory gives up what it can write again, then the oldest, then nothing that matters more" {
+    let r=Roam {}
+    for k in 0u64..SPOTS { r.spots[k]=Spot { who:k.to_u32()+1,stamp:1000-k.to_u32(),life:1 } }
+    r.who[5]=10
+    assert spare_spot(mut r,0)==.Some(9) && r.forgot==0
+    r.who[5]=0
+    assert spare_spot(mut r,0)==.Some(255) && r.forgot==1
+    r.spots[255].rank=1
+    assert spare_spot(mut r,0)==.Some(254) && spare_spot(mut r,1)==.Some(254) && r.forgot==3
+    for k in 0u64..SPOTS { r.spots[k].rank=1 }
+    assert spare_spot(mut r,0).is_none() && spare_spot(mut r,1)==.Some(255) && r.forgot==5
+    r.spots[7]=Spot {}
+    assert spare_spot(mut r,0)==.Some(7) && r.forgot==5 && sound_kept(r)
+    r.spots[8].rank=2
+    assert !sound_kept(r)
+}
+
+priv fn idle_importance(d:Doc) -> i32 {
+    let n=0i32
+    for w in warnings(d,SHAPES) { if w.message.contains("is important, which") { n+=1 } }
+    n
+}
+
+test "important says nothing about a thing that no world copies" {
+    let d=wide_world(0)
+    put(mut d,3,11,TEMPLATE|IMPORTANT)
+    assert idle_importance(d)==0
+    put(mut d,1,11,IMPORTANT)
+    assert idle_importance(d)==1
+    d.systems=[]
+    assert idle_importance(d)==2
+}
+
+test "what the streaming system cannot do is refused before the game" {
+    let d=wide_world(0)
+    d.rules.push([ON_DEFEATED,1000004,0,14,0,1,0])
+    assert std.text.join([i.message.clone() for i in faults(d)]," ")==""
+    assert scenery_target(d,[0u8;32]).is_some() && scenery_target(d,HASH).is_none()
+    d.systems=[]
+    assert !check(d).is_empty()
+    let e=world_of(0)
+    e.rules.push([1,0,0,RESTORE_SCENERY,1000007,2080,0])
+    assert !check(e).is_empty()
+    let f=wide_world(0)
+    f.systems=[Table { kind:STREAMING,rows:[[4,0]] }]
+    assert !check(f).is_empty()
+}
+
+test "a difference in what a world remembers has a name" {
+    let d=wide_world(0)
+    let (a,_)=open_world(d)
+    let b=a.clone()
+    b.parts.roam.done[3]=8
+    assert (first_difference(a,b) ?? { assert false; return }).field=="streaming.gone[3]"
+    b=a.clone()
+    b.parts.roam.spots[7].x=2.5
+    let far=first_difference(a,b) ?? { assert false; return }
+    assert far.field=="streaming.left[7].x" && far.right=="2.5"
+    b=a.clone()
+    b.parts.roam.who[4]=9
+    assert (first_difference(a,b) ?? { assert false; return }).field=="streaming.actor[4]"
+    assert any_field(dump_size(a),a.parts.used).at==dump_size(a)
+}
+
+test "a world that is all here plays the same as one that could still wait" {
+    let (a,bytes)=open_world(wide_world(0))
+    let b=a.clone()
+    let all=two_squares(true)
+    let some=two_squares(true)
+    let _=some.announce(20,20,2500.0,2500.0,2600.0,2600.0)
+    assert all.whole() && !some.whole()
+    assert sleepers(a,all).len()==5
+    for n in 0i32..900 {
+        let x=if n<500 { 100 } else { -100 }
+        assert step_in(mut a,x,0,0,mut all)==1 && step_in(mut b,x,0,0,mut some)==1
+        assert digest(a)==digest(b)
+    }
+    // Coins 1 and 2 were on the way. The third is as far away as before.
+    let left=sleepers(a,all)
+    assert left.len()<4 && (for q in left { if q.id==1000003 { break q.z==40.0 } } else { false })
+    all.drop(1)
+    assert !all.whole()
+    all.drop(1)
+    bring(mut all,1)
+    assert all.whole() && bytes.len()>0
+}

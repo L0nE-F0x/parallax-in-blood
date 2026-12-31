@@ -18,7 +18,7 @@ priv fn sample() -> (regions.World,Vec<regions.Item>) {
 
 test "a square becomes the same bodies that the viewer walks around" {
     let (w,items)=sample()
-    let blocks=blocks_of(w,items)
+    let blocks=blocks_of(w,0,items)
     // Two walls and a roof, twice, and one trunk. The last thing is not solid.
     assert blocks.len()==7
     assert blocks[2].y==3.2 && (blocks[2].tall-0.8).abs()<1e-9 && !blocks[2].round && blocks[3].round && blocks[3].half_x==0.3
@@ -32,11 +32,53 @@ test "a square becomes the same bodies that the viewer walks around" {
 test "only squares that nobody uses are dropped, and a tick asks for them again" {
     let (w,items)=sample()
     let land=land_of(w)
-    land.put(0,blocks_of(w,items))
+    land.put(0,blocks_of(w,0,items))
     land.trim(1)
     assert land.has(0)
     land.trim(0)
     assert !land.has(0) && land.wanted().is_empty()
     assert play.blocks_in(land,-1000.0,-1000.0,1000.0,1000.0).is_empty()
     assert land.wanted()==[0u64] && land.wanted().is_empty()
+}
+
+test "a square brings its actors with their place in metres, and their solids know them" {
+    let text="PARALLAX SQUARE 1\n2 1 0\n1 1 100 50 -250 400 2700 0 0 1 - -\n2 1 0 0 2000 400 0 0 0 1 - -\n1 9\n"
+    let w=regions.World {}
+    let index="PARALLAX REGIONS 2\n128 1 2 1 2 0 100\n${MODELS}2 -1 2 1 -72 -4 -72 72 12 72 ${text.len()} ${hex(std.crypto.sha256(text))} 1\n"
+    assert regions.read_index(mut w,index)==regions.OK
+    let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
+    assert regions.read_region(w,0,text,mut items.view_of_mut())==regions.OK
+    let land=land_of(w)
+    assert land.squares[0].acting==1
+    settle(mut land,w,0,items.view_of()[0..2],[])
+    let a=land.squares[0].crew[0]
+    assert a.x==257.0 && a.y==0.5 && a.z== -130.5 && a.id==1 && a.template==9 && a.number==0 && (a.yaw+1.5707963267948966).abs()<1e-12
+    let all=land.squares[0].blocks.clone()
+    assert all[0].actor==1 && all[0].id==1 && all[all.len()-1].actor==0 && all[all.len()-1].id==2
+}
+
+test "scenery in front of the camera goes away for the picture and the rules never know" {
+    let d=play.Doc { settings:play.SETTING_DEFAULT }
+    d.items.push(play.Item { id:1,height:2 })
+    d.components.push([1,play.PLAYER,0,0,0,0,0,0,0,0,0,0,100,0,-1])
+    d.items.push(play.Item { id:2,z:4,height:4 })
+    d.components.push([2,play.SCENERY,0,0,0,0,0,0,0,0,0,0,100,0,-1])
+    d.items.push(play.Item { id:3,z:-20,height:4 })
+    d.components.push([3,play.SCENERY,0,0,0,0,0,0,0,0,0,0,100,0,-1])
+    let s=play.State {}
+    let bytes=play.encode(d,[2500,2500,2500,2500,2500,2500,2500,2500]) ?? { assert false; [] }
+    assert play.start(mut s,bytes,1)
+    let was=play.digest(s)
+    let matter=Vec.filled(24*regions.MATTER,0xffffffffu32)
+    let half=Vec.filled(48u64,0.25f64)
+    let c=regions.Camera { eye:[0.0,2.0,9.0],right:[1.0,0.0,0.0],up:[0.0,1.0,0.0],forward:[0.0,0.0,-1.0],tan_x:0.7,tan_y:0.4 }
+    let v=Shade {}
+    shade(mut v,s,matter,half,c,[0.0,0.0,0.0],s.tall[0])
+    for t in 1u32..60 { s.tick=t; shade(mut v,s,matter,half,c,[0.0,0.0,0.0],s.tall[0]) }
+    assert v.count==1 && shade_of(v,2)==31 && shade_of(v,3)==0
+    // A height of 0, as on the title, brings everything back.
+    for t in 60u32..120 { s.tick=t; shade(mut v,s,matter,half,c,[0.0,0.0,0.0],0.0) }
+    assert v.count==0
+    s.tick=0
+    assert play.digest(s)==was
 }

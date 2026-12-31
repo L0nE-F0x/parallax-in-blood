@@ -1,0 +1,66 @@
+namespace parallax
+
+// Basins, streams and their beds while a level is edited: the first tick of
+// the real game, built again after every edit. So a level looks the way it
+// starts, and Studio needs no water of its own.
+priv struct EditWater {
+    revision:i32 = -1
+    hash:[u8;32] = [0u8;32]
+    beds:Vec<f32> = []      // for the ground, empty without a bed
+    mesh:Vec<f32> = []      // for the surface
+    sent:bool = false
+    state:play.State = play.State {}
+    land:play.Land = play.Land {}
+    waits:bool = false      // for squares of the land
+    asked:bool = false      // somebody checks a site, see site_view.blood
+    ready:bool = false      // the state is the start of this scene, on its land
+}
+
+priv fn has_water(scene:Layout) -> bool {
+    for t in scene.game.systems { if t.kind==play.WATER || t.kind==play.BEDS { return true } }
+    false
+}
+
+/// Build it again when the scene has changed. A scene that cannot start keeps
+/// no old water, because that would lie about the level. Over the hills of a
+/// large world the water waits for the squares below it.
+priv fn water_look(mut w:EditWater,j:Journey,around:Surround,asked:bool) {
+    let hash=around.hash
+    if w.revision==j.editor.revision && w.hash==hash && w.asked==asked { return }
+    w.revision=j.editor.revision
+    w.asked=asked
+    w.ready=false
+    if w.hash!=hash { w.land=if around.hosts.is_empty() { play.Land {} } else { squares.land_of(around.hosts[0].world) } }
+    w.hash=hash
+    w.waits=false
+    if asked || has_water(j.editor.scene) {
+        let payload=play.encode_in(game_doc(j.editor.scene),host_extents(j.editor),hash) ?? []
+        if !payload.is_empty() && play.start(mut w.state,payload,1) {
+            w.waits=true
+            let _=water_stand(mut w)
+            return
+        }
+    }
+    w.beds=[]
+    w.mesh=[]
+}
+
+/// False while a square of the land is still missing. The old water stays until then.
+priv fn water_stand(mut w:EditWater) -> bool {
+    if !w.waits { return true }
+    if play.waits_for_land(w.state,w.land) && !play.stand_on_land(mut w.state,w.land) { return false }
+    w.waits=false
+    w.ready=true
+    w.beds=[]
+    let beds=play.bed_rows(w.state,w.land)
+    if beds[0]>0.0 { for f in beds { w.beds.push(f) } }
+    w.mesh=play.pool_mesh(w.state)
+    true
+}
+
+/// The rows of edit_stage with the beds behind them, as host_stage has them.
+priv fn water_stage(w:EditWater,mut rows:Vec<f32>) {
+    if rows.is_empty() || w.beds.is_empty() { return }
+    while rows.len()<172 { rows.push(0.0) }
+    for f in w.beds { rows.push(f) }
+}

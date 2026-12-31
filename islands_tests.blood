@@ -66,7 +66,16 @@ test "icebound walks around the real inlet and restores safely in mid-turn" {
 }
 
 test "island arguments select the correct play and benchmark modes" {
-    assert options(["--islands","--replay"]) is .Some
+    assert options(["--islands","--replay"]) is .Some(hidden) && !hidden.present
+    assert options(["--islands","--replay","--present","--profile","--fps","60"]) is .Some(visible) &&
+        visible.present && visible.profile && visible.cap==60
+    assert options(["--present","--replay","--crossing"]) is .Some
+    assert options(["--replay","--present"]) is .Some
+    assert options(["--present"]) is .None
+    assert options(["--islands","--tour","--present"]) is .None
+    assert options(["--editor-replay","--present"]) is .None
+    assert options(["--capture","test.png","--present"]) is .None
+    assert options(["--replay","--present","--present"]) is .None
     assert options(["--islands","--tour"]) is .Some
     assert options(["--island","ember","--scene","flight"]) is .Some
     assert options(["--island","rime","--islands"]) is .Some

@@ -34,7 +34,7 @@ priv struct Field {
 }
 
 @derive(Copy)
-priv enum Deed { Set, Step, Type, Bit, Open, Pick, Words, Section, Rule, RuleNew, RuleDrop, RuleMove, Message, Select, Remove, More, Fix, Level, LevelName, LevelGo, Sound, SoundName, Light, Scenery, FindSquare }
+priv enum Deed { Set, Step, Type, Bit, Open, Pick, Words, Section, Rule, RuleNew, RuleDrop, RuleMove, Message, Select, Remove, More, Translate, Menus, Fix, Level, LevelName, LevelGo, Sound, SoundName, Light, Scenery, FindSquare, System }
 
 @derive(Copy)
 priv struct Act {
@@ -48,7 +48,10 @@ pub struct Sheet {
     section:i32 = 0
     priv open:i32 = 0
     priv rule:i32 = -1
+    priv group:i32 = 0 // The row of a system whose card is unfolded.
     priv more:bool = false
+    priv alternate:bool = false
+    menus:bool = false
     priv light:bool = false
     priv offsets:bool = false
     priv picking:bool = false
@@ -61,10 +64,17 @@ pub struct Sheet {
     priv scenery_hash:[u8;32] = [0u8;32]
     priv shown:i32 = 0
     priv issues:Vec<play.Issue> = []
+    priv never:Vec<play.Issue> = []  // rules that cannot happen, though the level can be won
+    priv own:bool = false            // the project has its own code, which may do anything
+    priv brought:play.Brought = play.Brought {}
     priv acts:Vec<Act> = []
     priv rows:Vec<i32> = []
     priv text:str = ""
     priv levels:Vec<LevelRef> = []
+    priv groups:Vec<LinkPanel> = []
+    priv linked:[i32;12] = [0;12]
+    priv link_error:bool = false
+    priv link_manifest:str = ""
     priv at:i32 = 0 // The open level.
     priv broken:str = "" // Why the list in the manifest cannot be used.
     priv level:i32 = -1 // The one whose card is unfolded.
@@ -74,9 +84,12 @@ pub struct Sheet {
     priv sound:i32 = 0 // The one whose card is unfolded.
     priv wish:LevelWish = LevelWish {}
     priv asked:LevelWish = LevelWish {}
+    priv plants:Plants = Plants {}
 }
 
 priv const SECTIONS:[str;9] = ["Goal","Player","Attack","Camera","World","Sound","Rules","Words","Check"]
+priv const S_WORLD:i32 = 4
+priv const LIGHT_KEY:i32 = 7003 // "Sun and sky..."
 priv const S_RULES:i32 = 6
 priv const S_WORDS:i32 = 7
 priv const S_CHECK:i32 = 8
@@ -186,11 +199,11 @@ priv fn motion_help(motion:i32) -> str {
     }
 }
 
-priv const BITS:[i32;6] = [1,2,4,8,16,32]
+priv const BITS:[i32;7] = [1,2,4,8,16,32,64]
 priv const POWERS:[str;5] = ["heal","shield","haste","magnet","rapid fire"]
 priv const WIN_LABELS:[str;4] = ["Collect every pickup","Reach the goal","Defeat every enemy","Reach a score"]
-priv const FLAG_LABELS:[str;6] = ["Blocks the way","Hidden until a rule shows it","Comes back","Not needed to win",
-    "Template, only copies appear","One touch counts once"]
+priv const FLAG_LABELS:[str;7] = ["Blocks the way","Hidden until a rule shows it","Comes back","Not needed to win",
+    "Template, only copies appear","One touch counts once","Remember its changes first"]
 priv const TEXT_LABELS:[str;6] = ["Title","Goal, shown at the start","Hint","When the player wins","When the player loses","Instructions"]
 
 // Columns that matter for a role or a motion, most useful first.
@@ -269,7 +282,9 @@ priv fn with_unit(value:i32,unit:str) -> str {
 /// A typed number in shown units as a raw value.
 priv fn raw_number(text:str,unit:str) -> Option<i32> {
     let (scale,_)=unit_scale(unit)
-    let n=std.num.parse_f64(text.trim()) ?? return .None
+    // A field that shows "100%" also takes it.
+    let digits=if unit=="percent" { text.trim().strip_suffix("%") ?? text } else { text }
+    let n=std.num.parse_f64(digits.trim()) ?? return .None
     if !n.is_finite() || n.abs()>10000000.0 { return .None }
     let raw=n*scale.to_f64()
     .Some((if raw<0.0 { raw-0.5 } else { raw+0.5 }).to_i32())
@@ -301,10 +316,11 @@ priv fn colour_of(text:str) -> Option<i32> {
 
 priv fn field_key(f:Field) -> i32 {
     // For a light row is a placement ID, which can be near i32.MAX.
-    if f.group==OF_LIGHT { 300000+f.index+1 } else { f.group*100000+f.row*1000+f.index+1 }
+    if f.group==OF_LIGHT { 300000+f.index+1 } else if f.group==OF_SYSTEM { 400000+f.index+1 } else { f.group*100000+f.row*1000+f.index+1 }
 }
 
 priv fn field_kind(f:Field) -> str {
+    if f.group==OF_SYSTEM { return system_column(f).kind }
     let k=f.index.to_u64()
     if f.group==OF_COMPONENT { play.COLUMN_KINDS[k].clone() } else if f.group==OF_SETTING { play.SETTING_KINDS[k].clone() }
     else if f.group==OF_LIGHT { play.LAMP_KINDS[k].clone() }
@@ -312,6 +328,7 @@ priv fn field_kind(f:Field) -> str {
 }
 
 priv fn field_name(f:Field) -> str {
+    if f.group==OF_SYSTEM { return system_column(f).name }
     let k=f.index.to_u64()
     if f.group==OF_COMPONENT { play.COLUMN_NAMES[k].clone() } else if f.group==OF_SETTING { play.SETTING_NAMES[k].clone() }
     else if f.group==OF_LIGHT { play.LAMP_NAMES[k].clone() }
@@ -319,6 +336,7 @@ priv fn field_name(f:Field) -> str {
 }
 
 priv fn field_range(f:Field) -> (i32,i32) {
+    if f.group==OF_SYSTEM { let c=system_column(f); return (c.low,c.high) }
     let k=f.index.to_u64()
     if f.group==OF_LIGHT { (play.LAMP_LOW[k],play.LAMP_HIGH[k]) }
     else if f.group==OF_COMPONENT { (play.COLUMN_LOW[k],play.COLUMN_HIGH[k]) }
@@ -333,8 +351,11 @@ priv fn selected_id(j:Journey) -> i32 {
 /// limits of that number.
 priv fn limits(j:Journey,f:Field) -> (i32,i32) {
     if set_number_of(j,f) is .Some(k) { return (play.SETTING_LOW[k],play.SETTING_HIGH[k]) }
-    if f.group==OF_RULE && f.index==5 && field_value(j,Field { group:OF_RULE,index:3,row:f.row })==play.PARTICLE_BURST {
-        return (0,8)
+    if f.group==OF_RULE && f.index==5 {
+        let action=field_value(j,Field { group:OF_RULE,index:3,row:f.row })
+        if action==play.PARTICLE_BURST { return (0,play.OWN_EFFECT+play.EFFECT_MOST.to_i32()-1) }
+        if action==play.FLASH { return (0,0) }
+        if play.light_action(action) { return (0,play.RULE_HIGH[5]) }
     }
     if f.group==OF_RULE && f.index==2 {
         let event=field_value(j,Field { group:OF_RULE,index:0,row:f.row })
@@ -343,6 +364,9 @@ priv fn limits(j:Journey,f:Field) -> (i32,i32) {
     }
     if f.group==OF_RULE && f.index==2 && play.inventory_event(field_value(j,Field { group:OF_RULE,index:0,row:f.row })) {
         return (1,play.ITEM_LIMIT.to_i32())
+    }
+    if f.group==OF_RULE && f.index==2 && play.offer_event(field_value(j,Field { group:OF_RULE,index:0,row:f.row })) {
+        return if play.offer_slot(field_value(j,Field { group:OF_RULE,index:0,row:f.row }))<0 { (0,0) } else { (1,play.ITEM_LIMIT.to_i32()) }
     }
     if names_phase(j,f) { return (0,play.RULE_HIGH[5]) }
     field_range(f)
@@ -360,6 +384,7 @@ priv fn set_number_of(j:Journey,f:Field) -> Option<u64> {
 }
 
 priv fn field_value(j:Journey,f:Field) -> i32 {
+    if f.group==OF_SYSTEM { return system_value(j.editor.scene.game,f) }
     let k=f.index.to_u64()
     if f.group==OF_LIGHT {
         let row=object_light(j.editor.scene.game,f.row) ?? return play.LAMP_DEFAULT[k]
@@ -372,6 +397,7 @@ priv fn field_value(j:Journey,f:Field) -> i32 {
 }
 
 priv fn field_unit(j:Journey,f:Field) -> str {
+    if f.group==OF_SYSTEM { return if f.index/64==play.ATMOSPHERE && f.index%64>1 { "percent" } else { system_column(f).unit } }
     let k=f.index.to_u64()
     if f.group==OF_LIGHT { return play.LAMP_UNITS[k].clone() }
     if f.group==OF_SETTING { return play.SETTING_UNITS[k].clone() }
@@ -384,13 +410,14 @@ priv fn field_unit(j:Journey,f:Field) -> str {
     if set_number_of(j,f) is .Some(n) { return play.SETTING_UNITS[n].clone() }
     let event=field_value(j,Field { group:OF_RULE,index:0,row:f.row })
     let action=field_value(j,Field { group:OF_RULE,index:3,row:f.row })
-    if k==2 && (event==9 || event==play.ON_PHASE) || k==5 && action==15 { return "0.1 s" }
+    if k==2 && (event==9 || event==play.ON_PHASE) || k==5 && (action==15 || play.light_action(action)) { return "0.1 s" }
     if (k==5 && action==11) || (k==2 && event==play.LANDING) { return "0.1 m/s" }
     ""
 }
 
 priv fn field_set(mut j:Journey,f:Field,value:i32) -> bool {
     if f.group==OF_SETTING { game_setting(mut j,f.index,value) }
+    else if f.group==OF_SYSTEM { game_system(mut j,f,value) }
     else if f.group==OF_LIGHT { game_light_field(mut j,f.row,f.index,value) }
     else if f.group==OF_RULE { game_rule(mut j,f.row,f.index,value) }
     else { game_component(mut j,f.index,value) }
@@ -426,7 +453,9 @@ priv fn water_percent(j:Journey) -> i32 {
 /// Zero has a meaning of its own in these fields.
 priv fn zero_word(j:Journey,f:Field) -> str {
     if f.group==OF_LIGHT { return light_zero(f.index) }
+    if f.group==OF_SYSTEM && f.index==play.ATMOSPHERE*64+1 { return "Usual" }
     if names_phase(j,f) { return "Any" }
+    if f.group==OF_RULE && f.index==5 && play.light_action(field_value(j,Field { group:OF_RULE,index:3,row:f.row })) { return "Instant" }
     if set_number_of(j,f) is .Some(k) { return if k==3 || k==6 { "Off" } else { "" } }
     if f.group==OF_SETTING {
         return match f.index { 3 | 6 | 25 | 47 => "Off", 17 => "None", 21 | 22 => "Open", _ => "" }
@@ -460,7 +489,8 @@ priv fn stepped(j:Journey,f:Field,way:i32) -> i32 {
         if way<0 && current==1 { return -1 }
         return std.num.clamp(current+10*way,1i32,high)
     }
-    let size=if f.group==OF_SETTING && f.index==47 { 10i32 } else { step_size(field_unit(j,f),high) }
+    let size=if f.group==OF_SETTING && f.index==47 || f.group==OF_SYSTEM && f.index/64==play.ATMOSPHERE && f.index%64>1 { 10i32 }
+             else if f.group==OF_SYSTEM && f.index==play.ATMOSPHERE*64+1 { 5i32 } else { step_size(field_unit(j,f),high) }
     if old==0 && way>0 && zero_word(j,f)=="Auto" {
         return match f.index { 4 => 5, 5 => 30, 6 => 40, 8 => 20, _ => 1 }
     }
@@ -513,16 +543,38 @@ priv fn stock_title(value:i32,event:bool) -> str {
     if !event { "Add $name" } else if value>=play.SPEND_A { "Spend $name" } else { "Has $name" }
 }
 
+// "Buy with A", or a choice that costs nothing.
+priv fn offer_title(event:i32) -> str {
+    let slot=play.offer_slot(event)
+    let once=play.offer_once(event)
+    if slot<0 { return if once { "Choose once" } else { "Choose" } }
+    "${if once { "Buy once with" } else { "Buy with" }} ${item_label("",slot.to_u64())}"
+}
+
 priv fn stock_word(g:Gameplay,i:u64) -> str {
     item_label(text_at(g,play.ITEM_TEXT+i),i)
 }
 
+priv fn story_name(action:i32) -> str {
+    ["the level's light","dawn","day","dusk","night","a storm","danger red"][(action-play.LIGHT_START).to_u64()].clone()
+}
+
 priv fn choice_title(g:Gameplay,f:Field,value:i32,raw:str) -> str {
+    if f.group==OF_RULE && f.index==3 {
+        if value==play.FLASH { return "Lightning and thunder" }
+        if value==play.LIGHT_START { return "Restore level light" }
+        if play.light_action(value) { return "Light   ${title_case(story_name(value))}" }
+    }
     if f.group==OF_RULE && ((f.index==0 && play.inventory_event(value)) || (f.index==3 && play.inventory_action(value))) {
         let i=if f.index==0 { (value-play.HAS_A)%4 } else { value-play.ADD_A }
         let title=stock_title(value,f.index==0)
         let label=stock_word(g,i.to_u64())
         return if label==item_label("",i.to_u64()) { title } else { "$title   $label" }
+    }
+    if f.group==OF_RULE && f.index==0 && play.offer_event(value) {
+        let slot=play.offer_slot(value)
+        let label=if slot<0 { "" } else { stock_word(g,slot.to_u64()) }
+        return if slot<0 || label==item_label("",slot.to_u64()) { offer_title(value) } else { "${offer_title(value)}   $label" }
     }
     title_case(raw)
 }
@@ -583,6 +635,7 @@ priv fn plain_object(action:i32) -> bool { action==3 || action==4 || action==13 
 
 /// Would this placement make sense in the field? Only these are offered.
 priv fn fits(j:Journey,f:Field,id:i32) -> bool {
+    if f.group==OF_SYSTEM { return id!=f.row || system_of(f).key!="id" }
         let at=component_of(j.editor.scene.game,id) ?? return f.group==OF_RULE && f.index==4 && plain_object(field_value(j,Field { group:OF_RULE,index:3,row:f.row }))
     let c=j.editor.scene.game.components[at]
     let role=c[COLUMN_ROLE]
@@ -606,7 +659,7 @@ priv fn fits(j:Journey,f:Field,id:i32) -> bool {
             5 => role==play.ENEMY || role==play.TURRET || role==play.SPAWNER || role==play.WALL
             8 => !template && (role==play.ENEMY || ((role==play.TURRET || role==play.SPAWNER || role==play.WALL) && c[10]>0))
             play.FOOTSTEP | play.LANDING => (role==play.ZONE || role==play.PLATFORM) && !template
-            n if play.inventory_event(n) => role==play.ZONE && !template
+            n if play.inventory_event(n) || play.offer_event(n) => role==play.ZONE && !template
             _ => role==play.ZONE || role==play.GOAL || role==play.CHECKPOINT
         }
     }
@@ -641,7 +694,8 @@ priv fn thing_row(mut t:Sheet,j:Journey,f:Field,name:str,none:str) {
 
 priv fn field_row(mut t:Sheet,j:Journey,f:Field,name:str) {
     let kind=field_kind(f)
-    if kind=="enum" { choice_row(mut t,j,f,name,play.names_of(field_name(f)),limits(j,f).0) }
+    if f.group==OF_SYSTEM && kind=="enum" { choice_row(mut t,j,f,name,system_column(f).names,0) }
+    else if kind=="enum" { choice_row(mut t,j,f,name,play.names_of(field_name(f)),limits(j,f).0) }
     else if kind=="colour" { colour_row(mut t,j,f,name) }
     else if kind=="id" { thing_row(mut t,j,f,name,"None") }
     else if kind=="sound" { sound_row(mut t,j,f,name,[(0i32,"None")],[MUSIC]) }
@@ -651,9 +705,12 @@ priv fn field_row(mut t:Sheet,j:Journey,f:Field,name:str) {
     } else { number_row(mut t,j,f,name) }
 }
 
-/// The rule a message is about. They start with "Rule 3" or "In rule 3,".
+/// Reachability supplies the rule directly. Older diagnostics still put
+/// their number at the start of the message.
 priv fn issue_rule(issue:play.Issue) -> i32 {
-    let rest=issue.message.strip_prefix("Rule ") ?? issue.message.strip_prefix("In rule ") ?? return -1
+    if issue.rule>=0 { return issue.rule }
+    let start=if issue.message.starts_with("Rule ") { 5u64 } else if issue.message.starts_with("In rule ") { 8 } else { return -1 }
+    let rest=issue.message[start..issue.message.len()]
     let n=0i32
     for i in 0u64..rest.len() {
         let c=rest.byte(i).to_i32()
@@ -670,7 +727,7 @@ priv fn issue_section(code:str) -> i32 {
         "no_win" | "no_lose" | "no_goal" | "nothing_to_collect" | "nothing_to_defeat" | "score_unreachable" | "no_time_limit" => 0
         "dash_is_off" | "stomp_needs_jump" | "cannot_move" => 1
         "no_attack" | "no_template" => 2
-        "rule_text" | "scenery_target" => S_RULES
+        "rule_text" | "scenery_target" | "never_happens" | "unwinnable" => S_RULES
         _ => -1
     }
 }
@@ -714,6 +771,7 @@ priv fn issue_fix(code:str) -> str {
 /// names an object the way the outliner does, and a rule without its number.
 priv fn issue_words(j:Journey,issue:play.Issue) -> (str,str) { issue_words_in(j.editor.scene,issue) }
 priv fn issue_words_in(scene:Layout,issue:play.Issue) -> (str,str) {
+    if issue.code=="unwinnable" || issue.code=="never_happens" { return reach_words(scene,issue.message) }
     let cut=issue.message.find(". ") ?? issue.message.len()
     let what=issue.message[0..std.num.min(cut+1,issue.message.len())].clone()
     let rest=if cut+2<issue.message.len() { issue.message[cut+2..issue.message.len()].clone() } else { "" }
@@ -740,9 +798,31 @@ priv fn issue_words_in(scene:Layout,issue:play.Issue) -> (str,str) {
         }
         what=named
     }
+    if issue.verify_code { return (move what,move rest) }
     let fix=issue_fix(issue.code)
     if fix.is_empty() { return (move what,move rest) }
     (move what,move fix)
+}
+
+/// A way through rules and objects: "rule 3" becomes the R4 of its card, and
+/// "zone 12" is called as in the Outliner.
+priv fn reach_words(scene:Layout,message:str) -> (str,str) {
+    let out:Vec<str> = []
+    let last=""
+    for word in message.split(" ") {
+        let mark=if word.ends_with(".") { "." } else if word.ends_with(",") { "," } else { "" }
+        let plain=word[0..word.len()-mark.len()].clone()
+        let n=std.num.parse_i32(plain) ?? -1i32
+        let rule=last=="Rule" || last=="rule"
+        if rule && n>=0 && n.to_u64()<scene.game.rules.len() { out.push("R${rule_id(scene.game,n.to_u64())}$mark") }
+        else if n>0 && (for role in play.ROLES { if role==last { break true } } else { false }) { out.push("${thing_in(scene,n)}$mark") }
+        else { out.push(word.clone()) }
+        last=word.clone()
+    }
+    let text=std.text.join(out," ").replace("time_limit","the time limit").replace("the respawns flag","the option Comes back")
+    for good in ["a","b","c","d"] { text=text.replace("action add_$good","action Add ${good.upper()}") }
+    let cut=text.find(". ") ?? return (move text,"")
+    (text[0..cut+1].clone(),text[cut+2..text.len()].clone())
 }
 
 priv fn issue_row(mut t:Sheet,j:Journey,i:play.Issue) {
@@ -770,7 +850,7 @@ priv fn behavior_rows(mut t:Sheet,j:Journey) {
     let id=selected_id(j)
     let ids=selected_ids(j.editor.scene)
     let many=ids.len()>1
-    if !many { light_rows(mut t,j,id) }
+    if !many { light_rows(mut t,j,id); system_parts(mut t,j,id) }
     else { hint(mut t,"Select one object to edit its light.") }
     let role_field=Field { index:1 }
     // Several objects share this page while they have the same role.
@@ -824,10 +904,11 @@ priv fn behavior_rows(mut t:Sheet,j:Journey) {
     }
     head(mut t,"Size and colour")
     for k in [12i32,13,14] { used.insert(k); field_row(mut t,j,Field { index:k },column_label(k,role)) }
-    let flags=if t.more { 63i32 } else { role_flags(role)|c[11] }
+    let far=if play.has(c[11],play.TEMPLATE) && play.streams(role) { play.IMPORTANT } else { 0 }
+    let flags=if t.more { 127i32 } else { role_flags(role)|c[11]|far }
     if flags!=0 {
         head(mut t,"Options")
-        for bit in 0u64..6u64 {
+        for bit in 0u64..BITS.len() {
             let flag=BITS[bit]
             if !play.has(flags,flag) { continue }
             let code=act(mut t,.Bit,Field { index:11 },flag)
@@ -882,6 +963,14 @@ priv fn game_rows(mut t:Sheet,j:Journey) {
         put_row(mut t,[ROW_CHIP,code,3,0,if t.section==i { 1i32 } else { 0i32 },-1],
             if i==S_CHECK && n>0 { "Check ($n)" } else { SECTIONS[i.to_u64()].clone() },"")
     }
+    let systems=act(mut t,.Section,Field {},S_SYSTEMS)
+    put_row(mut t,[ROW_CHIP,systems,3,0,if t.section==S_SYSTEMS { 1i32 } else { 0i32 },-1],"Systems","")
+    if t.terrain {
+        let plants=act(mut t,.Section,Field {},S_PLANTS)
+        put_row(mut t,[ROW_CHIP,plants,3,0,if t.section==S_PLANTS { 1i32 } else { 0i32 },-1],"Plants","")
+    } else if t.section==S_PLANTS { t.section=S_WORLD }
+    if t.section==S_PLANTS { plant_page(mut t); return }
+    if t.section==S_SYSTEMS { system_page(mut t,j); return }
     if t.section==S_RULES { rule_rows(mut t,j); return }
     if t.section==S_WORDS { word_rows(mut t,j); return }
     if t.section==S_CHECK {
@@ -892,6 +981,7 @@ priv fn game_rows(mut t:Sheet,j:Journey) {
     }
     if t.section==S_LEVELS { level_page(mut t); return }
     let s=j.editor.scene.game.settings
+    if t.section==S_WORLD { light_page(mut t,j) }
     head(mut t,["How to win","Moving","Attacking","Camera","World","Music"][t.section.to_u64()])
     for i in section_fields(t.section) {
         if i==45 {
@@ -953,7 +1043,8 @@ priv fn burst_controls(mut t:Sheet,j:Journey,row:i32,r:[i32;7]) {
     let target=Field { group:OF_RULE,index:4,row }
     let f=Field { group:OF_RULE,index:5,row }
     let v=std.num.clamp(r[5],0,8)
-    thing_row(mut t,j,target,"At","Player")
+    let own=play.effect_numbers(j.editor.scene.game.systems)
+    thing_row(mut t,j,target,"At",if play.blow_event(r[0]) { "Where the blow was" } else { "Player" })
     head(mut t,"Style")
     for i in 0i32..3 {
         let pick=act(mut t,.Set,f,3*i+v%3)
@@ -964,6 +1055,9 @@ priv fn burst_controls(mut t:Sheet,j:Journey,row:i32,r:[i32;7]) {
         let pick=act(mut t,.Set,f,3*(v/3)+i)
         chip(mut t,PARTICLE_SIZE[i.to_u64()],r[5]>=0 && r[5]<=8 && r[5]%3==i,-1,pick)
     }
+    if own.is_empty() { hint(mut t,"Add rows under Effects to make effects of your own."); return }
+    head(mut t,"Your own")
+    for n in own { chip(mut t,"Effect $n",r[5]==play.OWN_EFFECT+n-1,-1,act(mut t,.Set,f,play.OWN_EFFECT+n-1)) }
 }
 
 priv fn rule_words(j:Journey,r:[i32;7]) -> str {
@@ -985,6 +1079,9 @@ priv fn rule_words(j:Journey,r:[i32;7]) -> str {
             let phase=if r[1]==0 { "each phase" } else { "phase ${r[1]}" }
             if n==0 { "When $phase begins" } else { "${decimal(n,10)} s after $phase began" }
         }
+        play.BLOCKED => if n>0 { "When a shield has stopped $n blows" } else { "Each time a shield stops a blow" }
+        play.STRUCK => if n>0 { "When the player has landed $n blows" } else { "Each time the player lands a blow" }
+        play.MISSED => if n>0 { "When $n shots have missed" } else { "Each time a shot misses" }
         play.LANDING => {
             let surface=if r[1]==0 { "other ground" } else { who }
             if n<=20 { "On landing on $surface" } else { "On landing on $surface at ${decimal(n,10)} m/s or faster" }
@@ -998,6 +1095,13 @@ priv fn rule_words(j:Journey,r:[i32;7]) -> str {
             let item=stock_word(j.editor.scene.game,((k-play.HAS_A)%4).to_u64())
             let where=if r[1]==0 { "" } else { " in $who" }
             if k>=play.SPEND_A { "Spend $n $item$where" } else { "With at least $n $item$where" }
+        }
+        k if play.offer_event(k) => {
+            let slot=play.offer_slot(k)
+            let where=if r[1]==0 { "In the bag" } else { "At $who" }
+            let name=if r[6]>=6 { offer_label(text_at(j.editor.scene.game,r[6].to_u64())).0 } else { "" }
+            let price=if slot<0 { "choose" } else { "$n ${stock_word(j.editor.scene.game,slot.to_u64())} for" }
+            "$where, $price \"$name\"${if play.offer_once(k) { " once" } else { "" }}"
         }
         _ => "When a life is lost"
     }
@@ -1018,7 +1122,10 @@ priv fn rule_words(j:Journey,r:[i32;7]) -> str {
         13 => "move the player to $what"
         14 => "set the phase to ${r[5]}"
         play.PARTICLE_BURST => {
-            if r[5]<0 || r[5]>8 { "choose a burst style" }
+            if r[5]>=play.OWN_EFFECT {
+                let place=if r[4]==0 && play.blow_event(r[0]) { "the place of the blow" } else { burst_name(j,r[4]) }
+                "effect ${r[5]-play.OWN_EFFECT+1} at $place"
+            } else if r[5]<0 { "choose a burst style" }
             else {
                 let style=PARTICLE_STYLE[(r[5]/3).to_u64()].clone()
                 let size=PARTICLE_SIZE[(r[5]%3).to_u64()].clone()
@@ -1026,10 +1133,16 @@ priv fn rule_words(j:Journey,r:[i32;7]) -> str {
                 "$style at $place · $size"
             }
         }
+        play.FLASH => "flash lightning and play thunder"
+        n if play.light_action(n) => {
+            let look=story_name(n)
+            if r[5]==0 { "change the light to $look" } else { "fade to $look over ${decimal(r[5],10)} s" }
+        }
         play.PLAY_SOUND => "play sound ${r[5]}"
         play.LOOP_SOUND => "repeat sound ${r[5]}"
         play.STOP_SOUND => if r[5]==0 { "stop all loops" } else { "stop sound ${r[5]}" }
         play.SET_MUSIC => if r[5]<0 { "silence the music" } else if r[5]==0 { "play the music of the scene" } else { "change the music to sound ${r[5]}" }
+        play.RESTORE_SCENERY => "bring back scenery #${r[4]} in square ${square_label(r[5])}"
         play.REMOVE_SCENERY => "remove scenery #${r[4]} in square ${square_label(r[5])}"
         n if play.inventory_action(n) => {
             let item=stock_word(j.editor.scene.game,(n-play.ADD_A).to_u64())
@@ -1075,7 +1188,7 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
         choice_row(mut t,j,Field { group:OF_RULE,index:0,row },"When",play.names_of("event"),1)
         if r[0]>=2 && r[0]<=6 { thing_row(mut t,j,Field { group:OF_RULE,index:1,row },"Which","Any") }
         if r[0]==8 { thing_row(mut t,j,Field { group:OF_RULE,index:1,row },"Whose","The player") }
-        if ((r[0]==2 || r[0]==5) && r[1]==0) || (r[0]>=7 && r[0]<=9) {
+        if ((r[0]==2 || r[0]==5) && r[1]==0) || (r[0]>=7 && r[0]<=9) || play.blow_event(r[0]) {
             number_row(mut t,j,Field { group:OF_RULE,index:2,row },if r[0]==9 { "Seconds" } else { "How many" })
         }
         if play.surface_event(r[0]) {
@@ -1107,6 +1220,17 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
                            else { "Triggers once with at least ${r[2]} $item. You keep the items." })
             }
         }
+        if play.offer_event(r[0]) {
+            let slot=play.offer_slot(r[0])
+            message_row(mut t,j,r[6])
+            if slot>=0 { number_row(mut t,j,Field { group:OF_RULE,index:2,row },"Price") }
+            let zone=Field { group:OF_RULE,index:1,row }
+            thing_row(mut t,j,zone,"Shop zone","The bag")
+            if r[1]!=0 && !fits(j,zone,r[1]) { hint(mut t,"Choose a zone to replace missing or invalid #${r[1]}, or choose The bag.") }
+            else if r[1]!=0 { hint(mut t,"Offers of one zone share a screen. The action key opens it there.") }
+            else { hint(mut t,"The bag opens anywhere, with B.") }
+            hint(mut t,"Write a name, a colon and what it does, such as Potion: heals one heart.")
+        }
         if r[0]==play.ON_PHASE {
             number_row(mut t,j,Field { group:OF_RULE,index:1,row },"Phase")
             number_row(mut t,j,Field { group:OF_RULE,index:2,row },"Seconds after it began")
@@ -1114,10 +1238,11 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
         choice_row(mut t,j,Field { group:OF_RULE,index:3,row },"Then",play.names_of("action"),1)
         if (r[3]>=1 && r[3]<=4) || (r[3]>=11 && r[3]<=13) { thing_row(mut t,j,Field { group:OF_RULE,index:4,row },"What","Choose") }
         if (r[3]>=6 && r[3]<=8) || r[3]==11 || r[3]==14 || r[3]==15 { number_row(mut t,j,Field { group:OF_RULE,index:5,row },if r[3]==14 { "Phase" } else { "By how much" }) }
-        if r[3]==play.REMOVE_SCENERY {
+        if play.world_action(r[3]) {
             let code=act(mut t,.Scenery,Field { group:SCENERY_RETARGET,row },0)
             put_row(mut t,[ROW_PICK,code,0,0,0,-1],"Scenery","#${r[4]}   ${square_label(r[5])}")
-            hint(mut t,"This removes the streamed placement for the run. The world file stays intact.")
+            hint(mut t,if r[3]==play.REMOVE_SCENERY { "This removes the streamed placement for the run. The world file stays intact." }
+                else { "This brings back what a rule removed, and wakes a thing that was collected or defeated as new." })
         }
         if play.inventory_action(r[3]) {
             number_row(mut t,j,Field { group:OF_RULE,index:5,row },"Amount")
@@ -1127,6 +1252,11 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
             let to=Field { group:OF_RULE,index:5,row }
             if k==8 { choice_row(mut t,j,to,"To",play.names_of("attack"),0) } else { number_row(mut t,j,to,"To") }
         }
+        if play.light_action(r[3]) {
+            number_row(mut t,j,Field { group:OF_RULE,index:5,row },"Fade duration")
+            hint(mut t,"Whole level. Use 0 for an instant change or Restore level light to return to the original sky.")
+        }
+        if r[3]==play.FLASH { hint(mut t,"At most once a second. Thunder follows after 0.2 s. Reduced motion softens the flash.") }
         if r[3]==play.PARTICLE_BURST { burst_controls(mut t,j,row,r) }
         if r[3]>=play.PLAY_SOUND && r[3]<=play.SET_MUSIC {
             let extra:Vec<(i32,str)> = if r[3]==play.SET_MUSIC { [(0i32,"Music of the level"),(-1i32,"Silence")] } else if r[3]==play.STOP_SOUND { [(0i32,"Every loop")] } else { [] }
@@ -1134,7 +1264,7 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
             sound_row(mut t,j,Field { group:OF_RULE,index:5,row },"Sound",extra,kinds)
             if r[3]==play.PLAY_SOUND || r[3]==play.LOOP_SOUND || r[3]==play.STOP_SOUND { thing_row(mut t,j,Field { group:OF_RULE,index:4,row },"Heard from","Everywhere") }
         }
-        if r[3]==5 { message_row(mut t,j,r[6]) }
+        if r[3]==5 && !play.offer_event(r[0]) { message_row(mut t,j,r[6]) }
         let up=if row>0 { act(mut t,.RuleMove,Field {},-1) } else { 0 }
         let down=if i+1<rules.len() { act(mut t,.RuleMove,Field {},1) } else { 0 }
         press(mut t,"Earlier",false,up)
@@ -1160,19 +1290,42 @@ priv fn rule_rows(mut t:Sheet,j:Journey) {
 
 priv fn message_row(mut t:Sheet,j:Journey,index:i32) {
     let k=index.to_u64()
-    let code=act(mut t,.Words,Field {},index)
+    let slot=if t.alternate && t.section==S_WORDS { k+play.TEXT_SET } else { k }
+    let code=act(mut t,.Words,Field {},slot.to_i32())
     let name=if index<6 { TEXT_LABELS[k].clone() } else if k==play.TOUCH_HINT_TEXT { "Touch hint" }
         else if k==play.COUNTER_TEXT { "Beside the counter, such as Pots" }
         else if k==play.GOAL_OPEN_TEXT { "When the goal opens" }
         else if k==play.DAMAGE_TIP_TEXT { "Out of health" }
         else if k==play.TIME_TIP_TEXT { "Out of time" }
+        else if k==play.SHOP_TEXT { "Shop or choice title" } else if k==play.BAG_TEXT { "Bag title" }
+        else if k==play.LANGUAGE_TEXT { "Language name" }
+        else if k>=play.CLOSE_TEXT { MENU_LABELS[k-play.CLOSE_TEXT].clone() }
         else if k>=play.ITEM_TEXT { "Item ${item_label("",k-play.ITEM_TEXT)}" } else { "Message ${index-5}" }
-    let value=text_at(j.editor.scene.game,k)
-    let empty=k==play.TOUCH_HINT_TEXT && value.is_empty()
-    put_row(mut t,[ROW_TEXT,code,play.text_limit(k).to_i32(),0,if empty { 1 } else { 0 },-1],name,if empty { "Uses Hint" } else { value })
+    let value=text_at(j.editor.scene.game,slot)
+    let fallback=if value.is_empty() && slot!=k && k!=play.LANGUAGE_TEXT { text_at(j.editor.scene.game,k) } else { "" }
+    let hint=if !fallback.is_empty() { fallback } else if k==play.TOUCH_HINT_TEXT && value.is_empty() { "Uses Hint" } else { "" }
+    put_row(mut t,[ROW_TEXT,code,play.text_limit(k).to_i32(),0,if hint.is_empty() { 0 } else { 1 },-1],name,if hint.is_empty() { value } else { hint })
 }
 
+/// A word of the menus. What is blank stays English, or as the original has it.
+priv fn menu_row(mut t:Sheet,j:Journey,i:u64) {
+    let slot=play.menu_slot(i,t.alternate)
+    let code=act(mut t,.Words,Field {},slot.to_i32())
+    let value=text_at(j.editor.scene.game,slot)
+    let first=text_at(j.editor.scene.game,play.menu_slot(i,false))
+    let blank=value.is_empty()
+    let shown=if !blank { value } else if t.alternate && !first.is_empty() { first } else { play.MENU_DEFAULTS[i].clone() }
+    put_row(mut t,[ROW_TEXT,code,play.text_limit(slot).to_i32(),0,if blank { 1 } else { 0 },-1],play.MENU_DEFAULTS[i],shown)
+}
+
+priv const MENU_LABELS:[str;6] = ["Close","Chosen","Sold","Free","Need (# for quantity)","Unavailable"]
+
 priv fn word_rows(mut t:Sheet,j:Journey) {
+    head(mut t,if t.alternate { "Translation" } else { "Original" })
+    let change=act(mut t,.Translate,Field {},0)
+    press(mut t,if t.alternate { "Edit original" } else { "Edit translation" },false,change)
+    message_row(mut t,j,play.LANGUAGE_TEXT.to_i32())
+    hint(mut t,if t.alternate { "Leave a line blank to use the original. Give each language a name." } else { "Add a translation to offer a language switch in the game." })
     head(mut t,"Screens")
     for i in 0i32..6i32 {
         message_row(mut t,j,i)
@@ -1187,12 +1340,35 @@ priv fn word_rows(mut t:Sheet,j:Journey) {
     head(mut t,"Inventory")
     hint(mut t,"Counts carry across levels. Labels apply to this level. Leave blank for A, B, C or D.")
     for i in 0u64..4u64 { message_row(mut t,j,(play.ITEM_TEXT+i).to_i32()) }
+    message_row(mut t,j,play.SHOP_TEXT.to_i32())
+    message_row(mut t,j,play.BAG_TEXT.to_i32())
+    head(mut t,"Choice buttons")
+    for i in play.CLOSE_TEXT..play.LANGUAGE_TEXT { message_row(mut t,j,i.to_i32()) }
+    head(mut t,"Menus")
+    press(mut t,if t.menus { "Hide the menu words" } else { "Edit the menu words" },false,act(mut t,.Menus,Field {},0))
+    if t.menus {
+        hint(mut t,"A blank word stays English. Words from the first level are used in every level. # is a number or a name.")
+        for i in 0u64..play.WORD_CONTROLS { menu_row(mut t,j,i) }
+        menu_row(mut t,j,play.WORD_ASK_AGAIN)
+        menu_row(mut t,j,play.WORD_HOW_TO_PLAY)
+        menu_row(mut t,j,play.WORD_TRY_AGAIN)
+        for i in play.WORD_SHIELD..play.MENU_WORDS { menu_row(mut t,j,i) }
+        head(mut t,"Controls")
+        for i in play.WORD_CONTROLS..play.WORD_CAPTIONS { menu_row(mut t,j,i) }
+        menu_row(mut t,j,play.WORD_USE)
+        head(mut t,"Captions for sounds")
+        for i in play.WORD_CAPTIONS..play.WORD_HOW_TO_PLAY { menu_row(mut t,j,i) }
+    }
     head(mut t,"Messages for rules")
     let free= -1i32
     for i in 6i32..play.MESSAGES_END.to_i32() {
-        if text_at(j.editor.scene.game,i.to_u64()).is_empty() { if free<0 { free=i }; continue }
+        if text_at(j.editor.scene.game,i.to_u64()).is_empty() && text_at(j.editor.scene.game,play.TEXT_SET+i.to_u64()).is_empty() {
+            if free<0 { free=i }
+            continue
+        }
         message_row(mut t,j,i)
     }
+    if t.alternate { hint(mut t,"Add a message in the original to translate it here."); return }
     let add=if free>0 { act(mut t,.Message,Field {},free) } else { 0 }
     press(mut t,"+ Add a message",false,add)
 }
@@ -1201,7 +1377,8 @@ priv fn check_rows(mut t:Sheet,j:Journey) {
     if t.levels.len()<2 { head(mut t,"Is it ready to play?") }
     if t.issues.is_empty() {
         put_row(mut t,[ROW_NOTE,0,0,0,2,-1],"Everything fits together. Press Play and try it.","")
-        let doubts=play.warnings(game_doc(j.editor.scene),host_extents(j.editor))
+        let doubts=play.warnings_for(game_doc(j.editor.scene),host_extents(j.editor),t.own)
+        for i in t.never { doubts.push(i.clone()) }
         if doubts.is_empty() { return }
         head(mut t,"Worth a look")
         hint(mut t,"The game runs with these. Maybe you meant them.")
@@ -1217,10 +1394,16 @@ priv fn sheet_build(mut t:Sheet,j:Journey) {
     t.acts=[]
     t.rows=[]
     t.text=""
-    t.issues=host_issues(j)
+    t.issues=project_issues(j,t.own)
     if t.scenery_issue is .Some(issue) {
         let shown=for i in t.issues { if i.code=="scenery_target" { break true } } else { false }
         if !shown { t.issues.push(issue.clone()) }
+    }
+    t.never=[]
+    if !t.own {
+        let u=play.unreached(game_doc(j.editor.scene),t.brought,t.issues)
+        for i in u.sure { t.issues.push(i.clone()) }
+        t.never=u.doubts.clone()
     }
     if t.scenery.active { scenery_rows(mut t); return }
     if t.rule>=j.editor.scene.game.rules.len().to_i32() { t.rule= -1 }
@@ -1286,6 +1469,7 @@ priv fn sheet_answer(mut t:Sheet,mut j:Journey,p:Project,key:i32) -> bool needs 
         t.choosing=false
         return true
     }
+    if key==LIGHT_KEY { sheet_open(mut t,2,S_WORLD); return true }
     if key>=TAB_KEY && key<TAB_KEY+3 { let section=t.section; sheet_open(mut t,key-TAB_KEY,section); return true }
     if t.picking && (key==207 || (key>=300 && key<428)) { return false }
     let at=(key-SHEET_KEY).to_i64()
@@ -1321,7 +1505,14 @@ priv fn range_words(j:Journey,f:Field) -> str {
 /// Carry out one control. Returns what to tell the person, or nothing.
 priv fn sheet_do(mut t:Sheet,mut j:Journey,a:Act,typed:str) -> str {
     let f=a.field
-    if a.value==play.REMOVE_SCENERY {
+    if f.group==PLANT_FIELD { return plant_do(mut t.plants,a,typed) }
+    let bound=if a.deed is .Set && f.row>=0 && f.row.to_u64()<j.editor.scene.game.rules.len() {
+        play.world_action(j.editor.scene.game.rules[f.row.to_u64()][3])
+    } else { false }
+    if a.value==play.RESTORE_SCENERY && !bound && (a.deed is .RuleNew || (a.deed is .Set && f.group==OF_RULE && f.index==3)) {
+        return "Choose remove scenery and its target first. Then change that action to restore scenery."
+    }
+    if a.value==play.REMOVE_SCENERY && !(bound && f.group==OF_RULE && f.index==3) {
         if a.deed is .RuleNew { return scenery_open(mut t,j,-1) }
         if a.deed is .Set && f.group==OF_RULE && f.index==3 { return scenery_open(mut t,j,f.row) }
     }
@@ -1355,7 +1546,7 @@ priv fn sheet_do(mut t:Sheet,mut j:Journey,a:Act,typed:str) -> str {
                 t.open=0
                 field_set(mut j,f,c)
             } else {
-                let auto=(typed.trim().is_empty() || f.group==OF_LIGHT && typed.lower().trim()==zero_word(j,f).lower()) && limits(j,f).0<=0
+                let auto=(typed.trim().is_empty() || (f.group==OF_LIGHT || f.group==OF_SYSTEM) && !zero_word(j,f).is_empty() && typed.lower().trim()==zero_word(j,f).lower()) && limits(j,f).0<=0
                 let n=if auto { 0i32 } else { raw_number(typed,field_unit(j,f)) ?? return range_words(j,f) }
                 let (low,high)=limits(j,f)
                 if n<low || n>high { return range_words(j,f) }
@@ -1370,6 +1561,7 @@ priv fn sheet_do(mut t:Sheet,mut j:Journey,a:Act,typed:str) -> str {
             true
         }
         .Scenery => return scenery_action(mut t,j,a)
+        .System => return system_do(mut t,mut j,f,a.value)
         .FindSquare => return scenery_find(mut t,typed)
         .Section => { sheet_open(mut t,2,a.value); true }
         .Fix => { sheet_open(mut t,2,S_RULES); t.rule=a.value; t.reveal_rule=true; true }
@@ -1399,8 +1591,13 @@ priv fn sheet_do(mut t:Sheet,mut j:Journey,a:Act,typed:str) -> str {
         .Remove => game_component_remove(mut j)
         .Light => light_action(mut t,mut j,f.row,a.value)
         .More => { t.more= !t.more; true }
+        .Translate => { t.alternate= !t.alternate; true }
+        .Menus => { t.menus= !t.menus; true }
         .Level => {
             if f.row==L_CARD { t.level=if t.level==f.index { -1i32 } else { f.index } }
+            else if f.row==L_LINK && a.value>=0 && a.value.to_u64()<t.groups.len() {
+                t.wish=LevelWish { step:L_LINK,level:f.index,text:t.groups[a.value.to_u64()].name.clone() }
+            }
             else { t.wish=LevelWish { step:f.row,level:f.index } }
             true
         }

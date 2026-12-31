@@ -9,7 +9,7 @@ pub struct Page {
     used:u32
     level:u32
     shape:u32
-    zero:u32
+    version:u32
     own:[u8;65536]
 }
 
@@ -21,6 +21,7 @@ pub fn layout(which:u32) -> u32 {
         2 => std.mem.size_of<play.Object>()
         3 => std.mem.size_of<play.Event>()
         4 => std.mem.align_of<Page>()
+        5 => 2u64
         _ => 0u64
     }
     n.to_u32()
@@ -32,26 +33,29 @@ priv fn keep(mut p:Page,own:[u8]) {
     p.used=own.len().to_u32()
 }
 
-priv fn fill(mut p:Page,move r:gamerun.Run) {
+priv fn fill(mut p:Page,own:[u8],level:u32) -> u32 {
     p.used=65536
-    keep(mut p,r.own)
-    p.level=r.level
+    keep(mut p,own)
+    p.level=level
     p.shape=gamerun.shape()
-    p.zero=0
-    p.w=move r.w
+    p.version=gamerun.SAVE_VERSION
+    1
 }
 
 @export("px_start")
 pub fn begin(mut p:Page,payload:[u8],seed:u32) -> u32 {
-    let r=gamerun.Run.new()
-    if !gamerun.start(mut r,payload,seed) { return 0 }
-    fill(mut p,move r)
-    1
+    let own:Vec<u8> = []
+    // In a large world the project's `begin` waits for the land, see px_stand.
+    // Until then the level is 0, which no save can have.
+    if play.world_hash(payload)!=[0u8;32] { return if p.w.start(payload,seed) { pending(mut p,own,1) } else { 0 } }
+    if !gamerun.open(mut p.w,mut own,payload,seed) { return 0 }
+    fill(mut p,own,1)
 }
 
 /// 0 also when the project's code broke a rule, such as two steps in a tick.
 @export("px_tick")
 pub fn tick(mut p:Page,x:i32,z:i32,buttons:u32) -> u32 {
+    if p.level==0 { return 0 }
     let own=p.own[0..p.used.to_u64()].to_vec()
     if !gamerun.advance(mut p.w,mut own,x,z,buttons).is_empty() { return 0 }
     keep(mut p,own)
@@ -60,15 +64,124 @@ pub fn tick(mut p:Page,x:i32,z:i32,buttons:u32) -> u32 {
 
 @export("px_load")
 pub fn load(mut p:Page,data:[u8],payload:[u8]) -> u32 {
-    let r=gamerun.Run.new()
-    if !gamerun.load(mut r,data,payload) { return 0 }
-    fill(mut p,move r)
+    let own:Vec<u8> = []
+    let level=1u32
+    if !gamerun.restore(mut p.w,mut own,mut level,data,payload) { return 0 }
+    fill(mut p,own,level)
+}
+
+// The carriage has the same shape as playweb's. On later levels a
+// compact Game follows those bytes, before any remembered worlds.
+@repr(C)
+pub struct Carried { pub bytes:[u8;128] = [0;128] }
+
+priv fn pending(mut p:Page,own:[u8],level:u32) -> u32 {
+    let _=fill(mut p,own,0)
+    p.version=level    // only while waiting for land. Never written to disk.
     1
+}
+
+@export("px_carry")
+pub fn carry(p:Page,mut out:Carried) -> u32 {
+    if p.level==0 || p.w.state().status!=play.WON { return 0 }
+    out.bytes=play.carry(p.w.state())
+    1
+}
+
+@export("px_kept")
+pub fn kept(p:Page,before:[u8],mut out:[u8]) -> u32 {
+    let at=play.Place { level:p.level }
+    if !at.unpack_extra(before,true) || p.w.state().status!=play.WON { return 0 }
+    let bytes=gamerun.saved_game(p.own[0..p.used.to_u64()],p.level,false)
+    bytes.push_bytes(play.kept_after(p.w.state(),at.kept))
+    if bytes.len()>out.len() { return 0 }
+    for i in 0u64..bytes.len() { out[i]=bytes[i] }
+    bytes.len().to_u32()
+}
+
+/// Preflight only the packed scene. Do not execute begin for a later
+/// level until the player has earned the Game that it expects.
+@export("px_level_ok")
+pub fn level_ok(payload:[u8]) -> u32 {
+    let w=play.World.new()
+    if w.start(payload,1) { 1u32 } else { 0u32 }
+}
+
+@export("px_enter")
+pub fn enter(mut p:Page,payload:[u8],seed:u32,carried:Carried) -> u32 {
+    if carried.bytes!=[0u8;128] { return 0 }
+    begin(mut p,payload,seed)
+}
+
+priv fn place_of(carried:[u8],level:u32) -> Option<play.Place> {
+    if carried.len()<play.CARRY || level<2 || std.bytes.load_u32_le(carried,0)==0 { return .None }
+    let at=play.Place { level }
+    if !at.unpack_extra(carried[play.CARRY..carried.len()],true) { return .None }
+    for i in 0u64..play.CARRY { at.carried[i]=carried[i] }
+    .Some(move at)
+}
+
+@export("px_enter_with")
+pub fn enter_with(mut p:Page,payload:[u8],seed:u32,carried:[u8],level:u32) -> u32 {
+    let at=place_of(carried,level) ?? return 0
+    let own=gamerun.brought(at) ?? return 0
+    if !p.w.enter_level(payload,seed,at.luggage()) { return 0 }
+    if play.world_hash(payload)!=[0u8;32] { return pending(mut p,own,level) }
+    if !gamerun.first(mut p.w,mut own,level).is_empty() { return 0 }
+    fill(mut p,own,level)
+}
+
+@export("px_resume")
+pub fn resume(mut p:Page,data:[u8],payload:[u8],carried:Carried) -> u32 {
+    if carried.bytes!=[0u8;128] || data.len()<play.GAME_DUMP || std.bytes.load_u32_le(data,data.len()-play.GAME_DUMP+4)!=1 { return 0 }
+    load(mut p,data,payload)
+}
+
+/// Return the current-version gift as well as the restored Page. Retry
+/// and subsequent saves must use the same layout as the resumed Game.
+@export("px_resume_with")
+pub fn resume_with(mut p:Page,data:[u8],payload:[u8],carried:[u8],level:u32,mut out:[u8]) -> u32 {
+    let at=place_of(carried,level) ?? return 0
+    if data.len()<play.GAME_DUMP { return 0 }
+    let end=data.len()-play.GAME_DUMP
+    if data[end+8..end+16]!=at.prior[8..16] { return 0 }
+    let prior=gamerun.brought(at) ?? return 0
+    let own=gamerun.unpack_game(data[end..data.len()],level,true) ?? return 0
+    let gift=at.carried.to_vec()
+    gift.push_bytes(gamerun.saved_game(prior,level-1,false))
+    gift.push_bytes(at.kept)
+    if gift.len()>out.len() || !p.w.resume_level(data[0..end],payload,at.luggage()) { return 0 }
+    let _=fill(mut p,own,level)
+    for i in 0u64..gift.len() { out[i]=gift[i] }
+    gift.len().to_u32()
 }
 
 /// Half-open ASCII byte interval for a conditional goal or message.
 @export("px_guidance")
 pub fn guidance(p:Page,line:[u8]) -> u32 { play.guidance_range(line,p.w.state().inventory) }
+
+/// Live instance to point at when off screen. Zero means no guide.
+@export("px_guide")
+pub fn guide(p:Page) -> u32 { play.guide_target(p.w.state()).0 }
+
+/// The shop underfoot as a placement ID, or 0.
+@export("px_shop")
+pub fn shop(p:Page) -> u32 { play.shop_here(p.w.state()) }
+
+/// 1 when the bag has anything to use or choose.
+@export("px_bag")
+pub fn bag(p:Page) -> u32 { if play.has_bag(p.w.state()) { 1 } else { 0 } }
+
+/// A whole choice page in one call, including the translated labels.
+@export("px_choices")
+pub fn choices(p:Page,place:u32,alternate:u32,raw:[u8],mut out:[u8]) -> u32 {
+    if alternate>1 { return 0 }
+    play.choice_page(p.w.state(),place,alternate!=0,raw,mut out)
+}
+
+/// One number of the offers of a zone, or of the bag for 0. See play.offer_word.
+@export("px_offer")
+pub fn offer(p:Page,place:u32,k:u32,field:u32) -> u32 { play.offer_word(p.w.state(),place,k,field) }
 
 /// Optional HUD cue. See play.shortage_word for the bit layout.
 @export("px_inventory_shortage")
@@ -94,6 +207,35 @@ pub fn gate(p:Page,previous:u32) -> u32 { play.gate_cue(p.w.state(),previous) }
 @export("px_has_points")
 pub fn has_points(_payload:[u8]) -> u32 { 1 }
 
+/// A dump has only the systems in use, then what lies behind the State here.
+priv fn page_dump(p:Page) -> Vec<u8> {
+    let out=std.bytes.Bytes.with_capacity(play.dump_size(p.w.state())+65552)
+    out.push_bytes(play.dump(p.w.state()))
+    for n in [p.used,p.level,p.shape,p.version] { out.push_u32_le(n) }
+    out.push_bytes(p.own)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@export("px_dump_size")
+pub fn dumped(p:Page) -> u32 { (play.dump_size(p.w.state())+65552).to_u32() }
+
+@export("px_dump")
+pub fn dump(p:Page,mut out:[u8]) -> u32 {
+    if p.level==0 { return 0 }
+    let bytes=page_dump(p)
+    if bytes.len()>out.len() { return 0 }
+    for i in 0u64..bytes.len() { out[i]=bytes[i] }
+    bytes.len().to_u32()
+}
+
+/// Rows of play.extras, see there. Returns how many, and fills as many as fit.
+@export("px_extras")
+pub fn extras(p:Page,mut out:[f32]) -> u32 {
+    let rows=play.extras(p.w.state())
+    for i in 0u64..std.num.min(rows.len(),out.len()) { out[i]=rows[i] }
+    (rows.len()/play.EXTRA).to_u32()
+}
+
 @export("px_digest")
 pub fn digest(p:Page,half:u32) -> u32 {
     let whole=gamerun.digest_of(p.w.state(),p.own[0..p.used.to_u64()],p.level)
@@ -112,6 +254,36 @@ pub fn loss_reason(p:Page) -> u32 { play.loss_reason(p.w.state()) }
 pub fn droplets(path:play.Wake,mut out:[f32],strength:i32) -> u32 {
     if out.len()!=play.BURST_STRIDE*play.BURST_LIMIT { return 0 }
     play.spray_rows(path,strength,mut out)
+}
+
+@export("px_light")
+pub fn story_light(p:Page,which:u32) -> i32 {
+    if which>=3 { return -1 }
+    play.light(p.w.state())[which.to_u64()]
+}
+
+@export("px_mood")
+pub fn mood(row:u32,field:u32) -> i32 {
+    if row.to_u64()>=play.LIGHT_PRESETS.len() || field>=4 { return -1 }
+    play.LIGHT_PRESETS[row.to_u64()][field.to_u64()]
+}
+
+@export("px_story_size")
+pub fn story_size() -> u32 { std.mem.size_of<play.LightTrack>().to_u32() }
+
+@export("px_story_tick")
+pub fn story_tick(mut t:play.LightTrack,p:Page,reset:u32) -> u32 {
+    play.light_tick(mut t,p.w.state(),reset!=0)
+}
+
+@export("px_story_flash")
+pub fn story_flash(t:play.LightTrack,calm:u32) -> u32 {
+    play.flash_share(t,calm!=0)
+}
+
+@export("px_story_frame")
+pub fn story_frame(t:play.LightTrack,mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words:[i32],calm:u32) -> u32 {
+    if play.story_sample(t,mut out,settings,exposure,sun,cover,words,calm!=0) { 1 } else { 0 }
 }
 
 @export("px_burst_size")
@@ -138,6 +310,35 @@ pub fn burst_rows(t:play.BurstTrack,calm:u32,mut out:[f32]) -> u32 {
     play.particle_rows(t,calm!=0,mut out)
 }
 
+@export("px_effect_size")
+pub fn effect_size() -> u32 { std.mem.size_of<play.EffectTrack>().to_u32() }
+
+/// The author's own effects of a level. 1 if it has any.
+@export("px_effect_open")
+pub fn effect_open(mut t:play.EffectTrack,payload:[u8]) -> u32 { if play.effect_open(mut t,payload) { 1 } else { 0 } }
+
+/// Returns the particles in the air.
+@export("px_effect_tick")
+pub fn effect_tick(mut t:play.EffectTrack,p:Page,reset:u32) -> u32 {
+    play.effect_tick(mut t,p.w.state(),reset!=0)
+    t.particles
+}
+
+/// Effects in the air, begun in this tick, particles in the air and dropped in this tick, then asked for,
+/// dropped and cleared since the level began.
+@export("px_effect_counts")
+pub fn effect_counts(t:play.EffectTrack,mut out:[u32]) -> u32 {
+    if out.len()!=7 { return 0 }
+    let n=[t.active,t.added,t.particles,t.dropped,t.asked_all,t.dropped_all,t.cleared]
+    for i in 0u64..7 { out[i]=n[i] }
+    1
+}
+
+@export("px_effect_rows")
+pub fn effect_rows(t:play.EffectTrack,calm:u32,mut out:[f32]) -> u32 {
+    play.effect_rows(t,calm!=0,mut out)
+}
+
 @export("px_wake_size")
 pub fn wake_size() -> u32 { std.mem.size_of<play.Wake>().to_u32() }
 
@@ -146,7 +347,7 @@ pub fn wake_size() -> u32 { std.mem.size_of<play.Wake>().to_u32() }
 pub fn wake(mut path:play.Wake,p:Page,mut out:[f32],reset:u32,strength:i32,spray:i32) -> u32 {
     if out.len()!=64 { return 0 }
     if reset!=0 { path=play.Wake {} }
-    play.wake_tick(mut path,p.w.state(),reset!=0)
+    play.water_tick(mut path,p.w.state(),reset!=0,strength,spray)
     let rows=play.water_rows(path,strength,spray)
     for i in 0u64..64 { out[i]=rows[i] }
     1
@@ -159,6 +360,38 @@ pub fn look(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32) -> u32 
     for i in 0u64..48 { s[i]=settings[i] }
     let rows=play.looks(s,exposure,sun,cover)
     for i in 0u64..60 { out[i]=rows[i] }
+    1
+}
+
+/// The atmosphere of a payload: 8 words, the usual ones without a row.
+@export("px_atmosphere")
+pub fn atmosphere(mut out:[i32],payload:[u8]) -> u32 {
+    if out.len()!=8 { return 0 }
+    let air=play.atmosphere_of(payload)
+    for i in 0u64..8 { out[i]=air[i] }
+    1
+}
+
+/// The pictures on the ground of a payload, 8 numbers for each layer. Returns how
+/// many layers, see play/soils.blood.
+@export("px_soils")
+pub fn soils(mut out:[f32],payload:[u8]) -> u32 {
+    if out.len()!=32 { return 0 }
+    let rows=play.soils_in(payload)
+    for i in 0u64..rows.len() { out[i]=rows[i] }
+    (rows.len()/play.SOIL_ROW).to_u32()
+}
+
+/// Puts these words into 60 numbers of px_look or px_weather.
+@export("px_aired")
+pub fn aired(mut rows:[f32],words:[i32]) -> u32 {
+    if rows.len()!=60 || words.len()!=8 { return 0 }
+    let look=[0.0f32;60]
+    let air=[0i32;8]
+    for i in 0u64..60 { look[i]=rows[i] }
+    for i in 0u64..8 { air[i]=words[i] }
+    look=play.aired(look,air)
+    for i in 0u64..60 { rows[i]=look[i] }
     1
 }
 
@@ -175,6 +408,14 @@ pub fn weather(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words
     if rows[63]==0.0 { return 0 }
     for i in 0u64..64 { out[i]=rows[i] }
     1
+}
+
+priv fn room_of(s:play.State,land:u64,set:[i32;48],g:play.Gaze,feet:[f64;3],tall:f64,wide:f64) -> (f64,f64) {
+    if land==0 { return play.camera_room(s,play.Land {},set,g,feet,tall,wide) }
+    let l=std.hot.box_take<play.Land>(land)
+    let room=play.camera_room(s,l,set,g,feet,tall,wide)
+    std.hot.box_put(land,move l)
+    room
 }
 
 /// A camera that the player turns, in the memory of the page. The page keeps
@@ -255,19 +496,34 @@ priv fn set_gaze(mut v:View,settings:[i32],g:play.Gaze) -> u32 {
 }
 
 /// The camera behind a player whose feet are at x, y, z. `ticks` is how many
-/// ticks passed since the last call, 0 for the same tick again.
+/// ticks passed since the last call, 0 for the same tick again. `land` is that
+/// of px_tick_in, or 0 for a game without a large world.
 @export("px_view")
-pub fn view(mut v:View,p:Page,settings:[i32],x:f64,y:f64,z:f64,tall:f64,wide:f64,ticks:i32) {
+pub fn view(mut v:View,p:Page,settings:[i32],x:f64,y:f64,z:f64,tall:f64,wide:f64,ticks:i32,land:u64) {
     let set=all_settings(settings)
     let g=play.Gaze { turn:v.turn,tilt:v.tilt }
-    let now=play.camera_room(p.w.state(),set,g,[x,y,z],tall,wide)
-    for _ in 0i32..std.num.clamp(ticks,0,600) { v.room=play.ease_room(v.room,now) }
-    let (rise,high,away,yaw)=play.turned_camera(set,g,std.num.min(v.room,now),tall,wide)
+    let room=room_of(p.w.state(),land,set,g,[x,y,z],tall,wide)
+    for _ in 0i32..std.num.clamp(ticks,0,600) { v.room=play.ease_room(v.room,room) }
+    let (rise,high,away,yaw)=play.turned_camera(set,g,std.num.min(v.room,room.0),tall,wide)
     v.rise=rise
     v.high=high
     v.away=away
     v.yaw=yaw
 }
+
+/// What goes out of the way of the camera, see squares/veil.blood. Its bytes, zero at first.
+@export("px_shade_size")
+pub fn shade_size() -> u32 { std.mem.size_of<squares.Backdrop>().to_u32() }
+
+/// Triangles of the model in a slot: eight floats a vertex, one metre tall, its foot at 0.
+@export("px_shade_model")
+pub fn shade_model(mut b:squares.Backdrop,slot:u32,wide:f64,deep:f64,vertices:[f32],indices:[u32]) -> u32 {
+    if squares.backdrop_add(mut b,slot,wide,deep,vertices,indices) { 1u32 } else { 0u32 }
+}
+
+/// Before a picture: pairs of an ID and 1 to 31, how far that thing is gone.
+@export("px_shade")
+pub fn shade(mut b:squares.Backdrop,p:Page,a:[f64],mut out:[u32]) -> u32 { squares.backdrop_look(mut b,p.w.state(),a,mut out) }
 
 /// Where the model held in view is, for an eye at x, y, z, `part` of the way through a tick.
 @export("px_held")
@@ -315,4 +571,22 @@ pub fn sounds(p:Page,mut out:[i32]) -> u32 {
     let now=play.sounds(p.w.state())
     for i in 0u64..17 { out[i]=now[i] }
     1
+}
+
+/// The hollows of the ground, 200 numbers of bed_rows() in play/beds.blood. 0 when there are none.
+@export("px_beds")
+pub fn beds(p:Page,mut out:[f32]) -> u32 {
+    let rows=play.bed_rows(p.w.state(),play.Land {})
+    if rows[0]<=0.0 || out.len()!=200 { return 0u32 }
+    for i in 0u64..200 { out[i]=rows[i] }
+    1u32
+}
+
+/// The surface of the basins, rows of play/pool_mesh.blood. Returns how many
+/// quads there are, and fills them in when all of them fit.
+@export("px_pool")
+pub fn pool(p:Page,mut out:[f32]) -> u32 {
+    let rows=play.pool_mesh(p.w.state())
+    if rows.len()<=out.len() { for i in 0u64..rows.len() { out[i]=rows[i] } }
+    (rows.len()/play.POOL_ROW).to_u32()
 }

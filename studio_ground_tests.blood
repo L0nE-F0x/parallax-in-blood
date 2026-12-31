@@ -1,0 +1,14 @@
+namespace parallax
+
+test "a new picture on the ground takes the newest model and the next layer" {
+    let j=game_fixture()
+    let last=j.editor.slots-1
+    for layer in 0i32..play.SOIL_LAYERS.to_i32() {
+        assert game_system_add(mut j,play.SOILS,0)
+        assert system_value(j.editor.scene.game,system_field(play.SOILS,0,layer))==layer
+        assert system_value(j.editor.scene.game,system_field(play.SOILS,1,layer))==last
+    }
+    assert !game_system_add(mut j,play.SOILS,0)
+    assert play.soil_rows(j.editor.scene.game.systems).len()==play.SOIL_LAYERS*play.SOIL_ROW
+    assert game_system_drop(mut j,play.SOILS,1) && system_rows(j.editor.scene.game,play.SOILS)==3
+}

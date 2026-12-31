@@ -11,16 +11,19 @@ priv struct Goals {
     near:Vec<u64> = []     // bring the win closer
     ways:Vec<u64> = []     // may open the way
     rest:Vec<u64> = []     // some rule waits for them
+    far:Vec<play.Sleeper> = []   // bring the win closer, asleep in a square of the world
     leave:u64 = 128        // step off this first
     comes:bool = false     // waiting may help
     wins:u32 = 0           // the last tick at which time itself helps to win
     opens:u32 = 0          // the same for time that may open a way
 }
 
-priv fn goals_of(s:play.State) -> Goals {
+priv fn goals_of(s:play.State) -> Goals { goals_in(s,play.Land {}) }
+
+priv fn goals_in(s:play.State,land:play.Land) -> Goals {
     let win=aims(s)
     let open=openers(s)
-    let out=Goals { leave:win.leave,comes:win.comes,wins:win.due,opens:open.due }
+    let out=Goals { leave:win.leave,comes:win.comes,wins:win.due,opens:open.due,far:far_goals(s,land,win) }
     for i in 0u64..s.count.to_u64() {
         if win.want[i] { out.near.push(i) }
         if open.want[i] { out.ways.push(i) } else if play.here(s,i) && rule_waits(s,i) && !fatal(s,i) { out.rest.push(i) }
@@ -28,7 +31,7 @@ priv fn goals_of(s:play.State) -> Goals {
     out
 }
 
-priv fn nowhere_to_go(g:Goals) -> bool { g.near.is_empty() && g.ways.is_empty() && g.rest.is_empty() }
+priv fn nowhere_to_go(g:Goals) -> bool { g.near.is_empty() && g.ways.is_empty() && g.rest.is_empty() && g.far.is_empty() }
 
 /// Does a rule still wait for something the player can do to thing i, whatever
 /// the rule does then?

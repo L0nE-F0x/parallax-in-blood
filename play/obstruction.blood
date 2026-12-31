@@ -1,0 +1,127 @@
+namespace play
+
+/// A solid actually displaced the moving player. Push is the accumulated
+/// correction in world metres. It can be sideways on a glancing contact.
+/// Streamed scenery keeps its placement ID and has no slot in the level.
+@derive(Copy)
+pub struct Obstruction {
+    pub id:u32
+    pub source:u32
+    pub role:i32
+    pub streamed:bool
+    pub opening:bool
+    pub dx:f64
+    pub dz:f64
+}
+
+priv fn note_obstruction(mut log:HitLog,s:State,slot:u64,scenery:u32,dx:f64,dz:f64) {
+    if !log.enabled || !log.inspect_contacts || dx==0.0 && dz==0.0 { return }
+    let streamed=slot>=MAX_OBJECTS
+    let id=if streamed { scenery } else { s.objects[slot].id }
+    if id==0 { return }
+    for i in 0u64..log.solids.len() {
+        if log.solids[i].id==id && log.solids[i].streamed==streamed {
+            log.solids[i].dx+=dx
+            log.solids[i].dz+=dz
+            return
+        }
+    }
+    if log.solids.len()>=OBSERVE_LIMIT { log.solids_more+=1; return }
+    let role=if streamed { SCENERY } else { s.role[slot] }
+    let source=if streamed { 0u32 } else { s.objects[slot].source }
+    log.solids.push(Obstruction { id,source,role,streamed,opening:role==DOOR && is_open(s,slot),dx,dz })
+}
+
+@derive(Copy)
+pub struct DoorLink {
+    pub id:u32
+    pub role:i32
+    pub ready:bool
+    pub visible:bool
+}
+
+pub struct DoorPath {
+    pub id:u32
+    pub open:bool
+    pub solid:bool
+    pub linked:u32 = 0
+    pub ready:u32 = 0
+    pub links:Vec<DoorLink> = []
+    pub zones:Vec<u32> = []
+    pub zones_more:u32 = 0
+    pub rules:Vec<RuleUse> = []
+    pub rules_more:u32 = 0
+}
+
+/// A route can have several ways to open the same door. Keys and plates
+/// belong together. A linked zone or an open rule can bypass that group.
+/// Read after the tick, so a link picked up during contact already counts.
+/// Direct rule references are candidates, not proof of execution.
+pub fn door_path(s:State,id:u32) -> Option<DoorPath> {
+    if id==0 || s.base>s.count || s.count.to_u64()>MAX_OBJECTS || s.rule_count.to_u64()>MAX_RULES { return .None }
+    let door=for i in 0u64..s.base.to_u64() {
+        if s.objects[i].id==id && s.role[i]==DOOR { break i }
+    } else { return .None }
+    let link=door.to_i32()+1
+    let path=DoorPath { id,open:is_open(s,door),solid:is_solid(s,door) }
+    for i in 0u64..s.base.to_u64() {
+        if s.link[i]!=link || has(s.flags[i],TEMPLATE) { continue }
+        if s.role[i]==ZONE {
+            if path.zones.len()<OBSERVE_LIMIT { path.zones.push(s.objects[i].id) }
+            else { path.zones_more+=1 }
+        }
+        if s.role[i]!=KEY && s.role[i]!=SWITCH { continue }
+        path.linked+=1
+        if !link_pending(s,i) { path.ready+=1 }
+    }
+    // Missing inputs come first even when many links have been met.
+    for ready in [false,true] {
+        for i in 0u64..s.base.to_u64() {
+            if path.links.len()>=OBSERVE_LIMIT { break }
+            if s.link[i]!=link || has(s.flags[i],TEMPLATE) || (s.role[i]!=KEY && s.role[i]!=SWITCH) { continue }
+            if link_pending(s,i)==ready { continue }
+            path.links.push(DoorLink { id:s.objects[i].id,role:s.role[i],ready,visible:present(s,i) })
+        }
+    }
+    for i in 0u64..s.rule_count.to_u64() {
+        let action=rule(s,i,3)
+        if (action!=1 && action!=2) || rule(s,i,4)!=link { continue }
+        if path.rules.len()<OBSERVE_LIMIT { path.rules.push(rule_description(s,i,0)) }
+        else { path.rules_more+=1 }
+    }
+    .Some(move path)
+}
+
+/// A physical door and a goal that refuses entry are different. In the
+/// second case the player may stand inside the trigger. Never call a
+/// decorative goal a barrier. Keep the priority stable for Studio and tools.
+pub fn contacted_gate(s:State,log:HitLog) -> Option<(u32,i32)> {
+    for hit in log.solids {
+        if hit.role==DOOR { return .Some((hit.id,DOOR)) }
+    }
+    if s.settings[19]&WIN_GOAL!=0 {
+        for c in log.contacts {
+            if c.role==GOAL && !c.goal_open { return .Some((c.id,GOAL)) }
+        }
+    }
+    .None
+}
+
+/// The linked route can be bypassed by a rule or a zone. It does not
+/// explain those alternatives and never claims that a door is impossible.
+pub fn door_hint(path:DoorPath,opening:bool) -> str {
+    if path.open && opening { return "Still moving. Wait for clearance." }
+    if path.open { return "Opened after contact this tick." }
+    if opening { return "Closed again during this tick." }
+    if !path.links.is_empty() && path.ready<path.linked {
+        let link=path.links[0]
+        let label=if link.role==KEY { "key" } else { "switch" }
+        if !link.visible { return "Linked $label #${link.id} is absent." }
+        if link.role==KEY { return "Collect key #${link.id} for this route." }
+        return "Press switch #${link.id} for this route."
+    }
+    if path.linked>0 { return "Links ready. Check close rules." }
+    if !path.zones.is_empty() { return "Linked to zone #${path.zones[0]}." }
+    if !path.rules.is_empty() { return "Check the door rules." }
+    "No direct opening link or rule."
+}

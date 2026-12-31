@@ -66,6 +66,7 @@ priv fn switch_port(mut j: Journey,id: i32) {
     next.radii=j.editor.radii
     next.half_x=j.editor.half_x
     next.half_z=j.editor.half_z
+    next.figures=j.editor.figures.clone()
     j.editor=move next
     j.islands.stream.active=id
     j.islands.stream.requested=id
@@ -164,6 +165,7 @@ priv fn replay_islands(mut j: Journey,net: Network, profile: bool) -> u8 needs {
     let prof=engine.profiler(TOUR_LENGTH, 16666667)
     let slow=0u64
     let worst=0u64
+    let overlap=[TOUR_LENGTH;3]
     for _ in 0..24 { if !draw(mut j,net) { return 1 } }
     for i in 0u64..TOUR_LENGTH {
         let start=std.perf.now_ns()
@@ -173,12 +175,22 @@ priv fn replay_islands(mut j: Journey,net: Network, profile: bool) -> u8 needs {
         }
         let elapsed=std.perf.now_ns()-start
         engine.end_frame(mut prof, elapsed, Desktop.gpu_time_ns())
+        // Find the first actual blend on each approach after stopping the
+        // frame timer. The camera curve, frame rate and altitude may change.
+        if profile && j.view==COAST && j.passage.direction!=0 {
+            let leg=i/(TOUR_LENGTH/3)
+            if leg<overlap.len() && overlap[leg]==TOUR_LENGTH {
+                let weight=island_weight(passage_position(j.passage,j.pilot).y).to_f32()
+                if weight>0.0 && weight<1.0 { overlap[leg]=i }
+            }
+        }
         let at=i%(TOUR_LENGTH/3)
         if at>=20 && at<=52 { transfers.push(elapsed) }
         if i==0 || elapsed>frames[worst] { worst=i }
         if elapsed>16666667 { slow+=1 }
         frames.push(elapsed)
     }
+    if Desktop.replay_end(TOUR_LENGTH)!=0 { return 1 }
     if j.islands.stream.active!=surface.ASTER || surface.height(j.heights,-218.0,1202.0)!=sample { return 1 }
     // Outside the timing sample, let a queued departure finish. Test the
     // freshly swapped sampler with a water pin, then a dry one.
@@ -197,6 +209,12 @@ priv fn replay_islands(mut j: Journey,net: Network, profile: bool) -> u8 needs {
     let k=transfers.len()
     std.sys.Stdio.write_out("Rime > Ember > Aster | $n frames | ${frames[n/2]} ns median | ${frames[n*95/100]} ns p95 | ${frames[n-1]} ns max at $worst | $slow above 16.67 ms\n")?
     std.sys.Stdio.write_out("Transfers including draw | $k frames | ${transfers[k/2]} ns median | ${transfers[k*95/100]} ns p95 | ${transfers[k-1]} ns max\n")?
-    if profile { std.sys.Stdio.write_out(engine.format_profile("islands", engine.summary(prof)))? }
+    if profile {
+        report_replay("islands", prof, worst)?
+        let ports=["Rime","Ember","Aster"]
+        for leg in 0u64..3u64 {
+            if overlap[leg]!=TOUR_LENGTH { report_frame("Overlap ${ports[leg]}", prof, overlap[leg])? }
+        }
+    }
     0
 }

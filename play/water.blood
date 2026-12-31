@@ -1,0 +1,625 @@
+namespace play
+
+// Water with a level and a flow of its own, in any scene. A row of the system
+// `water` gives a placement a part: a basin lies around it, a source, a drain
+// or a pipe has its mouth there, a crate or a platform floats, a zone waits
+// for a level. The columns of all basins share one table, and each basin is
+// solved like a Basin of basin.blood.
+//
+// Nothing is said twice: walls, platforms on the floor, closed doors and sunk
+// crates raise the bed under them, so they hold the water back, and a door
+// that opens is a gate. Rules open doors and show or hide zones as ever.
+pub const PONDS:u64 = 8
+pub const POND_CELLS:u64 = 2048
+pub const WORKS:u64 = 56
+pub const WATER_PARTS:[str;7] = ["basin","fill","source","drain","pipe","float","gauge"]
+pub const PART_BASIN:i32 = 0
+pub const PART_FILL:i32 = 1
+pub const PART_SOURCE:i32 = 2
+pub const PART_DRAIN:i32 = 3
+pub const PART_PIPE:i32 = 4
+pub const PART_FLOAT:i32 = 5
+pub const PART_GAUGE:i32 = 6
+/// The deepest water that a scene may ask for, in tenths of a metre.
+pub const POND_DEEP:i32 = 160
+priv const ONE_FLOW:f64 = 134217728.0       // 2^27, so that 12 m/s still fit
+priv const POND_STEPS:u32 = 6            // of the solver in a tick, more than 16 m of water ever need
+priv const BED_RATE:f64 = 0.03           // metres in a tick, so a closing door lifts water without a blow
+priv const BED_TOP:f64 = 40.0            // above the floor. Nothing gets over that
+priv const UNDERPASS:f64 = 0.35          // what hangs higher over the bed than this lets water through
+
+@repr(C) @derive(Copy)
+pub struct Pond {
+    pub x:f64 = 0.0                      // the corner with the lowest x and z, metres
+    pub z:f64 = 0.0
+    pub step:f64 = 0.0
+    pub floor:f64 = 0.0
+    pub first:u32 = 0                    // its first column in the table
+    pub nx:u32 = 0
+    pub nz:u32 = 0
+    pub tint:i32 = -1
+}
+
+@repr(C) @derive(Copy)
+pub struct Work {
+    pub part:i32 = 0
+    pub who:u32 = 0                      // index + 1 of the placement
+    pub link:u32 = 0
+    pub flow:i32 = 0
+    pub level:i32 = 0
+    pub weight:i32 = 0
+    pub moored:u32 = 0
+    pub on:u32 = 0                       // a gauge that the water has reached
+}
+
+/// A column of the table. All of it counts in every copy of a State, so flows
+/// are whole numbers of 32 bits. Depths need f64, or the volume would drift.
+@repr(C) @derive(Copy)
+pub struct Cell {
+    pub bed:f64 = 0.0                    // metres above the ground
+    pub h:f64 = 0.0                      // metres of water on it
+    pub vx:i32 = 0                       // ONE_FLOW in a m/s
+    pub vz:i32 = 0
+}
+
+@repr(C)
+pub struct Water {
+    pub ponds:u32 = 0
+    pub works:u32 = 0
+    pub used:u32 = 0                     // columns
+    pub swims:u32 = 0                    // the player, for the pose
+    pub began:f64 = 0.0                  // m³ at tick 0, then what sources gave and drains took
+    pub added:f64 = 0.0
+    pub drained:f64 = 0.0
+    pub pond:[Pond;8] = [Pond {};8]
+    pub work:[Work;56] = [Work {};56]
+    pub sail_x:[f64;128] = [0.0;128]     // velocity of what floats
+    pub sail_y:[f64;128] = [0.0;128]
+    pub sail_z:[f64;128] = [0.0;128]
+    pub cells:[Cell;2048] = [Cell {};2048]
+}
+
+/// One column as the solver takes it.
+priv fn column(w:Water,k:u64) -> Column {
+    let c=w.cells[k]
+    Column { bed:c.bed,h:c.h,vx:c.vx.to_f64()/ONE_FLOW,vz:c.vz.to_f64()/ONE_FLOW }
+}
+
+priv fn put_flow(mut c:Cell,vx:f64,vz:f64) {
+    c.vx=(vx*ONE_FLOW).to_i32()
+    c.vz=(vz*ONE_FLOW).to_i32()
+}
+
+priv fn visit_water(mut t:Tape,mut w:Water) {
+    t.word(mut w.ponds)
+    t.word(mut w.works)
+    t.word(mut w.used)
+    t.word(mut w.swims)
+    t.real(mut w.began)
+    t.real(mut w.added)
+    t.real(mut w.drained)
+    for i in 0u64..PONDS {
+        t.real(mut w.pond[i].x)
+        t.real(mut w.pond[i].z)
+        t.real(mut w.pond[i].step)
+        t.real(mut w.pond[i].floor)
+        t.word(mut w.pond[i].first)
+        t.word(mut w.pond[i].nx)
+        t.word(mut w.pond[i].nz)
+        t.number(mut w.pond[i].tint)
+    }
+    for i in 0u64..WORKS {
+        t.number(mut w.work[i].part)
+        t.word(mut w.work[i].who)
+        t.word(mut w.work[i].link)
+        t.number(mut w.work[i].flow)
+        t.number(mut w.work[i].level)
+        t.number(mut w.work[i].weight)
+        t.word(mut w.work[i].moored)
+        t.word(mut w.work[i].on)
+    }
+    t.reals(mut w.sail_x)
+    t.reals(mut w.sail_y)
+    t.reals(mut w.sail_z)
+    for i in 0u64..POND_CELLS {
+        t.real(mut w.cells[i].bed)
+        t.real(mut w.cells[i].h)
+        t.number(mut w.cells[i].vx)
+        t.number(mut w.cells[i].vz)
+    }
+}
+
+/// The part of the system table. Columns as named here.
+pub const W_ID:u64 = 0
+pub const W_PART:u64 = 1
+pub const W_WIDTH:u64 = 2
+pub const W_LENGTH:u64 = 3
+pub const W_GRID:u64 = 4
+pub const W_FLOOR:u64 = 5
+pub const W_LEVEL:u64 = 6
+pub const W_FLOW:u64 = 7
+pub const W_LINK:u64 = 8
+pub const W_WEIGHT:u64 = 9
+pub const W_MOORED:u64 = 10
+pub const W_TINT:u64 = 11
+
+priv fn water_system() -> System {
+    let words:Vec<str> = [n.clone() for n in WATER_PARTS]
+    System { name:"water",key:"id",most:PONDS+WORKS,
+        note:"Water that flows. Walls and closed doors hold it, open doors let it pass. See SYSTEMS.md",
+        fields:[Field { name:"id",kind:"id",low:1,high:ID_LIMIT,usual:0,note:"Placement" },
+                Field { name:"part",kind:"enum",low:0,high:6,usual:-1,names:words,
+                        note:"fill: level at the start inside a basin. float: crate, platform. gauge: zone entered by water" },
+                whole("width",10,5120,80,"0.1 m","Along x"),
+                whole("length",10,5120,80,"0.1 m","Along z"),
+                whole("grid",5,80,5,"0.1 m","Cell. 2048 in a scene"),
+                whole("floor",0,500,0,"0.1 m","Above the ground"),
+                whole("level",-60,660,0,"0.1 m","Above the ground, or below in a bed. A source or drain stops there"),
+                whole("flow",1,2000,10,"0.1 m³/s","Of a pipe at 1 m difference"),
+                Field { name:"link",kind:"id",low:0,high:ID_LIMIT,note:"Other end of a pipe" },
+                whole("weight",5,500,50,"percent","Over 100 sinks"),
+                yes_no("moored",0,"Up and down only"),
+                Field { name:"tint",kind:"colour",low:-1,high:16777215,usual:-1,note:"Of a basin" }] }
+}
+
+// ---- Tick 0 ----------------------------------------------------------------
+
+priv fn placed_at(s:State,id:i32) -> u32 {
+    for i in 0u64..s.base.to_u64() { if s.objects[i].id==id.to_u32() { return i.to_u32()+1 } }
+    0
+}
+
+/// Cells of a basin along one side. The check has made sure that they fit.
+priv fn cells_along(size:i32,grid:i32) -> u32 { (size/grid).to_u32() }
+
+priv fn start_water(mut s:State,rows:Vec<Vec<i32>>) {
+    for r in rows {
+        let who=placed_at(s,r[W_ID])
+        if who==0 { continue }
+        if r[W_PART]!=PART_BASIN {
+            let n=s.parts.water.works.to_u64()
+            if n>=WORKS { continue }
+            s.parts.water.work[n]=Work { part:r[W_PART],who,link:placed_at(s,r[W_LINK]),flow:r[W_FLOW],level:r[W_LEVEL],
+                                         weight:r[W_WEIGHT],moored:r[W_MOORED].to_u32() }
+            s.parts.water.works+=1
+            continue
+        }
+        let n=s.parts.water.ponds.to_u64()
+        let nx=cells_along(r[W_WIDTH],r[W_GRID])
+        let nz=cells_along(r[W_LENGTH],r[W_GRID])
+        if n>=PONDS || (s.parts.water.used+nx*nz).to_u64()>POND_CELLS { continue }
+        let i=(who-1).to_u64()
+        let p=Pond { x:s.objects[i].x-tenths(r[W_WIDTH])*0.5,z:s.objects[i].z-tenths(r[W_LENGTH])*0.5,step:tenths(r[W_GRID]),
+                     floor:tenths(r[W_FLOOR]),first:s.parts.water.used,nx,nz,tint:r[W_TINT] }
+        s.parts.water.pond[n]=p
+        s.parts.water.ponds+=1
+        s.parts.water.used+=nx*nz
+        for k in p.first.to_u64()..s.parts.water.used.to_u64() {
+            let bed=p.floor
+            // The bare bed never changes, so it is asked once.
+            if uses(s,BEDS) && p.floor<=0.0 {
+                let at=(k-p.first.to_u64()).to_u32()
+                let bank=bed_at(s,p.x+((at%nx).to_f64()+0.5)*p.step,p.z+((at/nx).to_f64()+0.5)*p.step)
+                lay_bare(mut s.parts.beds,k,bank)
+                bed=bare_bed(s.parts.beds,k)
+            }
+            s.parts.water.cells[k].bed=bed
+        }
+    }
+    raise_beds(mut s,Land {},BED_TOP)
+    for r in rows {
+        if r[W_PART]!=PART_BASIN { continue }
+        for n in 0u64..s.parts.water.ponds.to_u64() {
+            let p=s.parts.water.pond[n]
+            let i=(placed_at(s,r[W_ID])-1).to_u64()
+            if pond_at(s,s.objects[i].x,s.objects[i].z)!=.Some(n) { continue }
+            for k in p.first.to_u64()..pond_end(p) { stand_water(mut s,k,tenths(r[W_LEVEL])) }
+        }
+    }
+    for n in 0u64..s.parts.water.works.to_u64() {
+        let w=s.parts.water.work[n]
+        if w.part==PART_FILL { fill_from(mut s,(w.who-1).to_u64(),tenths(w.level)) }
+    }
+    s.parts.water.began=pond_volume(s.parts.water)
+    set_afloat(mut s)
+}
+
+priv fn pond_end(p:Pond) -> u64 { (p.first+p.nx*p.nz).to_u64() }
+
+priv fn stand_water(mut s:State,k:u64,level:f64) {
+    s.parts.water.cells[k].h=larger(0.0,level-s.parts.water.cells[k].bed)
+}
+
+/// One level for all columns that water at this level can reach from here.
+priv fn fill_from(mut s:State,i:u64,level:f64) {
+    let n=pond_at(s,s.objects[i].x,s.objects[i].z) ?? return
+    let p=s.parts.water.pond[n]
+    let from=cell_in(p,s.objects[i].x,s.objects[i].z)
+    let seen=[false;2048]
+    let open=[0u32;2048]
+    let top=0u64
+    seen[from]=true
+    open[0]=from.to_u32()
+    let left=1u64
+    while top<left {
+        let k=open[top].to_u64()
+        top+=1
+        stand_water(mut s,k,level)
+        if s.parts.water.cells[k].bed>=level { continue }
+        let at=k-p.first.to_u64()
+        let nx=p.nx.to_u64()
+        let next=[if at%nx>0 { k-1 } else { k },if at%nx+1<nx { k+1 } else { k },
+                  if at>=nx { k-nx } else { k },if at/nx+1<p.nz.to_u64() { k+nx } else { k }]
+        for q in next {
+            if seen[q] || s.parts.water.cells[q].bed>=level { continue }
+            seen[q]=true
+            open[left]=q.to_u32()
+            left+=1
+        }
+    }
+}
+
+// ---- Where water is --------------------------------------------------------
+
+/// The basin over this place.
+priv fn pond_at(s:State,x:f64,z:f64) -> Option<u64> {
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        if x>=p.x && z>=p.z && x<p.x+p.step*p.nx.to_f64() && z<p.z+p.step*p.nz.to_f64() { return .Some(n) }
+    }
+    .None
+}
+
+/// The number of the column under a place inside basin p.
+priv fn cell_in(p:Pond,x:f64,z:f64) -> u64 {
+    let ix=std.num.min(((x-p.x)/p.step).to_u32(),p.nx-1)
+    let iz=std.num.min(((z-p.z)/p.step).to_u32(),p.nz-1)
+    (p.first+iz*p.nx+ix).to_u64()
+}
+
+/// The water at one place. `level` is its surface and `bed` what lies under
+/// it, both in metres above the ground. vx and vz are its flow in m/s.
+@derive(Copy)
+pub struct Wet {
+    pub there:bool = false
+    pub level:f64 = 0.0
+    pub bed:f64 = 0.0
+    pub vx:f64 = 0.0
+    pub vz:f64 = 0.0
+}
+
+/// Read by the rules, by code of a project and by hosts. Between the middles
+/// of the four nearest wet columns everything changes evenly.
+pub fn water_at(s:State,x:f64,z:f64) -> Wet {
+    if !uses(s,WATER) || !(x.abs()<=WORLD && z.abs()<=WORLD) { return Wet {} }
+    let p=s.parts.water.pond[pond_at(s,x,z) ?? return Wet {}]
+    let gx=limit((x-p.x)/p.step-0.5,0.0,(p.nx-1).to_f64())
+    let gz=limit((z-p.z)/p.step-0.5,0.0,(p.nz-1).to_f64())
+    let ix=gx.to_u32()
+    let iz=gz.to_u32()
+    let fx=gx-ix.to_f64()
+    let fz=gz-iz.to_f64()
+    let out=Wet { bed:s.parts.water.cells[cell_in(p,x,z)].bed }
+    if uses(s,BEDS) && p.floor<=0.0 { out.bed=larger(out.bed,bed_at(s,x,z)) }
+    let sum=0.0f64
+    for n in 0u32..4 {
+        let cx=ix+n%2
+        let cz=iz+n/2
+        let part=(if n%2==0 { 1.0-fx } else { fx })*(if n/2==0 { 1.0-fz } else { fz })
+        if part<=0.0 || cx>=p.nx || cz>=p.nz { continue }
+        let c=column(s.parts.water,(p.first+cz*p.nx+cx).to_u64())
+        if c.h<=BASIN_DRY { continue }
+        sum+=part
+        out.level+=part*(c.bed+c.h)
+        out.vx+=part*c.vx
+        out.vz+=part*c.vz
+    }
+    if sum<=0.0 { return Wet { bed:out.bed } }
+    out.there=true
+    out.level/=sum
+    out.vx/=sum
+    out.vz/=sum
+    out
+}
+
+pub fn World.water(w:World,x:f64,z:f64) -> Wet { water_at(w.s,x,z) }
+
+/// Cubic metres in all basins, summed so that thin films count too.
+pub fn pond_volume(w:Water) -> f64 {
+    let sum=0.0f64
+    let rest=0.0f64
+    for n in 0u64..w.ponds.to_u64() {
+        let p=w.pond[n]
+        for k in p.first.to_u64()..pond_end(p) {
+            let add=w.cells[k].h*p.step*p.step-rest
+            let total=sum+add
+            rest=(total-sum)-add
+            sum=total
+        }
+    }
+    sum
+}
+
+/// How far the volume is from what began, came and went, in m³.
+pub fn pond_error(w:Water) -> f64 { pond_volume(w)-(w.began+w.added-w.drained) }
+
+// ---- One tick --------------------------------------------------------------
+
+/// Before anything moves: gates and dams, then sources, drains and pipes,
+/// then the flow. Everything here follows from the state.
+@inline(never)
+priv fn flow_water(mut s:State,l:Land) {
+    raise_beds(mut s,l,BED_RATE)
+    for n in 0u64..s.parts.water.works.to_u64() { run_work(mut s,n) }
+    let sum=[WaterSum {};2048]
+    let cells=[Column {};2048]
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        let peak=0.0f64
+        let from=p.first.to_u64()
+        let count=pond_end(p)-from
+        for k in 0u64..count {
+            cells[k]=column(s.parts.water,from+k)
+            peak=larger(peak,cells[k].h)
+        }
+        if peak<=0.0 { continue }
+        let left=DT
+        let clamped=0u32
+        for _ in 0u32..POND_STEPS {
+            if left<=0.0 || peak<=0.0 { break }
+            let dt=smaller(left,0.4*p.step/(BASIN_SPEED+(GRAVITY_WATER*peak).sqrt()))
+            peak=water_advance(mut cells,p.nx.to_u64(),p.nz.to_u64(),mut sum,dt/p.step,mut clamped)
+            left-=dt
+        }
+        for k in 0u64..count {
+            s.parts.water.cells[from+k].h=cells[k].h
+            put_flow(mut s.parts.water.cells[from+k],cells[k].vx,cells[k].vz)
+        }
+    }
+}
+
+/// Does this thing stand in the way of water?
+priv fn dams(s:State,i:u64) -> bool {
+    if !present(s,i) || lighter(s,i) { return false }
+    let role=s.role[i]
+    if role==DOOR { return extra(s,i)<1.0 }
+    role==WALL || role==CRATE || role==PLATFORM || (role!=ENEMY && role!=ALLY && is_solid(s,i))
+}
+
+/// The bed follows whatever stands on the floor of a basin.
+priv fn raise_beds(mut s:State,l:Land,rate:f64) {
+    let want=[0.0f64;2048]
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        let dug=uses(s,BEDS) && p.floor<=0.0
+        for k in p.first.to_u64()..pond_end(p) { want[k]=if dug { bare_bed(s.parts.beds,k) } else { p.floor } }
+        if !l.hills || p.floor>0.0 { continue }
+        for at in 0u32..p.nx*p.nz {
+            want[(p.first+at).to_u64()]+=ground_at(l,p.x+((at%p.nx).to_f64()+0.5)*p.step,p.z+((at/p.nx).to_f64()+0.5)*p.step)
+        }
+    }
+    // From the lowest up, so a wall on a wall counts.
+    let list=[0u32;128]
+    let some=0u64
+    for i in 0u64..s.count.to_u64() {
+        if !dams(s,i) { continue }
+        let at=some
+        while at>0 && s.objects[list[at-1].to_u64()].y>s.objects[i].y {
+            list[at]=list[at-1]
+            at-=1
+        }
+        list[at]=i.to_u32()
+        some+=1
+    }
+    for a in 0u64..some {
+        let i=list[a].to_u64()
+        let b=block_of(s,i)
+        // A wall on the ground reaches down into a hollow, also where only its banks carry it.
+        let deep=uses(s,BEDS) && (s.role[i]==WALL || s.role[i]==DOOR) && (if risen(s) { !is(s.live[i],ALOFT) } else { s.home_y[i]<=0.0 })
+        for n in 0u64..s.parts.water.ponds.to_u64() { raise_under(s.parts.water.pond[n],b,deep,mut want) }
+    }
+    for k in 0u64..s.parts.water.used.to_u64() {
+        let bed=s.parts.water.cells[k].bed
+        s.parts.water.cells[k].bed=limit(want[k],bed-rate,bed+rate)
+    }
+}
+
+priv fn raise_under(p:Pond,b:Block,deep:bool,mut want:[f64]) {
+    // Even a thin wall takes a whole row of columns, or water would find a way
+    // between two of them.
+    let least=0.5*p.step*(b.cos.abs()+b.sin.abs())+0.001*p.step
+    let hx=larger(b.half_x-0.000001,least)
+    let hz=larger(b.half_z-0.000001,least)
+    let far=if b.round { larger(b.reach,0.71*p.step) } else { hx*b.cos.abs()+hz*b.sin.abs() }
+    let wide=if b.round { far } else { hx*b.sin.abs()+hz*b.cos.abs() }
+    let x0=limit((b.x-far-p.x)/p.step-0.5,0.0,p.nx.to_f64()).to_u32()
+    let x1=limit((b.x+far-p.x)/p.step+0.5,0.0,p.nx.to_f64()).to_u32()
+    let z0=limit((b.z-wide-p.z)/p.step-0.5,0.0,p.nz.to_f64()).to_u32()
+    let z1=limit((b.z+wide-p.z)/p.step+0.5,0.0,p.nz.to_f64()).to_u32()
+    let top=smaller(b.y+b.tall,larger(p.floor,b.y)+BED_TOP)
+    for iz in z0..z1 {
+        for ix in x0..x1 {
+            let dx=p.x+(ix.to_f64()+0.5)*p.step-b.x
+            let dz=p.z+(iz.to_f64()+0.5)*p.step-b.z
+            let (lx,lz)=local(b,dx,dz)
+            let inside=if b.round { squared(dx,dz)<=far*far } else { lx.abs()<=hx && lz.abs()<=hz }
+            let k=(p.first+iz*p.nx+ix).to_u64()
+            if inside && (deep || b.y<=want[k]+UNDERPASS) && top>want[k] { want[k]=top }
+        }
+    }
+}
+
+// ---- Sources, drains, pipes and gauges -------------------------------------
+
+/// The columns at the mouth of a source, drain or pipe: under its placement,
+/// at most 25, and none on top of a wall.
+priv struct Mouth {
+    cells:[u32;25] = [0;25]
+    count:u64 = 0
+    area:f64 = 0.0                       // of one column
+    level:f64 = 0.0                      // mean surface, or the bed where it is dry
+    water:f64 = 0.0                      // m³ in all of them
+}
+
+priv fn mouth_of(s:State,i:u64) -> Option<Mouth> {
+    let x=s.objects[i].x
+    let z=s.objects[i].z
+    let p=s.parts.water.pond[pond_at(s,x,z) ?? return .None]
+    let middle=cell_in(p,x,z)
+    let bed=s.parts.water.cells[middle].bed
+    let m=Mouth { area:p.step*p.step }
+    let at=middle-p.first.to_u64()
+    let (cx,cz)=((at%p.nx.to_u64()).to_i32(),(at/p.nx.to_u64()).to_i32())
+    let far=smaller(2.0,smaller(s.half_x[i],s.half_z[i])/p.step+0.001).to_i32()
+    for iz in std.num.max(0,cz-far)..=std.num.min(p.nz.to_i32()-1,cz+far) {
+        for ix in std.num.max(0,cx-far)..=std.num.min(p.nx.to_i32()-1,cx+far) {
+            let k=p.first+iz.to_u32()*p.nx+ix.to_u32()
+            let c=s.parts.water.cells[k.to_u64()]
+            // The bed of a stream is uneven everywhere, that of a basin only where things stand.
+            if c.bed>bed+(if uses(s,BEDS) { 0.6 } else { 0.01 }) { continue }
+            m.cells[m.count]=k
+            m.count+=1
+            m.level+=c.bed+c.h
+            m.water+=c.h*m.area
+        }
+    }
+    m.level/=m.count.to_f64()
+    .Some(move m)
+}
+
+/// Doors and switches work while they are open or down, all else while it is there.
+priv fn running(s:State,i:u64) -> bool {
+    present(s,i) && ((s.role[i]!=DOOR && s.role[i]!=SWITCH) || is(s.live[i],OPEN))
+}
+
+/// Fresh water comes without a speed of its own.
+priv fn pour_in(mut s:State,m:Mouth,volume:f64) {
+    let add=volume/(m.area*m.count.to_f64())
+    for n in 0u64..m.count {
+        let k=m.cells[n].to_u64()
+        let was=s.parts.water.cells[k].h
+        let h=was+add
+        s.parts.water.cells[k].h=h
+        let c=column(s.parts.water,k)
+        put_flow(mut s.parts.water.cells[k],c.vx*was/h,c.vz*was/h)
+    }
+}
+
+priv fn take_out(mut s:State,m:Mouth,volume:f64) {
+    let stay=1.0-volume/m.water
+    for n in 0u64..m.count { s.parts.water.cells[m.cells[n].to_u64()].h*=stay }
+}
+
+/// Less flow in the last 20 cm, or the troughs of waves would fill a basin too far.
+priv fn ease(left:f64) -> f64 { limit(left*5.0,0.05,1.0) }
+
+/// Levels in the hollow of a stream count from the land around it. A column
+/// knows its bed with the land and without, so the difference is the land.
+priv fn land_under(s:State,i:u64) -> f64 {
+    if !risen(s) || !uses(s,BEDS) { return 0.0 }
+    let n=pond_at(s,s.objects[i].x,s.objects[i].z) ?? return 0.0
+    let k=cell_in(s.parts.water.pond[n],s.objects[i].x,s.objects[i].z)
+    let bare=bare_bed(s.parts.beds,k)
+    if bare<0.0 { s.parts.water.cells[k].bed-bare } else { 0.0 }
+}
+
+priv fn run_work(mut s:State,n:u64) {
+    let w=s.parts.water.work[n]
+    if w.part==PART_FILL || w.part==PART_FLOAT { return }
+    let i=(w.who-1).to_u64()
+    if !running(s,i) { return }
+    let m=mouth_of(s,i) ?? return
+    let level=tenths(w.level)+land_under(s,i)
+    let most=tenths(w.flow)*DT
+    let wide=m.area*m.count.to_f64()
+    match w.part {
+        PART_SOURCE => {
+            let volume=smaller(most*ease(level-m.level),(level-m.level)*wide)
+            if volume<=0.000001 { return }
+            pour_in(mut s,m,volume)
+            s.parts.water.added+=volume
+        }
+        PART_DRAIN => {
+            // Half of what is here at most, so no column runs below its bed.
+            let volume=smaller(most*ease(m.level-level),smaller((m.level-level)*wide,m.water*0.5))
+            if volume<=0.000001 { return }
+            take_out(mut s,m,volume)
+            s.parts.water.drained+=volume
+        }
+        PART_PIPE => {
+            let k=(w.link-1).to_u64()
+            let o=mouth_of(s,k) ?? return
+            // Water has to stand over the higher end.
+            let sill=larger(s.objects[i].y,s.objects[k].y)
+            let head=larger(m.level,sill)-larger(o.level,sill)
+            let least=smaller(wide,o.area*o.count.to_f64())
+            let volume=smaller(most*head.abs().sqrt(),0.25*head.abs()*least)
+            volume=smaller(volume,(if head>0.0 { m.water } else { o.water })*0.5)
+            if volume<=0.000001 { return }
+            if head>0.0 {
+                take_out(mut s,m,volume)
+                pour_in(mut s,o,volume)
+            } else {
+                take_out(mut s,o,volume)
+                pour_in(mut s,m,volume)
+            }
+        }
+        _ => {
+            if w.on==1 && m.level<level-0.05 { s.parts.water.work[n].on=0 }
+            if w.on==1 || m.level<level || m.water<=0.0 { return }
+            s.parts.water.work[n].on=1
+            step_inside(mut s,i)
+            open_way(mut s,i)
+        }
+    }
+}
+
+/// What a zone does with its link, as in touch_all.
+priv fn open_way(mut s:State,i:u64) {
+    if s.link[i]==0 { return }
+    let k=(s.link[i]-1).to_u64()
+    if s.role[k]==DOOR { set_door(mut s,k,true) } else { show(mut s,k,true) }
+}
+
+/// A gauge waits for water and not for feet.
+priv fn gauges(s:State,i:u64) -> bool {
+    if !uses(s,WATER) { return false }
+    for n in 0u64..s.parts.water.works.to_u64() {
+        let w=s.parts.water.work[n]
+        if w.part==PART_GAUGE && w.who==i.to_u32()+1 { return true }
+    }
+    false
+}
+
+// ---- Loaded states ---------------------------------------------------------
+
+priv fn sound_water(s:State,o:State) -> bool {
+    let w=s.parts.water
+    let v=o.parts.water
+    if w.ponds!=v.ponds || w.works!=v.works || w.used!=v.used || w.swims>1 ||
+       // A version whose walls reached less deep began with a little more or less water.
+       !(w.began>=v.began*0.5-1.0 && w.began<=v.began*2.0+1.0) ||
+       !(w.added>=0.0 && w.added<1.0e13) || !(w.drained>=0.0 && w.drained<1.0e13) { return false }
+    for n in 0u64..PONDS {
+        let (a,b)=(w.pond[n],v.pond[n])
+        if a.x!=b.x || a.z!=b.z || a.step!=b.step || a.floor!=b.floor || a.first!=b.first || a.nx!=b.nx || a.nz!=b.nz || a.tint!=b.tint { return false }
+        for k in a.first.to_u64()..pond_end(a) {
+            let c=column(w,k)
+            if !water_valid(c) || !(c.bed>=a.floor-(if uses(s,BEDS) { BED_DEEP } else { 0.0 }) && c.bed<=a.floor+BED_TOP) && !(risen(s) && bounded(c.bed,WORLD)) { return false }
+        }
+    }
+    for n in 0u64..WORKS {
+        let (a,b)=(w.work[n],v.work[n])
+        if a.part!=b.part || a.who!=b.who || a.link!=b.link || a.flow!=b.flow || a.level!=b.level || a.weight!=b.weight || a.moored!=b.moored ||
+           a.on>1 || (a.on==1 && a.part!=PART_GAUGE) { return false }
+    }
+    for i in 0u64..MAX_OBJECTS {
+        if !bounded(w.sail_x[i],SAIL_MOST) || !bounded(w.sail_y[i],SAIL_MOST) || !bounded(w.sail_z[i],SAIL_MOST) { return false }
+    }
+    for k in 0u64..POND_CELLS {
+        let c=w.cells[k]
+        if k>=w.used.to_u64() && (c.bed!=0.0 || c.h!=0.0 || c.vx!=0 || c.vz!=0) { return false }
+    }
+    // Water cannot come from nowhere, not even in a save.
+    pond_error(w).abs()<=0.001*larger(1.0,w.began+w.added)
+}

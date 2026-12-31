@@ -46,6 +46,30 @@ priv fn fair() -> Doc {
     d
 }
 
+test "observing a scripted tick includes hurt before and after step without changing the game" {
+    for prior in [true,false] {
+        let a=opened(fair())
+        let b=opened(fair())
+        let log=HitLog { inspect_contacts:true }
+        for t in 1..=3 {
+            let trace=observe_world(mut a,move log)
+            assert a.open_tick() && b.open_tick()
+            if prior && t==1 { assert a.hurt(1,2,3) && b.hurt(1,2,3) }
+            a.step(a.keys(0,0,0))
+            b.step(b.keys(0,0,0))
+            if !prior && t==1 { assert a.hurt(1,2,3) && b.hurt(1,2,3) }
+            a.close_tick()
+            b.close_tick()
+            log=finish_world(mut a,move trace)
+            assert a.observer==0 && log.inspect_contacts && digest(a.state())==digest(b.state())
+            if t==1 {
+                assert log.hits.len()==1 && log.hits[0].kind==HIT_GAME
+                assert log.hits[0].before-log.hits[0].after==2
+            } else { assert log.hits.is_empty() }
+        }
+    }
+}
+
 test "a project without ideas of its own plays exactly our rules" {
     let d=fair()
     let s=begin(d)
@@ -174,10 +198,10 @@ test "directions, looks and sounds arrive as they were given" {
     let w=opened(fair())
     let chance=Chance { roll:9 }
     for n in 0u32..2000 {
-        // Free bits are not kept, and without bit 8 there is no direction.
+        // Bits 3 to 7 are an offer. Without bit 8 there is no direction.
         let bits=(chance.any()*4096+chance.any()).to_u32()
         let keys=w.keys(0,0,bits)
-        let want=if (bits&256)!=0 { bits&4294967047 } else { bits&7 }
+        let want=if (bits&256)!=0 { bits } else { bits&255 }
         std.r#test.assert_eq("bits $n",bits_of(keys),want)
         assert keys.turn>=0.0 && keys.turn<360.0 && keys.tilt.abs()<=90.0
     }
@@ -187,4 +211,42 @@ test "directions, looks and sounds arrive as they were given" {
     assert w.happened(E_SOUND_AT,6) && w.happened(E_SOUND,64)
     w.music(3)
     assert sounds(w.state())[0]==3
+}
+
+test "held choices match direct play through game code and a save" {
+    let (d,_,_)=stall()
+    let s=begin(d)
+    let w=opened(d)
+    let inputs=[0i32,1,1,1,1,1,0,1,2,2,2,0,1]
+    let edges=[0i32,1,0,0,0,0,0,1,2,0,0,0,1]
+    for t in 0u64..inputs.len() {
+        let bits=pick_bits(inputs[t])
+        assert w.keys(0,0,bits).pick==edges[t]
+        assert step(mut s,0,0,bits)
+        plain(mut w,0,0,bits)
+        std.r#test.assert_eq("button history on tick ${t+1}",digest(w.state()),digest(s))
+        if t==2 {
+            let copy=dump(w.state())
+            assert w.load(copy,bytes_of(d))
+        }
+    }
+    assert w.state().score==10 && w.state().inventory[0]==0
+    assert !w.happened(EVENT_BUY,0)
+}
+
+test "held choices vetoed in game code stay vetoed until release" {
+    let (d,_,_)=stall()
+    let w=opened(d)
+    plain(mut w,0,0,0)
+    for t in 1i32..5 {
+        let keys=w.keys(0,0,pick_bits(1))
+        if t==1 { assert keys.pick==1; keys.pick=0 } else { assert keys.pick==0 }
+        assert w.open_tick()
+        w.step(keys)
+        w.close_tick()
+        assert w.state().score==0 && w.state().inventory[0]==10 && !w.happened(EVENT_BUY,0)
+    }
+    plain(mut w,0,0,0)
+    plain(mut w,0,0,pick_bits(1))
+    assert w.state().score==5 && w.state().inventory[0]==7 && w.happened(EVENT_BUY,0)
 }

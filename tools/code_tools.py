@@ -22,12 +22,11 @@ DESKTOP = True
 SAVED = 512 << 10
 TOKEN = r"[0-9]{19}-[0-9a-f]{12}\.code"
 FILE = r"[a-z][a-z0-9_]{0,63}\.blood"
-WORLD = "Own code does not work in a game inside a large world in this version. Take out the folder game, or the large world."
 
 
 def cache_of(root):
     """Builds are kept beside the projects. root may be a private copy inside the library."""
-    library = next((folder.parent for folder in root.parents if folder.name.startswith(".mcp-")), root.parent)
+    library = next((folder.parent for folder in root.parents if folder.name.startswith(pm.WORK)), root.parent)
     return library / ".mcp-code"
 
 
@@ -42,7 +41,8 @@ def state(root):
         files = game_code.sources(root)
     except ValueError as error:
         return {"code": {"problem": str(error)}}
-    return {"code": {"hash": game_code.code_hash(files), "files": sorted(files), "guide": "GAMECODE.md"}} if files else {}
+    return {"code": {"hash": game_code.code_hash(files), "files": sorted(files), "guide": "GAMECODE.md",
+                     "save_format": game_code.save_format(files)}} if files else {}
 
 
 def stage(root, dest):
@@ -67,8 +67,6 @@ def built(sdk, project):
     files = game_code.sources(project.root)
     if not files:
         return None
-    check(len(project.levels) == 1, "Own code works in games with one level in this version. This game has several.")
-    check(not pm.world_module().in_game(project), WORLD)
     made = known(sdk, project, files)
     check(made, "The code in game/ was not built yet or its build changed. Call project_code with action=build first.")
     return made
@@ -107,30 +105,12 @@ def findings(sdk, project):
         found["issues"].append({"code": "own_code", "message": str(error)})
         return found
     if files:
-        if len(project.levels) > 1:
-            found["issues"].append({"code": "own_code", "message": "Own code works in games with one level in this version."})
-        if pm.world_module().in_game(project):
-            found["issues"].append({"code": "own_code", "message": WORLD})
         for e in game_code.check(sdk, project.root, cache_of(project.root))["errors"]:
             found["issues"].append({"code": "own_code", "message": told([e]) + (f" {e['hint']}" if e.get("hint") else "")})
         if not found["issues"] and not known(sdk, project, files):
             found["warnings"].append({"code": "own_code", "message": "The code in game/ compiles and is not built yet. project_code action=build "
                                                                      "does that. Replay, playtest and export need it."})
     return found
-
-
-def put(folder, files):
-    """Make the .blood files of game/ exactly these. Everything else in the folder stays."""
-    folder.mkdir(exist_ok=True)
-    pm.directory(folder)
-    for name, data in files.items():
-        if not (folder / name).is_file() or (folder / name).read_bytes() != data:
-            release.atomic_write_text(folder / name, data.decode())
-    for path in list(folder.glob("*.blood")):
-        if path.name not in files:
-            path.unlink()
-    if not any(folder.iterdir()):
-        folder.rmdir()
 
 
 def restore(root, token):
@@ -158,9 +138,9 @@ def save(root, old, new):
     token = f"{time.time_ns():019d}-{game_code.code_hash(old)[:12]}.code"
     release.atomic_write_text(history / token, text)
     try:
-        put(root / "game", new)
+        # Everything else in the folder stays.
+        pm.put_all(root, {f"game/{name}": new.get(name) for name in sorted({*old, *new}) if old.get(name) != new.get(name)})
     except BaseException:
-        put(root / "game", old)
         (history / token).unlink()
         raise
     return token
@@ -174,7 +154,8 @@ def tokens(root):
 def answer(sdk, root, project, files):
     return {"project": root.name, "revision": project.revision, "code": game_code.code_hash(files) if files else None,
             "files": {name: len(data.decode().splitlines()) for name, data in sorted(files.items())},
-            "built": bool(files) and known(sdk, project, files) is not None}
+            "built": bool(files) and known(sdk, project, files) is not None,
+            **({"save_format": game_code.save_format(files)} if files else {})}
 
 
 def tool(sdk, root, args, tmp):
@@ -183,7 +164,8 @@ def tool(sdk, root, args, tmp):
     needs = {"write": {"files"}, "restore": {"token"}, "build": {"code"}}.get(action, set())
     takes = needs | {"read": {"names"}, "write": {"code"}, "restore": {"code"}}.get(action, set())
     given = args.keys() - {"project", "action"}
-    check(needs <= given and given <= takes, f"{action} takes " + (", ".join(sorted(takes)) or "nothing else") + ".")
+    check(needs <= given and given <= takes, f"{action} takes " + (", ".join(sorted(takes)) or "nothing else") + "."
+          + (" It is the hash that the last read or write returned." if "code" in needs - given else ""))
     with pm.lock(root, action in ("write", "restore")):
         project = pm.Project(root)
         check(project.doc.get("play") == "game", "This needs a game project. Call project_make_game first, or create one with template=game.")
@@ -194,7 +176,6 @@ def tool(sdk, root, args, tmp):
                                            ": this project has no code in game/ yet. Leave code out."))
         extra = {}
         if action in ("write", "restore"):
-            check(len(project.levels) == 1, "Own code works in games with one level in this version. This game has several.")
             if action == "write":
                 names = [f["name"] for f in args["files"]]
                 check(len(set(names)) == len(names), "Two files have the same name.")

@@ -1,0 +1,56 @@
+namespace play
+
+/// How a crowd does over the ticks that `census` has seen. For tests and tools.
+pub struct Census {
+    pub here:i32 = 0                    // in the world now
+    pub closest:f64 = 100.0             // of any two, as a part of their two radii
+    pub deepest:f64 = 0.0               // metres into a solid
+    pub leap:f64 = 0.0                  // farthest in one tick
+    pub pace:f64 = 0.0                  // average of those who go somewhere
+    pub idle:i32 = 0                    // who want to go and do not
+}
+
+/// Look at everybody in this tick.
+pub fn census(s:State,l:Land,mut out:Census) {
+    let c=s.parts.crowd
+    let near=Solids {}
+    gather(s,mut near)
+    out.here=0
+    out.idle=0
+    let speed=0.0f64
+    let going=0.0f64
+    let n=c.count.to_u64()
+    let first=0u64
+    let r:Vec<f64> = []
+    for g in 0u64..c.groups.to_u64() {
+        let f=folk_of(s,c,g,first)
+        for _ in 0u64..f.count { r.push(f.r) }
+        first+=f.count
+    }
+    for i in 0u64..n {
+        let p=c.people[i]
+        if doing(p)==AWAY { continue }
+        out.here+=1
+        let x=metric(stand_x(p,s.tick))
+        let z=metric(stand_z(p,s.tick))
+        // Whoever is on the way out shrinks where it stands.
+        if doing(p)==LEAVING { continue }
+        for k in 0u64..near.count {
+            let b=block_of(s,near.list[k].to_u64())
+            if b.y<1.0 && !one_way(s,near.list[k].to_u64()) { out.deepest=larger(out.deepest,way_out(b,x,z,r[i]).2) }
+        }
+        for b in blocks_in(l,x-1.0,z-1.0,x+1.0,z+1.0) { if b.y<1.0 { out.deepest=larger(out.deepest,way_out(b,x,z,r[i]).2) } }
+        for j in 0u64..i {
+            let q=c.people[j]
+            if doing(q)==AWAY { continue }
+            out.closest=smaller(out.closest,distance(x-metric(stand_x(q,s.tick)),z-metric(stand_z(q,s.tick)))/(r[i]+r[j]))
+        }
+        let v=distance(metric(p.dx),metric(p.dz))
+        out.leap=larger(out.leap,v)
+        if doing(p)!=GOING { continue }
+        speed+=v*120.0
+        going+=1.0
+        if stuck(p)>20 { out.idle+=1 }
+    }
+    out.pace=speed/larger(1.0,going)
+}

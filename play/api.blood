@@ -23,10 +23,22 @@ pub fn step_in(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land) ->
 /// tick leave the log empty. Reuse the same log across calls.
 pub fn step_observed(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land,mut log:HitLog) -> i32 {
     clear_hits(mut log)
+    if land.is_empty() {
+        let near=Solids {}
+        return if tick(mut s,stick_x,stick_z,buttons,mut near,mut log) { 1 } else { 0 }
+    }
+    if land.whole() { return step_whole(mut s,stick_x,stick_z,buttons,mut land,mut log) }
+    step_back(mut s,stick_x,stick_z,buttons,mut land,mut log)
+}
+
+/// With a copy to go back to. On its own, because even an unused copy costs
+/// every tick its place on the stack.
+@inline(never)
+priv fn step_back(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land,mut log:HitLog) -> i32 {
     let before=s.clone()
     // A cold load or an earlier save may use entirely different filters.
     // Reconstruct before any query, including the first spawn correction.
-    if !land.is_empty() { land.sync_scenery(s) }
+    land.sync_scenery(s)
     // A camera or a tool may have looked for a square since the last tick.
     land.missed.set(false)
     let near=Solids { land:std.mem.replace(mut land,Land {}) }
@@ -39,7 +51,20 @@ pub fn step_observed(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:La
     }
     // All rules in the tick see the same solids. Publish only after the
     // complete tick commits. WAIT keeps the preceding mask and counts.
-    if fine && !land.is_empty() && s.seen!=before.seen { land.sync_scenery(s) }
+    if fine && (s.parts.used!=0 || s.seen!=before.seen) { land.sync_scenery(s) }
+    if fine { 1 } else { 0 }
+}
+
+/// The same where nothing can be missing: no copy to go back to. Tools that
+/// play a whole world many times live from this.
+priv fn step_whole(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut land:Land,mut log:HitLog) -> i32 {
+    let seen=s.seen
+    land.sync_scenery(s)
+    let near=Solids { land:std.mem.replace(mut land,Land {}) }
+    let fine=tick(mut s,stick_x,stick_z,buttons,mut near,mut log)
+    land=std.mem.replace(mut near.land,Land {})
+    land.missed.set(false)
+    if fine && (s.parts.used!=0 || s.seen!=seen) { land.sync_scenery(s) }
     if fine { 1 } else { 0 }
 }
 
@@ -57,17 +82,27 @@ priv fn turn(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut near:Solids,mut
     let x=std.num.clamp(stick_x,-100,100)
     let z=std.num.clamp(stick_z,-100,100)
     // The start knew nothing about the scenery.
-    if s.tick==1 && !near.land.is_empty() { stand_clear(mut s,near.land) }
+    if s.no_ground==1 { near.land.hills=false }
+    if s.tick==1 && !near.land.is_empty() {
+        // Without a square below something the whole tick comes again.
+        if !rise(mut s,near.land) { return }
+        stand_clear(mut s,near.land)
+    }
+    // Asked here: the tables of these two take their place on the stack at the call.
+    if uses(s,STREAMING) { roam(mut s,mut near.land) }
+    if uses(s,WATER) { flow_water(mut s,near.land) }
     move_objects(mut s,mut near)
+    if uses(s,BODIES) { move_bodies(mut s,mut near) }
     let look:Option<(i32,i32)> = if s.by_look==1 { units_of(buttons) } else { .None }
     if look is .Some(l) { face_look(mut s,l) }
     let walking=s.grounded==1 && s.down_until==0 && (s.settings[0]==2 || x*x+(if s.settings[0]==0 { z*z } else { 0 })>64)
     let ride=s.support
     let impact=move_player(mut s,near,x,z,keys,mut log)
+    if uses(s,CROWD) { crowd(mut s,near) }
     attack(mut s,near,x*x+z*z<=64,keys,look)
     move_shots(mut s,near,mut log)
     touch_all(mut s,mut log)
-    emitters(mut s)
+    emitters(mut s,near.land)
     revive(mut s)
     let contact=foot_contact(mut s,walking,ride)
     let landing=if impact>0 && s.grounded==1 && alive(s) { impact } else { 0 }
@@ -82,10 +117,11 @@ priv fn turn(mut s:State,stick_x:i32,stick_z:i32,buttons:u32,mut near:Solids,mut
         log.foot=contact.1.to_u32()
         log.surface=placed_id(s,contact.0)
     }
-    run_rules(mut s,near.land,mut log,contact,landing)
+    let pick=pick_of(buttons)
+    run_rules(mut s,near.land,mut log,contact,landing,if pick==pick_of(s.buttons) { 0 } else { pick })
     end_loops(mut s)
     settle(mut s,mut log)
-    s.buttons=keys
+    s.buttons=keys|pick_bits(pick)
     s.last_dash=keys&1
     s.last_action=(keys/2)&1
     publish(mut s)

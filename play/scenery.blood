@@ -1,6 +1,6 @@
 namespace play
 
-pub const SCENERY_WORDS:u64 = 192
+pub const SCENERY_WORDS:u64 = 384
 
 // Only the authored rule counters are saved. They never go backwards
 // except when restoring an earlier save, entering a level or starting over.
@@ -13,13 +13,25 @@ priv fn scenery_key(s:State,i:u64) -> u64 {
     (square.to_u64()<<32)|id.to_u64()
 }
 
-/// Inspect up to 64 removals in authored order. The earliest rule in the
+/// Inspect up to 128 removals. The third number of a row is the rule, or 64 for
+/// an earlier level. Without the streaming system they are in authored order. The earliest rule in the
 /// table that fired for this square and ID owns its single output entry.
 /// Rows contain packed square, persistent placement ID and rule index.
 /// Read only the returned number of triples. A short buffer is unchanged.
 pub fn removed_scenery(s:State,mut rows:[u32]) -> u32 {
-    if rows.len()<SCENERY_WORDS { return 0 }
+    if rows.len()<(if uses(s,STREAMING) { SCENERY_WORDS } else { 192u64 }) { return 0 }
     let count=0u64
+    if uses(s,STREAMING) {
+        // Rules can also bring things back, and an earlier level may have
+        // removed them, so the state says it and not the counters of rules.
+        let r=s.parts.roam
+        for k in 0u64..r.clear.to_u64() {
+            rows[3*k]=r.cleared[2*k]
+            rows[3*k+1]=r.cleared[2*k+1]
+            rows[3*k+2]=for i in 0u64..s.rule_count.to_u64() { if scenery_key(s,i)==pair(r,k) { break i.to_u32() } } else { 64u32 }
+        }
+        return r.clear
+    }
     for i in 0u64..std.num.min(s.rule_count.to_u64(),MAX_RULES) {
         let key=scenery_key(s,i)
         if key==0 { continue }
@@ -43,6 +55,14 @@ pub fn Land.sync_scenery(mut l:Land,s:State) {
     l.removed.clear()
     l.removed_columns=0
     if l.is_empty() { return }
+    if absent_actors(s,mut l.away) {
+        for k in 0u64..s.parts.roam.clear.to_u64() {
+            let key=pair(s.parts.roam,k)
+            l.removed_columns|=1u64<<((key>>32)&63).to_u32()
+            l.removed.push(key)
+        }
+        return
+    }
     for i in 0u64..std.num.min(s.rule_count.to_u64(),MAX_RULES) {
         let key=scenery_key(s,i)
         if key==0 { continue }
@@ -55,12 +75,25 @@ pub fn Land.sync_scenery(mut l:Land,s:State) {
 /// of the named squares belongs in squares.scenery_targets, before packing.
 pub fn scenery_target(doc:Doc,world:[u8;32]) -> Option<Issue> {
     if world!=[0u8;32] { return .None }
+    if doc.table(STREAMING).is_some() {
+        return .Some(Issue { code:"system",id:0,message:"This level uses @streaming but has no large world beside it. Add the world or remove the system." })
+    }
     for i in 0u64..doc.rules.len() {
         let r=doc.rules[i]
-        if r[3]==REMOVE_SCENERY {
+        if world_action(r[3]) {
             return .Some(Issue { code:"scenery_target",id:r[4],
                 message:"Rule $i removes streamed placement ${r[4]}. Supply this level's world or remove the rule." })
         }
     }
     .None
+}
+
+/// These actions name something in a square: the ID in `object`, the square in `value`.
+pub fn world_action(action:i32) -> bool { action==REMOVE_SCENERY || action==RESTORE_SCENERY }
+
+/// Does this rule wait for one thing in a square, by the ID it has there?
+pub fn streamed_subject(doc:Doc,r:[i32;7]) -> bool {
+    if (r[0]!=ON_COLLECTED && r[0]!=ON_DEFEATED) || r[1]<=0 || doc.table(STREAMING).is_none() { return false }
+    for p in doc.items { if p.id==r[1] { return false } }
+    true
 }

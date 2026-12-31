@@ -42,6 +42,109 @@ class LevelTests(GameCase):
         self.level("copy", level=1, name="Crystal cave")
         self.level("add", name="The tower")
 
+    def draft_from(self, *edits):
+        if edits:
+            self.edit(1, *edits)
+        self.assertTrue(self.answer("check")["ok"])
+        original = self.scene.read_bytes()
+        revision = self.now()["revision"]
+        plan = self.level("add", name="Next", dry_run=True)
+        self.assertEqual(self.now()["revision"], revision)
+        self.assertFalse((self.root / "levels").exists())
+        done = self.level("add", name="Next")
+        self.assertEqual(self.scene.read_bytes(), original)
+        problems = {i["code"] for i in self.answer("check", level=2)["issues"]}
+        self.assertEqual(problems, {"no_goal", "no_lose"})
+        self.assertEqual([p["id"] for p in self.now(level=2)["instances"]], [HERO])
+        self.assertEqual(done["levels"], plan["levels"])
+        self.assertEqual(done["draft"], plan["draft"])
+        self.assertEqual(done["draft"]["kept"], [HERO])
+        self.assertIn(DRONE, done["draft"]["omitted"])
+        self.level("copy", name="Full", level=1)
+        self.assertEqual((self.root / "levels/full.pxs").read_bytes(), original)
+        self.assertTrue(self.answer("check", level=3)["ok"])
+        return project.Project(self.root).open(2).scene.game.systems, done["draft"]
+
+    STOPPED = {"op": "component", "id": DRONE, "role": "hazard", "motion": "still", "lift": 0, "value": 1}
+
+    def test_draft_from_starter(self):
+        self.draft_from()
+
+    def test_draft_with_stationary_hazard(self):
+        self.draft_from(self.STOPPED)
+
+    def test_draft_leaves_the_body_with_its_owner(self):
+        systems, _ = self.draft_from(self.STOPPED, {"op": "bodies", "id": DRONE, "mass": 30, "shape": "box"})
+        self.assertNotIn("bodies", systems)
+
+    def test_draft_leaves_another_figures_tuning_with_its_owner(self):
+        systems, _ = self.draft_from({"op": "figure", "id": GOAL, "stride": 125})
+        self.assertNotIn("figure", systems)
+
+    def test_draft_keeps_the_players_stride(self):
+        systems, _ = self.draft_from({"op": "figure", "id": HERO, "stride": 125})
+        self.assertEqual(systems["figure"][0]["stride"], 125)
+
+    def test_draft_forgets_a_missing_gaze_target(self):
+        systems, plan = self.draft_from({"op": "figure", "id": HERO, "look_at": DRONE})
+        self.assertEqual(systems["figure"][0]["look_at"], 0)
+        self.assertEqual(plan["cleared"], [{"id": HERO, "field": "figure.look_at", "was": DRONE}])
+
+    def test_draft_can_request_the_same_goal_as_studio(self):
+        self.edit(1, {"op": "figure", "id": HERO, "look_at": GOAL}, {"op": "figure", "id": GOAL, "stride": 125})
+        made = self.level("add", name="Blank", layout="starter")
+        self.assertEqual(made["draft"]["kept"], [HERO, GOAL])
+        self.assertFalse(made["draft"]["cleared"])
+        self.assertEqual([p["code"] for p in self.answer("check", level=2)["issues"]], ["no_lose"])
+        rows = project.Project(self.root).open(2).scene.game.systems["figure"]
+        self.assertEqual((rows[0]["look_at"], rows[1]["stride"]), (GOAL, 125))
+        self.edit(2, {"op": "game", "time_limit": 500})
+        self.assertTrue(self.answer("check")["ok"])
+        self.assertTrue(self.answer("playtest", level=2, styles=["expert"])["winnable"])
+
+    def test_draft_selects_a_source_before_inserting_and_rejects_ambiguous_requests(self):
+        self.level("copy", level=1, name="Second")
+        self.edit(2, {"op": "edit", "id": HERO, "name": "Ada"})
+        self.level("add", level=2, to=1, name="New")
+        self.assertEqual(self.now(level=1)["instances"][0]["name"], "Ada")
+        revision = self.now()["revision"]
+        for args in (dict(action="copy", name="Next", level=1, layout="player"),
+                     dict(action="add", name="Bad", layout="other"),
+                     dict(action="add", name="Bad", scene="missing.pxs", level=1),
+                     dict(action="add", name="Next", layout="starter", scene="missing.pxs")):
+            self.refuse("level", revision=revision, **args)
+        self.assertEqual(self.now()["revision"], revision)
+
+    def test_draft_is_reviewable_and_can_be_retried_after_a_lost_reply(self):
+        request = dict(action="add", name="Next", layout="starter", request_id="level_0001", revision=self.now()["revision"])
+        self.answer("level", **request, dry_run=True)
+        self.assertFalse((self.root / ".mcp-requests").exists())
+        saved = self.answer("level", **request)
+        self.assertFalse(saved["repeated"])
+        self.assertEqual(saved["base_revision"], request["revision"])
+        self.assertTrue(saved["snapshot"].endswith(".json"))
+        self.server = test_game_mcp.bridge.Server()
+        self.server.handle(test_game_mcp.request("initialize"))
+        again = self.answer("level", **dict(reversed(list(request.items()))))
+        self.assertTrue(again["repeated"])
+        for key in ("revision", "level", "levels", "snapshot", "request_id"):
+            self.assertEqual(again[key], saved[key])
+        for name, args in (("level", dict(request, name="Other")), ("patch", dict(revision=request["revision"],
+                request_id=request["request_id"], operations=[{"op": "light", "sun": 2}]))):
+            self.assertEqual(self.call_raw(name, **args)["structuredContent"]["error"], "request_conflict")
+        other = self.edit(1, {"op": "edit", "id": HERO, "name": "Ada"})
+        stale = self.call_raw("level", **request)["structuredContent"]
+        self.assertEqual(stale["error"], "stale_revision")
+        self.assertEqual(stale["applied_revision"], saved["revision"])
+        self.assertEqual(stale["revision"], other["revision"])
+        self.assertEqual(len(self.names()), 2)
+        undo = self.answer("revert", revision=other["revision"], snapshot=saved["snapshot"])
+        self.assertNotIn("levels", self.now())
+        self.assertEqual(self.now()["instances"][0]["name"], "Ada")
+        self.answer("revert", revision=undo["revision"], snapshot=undo["snapshot"])
+        self.assertEqual(len(self.names()), 2)
+        self.assertEqual(self.now(level=1)["instances"][0]["name"], "Ada")
+
     def test_the_list_changes_and_every_file_stays(self):
         first = self.scene.read_bytes()
         made = self.level("copy", level=1, name="Crystal cave")
@@ -184,6 +287,101 @@ class LevelTests(GameCase):
         self.answer("revert", revision=self.now()["revision"], snapshot=token)
         self.assertEqual(self.meta.read_bytes(), before)
 
+    def test_list_restore_preserves_a_peers_sound_and_a_newer_scene_edit_after_restart(self):
+        added = self.level("copy", level=1, name="Crystal cave")
+        self.edit(2, {"op": "edit", "id": HERO, "name": "Ada"})
+        changed = self.answer("sound", revision=self.now()["revision"], action="make",
+                              sounds=[dict(id=5, name="Bell", preset="coin")])
+        def restart():
+            self.server = test_game_mcp.bridge.Server()
+            self.server.handle(test_game_mcp.request("initialize"))
+        restart()
+        saved = self.meta.read_bytes()
+        sounds = json.loads(saved)["sounds"]
+        args = dict(revision=changed["revision"], snapshot=added["snapshot"])
+        plan = self.answer("revert", **args, dry_run=True)
+        self.assertEqual(self.meta.read_bytes(), saved)
+        undo = self.answer("revert", **args)
+        self.assertEqual(json.loads(self.meta.read_bytes()).get("sounds"), sounds)
+        self.assertFalse(self.names())
+        self.assertEqual(undo["levels"], plan["levels"])
+        self.assertEqual(len(undo["levels"]), 1)
+        restart()
+        self.answer("revert", revision=self.now()["revision"], snapshot=undo["snapshot"])
+        self.assertEqual(self.meta.read_bytes(), saved)
+        self.assertEqual(self.now(level=2)["instances"][0]["name"], "Ada")
+
+    def test_list_restore_refuses_an_overlapping_rename_or_a_missing_receipt(self):
+        added = self.level("copy", level=1, name="Crystal cave")
+        changed = self.level("rename", level=2, name="Another author")
+        self.assertIn("level list", self.refuse("revert", revision=changed["revision"], snapshot=added["snapshot"]))
+        path = self.root / ".mcp-history" / (changed["snapshot"] + ".refs")
+        proof = path.read_bytes()
+        path.unlink()
+        for kind in ("missing", "damaged", "link"):
+            if kind == "damaged":
+                path.write_bytes(proof[:-1])
+            if kind == "link":
+                path.unlink()
+                path.symlink_to(self.meta)
+            self.assertIn("receipt", self.refuse("revert", revision=changed["revision"], snapshot=changed["snapshot"]))
+        path.unlink()
+        path.write_bytes(proof)
+        self.answer("revert", revision=changed["revision"], snapshot=changed["snapshot"])
+        self.assertEqual(self.names()[1], ("Crystal cave", CAVE))
+
+    def test_legacy_level_snapshot_does_not_drop_others_and_remains_usable(self):
+        # Beta 1 stored the entire prior manifest with no proof of what came after.
+        before = self.meta.read_bytes()
+        old = "1790000000000000000-a1a2a3a4a5a6.json"
+        self.level("copy", level=1, name="Crystal cave")
+        (self.root / ".mcp-history" / old).write_bytes(before)
+        after = self.answer("sound", revision=self.now()["revision"], action="make", sounds=[dict(preset="wood")])
+        self.assertIn("other settings", self.refuse("revert", revision=after["revision"], snapshot=old))
+        self.answer("revert", revision=after["revision"], snapshot=after["snapshot"])
+        self.answer("revert", revision=self.now()["revision"], snapshot=old)
+        self.assertEqual(self.meta.read_bytes(), before)
+
+    def test_level_history_needs_two_places_and_survives_an_interrupted_rename(self):
+        self.level("copy", level=1, name="Crystal cave")
+        before = self.now()["revision"]
+        args = dict(revision=before, action="rename", level=2, name="Upper cave")
+        with patch.dict(project.STORAGE_LIMITS, {".mcp-history": 3}):
+            for action in ("rename", "remove"):
+                attempt = dict(args, action=action)
+                if action == "remove":
+                    del attempt["name"]
+                for dry in (True, False):
+                    self.assertIn("receipt", self.refuse("level", **attempt, dry_run=dry))
+        original = os.replace
+        def fail(path, target):
+            if Path(target) == self.meta:
+                raise OSError("simulated no space during publish")
+            return original(path, target)
+        with patch.object(os, "replace", fail):
+            self.refuse("level", **args)
+            self.refuse("level", revision=before, action="remove", level=1)
+        self.assertEqual(self.now()["revision"], before)
+        saved = self.answer("level", **args)
+        self.assertEqual(saved["levels"][1]["name"], "Upper cave")
+
+    def test_level_undo_rechecks_the_receipt_and_a_concurrent_peer_after_render(self):
+        done = self.level("copy", level=1, name="Crystal cave")
+        path = self.root / ".mcp-history" / (done["snapshot"] + ".refs")
+        proof = path.read_bytes()
+        args = dict(revision=done["revision"], snapshot=done["snapshot"])
+        self.render.side_effect = lambda *a, **kw: (path.write_bytes(proof[:-1]), b"x")[1]
+        self.assertIn("receipt changed", self.call("revert", **args, error=True)["content"][0]["text"])
+        path.write_bytes(proof)
+        peer = self.scene.read_bytes().replace(b"Hero", b"Ada")
+        if peer == self.scene.read_bytes():
+            peer += b"\n"
+        self.render.side_effect = lambda *a, **kw: (self.scene.write_bytes(peer), b"x")[1]
+        self.assertIn("Stale revision", self.call("revert", **args, error=True)["content"][0]["text"])
+        self.render.side_effect = None
+        self.assertEqual(self.names()[1], ("Crystal cave", CAVE))
+        self.assertEqual(self.scene.read_bytes(), peer)
+
     def test_check_covers_all_levels_or_one(self):
         self.three()
         whole = self.answer("check")
@@ -203,6 +401,36 @@ class LevelTests(GameCase):
         self.assertNotIn("no_attack", [i["code"] for i in after["issues"]])
         tried = self.answer("check", level=2, operations=[{"op": "light", "sun": 3}])
         self.assertEqual((tried["level"], tried["proposed"]), (2, True))
+
+    def test_goods_from_an_earlier_level_count_and_those_from_a_later_one_do_not(self):
+        self.level("copy", name="Harbor", level=1)
+        n = len(self.now()["game"]["rules"])
+        ticket = [{"op": "game", "win": []}, {"op": "rule", "index": n, "event": "has_a", "count": 5, "action": "win"}]
+        self.edit(2, *ticket)
+        alone = self.answer("check")
+        self.assertEqual([(i["level"], i["code"]) for i in alone["issues"]], [(2, "unwinnable")])
+        self.assertIn("no rule adds any", alone["issues"][0]["message"])
+        self.edit(1, {"op": "rule", "index": n, "event": "start", "action": "add_a", "value": 4})
+        self.assertIn("no more than 4 can ever be had", self.answer("check")["issues"][0]["message"])
+        self.edit(1, {"op": "rule", "index": n, "value": 5})
+        self.assertEqual(self.answer("check")["issues"], [])
+        self.level("move", level=2, to=1)
+        self.assertEqual([(i["level"], i["code"]) for i in self.answer("check")["issues"]], [(1, "unwinnable")])
+
+    def test_goods_add_up_over_the_levels_before_and_a_new_order_is_counted_again(self):
+        for name in ("Harbor", "Island"):
+            self.level("copy", name=name, level=1)
+        n = len(self.now()["game"]["rules"])
+        for level, coins in ((1, 2), (2, 2)):
+            self.edit(level, {"op": "rule", "index": n, "event": "start", "action": "add_a", "value": coins})
+        self.edit(3, {"op": "game", "win": []}, {"op": "rule", "index": n, "event": "has_a", "count": 4, "action": "win"})
+        self.assertEqual(self.answer("check")["issues"], [])
+        self.level("move", level=3, to=2)
+        early = self.answer("check")
+        self.assertEqual([(i["level"], i["code"]) for i in early["issues"]], [(2, "unwinnable")])
+        self.assertIn("it needs 4 of A, and no more than 2 can ever be had", early["issues"][0]["message"])
+        self.level("move", level=2, to=3)
+        self.assertEqual(self.answer("check")["issues"], [])
 
     def test_playtest_plays_the_whole_game_or_one_level(self):
         self.level("copy", level=1, name="Crystal cave")
@@ -324,6 +552,26 @@ class LevelTests(GameCase):
         self.assertTrue(split["split"])
         self.assertEqual(len(split["levels"]), 1)
 
+    def test_a_checkpoint_can_keep_a_streamed_world_on_the_way_to_a_grid(self):
+        self.level("copy", level=1, name="Return")
+        for n in (1, 2):
+            self.edit(n, NEAR, {"op": "game", "win": ["goal"]})
+        plan = self.answer("replay", pilot="expert", seed=1, include_plan=True, include_image=False)["plan"]
+        self.answer("patch", revision=self.now()["revision"], level=1, large_world=True, include_image=False,
+                    operations=[dict(op="add", slot=0, x=92.5, z=127.3, yaw=0, height=2),
+                                dict(op="streaming", wake=24, keep=True)])
+        revision = self.now()["revision"]
+        web = os.getenv("PARALLAX_MCP_GL_TEST") == "1"
+        run = self.answer("replay", plan=plan, seed=1, revision=revision, include_image=False,
+                          host="both" if web else "native", inspect={"card_after": 1})
+        self.assertEqual((run["status"], run["level"]), ("won", 2))
+        proof = run["inspect"]
+        self.assertTrue(proof["comparison"]["same_state"])
+        self.assertEqual(proof["checkpoint"]["format"], "PXSAVE04")
+        if web:
+            self.assertTrue(all(proof["checkpoint"]["browser"][k] for k in ("same_bytes", "same_state", "same_restart")))
+        self.assertEqual(self.now()["revision"], revision)
+
     def test_replay_the_returned_plan_and_continue_from_each_card(self):
         self.level("copy", level=1, name="Green hill")
         self.level("copy", level=2, name="Snow")
@@ -339,6 +587,7 @@ class LevelTests(GameCase):
             proof = run["inspect"]
             self.assertTrue(proof["comparison"]["same_state"], proof)
             self.assertEqual(proof["checkpoint"]["level"], n + 1)
+            self.assertEqual(proof["checkpoint"]["format"], "PXSAVE03")
             self.assertEqual(proof["checkpoint"]["prior_ticks"], sum(r["ticks"] for r in first["levels"][:n]))
         for option in ({"card_after": 3}, {"card_after": 1, "from": 5}, {"card_after": 1, "resume_at": 1}):
             self.refuse("replay", **args, inspect=option)

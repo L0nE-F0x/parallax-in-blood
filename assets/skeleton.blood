@@ -1,0 +1,51 @@
+namespace assets
+
+/// What the joints of a palette are called and how they hang together, for
+/// figures/skeleton.blood. browser/skin/character.js gives the same tables.
+pub struct Skeleton {
+    pub names:Vec<str> = []
+    pub parents:Vec<i32> = []   // the nearest joint above, or -1
+    pub inverse:Vec<f32> = []   // 16 numbers a joint, by columns
+}
+
+priv fn skeleton_of(doc:std.json.Cursor,book:Book,joints:Vec<Joint>) -> Skeleton fails { std.json.Bad } {
+    let called:Vec<str> = []
+    let nodes=doc.field("nodes")?
+    while nodes.next_elem()? is .Some(node) {
+        let name=""
+        if node.get_field("name")? is .Some(n) { name=n.as_str()? }
+        called.push(move name)
+    }
+    let at=Vec.filled(book.limbs.len(),-1i32)
+    for i in 0u64..joints.len() { if at[joints[i].limb]<0 { at[joints[i].limb]=i.to_i32() } }
+    let out=Skeleton {}
+    for i in 0u64..joints.len() {
+        let limb=joints[i].limb
+        out.names.push(if limb<called.len() { called[limb].clone() } else { "" })
+        // A second skin on the same node hangs on the joint of the first.
+        let up=if at[limb]==i.to_i32() { book.limbs[limb].parent } else { limb.to_i64() }
+        while up>=0 && at[up.to_u64()]<0 { up=book.limbs[up.to_u64()].parent }
+        out.parents.push(if up>=0 { at[up.to_u64()] } else { -1i32 })
+        for v in joints[i].inverse { out.inverse.push(v.to_f32()) }
+    }
+    out
+}
+
+/// Joints and weights of every vertex apart, four each.
+pub fn influences(skin:Skin) -> (Vec<u8>,Vec<u16>) {
+    let n=skin.binding.len()/BINDING
+    let bones:Vec<u8> = Vec.with_capacity(n*4)
+    let weights:Vec<u16> = Vec.with_capacity(n*4)
+    for v in 0u64..n { for k in 0u64..4 {
+        bones.push(skin.binding[v*BINDING+k])
+        weights.push(std.bytes.load_u16_le(skin.binding.view_of(),v*BINDING+4+k*2))
+    } }
+    (move bones,move weights)
+}
+
+/// One bit for each state that no clip shows.
+pub fn unclipped(skin:Skin) -> u32 {
+    let made=0u32
+    for i in 0u64..std.num.min(skin.motions.len(),TAKES) { if skin.motions[i].source.is_empty() { made|=1u32<<i.to_u32() } }
+    made
+}

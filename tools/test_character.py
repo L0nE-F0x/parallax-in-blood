@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+from math import sqrt
 from pathlib import Path
 import random
 import shutil
@@ -149,6 +150,38 @@ class Characters(unittest.TestCase):
                     speeds = [(a[2] - b[2]) * count / seconds for a, b in zip(path, path[1:])]
                     for v in speeds:
                         self.assertAlmostEqual(v * seconds / stride, 1, delta=0.03)
+
+    def test_soles_hang_on_their_feet_alone(self):
+        """A sole that the shin pulls along slides and tilts under every step."""
+        seen = 0
+        for spec, (glb, _) in zip(SAMPLES, self.made):
+            doc, rows = read(glb)
+            names = [doc["nodes"][j]["name"] for j in doc["skins"][0]["joints"]]
+            feet = {i for i, n in enumerate(names) if n[-2:] in ("3L", "3R")}
+            for part in doc["meshes"][0]["primitives"]:
+                a = part["attributes"]
+                for p, joints, weights in zip(rows(a["POSITION"]), rows(a["JOINTS_0"]), rows(a["WEIGHTS_0"])):
+                    share = sum(w for j, w in zip(joints, weights) if j in feet) / 65535
+                    if p[1] < 0.004 and share > 0.3:
+                        seen += 1
+                        self.assertGreater(share, 0.95, (spec, p))
+        self.assertGreater(seen, 1000)
+
+    def test_no_foot_swings_through_its_hip(self):
+        """Closer than a knee can fold, the whole leg whirls over the top."""
+        for spec, (glb, _) in zip(SAMPLES, self.made):
+            doc, rows = read(glb)
+            names = [n.get("name", "") for n in doc["nodes"]]
+            legs = [(n, n[:-1] + "2" + n[-1], n[:-1] + "3" + n[-1]) for n in ("legL", "legR", "frontL", "frontR", "backL", "backR") if n in names]
+            for clip in doc["animations"]:
+                if not legs or clip["name"] not in ("idle", "move", "run", "cheer"):
+                    continue
+                count = max(len(rows(s["output"])) for s in clip["samplers"])
+                for hip, knee, ankle in legs:
+                    long = sum(sqrt(dot(v, v)) for v in (doc["nodes"][names.index(j)]["translation"] for j in (knee, ankle)))
+                    for f in range(0, count, 2):
+                        way = sub(world(doc, rows, clip, f, ankle), world(doc, rows, clip, f, hip))
+                        self.assertGreater(sqrt(dot(way, way)) / long, 0.38, (spec, clip["name"], hip, f))
 
     def test_shapes_face_outwards(self):
         white, soft = (1, 1, 1), Clay()

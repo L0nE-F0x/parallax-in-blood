@@ -18,11 +18,11 @@ sys.path.insert(0, str(ROOT / "tools"))
 import starter_games  # noqa: E402
 
 # The tick with the most to see in the run of the pilot with seed 3.
-MOMENT = {"escape": 1200, "arena": 1700, "climb": 2300, "runner": 2300, "wide": 6900}
+MOMENT = {"valley": 2700, "escape": 1200, "arena": 1700, "climb": 2300, "runner": 2300, "wide": 6900}
 SIZE = (2560, 1440)
-# A part without scores and hearts, 16:9 and three times as large as its place.
-LEFT, TOP, WIDTH, HEIGHT = 320, 250, 1920, 1080
-STEP = 3
+# The middle without scores, hearts and captions, 16:9 and twice as large as its place.
+LEFT, TOP, WIDTH, HEIGHT = 640, 360, 1280, 720
+STEP = 2
 
 
 def rows(path):
@@ -63,7 +63,7 @@ def rows(path):
 
 
 def shrink(path):
-    """The chosen part at a third of its size, as lines of RGB."""
+    """The chosen part at half its size, as lines of RGB."""
     out, total = [], None
     for y, (line, pixel) in enumerate(rows(path)):
         if not TOP <= y < TOP + HEIGHT:
@@ -72,7 +72,7 @@ def shrink(path):
             total = [0] * (WIDTH // STEP * 3)
         for c in range(3):
             part = line[LEFT * pixel + c:(LEFT + WIDTH) * pixel:pixel]
-            sums = [a + b + d for a, b, d in zip(part[0::STEP], part[1::STEP], part[2::STEP])]
+            sums = map(sum, zip(*(part[k::STEP] for k in range(STEP))))
             total[c::3] = [t + s for t, s in zip(total[c::3], sums)]
         if (y - TOP) % STEP == STEP - 1:
             out.append(bytes(t // (STEP * STEP) for t in total))
@@ -103,12 +103,13 @@ def main():
             run(sys.executable, "-I", "-B", "tools/px.py", "new", root, "--template", game, "--world", "grid", "--look", "cinematic")
             doc = json.loads((root / "parallax.json").read_text())
             models = [root / doc[key] for key in ["model", "second", *(f"asset{i}" for i in range(2, 24))] if key in doc]
+            world = ["--world", f"1={root / 'scene.world'}"] if (root / "scene.world").exists() else []
             if game == "wide":
-                # The pilot does not play in large worlds yet.
+                # The picture shows this walk at this moment.
                 (root / "plan.json").write_text(json.dumps(starter_games.walk(MOMENT[game])))
             else:
-                run("bin/play", "pack", root / "scene.pxs", *models, "--out", root / "game.bin")
-                run("bin/play", "pilot", root / "game.bin", "--style", "careful", "--seed", 3, "--plan-out", root / "plan.json")
+                run("bin/play", "pack", root / "scene.pxs", *models, *world, "--out", root / "game.bin")
+                run("bin/play", "pilot", root / "game.bin", "--style", "careful", "--seed", 3, "--plan-out", root / "plan.json", *world)
             (root / "frames").mkdir()
             run("bin/parallax", "--game-replay", root, "--plan", root / "plan.json", "--frames", MOMENT[game],
                 "--out", root / "frames", "--size", "%dx%d" % SIZE)

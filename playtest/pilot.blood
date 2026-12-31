@@ -19,6 +19,11 @@ namespace playtest
 priv const WORK:u64 = 9000000000
 priv const LAST_WORK:u64 = 1500000000   // of that, for plainly walking on when the rest is used up
 priv const SERIES_WORK:u64 = 11800000000   // for one call: all seeds, all levels and the games of effort.blood
+// A single game or its seeds in a large world have longer ways, and may take 25 seconds.
+priv const WIDE_WORK:u64 = 22000000000
+priv const WIDE_SERIES:u64 = 26000000000
+
+priv fn most_work(land:play.Land) -> u64 { if land.is_empty() { WORK } else { WIDE_WORK } }
 
 @derive(Copy) priv struct Style {
     plans:bool = false
@@ -33,6 +38,7 @@ priv const SERIES_WORK:u64 = 11800000000   // for one call: all seeds, all level
 
 priv struct Pilot {
     run:Run
+    arrival:play.Place = play.Place {}
     style:Style
     dice:u64
     work:u64 = 0          // what it may still spend on thinking
@@ -41,8 +47,14 @@ priv struct Pilot {
     cut:bool = false      // it had to stop thinking before it was done
     part:bool = false     // with less to spend than a game alone, because of other levels
     tried:[u8;128] = [0;128]
+    tried_id:[u32;128] = [0;128]
+    land:play.Land = play.Land {}       // the scenery of a large world, all of it
+    wide:Vec<Wide> = []                 // see ways.blood
+    trek:Vec<play.Sleeper> = []         // sleeping things it is on the way to
+    passed:Vec<u32> = []                // and those it could not get to
     rest:Vec<Hold> = []   // of the last plan, still to be played
     gets:bool = false     // and whether it achieves something, not only leads closer
+    left:f64 = 9999.0     // metres to go on the map of the last thought
     stuck:bool = false    // a long search has just found nothing here
     tough:bool = false    // the last quick search was for nothing
     fresh:bool = true     // something changed that a person has to notice first
@@ -71,7 +83,7 @@ priv fn throw_dice(mut p:Pilot,sides:u64) -> u64 {
     p.dice/7%sides
 }
 
-priv fn pilot_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn pilot_command(args:Vec<str>,worlds:Vec<Place>) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     if args.len()<2 { return usage() }
     if !known_options(args,2,["--style","--seed","--seeds","--ticks","--plan-out","--resume"]) { return .None }
     let name=option(args,2,"--style") ?? "expert"
@@ -86,14 +98,14 @@ priv fn pilot_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.
     // A plan is what happened since tick 0, and nobody recorded what came before the save.
     if resume.is_some() && out.is_some() { return problem("--plan-out needs a run from the beginning, without --resume.") }
     let payload=read_payload(args[1]) ?? return .None
-    for (from,to) in play.level_spans(payload) {
-        if play.world_hash(payload[from..to])!=[0u8;32] { return problem("The test player does not know its way in a large world yet. Play a plan of your own with play replay.") }
-    }
-    if play.level_spans(payload).len()>1 { return pilot_levels(payload,name,if option(args,2,"--seed").is_some() { .Some(seed) } else { .None },many,last,out,resume) }
+    if play.level_spans(payload).len()>1 { return pilot_levels(payload,name,if option(args,2,"--seed").is_some() { .Some(seed) } else { .None },many,last,out,resume,worlds) }
     if resume.is_some() { return problem("This game has one level. pilot continues a save only in a game with levels.") }
     let s=begin(payload,seed) ?? return .None
-    if many>0 { return .Some(several_json(payload,name,seed,many,last,SERIES_WORK)) }
-    let p=play_once(s,name,seed,last,WORK)
+    let land=land_for(payload,worlds,1) ?? return .None
+    if many>0 { return .Some(several_json(payload,name,seed,many,last,if land.is_empty() { SERIES_WORK } else { WIDE_SERIES },mut land)) }
+    let most=most_work(land)
+    let p=play_in(s,move land,name,seed,last,most)
+    if code_failed(p.run) { return problem(refusal(p.run)) }
     if out is .Some(path) {
         if p.run.steps.len()>MAX_STEPS { return problem("The plan needs more than $MAX_STEPS steps. Use fewer --ticks.") }
         if !write_file(path,std.bytes.of_str(plan_json(p.run.steps))) { return .None }
@@ -101,14 +113,24 @@ priv fn pilot_command(args:Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.
     let idle=Idle {}
     note_run(mut idle,p.run)
     // One run is not enough for a warning. Whoever plays more can compare the lists.
-    .Some(report(p.run,"${ending_json(p)}${idle_json(idle,p.run.s)}${warnings_json(payload,p.run.s,last,[],1)}"))
+    .Some(report(p.run,"${ending_json(p)}${idle_json(idle,p.run.s)}${warnings_json(payload,p.run.s,last,[],1,mut p.land,p.arrival)}"))
 }
 
 /// One whole game from a started state, in the given style.
-priv fn play_once(s:play.State,name:str,seed:u32,last:u32,work:u64) -> Pilot {
-    let p=Pilot { run:Run { s:s.clone() },style:style_of(name) ?? Style {},dice:seed.to_u64()%2147483646+1,last,work }
-    p.price=price_of(p.run.s)
-    p.run.watch=[i for i in 0u64..s.base.to_u64() if (s.role[i]==play.DOOR || s.role[i]==play.PLATFORM) && has_job(s,i)]
+priv fn play_once(s:play.State,name:str,seed:u32,last:u32,work:u64) -> Pilot { play_in(s,play.Land {},name,seed,last,work) }
+
+/// The same in a large world. Take the land back out of the Pilot afterwards.
+priv fn play_in(s:play.State,move land:play.Land,name:str,seed:u32,last:u32,work:u64) -> Pilot {
+    let r=Run { s:s.clone() }
+    let _=ready(mut r,mut land)
+    play_prepared(move r,move land,name,seed,last,work)
+}
+
+priv fn play_prepared(move run:Run,move land:play.Land,name:str,seed:u32,last:u32,work:u64) -> Pilot {
+    let p=Pilot { run:move run,land:move land,style:style_of(name) ?? Style {},dice:seed.to_u64()%2147483646+1,last,work }
+    if ended(p.run) { return move p }
+    p.price=price_in(p.land,p.run.s)
+    p.run.watch=[i for i in 0u64..p.run.s.base.to_u64() if (p.run.s.role[i]==play.DOOR || p.run.s.role[i]==play.PLATFORM) && has_job(p.run.s,i)]
     // The first throws of neighbouring seeds are alike.
     for _ in 0i32..8 { let _=throw_dice(mut p,2) }
     match name {
@@ -117,7 +139,7 @@ priv fn play_once(s:play.State,name:str,seed:u32,last:u32,work:u64) -> Pilot {
         "random" => { press_anything(mut p) }
         "reckless" => { rush(mut p) }
         _ => {
-            let rest=std.num.min(LAST_WORK,work/4)
+            let rest=std.num.min(if work>WORK { 2*LAST_WORK } else { LAST_WORK },work/4)
             p.work-=rest
             play_well(mut p)
             p.cut=p.work==0
@@ -127,13 +149,14 @@ priv fn play_once(s:play.State,name:str,seed:u32,last:u32,work:u64) -> Pilot {
         }
     }
     if p.work==0 { p.cut=true }
+    p.wide=[]
     p
 }
 
 /// Why a game was not won, as extra JSON.
 priv fn ending_json(p:Pilot) -> str {
     if p.run.s.status==play.WON { return "" }
-    if ended(p.run) && !p.cut { return fall_json(p.run) }
+    if ended(p.run) && !p.cut { return if p.land.is_empty() { fall_json(p.run) } else { "" } }
     let why=if !ended(p.run) && !p.lost.is_empty() { std.text.join(p.why,",") }
         else if !ended(p.run) && !p.aimless.is_empty() { "{\"id\":0,\"because\":${quote(p.aimless)}}" }
         else if p.cut { "{\"id\":0,\"because\":${quote(if p.part { STOPPED_LEVEL } else { STOPPED })}}" }
@@ -159,23 +182,25 @@ priv fn reason_json(p:Pilot) -> str {
 
 /// The same style with several seeds. A win rate is worth as much as the
 /// number of different games behind it.
-priv fn several_json(payload:Vec<u8>,name:str,first:u32,many:u32,last:u32,all:u64) -> str {
+priv fn several_json(payload:Vec<u8>,name:str,first:u32,many:u32,last:u32,all:u64,mut land:play.Land) -> str {
     let rows:Vec<str> = []
     let kinds:Set<u64> = []
     let won=0u32
     let idle=Idle {}
     let start=play.State {}
     let _=play.start(mut start,payload,first)
-    let (words,spent)=lazy_words(payload,start,last,1)
+    let (words,spent)=lazy_words(payload,start,last,1,mut land)
     let purse=all-std.num.min(all,spent)
     let played=0u32
     for n in 0u32..many {
         let s=play.State {}
         if !play.start(mut s,payload,first+n) { break }
-        let work=std.num.min(WORK,purse)
-        let p=play_once(s,name,first+n,last,work)
+        let most=most_work(land)
+        let work=std.num.min(most,purse)
+        let p=play_in(s,std.mem.replace(mut land,play.Land {}),name,first+n,last,work)
+        land=std.mem.replace(mut p.land,play.Land {})
         // With less to spend than others had, this game says nothing.
-        if p.cut && work<WORK { break }
+        if p.cut && work<most { break }
         purse-=work-p.work
         played+=1
         let r=p.run
@@ -202,13 +227,14 @@ priv fn fall_json(r:Run) -> str {
     let cause=r.hurts[n-1].detail.kind
     if cause!=0 && cause!=play.HIT_FALL && cause!=play.HIT_GROUND { return "" }
     let s=r.s
+    let nowhere=play.Land {}
     let ways:Vec<Leap> = []
     for id in play.left(s) {
         for i in 0u64..s.base.to_u64() {
             if s.objects[i].id.to_i32()!=id || (s.role[i]==play.GOAL && s.required_left>0) { continue }
             let from=s.clone()
             place_back(mut from)
-            if hardest(way_of_leaps(glimpse(from),i)) is .Some(l) { ways.push(l) }
+            if hardest(way_of_leaps(glimpse(from,mut nowhere),i)) is .Some(l) { ways.push(l) }
         }
     }
     let worst=hardest(ways) ?? return ""
@@ -242,7 +268,7 @@ priv fn price_of(s:play.State) -> u64 {
     let n=s.count.to_u64()
     let solids=0u64
     for i in 0u64..n { if play.solid(s,i) { solids+=1 } }
-    let sum=90+n*7+s.rule_count.to_u64()*3
+    let sum=90+n*7+s.rule_count.to_u64()*3+play.systems_price(s)
     let hunted=false
     for i in 0u64..n {
         if !play.here(s,i) { continue }
@@ -266,6 +292,10 @@ priv fn price_of(s:play.State) -> u64 {
     sum+500+solids*14+cells
 }
 
+/// In a large world every tick also looks around in the scenery.
+priv fn price_in(land:play.Land,s:play.State) -> u64 { price_of(s)+gamerun.CODE_COST+(if land.is_empty() { 0 } else { LAND_PRICE }) }
+priv const LAND_PRICE:u64 = 1500
+
 /// Pay for playing on a copy: the ticks, and once for the copy and for judging it.
 priv fn spend(mut p:Pilot,ticks:u64) { p.work-=std.num.min(p.work,ticks*p.price+2000+p.run.s.count.to_u64()*30) }
 
@@ -273,9 +303,9 @@ priv fn going(p:Pilot) -> bool { !ended(p.run) && p.run.s.tick<p.last }
 
 /// One tick of the real game.
 priv fn live(mut p:Pilot,x:i32,z:i32,keys:u32) {
-    if p.run.s.tick%64==0 { p.price=price_of(p.run.s) }
+    if p.run.s.tick%64==0 { p.price=price_in(p.land,p.run.s) }
     p.work-=std.num.min(p.work,p.price)
-    let _=advance(mut p.run,x,z,looking(p.run.s,x,z,keys))
+    let _=advance_in(mut p.run,mut p.land,x,z,looking(p.run.s,x,z,keys))
 }
 
 priv fn press_anything(mut p:Pilot) {
@@ -322,10 +352,10 @@ priv fn perform(mut p:Pilot,holds:Vec<Hold>) {
         p.rest=[holds[n] for n in k..holds.len()]
         if p.style.shake==0 || !p.style.plans || again==3 { break }
         let s=p.run.s.clone()
-        for h in picked { spend(mut p,try_hold(mut s,h).to_u64()) }
+        for h in picked { let _=rehearse(mut p,mut s,h) }
         // The rest of the plan shows whether a jump still lands.
-        for n in k..std.num.min(holds.len(),k+6) { spend(mut p,try_hold(mut s,holds[n]).to_u64()) }
-        if harm_since(p.run.s,s)==0.0 { break }
+        for n in k..std.num.min(holds.len(),k+6) { let _=rehearse(mut p,mut s,holds[n]) }
+        if harm_since(p.land,p.run.s,s)==0.0 { break }
     }
     if any_fatal(p.run.s) && loses_by_rule(mut p,picked) {
         picked=[away_from_loss(mut p)]
@@ -343,8 +373,8 @@ priv fn perform(mut p:Pilot,holds:Vec<Hold>) {
 /// and do not slide onto it, so the moment after counts.
 priv fn loses_by_rule(mut p:Pilot,holds:Vec<Hold>) -> bool {
     let s=p.run.s.clone()
-    for h in holds { spend(mut p,try_hold(mut s,h).to_u64()) }
-    if p.style.shake>0 { spend(mut p,try_hold(mut s,Hold { ticks:12 }).to_u64()) }
+    for h in holds { let _=rehearse(mut p,mut s,h) }
+    if p.style.shake>0 { let _=rehearse(mut p,mut s,Hold { ticks:12 }) }
     s.status==play.LOST && s.health>0
 }
 
@@ -363,12 +393,12 @@ priv fn away_from_loss(mut p:Pilot) -> Hold {
 /// The state now and a few seconds ahead while the player stands still. Shows
 /// where moving things will be. One state is enough when nothing moves.
 priv fn foresee(mut p:Pilot) -> Vec<play.State> {
-    let out=glimpse(p.run.s)
+    let out=glimpse(p.run.s,mut p.land)
     spend(mut p,(out.len()-1)*60)
     out
 }
 
-priv fn glimpse(now:play.State) -> Vec<play.State> {
+priv fn glimpse(now:play.State,mut land:play.Land) -> Vec<play.State> {
     let s=now.clone()
     let out:Vec<play.State> = [s.clone()]
     let moves=for i in 0u64..s.count.to_u64() {
@@ -377,7 +407,7 @@ priv fn glimpse(now:play.State) -> Vec<play.State> {
     if !moves { return out }
     s.safe_until=4100000000
     for _ in 0u32..std.num.max(720,cycle_of(s))/60 {
-        for _ in 0i32..60 { let _=play.step(mut s,0,0,0) }
+        for _ in 0i32..60 { let _=play.step_in(mut s,0,0,0,mut land) }
         if s.status!=play.PLAYING { break }
         out.push(s.clone())
     }
@@ -404,12 +434,17 @@ priv fn cycle_of(s:play.State) -> u32 {
 }
 
 /// The map to the given targets. It has nothing on it when the work ran out.
-priv fn terrain_for(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,hopeful:bool) -> Terrain {
+priv fn terrain_for(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,hopeful:bool) -> Terrain { map_for(mut p,ahead,ends,[],hopeful) }
+
+/// The same with targets that sleep in the squares of a world.
+priv fn map_for(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,far:Vec<play.Sleeper>,hopeful:bool) -> Terrain {
     if p.work==0 { return Terrain {} }
-    let t=survey(ahead,p.style.bold,hopeful,p.work)
+    if !p.land.is_empty() { return world_map(mut p,ahead,ends,far,hopeful) }
+    let none=View {}
+    let t=survey(ahead,p.style.bold,hopeful,p.work,none,p.land)
     for i in ends {
         let (r,sight)=working_range(ahead[0],i)
-        aim_for(mut t,ahead,i,r,sight)
+        aim_for(mut t,ahead,i,r,sight,none)
     }
     solve(mut t)
     p.work-=std.num.min(p.work,t.cost)
@@ -420,7 +455,7 @@ priv fn terrain_for(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,hopeful:bool
 /// The thing the way from here leads to.
 priv fn headed_for(t:Terrain,s:play.State) -> Option<u64> {
     let (_,k)=stand(t,s) ?? return .None
-    if t.who[k]==0 { return .None }
+    if t.who[k]==0 || t.who[k]>=FARAWAY { return .None }
     .Some(t.who[k].to_u64()-1)
 }
 
@@ -472,13 +507,12 @@ priv fn stroll(mut p:Pilot,t:Terrain) -> Found {
     let safe_left=start
     for _ in 0i32..200 {
         let h=follow_way(t,s)
-        let used=try_hold(mut s,h)
-        spend(mut p,used.to_u64())
+        let used=rehearse(mut p,mut s,h)
         h.ticks=used
         holds.push(h)
-        let bad=harm_since(from,s)>0.0
+        let bad=harm_since(p.land,from,s)>0.0
         if !bad && (s.status==play.WON || achieved(s)>had) {
-            if landing(s) is .Some(down) {
+            if landing(mut p.land,s) is .Some(down) {
                 for h in down { holds.push(h) }
                 return Found { holds,done:true }
             }
@@ -507,8 +541,8 @@ priv fn stroll(mut p:Pilot,t:Terrain) -> Found {
 priv fn bide(mut p:Pilot) {
     let still:Vec<Hold> = [Hold { ticks:HOLD_TICKS,keys:fighting(p.run.s) }]
     let s=p.run.s.clone()
-    for _ in 0i32..8 { spend(mut p,try_hold(mut s,still[0]).to_u64()) }
-    if harm_since(p.run.s,s)==0.0 { perform(mut p,still) } else { perform(mut p,evade(mut p)) }
+    for _ in 0i32..8 { let _=rehearse(mut p,mut s,still[0]) }
+    if harm_since(p.land,p.run.s,s)==0.0 { perform(mut p,still) } else { perform(mut p,evade(mut p)) }
 }
 
 /// Metres to the nearest danger, at most 4, a little less near the edge of
@@ -543,8 +577,8 @@ priv fn evade(mut p:Pilot) -> Vec<Hold> {
             for h in choices(t,beam[b],p.style,false) {
                 if (h.keys&play.JUMP)!=0 && depth%3!=0 { continue }
                 let s=beam[b].clone()
-                spend(mut p,try_hold(mut s,h).to_u64())
-                push_heap(mut order,((100.0+harm_since(from,s)*50.0-room(s))*1000.0).to_u64()*4294967296+next.len())
+                let _=rehearse(mut p,mut s,h)
+                push_heap(mut order,((100.0+harm_since(p.land,from,s)*50.0-room(s))*1000.0).to_u64()*4294967296+next.len())
                 next.push(move s)
                 let track=first[b].clone()
                 if depth<2 { track.push(h) }
@@ -563,24 +597,39 @@ priv fn evade(mut p:Pilot) -> Vec<Hold> {
     if first.is_empty() { [Hold { ticks:HOLD_TICKS }] } else { first[0].clone() }
 }
 
-priv fn untried(p:Pilot,list:[u64]) -> Vec<u64> { [i for i in list if p.tried[i]==0] }
+priv fn untried(p:Pilot,list:[u64]) -> Vec<u64> { [i for i in list if !was_tried(p,i)] }
+
+/// Something else may have taken the place of a copy since.
+priv fn was_tried(p:Pilot,i:u64) -> bool { p.tried[i]!=0 && (p.land.is_empty() || p.tried_id[i]==p.run.s.objects[i].id) }
+
+priv fn mark_tried(mut p:Pilot,i:u64,how:u8) {
+    p.tried[i]=how
+    p.tried_id[i]=p.run.s.objects[i].id
+}
+
+priv fn forget_tries(mut p:Pilot) {
+    p.tried=[0;128]
+    p.passed=[]
+}
 
 priv fn play_well(mut p:Pilot) {
     let had=achieved(p.run.s)
     let hurt=0u32
     let quiet=0i32
     let alone=0u32
+    let closest=9999.0f64
     while going(p) && p.work>0 {
-        p.price=price_of(p.run.s)
+        p.price=price_in(p.land,p.run.s)
         if p.run.s.down_until>0 {
             live(mut p,0,0,0)
             continue
         }
         let now=achieved(p.run.s)
         if now>had {
-            p.tried=[0;128]
+            forget_tries(mut p)
             p.rounds=0
             quiet=0
+            closest=9999.0
         }
         if now!=had || p.run.s.hurt_total!=hurt {
             p.fresh=true
@@ -589,13 +638,19 @@ priv fn play_well(mut p:Pilot) {
         hurt=p.run.s.hurt_total
         had=now
         if p.style.shake>0 && throw_dice(mut p,14)==0 { look_around(mut p) }
-        let goals=goals_of(p.run.s)
+        let offer=wanted_offer(p.run.s)
+        if offer>0 {
+            live(mut p,0,0,play.pick_bits(offer))
+            live(mut p,0,0,0)
+            continue
+        }
+        let goals=goals_in(p.run.s,p.land)
         if goals.near.is_empty() && goals.leave<128 {
             step_off(mut p,goals.leave)
             continue
         }
         // Staying alive is all there is to do until time wins or something comes.
-        if goals.near.is_empty() && (p.run.s.tick<goals.wins || nowhere_to_go(goals)) {
+        if goals.near.is_empty() && goals.far.is_empty() && (p.run.s.tick<goals.wins || nowhere_to_go(goals)) {
             // A few seconds more may show something that the rules do not say.
             alone=if goals.comes { 0 } else { alone+HOLD_TICKS }
             if alone>1200 {
@@ -612,13 +667,24 @@ priv fn play_well(mut p:Pilot) {
         if p.work==0 { return }
         if !found.holds.is_empty() {
             quiet=if found.done { 0 } else { quiet+1 }
+            // Across a large world, getting closer is progress for as long as it goes on.
+            if !p.land.is_empty() && p.left<closest-2.0 {
+                closest=p.left
+                quiet=0
+            }
             p.gets=found.done
             perform(mut p,found.holds)
             // Going around in circles is no progress.
+            if quiet>60 && goals.near.is_empty() && !p.trek.is_empty() {
+                for f in p.trek { p.passed.push(f.number) }
+                quiet=0
+                closest=9999.0
+            }
             if quiet>60 {
                 let t=terrain_for(mut p,ahead,if !goals.near.is_empty() { goals.near.clone() } else if !goals.ways.is_empty() { goals.ways.clone() } else { goals.rest.clone() },false)
-                if headed_for(t,p.run.s) is .Some(i) { p.tried[i]=2 }
+                if headed_for(t,p.run.s) is .Some(i) { mark_tried(mut p,i,2) }
                 quiet=0
+                closest=9999.0
             }
             continue
         }
@@ -633,11 +699,11 @@ priv fn play_well(mut p:Pilot) {
             }
             while going(p) && p.work>0 && p.run.s.tick<due && achieved(p.run.s)<=now { bide(mut p) }
             p.rounds=0
-            p.tried=[0;128]
+            forget_tries(mut p)
             continue
         }
         for _ in 0i32..10 { if going(p) { bide(mut p) } }
-        if p.rounds<std.num.max(3,cycle_of(p.run.s)/120).to_i32() { p.tried=[0;128] }
+        if p.rounds<std.num.max(3,cycle_of(p.run.s)/120).to_i32() { forget_tries(mut p) }
     }
 }
 
@@ -675,9 +741,9 @@ priv fn carry_on(mut p:Pilot,t:Terrain) -> Found {
     let from=p.run.s.clone()
     let s=from.clone()
     let had=achieved(from)
-    for h in holds { spend(mut p,try_hold(mut s,h).to_u64()) }
-    if s.status==play.LOST || harm_since(from,s)>0.0 { return Found {} }
-    if s.status==play.WON || achieved(s)>had { return if landing(s) is .Some(down) { Found { holds:joined(holds,down),done:true } } else { Found {} } }
+    for h in holds { let _=rehearse(mut p,mut s,h) }
+    if s.status==play.LOST || harm_since(p.land,from,s)>0.0 { return Found {} }
+    if s.status==play.WON || achieved(s)>had { return if landing(mut p.land,s) is .Some(down) { Found { holds:joined(holds,down),done:true } } else { Found {} } }
     if !p.gets && s.grounded==1 && to_go(t,s)<to_go(t,from)-1.0 { Found { holds } } else { Found {} }
 }
 
@@ -703,28 +769,39 @@ priv fn think(mut p:Pilot,ahead:Vec<play.State>,goals:Goals) -> Found {
                 t=terrain_for(mut p,ahead,ends,hopeful)
             }
             if to_go(t,p.run.s)>=9999.0 { break }
-            let easy=stroll(mut p,t)
-            if !easy.holds.is_empty() { return easy }
-            let from=p.run.s.clone()
-            let on=carry_on(mut p,t)
-            if !on.holds.is_empty() { return on }
-            let jumps=from.settings[6]>0
-            if !(jumps && p.tough) {
-                let near=search(mut p,t,from,500,500,false)
-                if !near.holds.is_empty() { return near }
-            }
-            // Platforms need patience and exact timing. Flat ground does not,
-            // and a jump that went wrong is over before patience helps.
-            let hard=if !jumps { search(mut p,t,from,1500,1500,true) } else { search(mut p,t,from,2500,if p.stuck || from.grounded==0 { 2500 } else { 8000 },true) }
-            p.tough=hard.looked>500
-            if !hard.holds.is_empty() { return hard }
+            let found=along(mut p,t)
+            if !found.holds.is_empty() { return found }
             // Nothing leads anywhere from here, so the next target gets less.
             p.stuck=true
-            let i=headed_for(t,from) ?? break
-            p.tried[i]=1
+            let i=headed_for(t,p.run.s) ?? break
+            mark_tried(mut p,i,1)
+        }
+        if tier%3==0 && !goals.far.is_empty() {
+            let found=set_out(mut p,ahead,goals,hopeful)
+            if !found.holds.is_empty() { return found }
         }
     }
     Found {}
+}
+
+/// Follow this map: plainly, as planned before, or by searching.
+priv fn along(mut p:Pilot,t:Terrain) -> Found {
+    let from=p.run.s.clone()
+    p.left=to_go(t,from)
+    let easy=stroll(mut p,t)
+    if !easy.holds.is_empty() { return easy }
+    let on=carry_on(mut p,t)
+    if !on.holds.is_empty() { return on }
+    let jumps=from.settings[6]>0
+    if !(jumps && p.tough) {
+        let near=search(mut p,t,from,500,500,false)
+        if !near.holds.is_empty() { return near }
+    }
+    // Platforms need patience and exact timing. Flat ground does not,
+    // and a jump that went wrong is over before patience helps.
+    let hard=if !jumps { search(mut p,t,from,1500,1500,true) } else { search(mut p,t,from,2500,if p.stuck || from.grounded==0 { 2500 } else { 8000 },true) }
+    p.tough=hard.looked>500
+    hard
 }
 
 /// Name what could not be reached, one by one, and what is in the way. Without
@@ -738,7 +815,8 @@ priv fn give_up(mut p:Pilot,ahead:Vec<play.State>,goals:Goals) {
     }
     let named:Set<i32> = []
     for i in list {
-        let id=s.objects[i].source.to_i32()
+        // A copy goes by its template, one from a square by its own ID there.
+        let id=if play.from_world(s,i) { s.objects[i].id.to_i32() } else { s.objects[i].source.to_i32() }
         if named.contains(id) { continue }
         if !play.here(s,i) {
             named.insert(id)
@@ -748,21 +826,28 @@ priv fn give_up(mut p:Pilot,ahead:Vec<play.State>,goals:Goals) {
         }
         let near=terrain_for(mut p,ahead,[i],false)
         let mapped=to_go(near,s)<9999.0
-        if mapped && p.tried[i]==0 { continue }
+        if mapped && !was_tried(p,i) { continue }
         named.insert(id)
         p.lost.push(id)
         let open=terrain_for(mut p,ahead,[i],true)
-        let worst:Option<Leap> = if s.settings[6]>0 { hardest(way_of_leaps(ahead,i)) } else { .None }
+        let worst:Option<Leap> = if s.settings[6]>0 && p.land.is_empty() { hardest(way_of_leaps(ahead,i)) } else { .None }
         let because=if worst is .Some(l) { if l.over>0.0 || mapped { leap_words(s,l) } else { blocked_words(s,open) } }
             else if mapped { "There is a way on the map, but no try along it worked. It may need better timing or more health." }
             else { blocked_words(s,open) }
         p.why.push("{\"id\":$id,\"because\":${quote(because)}}")
     }
+    for f in goals.far {
+        if p.lost.len()>=8 { break }
+        if !p.passed.contains(f.number) || named.contains(f.id.to_i32()) { continue }
+        named.insert(f.id.to_i32())
+        p.lost.push(f.id.to_i32())
+        p.why.push("{\"id\":${f.id},\"because\":${quote("It is asleep in a square of the world, and no try to walk there worked.")}}")
+    }
     if p.work==0 {
         // Some of these maps were never finished, so nothing is known.
         p.lost=[]
         p.why=[]
-    } else if p.lost.is_empty() && goals.near.is_empty() && !goals.comes { p.aimless=aimless_words(s) }
+    } else if p.lost.is_empty() && goals.near.is_empty() && goals.far.is_empty() && !goals.comes { p.aimless=aimless_words(s) }
 }
 
 /// Leave a zone or a plate, because it only counts again after that.
@@ -776,8 +861,8 @@ priv fn step_off(mut p:Pilot,i:u64) {
             let w=ways[(first+n)%8]
             let h=Hold { ticks,x:w.0,z:w.1,keys:0 }
             let s=from.clone()
-            spend(mut p,try_hold(mut s,h).to_u64())
-            if s.grounded==1 && !touching(s,i) && harm_since(from,s)==0.0 {
+            let _=rehearse(mut p,mut s,h)
+            if s.grounded==1 && !touching(s,i) && harm_since(p.land,from,s)==0.0 {
                 perform(mut p,[h])
                 return
             }
@@ -809,7 +894,7 @@ priv fn look_around(mut p:Pilot) {
     let s=p.run.s.clone()
     let hurt=s.hurt_total
     let wait=Hold { ticks:24,keys:0 }
-    for _ in 0i32..3 { let _=try_hold(mut s,wait) }
+    for _ in 0i32..3 { let _=tread(mut s,mut p.land,wait) }
     spend(mut p,72)
     if s.hurt_total==hurt && s.grounded==1 { perform(mut p,[wait]) }
 }
@@ -850,13 +935,13 @@ priv fn rush(mut p:Pilot) {
     let had=achieved(p.run.s)
     let alone=0u32
     while going(p) && p.work>0 {
-        p.price=price_of(p.run.s)
+        p.price=price_in(p.land,p.run.s)
         let s=p.run.s
         if s.down_until>0 {
             live(mut p,0,0,0)
             continue
         }
-        let goals=goals_of(s)
+        let goals=goals_in(s,p.land)
         if goals.near.is_empty() && goals.leave<128 {
             step_off(mut p,goals.leave)
             continue
@@ -869,20 +954,21 @@ priv fn rush(mut p:Pilot) {
             }
         } else { alone=0 }
         let ends=untried(p,goals.near)
-        if ends.is_empty() { ends=untried(p,goals.ways) }
-        if ends.is_empty() { ends=untried(p,goals.rest) }
+        let far:Vec<play.Sleeper> = if ends.is_empty() { far_list(mut p,goals) } else { [] }
+        if ends.is_empty() && far.is_empty() { ends=untried(p,goals.ways) }
+        if ends.is_empty() && far.is_empty() { ends=untried(p,goals.rest) }
         if achieved(s)>had {
             p.fresh=true
             had=achieved(s)
             best=9999.0
             since=s.tick
-            p.tried=[0;128]
+            forget_tries(mut p)
         }
-        let what=outline(s,ends)
+        let what=outline(s,ends)^(if far.is_empty() { 0u64 } else { far[0].number.to_u64()+1 })
         if s.tick>=map.due || (what!=map.what && s.tick>=map.soon) {
             let had_work=p.work
             let now:Vec<play.State> = [s.clone()]
-            map.t=terrain_for(mut p,now,ends,false)
+            map.t=map_for(mut p,now,ends,far,false)
             if to_go(map.t,s)>=9999.0 { map.t=terrain_for(mut p,now,untried(p,goals.ways),false) }
             if to_go(map.t,s)>=9999.0 && !goals.rest.is_empty() { map.t=terrain_for(mut p,now,untried(p,goals.rest),false) }
             map.what=what
@@ -895,16 +981,18 @@ priv fn rush(mut p:Pilot) {
             best=left
             since=s.tick
         }
-        if ends.is_empty() || left>=9999.0 || s.tick>since+360 {
+        if (ends.is_empty() && far.is_empty()) || left>=9999.0 || s.tick>since+360 {
             // Stuck: wander for a moment, then look for something else.
-            if headed_for(map.t,s) is .Some(i) { p.tried[i]=1 }
+            if headed_for(map.t,s) is .Some(i) { mark_tried(mut p,i,1) }
+            if far_headed(map.t,s,far) is .Some(f) { p.passed.push(f.number) }
+            else if left>=9999.0 { for f in far { p.passed.push(f.number) } }
             let x=throw_dice(mut p,3).to_i32()*100-100
             let z=throw_dice(mut p,3).to_i32()*100-100
             let keys=throw_dice(mut p,2).to_u32()*play.JUMP
             perform(mut p,[Hold { ticks:12+throw_dice(mut p,24).to_u32(),x,z,keys:keys|play.ACTION }])
             best=9999.0
             since=p.run.s.tick
-            if throw_dice(mut p,20)==0 { p.tried=[0;128] }
+            if throw_dice(mut p,20)==0 { forget_tries(mut p) }
             continue
         }
         let h=follow_way(map.t,s)

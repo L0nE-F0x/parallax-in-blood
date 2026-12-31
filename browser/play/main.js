@@ -1,19 +1,20 @@
 // The player page. It loads one project object, owns the frame loop and moves
 // between title, play and result screens. The rules stay in play.wasm.
-import {initPlay,readPayload,stand,PLAYING,SOUND_AT,SOUND_END,WON} from './host.js';
+import {initPlay,readPayload,stand,ACTION,PLAYING,SOUND_AT,SOUND_END,WON} from './host.js';
 import {moment,MOST,Run} from './levels.js';
 import {View} from './view.js';
 import {openPlayGPU} from './webgpu.js';
 import {inspectPixel} from './pick.js';
 import {inspectVisibility} from '../regions/visibility.js';
 import {openWorld} from './world.js';
-import {countdown,UI,result} from './ui.js';
+import {countdown,entitle,UI,result} from './ui.js';
 import {Input} from './input.js';
 import {Sound} from './sound.js';
-import {near} from './mixer.js';
+import {Ears} from './ears.js';
+import {Binding,cueWord,soundWords} from './controls.js';
 import {Pace} from './pace.js';
 import {startTick,sample,summarize} from './motion.js';
-import {format,ripe,vault,verifyResume,verifyCard} from './save.js';
+import {format,ripe,vault,verifyResume,verifyCard,verifyPair} from './save.js';
 import {player,readPlan,readRun} from './plan.js';
 import {diagnostics} from '../engine/ui.js';
 
@@ -21,7 +22,7 @@ const project=window.parallax,$=id=>document.getElementById(id),SEED=1;
 // One scene, or the levels in order. `saved` is the run in the store, `point` the
 // place a loss goes back to, and `ahead` the next level while its card waits.
 const stages=project?.levels??[project];
-let run,game,view,ui,input,sound,store,pace,monitor,mode='boot',previous=0,saved=null,lost=false,closed=false,helpFrom='menu',lastSecond=0,shown=null,before=null;
+let run,game,view,ui,input,sound,ears,store,pace,monitor,mode='boot',previous=0,saved=null,lost=false,closed=false,helpFrom='menu',controlsFrom='menu',lastSecond=0,shown=null,before=null;
 let stage=0,seed=0,point=null,ahead=null;
 // Why the save is not touched yet: 'run', it is an older one, or 'level', the
 // player began this level again. Empty when every save may replace it.
@@ -88,12 +89,17 @@ function weatherChoice(params){
 }
 
 // The card between levels stands over the same picture as the last win.
-const change=(next,facts)=>{mode=next;shown=facts;ui.show(next,facts);view.enter(next==='next'?'won':next);input?.clear();hush();};
+const change=(next,facts)=>{
+  mode=next;shown=facts;ui.show(next,facts);view.enter(pose(next));
+  input?.clear();game.releaseButtons();hush();
+};
+// The picture behind a screen.
+const pose=mode=>mode==='next'?'won':mode==='shop'?'paused':mode==='controls'?controlsFrom:mode;
 // The music is softer behind the title and softest behind a card. In a menu the
 // game waits, and its effects, voices and loops with it.
 function hush(){
-  const title=mode==='menu'||mode==='ask'||mode==='help'&&helpFrom!=='paused';
-  sound.screen(mode==='play'?1:title?.81:.32,title||['help','paused','stopped'].includes(mode));
+  const title=mode==='menu'||mode==='ask'||mode==='help'&&helpFrom!=='paused'||mode==='controls'&&controlsFrom==='menu';
+  sound.screen(mode==='play'?1:title?.81:.32,title||['help','paused','shop','stopped','controls'].includes(mode));
 }
 function resize(){
   if(!view||closed)return;
@@ -102,7 +108,7 @@ function resize(){
   const scale=view.stage.gl.presentation==='readback'?Math.min(ratio,Math.sqrt(2090000/(w*h))):ratio;
   view.aspect=w/h;view.stage.resize(w,h,scale);view.stage.retier(replayTier??pace.tier);ui.fit();
 }
-function write(record){if(store.write(record)){saved=record;kept='';}}
+function write(record){if(record&&store.write(record)){saved=record;kept='';}}
 // There is one save. While `kept` it holds the run before this one. With levels
 // that also covers a level begun again, and the start of a level is saved too.
 function autosave(){
@@ -119,10 +125,12 @@ function learn(news){input?.learn(game.settings);view.settings=game.settings;ui.
 function outset(from){run.start(from);ui.known.clear();}
 // Everything on screen follows the level the run is in.
 function arrive(){
+  pausedChoice=null;
   const now=run.at.level-1;
   sound.quiet();
   if(stage===now)view.reset();
-  else{stage=now;view.level(stages[now]);sound.level(game.settings);}
+  else{stage=now;view.level(stages[now]);sound.level(game.settings,game.room);}
+  ears.clear();
   if(run.several)ui.level(now+1,run.at.score);
   learn(false);
   ui.resetPopups();lastSecond=0;ahead=null;
@@ -169,14 +177,42 @@ function again(){
   if(!kept&&saved&&(saved.level!==run.at.level||stand(saved.state).tick))kept='level';
   go();
 }
-function proceed(){sound.unlock();sound.cue(20);run.next();point=run.record;go();}
+function proceed(){
+  sound.unlock();sound.cue(20);
+  if(!ahead||!run.load(ahead))run.next();
+  point=run.record;go();
+}
 function paused(){change('paused',{note:!kept?'':kept==='level'?'Your last save is kept '+until():'This run is not saved yet. Your last one is kept '+until()});}
 function pause(){
   if(mode==='play'){autosave();paused();}
   else if(mode==='paused')accept();
-  else if(mode==='help')back();
+  else if(mode==='help'||mode==='controls')back();
+  else if(mode==='shop'&&!wanted){
+    pausedChoice={place:selling,focus:ui.shop.cursor()};
+    autosave();paused();
+  }
 }
-function away(){if(mode==='play')pause();}
+function away(){if(mode==='play'||mode==='shop')pause();}
+// The offers of the zone underfoot, or of the bag for 0. The game waits.
+let selling=0,wanted=0,acted=0,pausedChoice=null;
+function trade(place){
+  if(mode!=='play'||game.status!==PLAYING||(place?game.shop!==place:!game.bag))return;
+  sound.unlock();sound.cue(20);
+  selling=place;wanted=0;change('shop',{place});
+}
+function leave(){if(mode==='shop'&&!wanted){sound.cue(20);change('play');previous=0;}}
+function bag(){if(mode==='shop')leave();else trade(0);}
+// The next picture buys, so that a mistake in the rules ends as in play.
+function buy(number){if(mode==='shop'&&!wanted)wanted=number;}
+function deal(){
+  if(!game.pick(wanted))return;
+  wanted=0;
+  if(game.learn())learn(true);
+  listen();ui.events();
+  // The run may have ended, or the player may stand somewhere else now.
+  if(game.status!==PLAYING||selling&&game.shop!==selling)change('play');
+  else ui.wares(selling);
+}
 // Continue. Another tab may have played on since the title read the save, and
 // going on from the older one would write over the newer.
 function resume(){
@@ -189,7 +225,12 @@ function accept(){
   else if(mode==='menu')resume();
   // Help shows Continue when there is a save, and means it.
   else if(mode==='help'){if(helpFrom==='paused')paused();else resume();}
-  else if(mode==='paused'){change('play');previous=0;}
+  else if(mode==='paused'){
+    const stay=pausedChoice;pausedChoice=null;
+    if(stay&&(stay.place?game.shop===stay.place:game.bag))change('shop',stay);
+    else change('play');
+    previous=0;
+  }
   else if(mode==='next')proceed();
   else if(mode==='ask')resume();
   else if(mode==='lost'&&run.several){if(shown.go)begin(point);else again();}
@@ -206,7 +247,10 @@ function fresh(){
   if(run.several&&saved?.level>1)change('ask',{level:saved.level});else begin();
 }
 function home(){if(mode==='paused')autosave();sound.cue(20);menu();}
-function back(){if(['help','won','lost','next','ask','broken'].includes(mode))menu();else if(mode==='paused')accept();}
+function back(){if(['help','won','lost','next','ask','broken'].includes(mode))menu();else if(mode==='paused')accept();else if(mode==='shop')leave();else if(mode==='controls')settled();}
+// The keys and captions, from the title or the pause card and back to it.
+function setKeys(){if(mode==='menu'||mode==='paused'){sound.unlock();sound.cue(20);controlsFrom=mode;change('controls',shown);}}
+function settled(){if(mode==='controls'){sound.cue(20);const facts=shown;if(controlsFrom==='paused')change('paused',facts);else menu();ui.returned(controlsFrom);}}
 function help(){sound.unlock();sound.cue(20);helpFrom=mode;change('help',{back:false,saved:!!saved});}
 // Without its graphics the page is white, and a game must not run on it. The
 // browser usually brings them back by itself. If not, only a new page helps.
@@ -217,7 +261,7 @@ function stopped(){if(mode==='stopped'||mode==='boot'||closed)return;away();befo
 let contextRevision=0;
 async function returned(revision){
   view.stage.restore();view.layer?.contextRestored();resize();
-  if(mode==='stopped')view.enter(before[0]==='next'?'won':before[0]);
+  if(mode==='stopped')view.enter(pose(before[0]));
   await view.loaded(true,true);
   if(closed||revision!==contextRevision||view.stage.gl.isContextLost?.())return;
   if(mode==='stopped')change(...before);
@@ -226,6 +270,14 @@ async function returned(revision){
 function mute(){
   store.profile.muted=!store.profile.muted;store.remember();
   sound.mute(store.profile.muted);ui.sound(!store.profile.muted);
+}
+// Volumes from the pause menu, 0 to 10 for music, effects, voices and ambience.
+const fade=values=>sound.fade(values.map(v=>v*v/100));
+// Which of the four this game has at all, in any of its levels.
+function heard(){
+  const files=project.sounds??[],levels=run.parts.map(readPayload);
+  return [levels.some(l=>l.settings.music||l.settings.soundtrack)||files.some(f=>f.kind==='music'),true,files.some(f=>f.kind==='voice'),
+    levels.some(l=>l.systems.get(10)?.[0].slice(3,7).some(v=>v>0))];
 }
 // The place of a checkpoint or the start of a level.
 function mark(){if(run.several)point=run.record;}
@@ -253,27 +305,41 @@ function finish(){
     else if(!kept||run.several){store.clear();saved=null;}
   }
   const goes=!won&&run.several&&(point.level!==run.at.level||stand(point.state).tick>0);
-  const reason=game.lossReason(stages[run.at.level-1].texts);
+  const reason=game.lossReason(ui.words.say);
   change(won?'won':'lost',{score,time:result(ticks),profile:p,broken,reason,go:goes,left:goes&&game.settings.time_limit?countdown(stand(point.state).timeLeft):''});
 }
 
-// Left and right follow the screen, loudness the way to the player.
-function spot(x,y,z){
+// Left and right follow the screen, metres count from the player.
+function side(x,y,z){
   const at=view.project(x,y,z);
-  return {pan:at.visible?Math.max(-.8,Math.min(.8,(at.x-.5)*1.3)):0,near:near(Math.hypot(x-view.px,y-view.py,z-view.pz))};
+  return {pan:at.visible?Math.max(-.8,Math.min(.8,(at.x-.5)*1.3)):0,metres:Math.hypot(x-view.px,y-view.py,z-view.pz)};
 }
-const row=i=>spot(game.now.x[i],game.now.y[i],game.now.z[i]);
+const row=i=>ears.spot(game.now.x[i],game.now.y[i],game.now.z[i],i),stays=(at,key)=>ears.spot(...at,key);
 // Sounds for this frame's events.
 let chain=0,chainTick=0;
+const binding=new Binding();
+// The same for who does not hear it, in words.
+function hear(code,own,pan){
+  const name=binding.captions&&cueWord(code,own);
+  if(name)ui.captions.hear(ui.say(name),pan,game.tick);
+}
 function listen(){
+  const thunder=game.takeThunder();
+  if(thunder){sound.cue(thunder);hear(thunder,false,0);}
   for(let i=0;i<game.eventCount;i++){
     const e=game.events[i];
     if(e.code===2){chain=game.tick-chainTick<180?chain+1:0;chainTick=game.tick;}
-    if(e.code>=SOUND_AT){
-      if(e.code===SOUND_END)sound.halt(e.id);else sound.play(e.id,e.code===SOUND_AT?spot(e.x,e.y,e.z):{});
+    if(e.code>=SOUND_AT&&e.code<=SOUND_END){
+      if(e.code===SOUND_END)sound.halt(e.id);else sound.play(e.id,e.code===SOUND_AT?{...ears.spot(e.x,e.y,e.z),at:[e.x,e.y,e.z]}:{});
+      if(e.code!==SOUND_END&&binding.captions){
+        const file=project.sounds?.find(s=>s.id===e.id);
+        if(file&&file.kind!=='music')ui.captions.hear(soundWords(file.name),e.code===SOUND_AT?side(e.x,e.y,e.z).pan:0,game.tick);
+      }
       continue;
     }
-    sound.cue(e.code,spot(e.x,e.y,e.z).pan,chain);
+    const {pan}=side(e.x,e.y,e.z);
+    sound.cue(e.code,pan,chain);
+    if(binding.captions){const at=game.find(e.id);hear(e.code,at<0||game.info.components.get(game.now.source[at])?.role===1,pan);}
     if(e.code===12){mark();autosave();}
   }
   if(game.settings.time_limit&&!game.settings.time_wins){
@@ -308,13 +374,21 @@ function frame(now){
   // The last picture stands behind the card. There is no game to draw.
   if(mode==='broken'||mode==='stopped'){input.poll();return;}
   try{
-    const gap=previous?now-previous:0,dt=Math.min(.25,Math.max(0,gap/1000));previous=now;
+    const gap=previous?now-previous:0;previous=now;
+    let dt=Math.min(.25,Math.max(0,gap/1000));
     const c=input.poll(),turning=mode==='play'&&game.turns,l=input.look?.();
     input.turns=turning;
     if(turning)game.gaze(l,dt);
     // Where the camera that the player turns points now. Others keep their setting.
     input.yaw=game.turns?game.yaw:undefined;
-    if(mode==='play'){
+    // The action key where something is for sale opens the shop and nothing else.
+    const acts=(c.held|c.tapped)&ACTION;
+    if(mode==='play'&&acts&&!acted&&game.shop)trade(game.shop);
+    acted=acts;
+    // The last interval belonged to the open menu. A choice may hide
+    // its own trigger. Never charge that interval to the resumed game.
+    if(mode==='shop'&&wanted){deal();dt=0;}
+    else if(mode==='play'){
       // A player may be moving before the fly-in has finished. Never wait to
       // show the actual play field, even on the very first simulation step.
       if(view.blend<1&&(c.x||c.z||c.held||c.tapped||turning&&(l.x||l.y||l.dx||l.dy)))view.blend=1;
@@ -325,12 +399,13 @@ function frame(now){
       if(game.status===WON&&!ahead&&run.at.level<run.count)pass();
     }
     // Paused pictures stand still. Every other screen stays alive.
-    if(mode!=='paused')view.advance(mode==='play'?dt:Math.min(dt,.05));
+    if(mode!=='paused'&&mode!=='shop')view.advance(mode==='play'?dt:Math.min(dt,.05));
     game.eventCount=0;
-    if(!sound.held)sound.hear(game.heard,row);
+    if(!sound.held)sound.hear(game.heard,row,stays);
+    sound.airs(ears.airs(view.look.rows));
     const stats=draw();
-    if(mode==='play'||mode==='paused')ui.update(view);
-    if(mode==='play'&&game.status!==PLAYING&&(ending+=dt)>.55){ending=0;finish();}
+    if(mode==='play'||mode==='paused'||mode==='shop')ui.update(view);
+    if(mode==='play'&&game.status!==PLAYING&&(game.status!==WON||run.at.level===run.count||ahead)&&(ending+=dt)>.55){ending=0;finish();}
     else if(mode!=='play')ending=0;
     sound.pump();
     if(stats){
@@ -357,16 +432,17 @@ let ending=0;
 // is saved from there, and a new run opens a fresh module.
 function broke(error){
   console.error(error);
-  change('broken',{own:game.ownCode,saved:!!saved});
+  change('broken',{own:game.ownCode,saved:!!saved,overBudget:!!error.overBudget});
 }
 function fail(error){
   if(closed)return;
-  if(error.rules&&mode==='play'&&!project.replay)return broke(error);
+  if(error.rules&&(mode==='play'||mode==='shop')&&!project.replay)return broke(error);
   const running=mode!=='boot';
   closed=true;
   console.error(error);
   mode=document.body.dataset.mode='error';
   for(const id of ['menu','card'])$(id).hidden=true;
+  $('load').removeAttribute('aria-live');
   $('load').textContent=(running?'The game stopped. Load the page again. ':'The game could not start. ')+String(error.message).slice(0,220);
   sound?.dispose();
 }
@@ -437,6 +513,7 @@ function previews(open,payload,worlds){
     await shown();
     fresh=!ends&&at!=='title';
     return {at,...(run.several?{level:run.at.level}:{}),...(stats.shadow_lamp?{shadow_lamp:stats.shadow_lamp}:{}),
+      ...(stats.story_light?{story_light:stats.story_light}:{}),
       ...(stats.weather_transition?{weather_transition:stats.weather_transition}:{}),
       tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest()};
   }
@@ -460,7 +537,7 @@ function previews(open,payload,worlds){
     stable();
     stage.collectProfile(); // exclude results already available at the starting tick
     const rows=[],samples=[];
-    let finalLamp,finalWeather;
+    let finalLamp,finalWeather,finalStory;
     let previous=null;
     const deadline=performance.now()+20000;
     for(let tick=from+2;tick<=at;tick+=2){
@@ -479,7 +556,7 @@ function previews(open,payload,worlds){
       const stats=draw();
       check(stats,'The graphics device was lost.');
       timing.drawMs=performance.now()-before;
-      finalLamp=stats.shadow_lamp;finalWeather=stats.weather_transition;
+      finalLamp=stats.shadow_lamp;finalWeather=stats.weather_transition;finalStory=stats.story_light;
       ui.update(view);
       timing.cpuMs=performance.now()-begin;
       rows.push(sample(tick,stats,view.layer,timing));
@@ -492,6 +569,7 @@ function previews(open,payload,worlds){
     samples.push(...stage.collectProfile());
     const motion={width,height,tier:stage.tier,...summarize(rows,samples)};
     return {at,tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest(),motion,...(finalLamp?{shadow_lamp:finalLamp}:{}),
+      ...(finalStory?{story_light:finalStory}:{}),
       ...(finalWeather?{weather_transition:finalWeather}:{})};
   }
   const enqueue=work=>{
@@ -509,6 +587,7 @@ function previews(open,payload,worlds){
       check(!stale(),'Renderer changed. Retry after seeking.');
       const result=await inspectPixel(stage,x,y,target,tick,stale,shadow);
       check(!stale(),'Renderer changed during inspection. Retry after seeking.');
+      if(result.supported)result.panels=ui.panelsAt(stage.canvas,result);
       return result;
     }),
     visibility:id=>enqueue(async()=>{
@@ -516,6 +595,11 @@ function previews(open,payload,worlds){
       return inspectVisibility(view.layer,game.tick,id);
     }),
     ...(view.profile?{motion:(at,count)=>enqueue(()=>motion(at,count))}:{}),
+    verifyPair({alternate,marks}){
+      if(run.several)throw new Error('Compare one level at a time.');
+      const other=readPlan(alternate);
+      return verifyPair(open,payload,from,parts[0],other,player(parts[0]),player(other),marks,worlds[0]);
+    },
     verifyResume(at){
       if(run.several)return verifyCard(open,payload,from,parts,parts.map(player),at?.card_after,worlds);
       return verifyResume(open,payload,from,parts[0].ticks,player(parts[0]),at,worlds[0]);
@@ -523,11 +607,39 @@ function previews(open,payload,worlds){
   });
 }
 
+// How much of the models arrived, of the sizes that the export wrote down. The
+// count goes by bytes, so it never stands still at a large model.
+function arriving(){
+  const used=new Set(stages.flatMap(s=>[...s.placements.map(p=>p.slot),...s.soils??[]])),note=$('load');
+  const all=project.assets.reduce((sum,a)=>sum+(used.has(a.slot)&&!a.uri.startsWith('data:')&&a.bytes||0),0),mb=n=>Math.round(n/1e6);
+  let got=0;
+  const show=()=>{
+    if(closed)return;
+    const words=got<all?'Loading '+mb(got)+' of '+mb(all)+' MB':'Preparing the scene…';
+    if(note.textContent!==words)note.textContent=words;
+  };
+  // A screen reader hears the start and a failure, not every step.
+  note.setAttribute('aria-live','off');
+  return async uri=>{
+    const response=await fetch(uri);
+    if(!all||!response.ok||!response.body)return response;
+    return new Response(response.body.pipeThrough(new TransformStream({transform(part,out){got+=part.length;show();out.enqueue(part);}})));
+  };
+}
+
 async function start(){
   check(project?.mode==='play','This page needs a Parallax Play project.');
+  // The name of the game stands there while the rest arrives.
+  if(!project.replay){entitle(project);$('menu').hidden=false;}
+  const still=!!project.replay,params=new URLSearchParams(location.search);
+  const requested=params.get('backend')??project.backend;
+  let canvas=$('view'),usable=null;
+  // The shaders take as long as the files, so both begin now. With a lamp that
+  // throws a shadow they depend on the level data.
+  const touch=matchMedia('(pointer:coarse)').matches,calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
+  const warm=spot=>View.warm(canvas,{cinematic:project.look==='cinematic',plain:touch&&!still,keep:still,landed:stages.some(s=>s.land),spot});
+  if(requested!=='webgpu'&&(params.get('shadow_lamp')??String(project.shadow_lamp??0))==='0')usable=warm(null);
   const [module,payload]=await Promise.all([bytes(project.wasm,'game module'),bytes(project.payload,'level data')]);
-  const still=!!project.replay,touch=matchMedia('(pointer:coarse)').matches,calm=matchMedia('(prefers-reduced-motion:reduce)').matches;
-  const params=new URLSearchParams(location.search);
   if(still&&params.has('tier')){
     replayTier=['high','medium','low'].indexOf(params.get('tier'));
     check(replayTier>=0,'Replay tier must be high, medium or low.');
@@ -543,15 +655,14 @@ async function start(){
   if(touch)document.body.dataset.touch='1';
   store=vault(project.name,format(payload,run.count));pace=new Pace(touch&&!still);
   sound=new Sound(game.settings,{muted:store.profile.muted||still,sounds:project.sounds,cues:project.cues});
-  ui=new UI(project,game,run.points,{start:fresh,again:()=>{if(mode==='ask')begin();else restart();},resumeSave:()=>{sound.unlock();resume();},help,accept,restart,home,pause,mute,tick:()=>sound.cue(20)});
+  ears=new Ears(game,side);sound.source={bed:kind=>game.bed(kind),echo:(space,rate)=>game.echo(space,rate)};sound.level(game.settings,game.room);
+  ui=new UI(project,game,run.points,{start:fresh,again:()=>{if(mode==='ask')begin();else restart();},resumeSave:()=>{sound.unlock();resume();},buy,leave,bag,enter:()=>trade(game.shop),help,controls:setKeys,settled,binding,accept,restart,home,pause,mute,tick:()=>sound.cue(20),mix:{volumes:store.volumes,parts:heard(),fade:values=>{fade(values);store.keepVolumes(values);}}});fade(store.volumes);
   ui.sound(!store.profile.muted);
-  let canvas=$('view');
-  const requested=params.get('backend')??project.backend;
   const profile=params.get('profile')==='1';
   const spot=lampChoice(params);
-  const options={tier:replayTier??pace.tier,calm,keep:still,worlds,profile,spot,weather:weatherChoice(params)};
+  const options={cinematic:project.look==='cinematic',plain:touch&&!still,tier:replayTier??pace.tier,calm,keep:still,worlds,profile,spot,weather:weatherChoice(params)};
   function controls(){
-    input=new Input(game.settings,{mode:()=>mode,keyboard:()=>{if(!document.body.dataset.keyboard){document.body.dataset.keyboard='1';ui.guidance();}view.blend=1;},pause,restart,mute,accept,back,away,move:d=>ui.move(d),surface:canvas,
+    input=new Input(game.settings,{binding,asks:code=>mode==='controls'&&ui.controls.key(code),asksPad:i=>mode==='controls'&&ui.controls.pad(i),mode:()=>mode,keyboard:()=>{if(!document.body.dataset.keyboard){document.body.dataset.keyboard='1';ui.guidance();}view.blend=1;},pause,restart,mute,accept,back,away,bag,move:(d,side)=>ui.move(d,side),surface:canvas,
       zone:$('zone'),stick:$('stick'),buttons:{jump:$('jump'),dash:$('dash'),action:$('act')}});
     input.hooks.accept=()=>ui.press();
   }
@@ -561,7 +672,7 @@ async function start(){
   }
   function glReady(reason){
     canvas.dataset.backend='webgl2';canvas.dataset.presentation='direct';
-    delete canvas.dataset.adapter;
+    delete canvas.dataset.adapter;delete canvas.dataset.light;
     if(reason)canvas.dataset.fallback=String(reason).slice(0,320);
     canvas.addEventListener('webglcontextlost',e=>{contextRevision++;displayRevision++;e.preventDefault();view.layer?.contextLost();if(!still)stopped();});
     canvas.addEventListener('webglcontextrestored',()=>{
@@ -590,14 +701,17 @@ async function start(){
     job.finally(()=>{if(recovering===job)recovering=null;});
   }
   if(requested==='webgpu'){
-    let gpu;
+    // The models arrive while the graphics card prepares. A card that cannot do it leaves them to WebGL.
+    let gpu,models=View.load(project,arriving());
+    models.catch(()=>{});
     try{
       const cull=params.has('cull')?params.get('cull'):project.gpu_cull===true?'gpu':'off';
       const solids=params.has('contacts')?params.get('contacts')==='solids':project.gpu_contacts===true;
-      gpu=await openPlayGPU(canvas,{profile,solids:solids&&game.boxSupport,spot:!!spot&&!spot.reason,cull:cull==='gpu'||cull==='camera',shadowCull:cull==='gpu',copy:params.get('present')==='readback',
+      gpu=await openPlayGPU(canvas,{profile,cinematic:options.cinematic,light:params.has('light')?params.get('light')!=='plain':project.gpu_light!==false,solids:solids&&game.boxSupport,spot:!!spot&&!spot.reason,cull:cull==='gpu'||cull==='camera',shadowCull:cull==='gpu',copy:params.get('present')==='readback',
         effects:!calm&&(params.has('effects')?params.get('effects')==='compute':project.gpu_effects===true),onLost});
       gpu.device.pushErrorScope('validation');
-      view=await View.open(canvas,project,game,{...options,gpu});
+      const mine=models;models=undefined;
+      view=await View.open(canvas,project,game,{...options,gpu,models:mine});
       view.stage.effectContacts=params.get('contacts')!=='off';
       if(view.stage.extras&&solids){
         game.watchBoxes(true);
@@ -607,15 +721,29 @@ async function start(){
       if(validation||gpu.fault)throw gpu.fault??Error(validation.message);
       canvas.dataset.backend='webgpu';canvas.dataset.presentation=gpu.presentation;
       canvas.dataset.adapter=JSON.stringify(gpu.adapter);
+      canvas.dataset.light=gpu.light?'gathered':gpu.lightFault??'plain';
       gpu.ready=true;
     }catch(error){
       game.watchBoxes(false);
       view?.dispose();view=null;gpu?.dispose();replace();
-      view=await View.open(canvas,project,game,options);
+      try{view=await View.open(canvas,project,game,{...options,models,load:arriving()});}
+      catch(other){
+        if(!other.noWebGL)throw other;
+        // Both paths failed at startup. A private replay can reopen with
+        // different graphics settings without repeating a game-code error.
+        canvas.dataset.unavailable=error.noSurface?'surface':'device';
+        throw Error(other.message+' WebGPU failed first. '+String(error.message).slice(0,120));
+      }
       glReady(error.message);
     }
   }else{
-    view=await View.open(canvas,project,game,options);
+    const models=View.load(project,arriving());
+    models.catch(()=>{});
+    if(usable&&!usable()){replace();usable=null;}
+    usable??=warm(spot);
+    await models;
+    if(!usable())replace();
+    view=await View.open(canvas,project,game,{...options,models});
     glReady();
   }
   monitor=diagnostics($('debug'),'PARALLAX PLAY');
@@ -637,9 +765,12 @@ async function start(){
   document.addEventListener('visibilitychange',()=>{sound.sleep(document.hidden);if(!document.hidden&&mode==='menu')menu();});
   // The title of a second window follows what the first one saves.
   window.addEventListener('storage',e=>{if(mode==='menu'&&store.owns(e.key))menu();});
-  window.addEventListener('pagehide',()=>{if(mode==='play')autosave();});
+  window.addEventListener('pagehide',()=>{if(mode==='play'||mode==='shop')autosave();});
   menu();
   if(view.stage.gl.isContextLost?.())stopped();
   requestAnimationFrame(frame);
+  // The title stands. Now what makes it sharp.
+  document.body.dataset.pictures='coming';
+  view.sharpen(project,()=>closed).then(missing=>{document.body.dataset.pictures=missing?'soft':'sharp';}).catch(fail);
 }
 start().catch(fail);

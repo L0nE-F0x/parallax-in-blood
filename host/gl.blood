@@ -16,6 +16,7 @@ priv const DITHER:u32 = 0x0BD0
 priv const BLEND:u32 = 0x0BE2
 priv const DEPTH_TEST:u32 = 0x0B71
 priv const TEXTURE_2D:u32 = 0x0DE1
+priv const TEXTURE_ARRAY:u32 = 0x8C1A
 priv const BYTES:u32 = 0x1401
 priv const SHORTS:u32 = 0x1403
 priv const WORDS:u32 = 0x1405
@@ -40,6 +41,7 @@ priv const RGBA32F:u32 = 0x8814
 priv const RGBA16F:u32 = 0x881A
 priv const DEPTH24:u32 = 0x81A6
 priv const POLYGON_OFFSET:u32 = 0x8037
+priv const SCISSOR:u32 = 0x0C11
 priv const TEXTURE0:u32 = 0x84C0
 priv const ANISOTROPY:u32 = 0x84FE
 priv const MOST_ANISOTROPY:u32 = 0x84FF
@@ -62,11 +64,17 @@ priv const FRAME_OK:u32 = 0x8CD5
 priv const COLOR0:u32 = 0x8CE0
 priv const DEPTH_POINT:u32 = 0x8D00
 priv const FRAMEBUFFER:u32 = 0x8D40
+priv const READ_FRAME:u32 = 0x8CA8
+priv const DRAW_FRAME:u32 = 0x8CA9
+priv const COLOR_BIT:u32 = 0x4000
+priv const TEXTURE_WIDTH:u32 = 0x1000
+priv const TEXTURE_HEIGHT:u32 = 0x1001
 
 /// Calls through an address. Only this package can reach the operations.
 pub shareable extern service GL {
     @indirect priv fn enums(f:u64,a:u32)
     @indirect priv fn enums2(f:u64,a:u32,b:u32)
+    @indirect priv fn buffers(f:u64,n:i32,@ptr v:[u32])
     @indirect priv fn clear_colour(f:u64,r:f32,g:f32,b:f32,a:f32)
     @indirect priv fn depth_mask(f:u64,on:u8)
     @indirect priv fn make(f:u64,n:i32,@ptr mut ids:[u32])
@@ -100,12 +108,17 @@ pub shareable extern service GL {
     @indirect priv fn draw_copies(f:u64,shape:u32,first:i32,n:i32,copies:i32)
     @indirect priv fn draw_many(f:u64,shape:u32,n:i32,kind:u32,offset:u64,copies:i32)
     @indirect priv fn attach_image(f:u64,target:u32,point:u32,kind:u32,id:u32,level:i32)
+    @indirect priv fn attach_layer(f:u64,target:u32,point:u32,id:u32,level:i32,layer:i32)
+    @indirect priv fn blit(f:u64,x0:i32,y0:i32,x1:i32,y1:i32,u0:i32,v0:i32,u1:i32,v1:i32,mask:u32,filter:u32)
+    @indirect priv fn level_int(f:u64,target:u32,level:i32,what:u32,@ptr mut out:[i32])
+    @indirect priv fn image3(f:u64,target:u32,level:i32,inside:i32,w:i32,h:i32,d:i32,border:i32,layout:u32,kind:u32,@ptr v:Option<[u8]>)
     @indirect priv fn status(f:u64,target:u32) -> u32
     @indirect priv fn offset(f:u64,factor:f32,units:f32)
     @indirect priv fn viewport(f:u64,x:i32,y:i32,w:i32,h:i32)
     @indirect priv fn image(f:u64,target:u32,level:i32,inside:i32,w:i32,h:i32,border:i32,layout:u32,kind:u32,@ptr v:Option<[u8]>)
     @indirect priv fn rows(f:u64,target:u32,level:i32,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr v:[f32])
     @indirect priv fn byte_rows(f:u64,target:u32,level:i32,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr v:[u8])
+    @indirect priv fn short_rows(f:u64,target:u32,level:i32,x:i32,y:i32,w:i32,h:i32,layout:u32,kind:u32,@ptr v:[i16])
     @indirect priv fn storage(f:u64,target:u32,levels:i32,inside:u32,w:i32,h:i32)
     @indirect priv fn param(f:u64,target:u32,what:u32,v:i32)
     @indirect priv fn paramf(f:u64,target:u32,what:u32,v:f32)
@@ -144,6 +157,7 @@ pub struct Gl {
     priv draw_many:u64 = 0
     priv draw_copies:u64 = 0
     priv draw_buffer:u64 = 0
+    priv draw_buffers:u64 = 0
     priv read_buffer:u64 = 0
     priv enable_attribute:u64 = 0
     priv attribute:u64 = 0
@@ -153,6 +167,10 @@ pub struct Gl {
     priv divisor:u64 = 0
     priv end_query:u64 = 0
     priv attach_image:u64 = 0
+    priv attach_layer:u64 = 0
+    priv blit:u64 = 0
+    priv level_int:u64 = 0
+    priv image3:u64 = 0
     priv gen_buffers:u64 = 0
     priv gen_frames:u64 = 0
     priv gen_textures:u64 = 0
@@ -188,6 +206,7 @@ pub struct Gl {
     priv m3:u64 = 0
     priv m4:u64 = 0
     priv use_program:u64 = 0
+    priv scissor:u64 = 0
     priv viewport:u64 = 0
 }
 
@@ -217,9 +236,11 @@ priv fn load_gl(old:bool) -> Gl needs { Sdl } fails { NoGl } {
         draw:entry(c"glDrawArrays")?,draw_many:entry(c"glDrawElementsInstanced")?,
         draw_copies:entry(c"glDrawArraysInstanced")?,whole:entry(c"glVertexAttribIPointer")?,
         fixed:entry(c"glVertexAttrib4f")?,fixed_whole:entry(c"glVertexAttribI4ui")?,
-        draw_buffer:entry(c"glDrawBuffer")?,read_buffer:entry(c"glReadBuffer")?,
+        draw_buffer:entry(c"glDrawBuffer")?,draw_buffers:entry(c"glDrawBuffers")?,read_buffer:entry(c"glReadBuffer")?,
         enable_attribute:entry(c"glEnableVertexAttribArray")?,attribute:entry(c"glVertexAttribPointer")?,
         divisor:entry(c"glVertexAttribDivisor")?,end_query:entry(c"glEndQuery")?,
+        attach_layer:entry(c"glFramebufferTextureLayer")?,blit:entry(c"glBlitFramebuffer")?,
+        level_int:entry(c"glGetTexLevelParameteriv")?,image3:entry(c"glTexImage3D")?,
         attach_image:entry(c"glFramebufferTexture2D")?,gen_buffers:entry(c"glGenBuffers")?,
         gen_frames:entry(c"glGenFramebuffers")?,gen_textures:entry(c"glGenTextures")?,
         gen_arrays:entry(c"glGenVertexArrays")?,gen_queries:entry(c"glGenQueries")?,
@@ -238,7 +259,7 @@ priv fn load_gl(old:bool) -> Gl needs { Sdl } fails { NoGl } {
         u1i:entry(c"glUniform1i")?,u2f:entry(c"glUniform2f")?,u3f:entry(c"glUniform3f")?,
         u3fv:entry(c"glUniform3fv")?,u4fv:entry(c"glUniform4fv")?,u4uiv:entry(c"glUniform4uiv")?,
         m3:entry(c"glUniformMatrix3fv")?,m4:entry(c"glUniformMatrix4fv")?,
-        use_program:entry(c"glUseProgram")?,viewport:entry(c"glViewport")?,
+        use_program:entry(c"glUseProgram")?,viewport:entry(c"glViewport")?,scissor:entry(c"glScissor")?,
     }
 }
 

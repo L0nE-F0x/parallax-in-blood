@@ -1086,6 +1086,7 @@ def build(spec):
         fig.shape.clay(fig.clay.only(lambda name: regions(name) == region), getattr(fig, "surface", MATTE))
     for clay, cell in fig.layers:
         fig.shape.clay(clay, cell=cell, lid=fig.lid)
+    fig.plant()
     clips, stride, far = animate(fig)
     glb = pack_glb(spec["name"], fig.joints, fig.shape, clips, fig.glow, stride, far)
     used = {v for faces in fig.shape.faces.values() for f in faces for v in f}

@@ -7,10 +7,11 @@ namespace parallax
 priv const S_NAME:i32 = 20
 priv const S_VOLUME:i32 = 22
 priv const S_DROP:i32 = 23
+priv const S_FAR:i32 = 26
 priv const S_CUE:i32 = 24
 priv const S_ADD:i32 = 25
 priv const KINDS:[str;3] = ["effect","voice","music"]
-priv const CUE_LABELS:[str;20] = ["","Dash","Collect","Getting hit","Enemy beaten","Switch","Win","Lose","Shoot","Jump","Land","Door opens","Checkpoint","Key taken","Power taken","Enemy appears","","","Push a crate","Back to life"]
+priv const CUE_LABELS:[str;27] = ["","Dash","Collect","Getting hit","Enemy beaten","Switch","Win","Lose","Shoot","Jump","Land","Door opens","Checkpoint","Key taken","Power taken","Enemy appears","","","Push a crate","Back to life","","","","","","Thunder","Buy or choose"]
 
 pub struct SoundRow {
     id:i32
@@ -19,10 +20,12 @@ pub struct SoundRow {
     volume:i32
     file:str
     original:str = ""
+    near:i32 = 4                       // metres: full volume up to here, silence from there
+    far:i32 = 40
 }
 pub struct SoundList {
     rows:Vec<SoundRow> = []
-    cues:[i32;22] = [-1i32;22]
+    cues:[i32;27] = [-1i32;27]
     broken:bool = false
 }
 
@@ -37,7 +40,7 @@ priv fn sound_list(manifest:str) -> SoundList {
             let row=rows.at_view(i) ?? break
             let name=match row.get_view("name") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
             let original=match row.get_view("original") { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
-            out.rows.push(SoundRow { id:f.id,name:move name,kind:f.kind,volume:(f.volume*100.0).round().to_i32(),file:f.path.clone(),original:move original })
+            out.rows.push(SoundRow { id:f.id,name:move name,kind:f.kind,volume:(f.volume*100.0).round().to_i32(),file:f.path.clone(),original:move original,near:f.near.to_i32(),far:f.far.to_i32() })
         }
     }
     out
@@ -53,13 +56,15 @@ priv fn manifest_sounds(manifest:str,l:SoundList) -> Option<str> {
             raw.push(if i==0 { "\n    " } else { ",\n    " })
             raw.push("{\"id\": ${r.id}, \"name\": ${std.json.encode(r.name)}, \"file\": ${std.json.encode(r.file)}, \"kind\": \"${KINDS[r.kind.to_u64()]}\", \"volume\": ${r.volume}")
             if !r.original.is_empty() { raw.push(", \"original\": ${std.json.encode(r.original)}") }
+            if r.near!=4 { raw.push(", \"near\": ${r.near}") }
+            if r.far!=40 { raw.push(", \"far\": ${r.far}") }
             raw.push("}")
         }
         raw.push("\n  ]")
         rows=.Some(raw)
     }
     let cues=""
-    for i in 0u64..20u64 {
+    for i in 0u64..CUE_NAMES.len() {
         if CUE_NAMES[i].is_empty() || l.cues[i]<0 { continue }
         cues.push(if cues.is_empty() { "{" } else { ", " })
         cues.push("\"${CUE_NAMES[i]}\": ${l.cues[i]}")
@@ -93,7 +98,7 @@ priv fn scene_names_sound(scene:Layout,id:i32) -> bool {
 priv fn sound_used(p:Project,j:Journey,l:SoundList,id:i32) -> str needs { std.sys.Fs } {
     // Removal edits the manifest immediately, even when the open scene is a draft.
     if !p.levels_problem.is_empty() || !project_current(p) { return "Could not verify every saved level. Reopen the project and try again." }
-    for i in 0u64..20u64 { if !CUE_NAMES[i].is_empty() && l.cues[i]==id { return "It is still used by \"${CUE_LABELS[i]}\" under \"When something happens\"." } }
+    for i in 0u64..CUE_NAMES.len() { if !CUE_NAMES[i].is_empty() && l.cues[i]==id { return "It is still used by \"${CUE_LABELS[i]}\" under \"When something happens\"." } }
     if scene_names_sound(j.editor.scene,id) { return "Check the open level, in its rules or as its music." }
     if scene_names_sound(p.saved.scene,id) { return "The saved level still uses it. Save your edits first." }
     for i in 0u64..p.levels.len() {
@@ -124,6 +129,12 @@ priv fn sound_step(mut p:Project,j:Journey,mut t:Sheet,w:LevelWish) needs { Desk
         let name=l.rows[k].name.clone()
         if w.step==S_NAME { l.rows[k].name=w.text.trim().clone() }
         else if w.step==S_VOLUME { l.rows[k].volume=std.num.min(100,std.num.max(0,l.rows[k].volume+w.id)) }
+        else if w.step==S_FAR {
+            // Steps that a person can hear: a third more or less.
+            let far=l.rows[k].far
+            let next=if w.id>0 { far+std.num.max(1,far/3) } else { far-std.num.max(1,far/4) }
+            l.rows[k].far=std.num.min(400,std.num.max(l.rows[k].near+1,next))
+        }
         else {
             let by=sound_used(p,j,l,w.level)
             if !by.is_empty() { notify_studio(short_text("Cannot remove \"$name\". $by")); return }
@@ -185,6 +196,11 @@ priv fn sound_page(mut t:Sheet) {
         let less=if r.volume>0 { act(mut t,.Sound,Field { index:r.id,row:S_VOLUME },-10) } else { 0 }
         let more=if r.volume<100 { act(mut t,.Sound,Field { index:r.id,row:S_VOLUME },10) } else { 0 }
         put_row(mut t,[ROW_STEP,0,less,more,0,-1],"Volume","${r.volume} %")
+        if r.kind!=MUSIC {
+            let closer=if r.far>r.near+1 { act(mut t,.Sound,Field { index:r.id,row:S_FAR },-1) } else { 0 }
+            let wider=if r.far<400 { act(mut t,.Sound,Field { index:r.id,row:S_FAR },1) } else { 0 }
+            put_row(mut t,[ROW_STEP,0,closer,wider,0,-1],"Heard up to","${r.far} m")
+        }
         let other=act(mut t,.Sound,Field { index:r.id,row:S_ADD },r.kind)
         press(mut t,"Another file...",false,other)
         let drop=act(mut t,.Sound,Field { index:r.id,row:S_DROP },0)
@@ -195,7 +211,7 @@ priv fn sound_page(mut t:Sheet) {
         press(mut t,["+ Effect...","+ Voice...","+ Music..."][k.to_u64()],k==0,add)
     }
     head(mut t,"When something happens")
-    for i in 0u64..20u64 {
+    for i in 0u64..CUE_NAMES.len() {
         if CUE_NAMES[i].is_empty() { continue }
         let f=Field { group:9,index:i.to_i32() }
         let value=list.cues[i]

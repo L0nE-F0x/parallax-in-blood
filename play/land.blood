@@ -10,6 +10,9 @@ pub const WAIT:i32 = -1
 /// State.support for a player who stands on scenery.
 pub const LAND:u32 = 4294967295
 
+/// Around the player a project's own code always sees the world as it is.
+pub const AROUND:f64 = 32.0     // metres
+
 priv const SIDE:u64 = 64        // squares along the world, the middle one is 32
 priv const BINS:u64 = 8         // each square has 8 by 8 bins of 16 m
 priv const BIN:f64 = 16.0
@@ -27,7 +30,22 @@ pub struct Block {
     pub sin:f64 = 0.0
     pub cos:f64 = 1.0
     pub id:u32 = 0
+    pub actor:u32 = 0           // number + 1 of a thing that can act, see roam.blood
     pub round:bool = false
+    pub slender:bool = false       // only the box around something tall, such as a tree without solid parts
+}
+
+/// A thing in a square that acts near the player, as a copy of a template.
+@repr(C) @derive(Copy)
+pub struct Actor {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub yaw:f64 = 0.0           // radians
+    pub lift:f64 = 0.0          // of y, what it is above the ground
+    pub id:u32 = 0
+    pub template:u32 = 0        // placement ID in the scene
+    pub number:u32 = 0          // among all that act in this world
 }
 
 /// One square and everything solid in it. `low` and `high` enclose all of it,
@@ -43,6 +61,10 @@ pub struct Square {
     blocks:Vec<Block> = []
     first:Vec<u32> = []         // where each bin starts in `order`, and the end
     order:Vec<u32> = []         // a block is in every bin that it touches
+    ground:Vec<i16> = []        // heights in centimetres, see terrain.blood
+    first_actor:u32 = 0         // of those that act, and how many the index promises
+    acting:u32 = 0
+    crew:Vec<Actor> = []
 }
 
 /// Only the functions here change it. The fields are public because otherwise
@@ -57,6 +79,9 @@ pub struct Land {
     pub missed:std.cell.Cell<bool> = std.cell.Cell.new(false)
     pub removed:Vec<u64> = []      // projection of fired scenery rules
     pub removed_columns:u64 = 0   // quick rejection for unaffected squares
+    pub away:[u32;512] = [0;512]  // things that act now or are gone, see roam.blood
+    pub loaded:u64 = 0            // squares that are here
+    pub hills:bool = false        // the world has heights
 }
 
 priv fn square_at(v:f64) -> i32 { std.num.clamp((v/SQUARE+0.5).floor(),-32.0,31.0).to_i32()+32 }
@@ -73,6 +98,41 @@ pub fn Land.announce(mut l:Land,rx:i32,rz:i32,low_x:f64,low_z:f64,high_x:f64,hig
     l.used.push(std.cell.Cell.new(0u32))
     l.at[(rz+32).to_u64()*SIDE+(rx+32).to_u64()]=l.squares.len().to_u32()
     l.squares.len()-1
+}
+
+/// Right after `announce`: how many things act in this square, and the number
+/// of the first one. Squares with none are never needed for that alone.
+pub fn Land.staff(mut l:Land,n:u64,first:u32,count:u32) {
+    l.squares[n].first_actor=first
+    l.squares[n].acting=count
+}
+
+/// Together with `put`, the things that act in the order of their numbers.
+pub fn Land.man(mut l:Land,n:u64,move crew:Vec<Actor>) { l.squares[n].crew=move crew }
+
+/// Those of one square. None while it is not here, and then it is asked for.
+priv fn crew_of(l:Land,n:u64) -> Option<Vec<Actor>> {
+    if l.squares[n].acting==0 { return .Some([]) }
+    l.used[n].set(l.now)
+    if l.squares[n].here { return .Some(l.squares[n].crew.clone()) }
+    l.asked[n].set(true)
+    l.missed.set(true)
+    .None
+}
+
+/// The square that a number belongs to.
+priv fn square_of_actor(l:Land,number:u32) -> Option<u64> {
+    for n in 0u64..l.squares.len() {
+        let q=l.squares[n]
+        if number>=q.first_actor && number<q.first_actor+q.acting { return .Some(n) }
+    }
+    .None
+}
+
+@inline priv fn bit_in(bits:[u32],n:u32) -> bool { (bits[(n/32).to_u64()]>>(n%32))&1!=0 }
+@inline priv fn bit_set(mut bits:[u32],n:u32,on:bool) {
+    let k=(n/32).to_u64()
+    bits[k]=if on { bits[k]|(1u32<<(n%32)) } else { bits[k]&(4294967295^(1u32<<(n%32))) }
 }
 
 priv fn bin_of(v:f64) -> u64 { std.num.clamp((v/BIN).floor(),0.0,7.0).to_u64() }
@@ -101,6 +161,7 @@ pub fn Land.put(mut l:Land,n:u64,move blocks:Vec<Block>) {
     l.squares[n].blocks=move blocks
     l.squares[n].first=move first
     l.squares[n].order=move order
+    if !l.squares[n].here { l.loaded+=1 }
     l.squares[n].here=true
     l.asked[n].set(false)
     let now=l.now
@@ -108,13 +169,18 @@ pub fn Land.put(mut l:Land,n:u64,move blocks:Vec<Block>) {
 }
 
 pub fn Land.drop(mut l:Land,n:u64) {
+    if l.squares[n].here { l.loaded-=1 }
     l.squares[n].here=false
     l.squares[n].blocks=[]
     l.squares[n].first=[]
     l.squares[n].order=[]
+    l.squares[n].crew=[]
+    l.squares[n].ground=[]
 }
 
 pub fn Land.has(l:Land,n:u64) -> bool { l.squares[n].here }
+/// Every square is here, so no tick can ever wait.
+pub fn Land.whole(l:Land) -> bool { l.loaded==l.squares.len() }
 pub fn Land.is_empty(l:Land) -> bool { l.squares.is_empty() }
 
 /// Keep at most `most` squares and drop those that nobody has looked into for
@@ -129,6 +195,29 @@ pub fn Land.trim(mut l:Land,most:u64) {
     for n in 0u64..l.squares.len() { if l.squares[n].here && l.used[n].get()<=last { l.drop(n) } }
 }
 
+/// Is every square here that reaches within `far` metres of this place? Those that
+/// are missing are asked for.
+pub fn Land.ready(l:Land,x:f64,z:f64,far:f64) -> bool {
+    if l.is_empty() { return true }
+    let fine=true
+    for rz in square_at(z-far-l.wide)..=square_at(z+far+l.wide) {
+        for rx in square_at(x-far-l.wide)..=square_at(x+far+l.wide) {
+            let n=l.at[rz.to_u64()*SIDE+rx.to_u64()].to_u64()
+            if n==0 { continue }
+            let q=l.squares[n-1]
+            // Its ground ends at its edge, and what stands on it may hang over.
+            if larger(q.high_x,q.corner_x+SQUARE)<x-far || smaller(q.low_x,q.corner_x)>x+far ||
+               larger(q.high_z,q.corner_z+SQUARE)<z-far || smaller(q.low_z,q.corner_z)>z+far { continue }
+            l.used[n-1].set(l.now)
+            if !q.here {
+                l.asked[n-1].set(true)
+                fine=false
+            }
+        }
+    }
+    fine
+}
+
 /// The squares that ticks have asked for in vain since the last call.
 pub fn Land.wanted(l:Land) -> Vec<u64> {
     let out:Vec<u64> = []
@@ -138,7 +227,13 @@ pub fn Land.wanted(l:Land) -> Vec<u64> {
 
 /// Every block whose outer circle touches the box, each once. The order
 /// depends on the world alone, not on what was loaded first.
-pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> {
+pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> { look_up(l,x0,z0,x1,z1,true) }
+
+/// The same out of the squares that happen to be here. It asks for none and
+/// leaves no trace, so a picture may look and the rules never notice.
+pub fn blocks_seen(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> { look_up(l,x0,z0,x1,z1,false) }
+
+priv fn look_up(l:Land,x0:f64,z0:f64,x1:f64,z1:f64,rules:bool) -> Vec<Block> {
     let out:Vec<Block> = []
     if l.squares.is_empty() { return out }
     for rz in square_at(z0-l.wide)..=square_at(z1+l.wide) {
@@ -148,10 +243,12 @@ pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> {
             if n==0 { continue }
             let q=l.squares[n-1]
             if q.low_x>x1 || q.high_x<x0 || q.low_z>z1 || q.high_z<z0 { continue }
-            l.used[n-1].set(l.now)
+            if rules { l.used[n-1].set(l.now) }
             if !q.here {
-                l.asked[n-1].set(true)
-                l.missed.set(true)
+                if rules {
+                    l.asked[n-1].set(true)
+                    l.missed.set(true)
+                }
                 continue
             }
             let filtered=(l.removed_columns>>rx.to_u32())&1!=0
@@ -165,6 +262,7 @@ pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> {
                         // It is in several bins. Only the first one here counts.
                         if larger_bin(bin_of(b.x-b.reach-q.corner_x),bx0)!=bx || larger_bin(bin_of(b.z-b.reach-q.corner_z),bz0)!=bz { continue }
                         if filtered && l.removed.contains((square<<32)|b.id.to_u64()) { continue }
+                        if b.actor!=0 && bit_in(l.away,b.actor-1) { continue }
                         out.push(b)
                     }
                 }
@@ -173,9 +271,6 @@ pub fn blocks_in(l:Land,x0:f64,z0:f64,x1:f64,z1:f64) -> Vec<Block> {
     }
     out
 }
-
-/// Height of the ground in metres. The land is flat until hills come.
-pub fn ground_at(_l:Land,_x:f64,_z:f64) -> f64 { 0.0 }
 
 priv fn larger_bin(a:u64,b:u64) -> u64 { if a>b { a } else { b } }
 

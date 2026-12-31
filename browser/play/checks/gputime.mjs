@@ -24,11 +24,11 @@ function fake({capable=true,deny=false,throwAt=-1,invalid=false}={}){
     pushErrorScope:type=>scopes.push(type),
     popErrorScope:async()=>scopes.pop()==='validation'&&invalid?Error('invalid'):null,
     createQuerySet(spec){
-      assert.deepEqual(spec,{type:'timestamp',count:12});
+      assert.deepEqual(spec,{type:'timestamp',count:18});
       return resource(spec);
     },
     createBuffer({size,usage}){
-      assert.equal(size,96);
+      assert.equal(size,144);
       if(usage===3)return resource({size});
       assert.equal(usage,12);
       return resource({
@@ -100,6 +100,7 @@ function scene(gpu,presentation='bitmap'){
   }};
   stage.uniform=new Float32Array(392);
   stage.targets=stage.drawModels=()=>{};
+  stage.groundMesh=[4,1];
   return (tick,epoch=1,regions=false,effects=false)=>{
     stage.effectTick=tick;
     stage.effectEpoch=epoch;
@@ -131,6 +132,15 @@ for(const option of [undefined,false,'true']){
   assert.deepEqual(collect(gpu),[]);
 }
 await assert.rejects(playDevice(()=>null,true),/No WebGPU adapter/);
+{
+  // The first adapter may be void when its device is asked for. A second failure counts.
+  const device={},bad={async requestDevice(){throw Error('void');}},good={async requestDevice(){return device;}};
+  let list=[bad,good];
+  const got=await playDevice(()=>list.shift());
+  assert.equal(got.adapter,good);assert.equal(got.device,device);assert.equal(got.timer,null);
+  list=[bad,bad,good];
+  await assert.rejects(playDevice(()=>list.shift()),/void/);
+}
 for(const options of [{capable:false},{throwAt:4},{invalid:true}]){
   const f=fake(options),gpu=await playDevice(()=>f.adapter,true);
   assert.equal(f.scopes.length,0);
@@ -172,7 +182,7 @@ assert.equal(saturated.last,null);
 // quantized zero interval. The span is independent of the sum of the parts.
 f.jobs[1].finish([0,50000,50000,300000,300000,380000,380000,380000,300000,900000,800000,2000001]);
 await Promise.resolve();
-assert.deepEqual(s.last,{renderId:2,tick:8,epoch:1,shadowVisibilityMs:.05,landMs:.25,visibilityMs:.08,effectsMs:0,shadowMs:.6,mainMs:1.200001,sceneMs:2.000001});
+assert.deepEqual(s.last,{renderId:2,tick:8,epoch:1,shadowVisibilityMs:.05,landMs:.25,visibilityMs:.08,effectsMs:0,shadowMs:.6,lampsMs:null,nearMs:null,gatherMs:null,mainMs:1.200001,sceneMs:2.000001});
 assert.equal(first.last,null);
 f.jobs[0].finish([0,1,2,3]);
 await Promise.resolve();

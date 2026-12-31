@@ -1,0 +1,255 @@
+namespace play
+
+// The shape of the land in a large world. Every square has 65 by 65 heights,
+// two metres apart, in whole centimetres. The last row and column are the
+// first ones of the next square, so two squares never disagree about a place
+// between them. Without heights all of this is 0 and costs one question.
+//
+// Between four heights lie two triangles, and the line that parts them always
+// runs from (x, z+1) to (x+1, z). shaders/regions.glsl draws the same ones, so
+// feet stand on what the eye sees. Integers go in and only + - * follow, which
+// gives the same bits on every machine.
+pub const RELIEF:u64 = 65
+pub const RELIEF_CELL:f64 = 2.0
+
+/// Rise over run that nobody walks up: a little over 50 degrees.
+pub const STEEP:f64 = 1.2
+priv const SLIP:f64 = 5.0               // m/s down a slope that is too steep to stand on
+
+/// The heights of square n, row by row from its corner. None is flat land.
+pub fn Land.shape(mut l:Land,n:u64,ground:[i16]) {
+    l.squares[n].ground=if ground.len()==RELIEF*RELIEF { ground.to_vec() } else { [] }
+}
+
+/// The two triangles of a cell as heights in centimetres: where the point lies
+/// in it and its corners a (0,0), b (1,0), c (0,1) and d (1,1).
+@derive(Copy)
+priv struct Facet { fx:f64 = 0.0, fz:f64 = 0.0, a:f64 = 0.0, b:f64 = 0.0, c:f64 = 0.0, d:f64 = 0.0 }
+
+/// With `rules` a missing square is asked for. A picture must leave no trace.
+priv fn facet_at(l:Land,x:f64,z:f64,rules:bool) -> Facet {
+    let n=l.at[square_at(z).to_u64()*SIDE+square_at(x).to_u64()].to_u64()
+    if n==0 { return Facet {} }
+    let q=l.squares[n-1]
+    if rules { l.used[n-1].set(l.now) }
+    if !q.here {
+        if rules {
+            l.asked[n-1].set(true)
+            l.missed.set(true)
+        }
+        return Facet {}
+    }
+    if q.ground.is_empty() { return Facet {} }
+    let u=limit((x-q.corner_x)/RELIEF_CELL,0.0,64.0)
+    let v=limit((z-q.corner_z)/RELIEF_CELL,0.0,64.0)
+    let i=smaller(u.floor(),63.0)
+    let k=smaller(v.floor(),63.0)
+    let at=k.to_u64()*RELIEF+i.to_u64()
+    Facet { fx:u-i,fz:v-k,a:q.ground[at].to_f64(),b:q.ground[at+1].to_f64(),c:q.ground[at+RELIEF].to_f64(),d:q.ground[at+RELIEF+1].to_f64() }
+}
+
+/// Height of the ground in metres. A missing square is asked for as in
+/// blocks_in, and then the tick comes again.
+pub fn ground_at(l:Land,x:f64,z:f64) -> f64 {
+    if l.hills { facet_height(facet_at(l,x,z,true)) } else { 0.0 }
+}
+
+/// The same for a picture, from the squares that happen to be here.
+pub fn ground_seen(l:Land,x:f64,z:f64) -> f64 { if l.hills { facet_height(facet_at(l,x,z,false)) } else { 0.0 } }
+
+priv fn facet_height(f:Facet) -> f64 {
+    (if f.fx+f.fz<=1.0 { f.a+f.fx*(f.b-f.a)+f.fz*(f.c-f.a) } else { f.d+(1.0-f.fx)*(f.c-f.d)+(1.0-f.fz)*(f.b-f.d) })*0.01
+}
+
+/// How much the ground rises for each metre along x and along z.
+pub fn slope_at(l:Land,x:f64,z:f64) -> (f64,f64) {
+    if !l.hills { return (0.0,0.0) }
+    let f=facet_at(l,x,z,true)
+    if f.fx+f.fz<=1.0 { ((f.b-f.a)*0.005,(f.c-f.a)*0.005) } else { ((f.d-f.c)*0.005,(f.d-f.b)*0.005) }
+}
+
+/// What feet and everything else in a scene stand on: the land and the hollows
+/// in it, see beds.blood. The rules ask here and nowhere else.
+pub fn floor_at(s:State,l:Land,x:f64,z:f64) -> f64 { if l.hills { ground_at(l,x,z)+bed_at(s,x,z) } else { bed_at(s,x,z) } }
+
+/// The plane that touches the floor here: its normal, then how far it is from the middle along that.
+priv fn floor_plane(s:State,l:Land,x:f64,z:f64) -> [f64;4] {
+    if !l.hills { return bed_plane(s,x,z) }
+    let (gx,gz)=slope_at(l,x,z)
+    if uses(s,BEDS) {
+        let e=0.05
+        gx+=(bed_at(s,x+e,z)-bed_at(s,x-e,z))/(2.0*e)
+        gz+=(bed_at(s,x,z+e)-bed_at(s,x,z-e))/(2.0*e)
+    }
+    let k=1.0/(1.0+gx*gx+gz*gz).sqrt()
+    let n=[-gx*k,k,-gz*k]
+    [n[0],n[1],n[2],n[0]*x+n[1]*floor_at(s,l,x,z)+n[2]*z]
+}
+
+priv fn too_steep(l:Land,x:f64,z:f64) -> bool {
+    if !l.hills { return false }
+    let (gx,gz)=slope_at(l,x,z)
+    squared(gx,gz)>STEEP*STEEP
+}
+
+/// Where a walker gets who wants to go from one point to another, with feet at
+/// `feet`: all the way, along the foot of a slope that is too steep, or nowhere.
+priv fn climb_land(l:Land,x:f64,z:f64,to_x:f64,to_z:f64,feet:f64) -> (f64,f64) {
+    if !l.hills { return (to_x,to_z) }
+    if climbs_to(l,x,z,to_x,to_z,feet) { return (to_x,to_z) }
+    let (gx,gz)=slope_at(l,to_x,to_z)
+    let g=larger(0.000001,distance(gx,gz))
+    let up=((to_x-x)*gx+(to_z-z)*gz)/g
+    if up>0.0 {
+        let ax=to_x-gx/g*up
+        let az=to_z-gz/g*up
+        if climbs_to(l,x,z,ax,az,feet) { return (ax,az) }
+    }
+    (x,z)
+}
+
+priv fn climbs_to(l:Land,x:f64,z:f64,to_x:f64,to_z:f64,feet:f64) -> bool {
+    let rise=ground_at(l,to_x,to_z)-feet
+    // A step to the side along a slope has to work in spite of rounding.
+    rise<=distance(to_x-x,to_z-z)*STEEP+0.000001
+}
+
+/// How far a body slips in this tick, down a slope that is too steep for it.
+/// Not at the bottom of a cleft: there it stands.
+priv fn slip(l:Land,x:f64,z:f64) -> (f64,f64) {
+    if !l.hills { return (0.0,0.0) }
+    let (gx,gz)=slope_at(l,x,z)
+    let g=distance(gx,gz)
+    if g<=STEEP { return (0.0,0.0) }
+    let far=SLIP*DT/g
+    if ground_at(l,x-gx/g*0.4,z-gz/g*0.4)>=ground_at(l,x,z)-0.3 { return (0.0,0.0) }
+    (-gx*far,-gz*far)
+}
+
+// ---- Things of the scene ---------------------------------------------------
+
+/// Do the things of the scene stand on the land by now?
+@inline priv fn risen(s:State) -> bool { s.reserve[2]==1 }
+
+/// These keep their level when they move, like a ferry or a lift. Everything
+/// else that moves by a plan keeps its height above the ground under it.
+priv fn stays_level(s:State,i:u64) -> bool {
+    let role=s.role[i]
+    role==PLATFORM || role==WALL || role==DOOR || role==CRATE || is_loose(s,i)
+}
+
+/// Has this game still to be put on its land? A host asks before the first picture.
+pub fn waits_for_land(s:State,l:Land) -> bool { l.hills && s.tick==0 && s.count>0 && s.no_ground!=1 && !risen(s) }
+
+/// `lift` counts from the ground, so tick 0 is flat. This puts everything where
+/// it belongs, once. It needs the squares below all things of the scene. While
+/// one is missing it says false, and Land.wanted names it.
+pub fn stand_on_land(mut s:State,l:Land) -> bool {
+    if s.count==0 || s.no_ground==1 || s.tick>0 { return true }
+    let done=rise(mut s,l)
+    l.missed.set(false)
+    done
+}
+
+priv fn rise(mut s:State,l:Land) -> bool {
+    if !l.hills || risen(s) { return true }
+    let high=[0.0f64;128]
+    for i in 0u64..s.base.to_u64() {
+        // A template only says how high its copies float.
+        if !has(s.flags[i],TEMPLATE) { high[i]=ground_at(l,s.home_x[i],s.home_z[i]) }
+    }
+    if uses(s,WATER) {
+        for n in 0u64..s.parts.water.ponds.to_u64() {
+            let p=s.parts.water.pond[n]
+            for k in 0u32..4 { let _=ground_at(l,p.x+(k%2*p.nx).to_f64()*p.step,p.z+(k/2*p.nz).to_f64()*p.step) }
+        }
+    }
+    if l.missed.get() { return false }
+    s.reserve[2]=1
+    for i in 0u64..s.base.to_u64() {
+        if s.home_y[i]>0.0 { mark(mut s,i,ALOFT,true) }
+        s.home_y[i]+=high[i]
+        s.objects[i].y+=high[i]
+        if is_loose(s,i) && is(s.parts.loose.body[i].bits,HERE) { stand_loose(mut s,i) }
+    }
+    if uses(s,WATER) { lift_water(mut s,l) }
+    true
+}
+
+/// The columns of a basin on the ground stand on the land, and the water in
+/// them keeps its level. So a carved bed holds a brook. In the hollow of a
+/// stream every level counts from the land instead, so it runs down a hill.
+priv fn lift_water(mut s:State,l:Land) {
+    let was=[0.0f64;2048]
+    for k in 0u64..s.parts.water.used.to_u64() { was[k]=s.parts.water.cells[k].bed }
+    raise_beds(mut s,l,1000.0)
+    for k in 0u64..s.parts.water.used.to_u64() {
+        let h=s.parts.water.cells[k].h
+        if h>0.0 && !(uses(s,BEDS) && bare_bed(s.parts.beds,k)<0.0) { stand_water(mut s,k,was[k]+h) }
+    }
+    s.parts.water.began=pond_volume(s.parts.water)
+}
+
+/// Move with the land: what went from (x, z) to where it is now keeps its
+/// height above it. A walker without a lift wades and swims through water.
+priv fn follow_land(mut s:State,l:Land,i:u64,x:f64,z:f64) {
+    if stays_level(s,i) || is(s.live[i],PULLED) { return }
+    let (to_x,to_z)=(s.objects[i].x,s.objects[i].z)
+    if cycles(s,i) {
+        s.objects[i].y+=floor_at(s,l,to_x,to_z)-floor_at(s,l,s.home_x[i],s.home_z[i])
+        return
+    }
+    if faces(s,i) && s.motion[i]!=BOB && s.motion[i]!=FALL && !is(s.live[i],ALOFT) {
+        let y=floor_at(s,l,to_x,to_z)
+        if uses(s,WATER) {
+            let w=water_at(s,to_x,to_z)
+            if w.there { y=larger(y,w.level-0.6*s.tall[i]) }
+        }
+        // In and out of water without a jump.
+        s.objects[i].y=limit(y,s.objects[i].y-0.3,s.objects[i].y+0.3)
+        return
+    }
+    if to_x==x && to_z==z { return }
+    s.objects[i].y+=floor_at(s,l,to_x,to_z)-floor_at(s,l,x,z)
+}
+
+/// How high the feet of a thing are above the ground.
+priv fn above(s:State,l:Land,i:u64) -> f64 { s.objects[i].y-ground_at(l,s.objects[i].x,s.objects[i].z) }
+
+/// The land around one figure, for its feet: three by three cells.
+@derive(Copy)
+pub struct Patch {
+    pub some:bool = false
+    x:f64 = 0.0
+    z:f64 = 0.0
+    high:[f64;16] = [0.0;16]
+}
+pub fn land_patch(l:Land,x:f64,z:f64) -> Patch {
+    if !l.hills { return Patch {} }
+    let p=Patch { some:true,x:(x/RELIEF_CELL).floor()-1.0,z:(z/RELIEF_CELL).floor()-1.0 }
+    for k in 0u64..16 { p.high[k]=ground_seen(l,(p.x+(k%4).to_f64())*RELIEF_CELL,(p.z+(k/4).to_f64())*RELIEF_CELL) }
+    p
+}
+/// Its height at a place and which way it looks there.
+pub fn patch_floor(p:Patch,x:f64,z:f64) -> (f64,[f64;3]) {
+    if !p.some { return (0.0,[0.0,1.0,0.0]) }
+    let u=x/RELIEF_CELL-p.x
+    let v=z/RELIEF_CELL-p.z
+    let i=limit(u.floor(),0.0,2.0)
+    let k=limit(v.floor(),0.0,2.0)
+    let at=k.to_u64()*4+i.to_u64()
+    let (a,b,c,d)=(p.high[at],p.high[at+1],p.high[at+4],p.high[at+5])
+    let low=u-i+v-k<=1.0
+    let (gx,gz)=if low { (b-a,c-a) } else { (d-c,d-b) }
+    let y=if low { a+(u-i)*gx+(v-k)*gz } else { d-(1.0-u+i)*gx-(1.0-v+k)*gz }
+    let n=1.0/(1.0+(gx*gx+gz*gz)/(RELIEF_CELL*RELIEF_CELL)).sqrt()
+    (y,[-gx/RELIEF_CELL*n,n,-gz/RELIEF_CELL*n])
+}
+
+/// Can a player walk up this place? For whoever plans a way.
+pub fn can_climb(l:Land,x:f64,z:f64) -> bool {
+    if !l.hills { return true }
+    let f=facet_at(l,x,z,false)
+    let (gx,gz)=if f.fx+f.fz<=1.0 { ((f.b-f.a)*0.005,(f.c-f.a)*0.005) } else { ((f.d-f.c)*0.005,(f.d-f.b)*0.005) }
+    gx*gx+gz*gz<=STEEP*STEEP
+}

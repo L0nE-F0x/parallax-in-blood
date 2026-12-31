@@ -91,7 +91,7 @@ pub fn host_open_levels(mut h:PlayHost,j:Journey,name:str,move levels:Vec<PlayLe
     for i in 0u64..j.editor.slots.to_u64() { half.push(std.num.max(j.editor.half_x[i],j.editor.half_z[i])) }
     let points=false
     for p in payloads { points=points || play.has_points(p) }
-    let next=PlayHost { file:move file,points,name:name.clone(),half:move half,levels:move levels,first,studio }
+    let next=PlayHost { file:move file,points,name:name.clone(),half:move half,levels:move levels,first,studio,figs:host_figures(j.editor) }
     if !host_new_run(mut next,1) { return "The game could not start." }
     h=move next
     ""
@@ -108,7 +108,7 @@ priv fn level_take(mut h:PlayHost) {
     h.doc=game_doc(h.levels[k].scene)
     h.world=h.levels[k].world.clone()
     let l=h.levels[k]
-    h.looks=play_looks(h.doc.settings,Settings { exposure:l.exposure,sun:l.sun,cover:l.cover })
+    h.looks=play_looks(h.doc.settings,Settings { exposure:l.exposure,sun:l.sun,cover:l.cover },play.air_of(h.doc.systems))
 }
 
 /// The first level with nothing carried in. Saves only take empty bytes in
@@ -131,17 +131,18 @@ priv fn host_new_run(mut h:PlayHost,seed:u32) -> bool {
 /// Tick 0 of the level the run is in, with what it brought along. It is still
 /// the same run, so Continue after a loss goes where it went before.
 priv fn host_again(mut h:PlayHost,seed:u32) -> bool {
-    if !play.enter_level(mut h.state,h.file,h.at,seed) { return false }
+    if h.own { h.state=h.given.pop() ?? return false }
+    else if !play.enter_level(mut h.state,h.file,h.at,seed) { return false }
     h.seed=seed
     level_take(mut h)
     host_settle(mut h)
-    h.intro=300
+    h.intro=OPENING_HINT
     true
 }
 
 /// Continue after a loss leads here from now on.
 priv fn host_mark(mut h:PlayHost) {
-    h.back=host_save(h)
+    if !h.own { h.back=host_save(h) }
     h.back_tick=h.state.tick
     h.back_left=if h.doc.settings[17]>0 { ((h.state.time_left+11)/12).to_i32() } else { -1i32 }
 }
@@ -161,7 +162,7 @@ priv fn host_won(mut h:PlayHost) {
 priv fn host_back(mut h:PlayHost) -> bool {
     let data=h.back.clone()
     if !host_load(mut h,data.view_of()) { return false }
-    if h.state.tick==0 { h.intro=300 }
+    if h.state.tick==0 { h.intro=OPENING_HINT }
     true
 }
 
@@ -176,12 +177,12 @@ priv fn open_game(mut h:PlayHost,mut c:Code,p:Project,j:Journey) -> str needs { 
     if p.levels.is_empty() && p.levels_problem.is_empty() {
         let (world,hash)=match scene_world(p.root,p.scene) { .Ok(found) => found, .Err(problem) => return move problem }
         h=host_open_in(j,p.name,false,world,hash) ?? return host_problem(j).1
-        return code_open(mut h,mut c,p.root)
+        return code_open(mut h,mut c,p.root,p.root)
     }
     let levels:Vec<PlayLevel> = []
     let why=load_levels(p,j,mut levels)
     if why.is_empty() { why=host_open_levels(mut h,j,p.name,move levels,1,false) }
-    if why.is_empty() { code_open(mut h,mut c,p.root) } else { why }
+    if why.is_empty() { code_open(mut h,mut c,p.root,p.root) } else { why }
 }
 
 /// Put the scene of the level into the journey, which draws it. True when it changed.

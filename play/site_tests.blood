@@ -1,0 +1,149 @@
+namespace play
+
+/// Every answer here is compared with many single looks, which know nothing of rectangles or triangles.
+priv fn in_plot(p:Plot,x:f64,z:f64) -> bool {
+    let (sin,cos)=p.yaw.sin_cos()
+    let dx=x-p.x
+    let dz=z-p.z
+    (cos*dx-sin*dz).abs()<=p.half_x && (sin*dx+cos*dz).abs()<=p.half_z
+}
+
+priv fn any_of(mut n:u64,most:i32) -> i32 {
+    n=(n*48271+11)%2147483647
+    (n/7%most.to_u64()).to_i32()
+}
+
+priv fn empty_yard() -> State {
+    let d=world_of(0)
+    d.items[0].x= -40
+    d.settings[21]=0
+    d.settings[22]=0
+    begin(d)
+}
+
+test "a turned plot on hills has the exact low, high and grade" {
+    let dice=4711u64
+    let s=empty_yard()
+    let l=shaped(4)
+    let steep=0u32
+    for _ in 0i32..120 {
+        let p=Plot { x:(any_of(mut dice,800)-400).to_f64()*0.1,z:(any_of(mut dice,800)-400).to_f64()*0.1,half_x:0.4+any_of(mut dice,60).to_f64()*0.1,
+                     half_z:0.4+any_of(mut dice,60).to_f64()*0.1,yaw:any_of(mut dice,6283).to_f64()*0.001 }
+        let a=site_at(s,l,p,1)
+        let low=1e9f64
+        let high= -1e9f64
+        let grade=0.0f64
+        let (sin,cos)=p.yaw.sin_cos()
+        for i in 0i32..=60 { for k in 0i32..=60 {
+            let u=p.half_x*(i.to_f64()/30.0-1.0)
+            let v=p.half_z*(k.to_f64()/30.0-1.0)
+            let x=p.x+cos*u+sin*v
+            let z=p.z+cos*v-sin*u
+            let y=ground_at(l,x,z)
+            low=smaller(low,y)
+            high=larger(high,y)
+            // Right on a line between two triangles either of them may answer.
+            let (gx,gz)=slope_at(l,x*0.999999+p.x*0.000001,z*0.999999+p.z*0.000001)
+            grade=larger(grade,distance(gx,gz))
+        } }
+        // The true extremes lie at or just beyond the best look, never within.
+        let gap=distance(p.half_x,p.half_z)/30.0*a.grade+0.000001
+        assert a.low<=low+0.000001 && a.low>=low-gap && a.high>=high-0.000001 && a.high<=high+gap && a.grade>=grade-0.000001
+        if a.grade>SITE_GRADE { steep+=1; assert !site_is_clear(a) }
+        // The steepest triangle really lies in the plot: a slightly larger look finds it.
+        let found=0.0f64
+        for i in 0i32..=160 { for k in 0i32..=160 {
+            let u=(p.half_x+0.02)*(i.to_f64()/80.0-1.0)
+            let v=(p.half_z+0.02)*(k.to_f64()/80.0-1.0)
+            let (gx,gz)=slope_at(l,p.x+cos*u+sin*v,p.z+cos*v-sin*u)
+            found=larger(found,distance(gx,gz))
+        } }
+        assert a.grade<=found+0.000001
+    }
+    assert steep>20
+}
+
+test "two turned boxes are in each other's way exactly when they share ground" {
+    let dice=99u64
+    let s=empty_yard()
+    let hits=0u32
+    let near=0u32
+    for n in 0i32..1500 {
+        let turn=any_of(mut dice,6283).to_f64()*0.001
+        let half_x=0.2+any_of(mut dice,30).to_f64()*0.1
+        let half_z=0.2+any_of(mut dice,30).to_f64()*0.1
+        let round=n%4==0
+        let b=Block { x:(any_of(mut dice,100)-50).to_f64()*0.1,z:(any_of(mut dice,100)-50).to_f64()*0.1,half_x,half_z,reach:if round { half_x } else { distance(half_x,half_z) },
+                      tall:3.0,sin:turn.sin(),cos:turn.cos(),id:77,round }
+        let p=Plot { half_x:0.3+any_of(mut dice,30).to_f64()*0.1,half_z:0.3+any_of(mut dice,30).to_f64()*0.1,yaw:any_of(mut dice,6283).to_f64()*0.001 }
+        let got=site_at(s,land_with([b]),p,1).blocker==77
+        let seen=false
+        // Shrunk by a hair, so that a look on the common edge is no hit.
+        let less=Plot { x:p.x,z:p.z,half_x:p.half_x-0.0001,half_z:p.half_z-0.0001,yaw:p.yaw }
+        for i in 0i32..=80 { for k in 0i32..=80 {
+            let (x,z)=if round { let a=k.to_f64()*0.0785398; (b.x+(b.reach-0.0001)*i.to_f64()/80.0*a.cos(),b.z+(b.reach-0.0001)*i.to_f64()/80.0*a.sin()) }
+                else { let (dx,dz)=world(b,(half_x-0.0001)*(i.to_f64()/40.0-1.0),(half_z-0.0001)*(k.to_f64()/40.0-1.0)); (b.x+dx,b.z+dz) }
+            if in_plot(less,x,z) { seen=true }
+        } }
+        if seen { hits+=1; assert got }
+        else if got {
+            // Only a sliver thinner than the looks may be missed: a plot smaller by that much is free.
+            near+=1
+            let thin=Plot { x:p.x,z:p.z,half_x:larger(0.01,p.half_x-0.12),half_z:larger(0.01,p.half_z-0.12),yaw:p.yaw }
+            assert site_at(s,land_with([b]),thin,1).blocker==0
+        }
+    }
+    assert hits>300 && hits<1400 && near<60
+}
+
+test "a site is refused for a slope, for water, for what stands there and for the edge of the play area" {
+    let s=empty_yard()
+    let flat=Plot { x:5.0,z:5.0,half_x:2.0,half_z:3.0,yaw:0.7 }
+    assert site_is_clear(site_at(s,Land {},flat,1))
+    // A slope of exactly one half is still good, a cliff is not.
+    let slope=site_at(s,shaped(1),flat,1)
+    assert (slope.grade-0.5).abs()<0.000001 && site_is_clear(slope) && !site_is_clear(site_at(s,shaped(2),Plot { x:12.5,half_x:3.0,half_z:3.0 },1))
+    assert site_at(s,shaped(2),Plot { x:11.0 },1).grade>3.9
+    // The brook runs along x through 0. Its bank is steep and its middle deep.
+    let wet=begin(stream_doc(-2))
+    let brook=site_at(wet,Land {},Plot { half_x:1.0,half_z:1.0 },0)
+    assert brook.deep>0.5 && brook.low< -1.0 && brook.high<=0.0 && !site_is_clear(brook)
+    assert site_is_clear(site_at(wet,Land {},Plot { x:0.0,z:-5.0,half_x:2.0,half_z:0.8 },0))
+    // The play area ends at 10 m.
+    let d=world_of(0)
+    d.settings[21]=100
+    let small=begin(d)
+    assert site_is_clear(site_at(small,Land {},Plot { x:9.0,z:4.0,half_x:1.0,half_z:1.0 },0)) && site_at(small,Land {},Plot { x:9.1,z:4.0,half_x:1.0,half_z:1.0 },0).outside
+}
+
+test "zones, templates, floors and what hangs overhead are in nobody's way" {
+    let d=world_of(0)
+    d.items[0].x=9
+    let zone=add(mut d,ZONE,0,0,0,3)
+    let copy=add(mut d,ENEMY,0,0,0,2)
+    put(mut d,copy,11,TEMPLATE)
+    let bridge=add(mut d,PLATFORM,0,0,0,1)
+    let p=Plot { half_x:2.0,half_z:2.0 }
+    let s=begin(d)
+    assert zone>0 && site_at(s,Land {},p,0).blocker==bridge.to_u32() && site_at(s,Land {},p,bridge.to_u32()).blocker==0
+    // Four metres up it leaves room for a person, and not for a house.
+    put(mut d,bridge,13,40)
+    let t=begin(d)
+    assert t.objects[(bridge-1).to_u64()].y==4.0 && site_at(t,Land {},p,0).blocker==0
+    assert site_at(t,Land {},Plot { half_x:2.0,half_z:2.0,tall:6.0 },0).blocker==bridge.to_u32()
+    // The lowest number is the one that is named, and the strip begins where the house ends.
+    let e=world_of(0)
+    e.items[0].z= -9
+    let house=add(mut e,WALL,0,0,0,4)
+    let post=add(mut e,WALL,0,5,0,2)
+    let u=begin(e)
+    let own=plot_of(u,house.to_u32()) ?? { assert false; return }
+    let door=plot_before(own,8.0,2.0)
+    assert (door.z-own.half_z-4.0).abs()<0.000001 && door.half_x==1.0
+    assert site_is_clear(site_at(u,Land {},own,house.to_u32())) && site_at(u,Land {},door,house.to_u32()).blocker==post.to_u32()
+    let aside=plot_before(Plot { x:own.x,z:own.z,half_x:own.half_x,half_z:own.half_z,yaw:1.5707963 },8.0,2.0)
+    assert site_is_clear(site_at(u,Land {},aside,house.to_u32())) && plot_of(u,999).is_none()
+    // The start of the player is a place to keep free as well.
+    let back=plot_before(Plot { x:own.x,z:own.z,half_x:own.half_x,half_z:own.half_z,yaw:3.1415927 },8.0,2.0)
+    assert site_at(u,Land {},back,house.to_u32()).blocker==1
+}

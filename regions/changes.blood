@@ -43,7 +43,14 @@ priv fn removed_key(c:Changes,row:u64,id:i32) -> bool {
 
 @inline
 priv fn any_change(s:Stream,row:u64) -> bool {
-    changed_row(s.changes,row) || changed_row(s.gameplay,row)
+    changed_row(s.changes,row) || changed_row(s.gameplay,row) || (s.away_rows[row/64]>>(row%64).to_u32())&1!=0
+}
+
+/// `r` is the row itself, for the number of a thing that acts.
+@inline
+priv fn absent_item(s:Stream,r:Row,row:u64,p:Item) -> bool {
+    let actor=actor_of(r,p)
+    hidden_item(s,row,p.id) || (actor>=0 && (s.away[actor.to_u64()/32]>>(actor.to_u32()%32))&1!=0)
 }
 
 priv fn hidden_item(s:Stream,row:u64,id:i32) -> bool {
@@ -64,13 +71,13 @@ priv fn mark_row(mut c:Changes,row:u64) {
 /// bytes. A removal must work before that square has even begun loading.
 /// The viewer overlay remains independent and can never enter a game save.
 pub fn project_game(mut s:Stream,w:World,rows:[u32]) -> i32 {
-    if rows.len()>192 || rows.len()%3!=0 { return E_SIZE }
+    if rows.len()>3*MAX_REMOVED || rows.len()%3!=0 { return E_SIZE }
     if rows.is_empty() && s.gameplay.count==0 { return OK }
     let next=Changes {}
     for i in 0u64..rows.len()/3 {
         let square=rows[3*i].to_u64()
         let id=rows[3*i+1]
-        if square>=MAX_REGIONS || id==0 || id>=w.next_id.to_u32() || rows[3*i+2]>=64 { return E_PLACEMENT }
+        if square>=MAX_REGIONS || id==0 || id>=w.next_id.to_u32() || rows[3*i+2]>64 { return E_PLACEMENT }
         let index=w.at[square].to_u64()
         if index==0 || index>w.regions.to_u64() { return E_PLACEMENT }
         let key=key_of(index-1,id.to_i32())
@@ -84,6 +91,28 @@ pub fn project_game(mut s:Stream,w:World,rows:[u32]) -> i32 {
     }
     if next.count==s.gameplay.count && next.keys==s.gameplay.keys { return OK }
     s.gameplay=move next
+    s.changes.revision+=1
+    OK
+}
+
+/// Mirror play.absent_actors: a bit for each thing that acts now, or is gone.
+/// The game draws those itself, so the square must not draw them too.
+pub fn project_actors(mut s:Stream,w:World,bits:[u32]) -> i32 {
+    if bits.is_empty() && s.away_rows==[0u64;64] { return OK }
+    if !bits.is_empty() && bits.len()!=s.away.len() { return E_SIZE }
+    let next=[0u32;512]
+    for i in 0u64..bits.len() { next[i]=bits[i] }
+    if next==s.away { return OK }
+    s.away=next
+    s.away_rows=[0u64;64]
+    for i in 0u64..w.regions.to_u64() {
+        let r=w.rows[i]
+        let first=r.first_actor.to_u64()
+        let any=for a in first..first+r.acting.to_u64() {
+            if (next[a/32]>>(a%32).to_u32())&1!=0 { break true }
+        } else { false }
+        if any { s.away_rows[i/64]|=1u64<<(i%64).to_u32() }
+    }
     s.changes.revision+=1
     OK
 }
@@ -231,6 +260,8 @@ pub fn restart_stream(mut s:Stream) -> bool {
     let shrink=s.shrink
     let saved=move s.changes
     let game=move s.gameplay
-    s=Stream { cells,shrink,changes:move saved,gameplay:move game }
+    let away=s.away
+    let away_rows=s.away_rows
+    s=Stream { cells,shrink,changes:move saved,gameplay:move game,away,away_rows }
     true
 }

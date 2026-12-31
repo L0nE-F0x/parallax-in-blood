@@ -60,6 +60,9 @@ try{
 }'''.replace('CONFIG', config).replace('ENTRY', prefix+entry)
         bootstrap = self.asset('js', boot.encode())
         start = tags(bootstrap, self.asset("js", LOCAL_HINT.encode()) if external_hint else None)
+        # Fetch every module at once. Following the imports file by file costs one round trip per step.
+        first = [config, *(v for k in ('wasm', 'payload') if isinstance(v := json.loads(document).get(k), str) and v.startswith('assets/'))]
+        start = ''.join(f'<link rel="preload" as="fetch" crossorigin href="./{name}">' for name in first) + ''.join(f'<link rel="modulepreload" href="./{prefix+name}">' for name in sorted(scripts)) + start
         index = self.write('index.html', page.replace(script, start))
         manifest = json.dumps(dict(schema=1, entry=index, scene=config, files=self.files),
                               indent=2, sort_keys=True).encode()+b'\n'

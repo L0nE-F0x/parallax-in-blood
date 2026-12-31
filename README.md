@@ -1,10 +1,12 @@
-# Parallax Engine
+# Parallax Studio Beta 2
 
-This branch contains the current engine source for **Blood 0.0.26**. See [the build instructions](tools/PACK.md) for dependencies. The downloadable preview on the website is versioned separately.
+**Linux x86-64** · [Run the prebuilt Studio](tools/PACK.md#run-the-prebuilt-linux-studio) · [Watch saved changes](STUDIO.md#watch-an-agent-from-studio) · [Work from a harness](tools/MCP.md#work-in-the-background-or-alongside-a-creator)
 
-**Linux preview** · [Run the prebuilt Studio](tools/PACK.md#run-the-prebuilt-linux-studio) · [Watch saved changes](STUDIO.md#watch-an-agent-from-studio) · [Work from a harness](tools/MCP.md#work-in-the-background-or-alongside-a-creator)
+**Make a game with your coding agent.** Copy the prompt from `./start --message` into your usual agent along with your idea. Or run `./start` in a terminal. [Choose access and check the connection](ONBOARDING.md)
 
-Parallax is an open-source 3D game engine and native editor built in [Blood](https://github.com/anomalyco/blood). Launch the prebuilt app with `./Parallax/Parallax` from its extraction folder. From a [source build](#reproduce), start `./bin/parallax`. Choose **Enter Parallax** for the Project Hub. **Ctrl+K** finds actions or projects. **Ctrl+,** opens Settings, including startup, appearance, camera controls, About and local updates. Press **N**, name your project and press **Enter** for an empty grid. Drag a shape into the viewport. Use **F1** for the tour, **F2** for agent setup and **F12** for Ink or Proof. Press **B** to focus, **I** to inspect the site and **F5** to play. Stop to return to your edits. Press **F4** in a saved project to review changes proposed by MCP agents.
+**New in Beta 2.** Townspeople follow a [timetable and make way for carts](tools/MCP.md). [Shops, trades and a bag](PLAY.md#offers-and-choices) are part of any game, and [linked copies](PREFABS.md) of a design are updated together. Brooks run through gates and floods, and moving floors carry what stands on them. Scenes [fade, flash and thunder](PLAY.md#light-that-follows-the-story). A [hit, a block and a miss](PLAY.md#blocked-struck-and-missed) can each look different. Players [choose their keys, read captions](PLAY.md#keys-buttons-and-captions) and play menus in two languages. Studio also [opens](STUDIO.md) FBX 6, COLLADA, VRM, 3MF and BVH.
+
+Parallax is an open-source 3D game engine and native editor built in [Blood](https://github.com/anomalyco/blood). Launch the prebuilt app with `./start studio` in the extracted folder. From a [source build](#reproduce), start `./bin/parallax`. Choose **Enter Parallax** for the Project Hub. **Ctrl+K** finds actions or projects. **Ctrl+,** opens Settings, including startup, appearance, camera controls, About and local updates. Press **N**, name your project and press **Enter** for an empty grid. Drag a shape into the viewport. Use **F1** for the tour, **F2** for agent setup and **F12** for Ink or Proof. Press **B** to focus, **I** to inspect the site and **F5** to play. Stop to return to your edits. Press **F4** in a saved project to review changes proposed by MCP agents.
 
 **[Build a browser game](BROWSER.md)** with the Parallax WebGL 2 and WebGPU renderers. Try `python3 -IB tools/px.py new ../FirstGame --template keeper`, then `python3 -IB tools/px.py web ../FirstGame`. Open the reported HTML or choose **Ctrl+K → Play web preview** in Studio. The CLI and MCP also export HTTP folders. Edit the supplied Blood rules and compile to WebAssembly, map skinned character clips and test gameplay using repeatable input plans. [Read the browser scope and limits](BROWSER.md#write-your-own-rules).
 
@@ -12,7 +14,7 @@ Parallax is an open-source 3D game engine and native editor built in [Blood](htt
 
 [Workbench guide](STUDIO.md) · [Agent workflows](tools/MCP.md) · [Build in Blood](GAMEPLAY.md) · [Rendering](CINEMATIC.md) · [Project installation](PORTABILITY.md) · [Source kit](tools/PACK.md) · [Roadmap](ROADMAP.md)
 
-**Try a complete scene.** [Download Northpoint](https://parallaxinblood.com/media/Northpoint.zip), extract the ZIP and open its `parallax.json` from the Hub. The [Salvage](SALVAGE.md) and [Tempest](TEMPEST.md) guides cover playable examples.
+**Try a complete scene.** [Download Meridian](https://parallaxinblood.com/assets/Meridian.zip), extract the ZIP and open its `parallax.json` from the Hub. The [Salvage](SALVAGE.md) and [Tempest](TEMPEST.md) guides cover playable examples.
 
 The authoring host uses Blood 0.0.26, SDL3 and OpenGL. The original million-star journey, continuous flight and three rescue games remain selectable samples. The rest of this guide covers those workloads and their measurements.
 
@@ -22,9 +24,7 @@ For a team of agents, start with the [two-agent review](tools/MCP.md#review-and-
 
 ## Cross the strait
 
-![Rime Sound's snowfields with Ember Cay across the water](docs/strait.png)
-
-Fly straight across the sea between **Cape Aster**, **Rime Sound** and **Ember Cay**. The [46-second flight](docs/crossing.mp4) leaves the southern snowfields, crosses to the mesas and turns back over the water. The same trip is playable.
+Fly straight across the sea between **Cape Aster**, **Rime Sound** and **Ember Cay**. The 46-second flight leaves the southern snowfields, crosses to the mesas and turns back over the water. The same trip is playable.
 
 ```sh
 make rtx PLAY="--crossing --autoplay"
@@ -32,11 +32,9 @@ make rtx PLAY="--crossing --autoplay"
 
 Move or drag to take control. **WASD** moves the aircraft, **E/C** climbs or descends and **H** hides the compass. Hold a heading of **090°** to visit the next island east or **270°** to fly west. Try `make rtx PLAY=--crossing` for manual control from the start. The default GPU launcher is `make crossing`.
 
-[View the flight instruments](docs/crossing.png) · [Read the flight guide](GUIDE.md) · [Check the laptop timings](LAPTOP.md)
+[Read the flight guide](GUIDE.md) · [Check the laptop timings](LAPTOP.md)
 
 ## Fly the archipelago
-
-![Aurora over the channel into Rime Sound](docs/rime.png)
 
 Start in orbit with the landing chart open. Press **1** for Cape Aster, **2** for Rime Sound or **3** for Ember Cay. Press **Enter** while the island loads to queue a flight. To choose a specific landing site, wait for the new chart, click dry ground and press **Enter**. **L** reopens the chart from the surface with the inspector closed.
 
@@ -48,17 +46,13 @@ make rtx PLAY="--icebound --autoplay"
 
 `make islands` and `make icebound` use the default GPU. The RTX launcher uses NVIDIA PRIME and caps the live game at 60 fps. Move or press Enter to take over from autoplay.
 
-[Fly all three islands in 42 seconds](docs/islands.mp4) · [See Ember Cay](docs/ember.png) · [Watch Icebound](docs/icebound.mp4) · [Flight controls and saves](GUIDE.md)
+[Flight controls and saves](GUIDE.md)
 
 ## Icebound
-
-![Pip at the snowbound outpost](docs/icebound.png)
 
 The fjord beacon has gone dark. Find three cells and guide Pip around a flooded inlet. The inset map shows the actual route chosen for this crossing. Watch for the turn at the head of the inlet, then meet Pip on the far bank and press **Enter**.
 
 ## Storm Signal
-
-![The wrecked rowboat under the lighthouse](docs/storm.png)
 
 Find the three cells in the squall. Walk with Pip to the beached rowboat and press **Enter** to send a distress call. Then guide the rescue crew in with the lighthouse. **K** saves your objectives and **L** loads them. Press **Space** to resume. Each mission has its own save.
 
@@ -69,11 +63,9 @@ make rtx PLAY=--storm                 # NVIDIA PRIME, High and a 60 fps cap
 make road PLAY="--storm --autoplay"   # Move or press Enter to take over
 ```
 
-[Watch the mission](docs/storm.mp4) · [Laptop results and offline model workflow](LAPTOP.md) · [Controls and checkpoints](GUIDE.md)
+[Laptop results and offline model workflow](LAPTOP.md) · [Controls and checkpoints](GUIDE.md)
 
-[Watch the game](docs/rescue.mp4) · [Try the sound and graphics comparison](docs/field-guide.html) · [Game and technology guide](GUIDE.md) · [18 experiments](ROADMAP.md) · [Agent instructions](AGENTS.md)
-
-![Pip, two buildings and three glowing cells on Cape Aster](docs/rescue-high.png)
+[Game and technology guide](GUIDE.md) · [18 experiments](ROADMAP.md) · [Agent instructions](AGENTS.md)
 
 ## Play Beacon Rescue
 
@@ -84,8 +76,6 @@ make rescue
 Press **Enter** to face the next battery and **W** to walk toward it. After all three pickups, press **Enter** beside Pip. Follow the robot along the shore and press **Enter** when prompted. **R** restarts and **Esc** quits. For a quieter experience try `./bin/parallax --game --effects-only`. You can also use `--quality low --fps 30` to reduce the rendering work and cap the frame rate.
 
 ## Explore the original demo
-
-[Watch the updated 42-second flight](docs/voyage.mp4) · [Compare the two lighthouses](docs/lighthouses.html)
 
 ```sh
 make journey
@@ -133,11 +123,9 @@ A legacy sample layout records 1–16 placements. Slot A defaults to the lightho
 
 ## Bring in your own objects
 
-Use a self-contained static GLB 2.0 with a single indexed triangle primitive, positions, normals and UVs. PNG and JPEG textures must be embedded. Files are limited to 128 MiB and up to a million vertices. Compressed files and WebP textures from Tripo or Blender are unpacked during the import. The engine uses the GLB offline. The [local agent tools](tools/MCP.md) can list your models, refine them in Blender, place them and show a preview. Compare [before and after refinement](docs/field-guide.html#blender).
+Use a self-contained static GLB 2.0 with a single indexed triangle primitive, positions, normals and UVs. PNG and JPEG textures must be embedded. Files are limited to 128 MiB and up to a million vertices. Compressed files and WebP textures from Tripo or Blender are unpacked during the import. The engine uses the GLB offline. The [local agent tools](tools/MCP.md) can list your models, refine them in Blender, place them and show a preview.
 
-- The [converted Tripo drone dock](docs/drone.png) uses an asset already on this machine. Try `./bin/parallax --scene harbor --model imports/dronedock.glb`.
-- [The local generator](tools/LOCAL.md) made [this beacon](docs/beacon.png) from a single concept image using TripoSR. Try `./bin/parallax --scene harbor --model imports/local-beacon.glb`.
-- [The timber lookout](docs/editor.png), the lighthouse and the rowboat were generated in Blood by [Forge](forge/). Try a new one with the commands below. Pick an unused filename.
+- The timber lookout, the lighthouse and the rowboat were generated in Blood by [Forge](forge/). Try a new one with the commands below. Pick an unused filename.
 
 ```sh
 make bin/forge
@@ -166,9 +154,7 @@ Before Storm Signal, Blood accounted for approximately **63%** of the engine and
 
 ### The original galaxy experiment
 
-[Draggable comparison](docs/compare.html) · [12-second galaxy flight](docs/tidal.mp4) · [Probe map](docs/network.png)
-
-The comparison opens directly from disk with its neighboring images and video. With probes enabled, a gold ring marks home. Each wave follows one directed link every half second. The first visit determines which link is drawn. Following only these links reaches 1,718 of 2,400 systems. The original Pocket Universe game also allows occasional longer jumps, rivals and diplomacy. Its rules remain in the original project.
+With probes enabled, a gold ring marks home. Each wave follows one directed link every half second. The first visit determines which link is drawn. Following only these links reaches 1,718 of 2,400 systems. The original Pocket Universe game also allows occasional longer jumps, rivals and diplomacy. Its rules remain in the original project.
 
 ## Reproduce
 
@@ -215,7 +201,7 @@ Use `SDL_VIDEODRIVER=offscreen` for headless GL runs. Check the printed GL devic
 
 ## Rendering measurements · 27 December 2026
 
-[Current quality measurements](GUIDE.md#choosing-a-preset) compare nine runs of the full trip and nine fixed game views with the updated renderer. [Raw times](docs/quality.txt) include the GPU and frame counts.
+[Current quality measurements](GUIDE.md#choosing-a-preset) compare nine runs of the full trip and nine fixed game views with the updated renderer.
 
 ### Earlier single-quality build
 
@@ -233,8 +219,6 @@ The [replay](replay.blood) drives the desktop commands for 32 simulated seconds 
 | Final 2 | 0.941 ms | 2.891 ms | 3.533 ms | 7.031 ms | 0 |
 | Final 3 | 0.913 ms | 2.716 ms | 3.598 ms | 6.387 ms | 0 |
 
-[First series](docs/expedition.txt) · [Repeat](docs/expedition-repeat.txt) · [Final build](docs/expedition-final.txt) · [13 views](docs/views.txt) · [Earlier 18-second route](docs/trips.txt)
-
 The RTX 5070 Ti rendered at 1600 × 900 in a hidden window. Timing includes simulation, drawing the instruments, transitions and a blocking one-pixel readback. It excludes startup, audio playback, device polling, presentation and display synchronization. Run 2 had a spike while walking at frame 1,188. The cause is unresolved. The other eight runs stayed under 16.67 ms throughout. The last three runs include the updated geometry and wood shader for broken crates. Live input latency and monitor performance need a playtest.
 
 ## Earlier galaxy measurements · 27 December 2026
@@ -251,8 +235,6 @@ The largest gain came from choosing a better algorithm. Moving the original Java
 | Native draw, 1,000,000 visible stars | 0.792 ms | 0.759 ms |
 | Generate a million stars, serial / 32-worker pool | 65.99 / 4.49 ms | 67.75 / 4.22 ms |
 | Integrate a million stars for 120 steps, serial / pool | 134.24 / 33.01 ms | 143.63 / 33.91 ms |
-
-[First series](docs/results.json) · [Repeat](docs/replication.json) · [Browser frame metadata and one run's samples](docs/original.json)
 
 - **Route parity.** The harness executes the original graph block in Node. It verifies all 7,200 float coordinates for TIDAL and all 16,800 route indices. It also checks a second galaxy, ties, duplicates and sparse cases. Each implementation gets 12 warmups and 31 timed builds. Timings include grid and result allocation and exclude process startup, input, output and coordinate generation.
 - **Render scope.** Ryzen 9 9950X3D and RTX 5070 Ti. Five launches per renderer, alternating order, with the median of the five medians reported. Each launch uses 24 warmups and 120 timed frames. Both paths render TIDAL galaxy 10036 at time zero, vertical field of view 48°, azimuth 0.36 and elevation 0.55 radians, distance 183, 1600 × 900. Both include post processing and blocking readback of one pixel. First-series median p95 times were 1.550 ms for Chromium and 1.134 ms for native at 150,000 stars. Neither path times startup, map baking, the HUD, simulation, window presentation or vsync. The visuals and rendering APIs differ. GPU load varied during testing. These measurements describe this particular view and machine.

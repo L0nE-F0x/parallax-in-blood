@@ -1,0 +1,151 @@
+namespace parallax
+
+// Draws the rows of play.extras: what systems add beyond the 128 objects, and
+// objects that do not stand upright. Read once per tick, mixed in every frame.
+pub struct HostExtras {
+    was:Vec<f32> = []
+    now:Vec<f32> = []
+    // Row number + 1 for an object of the table, 0 when it stands upright.
+    own_was:[i32;128] = [0i32;128]
+    own:[i32;128] = [0i32;128]
+    tick:u32 = 0
+    gaits:Vec<Gait> = []
+    like:Vec<i32> = [] // whose model a row borrows, -1 for none and for an object itself
+    heads:Vec<i32> = []
+    models:Vec<f32> = []
+    sent:bool = false
+    posed:u32 = 0       // slots whose crowd poses the renderer has
+}
+
+/// The change of a figure from one gait to another takes this many ticks.
+priv const TURN_TICKS:i32 = 18
+
+/// What the figure of a row does and did before.
+@derive(Copy)
+priv struct Gait {
+    id:f32 = 0.0
+    now:i32 = 0
+    before:i32 = 0
+    since:i32 = TURN_TICKS
+}
+
+/// One tick later. Who turns back in the middle of a change goes back the same way.
+priv fn next_gait(g:Gait,id:f32,want:i32,ticks:i32) -> Gait {
+    if g.id!=id || g.now==0 || want==0 { return Gait { id,now:want,before:want } }
+    let since=std.num.min(TURN_TICKS,g.since+ticks)
+    if want==g.now { return Gait { id,now:want,before:g.before,since } }
+    if want==g.before { return Gait { id,now:want,before:g.now,since:TURN_TICKS-since } }
+    Gait { id,now:want,before:g.now,since:0 }
+}
+
+/// The bottom row of the matrix tells the renderer what a figure does: body
+/// heights walked, gait + 4 x the one before + how far it has changed, an
+/// offset so that neighbours do not step in unison, and the tick.
+priv fn with_gait(mut m:[f32;16],g:Gait,walked:f64,tick:f64) {
+    if g.now==0 { return }
+    let far=g.since.to_f64()/TURN_TICKS.to_f64()
+    m[3]=walked.to_f32()
+    m[7]=(if g.since>=TURN_TICKS { g.now*5 } else { g.now+4*g.before }).to_f32()+(if g.since>=TURN_TICKS { 0.0f32 } else { far.to_f32() })
+    let n=((-g.id).to_i32()%4096).to_f64()*0.61803398875
+    m[11]=(n-n.floor()).abs().to_f32()
+    m[15]=tick.to_f32()
+}
+
+/// Which row of the table a number of an extra row means. An ID above 2^24 does
+/// not fit into an f32, so such a row says -1-row instead.
+priv fn table_row(ids:[u32],v:f32) -> Option<u64> {
+    if v<0.0 { let i=(-v-1.0).to_u64(); return if i<ids.len() { .Some(i) } else { .None } }
+    for i in 0u64..ids.len() { if ids[i].to_f32()==v { return .Some(i) } }
+    .None
+}
+
+/// Rows of a new tick. `ids` are the objects of the table.
+priv fn extras_read(mut e:HostExtras,move rows:Vec<f32>,ids:[u32],tick:u32) {
+    let ticks=if tick>e.tick { std.num.min(1000u32,tick-e.tick).to_i32() } else { 0i32 }
+    e.tick=tick
+    std.mem.swap(mut e.was,mut e.now)
+    e.own_was=e.own
+    e.own=[0i32;128]
+    e.now=move rows
+    e.like.clear()
+    let count=e.now.len()/play.EXTRA
+    e.gaits.truncate(count)
+    for i in 0u64..count {
+        if i==e.gaits.len() { e.gaits.push(Gait {}) }
+        e.gaits[i]=next_gait(e.gaits[i],e.now[i*play.EXTRA+9],std.num.clamp(e.now[i*play.EXTRA+10],0.0f32,3.0f32).to_i32(),ticks)
+        if table_row(ids,e.now[i*play.EXTRA+9]) is .Some(k) { e.own[k]=i.to_i32()+1; e.like.push(-1) }
+        else { e.like.push(if table_row(ids,e.now[i*play.EXTRA+8]) is .Some(k) { k.to_i32() } else { -1i32 }) }
+    }
+}
+
+/// Place, rotation and size of row `i` between its last tick (`from`) and now.
+priv fn extra_pose(e:HostExtras,i:u64,from:Option<u64>,alpha:f64) -> [f64;8] {
+    let at=i*play.EXTRA
+    let out=[0.0f64;8]
+    for k in 0u64..8 { out[k]=e.now[at+k].to_f64() }
+    let old=from ?? return out
+    let was=old*play.EXTRA
+    if was+play.EXTRA>e.was.len() || e.was[was+8]!=e.now[at+8] || e.was[was+9]!=e.now[at+9] { return out }
+    let (far,dot)=(0.0f64,0.0f64)
+    for k in 0u64..3 { let d=out[k]-e.was[was+k].to_f64(); far+=d*d }
+    if far>=4.0 { return out } // it was put somewhere else
+    for k in 3u64..7 { dot+=out[k]*e.was[was+k].to_f64() }
+    let sign:f64=if dot<0.0 { -1.0 } else { 1.0 } // the short way round
+    let whole=0.0f64
+    for k in 0u64..8 {
+        let a=e.was[was+k].to_f64()*(if k>=3 && k<7 { sign } else { 1.0 })
+        out[k]=a+(out[k]-a)*alpha
+        if k>=3 && k<7 { whole+=out[k]*out[k] }
+    }
+    if whole>0.000001 { for k in 3u64..7 { out[k]/=whole.sqrt() } }
+    out
+}
+
+/// The matrix of a model whose base is at x y z, turned by a quaternion.
+priv fn turned(p:[f64;8],up:f64,size:f64) -> [f32;16] {
+    let (x,y,z,w)=(p[3],p[4],p[5],p[6])
+    let m=[1.0-2.0*(y*y+z*z),2.0*(x*y+z*w),2.0*(x*z-y*w),0.0,
+        2.0*(x*y-z*w),1.0-2.0*(x*x+z*z),2.0*(y*z+x*w),0.0,
+        2.0*(x*z+y*w),2.0*(y*z-x*w),1.0-2.0*(x*x+y*y),0.0]
+    let out=[0.0f32;16]
+    for k in 0u64..12 { out[k]=(m[k]*size).to_f32() }
+    out[12]=p[0].to_f32()
+    out[13]=(p[1]+up).to_f32()
+    out[14]=p[2].to_f32()
+    out[15]=1.0
+    out
+}
+
+/// The matrix of object `i` when a system draws it other than upright.
+priv fn own_matrix(e:HostExtras,i:u64,height:f64,alpha:f64) -> Option<[f32;16]> {
+    if e.own[i]==0 { return .None }
+    let old:Option<u64> = if e.own_was[i]>0 { .Some((e.own_was[i]-1).to_u64()) } else { .None }
+    let p=extra_pose(e,(e.own[i]-1).to_u64(),old,alpha)
+    .Some(turned(p,surface.GRID_Y,p[7]*height))
+}
+
+/// Rows that are no objects. `slots`, `tints` and `heights` are those of the
+/// objects of the table, whose models they borrow.
+priv fn extras_draw(mut e:HostExtras,slots:[i32],tints:[i32],heights:[f64],alpha:f64) -> bool needs { Desktop } {
+    if e.now.is_empty() && !e.sent { return true }
+    e.heads.clear()
+    e.models.clear()
+    for i in 0u64..e.like.len() {
+        if e.like[i]<0 { continue }
+        let k=e.like[i].to_u64()
+        if slots[k]<0 { continue }
+        let p=extra_pose(e,i,.Some(i),alpha)
+        if p[7]<=0.0 { continue }
+        e.heads.push(slots[k])
+        e.heads.push(tints[k])
+        let m=turned(p,surface.GRID_Y,p[7]*heights[k])
+        let at=i*play.EXTRA+11
+        let far=e.now[at].to_f64()
+        // Metres are mixed like the place, so the steps fit the way in every frame.
+        if at<e.was.len() && e.was[at-2]==e.now[at-2] && (far-e.was[at].to_f64()).abs()<1.0 { far=e.was[at].to_f64()+(far-e.was[at].to_f64())*alpha }
+        with_gait(mut m,e.gaits[i],far/heights[k],e.tick.to_f64()-1.0+alpha)
+        for v in m { e.models.push(v) }
+    }
+    e.sent=!e.heads.is_empty()
+    Desktop.extras(e.heads.view_of(),e.models.view_of())==0
+}

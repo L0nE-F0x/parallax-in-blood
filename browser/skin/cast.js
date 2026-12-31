@@ -66,10 +66,29 @@ function advance(p,rig,clip,ticks,speed){
   p.travel+=metres;
 }
 
+// Hundreds of figures share one sheet of poses for each model, which is made
+// once: rows of standing, walking and running. A figure picks its rows from the
+// body heights it has walked, so its steps fit the way at any speed, like the player's.
+export const SHEET=256,SHEET_FAR=4096;
+const GAIT=[[IDLE,0,48],[MOVE,48,112],[RUN,160,96]];
+export function sheetPose(rig,row,out,o=0){
+  const [take,first,many]=GAIT[row<48?0:row<160?1:2],{mode}=rig.takes[take];
+  sample(rig,take,mode===HOLD||mode===ONCE?1:(row-first)/many,out,o);
+}
+// How far a figure is in the loop of a gait, in rows. `own` are the strides of a sheet that a host made.
+function gaitAt(rig,g,heights,seed,ticks,own){
+  const [take,,many]=GAIT[g],t=rig.takes[take];
+  return wrap(seed+(t.mode===STRIDE?heights/(own&&g?own[g-1]:t.stride):ticks/t.ticks))*many;
+}
+const nearest=(g,at)=>GAIT[g][1]+(at+.5|0)%GAIT[g][2];
+
 /** Poses for many objects, 128 unless a host asks for more. After every simulation step call `pose` once
  * for each skinned object, then `end`. Before drawing, `fill` a palette. */
 export class Cast{
-  constructor(limit=LIMIT){this.limit=limit;this.joints=1;this.rigs=new Map();this.list=new Map();this.turn=0;this.top=0;this.free=[];this.dirty=true;}
+  constructor(limit=LIMIT){this.limit=limit;this.joints=1;this.rigs=new Map();this.list=new Map();this.turn=0;this.top=0;this.free=[];this.dirty=true;
+    this.first=Math.ceil(limit/SHEET)*SHEET;this.sheets=new Map();this.own=new Map();}
+  /** Rows that the palette needs, sheets included. */
+  get height(){return this.sheets.size?this.first+SHEET*this.sheets.size:this.limit;}
   /** rig comes from loadCharacter. */
   add(slot,rig){this.rigs.set(slot,rig);this.joints=Math.max(this.joints,rig.joints);return this;}
   /** Pose one object. clip and ticks are the State's animation and the ticks
@@ -92,18 +111,63 @@ export class Cast{
     }
     p.turn=this.turn;
   }
+  /** The row of a model that stands at rest, for many instances at once. */
+  rest(slot){
+    const key=-1-slot;
+    let p=this.list.get(key);
+    if(!p){
+      if(this.list.size>=this.limit)throw new Error('More than '+this.limit+' posed objects');
+      p={id:0,slot,clip:IDLE,ticks:0,speed:0,shown:IDLE,age:0,since:0,fade:0,height:1,travel:0,from:null,spare:null,row:this.free.pop()??this.top++,turn:0};
+      this.list.set(key,p);this.dirty=true;
+    }
+    return p.row;
+  }
+  /** Poses for the crowd of a slot from elsewhere, SHEET rows and the way of a walk and a run loop in body
+   * heights. Give it before the first `gait` of the slot. */
+  sheet(slot,made){if(made)this.own.set(slot,made);else this.own.delete(slot);}
+  /** The row of a figure in a crowd: gait 1 stands, 2 walks, 3 runs, `far` 0 to 1 is how much of the change
+   * from `before` is over. The number holds two rows and the share of the second in 16 parts: the older gait
+   * while the change lasts, else the next row of the loop, so slow steps are as smooth as quick ones. */
+  gait(slot,now,before,far,heights,seed,ticks){
+    const rig=this.rigs.get(slot);
+    let first=this.sheets.get(slot);
+    if(!first){
+      first=this.first+SHEET*this.sheets.size;
+      if(first+SHEET>SHEET_FAR)return this.rest(slot);
+      this.sheets.set(slot,first);this.dirty=true;
+    }
+    const own=this.own.get(slot)?.strides,at=gaitAt(rig,now-1,heights,seed,ticks,own),left=Math.min(15,(1-far*far*(3-2*far))*16+.5|0);
+    if(before>0&&before!==now&&left>0)return first+nearest(now-1,at)+SHEET_FAR*(nearest(before-1,gaitAt(rig,before-1,heights,seed,ticks,own))+SHEET*left);
+    const [,from,many]=GAIT[now-1],row=Math.min(Math.floor(at),many-1),part=(at-row)*16+.5|0;
+    return part>15?first+from+(row+1)%many:first+from+row+(part>0?SHEET_FAR*(from+(row+1)%many+SHEET*part):0);
+  }
+  /** Give each sheet that `known` lacks to `put(first row, data)`. */
+  fillSheets(known,stride,put){
+    for(const [slot,first] of this.sheets)if(!known.has(slot)){
+      const rig=this.rigs.get(slot),data=new Float32Array(stride*SHEET),own=this.own.get(slot)?.rows,n=rig.joints*12;
+      for(let i=0;i<SHEET;i++)if(own)data.set(own.subarray(i*n,i*n+n),i*stride);else sheetPose(rig,i,data,i*stride);
+      put(first,data);known.add(slot);
+    }
+  }
   /** Objects that were not posed since the last call are gone. */
   end(){
-    for(const [id,p] of this.list)if(p.turn!==this.turn){this.list.delete(id);this.free.push(p.row);this.dirty=true;}
+    for(const [id,p] of this.list)if(p.id&&p.turn!==this.turn){this.list.delete(id);this.free.push(p.row);this.dirty=true;}
     this.turn++;
   }
   clear(){this.list.clear();this.free.length=this.top=0;this.dirty=true;}
   /** Write each object's matrices into data at its row, `stride` floats per
    * row. Returns how many rows are in use, counting gaps. */
   fill(data,stride=JOINTS*12){
-    for(const p of this.list.values())write(p,this.rigs.get(p.slot),data,p.row*stride);
+    for(const p of this.list.values())if(p.taken)data.set(p.own,p.row*stride);else write(p,this.rigs.get(p.slot),data,p.row*stride);
     this.dirty=false;
     return this.top;
+  }
+  /** Show these matrices instead of a clip, or with null the clip again. */
+  take(id,rows){
+    const p=this.list.get(id);
+    if(!p||!rows&&!p.taken)return;
+    p.taken=!!rows;this.dirty=true;
+    if(rows){if(p.own?.length!==rows.length)p.own=new Float32Array(rows.length);p.own.set(rows);}
   }
   /** The palette row of an object while it is posed, or -1. */
   row(id){return this.list.get(id)?.row??-1;}

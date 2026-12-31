@@ -1,0 +1,140 @@
+namespace play
+
+/// Loose bodies and their joints in a scene with water. Tables stand in the order of their numbers.
+priv fn wet_loose(d:Doc,bodies:Vec<Vec<i32>>,joints:Vec<Vec<i32>>,gravity:i32) -> (State,Vec<u8>) {
+    let e=d.clone()
+    e.settings[7]=gravity
+    let wet=e.systems[0].clone()
+    e.systems=[Table { kind:BODIES,rows:bodies.clone() }]
+    if !joints.is_empty() { e.systems.push(Table { kind:JOINTS,rows:joints.clone() }) }
+    e.systems.push(move wet)
+    flood(e)
+}
+
+priv fn speed_of(s:State,i:i32) -> f64 {
+    let b=s.parts.loose.body[(i-1).to_u64()]
+    (dot3(b.velocity,b.velocity)+dot3(b.spin,b.spin)).sqrt()
+}
+priv fn low_of(s:State,i:i32) -> f64 {
+    let b=s.parts.loose.body[(i-1).to_u64()]
+    b.center[1]-half_of(b)[1]
+}
+
+test "loose in water: a box and a ball float as deep as their weight says, a heavy one sinks" {
+    for gravity in [98i32,200] {
+        let d=tub_doc(20)
+        let wood=add(mut d,CRATE,-3,0,0,1)
+        let ball=add(mut d,SCENERY,0,0,0,1)
+        let iron=add(mut d,CRATE,3,0,0,1)
+        let (s,_)=wet_loose(d,[body_row(wood,300,0),body_row(ball,157,1),body_row(iron,3000,0)],[],gravity)
+        assert !sails(s,wood.to_u64()-1) && !sails(s,iron.to_u64()-1)
+        soak(mut s,1500)
+        let level=level_at(s,-5.0)
+        assert near_to(level-low_of(s,wood),0.3,0.01)
+        // Of a ball that lies x of its height deep, 3x² - 2x³ is under water.
+        let x=level-low_of(s,ball)
+        assert near_to(3.0*x*x-2.0*x*x*x,0.3,0.01)
+        assert near_to(low_of(s,iron),0.0,0.02)
+        for i in [wood,ball,iron] {
+            assert speed_of(s,i)<0.02
+            // Only physics moves it, not what moves ordinary crates.
+            assert s.parts.water.sail_x[i.to_u64()-1]==0.0 && s.parts.water.sail_y[i.to_u64()-1]==0.0
+        }
+    }
+}
+
+test "loose in water: what is as light as a leaf neither shakes nor flies" {
+    for gravity in [98i32,200] { for shape in [0i32,1] { for lift in [0i32,14,40] {
+        let d=tub_doc(20)
+        let leaf=add(mut d,SCENERY,0,0,0,1)
+        put(mut d,leaf,13,lift)
+        let (s,_)=wet_loose(d,[body_row(leaf,1,shape)],[],gravity)
+        let high=0.0f64
+        for t in 0i32..900 {
+            soak(mut s,1)
+            if t>400 {
+                high=larger(high,speed_of(s,leaf))
+                assert low_of(s,leaf)>1.9 && low_of(s,leaf)<2.05
+            }
+            assert low_of(s,leaf)<4.1
+        }
+        assert high<0.02
+    } } }
+}
+
+test "loose in water: a raft of tied planks and a loaded raft stay calm" {
+    for gravity in [98i32,200] {
+        let d=tub_doc(20)
+        let rows:Vec<Vec<i32>> = []
+        let ties:Vec<Vec<i32>> = []
+        for k in 0i32..4 {
+            let p=add(mut d,SCENERY,k-5,0,3,1)
+            put(mut d,p,12,16)
+            put(mut d,p,13,18)
+            rows.push(body_row(p,40,0))
+            if k>0 { ties.push(hinge_row(p,p-1,-50,8,2,0,0)) }
+        }
+        let raft=add(mut d,SCENERY,3,0,3,1)
+        put(mut d,raft,12,40)
+        put(mut d,raft,13,18)
+        rows.push(body_row(raft,400,0))
+        let load=add(mut d,CRATE,3,0,0,1)
+        put(mut d,load,12,50)
+        put(mut d,load,13,22)
+        rows.push(body_row(load,60,0))
+        let (s,_)=wet_loose(d,rows,ties,gravity)
+        soak(mut s,1200)
+        let from=s.clone()
+        for _ in 0i32..600 {
+            soak(mut s,1)
+            for r in rows { assert speed_of(s,r[0])<0.05 }
+        }
+        let level=level_at(s,0.0)
+        // 0.1024 m³ of 40 kg, and 460 kg on 4 m².
+        for k in 0u64..4 { assert near_to(level-low_of(s,rows[k][0]),0.0625,0.01) }
+        assert near_to(level-low_of(s,raft),0.115,0.01) && near_to(low_of(s,load),low_of(s,raft)+0.4,0.01)
+        for r in rows { let i=r[0].to_u64()-1
+            assert distance(s.objects[i].x-from.objects[i].x,s.objects[i].z-from.objects[i].z)<0.05 }
+    }
+}
+
+test "loose in water: a body drifts through the gate that opens, and a save in the flood goes on alike" {
+    for gravity in [98i32,200] {
+        let d=lock_doc()
+        let log=add(mut d,CRATE,-2,0,0,1)
+        put(mut d,log,12,60)
+        put(mut d,log,13,28)
+        let ball=add(mut d,SCENERY,-4,0,0,1)
+        put(mut d,ball,12,60)
+        put(mut d,ball,13,28)
+        let (s,bytes)=wet_loose(d,[body_row(log,60,0),body_row(ball,5,1)],[],gravity)
+        soak(mut s,150)
+        let r=State {}
+        let far= -9.0f64
+        assert load(mut r,dump(s),bytes)
+        for _ in 0i32..900 {
+            soak(mut s,1)
+            soak(mut r,1)
+            assert digest(s)==digest(r)
+            far=larger(far,s.objects[log.to_u64()-1].x)
+        }
+        // From 2 m before the gate to a metre behind it. Then the wave comes back.
+        assert far>1.2
+        assert low_of(s,log)>1.0
+    }
+}
+
+test "loose in water: the floor of a raised basin carries, and a float row on a body is refused" {
+    let d=tub_doc(30)
+    d.systems[0].rows[0][W_FLOOR]=15
+    let iron=add(mut d,CRATE,0,0,0,1)
+    put(mut d,iron,13,25)
+    let (s,_)=wet_loose(d,[body_row(iron,3000,0)],[],98)
+    soak(mut s,600)
+    assert near_to(low_of(s,iron),1.5,0.02)
+    wet_part(mut d,iron,PART_FLOAT,0)
+    let wet=d.systems[0].clone()
+    d.systems=[Table { kind:BODIES,rows:[body_row(iron,3000,0)] },move wet]
+    let found=for i in faults(d) { if i.code=="body_float" && i.message.contains("floats by its mass") { break true } } else { false }
+    assert found && encode(d,TUB).is_none()
+}

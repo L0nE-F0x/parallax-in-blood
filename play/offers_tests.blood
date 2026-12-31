@@ -1,0 +1,302 @@
+namespace play
+
+// A stall at the start, a second one far away, and the bag.
+priv fn stall() -> (Doc,i32,i32) {
+    let d=world_of(0)
+    let near=add(mut d,ZONE,0,0,3,1)
+    let far=add(mut d,ZONE,30,0,3,1)
+    when(mut d,1,0,0,ADD_A,0,10,0)
+    label(mut d,BUY_A,near,3,6,0,5,6)               // 1 any number of times
+    label(mut d,BUY_ONCE_A,near,4,21,0,25,7)        // 2 boots, once
+    label(mut d,BUY_A,far,1,6,0,1000,8)             // 3 not here
+    label(mut d,BUY_A+1,0,1,7,0,1,9)                // 4 a potion from the bag
+    label(mut d,CHOOSE_ONCE,near,0,14,0,4,10)       // 5 a free answer
+    (move d,near,far)
+}
+priv fn label(mut d:Doc,event:i32,subject:i32,count:i32,action:i32,object:i32,value:i32,text:i32) {
+    when(mut d,event,subject,count,action,object,value,0)
+    let last=d.rules.len()-1
+    d.rules[last][6]=text
+}
+priv fn take(mut s:State,n:i32) {
+    let _=hold(mut s,1,0,0,pick_bits(n))
+    let _=hold(mut s,1,0,0,0)
+}
+
+test "a shop sells while the player stands in it, and each choice counts once" {
+    let (d,near,far)=stall()
+    let s=begin(d)
+    // The first tick finds the zone and pays the wages.
+    let _=hold(mut s,2,0,0,0)
+    assert s.inventory[0]==10 && shop_here(s)==near.to_u32()
+    let shown=offers(s,near.to_u32())
+    assert shown.len()==3 && shown[0].number==1 && shown[1].number==2 && shown[2].number==5
+    assert shown[0].price==3 && shown[0].slot==0 && shown[0].text==6 && !shown[0].once && shown[1].once
+    assert shown[2].slot== -1 && shown[2].price==0 && shown[2].state==OFFER_READY
+    // Held for a second it is one purchase.
+    let _=hold(mut s,120,0,0,pick_bits(1))
+    assert s.score==5 && s.inventory[0]==7
+    // Another number right after it is a new choice.
+    let _=hold(mut s,1,0,0,pick_bits(2))
+    assert s.inventory[0]==3 && s.settings[6]==25
+    let _=hold(mut s,1,0,0,0)
+    assert offers(s,near.to_u32())[1].state==OFFER_TAKEN
+    take(mut s,2)
+    assert s.inventory[0]==3
+    take(mut s,1)
+    assert s.inventory[0]==0 && s.score==10
+    let left=offers(s,near.to_u32())[0]
+    assert left.state==OFFER_SHORT && left.missing==3
+    take(mut s,1)
+    assert s.score==10 && s.inventory[0]==0
+    // The far stall sells nothing from here, and an unknown number is no offer.
+    take(mut s,3)
+    take(mut s,31)
+    assert s.score==10
+    assert offers(s,far.to_u32())[0].state==OFFER_AWAY
+    take(mut s,5)
+    assert s.phase==4 && offers(s,near.to_u32())[2].state==OFFER_TAKEN
+}
+
+test "the bag opens anywhere, and nobody pays for what would change nothing" {
+    let (d,_,_)=stall()
+    d.settings[14]=3
+    when(mut d,1,0,0,ADD_A+1,0,2,0)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    assert has_bag(s)
+    assert offers(s,0)[0].state==OFFER_FULL
+    take(mut s,4)
+    assert s.inventory[1]==2 && s.health==3
+    s.health=1
+    assert offers(s,0)[0].state==OFFER_READY
+    take(mut s,4)
+    assert s.inventory[1]==1 && s.health==2
+    assert offer_word(s,0,0,0)==1 && offer_word(s,0,0,1)==4 && offer_word(s,0,0,3)==2 && offer_word(s,0,0,6)==9 && offer_word(s,0,9,1)==0
+}
+
+test "a purchase survives a save, and a forged save is refused" {
+    let (d,near,_)=stall()
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    let _=hold(mut s,1,0,0,pick_bits(2))
+    let resumed=State {}
+    assert load(mut resumed,dump(s),bytes_of(d))
+    // Still held in the tick after the save: no second purchase in either run.
+    let _=hold(mut s,1,0,0,pick_bits(2)|JUMP)
+    let _=hold(mut resumed,1,0,0,pick_bits(2)|JUMP)
+    assert first_difference(s,resumed) is .None && s.inventory[0]==6
+    assert offers(resumed,near.to_u32())[1].state==OFFER_TAKEN
+    let forged=s.clone()
+    forged.inventory[2]=5
+    assert !load(mut resumed,dump(forged),bytes_of(d))
+}
+
+test "games without offers ignore the pick, and keep their digests" {
+    let d=stage()
+    let plain=begin(d)
+    let picked=begin(d)
+    let _=hold(mut plain,30,0,-100,0)
+    let _=hold(mut picked,29,0,-100,pick_bits(7))
+    let _=hold(mut picked,1,0,-100,0)
+    assert digest(plain)==digest(picked)
+    assert offers(plain,0).is_empty() && shop_here(plain)==0 && !has_bag(plain)
+    assert pick_bits(0)==0 && pick_bits(32)==0 && pick_of(pick_bits(31)|7)==31
+    assert look_of(look_units(100,5)|pick_bits(9)) is .Some
+}
+
+// The stall has no way to win or lose, and that is not what this is about.
+priv fn offer_faults(d:Doc) -> str { std.text.join([i.code.clone() for i in check(d) if i.code!="no_win" && i.code!="no_lose"]," ") }
+
+test "the check names what an offer lacks" {
+    let (d,near,_)=stall()
+    assert offer_faults(d).is_empty()
+    let bad=d.clone()
+    bad.rules[1][6]=0
+    assert offer_faults(bad)=="offer_label"
+    bad=d.clone()
+    bad.rules[1][2]=0
+    assert offer_faults(bad)=="range"
+    bad=d.clone()
+    bad.rules[5][2]=2
+    assert offer_faults(bad)=="range"
+    bad=d.clone()
+    bad.rules[1][1]=1
+    assert offer_faults(bad)=="rule_target"
+    bad=d.clone()
+    for _ in 0..28 { label(mut bad,CHOOSE,near,0,6,0,1,6) }
+    assert offer_faults(bad)=="offers"
+}
+
+test "offer availability accounts for the payment before adding to the same slot" {
+    let d=world_of(0)
+    when(mut d,1,0,0,ADD_A,0,9999,0)
+    label(mut d,BUY_A,0,5,ADD_A,0,2,6)
+    label(mut d,BUY_A,0,2,ADD_A,0,7,7)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    assert s.inventory[0]==ITEM_LIMIT
+    assert offers(s,0)[0].state==OFFER_READY
+    assert offers(s,0)[1].state==OFFER_FULL
+    take(mut s,2)
+    assert s.inventory[0]==ITEM_LIMIT
+    take(mut s,1)
+    assert s.inventory[0]==ITEM_LIMIT-3
+}
+
+test "offer availability never spends the last coin for an exhausted spawner" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,9,9,3,1)
+    put(mut d,gem,11,TEMPLATE)
+    let nest=add(mut d,SPAWNER,8,0,3,1)
+    put(mut d,nest,3,gem)
+    put(mut d,nest,8,6000)
+    put(mut d,nest,9,1)
+    when(mut d,1,0,0,ADD_A,0,2,0)
+    label(mut d,BUY_A,0,1,12,nest,0,6)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    let k=(nest-1).to_u64()
+    assert s.made[k]==0 && offers(s,0)[0].state==OFFER_READY
+    take(mut s,1)
+    assert s.made[k]==1 && s.inventory[0]==1
+    let timer=s.timer[k]
+    let events=hold(mut s,1,0,0,pick_bits(1))
+    assert s.made[k]==1 && s.inventory[0]==1 && count_of(events,E_BUY)==0
+    assert s.timer[k]==timer && offers(s,0)[0].state==OFFER_FULL
+}
+
+test "offer availability refuses an unusable clock and an already visible prize" {
+    let d=world_of(0)
+    let prize=add(mut d,PICKUP,7,5,1,1)
+    when(mut d,1,0,0,ADD_A,0,3,0)
+    label(mut d,BUY_ONCE_A,0,1,15,0,20,6)
+    label(mut d,BUY_ONCE_A,0,1,3,prize,0,7)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    assert s.limit==0
+    for i in 1i32..3 {
+        take(mut s,i)
+        assert s.inventory[0]==3 && offers(s,0)[(i-1).to_u64()].state==OFFER_FULL
+    }
+    show(mut s,(prize-1).to_u64(),false)
+    take(mut s,2)
+    assert s.inventory[0]==2 && present(s,(prize-1).to_u64())
+    assert offers(s,0)[1].state==OFFER_TAKEN
+}
+
+test "offer availability follows the player when an earlier rule teleports them away" {
+    let d=world_of(0)
+    let desk=add(mut d,ZONE,0,0,3,1)
+    let end=add(mut d,ZONE,15,0,3,1)
+    when(mut d,1,0,0,ADD_A,0,3,0)
+    when(mut d,9,0,1,13,end,0,0)
+    label(mut d,BUY_A,desk,1,6,0,10,6)
+    let s=begin(d)
+    let _=hold(mut s,11,0,0,0)
+    assert shop_here(s)==desk.to_u32()
+    let events=hold(mut s,1,0,0,pick_bits(1))
+    assert shop_here(s)==0 && offers(s,desk.to_u32())[0].state==OFFER_AWAY
+    assert s.score==0 && s.inventory[0]==3 && count_of(events,E_BUY)==0
+}
+
+test "offer availability rechecks room on the tick of payment" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,9,9,3,1)
+    put(mut d,gem,11,TEMPLATE)
+    let nest=add(mut d,SPAWNER,8,0,3,1)
+    put(mut d,nest,3,gem)
+    when(mut d,1,0,0,ADD_A,0,1,0)
+    label(mut d,BUY_ONCE_A,0,1,12,nest,0,6)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    let k=(nest-1).to_u64()
+    assert offers(s,0)[0].state==OFFER_READY
+    // Occupy the whole pool with dying copies. They cannot be reused yet.
+    s.count=MAX_OBJECTS.to_u32()
+    for i in s.base.to_u64()..MAX_OBJECTS { s.live[i]=DYING }
+    let timer=s.timer[k]
+    assert !take_offer(mut s,1) && s.timer[k]==timer && s.inventory[0]==1
+    assert offers(s,0)[0].state==OFFER_FULL && s.seen[1]==0
+    s.live[MAX_OBJECTS-1]=0
+    assert offers(s,0)[0].state==OFFER_READY
+}
+
+test "offer availability includes costs in either bag slot without a partial reward" {
+    let d=world_of(0)
+    when(mut d,1,0,0,ADD_A,0,4,0)
+    when(mut d,1,0,0,ADD_A+1,0,1,0)
+    label(mut d,BUY_ONCE_A,0,2,ADD_A+1,0,-2,6)
+    label(mut d,BUY_A,0,1,ADD_A+1,0,1,7)
+    label(mut d,BUY_A,0,1,ADD_A,0,-1,8)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    take(mut s,1)
+    assert s.inventory[0]==4 && s.inventory[1]==1 && offers(s,0)[0].state==OFFER_FULL
+    take(mut s,2)
+    assert offers(s,0)[0].state==OFFER_READY
+    take(mut s,1)
+    assert s.inventory[0]==1 && s.inventory[1]==0 && offers(s,0)[0].state==OFFER_TAKEN
+    take(mut s,3)
+    assert s.inventory[0]==1 && offers(s,0)[2].state==OFFER_FULL
+}
+
+test "offer availability follows capped points, a live clock and stopped motion" {
+    let d=world_of(0)
+    d.settings[17]=30
+    let bob=add(mut d,PLATFORM,20,1,2,1)
+    put(mut d,bob,2,BOB)
+    when(mut d,1,0,0,ADD_A,0,3,0)
+    label(mut d,BUY_A,0,1,6,0,5,6)
+    label(mut d,BUY_A,0,1,15,0,20,7)
+    label(mut d,BUY_A,0,1,11,bob,0,8)
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    s.score=MOST
+    take(mut s,1)
+    assert offers(s,0)[0].state==OFFER_FULL && s.inventory[0]==3
+    let deadline=s.limit
+    take(mut s,2)
+    assert s.limit==deadline+240 && s.inventory[0]==2
+    take(mut s,3)
+    assert s.inventory[0]==1 && is(s.live[(bob-1).to_u64()],STOPPED)
+    take(mut s,3)
+    assert offers(s,0)[2].state==OFFER_FULL && s.inventory[0]==1
+}
+
+test "offer availability never charges twice for the same loop or music" {
+    let d=world_of(0)
+    let gem=add(mut d,PICKUP,9,9,3,1)
+    when(mut d,1,0,0,ADD_A,0,4,0)
+    label(mut d,BUY_A,0,1,LOOP_SOUND,gem,3,6)
+    label(mut d,BUY_A,0,1,SET_MUSIC,0,2,7)
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    for i in 1i32..3 {
+        take(mut s,i)
+        assert offers(s,0)[(i-1).to_u64()].state==OFFER_FULL
+        take(mut s,i)
+    }
+    assert s.inventory[0]==2 && sounds(s)[0]==2 && sounds(s)[1]==3
+    show(mut s,(gem-1).to_u64(),false)
+    take(mut s,1)
+    assert s.inventory[0]==2 && sounds(s)[1]==0
+    show(mut s,(gem-1).to_u64(),true)
+    assert offers(s,0)[0].state==OFFER_READY
+    take(mut s,1)
+    assert s.inventory[0]==1 && sounds(s)[1]==3
+}
+
+test "offer availability keeps a one-shot effect when this tick has no sound channel left" {
+    let d=world_of(0)
+    when(mut d,1,0,0,ADD_A,0,1,0)
+    for _ in 0..27 { when(mut d,1,0,0,PLAY_SOUND,0,1,0) }
+    label(mut d,BUY_ONCE_A,0,1,PLAY_SOUND,0,2,6)
+    let s=begin(d)
+    let first=hold(mut s,1,0,0,pick_bits(1))
+    assert s.inventory[0]==1 && count_of(first,E_BUY)==0 && count_of(first,E_SOUND)==27
+    let _=hold(mut s,1,0,0,0)
+    let later=hold(mut s,1,0,0,pick_bits(1))
+    assert s.inventory[0]==0 && count_of(later,E_BUY)==1 && count_of(later,E_SOUND)==1
+    assert offers(s,0)[0].state==OFFER_TAKEN
+}

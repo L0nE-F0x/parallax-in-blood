@@ -19,6 +19,11 @@ typedef struct {
 // atlas, even when built from the same native host as Studio.
 enum { STUDIO_W=2048, STUDIO_H=1024, STUDIO_CHARS=191, DISPLAY_EM=96 };
 static Glyph studio_glyphs[3][STUDIO_CHARS];
+// The font of the game that runs: texts, then titles and numbers.
+static Glyph game_glyphs[2][FONT_CHARS];
+static GLuint game_atlas;
+static int game_high;
+static bool game_fonts;
 _Static_assert(sizeof(Glyph)==10 && FONT_EM==48, "See build_studio_font.py");
 
 typedef struct {
@@ -54,6 +59,9 @@ void ui_close(void) {
     if (ui.atlas) glDeleteTextures(1,&ui.atlas);
     if (ui.title) glDeleteTextures(1,&ui.title);
     if (ui.studio_atlas) glDeleteTextures(1,&ui.studio_atlas);
+    if (game_atlas) glDeleteTextures(1,&game_atlas);
+    game_atlas=0;
+    game_fonts=false;
     if (ui.buffer) glDeleteBuffers(1,&ui.buffer);
     if (ui.vao) glDeleteVertexArrays(1,&ui.vao);
     if (ui.program) glDeleteProgram(ui.program);
@@ -348,7 +356,9 @@ void ui_line(float x1,float y1,float x2,float y2,float width,unsigned color) {
         len>0?dx/len:1,len>0?dy/len:0,color);
 }
 
-static const Glyph *next_glyph(UiFont face,const char **text,bool *studio) {
+typedef enum { SHEET, STUDIO_SHEET, GAME_SHEET } Sheet;
+
+static const Glyph *next_glyph(UiFont face,const char **text,Sheet *sheet) {
     // SDL consumes one invalid sequence at a time. Unsupported characters
     // have a visible, measurable fallback even when supplied by a project.
     uint32_t cp=SDL_StepUTF8(text,NULL);
@@ -359,16 +369,21 @@ static const Glyph *next_glyph(UiFont face,const char **text,bool *studio) {
     else for (unsigned i=0;i<sizeof(extra_codes)/sizeof(extra_codes[0]);i++) {
         if (cp==extra_codes[i]) { index=191+i; break; }
     }
-    *studio=ui.studio && index<STUDIO_CHARS && (face==UI_SANS || face==UI_BOLD || face==UI_DISPLAY);
-    if (*studio) return &studio_glyphs[face==UI_DISPLAY?2:face][index];
+    *sheet=SHEET;
+    if (game_fonts && (face==UI_SANS || face==UI_BOLD)) {
+        *sheet=GAME_SHEET;
+        return &game_glyphs[face][index];
+    }
+    if (ui.studio && index<STUDIO_CHARS && (face==UI_SANS || face==UI_BOLD || face==UI_DISPLAY)) *sheet=STUDIO_SHEET;
+    if (*sheet==STUDIO_SHEET) return &studio_glyphs[face==UI_DISPLAY?2:face][index];
     return &glyphs[face==UI_DISPLAY?UI_BOLD:face][index];
 }
 
 float ui_measure(UiFont face,float size,const char *text) {
     if (!text || (unsigned)face>UI_DISPLAY || !(size>0)) return 0;
     float width=0;
-    bool studio;
-    while (*text) width+=next_glyph(face,&text,&studio)->advance;
+    Sheet sheet;
+    while (*text) width+=next_glyph(face,&text,&sheet)->advance;
     return width*size/(16*FONT_EM);
 }
 
@@ -378,14 +393,14 @@ void ui_label(UiFont face,float x,float baseline,float size,unsigned color,const
     float pen=ui.scale*x;
     float y=roundf(ui.scale*baseline);
     while (*text) {
-        bool studio;
-        const Glyph *g=next_glyph(face,&text,&studio);
+        Sheet sheet;
+        const Glyph *g=next_glyph(face,&text,&sheet);
         if (g->w && g->h) {
-            float scale=studio && face==UI_DISPLAY?ui.scale*size/DISPLAY_EM:em;
-            float w=studio?STUDIO_W:FONT_W, h=studio?STUDIO_H:FONT_H;
+            float scale=sheet==STUDIO_SHEET && face==UI_DISPLAY?ui.scale*size/DISPLAY_EM:em;
+            float w=sheet==STUDIO_SHEET?STUDIO_W:FONT_W, h=sheet==STUDIO_SHEET?STUDIO_H:sheet==GAME_SHEET?game_high:FONT_H;
             float left=pen+(g->left-2)*scale;
             float top=y+(g->top-2)*scale;
-            image(studio?ui.studio_atlas:ui.atlas,left,top,(g->w+4)*scale,(g->h+4)*scale,
+            image(sheet==STUDIO_SHEET?ui.studio_atlas:sheet==GAME_SHEET?game_atlas:ui.atlas,left,top,(g->w+4)*scale,(g->h+4)*scale,
                   (g->x-2.f)/w,(g->y-2.f)/h,(g->x+g->w+2.f)/w,(g->y+g->h+2.f)/h,color,true);
         }
         pen+=g->advance*em/16;
@@ -448,6 +463,36 @@ static void load_title(void) {
     if (pixels) ui.title=upload_mask(UI_TITLE_W,UI_TITLE_H,pixels);
     SDL_free(pixels);
 }
+
+bool ui_game_sheet(const void *sheet,size_t size) {
+    const uint8_t *data=sheet;
+    const size_t head=12+sizeof game_glyphs;
+    if (game_atlas) glDeleteTextures(1,&game_atlas);
+    game_atlas=0;
+    game_fonts=false;
+    if (!size) return true;
+    if (!ui.program || size<head || SDL_memcmp(data,"PXF1",4)) return false;
+    uint32_t crc;
+    uint16_t shape[2];
+    SDL_memcpy(&crc,data+4,4);
+    SDL_memcpy(shape,data+8,4);
+    int high=SDL_Swap16LE(shape[1]);
+    if (SDL_Swap16LE(shape[0])!=FONT_CHARS || high<1 || high>2048 || size!=head+(size_t)FONT_W*high ||
+        SDL_Swap32LE(crc)!=SDL_crc32(0,data+8,size-8)) return false;
+    SDL_memcpy(game_glyphs,data+12,sizeof game_glyphs);
+    for (int i=0;i<2;i++) for (int j=0;j<FONT_CHARS;j++) {
+        Glyph *g=&game_glyphs[i][j];
+        g->x=SDL_Swap16LE(g->x);
+        g->y=SDL_Swap16LE(g->y);
+        g->advance=SDL_Swap16LE(g->advance);
+        if (g->w && g->h && (g->x<2 || g->y<2 || g->x+g->w+2>FONT_W || g->y+g->h+2>high)) return false;
+    }
+    game_high=high;
+    game_atlas=upload_mask(FONT_W,high,data+head);
+    return game_atlas!=0;
+}
+
+void ui_game_fonts(bool enable) { game_fonts=enable && game_atlas!=0; }
 
 static GLuint load_studio(void) {
     size_t size=sizeof studio_glyphs+STUDIO_W*STUDIO_H;

@@ -122,10 +122,10 @@ priv fn world_draw(mut h:RegionHost,c:regions.Camera,yaw:f64,pitch:f64,sun:i32,t
     s[22]=0
     s[35]=5217248
     s[36]=14282751
-    let rows=edit_stage(s,Settings { sun,cover:3 },time)
+    let rows=edit_stage(s,Settings { sun,cover:3 },[],time)
     rows[19]=0.0f32
     stage_reach(mut rows,c.eye[0],c.eye[2],h.sight)
-    if Desktop.play_scene(rows.view_of())!=0 || !region_show(mut h,c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],0.0) { return false }
+    if Desktop.play_scene(rows.view_of())!=0 || !region_show(mut h,c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],0.0,[time,rows[98].to_f64()],[]) { return false }
     let data=[c.eye[0].to_f32(),c.eye[1].to_f32(),c.eye[2].to_f32(),yaw.to_f32(),pitch.to_f32()]
     let none=[0.0f32;16]
     // The same frame the grid editor submits, without any placements.
@@ -437,15 +437,15 @@ priv fn world_changes(mut s:regions.Stream,w:regions.World,folder:str,o:WorldOpt
 
 // No window and no timing. The same calls run in browser/regions/test.mjs.
 priv fn world_rehearse(folder:str,o:WorldOptions) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
-    let w=regions.World {}
+    let w=regions.new_world()
     let raw=std.sys.Fs.read_regular_bounded_nofollow("$folder/index.pxr",regions.INDEX_BYTES) ?? return 1
-    if regions.read_index(mut w,raw.view_of())!=regions.OK { return 1 }
+    if regions.read_index(mut w[0],raw.view_of())!=regions.OK { return 1 }
     let s=regions.Stream {}
-    if !regions.begin(mut s,w.regions,0) { return 1 }
-    let why=world_changes(mut s,w,folder,o)
+    if !regions.begin(mut s,w[0].regions,0) { return 1 }
+    let why=world_changes(mut s,w[0],folder,o)
     if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
     if !o.save_changes.is_empty() {
-        let bytes=regions.save_changes(s,w)
+        let bytes=regions.save_changes(s,w[0])
         if !write_new(o.save_changes,bytes.view_of()) {
             std.sys.Stdio.eprintln("Cannot create the world checkpoint. Choose a new writable file.")
             return 1
@@ -453,19 +453,19 @@ priv fn world_rehearse(folder:str,o:WorldOptions) -> u8 needs { std.sys.Fs,std.s
         std.sys.Stdio.eprintln("${regions.removed_count(s)} removed placements, ${bytes.len()} bytes.")
         return 0
     }
-    let items=Vec.filled(w.regions.to_u64()*regions.CELL_ITEMS,regions.Item {})
+    let items=Vec.filled(w[0].regions.to_u64()*regions.CELL_ITEMS,regions.Item {})
     let all=regions.View { all:1,loads:32,memory:4194304,time:1000000 }
-    while s.live<w.regions {
-        if !regions.step(mut s,w,all) || s.failures>0 { return 1 }
+    while s.live<w[0].regions {
+        if !regions.step(mut s,w[0],all) || s.failures>0 { return 1 }
         for i in 0u64..s.count.to_u64() {
             let c=s.commands[i]
             if c.kind==regions.LOAD { let _=regions.arrive(mut s,c.index) }
-            if c.kind==regions.MODEL_LOAD { let _=regions.model_ready(mut s,c.index) }
+            if c.kind==regions.MODEL_LOAD { let _=regions.model_ready(mut s,c.index,0) }
             if c.kind==regions.PLACE {
-                let r=w.rows[c.index.to_u64()]
+                let r=w[0].rows[c.index.to_u64()]
                 let bytes=std.sys.Fs.read_regular_bounded_nofollow("$folder/${r.rx}_${r.rz}.pxs",regions.SCENE_BYTES) ?? return 1
                 let first=c.cell.to_u64()*regions.CELL_ITEMS
-                let _=regions.placed(mut s,w,c.index,regions.read_region(w,c.index.to_u64(),bytes.view_of(),mut items[first..first+regions.CELL_ITEMS]))
+                let _=regions.placed(mut s,w[0],c.index,regions.read_region(w[0],c.index.to_u64(),bytes.view_of(),mut items[first..first+regions.CELL_ITEMS]))
             }
         }
     }
@@ -473,11 +473,11 @@ priv fn world_rehearse(folder:str,o:WorldOptions) -> u8 needs { std.sys.Fs,std.s
     let out=Vec.filled(65536*regions.STRIDE,0.0f32)
     let seen=0u64
     for i in 0u64..24 {
-        let d=regions.survey(s,w,items.view_of(),i*150,3600,mut scratch.view_of_mut(),mut out.view_of_mut())
+        let d=regions.survey(s,w[0],items.view_of(),i*150,3600,mut scratch.view_of_mut(),mut out.view_of_mut())
         regions.mix(mut seen,(d%4294967296).to_u32())
         regions.mix(mut seen,(d/4294967296).to_u32())
     }
-    if (try std.sys.Stdio.write_out("${regions.rehearse(w,3600,3)} ${regions.rehearse(w,3600,40)} $seen\n")) is .Err(_) { return 1 }
+    if (try std.sys.Stdio.write_out("${regions.rehearse(w[0],3600,3)} ${regions.rehearse(w[0],3600,40)} $seen\n")) is .Err(_) { return 1 }
     0
 }
 
@@ -497,7 +497,7 @@ pub fn world_main(args:Vec<str>) -> u8 needs { Desktop,WorldView,Pictures,std.ta
             return 2
         }
         let index=match world_index(o.dir,folder) { .Ok(w) => w, .Err(problem) => { std.sys.Stdio.eprintln(problem); return 1 } }
-        let seconds=regions.tour_seconds(index)
+        let seconds=regions.tour_seconds(index[0])
         if o.flight<seconds.to_u64() {
             std.sys.Stdio.eprintln("${regions.reason(regions.E_VELOCITY)} Use --flight $seconds or longer for this world.")
             return 2

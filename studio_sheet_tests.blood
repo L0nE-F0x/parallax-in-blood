@@ -396,7 +396,7 @@ test "particle burst styles and sizes preserve each other and never retarget a d
     assert press_row(mut t,mut j,"Then",1,"") && press_row(mut t,mut j,"Particle burst",1,"")
     assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("Sparks at Player · Medium.")
     assert press_row(mut t,mut j,"Large",1,"") && press_row(mut t,mut j,"Water splash",1,"")
-    assert j.editor.scene.game.rules[0][5]==8 && !game_rule(mut j,0,5,9)
+    assert j.editor.scene.game.rules[0][5]==8 && !game_rule(mut j,0,5,25)
     assert press_row(mut t,mut j,"Small",1,"") && press_row(mut t,mut j,"Dust",1,"")
     assert j.editor.scene.game.rules[0][5]==4 && !game_rule(mut j,0,5,-1)
     let id=j.editor.scene.items[1].id
@@ -404,6 +404,31 @@ test "particle burst styles and sizes preserve each other and never retarget a d
     game_forget(mut j.editor.scene.game,id)
     assert j.editor.scene.game.rules[0][4]==id
     assert burst_name(j,12345)=="Missing #12345"
+}
+
+test "a shield, a hit and a miss each start an effect of your own" {
+    let j=game_fixture()
+    // Three new rows describe effects 1, 2 and 3.
+    for n in 1i32..=3 { assert game_system_add(mut j,play.EFFECTS,0) && system_value(j.editor.scene.game,system_field(play.EFFECTS,0,n-1))==n }
+    let t=Sheet { tab:2 }
+    sheet_open(mut t,2,S_RULES)
+    let said=["Each time a shield stops a blow","Each time the player lands a blow","Each time a shot misses"]
+    for i in 0u64..3 {
+        assert game_rule_add(mut j)
+        let row=i.to_i32()
+        t.rule=row
+        assert game_rule(mut j,row,0,play.BLOCKED+row) && press_row(mut t,mut j,"Then",1,"") && press_row(mut t,mut j,"Particle burst",1,"")
+        assert press_row(mut t,mut j,"Effect ${row+1}",1,"")
+        let r=j.editor.scene.game.rules[i]
+        assert r[5]==play.OWN_EFFECT+row
+        let words=rule_words(j,r)
+        assert words.starts_with(said[i]) && words.contains("effect ${row+1} at the place of the blow")
+    }
+    assert play.effect_numbers(j.editor.scene.game.systems)==[1,2,3]
+    // A preset is one press away, and one step back brings the own effect again.
+    assert press_row(mut t,mut j,"Dust",1,"") && j.editor.scene.game.rules[2][5]<=8
+    assert command(mut j,'z') && j.editor.scene.game.rules[2][5]==play.OWN_EFFECT+2
+    assert !game_rule(mut j,0,5,25)
 }
 
 test "rule picker is cancellable, full copy blocks only Say and the new action is one change" {
@@ -458,6 +483,58 @@ test "inventory trade controls edit a zone threshold and a signed amount using l
     assert press_row(mut t,mut j,"At least",4,"9999")
     assert !press_row(mut t,mut j,"At least",4,"0")
     assert field_value(j,count)==9999 && field_value(j,zone)==0
+    assert sound_rows(t)
+}
+
+test "a shop is built from the sheet: what is sold, its words, its price and where" {
+    let j=game_fixture()
+    let t=Sheet {}
+    sheet_open(mut t,2,S_WORDS)
+    assert press_row(mut t,mut j,"Item A",1,"Coins")
+    assert game_text(mut j,play.SHOP_TEXT.to_i32(),"Fox stall") && game_text(mut j,play.BAG_TEXT.to_i32(),"Satchel")
+    assert !game_text(mut j,play.SHOP_TEXT.to_i32(),"A name of 25 characters..")
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    assert project_select(mut j,1) && game_component(mut j,1,play.ZONE)
+    assert project_select(mut j,2) && game_component(mut j,1,play.GOAL)
+    sheet_open(mut t,2,S_RULES)
+    assert press_row(mut t,mut j,"+ Add a rule",1,"") && press_row(mut t,mut j,"Heal",1,"")
+    assert press_row(mut t,mut j,"When",1,"") && press_row(mut t,mut j,"Buy with A   Coins",1,"")
+    let price=Field { group:OF_RULE,row:0,index:2 }
+    let zone=Field { group:OF_RULE,row:0,index:1 }
+    // A new offer starts with words and a price that the checker accepts, in the bag.
+    let r=j.editor.scene.game.rules[0]
+    assert r[0]==play.BUY_A && r[1]==0 && r[2]==1 && r[3]==7 && r[6]==6
+    assert text_at(j.editor.scene.game,6)=="New offer: what it does"
+    assert limits(j,price)==(1i32,9999i32) && !fits(j,zone,1) && fits(j,zone,2) && !fits(j,zone,3)
+    assert press_row(mut t,mut j,"Price",4,"3") && !press_row(mut t,mut j,"Price",4,"0")
+    assert press_row(mut t,mut j,"Shop zone",1,"") && press_row(mut t,mut j,thing(j,2),1,"")
+    assert game_text(mut j,6,"Potion: heals one heart")
+    let said=rule_words(j,j.editor.scene.game.rules[0])
+    assert said.contains("3 Coins for \"Potion\"") && said.contains("At ")
+    let log=ChangeLog { history:true }
+    change_rules(mut log,Layout {},j.editor.scene)
+    assert log.rows.len()==1 && log.rows[0].id==1 && rule_refs(j.editor.scene.game.rules[0],1)==(1i32,2i32) && log.rows[0].detail.contains("Buy with A for 3 in #2")
+    // Another way to pay keeps the place, the price and the words.
+    assert game_rule(mut j,0,0,play.BUY_ONCE_A+1)
+    let other=j.editor.scene.game.rules[0]
+    assert other[0]==play.BUY_ONCE_A+1 && other[1]==2 && other[2]==3 && other[6]==6
+    assert rule_words(j,other).contains(" once")
+    // So does another good. A free choice has no price.
+    assert game_rule(mut j,0,3,play.ADD_A+1) && j.editor.scene.game.rules[0][6]==6
+    assert game_rule(mut j,0,0,play.CHOOSE) && j.editor.scene.game.rules[0][2]==0 && limits(j,price)==(0i32,0i32)
+    assert !game_rule(mut j,0,2,1)
+    // A deleted stall leaves its number behind. Nothing moves to the bag unasked.
+    assert project_select(mut j,1) && command(mut j,'x') && j.editor.scene.game.rules[0][1]==2
+    sheet_build(mut t,j)
+    assert labels(t).any(|part| part.contains("missing or invalid #2"))
+    assert command(mut j,'z')
+    // An ordinary rule has no use for the words of an offer.
+    assert game_rule(mut j,0,0,9) && j.editor.scene.game.rules[0][6]==0
+    // Words that somebody wrote stay for later. Untouched ones do not use up the messages.
+    assert text_at(j.editor.scene.game,6)=="Potion: heals one heart"
+    for _ in 0..40 { assert game_rule(mut j,0,0,play.CHOOSE) && game_rule(mut j,0,0,9) }
+    for _ in 0..40 { assert game_rule(mut j,0,3,5) && game_rule(mut j,0,3,7) }
+    assert text_at(j.editor.scene.game,7).is_empty() && j.editor.scene.game.rules[0][6]==0
     assert sound_rows(t)
 }
 
@@ -519,4 +596,192 @@ test "streamed scenery selection is atomic and independent of scene IDs" {
     assert bind_scenery(mut j,0,choice)
     let paid=j.editor.scene.game.rules[0]
     assert paid[0]==play.SPEND_A && paid[2]==7 && rule_id(j.editor.scene.game,0)==id
+}
+
+test "a system is switched on, edited, refused and undone from its table alone" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:S_SYSTEMS }
+    let plain=encode_project_scene(j.editor.scene,j.settings,8)
+    sheet_build(mut t,j)
+    assert sound_rows(t) && !labels(t).contains("Wake")
+    assert press_row(mut t,mut j,"Use streaming",1,"")
+    assert encode_project_scene(j.editor.scene,j.settings,8).ends_with("@streaming 1\n48 0\n")
+    assert press_row(mut t,mut j,"Wake",4,"32") && press_row(mut t,mut j,"Keep",1,"")
+    assert j.editor.scene.game.systems[0].rows==[[32i32,1]]
+    assert !press_row(mut t,mut j,"Wake",4,"9") && !press_row(mut t,mut j,"Wake",4,"97")
+    assert j.editor.scene.game.systems[0].rows==[[32i32,1]] && j.editor.undo.len()==3
+    sheet_build(mut t,j)
+    assert sound_rows(t)
+    assert press_row(mut t,mut j,"Use streaming",1,"") && j.editor.scene.game.systems.is_empty()
+    for _ in 0i32..4 { assert command(mut j,'z') }
+    assert encode_project_scene(j.editor.scene,j.settings,8)==plain
+}
+
+test "Sun and sky opens the page World at the light, which writes the row of the atmosphere" {
+    let j=game_fixture()
+    let t=Sheet { tab:0,section:0 }
+    let plain=encode_project_scene(j.editor.scene,j.settings,8)
+    sheet_open(mut t,2,S_WORLD)
+    sheet_build(mut t,j)
+    assert sound_rows(t) && labels(t).contains("Sun height") && !labels(t).contains("Reset light")
+    assert press_row(mut t,mut j,"Warmth",4,"40") && press_row(mut t,mut j,"Sun height",4,"12")
+    assert encode_project_scene(j.editor.scene,j.settings,8).ends_with("@atmosphere 1\n0 12 40 100 100 100 100 100\n")
+    assert play.air_of(j.editor.scene.game.systems)==[0i32,12,40,100,100,100,100,100] && j.editor.undo.len()==2
+    assert !press_row(mut t,mut j,"Exposure",4,"24") && !press_row(mut t,mut j,"Sun height",4,"86")
+    // The usual value that is there already is no change.
+    assert press_row(mut t,mut j,"Bloom",4,"100%") && j.editor.undo.len()==2
+    sheet_build(mut t,j)
+    assert sound_rows(t) && press_row(mut t,mut j,"Reset light",1,"")
+    assert encode_project_scene(j.editor.scene,j.settings,8)==plain && j.editor.undo.len()==3
+    assert command(mut j,'z') && play.air_of(j.editor.scene.game.systems)[2]==40
+    // Back to the usual light by hand leaves no row either.
+    assert press_row(mut t,mut j,"Warmth",4,"0") && press_row(mut t,mut j,"Sun height",4,"usual")
+    assert encode_project_scene(j.editor.scene,j.settings,8)==plain
+    let s=Sheet { tab:2,section:S_SYSTEMS }
+    sheet_build(mut s,j)
+    assert !labels(s).contains("atmosphere")
+}
+
+test "translated words in Studio keep both languages, undo and independent message slots" {
+    let j=game_fixture()
+    let t=Sheet {}
+    sheet_open(mut t,2,S_WORDS)
+    assert press_row(mut t,mut j,"Language name",1,"English")
+    assert press_row(mut t,mut j,"Shop or choice title",1,"At the river")
+    assert press_row(mut t,mut j,"+ Add a message",1,"") && press_row(mut t,mut j,"Message 1",1,"Cross")
+    let before=j.editor.undo.len()
+    assert press_row(mut t,mut j,"Edit translation",1,"") && t.alternate
+    assert before==j.editor.undo.len()
+    assert press_row(mut t,mut j,"Language name",1,"Indonesia")
+    assert press_row(mut t,mut j,"Close",1,"Tutup")
+    assert press_row(mut t,mut j,"Need (# for quantity)",1,"Kurang # lagi")
+    assert press_row(mut t,mut j,"Message 1",1,"Seberang")
+    assert press_row(mut t,mut j,"Shop or choice title",1,"Di sungai")
+    assert !press_row(mut t,mut j,"Item A",1,"Too many letters")
+    assert text_at(j.editor.scene.game,41)=="At the river" && text_at(j.editor.scene.game,91)=="Di sungai"
+    assert command(mut j,'z') && text_at(j.editor.scene.game,91).is_empty()
+    assert text_at(j.editor.scene.game,56)=="Seberang" && text_at(j.editor.scene.game,6)=="Cross"
+    assert press_row(mut t,mut j,"Edit original",1,"") && !t.alternate
+    assert press_row(mut t,mut j,"Message 1",1,"") && free_message(j.editor.scene.game)==.Some(7u64)
+    assert sound_rows(t)
+}
+
+test "the words of the menus and captions are edited in both languages, one undo step each" {
+    let j=game_fixture()
+    let t=Sheet {}
+    sheet_open(mut t,2,S_WORDS)
+    assert !press_row(mut t,mut j,"Resume",1,"Los")
+    let before=j.editor.undo.len()
+    assert press_row(mut t,mut j,"Edit the menu words",1,"") && t.menus && j.editor.undo.len()==before
+    assert press_row(mut t,mut j,"Resume",1,"Los") && press_row(mut t,mut j,"You are hit",1,"Treffer")
+    assert j.editor.undo.len()==before+2
+    assert !press_row(mut t,mut j,"Resume",1,"A word of the menus that is too long")
+    assert press_row(mut t,mut j,"Edit translation",1,"") && t.alternate && t.menus
+    // Until it has a translation a word shows the original.
+    sheet_build(mut t,j)
+    assert labels(t).contains("Los") && labels(t).contains("Treffer") && sound_rows(t)
+    assert press_row(mut t,mut j,"Resume",1,"Lanjut")
+    let (first,second)=(play.menu_slot(play.WORD_RESUME,false),play.menu_slot(play.WORD_RESUME,true))
+    assert text_at(j.editor.scene.game,first)=="Los" && text_at(j.editor.scene.game,second)=="Lanjut"
+    assert text_at(j.editor.scene.game,play.menu_slot(play.WORD_HEARD_HIT,false))=="Treffer"
+    assert command(mut j,'z') && text_at(j.editor.scene.game,second).is_empty() && text_at(j.editor.scene.game,first)=="Los"
+    assert press_row(mut t,mut j,"Hide the menu words",1,"") && !t.menus && !press_row(mut t,mut j,"Resume",1,"Weiter")
+    // Every word has exactly one row.
+    t.menus=true
+    t.alternate=false
+    sheet_build(mut t,j)
+    for i in 0u64..play.MENU_WORDS {
+        let slot=play.menu_slot(i,false).to_i32()
+        let rows=0u64
+        for r in 0u64..t.rows.len()/6 {
+            let code=t.rows[r*6+1]
+            if t.rows[r*6]==ROW_TEXT && code>=SHEET_KEY && t.acts[(code-SHEET_KEY).to_u64()].value==slot { rows+=1 }
+        }
+        assert rows==1
+    }
+}
+
+test "the sheet keeps the custom win and loss advice when there is game code" {
+    let j=game_fixture()
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    j.editor.scene.game.settings[17]=0
+    j.editor.scene.game.settings[19]=0
+    j.editor.scene.game.rules=[]
+    j.editor.scene.game.rule_ids=[]
+    let t=Sheet { tab:2,section:S_CHECK }
+    sheet_build(mut t,j)
+    assert !t.issues.is_empty()
+    t.own=true
+    sheet_build(mut t,j)
+    assert t.issues.is_empty() && sound_rows(t)
+    let hints=play.warnings_for(game_doc(j.editor.scene),host_extents(j.editor),true)
+    for key in ["no_win","no_lose"] {
+        let advice=for i in hints { if i.code==key { break i.clone() } } else { assert false; return }
+        assert advice.verify_code && issue_words(j,advice).1.contains("game code")
+    }
+    assert game_gap(j,true).is_empty() && !game_gap(j,false).is_empty()
+}
+
+test "a rule that never happens is shown with the names and rules of the window" {
+    let j=game_fixture()
+    let t=Sheet { tab:2,section:S_CHECK }
+    assert project_select(mut j,1) && project_rename(mut j,"Stall") && game_component(mut j,1,play.ZONE)
+    let stall=j.editor.scene.items[1].id
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    j.editor.scene.game.settings[17]=100
+    j.editor.scene.game.settings[19]=0
+    j.editor.scene.game.rules=[[play.BUY_A,stall,5,9,0,0,6],[6,stall,1,play.ADD_A,0,2,0]]
+    j.editor.scene.game.rule_ids=[4,7]
+    j.editor.scene.game.next_rule_id=8
+    j.editor.scene.game.texts=Vec.filled(play.MAX_TEXTS,"")
+    j.editor.scene.game.texts[6]="Ticket: leave the island"
+    sheet_build(mut t,j)
+    assert sound_rows(t)
+    let found=for i in t.issues { if i.code=="unwinnable" { break i.clone() } } else { assert false; return }
+    assert found.rule==0 && issue_rule(play.Issue { rule:found.rule,message:"Localized" })==0
+    let (what,how)=issue_words(j,found)
+    std.r#test.assert_eq("what",what,"This level cannot be won.")
+    std.r#test.assert_eq("how",how,"Only rule R4 wins. Rule R4 never happens: it needs 5 of A, and no more than 2 can ever be had. Ask for 2 or less, or add more with action Add A.")
+    // A click opens the rule to mend.
+    assert press_row(mut t,mut j,"This level cannot be won.",1,"") && t.section==S_RULES && t.rule==0
+    t.section=S_CHECK
+    // An earlier level may bring enough, and own code may do anything.
+    t.brought.goods[0]=5
+    sheet_build(mut t,j)
+    for i in t.issues { assert i.code!="unwinnable" }
+    t.brought=play.Brought {}
+    t.own=true
+    sheet_build(mut t,j)
+    for i in t.issues { assert i.code!="unwinnable" }
+    // In a level that can still be won it is only worth a look.
+    t.own=false
+    assert project_select(mut j,2) && game_component(mut j,1,play.HAZARD)
+    j.editor.scene.game.settings[18]=1
+    sheet_build(mut t,j)
+    std.r#test.assert_eq("issues",std.text.join([i.message.clone() for i in t.issues],"|"),"")
+    assert sound_rows(t) && t.never.len()==1
+    let (title,why)=issue_words(j,t.never[0])
+    std.r#test.assert_eq("title",title,"Rule R4 never happens: it needs 5 of A, and no more than 2 can ever be had.")
+    assert labels(t).contains(title) && why.starts_with("Ask for 2 or less")
+    assert press_row(mut t,mut j,title,1,"") && t.section==S_RULES && t.rule==0
+}
+
+test "a creator can time a change to night in seconds and undo a switch to lightning" {
+    let j=game_fixture()
+    let t=Sheet { tab:2 }
+    let to=Field { group:OF_RULE,index:5,row:0 }
+    assert game_rule_add(mut j) && game_rule(mut j,0,3,play.LIGHT_START+4)
+    sheet_open(mut t,2,S_RULES)
+    t.rule=0
+    assert limits(j,to)==(0,9999) && field_unit(j,to)=="0.1 s" && zero_word(j,to)=="Instant"
+    assert press_row(mut t,mut j,"Fade duration",4,"2.5") && field_value(j,to)==25
+    assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("fade to night over 2.5 s.")
+    let steps=j.editor.undo.len()
+    assert !press_row(mut t,mut j,"Fade duration",4,"-1") && !game_rule(mut j,0,4,j.editor.scene.items[0].id)
+    assert steps==j.editor.undo.len() && press_row(mut t,mut j,"Then",1,"")
+    assert press_row(mut t,mut j,"Lightning and thunder",1,"") && field_value(j,to)==0
+    assert !game_rule(mut j,0,5,1) && !press_row(mut t,mut j,"Fade duration",4,"2")
+    assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("flash lightning and play thunder.")
+    assert command(mut j,'z') && field_value(j,to)==25
+    assert rule_words(j,j.editor.scene.game.rules[0]).ends_with("fade to night over 2.5 s.")
 }

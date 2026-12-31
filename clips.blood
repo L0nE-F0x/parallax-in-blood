@@ -3,18 +3,20 @@ namespace parallax
 // The sound files of a project over the built-in sounds, section 15 of
 // PLAY.md. This file only computes. The samples come from clips_host.blood, and
 // a clip whose samples are not here yet holds, so the game never waits for a
-// disk. One block is 256 frames, 10.7 ms. Every volume moves in a straight line
+// disk. One block is 512 frames at 48 kHz, 10.7 ms. Every volume moves in a straight line
 // through a block, so no start of a pause, no end and no turn of the head clicks.
 pub const EFFECT:i32 = 0
 pub const VOICE:i32 = 1
 pub const MUSIC:i32 = 2
-priv const CLIP_BLOCK:u64 = 256
+priv const CLIP_BLOCK:u64 = 512
+priv const SPEAKER:f32 = 48000.0
 priv const SHOTS:u64 = 16              // effects and voices at once
+priv const SAME:u64 = 4                // of one file. More only get louder
 pub const LOOPS:u64 = 8
-priv const DUCKED:f32 = 0.35
+priv const BED_ID:i32 = 65             // files that the engine makes, behind those of a project
 
 // The part of a change that one block takes.
-@inline priv fn share(seconds:f32) -> f32 { 256.0/(RATE*seconds) }
+@inline priv fn share(seconds:f32) -> f32 { CLIP_BLOCK.to_f32()/(SPEAKER*std.num.max(seconds,0.01f32)) }
 
 /// One line of `sounds` in parallax.json, and what is in memory of it: all of
 /// an effect, the first second of a voice or a piece of music.
@@ -23,9 +25,13 @@ pub struct ClipFile {
     pub path:str = ""
     pub kind:i32 = EFFECT
     pub volume:f32 = 1.0
+    pub near:f32 = 4.0                 // metres of full volume, and where silence begins
+    pub far:f32 = 40.0
     pub form:soundfile.Wav = soundfile.Wav {}
     pub head:Vec<u8> = []
     pub state:i32 = 0                  // 0 not read yet, 1 ready, -1 cannot be read
+    asked:bool = false
+    bed:i32 = -1                       // made by soundfile.bed instead of read
 }
 
 /// Samples behind the head. `from` counts frames from the first start, also
@@ -35,6 +41,27 @@ pub struct ClipPart {
     pub bytes:Vec<u8>
 }
 
+/// Where a sound is for the player: left and right, how far, and how much of
+/// it the walls hold back, 0 to 1.
+@derive(Copy)
+pub struct Spot {
+    pub x:f64 = 0.0
+    pub y:f64 = 0.0
+    pub z:f64 = 0.0
+    pub pan:f32 = 0.0
+    pub metres:f64 = 0.0
+    pub dull:f32 = 0.0
+}
+
+/// The volumes of a player's settings, 0 to 1.
+@derive(Copy)
+pub struct Faders {
+    pub music:f32 = 1.0
+    pub effects:f32 = 1.0
+    pub voices:f32 = 1.0
+    pub ambience:f32 = 1.0
+}
+
 pub struct Clip {
     file:u64
     at:f64 = 0.0                       // frames of the file played, never back to 0
@@ -42,6 +69,15 @@ pub struct Clip {
     around:bool = false                // starts again at its end
     pan:f32 = 0.0
     near:f32 = 1.0
+    dull:f32 = 0.0                     // behind a wall
+    to_pan:f32 = 0.0                   // where these three are going. A clip that moves is
+    to_near:f32 = 1.0                  // never at a step, so nothing hisses along with it
+    to_dull:f32 = 0.0
+    spot:Option<Spot> = .None          // of a shot that has a place
+    seen:u32 = 0                       // tick of the last look at the walls
+    echo:f32 = 1.0                     // what it sends into the room
+    sent:f32 = 0.0
+    veil:Veil = Veil {}
     left:f32 = 0.0                     // volumes where the next block begins
     right:f32 = 0.0
     fade:f32 = 1.0
@@ -54,21 +90,85 @@ pub struct Clip {
     parts:Vec<ClipPart> = []
 }
 
+// The soft treble of a sound behind a wall: two poles, 20 kHz down to 700 Hz.
+// Its numbers move in a straight line through a block too.
+@derive(Copy)
+priv struct Veil {
+    on:bool = false
+    k:[f32;5] = [1.0,0.0,0.0,0.0,0.0]
+    z:[f32;4] = [0.0;4]
+}
+
+priv fn veil_numbers(dull:f32) -> [f32;5] {
+    let w=2.0*std.f64.PI*20000.0*(0.035f64).pow(dull.to_f64())/SPEAKER.to_f64()
+    let (cos,alpha)=(w.cos(),w.sin()*0.7071067811865476)
+    let a=1.0/(1.0+alpha)
+    [((1.0-cos)*0.5*a).to_f32(),((1.0-cos)*a).to_f32(),((1.0-cos)*0.5*a).to_f32(),(-2.0*cos*a).to_f32(),((1.0-alpha)*a).to_f32()]
+}
+
+// Everything here is bounded by what a wall can do: 8 dB for all of it.
+@inline priv fn held_back(dull:f32) -> f32 { 1.0-0.6*dull }
+
+priv fn veil_run(mut v:Veil,dull:f32,sides:u64,mut w:ClipWork) {
+    if !v.on {
+        if dull<=0.002 { return }
+        // Begin as if the first sample had always been there.
+        v.on=true
+        v.k=veil_numbers(0.0)
+        for s in 0u64..sides {
+            let x=w.out[s][0]
+            v.z[2*s]=x*(1.0-v.k[0])
+            v.z[2*s+1]=x*(v.k[2]-v.k[4])
+        }
+    }
+    let to=veil_numbers(dull)
+    let by=[0.0f32;5]
+    for i in 0u64..5 { by[i]=(to[i]-v.k[i])/CLIP_BLOCK.to_f32() }
+    let k=v.k
+    for i in 0u64..CLIP_BLOCK {
+        for n in 0u64..5 { k[n]+=by[n] }
+        for s in 0u64..sides {
+            let x=w.out[s][i]
+            let y=k[0]*x+v.z[2*s]
+            v.z[2*s]=k[1]*x-k[3]*y+v.z[2*s+1]
+            v.z[2*s+1]=k[2]*x-k[4]*y
+            w.out[s][i]=y
+        }
+    }
+    v.k=to
+}
+
+// Room for one block of one clip, and the weights of the resampler, made when
+// a file first needs them.
+priv struct ClipWork {
+    near_by:Vec<f32> = []              // the samples of the file under it
+    side:[Vec<f32>;2] = [[],[]]        // the same by channel
+    banks:[Vec<f32>;9] = [[],[],[],[],[],[],[],[],[]]
+    out:[Vec<f32>;2] = [Vec.filled(512,0.0f32),Vec.filled(512,0.0f32)]
+    metered:bool = false               // project_replay asks how loud each part is
+    part:u64 = 0
+    power:[f64;4] = [0.0;4]            // squares of one block: music, effects, voices, ambience
+}
+
 pub struct Clips {
     pub files:Vec<ClipFile> = []
-    pub cues:[i32;22] = [-1i32;22]     // by event code: -1 built in, 0 silent, else an id
+    pub cues:[i32;27] = [-1i32;27]     // by event code: -1 built in, 0 silent, else an id
     priv shots:Vec<Clip> = []
     priv loops:Vec<Clip> = []
     priv tracks:Vec<Clip> = []
+    priv airs:Vec<Clip> = []           // the beds of the scene, see soundfile/beds.blood
     priv want:i32 = 0                  // 0 the composed tune, -1 silence, else an id
     priv set:bool = false
     priv tune:f32 = 1.0
     priv duck:f32 = 1.0
     priv tickets:u32 = 0
     priv sum:Vec<f32> = []
-    priv near_by:Vec<f32> = []         // the samples under one block of one clip
+    priv send:Vec<f32> = []            // one block for the echo of the room
+    pub faders:Faders = Faders {}
+    pub ducked:f32 = 0.35              // what a voice leaves of music and loops
+    pub cross:f32 = 1.5                // seconds from one music to the next
+    priv work:ClipWork = ClipWork {}
     root:str = ""
-    asked:bool = false
     waiting:u64 = 0                    // jobs whose answer has not come
     pub wait:bool = false              // wait for them, for recorded games
     first:u32 = 0                      // the ticket of the heads
@@ -130,56 +230,82 @@ priv fn clip_frames(f:ClipFile,p:Clip,from:i64,n:u64,mut out:Vec<f32>) {
     }
 }
 
-// A smooth curve through four neighbours. A file at our own rate comes out
-// exactly as it is.
-@inline priv fn curve(a:f32,b:f32,c:f32,d:f32,t:f32) -> f32 {
-    b+0.5*t*(c-a+t*(2.0*a-5.0*b+4.0*c-d+t*(3.0*(b-c)+d-a)))
+// The samples of one block at 48 kHz, before any volume. A file at our own rate
+// comes out exactly as it is.
+priv fn clip_read(f:ClipFile,p:Clip,step:f64,mut w:ClipWork) {
+    let both=f.form.channels==2
+    let whole=step==1.0 && p.at==p.at.floor()
+    let first=p.at.floor().to_i64()-(if whole { 0i64 } else { soundfile.REACH.to_i64()-1 })
+    let count=if whole { CLIP_BLOCK } else { (step*CLIP_BLOCK.to_f64()).ceil().to_u64()+2*soundfile.REACH+1 }
+    clip_frames(f,p,first,count,mut w.near_by)
+    let sides=if both { 2u64 } else { 1u64 }
+    if whole {
+        for s in 0u64..sides { for i in 0u64..CLIP_BLOCK { w.out[s][i]=w.near_by[sides*i+s] } }
+        return
+    }
+    let class=soundfile.bank_class(step)
+    if w.banks[class].is_empty() { w.banks[class]=soundfile.bank(class) }
+    for s in 0u64..sides {
+        w.side[s].clear()
+        for i in 0u64..count { w.side[s].push(w.near_by[sides*i+s]) }
+        soundfile.resample(w.banks[class].view_of(),w.side[s].view_of(),p.at-first.to_f64(),step,mut w.out[s].view_of_mut())
+    }
 }
 
 // Add one block. A clip that has to hold, or whose samples end too soon, goes
 // down to silence in one block and stays where it is.
-priv fn clip_add(f:ClipFile,mut p:Clip,level:f32,hold:bool,mut near_by:Vec<f32>,mut sum:Vec<f32>) {
+priv fn clip_add(f:ClipFile,mut p:Clip,level:f32,hold:bool,mut w:ClipWork,mut sum:Vec<f32>,mut send:Vec<f32>) {
     if f.state!=1 { return }
-    let step=f.form.rate.to_f64()/RATE.to_f64()*p.speed
+    let step=f.form.rate.to_f64()/SPEAKER.to_f64()*p.speed
     let end=f.form.frames
-    let need=(p.at+step*(2*CLIP_BLOCK).to_f64()).ceil().to_u64()+3
+    let need=(p.at+step*(2*CLIP_BLOCK).to_f64()).ceil().to_u64()+soundfile.REACH+1
     let known=clip_known(f,p)
     let run=!hold && (known>=need || (!p.around && known==end))
     if !run && p.left==0.0 && p.right==0.0 { return }
     if run {
         p.fade=if p.fade<p.to { std.num.min(p.to,p.fade+p.by) } else { std.num.max(p.to,p.fade-p.by) }
     }
-    let gain=if run { level*f.volume*soundfile.CLIP_LEVEL*p.near*p.fade } else { 0.0f32 }
+    // Half of the way in 30 ms. The first block is there at once.
+    let way=if p.begun { 0.22f32 } else { 1.0f32 }
+    p.pan+=way*(p.to_pan-p.pan)
+    p.near+=way*(p.to_near-p.near)
+    p.dull+=way*(p.to_dull-p.dull)
+    if (p.near-p.to_near).abs()<0.0001 { p.near=p.to_near }
+    let fade=if f.kind==MUSIC { p.fade*(2.0-p.fade) } else { p.fade }
+    let all=if run { level*f.volume*soundfile.CLIP_LEVEL*fade } else { 0.0f32 }
+    let gain=all*p.near*held_back(p.dull)
     let left=gain*(1.0-p.pan)
     let right=gain*(1.0+p.pan)
+    // Far away and behind walls the room is heard more than the sound itself.
+    let sent=all*p.echo*p.near.sqrt()*(1.0-0.35*p.dull)
     // The attack of a sound belongs to the file.
-    if !p.begun { p.begun=true; p.left=left; p.right=right }
-    let first=p.at.floor().to_i64()-1
-    let count=(p.at+step*CLIP_BLOCK.to_f64()).ceil().to_i64()-first+3
-    clip_frames(f,p,first,count.to_u64(),mut near_by)
-    let both=f.form.channels==2
+    if !p.begun { p.begun=true; p.left=left; p.right=right; p.sent=sent }
+    clip_read(f,p,step,mut w)
+    let other=if f.form.channels==2 { 1u64 } else { 0u64 }
+    veil_run(mut p.veil,p.dull,other+1,mut w)
     let dl=(left-p.left)/CLIP_BLOCK.to_f32()
     let dr=(right-p.right)/CLIP_BLOCK.to_f32()
     for i in 0u64..CLIP_BLOCK {
-        let x=p.at+step*i.to_f64()
-        let whole=x.floor()
-        let t=(x-whole).to_f32()
-        let k=(whole.to_i64()-first).to_u64()
-        let gl=p.left+dl*(i+1).to_f32()
-        let gr=p.right+dr*(i+1).to_f32()
-        if both {
-            sum[2*i]+=gl*curve(near_by[2*k-2],near_by[2*k],near_by[2*k+2],near_by[2*k+4],t)
-            sum[2*i+1]+=gr*curve(near_by[2*k-1],near_by[2*k+1],near_by[2*k+3],near_by[2*k+5],t)
-        } else {
-            let v=curve(near_by[k-1],near_by[k],near_by[k+1],near_by[k+2],t)
-            sum[2*i]+=gl*v
-            sum[2*i+1]+=gr*v
+        let k=(i+1).to_f32()
+        sum[2*i]+=(p.left+dl*k)*w.out[0][i]
+        sum[2*i+1]+=(p.right+dr*k)*w.out[other][i]
+    }
+    if w.metered {
+        for i in 0u64..CLIP_BLOCK {
+            let k=(i+1).to_f32()
+            let (a,b)=((p.left+dl*k)*w.out[0][i],(p.right+dr*k)*w.out[other][i])
+            w.power[w.part]+=(a*a+b*b).to_f64()
         }
     }
+    if sent>0.0 || p.sent>0.0 {
+        let ds=(sent-p.sent)/CLIP_BLOCK.to_f32()
+        for i in 0u64..CLIP_BLOCK { send[i]+=(p.sent+ds*(i+1).to_f32())*0.5*(w.out[0][i]+w.out[other][i]) }
+    }
+    p.sent=sent
     p.at+=step*CLIP_BLOCK.to_f64()
     p.left=left
     p.right=right
-    while !p.parts.is_empty() && p.parts[0].from+p.parts[0].bytes.len()/wide(f)+4<p.at.to_u64() { let _=p.parts.remove(0) ?? break }
+    while !p.parts.is_empty() && p.parts[0].from+p.parts[0].bytes.len()/wide(f)+soundfile.REACH+1<p.at.to_u64() { let _=p.parts.remove(0) ?? break }
 }
 
 priv fn clip_over(f:ClipFile,p:Clip) -> bool {
@@ -223,9 +349,35 @@ pub fn clip_start(mut c:Clips,id:i32,pan:f32,near:f32,speed:f64) -> bool {
             if c.shots[k].to>0.0 && c.files[c.shots[k].file].kind==EFFECT { clip_end(mut c.shots[k],0.01); break }
         }
     }
+    let same=0u64
+    for p in c.shots { if p.file==i && p.to>0.0 { same+=1 } }
+    if same>=SAME && kind==EFFECT {
+        for k in 0u64..c.shots.len() { if c.shots[k].file==i && c.shots[k].to>0.0 { clip_end(mut c.shots[k],0.03); break } }
+    }
     let ticket=next_ticket(mut c)
-    c.shots.push(Clip { file:i,pan,near,speed,ticket })
+    // Who speaks from everywhere is a narrator and in no room.
+    c.shots.push(Clip { file:i,pan,near,to_pan:pan,to_near:near,speed,ticket,echo:if kind==VOICE { 0.0f32 } else { 1.0f32 } })
     true
+}
+
+/// The same from a place. It stays there while the player moves on.
+pub fn clip_start_at(mut c:Clips,id:i32,at:Spot,tick:u32) -> bool {
+    let i=clip_file(c,id) ?? return false
+    let near=clip_near(at.metres,c.files[i].near,c.files[i].far)
+    if !clip_start(mut c,id,at.pan,near,1.0) { return false }
+    let k=c.shots.len()-1
+    c.shots[k].spot=.Some(at)
+    c.shots[k].dull=at.dull
+    c.shots[k].to_dull=at.dull
+    c.shots[k].echo=1.0
+    c.shots[k].seen=tick
+    true
+}
+
+priv fn clip_move(f:ClipFile,mut p:Clip,at:Spot) {
+    p.to_pan=at.pan
+    p.to_near=clip_near(at.metres,f.near,f.far)
+    p.to_dull=at.dull
 }
 
 /// End an effect or a voice that still runs. 0 ends all.
@@ -236,7 +388,7 @@ pub fn clip_stop(mut c:Clips,id:i32) {
 /// The sound for an event code of PLAY.md, or false for the built-in one. As
 /// there, only left and right follow the place, and a streak raises a pickup.
 pub fn clip_cue(mut c:Clips,code:i32,pan:f32,streak:i32) -> bool {
-    let id=if code>=0 && code<22 { c.cues[code.to_u64()] } else { -1i32 }
+    let id=if code>=0 && code<27 { c.cues[code.to_u64()] } else { -1i32 }
     if id<0 { return false }
     if id==0 { return true }
     let up=if code==2 { (2.0f64).pow(std.num.clamp(streak-1,0i32,12i32).to_f64()/12.0) } else { 1.0 }
@@ -258,7 +410,7 @@ pub fn clips_music(mut c:Clips,want:i32) {
     if mine is .Some(i) {
         if !there && c.files[i].kind==MUSIC && c.files[i].state>=0 {
             let ticket=next_ticket(mut c)
-            c.tracks.push(Clip { file:i,around:true,fade:if c.set { 0.0f32 } else { 1.0f32 },by:share(1.5),ticket })
+            c.tracks.push(Clip { file:i,around:true,fade:if c.set { 0.0f32 } else { 1.0f32 },by:share(c.cross),ticket,echo:0.0 })
         }
     }
     c.set=true
@@ -280,18 +432,39 @@ pub fn clips_loops(mut c:Clips,want:[(i32,i32)]) {
         for k in 0u64..c.loops.len() { there=there || (c.loops[k].file==i && c.loops[k].object==w.1 && c.loops[k].to>0.0) }
         if there { continue }
         let ticket=next_ticket(mut c)
-        c.loops.push(Clip { file:i,around:true,object:w.1,near:if w.1>0 { 0.0f32 } else { 1.0f32 },ticket })
+        let near=if w.1>0 { 0.0f32 } else { 1.0f32 }
+        c.loops.push(Clip { file:i,around:true,object:w.1,near,to_near:near,ticket,echo:if w.1>0 { 1.0f32 } else { 0.0f32 } })
     }
 }
 
-/// Move the loops of one object. Call it before the first block of a new loop.
-pub fn clips_place(mut c:Clips,object:i32,pan:f32,near:f32) {
-    for k in 0u64..c.loops.len() { if c.loops[k].object==object { c.loops[k].pan=pan; c.loops[k].near=near } }
+/// The beds that should be heard: wind, rain, insects and water, 0 to 1, and
+/// from which side the water comes. The first one that a scene wants is made
+/// by the reader, so no frame waits for it.
+pub fn clips_airs(mut c:Clips,want:[f32;4],pan:f32) {
+    for kind in 0i32..soundfile.BEDS {
+        let to=want[kind.to_u64()]
+        let id=BED_ID+kind
+        let at=clip_file(c,id)
+        if at.is_none() {
+            if to<=0.0 { continue }
+            c.files.push(ClipFile { id,bed:kind })
+            at=.Some(c.files.len()-1)
+        }
+        let i=at ?? continue
+        let k=for k in 0u64..c.airs.len() { if c.airs[k].file==i { break k } } else {
+            if to<=0.0 { continue }
+            let ticket=next_ticket(mut c)
+            c.airs.push(Clip { file:i,around:true,near:0.0,to_near:0.0,ticket,echo:0.0,begun:true })
+            c.airs.len()-1
+        }
+        c.airs[k].to_near=to
+        c.airs[k].to_pan=if kind==soundfile.BROOK { pan } else { 0.0f32 }
+    }
 }
 
-/// Full volume up to 4 m, silence from 40 m.
-pub fn clip_near(metres:f64) -> f32 {
-    let v=std.num.max(0.0,1.0-std.num.max(0.0,metres-4.0)/36.0)
+/// Full volume up to `near` metres, silence from `far`.
+pub fn clip_near(metres:f64,near:f32,far:f32) -> f32 {
+    let v=std.num.max(0.0,1.0-std.num.max(0.0,metres-near.to_f64())/(far-near).to_f64())
     (v*v).to_f32()
 }
 
@@ -302,42 +475,52 @@ pub fn clips_quiet(mut c:Clips) {
 }
 
 /// How loud the composed tune is beside the files: exactly 1 without any.
-pub fn clips_tune(c:Clips) -> f32 { c.tune*c.duck }
+pub fn clips_tune(c:Clips) -> f32 { c.tune*(2.0-c.tune)*c.duck*c.faders.music }
 
 /// Add one block of stereo to `output`. `level` is the step of the music: title, game or
 /// menu. `hold` stops effects, voices and loops where they are.
 pub fn clips_mix(mut c:Clips,level:f32,hold:bool,audible:bool,mut output:[f32]) {
     if output.len()!=2*CLIP_BLOCK { return }
-    if c.sum.is_empty() { c.sum=Vec.filled(2*CLIP_BLOCK,0.0f32) }
+    if c.sum.is_empty() { c.sum=Vec.filled(2*CLIP_BLOCK,0.0f32); c.send=Vec.filled(CLIP_BLOCK,0.0f32) }
+    for i in 0u64..CLIP_BLOCK { c.send[i]=0.0f32 }
     for i in 0u64..2*CLIP_BLOCK { c.sum[i]=0.0f32 }
     let voice=false
     for p in c.shots { voice=voice || (p.begun && p.to>0.0 && c.files[p.file].kind==VOICE) }
     if !hold {
-        c.duck=if voice { std.num.max(DUCKED,c.duck-(1.0-DUCKED)*share(0.3)) } else { std.num.min(1.0f32,c.duck+(1.0-DUCKED)*share(0.8)) }
+        let low=c.ducked
+        c.duck=if voice && c.duck>low { std.num.max(low,c.duck-(1.0-low)*share(0.3)) }
+               else if voice { std.num.min(low,c.duck+share(0.8)) } else { std.num.min(1.0f32,c.duck+(1.0-low)*share(0.8)) }
     }
     let on=if audible { 1.0f32 } else { 0.0f32 }
-    for k in 0u64..c.shots.len() { clip_add(c.files[c.shots[k].file],mut c.shots[k],on,hold,mut c.near_by,mut c.sum) }
-    for k in 0u64..c.loops.len() { clip_add(c.files[c.loops[k].file],mut c.loops[k],on*c.duck,hold,mut c.near_by,mut c.sum) }
+    for k in 0u64..c.shots.len() {
+        let speaks=c.files[c.shots[k].file].kind==VOICE
+        let part=if speaks { c.faders.voices } else { c.faders.effects }
+        c.work.part=if speaks { 2u64 } else { 1u64 }
+        clip_add(c.files[c.shots[k].file],mut c.shots[k],on*part,hold,mut c.work,mut c.sum,mut c.send)
+    }
+    c.work.part=1
+    for k in 0u64..c.loops.len() { clip_add(c.files[c.loops[k].file],mut c.loops[k],on*c.duck*c.faders.effects,hold,mut c.work,mut c.sum,mut c.send) }
+    c.work.part=3
+    for k in 0u64..c.airs.len() {
+        if c.airs[k].to_near==0.0 && c.airs[k].near<0.001 && c.airs[k].left==0.0 && c.airs[k].right==0.0 { continue }
+        clip_add(c.files[c.airs[k].file],mut c.airs[k],on*level*c.duck*c.faders.ambience,false,mut c.work,mut c.sum,mut c.send)
+    }
+    c.work.part=0
     // The old music goes only when the new one is here.
     let here=true
     for p in c.tracks { if p.to>0.0 && !p.begun && c.files[p.file].state>=0 { here=false } }
     for k in 0u64..c.tracks.len() {
         let old=c.tracks[k].to==0.0
         if old && !here { c.tracks[k].to=1.0; c.tracks[k].by=0.0 }
-        clip_add(c.files[c.tracks[k].file],mut c.tracks[k],on*level*c.duck,false,mut c.near_by,mut c.sum)
+        clip_add(c.files[c.tracks[k].file],mut c.tracks[k],on*level*c.duck*c.faders.music,false,mut c.work,mut c.sum,mut c.send)
         if old { c.tracks[k].to=0.0 }
-        c.tracks[k].by=share(1.5)
+        c.tracks[k].by=share(c.cross)
     }
     let tune=if c.want==0 { 1.0f32 } else if here { 0.0f32 } else { c.tune }
-    c.tune=if c.tune<tune { std.num.min(tune,c.tune+share(1.5)) } else { std.num.max(tune,c.tune-share(1.5)) }
+    c.tune=if c.tune<tune { std.num.min(tune,c.tune+share(c.cross)) } else { std.num.max(tune,c.tune-share(c.cross)) }
     if c.files.is_empty() { return }
     clips_sweep(c.files,mut c.shots)
     clips_sweep(c.files,mut c.loops)
     clips_sweep(c.files,mut c.tracks)
-    // Untouched up to half of full scale, then ever flatter.
-    for i in 0u64..2*CLIP_BLOCK {
-        let v=c.sum[i]
-        let over=v.abs()-0.5
-        output[i]+=if over<=0.0 { v } else { if v<0.0 { -0.5-over/(1.0+2.0*over) } else { 0.5+over/(1.0+2.0*over) } }
-    }
+    for i in 0u64..2*CLIP_BLOCK { output[i]+=c.sum[i] }
 }

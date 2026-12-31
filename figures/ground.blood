@@ -1,0 +1,119 @@
+namespace figures
+
+// What a foot can stand on: the solids of the rules, and boxes that some
+// system has tilted, which play.extras names.
+@derive(Copy)
+priv struct Slab {
+    id:u32 = 0
+    pose:[f64;12] = [0.0;12]    // of the middle of its base
+    half_x:f64 = 0.0
+    half_z:f64 = 0.0
+    tall:f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Floor {
+    some:bool = false
+    y:f64 = 0.0
+    up:[f64;3] = [0.0,1.0,0.0]
+    id:u32 = 0                  // what carries it, 0 for what never moves
+}
+
+priv struct Ground {
+    blocks:Vec<play.Block> = []
+    slabs:Vec<Slab> = []
+    none:bool = false           // the game has no ground at height 0
+    land:play.Patch = play.Patch {}
+    beds:Vec<play.Beds> = []    // the hollows in it, or nothing where there are none near
+}
+
+priv fn block_pose(b:play.Block) -> [f64;12] { [b.cos,0.0,b.sin,b.x, 0.0,1.0,0.0,b.y, -b.sin,0.0,b.cos,b.z] }
+
+/// Tilted boxes of this tick. Upright ones stay with the rules.
+priv fn slabs_of(s:play.State,extras:[f32]) -> Vec<Slab> {
+    let out:Vec<Slab> = []
+    for i in 0u64..extras.len()/play.EXTRA {
+        let r=extras[i*play.EXTRA..(i+1)*play.EXTRA]
+        let b=play.foothold(s,r[9].to_u32()) ?? continue
+        let q=[r[3].to_f64(),r[4].to_f64(),r[5].to_f64(),r[6].to_f64()]
+        let p=turn_at(q,[0.0;3],[r[0].to_f64(),r[1].to_f64(),r[2].to_f64()])
+        out.push(Slab { id:b.id,pose:p,half_x:b.half_x,half_z:b.half_z,tall:b.tall })
+    }
+    out
+}
+
+/// The top of a tilted box over (x, z), and which way that face looks.
+priv fn slab_top(b:Slab,x:f64,z:f64) -> Option<(f64,[f64;3])> {
+    let p=b.pose
+    let mid=[p[3]+p[1]*b.tall*0.5,p[7]+p[5]*b.tall*0.5,p[11]+p[9]*b.tall*0.5]
+    let half=[b.half_x,b.tall*0.5,b.half_z]
+    let (low,high)=(-1e9f64,1e9f64)
+    let face=1u64
+    let sign=1.0f64
+    for a in 0u64..3 {
+        // Along the vertical line the coordinate on this axis is base + y * rise.
+        let base=(x-mid[0])*p[a]+(z-mid[2])*p[8+a]
+        let rise=p[4+a]
+        if rise.abs()<1e-9 { if base.abs()>half[a] { return .None } ; continue }
+        let (u,v)=((-half[a]-base)/rise,(half[a]-base)/rise)
+        if higher(u,v)<high { high=higher(u,v); face=a; sign=if rise>0.0 { 1.0 } else { -1.0 } }
+        low=higher(low,lower(u,v))
+    }
+    if low>high { return .None }
+    .Some((mid[1]+high,[p[face]*sign,p[4+face]*sign,p[8+face]*sign]))
+}
+
+/// The highest floor at (x, z) that is not above `most`.
+priv fn floor_at(g:Ground,x:f64,z:f64,most:f64) -> Floor {
+    let (low,up)=play.patch_floor(g.land,x,z)
+    if g.beds.len()>0 && !g.none {
+        let deep=play.hollow(g.beds[0],x,z)
+        if deep>0.0 {
+            let e=0.05
+            let sx=(deep-play.hollow(g.beds[0],x+e,z))/e-up[0]/up[1]
+            let sz=(deep-play.hollow(g.beds[0],x,z+e))/e-up[2]/up[1]
+            let k=1.0/(1.0+sx*sx+sz*sz).sqrt()
+            low-=deep
+            up=[-sx*k,k,-sz*k]
+        }
+    }
+    let f=Floor { some:!g.none && most>=low,y:low,up }
+    for b in g.blocks {
+        let top=b.y+b.tall
+        if top>most || (f.some && top<=f.y) || !play.on_block(b,x,z,0.001) { continue }
+        f=Floor { some:true,y:top,id:b.id }
+    }
+    for b in g.slabs {
+        let (y,up)=slab_top(b,x,z) ?? continue
+        if y>most || (f.some && y<=f.y) || up[1]<0.5 { continue }
+        f=Floor { some:true,y,up,id:b.id }
+    }
+    f
+}
+
+priv fn tilts(slabs:Vec<Slab>,id:u32) -> bool {
+    for k in slabs { if k.id==id { return true } }
+    false
+}
+
+priv fn ground_near(s:play.State,land:play.Land,slabs:Vec<Slab>,i:u64,r:f64) -> Ground {
+    let o=s.objects[i]
+    let g=Ground { none:play.floorless(s),land:play.land_patch(land,o.x,o.z) }
+    if s.parts.beds.count>0 {
+        let b=s.parts.beds
+        if o.x+r>b.low_x && o.x-r<b.high_x && o.z+r>b.low_z && o.z-r<b.high_z { g.beds.push(b.clone()) }
+    }
+    let blocks:Vec<play.Block> = []
+    play.footholds(s,land,o.x,o.z,r,i,mut blocks)
+    if slabs.is_empty() { g.blocks=move blocks; return g }
+    for b in blocks { if b.id==0 || !tilts(slabs,b.id) { g.blocks.push(b) } }
+    for b in slabs { if b.id!=o.id { g.slabs.push(b) } }
+    g
+}
+
+/// Where a support is now. None when it is gone.
+priv fn support_pose(s:play.State,slabs:Vec<Slab>,id:u32) -> Option<[f64;12]> {
+    if id==0 { return .Some(whole_pose()) }
+    for b in slabs { if b.id==id { return .Some(b.pose) } }
+    .Some(block_pose(play.foothold(s,id) ?? return .None))
+}

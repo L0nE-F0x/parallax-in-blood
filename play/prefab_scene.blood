@@ -1,0 +1,158 @@
+namespace play
+
+// Authoring only. Retain the look, allocator and label tokens that the
+// ordinary Doc intentionally leaves out of the runtime payload.
+priv struct LinkScene {
+    doc:Doc = Doc {}
+    look:Vec<i32> = []
+    names:Vec<str> = []
+    groups:Vec<str> = []
+}
+
+priv fn link_scene(text:str,mut why:str) -> Option<LinkScene> {
+    let d=read_scene(text,mut why) ?? return .None
+    let rows=text.trim().lines()
+    let scene=LinkScene { doc:move d,look:numbers(rows[1]) ?? return .None }
+    for i in 0u64..scene.doc.items.len() {
+        let parts=rows[4+i].split(" ")
+        scene.names.push(parts[6].clone())
+        scene.groups.push(parts[7].clone())
+    }
+    .Some(move scene)
+}
+
+priv fn link_write(s:LinkScene) -> str {
+    let d=s.doc
+    let texts=""
+    let count=0u64
+    for k in 0u64..d.texts.len() {
+        if !d.texts[k].is_empty() {
+            count+=1
+            texts.push("$k ${d.texts[k].replace(" ","~")}\n")
+        }
+    }
+    let out="PARALLAX 6\n${std.text.join(["$v" for v in s.look]," ")}\n"
+    out.push("${d.items.len()} ${d.components.len()} ${d.rules.len()} $count")
+    let custom=d.next_rule_id!=d.rules.len().to_i32()+1
+    for i in 0u64..d.rule_ids.len() { if d.rule_ids[i]!=i.to_i32()+1 { custom=true } }
+    if !d.lamps.is_empty() || custom { out.push(" ${d.lamps.len()}") }
+    if custom {
+        out.push(" ${d.next_rule_id}")
+        for id in d.rule_ids { out.push(" $id") }
+    }
+    out.push("\n${std.text.join(["$n" for n in d.settings]," ")}\n")
+    for i in 0u64..d.items.len() {
+        let p=d.items[i]
+        out.push("${p.x} ${p.z} ${p.height} ${p.yaw} ${p.slot} ${p.id} ${s.names[i]} ${s.groups[i]}\n")
+    }
+    for c in d.components { out.push("${std.text.join(["$n" for n in c]," ")}\n") }
+    for r in d.rules { out.push("${std.text.join(["$n" for n in r]," ")}\n") }
+    out.push(texts)
+    for lamp in d.lamps { out.push("${std.text.join(["$n" for n in lamp]," ")}\n") }
+    out.push(write_systems(d.systems))
+    out
+}
+
+priv fn link_item(d:Doc,id:i32) -> Option<u64> {
+    for i in 0u64..d.items.len() { if d.items[i].id==id { return .Some(i) } }
+    .None
+}
+
+priv fn link_rule(d:Doc,id:i32) -> Option<u64> {
+    for i in 0u64..d.rule_ids.len() { if d.rule_ids[i]==id { return .Some(i) } }
+    .None
+}
+
+priv fn link_lamp(d:Doc,id:i32) -> Option<u64> {
+    for i in 0u64..d.lamps.len() { if d.lamps[i][0]==id { return .Some(i) } }
+    .None
+}
+
+// A phase number, count, sound ID, inventory slot and text index can all
+// coincide with an object ID. Remap only the columns that name placements.
+pub fn rule_names_subject(event:i32) -> bool {
+    within(event,ON_COLLECTED,6) || event==8 || within(event,HAS_A,CHOOSE_ONCE)
+}
+
+pub fn rule_names_object(action:i32) -> bool {
+    within(action,1,4) || within(action,11,13) || within(action,PLAY_SOUND,STOP_SOUND) || action==PARTICLE_BURST
+}
+
+priv fn closed_link(ids:Vec<i32>,owner:str,field:str,target:i32,mut why:str) -> bool {
+    if target==0 || ids.contains(target) { return true }
+    why="$owner.$field refers to #$target outside this group. Include #$target or remove that reference."
+    false
+}
+
+/// Capture a closed selection. The first ID is the pivot. Ordered rules
+/// are selected explicitly by permanent IDs. No player or world is copied.
+/// The result is a compact v6 fragment with its own stable source IDs.
+pub fn prefab_capture(text:str,ids:Vec<i32>,rules:Vec<i32>,mut why:str) -> Option<str> {
+    why=""
+    if ids.is_empty() || ids.len()>32 || rules.len()>16 {
+        why="Choose 1 to 32 placements and up to 16 rules for one linked group."
+        return .None
+    }
+    let src=link_scene(text,mut why) ?? return .None
+    let out=LinkScene { look:Vec.filled(52,-1i32) }
+    out.look[0]=0
+    out.look[1]=0
+    out.look[2]=0
+    out.look[3]=1
+    for id in ids {
+        let i=link_item(src.doc,id) ?? { why="Source placement #$id is missing. Restore it or release its copies."; return .None }
+        if link_item(out.doc,id).is_some() { why="Choose placement #$id only once."; return .None }
+        if role_of(src.doc,id)==PLAYER { why="The player #$id belongs to the level. Leave it out of the group."; return .None }
+        out.doc.items.push(src.doc.items[i])
+        out.look[3]=std.num.max(id+1,out.look[3])
+        out.names.push(src.names[i].clone())
+        out.groups.push(src.groups[i].clone())
+    }
+    for c in src.doc.components {
+        if !ids.contains(c[0]) { continue }
+        if !closed_link(ids,"#${c[0]}","component.link",c[3],mut why) { return .None }
+        out.doc.components.push(c)
+    }
+    for lamp in src.doc.lamps { if ids.contains(lamp[0]) { out.doc.lamps.push(lamp) } }
+    for id in rules {
+        let k=link_rule(src.doc,id) ?? { why="Source rule #$id is missing. Use saved rule IDs, not row numbers."; return .None }
+        if out.doc.rule_ids.contains(id) { why="Choose rule #$id only once."; return .None }
+        let r=src.doc.rules[k]
+        if rule_names_subject(r[0]) && !closed_link(ids,"Rule #$id","subject",r[1],mut why) { return .None }
+        if rule_names_object(r[3]) && !closed_link(ids,"Rule #$id","object",r[4],mut why) { return .None }
+        if r[3]==REMOVE_SCENERY || r[3]==RESTORE_SCENERY {
+            why="Rule #$id belongs to a streamed square. Leave world edits on their own level."
+            return .None
+        }
+        if r[3]==5 {
+            why="Rule #$id uses level text. Keep the message rule on the level and link a placement or a sound instead."
+            return .None
+        }
+        out.doc.rule_ids.push(id)
+        out.doc.next_rule_id=std.num.max(id+1,out.doc.next_rule_id)
+        out.doc.rules.push(r)
+    }
+    // A keyed system follows its owner just like a component. An indexed
+    // row has no stable ID. Never guess which joint to replace after edits.
+    for t in src.doc.systems {
+        let columns=naming(t.kind)
+        if columns.is_empty() { continue }
+        let s=system(t.kind) ?? return .None
+        let table=Table { kind:t.kind }
+        for row in t.rows {
+            if !ids.contains(row[columns[0]]) { continue }
+            if s.key!="id" {
+                why="${s.name} on #${row[columns[0]]} uses row numbers. Keep indexed systems on the level."
+                return .None
+            }
+            for k in columns {
+                if !closed_link(ids,"#${row[0]}","${s.name}.${s.fields[k].name}",row[k],mut why) { return .None }
+            }
+            table.rows.push(row.clone())
+        }
+        if !table.rows.is_empty() { out.doc.systems.push(move table) }
+    }
+    let saved=link_write(out)
+    if saved.len()>16384 { why="A linked group must fit in 16 KiB. Select fewer objects or rules."; return .None }
+    .Some(move saved)
+}

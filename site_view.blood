@@ -48,21 +48,38 @@ priv fn site_outline(j:Journey,box:surface.Site) -> Vec<f32> {
     move points
 }
 
-// A single sentinel disables the panel (0) or indicates missing coverage
-// (-1). Otherwise each area gets decimetres, tenths of a percent and flags.
-priv fn send_site(j:Journey,visible:bool) -> bool needs { Desktop } {
+/// Decimetres, tenths of a percent, 1 for wet and 2 for outside, steep and the blocker, for both areas.
+priv fn site_numbers(low:f64,grade:f64,wet:bool,outside:bool,steep:bool,blocker:u64) -> [i32;5] {
+    [(low*10.0).round().to_i32(),(grade*1000.0).round().to_i32(),(if wet { 1i32 } else { 0 })+(if outside { 2 } else { 0 }),if steep { 1i32 } else { 0 },blocker.to_i32()]
+}
+
+priv fn both_areas(a:[i32;5],b:[i32;5]) -> [i32;10] { [a[0],a[1],a[2],a[3],a[4],b[0],b[1],b[2],b[3],b[4]] }
+
+priv fn island_site(j:Journey) -> Option<[i32;10]> {
+    let a=inspect_site(j) ?? return .None
+    // The grid is level ground at 0 with no sea around it.
+    let sea=j.islands.stream.active!=surface.GRID
+    let (f,b)=(a.footprint,a.approach)
+    .Some(both_areas(site_numbers(f.low,f.grade,f.flooded && sea,false,f.steep,f.blocker),site_numbers(b.low,b.grade,b.flooded && sea,false,b.steep,b.blocker)))
+}
+
+/// A game is asked itself: its first tick on its land, so Studio says what the rules and project_audit_site say.
+priv fn game_site(j:Journey,start:EditWater) -> Option<[i32;10]> {
+    if !start.ready { return .None }
+    let id=j.editor.scene.items[j.editor.scene.selected].id.to_u32()
+    let plot=play.plot_of(start.state,id) ?? return .None
+    .Some(both_areas(game_numbers(play.site_at(start.state,start.land,plot,id)),game_numbers(play.site_at(start.state,start.land,play.plot_before(plot,8.0,2.0),id))))
+}
+
+priv fn game_numbers(a:play.Site) -> [i32;5] {
+    site_numbers(a.low,a.grade,a.deep>play.SITE_DEEP,a.outside,a.grade>play.SITE_GRADE+1e-9,a.blocker.to_u64())
+}
+
+// A single sentinel disables the panel (0), indicates missing coverage of
+// an island (-1) or a game that cannot start yet (-2).
+priv fn send_site(j:Journey,start:EditWater,visible:bool) -> bool needs { Desktop } {
     if !visible || j.editor.scene.count==0 || j.editor.scene.none { return Desktop.site([0i32],[0.0f32])==0 }
-    let audit=inspect_site(j) ?? return Desktop.site([-1i32],[0.0f32])==0
-    let data=[0i32;10]
-    let index=0u64
-    for zone in [audit.footprint,audit.approach] {
-        data[index]=(zone.low*10.0).round().to_i32()
-        data[index+1]=(zone.grade*1000.0).round().to_i32()
-        data[index+2]=if zone.flooded { 1i32 } else { 0i32 }
-        data[index+3]=if zone.steep { 1i32 } else { 0i32 }
-        data[index+4]=zone.blocker.to_i32()
-        index+=5
-    }
+    let data=(if start.asked { game_site(j,start) } else { island_site(j) }) ?? return Desktop.site([if start.asked { -2i32 } else { -1 }],[0.0f32])==0
     let points=site_outline(j,site_box(j.editor,j.editor.scene.items[j.editor.scene.selected]))
     Desktop.site(data,points.view_of())==0
 }

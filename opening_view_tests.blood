@@ -1,0 +1,40 @@
+namespace parallax
+
+test "a sight line is hidden by the crown of a tree, not by its trunk or by what stands beside it" {
+    let tree:[f64;5]=[0.0,0.0,3.0,1.0,11.0]
+    assert hidden_part(tree,[-20.0,8.0,0.0],[20.0,8.0,0.0])>4.0
+    assert hidden_part(tree,[-20.0,2.0,0.0],[20.0,2.0,0.0])==0.0
+    assert hidden_part(tree,[-20.0,8.0,6.0],[20.0,8.0,6.0])==0.0
+    assert hidden_part(tree,[-20.0,8.0,0.0],[-10.0,8.0,0.0])==0.0
+    assert hidden_part(tree,[-20.0,30.0,0.0],[20.0,14.0,0.0])==0.0
+    // From the crown itself down to the player.
+    assert hidden_part(tree,[0.0,8.0,0.0],[12.0,2.0,0.0])>1.0
+}
+
+test "a level opens as before when nothing hides it, and beside the player when a tree does" {
+    let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+    let j=grid_fixture()
+    project_begin(mut p,mut j)
+    for at in [[0i32,0],[20,0],[0,20],[20,20]] {
+        assert project_add(mut j,0) && set_placement(mut j,Placement { x:at[0],z:at[1],slot:0,height:1 },true)
+    }
+    assert project_select(mut j,0) && game_component(mut j,1,play.PLAYER)
+    frame_grid(mut j,0)
+    let first=j.pilot.clone()
+    let at=[0.0f64,surface.GRID_Y+1.0,0.0]
+    // Far away, low, or as wide as hills: the same view to the last bit.
+    j.tall=[[-60.0,-60.0,4.0,1.0,12.0],[0.0,0.0,60.0,1.0,40.0]]
+    frame_grid(mut j,0)
+    assert j.pilot.x==first.x && j.pilot.y==first.y && j.pilot.z==first.z && j.pilot.yaw==first.yaw
+    // A crown around the camera.
+    let crown:[f64;5]=[first.x,first.z,5.0,first.y-8.0,first.y+3.0]
+    j.tall=[crown]
+    frame_grid(mut j,0)
+    let eye=[j.pilot.x,j.pilot.y,j.pilot.z]
+    assert hidden_part(crown,eye,at)==0.0
+    let far=((eye[0]-at[0])*(eye[0]-at[0])+(eye[2]-at[2])*(eye[2]-at[2])).sqrt()
+    assert far>6.0 && far<27.0
+    // It looks at the player.
+    let aim=[eye[0]+far*j.pilot.yaw.sin(),eye[2]-far*j.pilot.yaw.cos()]
+    assert (aim[0]-at[0]).abs()<0.5 && (aim[1]-at[2]).abs()<0.5
+}

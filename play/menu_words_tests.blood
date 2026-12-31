@@ -1,0 +1,32 @@
+namespace play
+
+test "a menu word is the level's, then the first level's, then English" {
+    let first=Doc { texts:Vec.filled(MAX_TEXTS,"") }
+    let level=Doc { texts:Vec.filled(MAX_TEXTS,"") }
+    assert menu_word(level,first,WORD_START,false)=="Start" && menu_word(level,first,WORD_START,true)=="Start"
+    first.texts[menu_slot(WORD_START,false)]="Los"
+    first.texts[menu_slot(WORD_START,true)]="Mulai"
+    assert menu_word(level,first,WORD_START,false)=="Los" && menu_word(level,first,WORD_START,true)=="Mulai"
+    level.texts[menu_slot(WORD_START,false)]=" Auf "
+    assert menu_word(level,first,WORD_START,false)=="Auf" && menu_word(level,first,WORD_START,true)=="Auf"
+    assert menu_word(level,first,MENU_WORDS,false).is_empty()
+}
+
+test "values go where a word has # and behind a word without one" {
+    assert filled("Level # of #",["2","7"])=="Level 2 of 7" && filled("# lagi",["3"])=="3 lagi"
+    assert filled("Noch",["3"])=="Noch 3" && filled("Level #",["2","7"])=="Level 2" && filled("",["3"])==" 3"
+}
+
+test "every menu word has a name, an English word that fits and two places" {
+    assert MENU_NAMES.len()==MENU_WORDS && MENU_DEFAULTS.len()==MENU_WORDS && menu_slot(MENU_WORDS-1,true)==MAX_TEXTS-1
+    for i in 0u64..MENU_WORDS {
+        assert !MENU_NAMES[i].is_empty() && valid_text(MENU_DEFAULTS[i],menu_slot(i,false)) && valid_text(MENU_DEFAULTS[i],menu_slot(i,true))
+    }
+    assert MENU_NAMES[WORD_ASK_AGAIN]=="ask_again" && MENU_NAMES[WORD_HEARD_HIT]=="heard_hit" && MENU_NAMES[WORD_CONTROLS]=="controls"
+    // A translated word alone makes the game one of two languages.
+    let d=Doc { texts:Vec.filled(MAX_TEXTS,"") }
+    d.texts[menu_slot(WORD_START,false)]="Los"
+    assert !d.two_languages()
+    d.texts[menu_slot(WORD_START,true)]="Mulai"
+    assert d.two_languages()
+}

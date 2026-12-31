@@ -1,0 +1,388 @@
+namespace playtest
+
+// Maps of a large world. A fine one shows the surroundings of the player as
+// everywhere else. How to go on from its edge comes from a coarse one of
+// everything between the player and the targets, which is kept until something
+// about it changes. Only the fine one decides where the feet go.
+priv const VIEW:f64 = 40.0          // metres from the player to the edge of the fine map
+priv const FARAWAY:u8 = 150         // Terrain.who of the first sleeping target
+priv const FAR_MOST:u64 = 12        // sleeping targets on one map, the nearest
+priv const WIDE_MOST:u64 = 6        // coarse maps kept, at most 6 MB each
+
+/// The part of a world on a map, with the scenery there. Off without a world.
+priv struct View {
+    on:bool = false
+    coarse:bool = false
+    loose:bool = false              // rather through a wall than past a gap
+    x0:f64 = 0.0
+    x1:f64 = 0.0
+    z0:f64 = 0.0
+    z1:f64 = 0.0
+    blocks:Vec<play.Block> = []
+}
+
+priv struct Wide { key:u64, view:View, t:Terrain }
+
+/// Scenery that stays where it is. What sleeps there may be pushed or broken.
+priv fn stops(b:play.Block) -> bool { b.actor==0 }
+
+// Which cells stamp may change.
+priv const OPEN_ONES:u8 = 0
+priv const SHUT_ONES:u8 = 1
+priv const ALL_ONES:u8 = 2
+
+/// Set the cells of a layer where a body of radius r touches the block.
+priv fn stamp(mut t:Terrain,layer:u64,b:play.Block,r:f64,kind:u8,which:u8) -> bool {
+    let l=t.layers[layer]
+    let far=b.reach+r
+    let x0=std.num.max(l.x0,cell(t,b.x-far))
+    let x1=std.num.min(l.x0+l.w,cell(t,b.x+far)+1)
+    let some=false
+    for z in std.num.max(l.z0,cell(t,b.z-far))..std.num.min(l.z0+l.h,cell(t,b.z+far)+1) {
+        if !pay(mut t,x1-x0,8) { return some }
+        for x in x0..x1 {
+            let k=node(l,x,z) ?? continue
+            if (which==OPEN_ONES && t.kind[k]==BLOCKED) || (which==SHUT_ONES && t.kind[k]!=BLOCKED) { continue }
+            if !play.block_touches(b,x.to_f64()*t.size,z.to_f64()*t.size,r) { continue }
+            t.kind[k]=kind
+            some=true
+        }
+    }
+    some
+}
+
+/// Close coarse cells. Strictly, no wall is thinner than a cell. Loosely, only
+/// a cell that is all inside counts.
+priv fn close_off(mut t:Terrain,b:play.Block,r:f64,loose:bool) {
+    if !loose {
+        let _=stamp(mut t,0,b,std.num.max(r*0.95,t.size*0.5),BLOCKED,OPEN_ONES)
+        return
+    }
+    let l=t.layers[0]
+    let half=t.size*0.5
+    let far=b.reach+r
+    let x0=std.num.max(l.x0,cell(t,b.x-far))
+    let x1=std.num.min(l.x0+l.w,cell(t,b.x+far)+1)
+    for z in std.num.max(l.z0,cell(t,b.z-far))..std.num.min(l.z0+l.h,cell(t,b.z+far)+1) {
+        if !pay(mut t,x1-x0,30) { return }
+        for x in x0..x1 {
+            let k=node(l,x,z) ?? continue
+            let wx=x.to_f64()*t.size
+            let wz=z.to_f64()*t.size
+            let all=for at in [(0.0f64,0.0f64),(-half,-half),(half,-half),(-half,half),(half,half)] {
+                if !play.block_touches(b,wx+at.0,wz+at.1,r*0.95) { break false }
+            } else { true }
+            if all { t.kind[k]=BLOCKED }
+        }
+    }
+}
+
+/// The one layer of a coarse map: where nothing tall stands or, in a level
+/// without ground, where something to stand on is a jump away.
+priv fn lay_out(mut t:Terrain,s:play.State,view:View,walls:Vec<u64>,r:f64,tall:f64,air:f64) {
+    if s.no_ground>0 {
+        for b in view.blocks { let _=stamp(mut t,0,b,air,AIR,SHUT_ONES) }
+        for i in 0u64..s.count.to_u64() {
+            if i!=s.player.to_u64() && play.solid(s,i) { let _=stamp(mut t,0,play.body_at(s,i),air,AIR,SHUT_ONES) }
+        }
+        return
+    }
+    for b in view.blocks {
+        let top=b.y+b.tall
+        if !stops(b) || b.y>=tall || top<=std.num.max(STEP,t.rise) { continue }
+        // A wide and low one may be a floor with steps somewhere.
+        if view.loose && top<3.0 && b.half_x>1.5 && b.half_z>1.5 { continue }
+        close_off(mut t,b,r,view.loose)
+    }
+    for i in walls {
+        let b=play.body_at(s,i)
+        if b.y<tall && b.y+b.tall>std.num.max(STEP,t.rise) { close_off(mut t,b,r,view.loose) }
+    }
+}
+
+/// Tops of scenery at about the same height. Together they are one layer.
+priv struct Shelf { low:f64, high:f64, blocks:Vec<u64>, used:bool = false }
+
+priv fn shelves_of(blocks:Vec<play.Block>,above:f64) -> Vec<Shelf> {
+    let order:Vec<(f64,u64)> = [(blocks[i].y+blocks[i].tall,i) for i in 0u64..blocks.len() if blocks[i].y+blocks[i].tall>above]
+    order.sort_by(|a,b| if a.0<b.0 { std.Ordering.Less } else if a.0>b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    let out:Vec<Shelf> = []
+    for (top,i) in order {
+        let n=out.len()
+        if n>0 && top-out[n-1].low<=0.25 {
+            out[n-1].high=top
+            out[n-1].blocks.push(i)
+        } else { out.push(Shelf { low:top,high:top,blocks:[i] }) }
+    }
+    out
+}
+
+/// A layer over all tops of one shelf, with air around them for the jump there.
+priv fn add_shelf(mut t:Terrain,s:play.State,view:View,walls:Vec<u64>,shelf:Shelf,air:f64,r:f64,tall:f64) {
+    let base=t.layers[0]
+    let l=Layer { x0:base.x0+base.w,z0:base.z0+base.h,low:shelf.low,high:shelf.high,on:play.LAND }
+    let x1=base.x0-1
+    let z1=base.z0-1
+    for i in shelf.blocks {
+        let b=view.blocks[i]
+        let far=b.reach+air+r
+        l.x0=std.num.min(l.x0,std.num.max(base.x0,cell(t,b.x-far)))
+        l.z0=std.num.min(l.z0,std.num.max(base.z0,cell(t,b.z-far)))
+        x1=std.num.max(x1,std.num.min(base.x0+base.w-1,cell(t,b.x+far)))
+        z1=std.num.max(z1,std.num.min(base.z0+base.h-1,cell(t,b.z+far)))
+    }
+    l.w=x1-l.x0+1
+    l.h=z1-l.z0+1
+    if l.w<=0 || l.h<=0 || t.kind.len().to_f64()+l.w.to_f64()*l.h.to_f64()>MAX_NODES { return }
+    let layer=t.layers.len()
+    add_layer(mut t,l)
+    for i in shelf.blocks {
+        let b=view.blocks[i]
+        // Coarse cells can miss a small top. The one over its middle holds then.
+        if !stamp(mut t,layer,b,r*0.55,HELD,ALL_ONES) && t.size>0.5 {
+            if node(t.layers[layer],cell(t,b.x),cell(t,b.z)) is .Some(k) { t.kind[k]=HELD }
+        }
+    }
+    for i in shelf.blocks { let _=stamp(mut t,layer,view.blocks[i],air,AIR,SHUT_ONES) }
+    for k in walls { cut_out(mut t,layer,play.body_at(s,k),r,tall) }
+    cut_blocks(mut t,layer,view,r,tall)
+}
+
+/// Scenery that stands on a layer or through it.
+priv fn cut_blocks(mut t:Terrain,layer:u64,view:View,r:f64,tall:f64) {
+    for b in view.blocks { if stops(b) { cut_out(mut t,layer,b,r,tall) } }
+}
+
+priv fn cut_out(mut t:Terrain,layer:u64,b:play.Block,r:f64,tall:f64) {
+    let l=t.layers[layer]
+    let top=b.y+b.tall
+    if top<=l.low+STEP || b.y>=l.high+tall { return }
+    let _=stamp(mut t,layer,b,r*0.95,if top<=l.high+t.rise { AIR } else { BLOCKED },OPEN_ONES)
+}
+
+/// How near a sleeping thing the way has to lead. It wakes up long before.
+priv fn aim_far(mut t:Terrain,s:play.State,far:Vec<play.Sleeper>) {
+    let near=std.num.min(8.0,play.wakes_at(s)*0.5)
+    for n in 0u64..far.len() {
+        let f=far[n]
+        for l in t.layers {
+            let x0=std.num.max(l.x0,cell(t,f.x-near))
+            let x1=std.num.min(l.x0+l.w,cell(t,f.x+near)+1)
+            if !pay(mut t,1,20) { return }
+            for z in std.num.max(l.z0,cell(t,f.z-near))..std.num.min(l.z0+l.h,cell(t,f.z+near)+1) {
+                if !pay(mut t,x1-x0,10) { return }
+                for x in x0..x1 {
+                    let d=distance(x.to_f64()*t.size-f.x,z.to_f64()*t.size-f.z)
+                    if d>near+t.size { continue }
+                    // Right at it is the end of the way, for one that wakes late.
+                    if node(l,x,z) is .Some(k) { push_node(mut t,k,(d*10.0/t.size).to_u32(),FARAWAY+n.to_u8()) }
+                }
+            }
+        }
+    }
+}
+
+/// The distance on the coarse map from a place, in its cells, and to what.
+priv fn far_from(c:Terrain,x:f64,z:f64) -> Option<(u32,u8)> {
+    if c.layers.is_empty() { return .None }
+    let l=c.layers[0]
+    let cx=cell(c,x)
+    let cz=cell(c,z)
+    if node(l,cx,cz) is .Some(k) { if c.dist[k]!=FAR { return .Some((c.dist[k],c.who[k])) } }
+    let best=(FAR,0u8)
+    for n in 0u64..8 {
+        let k=node(l,cx+NEXT_X[n],cz+NEXT_Z[n]) ?? continue
+        if c.dist[k]!=FAR && c.dist[k]+14<best.0 { best=(c.dist[k]+14,c.who[k]) }
+    }
+    if best.0==FAR { .None } else { .Some(best) }
+}
+
+/// What lies behind the edge of the fine map: the ways of the coarse one go on there.
+priv fn go_on(mut t:Terrain,c:Terrain,all:bool) {
+    let base=t.layers[0]
+    let ratio=c.size/t.size
+    for l in t.layers {
+        if l.on>0 && !all { continue }
+        for z in l.z0..l.z0+l.h {
+            let rim=z==base.z0 || z==base.z0+base.h-1
+            if !pay(mut t,if rim { l.w } else { 2 },30) { return }
+            let x=l.x0
+            while x<l.x0+l.w {
+                if (rim || x==base.x0 || x==base.x0+base.w-1) {
+                    let k=node(l,x,z) ?? break
+                    if t.kind[k]!=BLOCKED {
+                        if far_from(c,x.to_f64()*t.size,z.to_f64()*t.size) is .Some(way) {
+                            push_node(mut t,k,(way.0.to_f64()*ratio).to_u32(),way.1)
+                        }
+                    }
+                }
+                x=if rim || x==l.x0+l.w-1 { x+1 } else { l.x0+l.w-1 }
+            }
+        }
+    }
+}
+
+/// Changes when a coarse map is wrong and not only old.
+@overflow(wrap)
+priv fn wide_key(s:play.State,ends:Vec<u64>,far:Vec<play.Sleeper>,hopeful:bool) -> u64 {
+    let h=if hopeful { 1469598103934665603u64 } else { 1099511628211u64 }
+    for i in ends {
+        let o=s.objects[i]
+        for v in [o.id.to_i64(),(o.x/16.0).to_i64(),(o.z/16.0).to_i64()] { h=(h^v.to_u64())*1099511628211 }
+    }
+    for f in far { h=(h^(f.number.to_u64()+100000))*1099511628211 }
+    for i in 0u64..s.base.to_u64() { if play.solid(s,i) && !moving(s,i) { h=(h^(i+1000))*1099511628211 } }
+    for n in 0u64..s.rule_count.to_u64() { if s.seen[n]>0 && play.world_action(column(s,n,3)) { h=(h^(n+5000))*1099511628211 } }
+    (h^play.cleared_count(s).to_u64())*1099511628211
+}
+
+/// The coarse map to these targets, drawn now or before: its place in p.wide.
+/// None when no money is left.
+priv fn wide_map(mut p:Pilot,s:play.State,ends:Vec<u64>,far:Vec<play.Sleeper>,hopeful:bool) -> Option<u64> {
+    let key=wide_key(s,ends,far,hopeful)
+    let me=s.objects[s.player.to_u64()]
+    for n in 0u64..p.wide.len() {
+        let v=p.wide[n].view
+        if p.wide[n].key==key && me.x>=v.x0 && me.x<=v.x1 && me.z>=v.z0 && me.z<=v.z1 { return .Some(n) }
+    }
+    let x0=me.x
+    let x1=me.x
+    let z0=me.z
+    let z1=me.z
+    let spots:Vec<(f64,f64)> = [(s.objects[i].x,s.objects[i].z) for i in ends]
+    for f in far { spots.push((f.x,f.z)) }
+    for (x,z) in spots {
+        x0=std.num.min(x0,x)
+        x1=std.num.max(x1,x)
+        z0=std.num.min(z0,z)
+        z1=std.num.max(z1,z)
+    }
+    let now:Vec<play.State> = [s.clone()]
+    let best=Wide { key,view:View {},t:Terrain {} }
+    // Near the straight way first, then with long detours, then on trust.
+    for (more,loose) in [(64.0f64,false),(512.0,false),(512.0,true)] {
+        let view=View { on:true,coarse:true,loose,x0:x0-more,x1:x1+more,z0:z0-more,z1:z1+more }
+        view.blocks=blocks_over(p.land,view)
+        p.work-=std.num.min(p.work,view.blocks.len()*60)
+        if p.work==0 { return .None }
+        let t=survey(now,p.style.bold,hopeful,p.work,view,p.land)
+        for i in ends {
+            let (r,_)=working_range(s,i)
+            aim_for(mut t,now,i,r,false,view)
+        }
+        aim_far(mut t,s,far)
+        solve(mut t)
+        p.work-=std.num.min(p.work,t.cost)
+        if p.work==0 { return .None }
+        view.blocks=[]
+        best=Wide { key,view:move view,t:move t }
+        if far_from(best.t,me.x,me.z).is_some() { break }
+    }
+    if p.wide.len()==WIDE_MOST { let _=p.wide.remove(0) ?? return .None }
+    p.wide.push(move best)
+    .Some(p.wide.len()-1)
+}
+
+/// The scenery of a part of the world, at its height over the land.
+priv fn blocks_over(land:play.Land,v:View) -> Vec<play.Block> {
+    let out=play.blocks_in(land,v.x0,v.z0,v.x1,v.z1)
+    if land.hills { for i in 0u64..out.len() { out[i].y-=play.ground_seen(land,out[i].x,out[i].z) } }
+    out
+}
+
+/// terrain_for in a large world.
+priv fn world_map(mut p:Pilot,ahead:Vec<play.State>,ends:Vec<u64>,far:Vec<play.Sleeper>,hopeful:bool) -> Terrain {
+    if p.land.hills { return map_on(mut p,levelled(p.land,ahead),ahead[0],ends,far,hopeful) }
+    map_on(mut p,ahead,ahead[0],ends,far,hopeful)
+}
+
+// `real` is ahead[0] where the land really is.
+priv fn map_on(mut p:Pilot,ahead:Vec<play.State>,real:play.State,ends:Vec<u64>,far:Vec<play.Sleeper>,hopeful:bool) -> Terrain {
+    let s=ahead[0]
+    let me=s.objects[s.player.to_u64()]
+    // It may still filter the scenery for a copy that was played last.
+    p.land.sync_scenery(s)
+    let view=View { on:true,x0:me.x-VIEW,x1:me.x+VIEW,z0:me.z-VIEW,z1:me.z+VIEW }
+    view.blocks=blocks_over(p.land,view)
+    let t=survey(ahead,p.style.bold,hopeful,p.work,view,p.land)
+    let inside=true
+    for i in ends {
+        let (r,sight)=working_range(s,i)
+        aim_for(mut t,ahead,i,r,sight,view)
+        if !shows(view,s.objects[i].x,s.objects[i].z) { inside=false }
+    }
+    aim_far(mut t,s,far)
+    for f in far { if !shows(view,f.x,f.z) { inside=false } }
+    if inside { solve(mut t) }
+    p.work-=std.num.min(p.work,t.cost)
+    if p.work==0 { return Terrain {} }
+    if inside && to_go(t,real)<9999.0 { return t }
+    let at=wide_map(mut p,s,ends,far,hopeful) ?? return Terrain {}
+    t.cost=0
+    t.most=p.work
+    go_on(mut t,p.wide[at].t,s.no_ground>0 || p.wide[at].view.loose)
+    solve(mut t)
+    p.work-=std.num.min(p.work,t.cost)
+    if p.work==0 { Terrain {} } else { t }
+}
+
+priv fn shows(v:View,x:f64,z:f64) -> bool { x>v.x0+1.0 && x<v.x1-1.0 && z>v.z0+1.0 && z<v.z1-1.0 }
+
+/// The sleeping thing that the way from here leads to.
+priv fn far_headed(t:Terrain,s:play.State,far:Vec<play.Sleeper>) -> Option<play.Sleeper> {
+    let (_,k)=stand(t,s) ?? return .None
+    if t.who[k]<FARAWAY { return .None }
+    let n=(t.who[k]-FARAWAY).to_u64()
+    if n<far.len() { .Some(far[n]) } else { .None }
+}
+
+/// Which sleeping things to go for now: the nearest, and the same ones until
+/// one of them wakes up, so that the coarse map can stay.
+priv fn far_list(mut p:Pilot,goals:Goals) -> Vec<play.Sleeper> {
+    let same= !p.trek.is_empty()
+    for f in p.trek {
+        let there=for g in goals.far { if g.number==f.number { break g.x==f.x && g.z==f.z } } else { false }
+        if !there || p.passed.contains(f.number) { same=false }
+    }
+    if !same {
+        p.trek=[]
+        for g in goals.far {
+            if p.trek.len()==FAR_MOST { break }
+            if !p.passed.contains(g.number) { p.trek.push(g) }
+        }
+    }
+    p.trek.clone()
+}
+
+/// Towards something that still sleeps.
+priv fn set_out(mut p:Pilot,ahead:Vec<play.State>,goals:Goals,hopeful:bool) -> Found {
+    for _ in 0i32..4 {
+        let far=far_list(mut p,goals)
+        if far.is_empty() || p.work==0 { return Found {} }
+        let t=map_for(mut p,ahead,[],far,hopeful)
+        if p.work==0 { return Found {} }
+        if to_go(t,p.run.s)>=9999.0 {
+            for f in far { p.passed.push(f.number) }
+            continue
+        }
+        let found=along(mut p,t)
+        if !found.holds.is_empty() { return found }
+        p.stuck=true
+        let f=far_headed(t,p.run.s,far) ?? return Found {}
+        p.passed.push(f.number)
+    }
+    Found {}
+}
+
+/// Sleeping things that the win or a rule asks for, the nearest first.
+priv fn far_goals(s:play.State,land:play.Land,win:Chain) -> Vec<play.Sleeper> {
+    let any=for w in win.sleep { if w { break true } } else { !win.named.is_empty() }
+    if !any || land.is_empty() { return [] }
+    let me=s.objects[s.player.to_u64()]
+    let order:Vec<(f64,play.Sleeper)> = []
+    for f in play.sleepers(s,land) {
+        if win.sleep[f.template] || win.named.contains(f.id) { order.push((distance(f.x-me.x,f.z-me.z),f)) }
+    }
+    order.sort_by(|a,b| if a.0<b.0 { std.Ordering.Less } else if a.0>b.0 { std.Ordering.Greater } else { a.1.number.cmp(b.1.number) })
+    [f.1 for f in order]
+}

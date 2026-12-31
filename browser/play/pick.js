@@ -3,14 +3,14 @@
 // advances play, re-renders the canvas or decides coverage from a model box.
 import {tiers} from './stage.js';
 import {meshes} from './webgpu.js';
-import {playWGSL} from './wgsl.js';
+import {playWGSL,lookOf} from './wgsl.js';
 import * as glsl from './programs.js';
 import {program} from '../engine/renderer.js';
 import {sceneryShader,sceneryLayout} from '../regions/gpulayer.js';
 import regionGLSL from '../regions/shader.js';
 
 const caches={pick:new WeakMap(),receiver:new WeakMap(),caster:new WeakMap()};
-const MAX_ROWS=512,MAX_ID=2147483646;
+const MAX_ROWS=4096,MAX_ID=2147483646;
 const need=(ok,why)=>{if(!ok)throw Error(why);};
 
 function submitted(stage,target){
@@ -38,7 +38,8 @@ function decode(data,rows,regionIds){
   }
   if(tag===4){
     const id=regionIds?.[row];
-    need(Number.isInteger(id)&&id>0&&id<=MAX_ID,'Unknown scenery row.');
+    need(Number.isInteger(id)&&id>=0&&id<=MAX_ID,'Unknown scenery row.');
+    if(!id)return {kind:'grass',id,source:0,depth}; // a plant of a meadow
     return {kind:'scenery',id,source:id,depth};
   }
   const kind=['sky',null,'ground','grass'][tag];
@@ -122,12 +123,14 @@ struct Sample {
   @location(1) @interpolate(flat) fx:vec4f,
   @location(2) @interpolate(flat) opens:f32,
   @location(3) @interpolate(flat) row:u32,
+  @location(4) coord:vec2f,
 }
 @vertex fn actorVS(v:Model,@location(12) row:u32)->Sample {
   let at=worldPose(v).point;
-  return Sample(crop(clip(frame.camera*vec4f(at,1.))),at,v.effect,v.tint.a,row);
+  return Sample(crop(clip(frame.camera*vec4f(at,1.))),at,v.effect,v.tint.a,row,v.uv);
 }
 @fragment fn actorFS(v:Sample,@builtin(front_facing) front:bool)->@location(0) vec4u {
+  if(holed(v.coord)){discard;}
   _=coverage(v.at,v.fx,v.opens,frame.weather.zw,front);
   return hit(1u,v.row,v.p.z);
 }
@@ -135,8 +138,8 @@ struct Sample {
   return crop(grassVertex(blade,tuft).position);
 }
 @fragment fn turfFS(@builtin(position) p:vec4f)->@location(0) vec4u {return hit(3u,0u,p.z);}
-@vertex fn floorVS(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
-  return crop(groundVertex(i).position);
+@vertex fn floorVS(@builtin(vertex_index) i:u32,@builtin(instance_index) row:u32)->@builtin(position) vec4f {
+  return crop(groundVertex(i,row).position);
 }
 @fragment fn floorFS(@builtin(position) p:vec4f)->@location(0) vec4u {return hit(2u,0u,p.z);}
 `;
@@ -149,6 +152,7 @@ const receiver=`
 }
 @fragment fn actorFS(v:ModelVarying,@builtin(front_facing) front:bool)->@location(0) vec4u {
   let n=modelNormal(v,front);
+  if(holed(v.coord)){discard;}
   _=coverage(v.at,v.fx,v.opens,frame.weather.zw,front);
   if(material.surface.w>.5){return bitcast<vec4u>(vec4f(-3,0,0,1));}
   return bitcast<vec4u>(castPoint(v.at,n));
@@ -161,13 +165,13 @@ const receiver=`
 @fragment fn turfFS(v:Grass)->@location(0) vec4u {
   return bitcast<vec4u>(castPoint(v.at,vec3f(0,1,0)));
 }
-@vertex fn floorVS(@builtin(vertex_index) i:u32)->Ground {
-  var v=groundVertex(i);
+@vertex fn floorVS(@builtin(vertex_index) i:u32,@builtin(instance_index) row:u32)->Ground {
+  var v=groundVertex(i,row);
   v.position=crop(v.position);
   return v;
 }
 @fragment fn floorFS(v:Ground)->@location(0) vec4u {
-  let sample=groundLight(v.world,max(fwidth(v.world),vec2f(1e-4)),frame.weather.zw);
+  let sample=groundLight(v.world,max(fwidth(v.world),vec2f(1e-4)),frame.weather.zw,groundShape(v.shape));
   return bitcast<vec4u>(sample.map);
 }`;
 const caster=`
@@ -175,12 +179,13 @@ struct Blocker {
   @builtin(position) p:vec4f,
   @location(0) @interpolate(flat) dissolve:f32,
   @location(1) @interpolate(flat) row:u32,
+  @location(2) coord:vec2f,
 }
 @vertex fn actorVS(v:Model,@location(12) row:u32)->Blocker {
-  return Blocker(crop(clip(frame.sunSpace*vec4f(worldPose(v).point,1.))),v.effect.y,row);
+  return Blocker(crop(clip(frame.sunSpace*vec4f(worldPose(v).point,1.))),v.effect.y,row,v.uv);
 }
 @fragment fn actorFS(v:Blocker)->@location(0) vec4u {
-  if(v.dissolve>.35){discard;}
+  if(holed(v.coord)||v.dissolve>.35){discard;}
   return hit(1u,v.row,v.p.z);
 }`;
 const scenery=`
@@ -192,11 +197,11 @@ struct SceneSample {
   @location(3) @interpolate(flat) row:u32,
 }
 @vertex fn placeVS(i:Instance,@location(6) row:u32)->SceneSample {
-  let world=placed(i,frame.land.w);
+  let world=swayed(i,placed(i,frame.land.w,frame.gale.xy,1.-smoothstep(90.,150.,distance(i.place.xz,eye().xz))),frame.gale.xy,hero().xyz);
   return SceneSample(crop(clip(frame.camera*vec4f(world,1.))),world,i.uv,i.mood.x,row);
 }
 @fragment fn placeFS(v:SceneSample,@builtin(front_facing) front:bool)->@location(0) vec4u {
-  let alpha=textureSample(pigment,repeatMap,v.tex).a*paint.tint.a;
+  let alpha=leafAlpha(v.tex,textureSample(pigment,repeatMap,v.tex).a*paint.tint.a);
   sceneryCoverage(v.world-vec3f(0,frame.land.w,0),v.fade,alpha,frame.weather.zw,front);
   return hit(4u,v.row,v.p.z);
 }
@@ -206,9 +211,9 @@ const indexRows=shaderLocation=>({stepMode:'instance',arrayStride:4,attributes:[
 async function pipelines(stage,phase){
   const {device:d,frameLayout,materialLayout}=stage.gl;
   const casting=phase==='caster',sampling=phase==='receiver';
-  const module=d.createShaderModule({label:'Play '+phase,code:playWGSL+crop+(casting?caster:sampling?receiver:actor)});
+  const module=d.createShaderModule({label:'Play '+phase,code:lookOf(playWGSL,stage.gl.cinematic)+crop+(casting?caster:sampling?receiver:actor)});
   const frames=d.createPipelineLayout({bindGroupLayouts:[frameLayout]});
-  const models=sampling?d.createPipelineLayout({bindGroupLayouts:[frameLayout,materialLayout]}):frames;
+  const models=d.createPipelineLayout({bindGroupLayouts:[frameLayout,materialLayout]});
   const build=(name,buffers,cullMode='none',topology='triangle-list')=>d.createRenderPipelineAsync({
     label:phase+' '+name,layout:name==='actor'?models:frames,primitive:{topology,cullMode},
     vertex:{module,entryPoint:name+'VS',buffers},
@@ -225,7 +230,7 @@ async function pipelines(stage,phase){
   let region=null;
   if(material){
     const pipeline=d.createPipelineLayout({bindGroupLayouts:[frameLayout,material]});
-    const mod=d.createShaderModule({label:'Scenery pixel inspection',code:sceneryShader+crop+scenery});
+    const mod=d.createShaderModule({label:'Scenery pixel inspection',code:lookOf(sceneryShader,stage.gl.cinematic)+crop+scenery});
     region=await d.createRenderPipelineAsync({label:'Pick scenery',layout:pipeline,
       vertex:{module:mod,entryPoint:'placeVS',buffers:[...sceneryLayout,indexRows(6)]},
       fragment:{module:mod,entryPoint:'placeFS',targets:[{format}]},
@@ -280,7 +285,7 @@ async function webgpu(stage,x,y,rows,stale,phase){
         pass.setVertexBuffer(1,batch.gpu.buffer);pass.setVertexBuffer(3,ids,first*4,batch.count*4);
         for(const part of batch.gpu.parts){
           pass.setPipeline(part.two?p.both:p.front);
-          if(phase==='receiver')pass.setBindGroup(1,part.binding);
+          pass.setBindGroup(1,part.binding);
           pass.setVertexBuffer(0,part.shape);pass.setVertexBuffer(2,part.skin);
           pass.setIndexBuffer(part.index,part.type);pass.drawIndexed(part.count,only?1:batch.count,0,0,only?.index??0);
         }
@@ -294,7 +299,7 @@ async function webgpu(stage,x,y,rows,stale,phase){
           pass.setPipeline(p.region);pass.setBindGroup(0,binding);
           land.paintRuns(pass,land.runs,0,land.projector,regions);
         }
-        if(land||stage.options.ground){pass.setPipeline(p.floor);pass.setBindGroup(0,binding);pass.draw(4);}
+        if(land||stage.options.ground){pass.setPipeline(p.floor);pass.setBindGroup(0,binding);pass.draw(...stage.groundMesh);}
       }
       pass.end();
       enc.copyTextureToBuffer({texture:color},{buffer:read,offset:only?16:0},[1,1]);
@@ -321,7 +326,7 @@ const worldObject=worldHeader+'OBJECT_VERT\n#define main placeVertex\n'+regionGL
 #undef main
 flat out highp uint row;
 void main(){placeVertex();row=uint(gl_InstanceID);}`;
-const worldFloor=worldHeader+'GROUND_VERT\n'+regionGLSL;
+const worldFloor=worldHeader+'GROUND_VERT\n'+regionGLSL,worldHills=worldHeader+'GROUND_VERT\n#define HILLS\n'+regionGLSL;
 function resources(stage,phase){
   const gl=stage.gl,programs=[];
   function build(vertex,fragment,names){
@@ -335,13 +340,14 @@ function resources(stage,phase){
     const casting=phase==='caster',sampling=phase==='receiver';
     const fragment=casting?glsl.probeCasterFragment:sampling?glsl.probeModelFragment:glsl.pickModelFragment;
     const model=build(glsl.modelVertex.replace('\n','\n#define PICK\n'),fragment,
-      ['samplePoint','firstRow','onlyRow','joints','casting','shadowMap','detailMap','textureMask','mapFactors','unlit']);
+      ['samplePoint','firstRow','onlyRow','joints','casting','shadowMap','detailMap','textureMask','mapFactors','unlit','albedo','gale','sway','root']);
     const grass=!casting&&build(stage.landed?glsl.grassVertex.replace('\n','\n#define LANDED\n'):glsl.grassVertex,
-      sampling?glsl.probeGrassFragment:solid,['kind','land','groundMap','shadowMap']);
+      sampling?glsl.probeGrassFragment:solid,['kind','land','groundMap','shadowMap','landOn','heightMap']);
     const floor=!casting&&build(glsl.groundVertex,sampling?glsl.probeGroundFragment:solid,['kind','wake[0]','shadowMap']);
-    const region=stage.landed&&build(worldObject,glsl.pickSceneryFragment,['land','samplePoint','firstRow','tint','gloss','albedoMap']);
+    const region=stage.landed&&build(worldObject,glsl.pickSceneryFragment,['land','samplePoint','firstRow','tint','albedoMap','cut','cover[0]']);
     const far=stage.landed&&build(worldFloor,solid,['land','eye','kind']);
-    const value={block:stage.block,model,grass,floor,region,far};
+    const high=stage.land?.hilly&&build(worldHills,solid,['land','eye','kind','hills','heightMap']);
+    const value={block:stage.block,model,grass,floor,region,far,high};
     caches[phase].set(stage,value);return value;
   }catch(e){for(const p of programs)gl.deleteProgram(p);throw e;}
 }
@@ -352,7 +358,7 @@ function webgl(stage,x,y,rows,phase){
   const {gl,canvas,land}=stage,old=caches[phase].get(stage);
   const casting=phase==='caster',sampling=phase==='receiver';
   const width=casting?stage.shadowSize:canvas.width,height=casting?stage.shadowSize:canvas.height;
-  const {model,grass,floor,region,far}=old?.block===stage.block?old:resources(stage,phase);
+  const {model,grass,floor,region,far,high}=old?.block===stage.block&&!old.high===!land?.hilly?old:resources(stage,phase);
   const out=new Uint32Array(8),zero=new Uint32Array(4),f=gl.createFramebuffer(),buffers=[];
   function attach(attachment,format){
     const b=gl.createRenderbuffer();buffers.push(b);gl.bindRenderbuffer(gl.RENDERBUFFER,b);
@@ -369,17 +375,21 @@ function webgl(stage,x,y,rows,phase){
     function render(only){
       gl.clearBufferuiv(gl.COLOR,0,zero);gl.clear(gl.DEPTH_BUFFER_BIT);
       const {p,u}=model;
-      gl.useProgram(p);gl.uniform1i(u.joints,2);gl.uniform1i(u.casting,casting?1:0);
+      gl.useProgram(p);gl.uniform1i(u.joints,2);gl.uniform1i(u.albedo,0);gl.activeTexture(gl.TEXTURE0);gl.uniform1i(u.casting,casting?1:0);
       if(sampling){gl.uniform1i(u.shadowMap,1);gl.uniform1i(u.detailMap,6);}
       gl.uniform2f(u.samplePoint,x+.5,canvas.height-y-.5);
+      gl.uniform2f(u.gale,...stage.gale??[0,0]);
       gl.uniform1ui(u.onlyRow,only?only.index+1:0);
       for(const {batch,first} of rows.list){
         if(only&&batch!==only.batch)continue;
         gl.uniform1ui(u.firstRow,first);
+        gl.uniform1f(u.sway,batch.sway??0);if(batch.sway)gl.uniform4f(u.root,...batch.root);
         for(const part of batch.gpu.parts){
           if(part.material.doubleSided)gl.disable(gl.CULL_FACE);else gl.enable(gl.CULL_FACE);
+          gl.uniform1i(u.textureMask,part.mask);
+          if(part.mask&16)gl.bindTexture(gl.TEXTURE_2D,part.color);
           if(sampling){
-            gl.uniform1i(u.unlit,part.material.unlit?1:0);gl.uniform1i(u.textureMask,part.mask);
+            gl.uniform1i(u.unlit,part.material.unlit?1:0);
             gl.uniform4f(u.mapFactors,part.material.normalMap?.scale??1,0,0,0);
             if(part.normal){gl.activeTexture(gl.TEXTURE6);gl.bindTexture(gl.TEXTURE_2D,part.normal);gl.activeTexture(gl.TEXTURE0);}
           }
@@ -394,6 +404,7 @@ function webgl(stage,x,y,rows,phase){
           if(sampling)gl.uniform1i(grass.u.shadowMap,1);
           if(stage.landed){
             gl.uniform4fv(grass.u.land,land?.land??[0,0,0,0]);gl.uniform1i(grass.u.groundMap,5);
+            gl.uniform1i(grass.u.heightMap,9);gl.uniform1i(grass.u.landOn,land?land.hilly?2:1:0);
           }
           gl.drawArraysInstanced(gl.TRIANGLES,0,stage.bladeCount,tiers[stage.tier].grass);
         }
@@ -402,9 +413,10 @@ function webgl(stage,x,y,rows,phase){
           gl.uniform2f(region.u.samplePoint,x+.5,canvas.height-y-.5);
           gl.uniform1i(region.u.albedoMap,0);
           land.batches(land.runs,0,region.u,true);
-          gl.useProgram(far.p);gl.uniform1ui(far.u.kind,2);gl.bindVertexArray(stage.blank);
-          gl.uniform3fv(far.u.eye,land.camera.eye);gl.uniform4fv(far.u.land,land.land);
-          gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+          const {p,u}=high||far;
+          gl.useProgram(p);gl.uniform1ui(u.kind,2);gl.bindVertexArray(stage.blank);
+          gl.uniform3fv(u.eye,land.camera.eye);gl.uniform4fv(u.land,land.land);
+          if(high){gl.uniform1i(u.heightMap,9);land.swell(u);}else gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
         }else if(stage.options.ground){
           gl.useProgram(floor.p);gl.uniform1ui(floor.u.kind,2);gl.bindVertexArray(stage.blank);
           if(sampling){

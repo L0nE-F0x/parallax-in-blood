@@ -146,7 +146,8 @@ async function open(browser,body,backend,tier,id,extra="",reduced=false){
       };
     }
   });
-  await page.goto(origin+'index.html?backend='+backend+'&tier='+tier+(timing?'&profile=1':'')+(id==null?'':'&shadow_lamp='+id)+extra);
+  // On WebGPU every near lamp throws shadows unless the page asks for the plain picture.
+  await page.goto(origin+'index.html?backend='+backend+(backend==='webgpu'?'&light=plain':'')+'&tier='+tier+(timing?'&profile=1':'')+(id==null?'':'&shadow_lamp='+id)+extra);
   await page.waitForFunction(()=>window.parallaxPlay||document.body.dataset.mode==='error',null,{timeout:60000});
   const meta=await page.evaluate(()=>({...document.getElementById('view').dataset,
     error:document.body.dataset.mode==='error'?document.getElementById('load').textContent:null}));

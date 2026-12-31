@@ -89,7 +89,9 @@ priv fn read_steps(mut out:Vec<Hold>,list:std.json.Value,least:u64) -> str {
                 turn=(whole(value,0,4095) ?? { return "Step $i: turn must be 0 to 4095, in 4096ths of a full turn." }).to_i32()
             } else if name=="tilt" {
                 tilt=(whole(value,-1024,1023) ?? { return "Step $i: tilt must be -1024 to 1023, in 4096ths of a full turn." }).to_i32()
-            } else { return "Step $i has an unknown field $name. Use ticks, x, z, dash, action, jump, turn and tilt." }
+            } else if name=="pick" {
+                hold.keys|=play.pick_bits((whole(value,1,play.MOST_OFFERS.to_i64()) ?? { return "Step $i: pick must be the number of an offer, 1 to ${play.MOST_OFFERS}." }).to_i32())
+            } else { return "Step $i has an unknown field $name. Use ticks, x, z, dash, action, jump, turn, tilt and pick." }
         }
         if turn>=0 { hold.keys|=play.look_units(turn,tilt) } else if tilt!=0 { return "Step $i: tilt needs turn." }
         if hold.ticks==0 { return "Step $i needs ticks." }
@@ -184,6 +186,7 @@ priv fn steps_json(steps:Vec<Hold>) -> str {
         if (h.keys&play.DASH)!=0 { out.push(",\"dash\":true") }
         if (h.keys&play.ACTION)!=0 { out.push(",\"action\":true") }
         if (h.keys&play.JUMP)!=0 { out.push(",\"jump\":true") }
+        if play.pick_of(h.keys)>0 { out.push(",\"pick\":${play.pick_of(h.keys)}") }
         if play.units_of(h.keys) is .Some((turn,tilt)) { out.push(",\"turn\":$turn,\"tilt\":$tilt") }
         out.push("}")
     }

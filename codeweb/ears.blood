@@ -1,0 +1,66 @@
+namespace codeweb
+
+// How a scene sounds, for the page: what the walls hold back, the beds of
+// ambience and the echo of the room. Everything is computed where the desktop
+// player computes it.
+
+/// How much the solids hold back of a sound at x y z, 0 to 1.
+@export("px_behind")
+pub fn behind(p:Page,land:u64,x:f64,y:f64,z:f64) -> f64 {
+    let l=if land==0 { play.Land {} } else { std.hot.box_take<play.Land>(land) }
+    let v=play.behind(p.w.state(),l,x,y,z)
+    if land!=0 { std.hot.box_put(land,move l) }
+    v
+}
+
+/// The nearest water that is heard: x, y, z and how loud.
+@export("px_brook")
+pub fn brook(p:Page,mut out:[f64]) -> u32 {
+    if out.len()!=4 { return 0 }
+    let v=play.brook(p.w.state())
+    for i in 0u64..4 { out[i]=v[i] }
+    1
+}
+
+/// The nine numbers of the system `room`, or those of a scene without it.
+@export("px_room")
+pub fn room(payload:[u8],mut out:[i32]) -> u32 {
+    if out.len()!=play.ROOM_WORDS { return 0 }
+    let v=play.room_in(payload)
+    for i in 0u64..play.ROOM_WORDS { out[i]=v[i] }
+    1
+}
+
+/// Wind, rain and insects for the weather of the picture.
+@export("px_airs")
+pub fn airs(room:[i32],rain:f64,night:f64,cloud:f64,seconds:f64,mut out:[f64]) -> u32 {
+    if room.len()!=play.ROOM_WORDS || out.len()!=3 { return 0 }
+    let r=[0i32;9]
+    for i in 0u64..play.ROOM_WORDS { r[i]=room[i] }
+    let v=play.beds(r,rain,night,cloud,seconds)
+    for i in 0u64..3 { out[i]=v[i] }
+    1
+}
+
+/// A bed of soundfile/beds.blood as a WAV file. Returns its size, and writes it when it fits.
+@export("px_bed")
+pub fn bed(kind:i32,mut out:[u8]) -> u32 {
+    if kind<0 || kind>=soundfile.BEDS { return 0 }
+    let form=soundfile.bed_form(kind)
+    let size=soundfile.HEADER+form.frames*2*form.channels.to_u64()
+    if out.len()==size {
+        let all=soundfile.bed(kind)
+        for i in 0u64..size { out[i]=all[i] }
+    }
+    size.to_u32()
+}
+
+/// The answer of a space to one click, left and right in turn. Returns its
+/// frames, and writes them when they fit.
+@export("px_echo")
+pub fn echo(space:i32,rate:f64,mut out:[f32]) -> u32 {
+    if space<0 || space.to_u64()>=soundfile.SPACES || !(rate>=8000.0 && rate<=192000.0) { return 0 }
+    let n=soundfile.echo_frames(space,rate)
+    if n>0 && out.len()==2*n { soundfile.echo_click(space,rate,mut out) }
+    n.to_u32()
+}

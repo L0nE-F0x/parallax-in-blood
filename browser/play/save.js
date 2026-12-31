@@ -1,7 +1,7 @@
 // PXSAVE02: 8 bytes of magic, SHA-256 of payload and State, then State as it lies in
 // memory. The desktop writes the same bytes to a file. Here they are base64.
 // A game with levels writes PXSAVE03, which also says where the run is.
-import {CARRY,Game,MAX_STATE,PLAYING,WON} from './host.js';
+import {CARRY,Game,GAME_DUMP,KEPT,MAX_STATE,PLAYING,WON} from './host.js';
 import {outset,possible,Run} from './levels.js';
 
 const HEAD=40,PLACE=16;
@@ -62,8 +62,8 @@ function envelope(magic,payload){
       out.set(seal(rest),8);out.set(rest,HEAD);
       return out;
     },
-    unwrap(bytes,least=0){
-      if(!(bytes instanceof Uint8Array)||bytes.length<=HEAD+least||bytes.length>HEAD+least+MAX_STATE)return null;
+    unwrap(bytes,least=0,extra=0){
+      if(!(bytes instanceof Uint8Array)||bytes.length<=HEAD+least||bytes.length>HEAD+least+extra+MAX_STATE)return null;
       for(let i=0;i<8;i++)if(bytes[i]!==magic.charCodeAt(i))return null;
       const rest=bytes.slice(HEAD),digest=seal(rest);
       for(let i=0;i<32;i++)if(bytes[8+i]!==digest[i])return null;
@@ -71,7 +71,7 @@ function envelope(magic,payload){
     }
   };
 }
-// The save of a game with one level holds the State bytes and nothing else.
+// One level packs the canonical dump, including the project’s own state when present.
 export function single(payload){
   const {wrap,unwrap}=envelope('PXSAVE02',payload);
   return {pack:wrap,unpack:bytes=>unwrap(bytes)};
@@ -86,6 +86,46 @@ function replayTick(game,c){
   if(!game.advance(c.x,c.z,c.buttons))throw new Error('A replay square was unavailable. Reload this export.');
   game.settle(true);game.learn();game.eventCount=0;
 }
+// Compare actual inputs and digests of two isolated Wasm players. The
+// desktop supplies a bounded digest prefix for both plans. Only the first
+// differing tick leaves the page, as a normal validated PXSAVE02 snapshot.
+// Field naming stays in Blood, including optional systems and signed zero.
+export function verifyPair(open,payload,seed,leftPlan,rightPlan,leftInput,rightInput,marks,world){
+  complete(world);
+  const left=marks?.left,right=marks?.right;
+  if(typeof left!=='string'||typeof right!=='string'||left.length!==right.length||
+     left.length<16||left.length>4097*16||left.length%16||!/^[0-9a-f]+$/.test(left)||!/^[0-9a-f]+$/.test(right))
+    throw new Error('Invalid comparison prefix. Rebuild bin/play and the browser tools together.');
+  const lands=world?new Map([[payload,world]]):undefined;
+  const a=new Game(open,payload,seed,null,lands);
+  let b;
+  try{
+    b=new Game(open,payload,seed,null,lands);
+    let firstInput=null;
+    for(let t=0;t<left.length/16;t++){
+      if(t){
+        if(t>leftPlan.ticks||t>rightPlan.ticks||a.status!==PLAYING||b.status!==PLAYING)
+          throw new Error('A browser recording stopped before the comparison tick.');
+        const x=leftInput(t-1),y=rightInput(t-1);
+        if(firstInput===null&&(x.x!==y.x||x.z!==y.z||x.buttons!==y.buttons))firstInput=t;
+        replayTick(a,x);replayTick(b,y);
+      }
+      if(a.tick!==t||b.tick!==t)throw new Error('Unexpected browser comparison tick.');
+      const l=a.digest(),r=b.digest(),start=t*16;
+      const side=l!==left.slice(start,start+16)?'left':r!==right.slice(start,start+16)?'right':null;
+      if(side||l!==r||start+16===left.length){
+        const result={through:t,first_input_tick:firstInput,left_digest:l,right_digest:r};
+        if(side)result.host_mismatch=side;
+        if(side||l!==r)result.snapshot=single(payload).pack((side==='left'?a:b).save());
+        return result;
+      }
+    }
+  }finally{
+    b?.dispose();
+    a.dispose();
+  }
+}
+
 // Share only the verified, fully loaded recording bytes. Each instance
 // builds its own land handle, residency requests, state and save data.
 export function verifyResume(open,payload,seed,ticks,input,at,world){
@@ -98,7 +138,6 @@ export function verifyResume(open,payload,seed,ticks,input,at,world){
   const original=new Game(open,payload,seed,null,lands);
   let resumed;
   try{
-    if(original.ownCode)throw new Error('Use a single level with built-in rules.');
     const initial=original.digest(),codec=single(payload);
     advance(original,at);
     if(original.status!==PLAYING)throw new Error('Save before the game ends.');
@@ -161,20 +200,37 @@ export function verifyCard(open,file,seed,parts,controls,after,worlds=[]){
 }
 // With levels it holds a run: {level, ticks, score, carried, state}.
 export function several(file,count){
-  const {wrap,unwrap}=envelope('PXSAVE03',file),head=PLACE+CARRY;
+  // PXSAVE04 is the same with what large worlds keep between the carried bytes and the State.
+  // PXSAVE05 includes the previous Game immediately after CARRY and a
+  // padded copy of the current Game after State, even on the first level.
+  const plain=envelope('PXSAVE03',file),kept=envelope('PXSAVE04',file),custom=envelope('PXSAVE05',file),head=PLACE+CARRY;
+  const worlds=KEPT*(count-1);
   return {
-    pack({level,ticks,score,carried,state}){
-      const rest=new Uint8Array(head+state.length),view=new DataView(rest.buffer);
-      [level,ticks,score,0].forEach((v,i)=>view.setUint32(i*4,v,true));
-      rest.set(carried,PLACE);rest.set(state,head);
-      return wrap(rest);
+    pack({level,ticks,score,carried,state,code}){
+      const more=carried.length-CARRY,rest=new Uint8Array(head+more+state.length),view=new DataView(rest.buffer);
+      [level,ticks,score,more].forEach((v,i)=>view.setUint32(i*4,v,true));
+      rest.set(carried,PLACE);rest.set(state,head+more);
+      return (code?custom:more?kept:plain).wrap(rest);
     },
     unpack(bytes){
-      const rest=unwrap(bytes,head);
+      const old=plain.unwrap(bytes,head),stock=old??kept.unwrap(bytes,head,worlds);
+      const rest=stock??custom.unwrap(bytes,head+GAME_DUMP,worlds);
       if(!rest)return null;
-      const view=new DataView(rest.buffer),[level,ticks,score,zero]=[0,4,8,12].map(at=>view.getUint32(at,true));
-      const run={level,ticks,score,carried:rest.slice(PLACE,head),state:rest.slice(head)};
-      return zero===0&&possible(run,count)?run:null;
+      const view=new DataView(rest.buffer),[level,ticks,score,more]=[0,4,8,12].map(at=>view.getUint32(at,true));
+      if(level<1||level>count||head+more>=rest.length||rest.length-head-more>MAX_STATE)return null;
+      if(stock){
+        if(old?more!==0:!more||more%KEPT||more>KEPT*(level-1))return null;
+      }else{
+        // The Blood reader checks both game's fields, level and type. Keep
+        // allocations bounded even before a run is offered to that reader.
+        const past=level>1?16+view.getUint32(head,true):0;
+        if(past>GAME_DUMP||more<past||(more-past)%KEPT||more-past>KEPT*(level-1)||rest.length-head-more<=GAME_DUMP)return null;
+        if(past&&(view.getUint32(head+4,true)!==level-1||
+          [8,12].some(i=>view.getUint32(head+i,true)!==view.getUint32(rest.length-GAME_DUMP+i,true))))return null;
+      }
+      const run={level,ticks,score,carried:rest.slice(PLACE,head+more),state:rest.slice(head+more)};
+      if(!stock)run.code=true;
+      return possible(run,count)?run:null;
     }
   };
 }
@@ -225,9 +281,14 @@ export function vault(name,form,storage=()=>globalThis.localStorage){
     known={...known,wins:profile.wins};
     return now;
   };
+  // The volumes belong to the person: every game of this site shares them, in
+  // the text that the desktop player keeps, four numbers from 0 to 10.
+  const loud='parallax.play.volumes',four=/^(?:(?:10|\d) ){3}(?:10|\d)$/;
   let locked=false;
   return {
     profile,refresh,
+    volumes:attempt(s=>{const text=s.getItem(loud);return four.test(text)?text.split(' ').map(Number):null;},[10,10,10,10]),
+    keepVolumes(values){attempt(s=>s.setItem(loud,values.join(' ')));},
     remember(){
       const now=refresh(),muted=profile.muted===known.muted?now.muted:profile.muted;
       attempt(s=>s.setItem(facts,JSON.stringify({...profile,muted})));known={...profile};

@@ -1,0 +1,243 @@
+namespace figures
+
+// What a body does by itself: ears, tails, hair and cloth trail behind it, and
+// somebody who stands breathes, shifts the weight, glances about and blinks.
+// All of it follows from the ticks and the ID, so a replay looks the same.
+priv const MOST_LOOSE:u64 = 48
+
+/// A joint that swings behind its parent.
+@derive(Copy)
+priv struct Loose {
+    joint:u64 = 0
+    arm:[f64;3] = [0.0;3]   // to the middle of what hangs on it, in the standing pose
+    long:f64 = 0.1          // from here to the end, in model heights
+    deep:u64 = 0            // how many like it are above
+    line:f64 = 1.0          // how many follow each other here
+    back:bool = false       // cloth on a back never swings into it
+}
+
+/// Words that name something loose. The whole word for an ear, since forearms end like one.
+priv fn hangs(key:str) -> bool {
+    for w in ["tail","plume","ear","hair","ponytail","pigtail","braid","cape","cloak","cloth","skirt","dress","coat","robe","scarf","ribbon","silk",
+              "antenna","feeler","mane","beard","tassel","fringe","feather","whisker","streamer","lace","tuft"] {
+        if key.starts_with(w) { return !key.starts_with("earth") }
+    }
+    false
+}
+
+/// Joints for springs, by name or, below the hips, by the shape of a tail.
+priv fn find_loose(b:Body,labels:Vec<Label>,parents:Vec<i32>,at:Vec<[f64;3]>,children:Vec<Vec<u64>>) -> Vec<Loose> {
+    let n=parents.len()
+    let kind:Vec<u8> = Vec.filled(n,0u8)    // 1 loose, 2 not
+    for l in b.legs { for j in [l.thigh,l.shin,l.ankle] { kind[j]=2 } }
+    for a in b.arms { kind[a[0]]=2; kind[a[1]]=2 }
+    for j in b.spine { kind[j]=2 }
+    if b.head>=0 { kind[b.head.to_u64()]=2 }
+    if b.hips>=0 { kind[b.hips.to_u64()]=2 }
+    let named=false
+    for j in b.order { if kind[j]==0 && parents[j]>=0 && hangs(labels[j].key) { kind[j]=1; if labels[j].key.starts_with("tail") { named=true } } }
+    if !named && b.hips>=0 {
+        for first in children[b.hips.to_u64()] {
+            let line:Vec<u64> = [first]
+            let end=first
+            while children[end].len()==1 && line.len()<16 { end=children[end][0]; line.push(end) }
+            let plain=children[end].is_empty() && line.len()>=3 && at[end][2]<at[first][2]-0.08 && at[first][2]<at[b.hips.to_u64()][2]+0.02
+            for j in line { if kind[j]!=0 { plain=false } }
+            if plain { for j in line { kind[j]=1 } }
+        }
+    }
+    let out:Vec<Loose> = []
+    let mine:Vec<i32> = Vec.filled(n,-1i32)
+    for j in b.order {
+        if kind[j]!=1 || out.len()>=MOST_LOOSE { continue }
+        let up=mine[parents[j].to_u64()]
+        mine[j]=out.len().to_i32()
+        out.push(Loose { joint:j,deep:if up>=0 { out[up.to_u64()].deep+1 } else { 0u64 },back:labels[j].key.starts_with("cape") || labels[j].key.starts_with("cloak") })
+    }
+    out
+}
+
+/// Arms and lengths, from the vertices that each joint holds. Without any it moves nothing.
+priv fn read_loose(mut m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) {
+    if m.body.loose.is_empty() { return }
+    let sum:Vec<[f64;4]> = Vec.filled(m.joints,[0.0f64;4])
+    let which:Vec<bool> = Vec.filled(m.joints,false)
+    for l in m.body.loose { which[l.joint]=true }
+    for v in 0u64..bones.len()/4 {
+        for k in 0u64..4 {
+            let (j,w)=(bones[v*4+k].to_u64(),weights[v*4+k].to_f64()/65535.0)
+            if w<0.05 || j>=m.joints || !which[j] { continue }
+            let q=carry3(load_pose(m.frames.view_of(),j*12),[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()])
+            sum[j]=[sum[j][0]+q[0]*w,sum[j][1]+q[1]*w,sum[j][2]+q[2]*w,sum[j][3]+w]
+        }
+    }
+    let kept:Vec<Loose> = []
+    let reach:Vec<f64> = Vec.filled(m.joints,0.0)
+    let below:Vec<f64> = Vec.filled(m.joints,0.0)
+    let i=m.body.loose.len()
+    while i>0 {
+        i-=1
+        let l=m.body.loose[i]
+        let s=sum[l.joint]
+        let up=m.parents[l.joint].to_u64()
+        if s[3]<=0.0 && reach[l.joint]<=0.0 { continue }
+        l.arm=if s[3]>0.0 { less([s[0]/s[3],s[1]/s[3],s[2]/s[3]],at[l.joint]) } else { less(at[l.joint],at[up]) }
+        if length3(l.arm)<0.003 { l.arm=less(at[l.joint],at[up]) }
+        let far=higher(length3(l.arm),0.004)
+        l.long=higher(2.0*far,reach[l.joint])
+        l.arm=plus([0.0;3],l.arm,1.0/far)
+        l.line=below[l.joint]+1.0+l.deep.to_f64()
+        reach[up]=higher(reach[up],l.long+length3(less(at[l.joint],at[up])))
+        below[up]=higher(below[up],below[l.joint]+1.0)
+        kept.push(l)
+    }
+    kept.reverse()
+    m.body.loose=move kept
+}
+
+/// One tick of all springs of a figure. `push` is the change of its speed and
+/// `air` the speed itself, both m/s in its own directions.
+priv fn sway_tick(mut f:Fig,m:Model,push:[f64;3],air:[f64;3],whirl:f64,share:f64,calm:f64) {
+    let n=m.body.loose.len()
+    if n==0 { return }
+    if f.sway.len()!=n { f.sway=Vec.filled(n,[Ease {};3]); f.sway_was=Vec.filled(n,[0.0f64;3]) }
+    for i in 0u64..n {
+        let l=m.body.loose[i]
+        let s=f.sway[i]
+        f.sway_was[i]=[s[0].at,s[1].at,s[2].at]
+        if share<=0.0 { f.sway[i]=[Ease {};3]; continue }
+        let long=bound(l.long*f.tall,0.12,2.5)
+        // What is long swings slowly, and the end of it later than its root.
+        let rate=bound(6.2/long.sqrt(),6.0,18.0)*(1.0-0.45*l.deep.to_f64()/l.line)
+        let kick=plus([0.0;3],cross3(l.arm,push),-0.8*share/(long*l.line.sqrt()))
+        // Air holds back what stands across it, and a turn leaves the end behind.
+        let fast=length3(air)
+        let goal=plus([0.0;3],cross3(l.arm,air),-share*0.030*fast/(1.0+0.12*fast)/higher(0.3,fast)/l.line.sqrt()*3.0)
+        let flat=(l.arm[0]*l.arm[0]+l.arm[2]*l.arm[2]).sqrt()
+        goal[1]-=share*0.10*f.spin*flat/l.line.sqrt()
+        kick[1]-=share*0.55*whirl*flat/l.line.sqrt()
+        if calm>0.0 {
+            let slow=wave(f,5.3,0.31+0.09*l.deep.to_f64())+0.5*wave(f,2.9,0.77)
+            goal[1]+=0.05*calm*slow*flat
+            goal[2]+=0.02*calm*slow*(1.0-flat)
+        }
+        for k in 0u64..3 {
+            let e=s[k]
+            e.going+=kick[k]
+            s[k]=settle(e,goal[k],rate,0.34)
+            if !(s[k].at.abs()<1.6) { s[k]=Ease { at:bound(s[k].at,-1.6,1.6) } }
+        }
+        f.sway[i]=s
+    }
+}
+
+/// How far each loose joint turns when `alpha` of the last tick is over.
+priv fn sway_of(m:Model,f:Fig,alpha:f64) -> Vec<[f64;3]> {
+    let out:Vec<[f64;3]> = []
+    if f.sway.len()!=m.body.loose.len() { return out }
+    for i in 0u64..f.sway.len() {
+        let l=m.body.loose[i]
+        let v=[0.0f64;3]
+        for k in 0u64..3 { v[k]=blend(f.sway_was[i][k],f.sway[i][k].at,alpha) }
+        let most=if l.line>1.0 { 0.34 } else { 0.6 }
+        let far=length3(v)
+        v=plus([0.0;3],v,most/(most+far))
+        if l.back {
+            let ahead=cross3(v,l.arm)[2]
+            if ahead>0.0 { v[0]*=0.15 }
+        }
+        out.push(v)
+    }
+    out
+}
+
+// ---- Standing ------------------------------------------------------------
+
+/// A slow wave between -1 and 1, different for everybody.
+priv fn wave(f:Fig,seconds:f64,shift:f64) -> f64 { play.sin_cos(part_of(f.alive.to_f64()/(120.0*seconds)+unlike(f.id)+shift)).0 }
+
+@overflow(wrap)
+priv fn luck(id:u32,at:u32,what:u32) -> f64 { unlike((id*7919+at)*31+what) }
+
+/// 1 for an idle clip that hardly moves, less for one that is alive by itself.
+priv fn read_calm(mut m:Model) {
+    let t=m.takes[IDLE]
+    let most=0.0f64
+    let parts:Vec<u64> = []
+    if m.body.head>=0 { parts.push(m.body.head.to_u64()) }
+    if m.body.hips>=0 { parts.push(m.body.hips.to_u64()) }
+    for j in parts {
+        let (low,high)=([1e9f64;3],[-1e9f64;3])
+        for k in 0u64..=t.steps {
+            // The joint and a point in front of it, so a turn counts too.
+            let q=carry3(load_pose(m.frames.view_of(),(t.first+k)*m.joints*12+j*12),plus(m.bind[j],[0.0,0.0,1.0],0.1))
+            for r in 0u64..3 { low[r]=lower(low[r],q[r]); high[r]=higher(high[r],q[r]) }
+        }
+        most=higher(most,length3(less(high,low)))
+    }
+    m.calm=blend(1.0,0.35,soft((most-0.004)/0.03))
+    if m.body.eyes>=0 {
+        let (low,high)=(1e9f64,0.0f64)
+        for k in 0u64..=t.steps {
+            let e=load_pose(m.frames.view_of(),((t.first+k)*m.joints+m.body.eyes.to_u64())*12)
+            let tall=length3([e[1],e[5],e[9]])
+            low=lower(low,tall); high=higher(high,tall)
+        }
+        m.winks=low<0.6*high
+    }
+}
+
+/// Breath, weight and lids of this tick, before it is drawn.
+priv fn live_tick(mut f:Fig,m:Model,tune:play.Tune) -> [f64;4] {
+    f.alive=if f.alive>=1000000000 { 0i32 } else { f.alive+1 }
+    let stands=f.shown==IDLE && f.grounded && f.act_share<=0.0
+    f.still=bound(f.still+(if stands { 0.012 } else { -0.05 }),0.0,1.0)
+    let k=soft(f.still)*m.calm*tune.life
+    // In shorter than out. Someone who just ran breathes faster and deeper.
+    f.tired=bound(f.tired+(if f.speed>2.2*f.tall.sqrt() { 0.0018 } else { -0.0022 }),0.0,1.0)
+    let quick=(0.24+0.30*f.tired)*bound((1.6/higher(0.2,f.tall)).sqrt(),0.7,1.8)
+    f.breath=part_of(f.breath+quick/120.0)
+    let u=if f.breath<0.4 { f.breath/0.4*0.5 } else { 0.5+(f.breath-0.4)/0.6*0.5 }
+    let air=0.5-0.5*play.sin_cos(part_of(u+0.25)).0
+    let side=0.7*wave(f,9.7,0.1)+0.3*wave(f,4.1,0.6)
+    let lids=0.0
+    if m.body.eyes>=0 && tune.blink && f.shown!=DIE && !(m.winks && f.shown==IDLE) {
+        // One in every 3.2 s, sometimes twice.
+        let slot=(f.alive/384).to_u32()
+        let at=(f.alive%384).to_f64()-20.0-luck(f.id,slot,1)*330.0
+        lids=shut(at)
+        if luck(f.id,slot,2)<0.22 { lids=higher(lids,shut(at-26.0)) }
+    }
+    [air*k*(1.0+0.8*f.tired),side*k,k,lids]
+}
+
+priv fn shut(at:f64) -> f64 { if at<0.0 || at>16.0 { 0.0 } else if at<5.0 { soft(at/5.0) } else if at<7.0 { 1.0 } else { 1.0-soft((at-7.0)/9.0) } }
+
+/// Where somebody looks who has nothing to look at: mostly ahead, now and then aside.
+priv fn glance(f:Fig,m:Model,tune:play.Tune) -> [f64;2] {
+    let k=soft(f.still*1.5-0.5)*m.calm*tune.life
+    if k<=0.0 { return [0.0;2] }
+    let late=(luck(f.id,0,5)*300.0).to_i32()
+    let slot=((f.alive+late)/290).to_u32()
+    if luck(f.id,slot,3)<0.45 { return [0.0;2] }
+    let a=luck(f.id,slot,4)*2.0-1.0
+    [k*(0.18*(if a<0.0 { -1.0 } else { 1.0 })+0.42*a),k*0.16*(luck(f.id,slot,6)*2.0-1.0)]
+}
+
+/// Press the eyes flat, along the up of the head.
+priv fn blink(m:Model,mut rows:[f32],lids:f64) {
+    if m.body.eyes<0 || lids<=0.001 { return }
+    let j=m.body.eyes.to_u64()
+    let mine=load_pose(rows,j*12)
+    let p=carry3(mine,m.bind[j])
+    let h=load_pose(rows,(if m.body.head>=0 { m.body.head.to_u64() } else { j })*12)
+    let u=[h[1],h[5],h[9]]
+    u=plus([0.0;3],u,1.0/higher(1e-9,length3(u)))
+    let k=0.92*lids
+    let s=whole_pose()
+    for r in 0u64..3 {
+        for c in 0u64..3 { s[r*4+c]-=k*u[r]*u[c] }
+        s[r*4+3]=k*u[r]*dot3(u,p)
+    }
+    store_pose(mut rows,j*12,chain(s,mine))
+}

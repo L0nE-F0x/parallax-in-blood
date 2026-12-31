@@ -17,11 +17,17 @@ pub struct Surround {
     folder:str = ""
     hash:[u8;32] = [0u8;32]
     quality:i32 = 2
+    pick:bool = false                   // Studio, whose mouse hits triangles
+    sways:Vec<(i32,i32)> = []           // models that the scene decides about, see play/sway.blood
+    far:Vec<FarEdit> = []               // its changes that no file has yet
+    far_turn:u32 = 0
+    priv far_revision:i32 = -1
     priv x:f64 = 0.0
     priv z:f64 = 0.0
     priv at:u64 = 0
     priv next_ticket:u32 = 1
     priv told:str = ""
+    priv raised:Vec<bool> = []          // Studio: squares whose heights it knows, see surround_ground
 }
 
 /// The SHA-256 of the index beside a scene, zeros without a world.
@@ -38,7 +44,7 @@ pub fn scene_world(root:str,scene:str) -> Result<(str,[u8;32]),str> needs { std.
     let folder=world_folder(scene)
     if root.is_empty() || (try std.sys.Fs.lstat("$root/$folder/index.pxr")) is .Err(_) { return .Ok(("",[0u8;32])) }
     match world_index(root,folder) {
-        .Ok(w) => .Ok((move folder,w.hash))
+        .Ok(w) => .Ok((move folder,w[0].hash))
         .Err(problem) => .Err(move problem)
     }
 }
@@ -68,6 +74,7 @@ pub fn surround_open(mut s:Surround,root:str,folder:str,hash:[u8;32],models:Vec<
         .Ok(host) => {
             if host.world.hash!=hash { WorldView.close(); s.told="$folder changed since the game was started. Start it again."; return s.told.clone() }
             host.next_ticket=s.next_ticket
+            host.pick=s.pick
             s.hosts.push(move host)
             s.at=0
             ""
@@ -104,7 +111,46 @@ pub fn surround_step(mut s:Surround,x:f64,z:f64,reads:std.sync.Channel<RegionJob
     s.x=x
     s.z=z
     s.at=now
-    if region_step(mut s.hosts[0],reads,builds,parcels,view) { "" } else { s.hosts[0].problem.clone() }
+    if !region_step(mut s.hosts[0],reads,builds,parcels,view) { return s.hosts[0].problem.clone() }
+    far_lay(mut s.hosts[0],s.far,s.far_turn)
+    ""
+}
+
+/// Studio places, picks and frames on a grid of heights with the same lines
+/// and triangles as the land of a world, see play/terrain.blood. This writes the
+/// squares that have come in since the last call into it. True when it changed.
+pub fn surround_ground(mut s:Surround,mut heights:Vec<f32>) -> bool {
+    let flat=surface.GRID_Y.to_f32()
+    if s.hosts.is_empty() || s.hosts[0].world.land==0 {
+        if s.raised.is_empty() { return false }
+        s.raised=[]
+        for i in 0u64..heights.len() { heights[i]=flat }
+        return true
+    }
+    let rows=s.hosts[0].land.len()
+    let changed=false
+    if s.raised.len()!=rows {
+        // Another world. What it does not have yet is flat for a moment.
+        changed=!s.raised.is_empty()
+        if changed { for i in 0u64..heights.len() { heights[i]=flat } }
+        s.raised=Vec.filled(rows,false)
+    }
+    let side=surface.SIDE.to_i32()
+    let wide=65i32
+    for n in 0u64..rows {
+        if s.raised[n] || s.hosts[0].land[n].is_empty() { continue }
+        s.raised[n]=true
+        changed=true
+        let r=s.hosts[0].world.rows[n]
+        let x=(r.rx*128-64+2048)/2
+        let z=(r.rz*128-64+2048)/2
+        for k in 0i32..wide { for i in 0i32..wide {
+            if x+i>=0 && x+i<side && z+k>=0 && z+k<side {
+                heights[((z+k)*side+x+i).to_u64()]=flat+s.hosts[0].land[n][(k*wide+i).to_u64()].to_f32()*0.01
+            }
+        } }
+    }
+    changed
 }
 
 /// For a picture: wait until everything in sight is there.
@@ -124,6 +170,12 @@ pub fn surround_settle(mut s:Surround,x:f64,z:f64,reads:std.sync.Channel<RegionJ
     "The world did not load. ${s.hosts[0].problem}"
 }
 
+/// Which models the wind bends, in the scene and around it.
+priv fn surround_sways(mut s:Surround,systems:Vec<play.Table>,leafy:[bool;24]) -> bool needs { Desktop } {
+    s.sways=play.sways_of(systems)
+    Desktop.sways(play.sways_24(systems,leafy))==0
+}
+
 /// Let the ground end where the loaded world ends, seen from this place.
 priv fn stage_reach(mut rows:Vec<f32>,x:f64,z:f64,sight:f64) {
     rows[35]=sight.to_f32()
@@ -136,28 +188,43 @@ priv fn stage_reach(mut rows:Vec<f32>,x:f64,z:f64,sight:f64) {
 pub fn surround_show(mut s:Surround,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64) -> bool needs { WorldView } {
     // Studio can retain the same streamed world after Stop.
     let clear:Vec<u32> = []
-    surround_render(mut s,mut rows,eye,lens,aspect,x,z,clear)
+    if !s.hosts.is_empty() && !surround_actors(mut s.hosts[0],clear) { return false }
+    surround_render(mut s,mut rows,eye,lens,aspect,x,z,clear,0)
 }
 
 priv fn surround_game(mut s:Surround,state:play.State,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64) -> bool needs { WorldView } {
     if s.hosts.is_empty() { return true }
-    let hidden=[0u32;192]
+    let hidden=[0u32;384]
     let count=play.removed_scenery(state,mut hidden).to_u64()
-    surround_render(mut s,mut rows,eye,lens,aspect,x,z,hidden[0..3*count])
+    let bits=[0u32;512]
+    let none:Vec<u32> = []
+    let acting=play.absent_actors(state,mut bits)
+    if !surround_actors(mut s.hosts[0],if acting { bits[0..512] } else { none.view_of() }) { return false }
+    surround_render(mut s,mut rows,eye,lens,aspect,x,z,hidden[0..3*count],state.tick)
+}
+
+// The game draws these things itself while they act.
+priv fn surround_actors(mut host:RegionHost,bits:[u32]) -> bool {
+    regions.project_actors(mut host.stream,host.world,bits)==regions.OK
 }
 
 priv fn surround_projection(mut host:RegionHost,hidden:[u32]) -> bool {
     regions.project_game(mut host.stream,host.world,hidden)==regions.OK
 }
 
-priv fn surround_render(mut s:Surround,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64,hidden:[u32]) -> bool needs { WorldView } {
+priv fn surround_render(mut s:Surround,mut rows:Vec<f32>,eye:[f64;5],lens:f64,aspect:f64,x:f64,z:f64,hidden:[u32],tick:u32) -> bool needs { WorldView } {
     if s.hosts.is_empty() { return true }
     if !surround_projection(mut s.hosts[0],hidden) { return false }
     let sight=s.hosts[0].sight
     stage_reach(mut rows,x,z,sight)
+    // Row 9 draws the edge of the field. Here the land goes on behind it.
+    rows[38]=0.0
+    rows[39]=0.0
     let c=region_camera(eye[0],eye[1],eye[2],eye[3],eye[4],aspect,lens,WORLD_SIGHT)
     let (dx,dz)=(eye[0]-x,eye[2]-z)
-    region_show(mut s.hosts[0],c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],(dx*dx+dz*dz).sqrt())
+    // Rows 11 and 18 say where the player stands and for whom things open.
+    region_cover(mut s.hosts[0],c,[rows[44].to_f64(),rows[45].to_f64(),rows[46].to_f64(),rows[75].to_f64()],tick)
+    region_show(mut s.hosts[0],c,[rows[4].to_f64(),rows[5].to_f64(),rows[6].to_f64()],(dx*dx+dz*dz).sqrt(),[rows[3].to_f64(),rows[98].to_f64()],s.sways.view_of())
 }
 
 /// Squares that the rules asked for. True when the tick can run now.
@@ -176,7 +243,7 @@ pub fn land_read(mut land:play.Land,w:regions.World,folder:str) -> str needs { s
         let raw=std.sys.Fs.read_regular_bounded_nofollow(path,regions.SCENE_BYTES) ?? return "Cannot read $path."
         let code=regions.read_region(w,n,raw.view_of(),mut items.view_of_mut())
         if code!=regions.OK { return "$path: ${regions.reason(code)}" }
-        land.put(n,squares.blocks_of(w,items.view_of()[0..r.count.to_u64()]))
+        squares.settle(mut land,w,n,items.view_of()[0..r.count.to_u64()],regions.read_ground(raw.view_of()).view_of())
     }
     ""
 }

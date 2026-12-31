@@ -1,0 +1,154 @@
+namespace soundfile
+
+// The answer of a room: a few early reflections, then eight delays that feed
+// each other through soft filters. The desktop runs it live. The browser asks
+// for its answer to one click and lets the audio thread fold that with the
+// sound, which is the same room to the last bit that matters.
+pub const SPACES:u64 = 6               // none, outside, wood, room, hall, cave: play.SPACES
+
+// Size 1 is a big living room. Seconds to fall by 60 dB, where treble ends,
+// milliseconds before the first answer, share of that against the tail, and
+// loudness of all beside the dry sound.
+priv struct Place { size:f64 = 1.0, fall:f64 = 0.5, treble:f64 = 5000.0, first:f64 = 5.0, early:f64 = 0.5, loud:f64 = 0.0 }
+
+priv fn place_of(space:i32) -> Place {
+    match space {
+        1 => Place { size:1.9,fall:0.7,treble:2200.0,first:34.0,early:1.6,loud:0.15 }
+        2 => Place { size:1.5,fall:1.0,treble:3200.0,first:17.0,early:1.1,loud:0.26 }
+        3 => Place { size:0.55,fall:0.45,treble:6500.0,first:3.0,early:0.9,loud:0.30 }
+        4 => Place { size:1.6,fall:2.1,treble:5200.0,first:18.0,early:0.6,loud:0.40 }
+        5 => Place { size:2.1,fall:3.4,treble:2700.0,first:27.0,early:0.5,loud:0.58 }
+        _ => Place {}
+    }
+}
+
+priv const LINES:[f64;8] = [0.0297,0.0341,0.0379,0.0411,0.0443,0.0497,0.0532,0.0571]
+priv const EARLY:[f64;6] = [0.0,0.0067,0.0113,0.0191,0.0236,0.0317]
+priv const EARLY_SIDE:[f64;6] = [0.35,-0.75,0.8,-0.5,0.6,-0.9]
+priv const EARLY_LOUD:[f64;6] = [0.5,0.42,0.36,0.3,0.26,0.2]
+priv const SPREAD:[f64;2] = [0.0047,0.0071]
+
+pub struct Echo {
+    space:i32 = 0
+    buffer:Vec<f32> = []               // all delays, one behind the other
+    from:[u64;11] = [0;11]             // eight lines, two spreaders, the way in
+    size:[u64;11] = [1;11]
+    at:[u64;11] = [0;11]
+    low:[f32;8] = [0.0;8]
+    keep:[f32;8] = [0.0;8]
+    damp:f32 = 0.5
+    tap:[u64;6] = [0;6]
+    tap_left:[f32;6] = [0.0;6]
+    tap_right:[f32;6] = [0.0;6]
+    wait:u64 = 0                       // from the way in to the lines
+    gain:f32 = 0.0
+}
+
+/// An empty room. Its loudness is measured once with a click.
+pub fn echo_new(space:i32,rate:f64) -> Echo {
+    let e=echo_raw(space,rate)
+    if space<=0 { return e }
+    let click=e.clone()
+    let sum=0.0f64
+    let v=[0.0f32;256]
+    let out=[0.0f32;512]
+    v[0]=1.0
+    for _ in 0u64..(place_of(space).fall*rate).to_u64()/256 {
+        for i in 0u64..512 { out[i]=0.0 }
+        echo_add(mut click,v,1.0,mut out)
+        v[0]=0.0
+        for x in out { sum+=(x*x).to_f64() }
+    }
+    e.gain=(place_of(space).loud/(sum*0.5).sqrt()).to_f32()
+    e
+}
+
+priv fn echo_raw(space:i32,rate:f64) -> Echo {
+    let p=place_of(space)
+    let e=Echo { space,gain:1.0 }
+    if space<=0 { return e }
+    let sum=0u64
+    for i in 0u64..11 {
+        let n=if i<8 { LINES[i]*p.size*rate } else if i<10 { SPREAD[i-8]*rate } else { (p.first*0.001+0.035*p.size+0.02)*rate }
+        // Odd lengths, so that the lines do not meet.
+        e.size[i]=n.to_u64()|1
+        e.from[i]=sum
+        sum+=e.size[i]
+    }
+    e.buffer=Vec.filled(sum,0.0f32)
+    for i in 0u64..8 { e.keep[i]=(10.0f64).pow(-3.0*e.size[i].to_f64()/rate/p.fall).to_f32() }
+    e.damp=(1.0-(-2.0*std.f64.PI*p.treble/rate).exp()).to_f32()
+    for i in 0u64..6 {
+        e.tap[i]=((p.first*0.001+EARLY[i]*p.size)*rate).to_u64()
+        e.tap_left[i]=(EARLY_LOUD[i]*(1.0-EARLY_SIDE[i])*p.early).to_f32()
+        e.tap_right[i]=(EARLY_LOUD[i]*(1.0+EARLY_SIDE[i])*p.early).to_f32()
+    }
+    e.wait=((p.first*0.001+0.012*p.size)*rate).to_u64()
+    e
+}
+
+@inline priv fn late(e:Echo,k:u64,n:u64) -> f32 {
+    let at=e.at[k]+e.size[k]-n
+    e.buffer[e.from[k]+(if at>=e.size[k] { at-e.size[k] } else { at })]
+}
+
+/// Adds the answer to `v` to a block of interleaved stereo.
+pub fn echo_add(mut e:Echo,v:[f32],loud:f32,mut out:[f32]) {
+    if e.space<=0 { return }
+    let gain=e.gain*loud
+    for i in 0u64..v.len() {
+        // The oldest value of a line is where the next one goes.
+        e.buffer[e.from[10]+e.at[10]]=v[i]+0.00000000001
+        let (left,right)=(0.0f32,0.0f32)
+        for k in 0u64..6 {
+            let x=late(e,10,e.tap[k])
+            left+=x*e.tap_left[k]
+            right+=x*e.tap_right[k]
+        }
+        let x=late(e,10,e.wait)
+        for k in 8u64..10 {
+            let old=e.buffer[e.from[k]+e.at[k]]
+            let next=x-0.6*old
+            e.buffer[e.from[k]+e.at[k]]=next
+            x=old+0.6*next
+        }
+        let sum=0.0f32
+        let y=[0.0f32;8]
+        for k in 0u64..8 {
+            let old=e.buffer[e.from[k]+e.at[k]]
+            e.low[k]+=e.damp*(old-e.low[k])
+            y[k]=e.low[k]*e.keep[k]
+            sum+=y[k]
+        }
+        left+=y[0]-y[2]+y[4]-y[6]
+        right+=y[1]-y[3]+y[5]-y[7]
+        sum*=0.25
+        for k in 0u64..8 { e.buffer[e.from[k]+e.at[k]]=y[k]-sum+(if k%2==0 { x } else { -x })*0.35 }
+        for k in 0u64..11 { e.at[k]=if e.at[k]+1==e.size[k] { 0u64 } else { e.at[k]+1 } }
+        out[2*i]+=left*gain
+        out[2*i+1]+=right*gain
+    }
+}
+
+/// Frames of `echo_click` until nothing is left to hear.
+pub fn echo_frames(space:i32,rate:f64) -> u64 { if space<=0 { 0u64 } else { ((place_of(space).fall*1.15+0.15)*rate).to_u64() } }
+
+/// The answer to one click, left and right in turn, for a host that folds.
+pub fn echo_click(space:i32,rate:f64,mut out:[f32]) {
+    let e=echo_new(space,rate)
+    let n=out.len()/2
+    let part=[0.0f32;512]
+    let v=[0.0f32;256]
+    v[0]=1.0
+    let at=0u64
+    while at<n {
+        for i in 0u64..512 { part[i]=0.0 }
+        echo_add(mut e,v,1.0,mut part)
+        v[0]=0.0
+        for i in 0u64..std.num.min(256u64,n-at) {
+            out[2*(at+i)]=part[2*i]
+            out[2*(at+i)+1]=part[2*i+1]
+        }
+        at+=256
+    }
+}

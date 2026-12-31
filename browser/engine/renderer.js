@@ -3,21 +3,42 @@
 import {vertex,fragment,depth} from './programs.js';
 import {lookAt,perspective,multiply,normalize,transform,vertexData} from './scene.js';
 
+// Asking for the result of a shader waits for it. Whoever needs several
+// programs starts them all first, and the driver works on them side by side.
+const early=new WeakMap();
+function begin(gl,vs,fs){
+  const id=gl.createProgram(),parts=[[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]].map(([stage,text])=>{
+    const s=gl.createShader(stage);
+    gl.shaderSource(s,text);gl.compileShader(s);gl.attachShader(id,s);
+    return s;
+  });
+  gl.linkProgram(id);
+  return {id,parts};
+}
+// Start programs that program() will ask for with the same texts.
+export function ahead(gl,pairs){
+  const started=early.get(gl)??new Map();early.set(gl,started);
+  for(const [vs,fs] of pairs){
+    const key=vs+'\0'+fs;
+    if(!started.has(key))started.set(key,begin(gl,vs,fs));
+  }
+}
+// Forget what nobody asked for, and everything of a context that was lost.
+export function tidy(gl){
+  for(const {id,parts} of early.get(gl)?.values()??[]){for(const s of parts)gl.deleteShader(s);gl.deleteProgram(id);}
+  early.delete(gl);
+}
 export function program(gl,vs,fs){
-  const result=gl.createProgram();
+  const started=early.get(gl),key=vs+'\0'+fs,{id,parts}=started?.get(key)??begin(gl,vs,fs);
+  started?.delete(key);
   try{
-    for(const [stage,text] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
-      const s=gl.createShader(stage);
-      try{
-        gl.shaderSource(s,text);gl.compileShader(s);
-        if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw new Error(gl.getShaderInfoLog(s));
-        gl.attachShader(result,s);
-      }finally{gl.deleteShader(s);}
+    if(!gl.getProgramParameter(id,gl.LINK_STATUS)){
+      const broken=parts.find(s=>!gl.getShaderParameter(s,gl.COMPILE_STATUS));
+      throw new Error(broken?gl.getShaderInfoLog(broken):gl.getProgramInfoLog(id));
     }
-    gl.linkProgram(result);
-    if(!gl.getProgramParameter(result,gl.LINK_STATUS))throw new Error(gl.getProgramInfoLog(result));
-    return result;
-  }catch(error){gl.deleteProgram(result);throw error;}
+    return id;
+  }catch(error){gl.deleteProgram(id);throw error;}
+  finally{for(const s of parts)gl.deleteShader(s);}
 }
 const white=[1,1,1], black=[0,0,0];
 const daylight={sky:[1.91,2.01,2.16],ground:[.78,.81,1.1],sun:[2.5,2.22,1.82],fog:[.47,.76,.96],near:14,far:130};

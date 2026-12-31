@@ -4,7 +4,7 @@ namespace play
 pub fn start(mut s:State,payload:[u8],seed:u32) -> bool {
     let .Some(pair)=unpack(payload) else { return false }
     s=State { seed }
-    build(mut s,pair.0,pair.1)
+    build(mut s,pair.0,pair.1,world_hash(payload))
     true
 }
 
@@ -52,7 +52,7 @@ priv fn usual_range(role:i32,motion:i32) -> i32 {
 
 priv fn seconds(ticks_of_tenths:i32) -> u32 { (ticks_of_tenths*12).to_u32() }
 
-priv fn build(mut s:State,doc:Doc,extents:[i32]) {
+priv fn build(mut s:State,doc:Doc,extents:[i32],hash:[u8;32]) {
     for i in 0u64..26 { s.settings[i]=doc.settings[i] }
     s.count=doc.items.len().to_u32()
     s.base=s.count
@@ -123,8 +123,10 @@ priv fn build(mut s:State,doc:Doc,extents:[i32]) {
             let n=doc.rules[i][k]
             // Scene references become table positions, 0 for none. A
             // streamed item keeps its actual ID, even outside a live cell.
-            let scene=(k==1 && doc.rules[i][0]!=ON_PHASE) || (k==4 && doc.rules[i][3]!=REMOVE_SCENERY)
-            s.rules[i*RULE_COLUMNS+k]=if scene { index.get_cloned(n) ?? 0 } else { n }
+            let scene=(k==1 && doc.rules[i][0]!=ON_PHASE) || (k==4 && !world_action(doc.rules[i][3]))
+            // One actor of the world has a negative number, see roam.blood.
+            let other=if k==1 && n>0 && streamed_subject(doc,doc.rules[i]) { -n } else { 0 }
+            s.rules[i*RULE_COLUMNS+k]=if scene { index.get_cloned(n) ?? other } else { n }
         }
     }
     s.health=s.settings[14].to_u32()
@@ -134,6 +136,7 @@ priv fn build(mut s:State,doc:Doc,extents:[i32]) {
     s.grounded=1
     s.by_look=if doc.settings[26]==FIRST_PERSON { 1 } else { 0 }
     s.no_ground=if doc.settings[33]==5 { 1 } else if doc.settings[41]==1 { 2 } else { 0 }
+    start_parts(mut s,doc,hash)
     stand_clear(mut s,Land {})
     let log=HitLog { enabled:false }
     settle(mut s,mut log)

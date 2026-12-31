@@ -37,6 +37,19 @@ priv fn down(n:i32) -> i32 { down(n+1)+down(n+2) }
 """
 
 
+# The Garden, Cave and Roof remain playable with their original controls.
+# Level 2 pays 22 only after one visit. Lose those stamps and it pays 21.
+STAMPS = """namespace game
+@derive(bind.Pack)
+pub struct Game { pub stamps:Vec<u32> = [] }
+pub fn begin(mut w:play.World,mut g:Game,level:u32) {
+    g.stamps.push(level)
+    w.add_score(level.to_i32()*10+g.stamps.len().to_i32())
+}
+pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) { w.step(keys) }
+"""
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux SDL offscreen integration")
 class CodeOnTheDesktop(unittest.TestCase):
     setUpClass = classmethod(flow.PlayFlow.setUpClass.__func__)
@@ -101,6 +114,32 @@ class CodeOnTheDesktop(unittest.TestCase):
         got = self.film(game, "--game-replay", steps=steps)
         self.assertEqual((got["ticks"], got["digest"]), (want["ticks"], want["digest"]))
 
+    def test_a_large_world_loads_around_the_code(self):
+        """In the window, where squares come from the disk while the player walks."""
+        import parallax_mcp as bridge
+        import project_mcp as project
+        with mock.patch.object(project, "render", lambda *a, **k: None), mock.patch.dict(os.environ, PARALLAX_PROJECTS=str(self.scratch / "library")):
+            server = bridge.Server()
+            server.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}})
+            def call(name, **args):
+                got = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "project_" + name, "arguments": {"project": "Wide", **args}}})["result"]
+                self.assertFalse(got.get("isError"), got)
+                return got["structuredContent"]
+            root = self.scratch / "library/Wide"
+            shutil.rmtree(root, ignore_errors=True)
+            call("create", template="wide", world="grid")
+            call("patch", revision=project.Project(root).revision, operations=[
+                {"op": "land", "do": "noise", "x": 0, "z": 0, "radius": 500, "height": 7, "size": 90, "falloff": .3}])
+        shutil.rmtree(self.project)
+        shutil.copytree(root, self.project)
+        # A point a second for whoever stands on the ground that the code sees.
+        self.write(CODE.replace("if w.every(60) {", "let p=w.player()\n    if w.every(60) && w.scenery(p.x,p.z,60.0).len()>0 && (p.y-w.ground(p.x,p.z)).abs()<0.4 {"))
+        self.build()
+        self.play("--play-project", "wait 3\nexpect menu 1\nkey Return\nwait 60\ndown D\nwait 600\nup D\nexpect menu 0\nexpect score 20 400\nquit\nwait 3\n")
+        self.play("--play-project", "wait 3\nexpect saved 1\nkey Return\nwait 2\nexpect menu 0\nexpect score 20 400\nwait 30\nquit\nwait 3\n")
+        self.assertEqual(self.left_over(), [])
+
     def test_a_player_goes_on_after_a_save_and_after_a_mistake(self):
         self.build()
         self.play("--play-project", "wait 3\nexpect menu 1\nkey Return\nwait 100\nexpect score 9 12\nquit\nwait 3\n")
@@ -149,10 +188,53 @@ class CodeOnTheDesktop(unittest.TestCase):
         self.build()
         why = self.film(ROOT / "bin/parallax", "--game-replay", self.project, steps=steps, code=3)
         self.assertRegex(why, r"stopped the game after tick 1\d\d\. .*is not there")
+
+    def test_custom_levels_in_studio_and_the_player(self):
         flow.PlayFlow.three_levels(self)
-        done = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/player.py"), str(self.project)], env=self.env, capture_output=True, text=True)
-        self.assertIn("one level so far", done.stderr)
-        self.assertIn("one level so far", self.play("--project", "wait 5\nkey F5\nwait 3\nexpect playing 0\nquit\nwait 3\n"))
+        self.write(STAMPS)
+        built = self.build()
+        self.play("--project", "wait 5\nkey F5\nwait 8\nexpect playing 1\nexpect score 11\nclick 202\nwait 3\nexpect playing 0\nquit\nwait 2\n")
+        f = flow.PlayFlow
+        self.play("--play-project", f.TO_CARD + "expect score 12\nquit\nwait 3\n")
+        save, = self.saves()
+        self.assertEqual((save.read_bytes()[:8], save.read_bytes()[40]), (b"PXSAVE05", 2))
+        self.play("--play-project", "wait 3\nexpect saved 1\nkey Return\nwait 3\nexpect level 2\nexpect score 22\nexpect sum 34\n"
+                  + f.TO_CHECKPOINT + f.INTO_SPIKES + "expect back -1\nkey Return\nwait 3\nexpect level 2\nexpect score 22\n"
+                  "key R\nwait 3\nexpect level 2\nexpect score 22\nexpect sum 34\ndown W\nuntil menu 5\nup W\n"
+                  "wait 40\nkey Space\nwait 3\nexpect level 3\nexpect score 33\ndown W\nuntil menu 3\nup W\n"
+                  "expect sum 69\nquit\nwait 3\n")
+        self.assertEqual(self.saves(), [])
+        self.assertEqual(self.left_over(), [])
+        plan, book = self.scratch / "levels.json", self.scratch / "levels.pxg"
+        plan.write_text(json.dumps({"levels": [{"steps": [{"ticks": 800, "z": -100}]}]*3}))
+        self.tool(built["play"], "pack", *(self.project / s for s in ("scene.pxs", "levels/cave.pxs", "levels/roof.pxs")),
+                  *(self.project / "models" / m for m in ("lookout.glb", "rowboat.glb")), "--out", book)
+        want = self.tool(built["play"], "replay", book, plan, "--seed", 4)
+        self.assertEqual((want["status"], want["level"], want["score"]), ("won", 3, 69))
+        out = self.scratch / "levels-export"
+        made = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools/player.py"), str(self.project), "--out", str(out)],
+                              env=self.env, capture_output=True, text=True, timeout=180)
+        self.assertEqual(made.returncode, 0, made.stderr[-800:])
+        self.addCleanup(shutil.rmtree, out)
+        self.assertEqual((out / "bin/code").read_bytes(), Path(built["play"]).read_bytes())
+        self.assertEqual([p for p in out.rglob("*") if p.suffix == ".blood"], [])
+        game = next(p for p in (out / "bin").iterdir() if p.name not in ("code", "player.px"))
+        for host in ("parallax", "player", "export"):
+            film = self.scratch / ("cards-" + host)
+            film.mkdir()
+            if host == "export":
+                shutil.rmtree(self.scratch / "data")
+                args = (game, "--game-replay")
+            else:
+                args = (ROOT / "bin" / host, "--game-replay", self.project)
+            got = self.tool(*args, "--plan", plan, "--frames", "title,1-10,1-card,2-0,2-card,3-0,end",
+                            "--out", film, "--size", "800x450", "--seed", 4)
+            for key in ("status", "level", "score", "digest", "ticks"):
+                self.assertEqual(got[key], want[key], (host, key))
+            self.assertEqual([row["digest"] for row in got["levels"]], [row["digest"] for row in want["levels"]])
+            if os.environ.get("PARALLAX_PICTURES"):
+                shutil.copytree(film, Path(os.environ["PARALLAX_PICTURES"]) / film.name, dirs_exist_ok=True)
+        self.assertEqual(self.left_over(), [])
 
     manifest = flow.PlayFlow.manifest
 

@@ -1,0 +1,328 @@
+namespace play
+
+/// The mapping survives object and rule reorder. Coordinates are the
+/// intended location of the first member in metres, before local edits.
+pub struct PrefabMember {
+    pub key:i32 = 0
+    pub x:i32 = 0
+    pub z:i32 = 0
+    pub ids:Vec<i32> = []
+    pub rules:Vec<i32> = []
+    pub pins:Vec<str> = []
+    pub reset:bool = false
+}
+
+pub struct PrefabResult {
+    pub member:PrefabMember = PrefabMember {}
+    pub created:bool = false
+    pub changed:u64 = 0
+    pub fields:Vec<str> = []
+}
+
+pub struct PrefabEdit {
+    pub text:str = ""
+    pub members:Vec<PrefabResult> = []
+}
+
+priv fn link_id(d:Doc,m:PrefabMember,id:i32) -> i32 {
+    if id==0 { return 0 }
+    let at=link_item(d,id) ?? return 0
+    m.ids[at]
+}
+
+priv fn link_projection(s:LinkScene,m:PrefabMember,mut why:str) -> Option<LinkScene> {
+    let out=LinkScene {}
+    let pivot=s.doc.items[0]
+    let pairs:Vec<(i32,i32)> = []
+    for i in 0u64..s.doc.items.len() {
+        let p=s.doc.items[i]
+        let id=m.ids[i]
+        pairs.push((p.id,id))
+        p.x+=m.x-pivot.x
+        p.z+=m.z-pivot.z
+        p.id=id
+        out.doc.items.push(p)
+        out.names.push(s.names[i].clone())
+        let group="Link${m.key}"
+        if s.groups[i]!="-" { group.push("/${s.groups[i]}") }
+        if !valid_name(group,true) {
+            why="Copy ${m.key} needs a group path of up to 39 characters and 3 parts including Link${m.key}. Shorten the source group."
+            return .None
+        }
+        out.groups.push(move group)
+        // Follow placement order so the new component and lamp IDs ascend
+        // even when a pivot was selected after another source object.
+        if s.doc.find(s.doc.items[i].id) is .Some(at) {
+            let c=s.doc.components[at]
+            c[0]=id
+            c[3]=link_id(s.doc,m,c[3])
+            out.doc.components.push(c)
+        }
+        if link_lamp(s.doc,s.doc.items[i].id) is .Some(at) {
+            let lamp=s.doc.lamps[at]
+            lamp[0]=id
+            out.doc.lamps.push(lamp)
+        }
+    }
+    systems_copy(mut out.doc.systems,s.doc.systems,pairs)
+    for i in 0u64..s.doc.rules.len() {
+        let r=s.doc.rules[i]
+        if rule_names_subject(r[0]) { r[1]=link_id(s.doc,m,r[1]) }
+        if rule_names_object(r[3]) { r[4]=link_id(s.doc,m,r[4]) }
+        out.doc.rules.push(r)
+        out.doc.rule_ids.push(m.rules[i])
+    }
+    .Some(move out)
+}
+
+priv fn link_insert(mut scene:LinkScene,new:LinkScene,mut why:str) -> bool {
+    for i in 0u64..new.doc.items.len() {
+        scene.doc.items.push(new.doc.items[i])
+        scene.names.push(new.names[i].clone())
+        scene.groups.push(new.groups[i].clone())
+    }
+    for c in new.doc.components { scene.doc.components.push(c) }
+    for r in new.doc.rules { scene.doc.rules.push(r) }
+    for id in new.doc.rule_ids { scene.doc.rule_ids.push(id) }
+    for lamp in new.doc.lamps { scene.doc.lamps.push(lamp) }
+    for t in new.doc.systems {
+        if scene.doc.table(t.kind) is .Some(pos) {
+            let s=system(t.kind) ?? return false
+            if scene.doc.systems[pos].rows.len()+t.rows.len()>s.most {
+                why="The receiving level has room for only ${s.most} ${s.name} rows."
+                return false
+            }
+            for row in t.rows { scene.doc.systems[pos].rows.push(row.clone()) }
+        } else {
+            let k=for k in 0u64..scene.doc.systems.len() { if scene.doc.systems[k].kind>t.kind { break k } } else { scene.doc.systems.len() }
+            if (try scene.doc.systems.insert(k,t.clone())) is .Err { return false }
+        }
+    }
+    true
+}
+
+priv fn link_used(mut out:PrefabResult,field:str,different:bool,change:bool) -> bool {
+    if !out.member.reset && (different || out.member.pins.contains(field)) {
+        if !out.member.pins.contains(field) { out.member.pins.push(field.clone()) }
+        return true
+    }
+    if change {
+        out.changed+=1
+        if out.fields.len()<32 { out.fields.push(field.clone()) }
+    }
+    false
+}
+
+priv fn link_value(mut out:PrefabResult,field:str,old:i32,new:i32,local:i32) -> i32 {
+    if link_used(mut out,field,old!=local,new!=local) { local } else { new }
+}
+
+priv fn link_label(mut out:PrefabResult,field:str,old:str,new:str,local:str) -> str {
+    if link_used(mut out,field,old!=local,new!=local) { local.clone() } else { new.clone() }
+}
+
+priv fn link_table_at(t:Table,id:i32) -> Option<u64> {
+    for i in 0u64..t.rows.len() { if t.rows[i][0]==id { return .Some(i) } }
+    .None
+}
+
+// Merge by property against the last published value. A deliberate local
+// exception stays pinned if a later release happens to equal that value.
+priv fn link_update(mut s:LinkScene,old:LinkScene,new:LinkScene,mut out:PrefabResult,mut why:str) -> bool {
+    let key=out.member.key
+    if out.member.reset { out.member.pins=[] }
+    for i in 0u64..old.doc.items.len() {
+        let a=old.doc.items[i]
+        let b=new.doc.items[i]
+        let id=a.id
+        let k=link_item(s.doc,id) ?? { why="Copy $key lost placement #$id. Restore it or release this copy."; return false }
+        let p=s.doc.items[k]
+        p.x=link_value(mut out,"#$id.x",a.x,b.x,p.x)
+        p.z=link_value(mut out,"#$id.z",a.z,b.z,p.z)
+        p.height=link_value(mut out,"#$id.height",a.height,b.height,p.height)
+        p.yaw=link_value(mut out,"#$id.yaw",a.yaw,b.yaw,p.yaw)
+        p.slot=link_value(mut out,"#$id.slot",a.slot,b.slot,p.slot)
+        s.doc.items[k]=p
+        s.names[k]=link_label(mut out,"#$id.name",old.names[i],new.names[i],s.names[k])
+        s.groups[k]=link_label(mut out,"#$id.group",old.groups[i],new.groups[i],s.groups[k])
+        if old.doc.find(id) is .Some(j) {
+            let pos=s.doc.find(id) ?? { why="Copy $key lost component #$id. Restore it or release this copy."; return false }
+            let x=old.doc.components[j]
+            let y=new.doc.components[j]
+            let c=s.doc.components[pos]
+            for q in 1u64..COLUMNS {
+                c[q]=link_value(mut out,"#$id.component.${COLUMN_NAMES[q]}",x[q],y[q],c[q])
+            }
+            s.doc.components[pos]=c
+        }
+        if link_lamp(old.doc,id) is .Some(j) {
+            let pos=link_lamp(s.doc,id) ?? { why="Copy $key lost light #$id. Restore it or release this copy."; return false }
+            let x=old.doc.lamps[j]
+            let y=new.doc.lamps[j]
+            let l=s.doc.lamps[pos]
+            for q in 1u64..LAMP_COLUMNS {
+                l[q]=link_value(mut out,"#$id.lamp.${LAMP_NAMES[q]}",x[q],y[q],l[q])
+            }
+            s.doc.lamps[pos]=l
+        }
+    }
+    for i in 0u64..old.doc.rules.len() {
+        let id=old.doc.rule_ids[i]
+        let pos=link_rule(s.doc,id) ?? { why="Copy $key lost rule #$id. Restore it or release this copy."; return false }
+        let a=old.doc.rules[i]
+        let b=new.doc.rules[i]
+        let r=s.doc.rules[pos]
+        for q in 0u64..RULE_COLUMNS {
+            r[q]=link_value(mut out,"rule#$id.${RULE_NAMES[q]}",a[q],b[q],r[q])
+        }
+        s.doc.rules[pos]=r
+    }
+    for i in 0u64..old.doc.systems.len() {
+        let t=old.doc.systems[i]
+        let about=system(t.kind) ?? return false
+        why="Copy $key lost ${about.name}. Restore it or release this copy."
+        let pos=s.doc.table(t.kind) ?? return false
+        for j in 0u64..t.rows.len() {
+            let a=t.rows[j]
+            let b=new.doc.systems[i].rows[j]
+            let id=a[0]
+            let k=link_table_at(s.doc.systems[pos],id) ?? return false
+            for q in 1u64..a.len() {
+                let field="#$id.${about.name}.${about.fields[q].name}"
+                let local=s.doc.systems[pos].rows[k][q]
+                s.doc.systems[pos].rows[k][q]=link_value(mut out,field,a[q],b[q],local)
+            }
+        }
+        why=""
+    }
+    if out.member.pins.len()>128 {
+        why="Copy $key has more than 128 local changes. Release it to edit it independently."
+        return false
+    }
+    out.member.reset=false
+    true
+}
+
+priv fn link_shape(a:Doc,b:Doc) -> bool {
+    if a.items.len()!=b.items.len() || a.rule_ids.len()!=b.rule_ids.len() || a.systems.len()!=b.systems.len() { return false }
+    for i in 0u64..a.items.len() {
+        let id=a.items[i].id
+        if id!=b.items[i].id || a.find(id).is_some()!=b.find(id).is_some() || link_lamp(a,id).is_some()!=link_lamp(b,id).is_some() { return false }
+    }
+    for i in 0u64..a.rule_ids.len() { if a.rule_ids[i]!=b.rule_ids[i] { return false } }
+    for i in 0u64..a.systems.len() {
+        let t=a.systems[i]
+        let u=b.systems[i]
+        if t.kind!=u.kind || t.rows.len()!=u.rows.len() { return false }
+        for j in 0u64..t.rows.len() { if t.rows[j][0]!=u.rows[j][0] { return false } }
+    }
+    true
+}
+
+priv fn link_read_base(text:str,mut why:str) -> Option<LinkScene> {
+    if text.len()>16384 { why="The saved link source exceeds 16 KiB."; return .None }
+    let s=link_scene(text,mut why) ?? return .None
+    let ids=[p.id for p in s.doc.items]
+    let clean=prefab_capture(text,ids,s.doc.rule_ids,mut why) ?? return .None
+    if clean!=text { why="This link source is not a closed selection. Restore the preceding project revision."; return .None }
+    .Some(move s)
+}
+
+/// Plan a whole level in memory. All members are checked before any output
+/// is returned. Empty ID lists allocate from the level's two high water marks.
+pub fn prefab_level(text:str,previous:str,current:str,members:Vec<PrefabMember>,mut why:str) -> Option<PrefabEdit> {
+    why=""
+    if members.is_empty() || members.len()>128 { why="Give 1 to 128 copies in one level."; return .None }
+    let before=link_read_base(previous,mut why) ?? return .None
+    let after=link_read_base(current,mut why) ?? return .None
+    if !link_shape(before.doc,after.doc) {
+        why="The source changed its members, lights or systems. Restore their structure or create a new linked group."
+        return .None
+    }
+    let s=link_scene(text,mut why) ?? return .None
+    let out=PrefabEdit {}
+    let keys:Set<i32> = []
+    let taken:Set<i32> = []
+    let used:Set<i32> = []
+    let first=s.look[3]
+    let rule_start=s.doc.next_rule_id
+    for copy in members {
+        let key=copy.key
+        if !within(key,1,ID_LIMIT) || keys.contains(key) || !within(copy.x,-1850,1850) || !within(copy.z,-1850,1850) {
+            why="Copy $key needs a unique positive ID and a pivot in -1850..1850 m."
+            return .None
+        }
+        keys.insert(key)
+        let fresh=copy.ids.is_empty()
+        if fresh {
+            if !copy.rules.is_empty() || !copy.pins.is_empty() || copy.reset {
+                why="New copy $key cannot have rule IDs, overrides or a reset."
+                return .None
+            }
+            if s.doc.items.len()+after.doc.items.len()>MAX_OBJECTS || s.look[3]>2147483647-after.doc.items.len().to_i32() {
+                why="Copy $key has no room for ${after.doc.items.len()} placements. A level holds $MAX_OBJECTS and needs free IDs."
+                return .None
+            }
+            if s.doc.rules.len()+after.doc.rules.len()>MAX_RULES || s.doc.next_rule_id>2147483647-after.doc.rules.len().to_i32() {
+                why="Copy $key has no room for ${after.doc.rules.len()} rules. A level holds $MAX_RULES and needs free rule IDs."
+                return .None
+            }
+        } else {
+            if copy.ids.len()!=after.doc.items.len() || copy.rules.len()!=after.doc.rules.len() || copy.pins.len()>128 {
+                why="Copy $key does not match the saved placement and rule lists."
+                return .None
+            }
+            for pin in copy.pins {
+                if pin.is_empty() || pin.len()>96 { why="Invalid override in copy $key."; return .None }
+            }
+            for id in copy.ids {
+                if !within(id,1,first-1) || taken.contains(id) {
+                    why="Placement #$id in copy $key is new or already used by another member."
+                    return .None
+                }
+                taken.insert(id)
+            }
+            for id in copy.rules {
+                if !within(id,1,rule_start-1) || used.contains(id) {
+                    why="Rule #$id in copy $key is new or already used by another member."
+                    return .None
+                }
+                used.insert(id)
+            }
+        }
+        let pending=PrefabResult { member:copy.clone(),created:fresh }
+        if fresh {
+            for _ in after.doc.items {
+                pending.member.ids.push(s.look[3])
+                s.look[3]+=1
+            }
+            for _ in after.doc.rules {
+                pending.member.rules.push(s.doc.next_rule_id)
+                s.doc.next_rule_id+=1
+            }
+        }
+        let new=link_projection(after,pending.member,mut why) ?? return .None
+        if fresh {
+            if !link_insert(mut s,new,mut why) { return .None }
+        } else {
+            let old=link_projection(before,pending.member,mut why) ?? return .None
+            if !link_update(mut s,old,new,mut pending,mut why) { return .None }
+        }
+        for id in pending.member.ids {
+            let pos=link_item(s.doc,id) ?? return .None
+            let p=s.doc.items[pos]
+            if !within(p.x,-1850,1850) || !within(p.z,-1850,1850) {
+                why="Copy $key puts #$id outside -1850..1850 m. Move its pivot closer to the centre."
+                return .None
+            }
+        }
+        out.members.push(move pending)
+    }
+    let result=link_write(s)
+    if result.len()>SCENE_BYTES { why="The receiving level would exceed 64 KiB."; return .None }
+    let checked=read_scene(result,mut why) ?? return .None
+    let issues=faults(checked)
+    if !issues.is_empty() { why=issues[0].message.clone(); return .None }
+    out.text=move result
+    .Some(move out)
+}

@@ -9,7 +9,7 @@ import {fileURLToPath} from 'node:url';
 import {inspectCharacter,isCharacter,readCharacter} from './character.js';
 import {inspectModel,loadModel} from './model.js';
 import {loadSlot} from '../gallery/grid.js';
-import {Cast} from './cast.js';
+import {Cast,SHEET} from './cast.js';
 import {matchClips,states} from './names.js';
 import {loadSkin} from './skin.js';
 
@@ -129,13 +129,14 @@ async function materialChecks(){
       await assert.rejects(loadModel(broken),/embedded/);
       assert.equal(decodes,prior);
     }
-    // If the wear codec fails, brass and normals both release their bitmaps.
+    // If one codec fails, the other pictures of the model are all released.
+    let asked=0;
     globalThis.createImageBitmap=async(...args)=>{
-      if(decodes===prior+2)throw new Error('codec interrupted');
+      if(++asked===3)throw new Error('codec interrupted');
       return mock(...args);
     };
     await assert.rejects(loadModel(tinker),/codec interrupted/);
-    assert.equal(decodes,prior+2);assert.equal(closed,decodes);
+    assert.equal(asked,4);assert.equal(decodes,prior+3);assert.equal(closed,decodes);
   }finally{
     if(saved===undefined)delete globalThis.createImageBitmap;
     else globalThis.createImageBitmap=saved;
@@ -150,7 +151,7 @@ try{
     writeFileSync(path,bytes);
     assert(isCharacter(bytes));
     const budget=inspectModel(bytes);
-    const {ok,reason,radius,...said}=JSON.parse(execFileSync(join(bin,'character'),['inspect',path]));
+    const {ok,reason,radius,standing_half_xz,...said}=JSON.parse(execFileSync(join(bin,'character'),['inspect',path]));
     assert(ok,reason);
     const mine=inspectCharacter(bytes);
     for(const [state,row] of Object.entries(said.states)){
@@ -265,6 +266,19 @@ if __name__=='__main__':
     }
     assert.equal(at,native.length);assert(worst<3e-5,name+' '+worst);
     done(`${name}: ${at/n} poses match, largest difference ${worst.toExponential(1)}`);
+    // The poses that a crowd shares, and the rows its people pick.
+    execFileSync(join(bin,'cast_view'),['gaits',join(folder,name+'.pxc'),out],{stdio:'pipe'});
+    const sheet=new Float32Array(readFileSync(out).buffer.slice(0)),crowd=new Cast(SHEET).add(3,{joints:web.joints,frames:web.frames,takes:web.motions});
+    let filled=0,apart=0;
+    for(let i=0;i<2000;i++){
+      const row=crowd.gait(3,1+i%3,1+(i/3|0)%3,i%8*.125,i*.375,i%16*.0625,i*7.5);
+      assert.equal(row,sheet[SHEET*n+i],name+' gait '+i);
+    }
+    crowd.fillSheets(new Set(),n,(first,poses)=>{filled++;assert.equal(first,SHEET);apart=gap(poses,sheet.subarray(0,SHEET*n));});
+    assert.equal(filled,1);assert(apart<3e-5,name+' '+apart);
+    const own=new Float32Array(SHEET*n).map((_,i)=>i%977);crowd.sheet(3,{rows:own,strides:Float32Array.of(1.25,2.75)});
+    for(let i=0;i<2000;i++)assert.equal(crowd.gait(3,1+i%3,1+(i/3|0)%3,i%8*.125,i*.375,i%16*.0625,i*7.5),sheet[SHEET*n+2000+i],name+' own gait '+i);
+    crowd.fillSheets(new Set(),n,(first,poses)=>assert.deepEqual(poses,own));
   }
 
   // Both readers refuse the same files for the same reason.

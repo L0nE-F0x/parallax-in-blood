@@ -3,7 +3,7 @@ import base64
 import hashlib
 import io
 import json
-from math import cos, sin
+from math import acos, cos, degrees, radians, sin, sqrt
 from pathlib import Path
 import shutil
 import struct
@@ -245,11 +245,12 @@ class Pictures(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("blender"), "Needs Blender")
     def test_blender_does_it_where_pillow_is_missing(self):
-        with patch.object(adopt_glb, "with_pillow", side_effect=ImportError):
+        with patch.object(adopt_glb, "with_pillow", side_effect=ImportError), patch.object(adopt_glb, "with_own_reader", side_effect=ImportError):
             self.close(adopt_glb.adopt(self.raw)[0], 2)
 
     def test_without_a_reader_for_webp_the_message_says_what_helps(self):
-        with patch.object(adopt_glb, "with_pillow", side_effect=ImportError), patch.object(shutil, "which", return_value=None):
+        with patch.object(adopt_glb, "with_pillow", side_effect=ImportError), patch.object(adopt_glb, "with_own_reader", side_effect=ImportError), \
+                patch.object(shutil, "which", return_value=None):
             with self.assertRaisesRegex(ValueError, "Install Blender or the Python package Pillow"):
                 adopt_glb.adopt(self.raw)
 
@@ -619,6 +620,54 @@ def figure(clip="Walk", size=1, mesh=True, turn=0, skin=True):
     return pack({**doc, "bufferViews": views, "accessors": rows}, blob)
 
 
+def walker(clip, size=1, arms=0, legs=0, extra=False):
+    """The joints of a person, without a mesh, with a clip that bends all of them.
+
+    At rest the arms hang by `arms` degrees and the legs stand apart by `legs` degrees. `extra` puts a joint more into the back.
+    """
+    nodes, at = [], {}
+
+    def joint(name, above, place):
+        at[name] = len(nodes)
+        nodes.append({"name": name, "translation": [size * v for v in place]})
+        if above:
+            nodes[at[above]].setdefault("children", []).append(at[name])
+    a, b = radians(arms), radians(legs)
+    joint("Hips", None, (0, .1 + .8 * cos(b), 0))
+    if extra:
+        joint("LowerBack", "Hips", (0, .05, 0))
+    joint("Spine", "LowerBack" if extra else "Hips", (0, .05 if extra else .1, 0))
+    joint("Neck", "Spine", (0, .4, 0))
+    for side, way in (("Left", 1), ("Right", -1)):
+        joint(side + "Arm", "Spine", (.2 * way, .3, 0))
+        joint(side + "ForeArm", side + "Arm", (.3 * way * cos(a), -.3 * sin(a), 0))
+        joint(side + "Hand", side + "ForeArm", (.25 * way * cos(a), -.25 * sin(a), 0))
+        joint(side + "UpLeg", "Hips", (.1 * way, 0, 0))
+        joint(side + "Leg", side + "UpLeg", (.4 * way * sin(b), -.4 * cos(b), 0))
+        joint(side + "Foot", side + "Leg", (.4 * way * sin(b), -.4 * cos(b), 0))
+    blob, views, rows, samplers, channels = b"", [], [], [], []
+
+    def add(data, shape):
+        nonlocal blob
+        views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": 4 * len(data)})
+        blob += struct.pack(f"<{len(data)}f", *data)
+        rows.append({"bufferView": len(views) - 1, "componentType": 5126, "count": len(data) // adopt_glb.LANES[shape], "type": shape,
+                     **({"min": [min(data)], "max": [max(data)]} if shape == "SCALAR" else {})})
+        return len(rows) - 1
+    for i, node in enumerate(nodes):
+        # The joint that only some have has keys at other moments.
+        clock = [0, .5, 1] if node["name"] != "LowerBack" else [0, .8, 1]
+        bend = .1 + .03 * (i % 4)
+        samplers.append({"input": add(clock, "SCALAR"), "output": add([0, 0, 0, 1, sin(bend), 0, 0, cos(bend), 0, 0, 0, 1], "VEC4")})
+        channels.append({"sampler": i, "target": {"node": i, "path": "rotation"}})
+    x, y, z = nodes[0]["translation"]
+    samplers.append({"input": add([0, .5, 1], "SCALAR"), "output": add([x, y, z, x, y - .1 * size, z + .2 * size, x, y, z], "VEC3")})
+    channels.append({"sampler": len(nodes), "target": {"node": 0, "path": "translation"}})
+    doc = {"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": nodes, "bufferViews": views, "accessors": rows,
+           "animations": [{"name": clip, "samplers": samplers, "channels": channels}]}
+    return pack(doc, blob)
+
+
 def head(raw, clip):
     """Where the top of the head is in the middle of a clip."""
     glb = adopt_glb.Glb(raw)
@@ -633,6 +682,44 @@ def head(raw, clip):
         place = [a + b for a, b in zip(place, join_moves.turned(turn, rest[i][0]))]
         turn = join_moves.times(turn, rest[i][1])
     return place
+
+
+def stance(raw, clip, t):
+    """World place and turn of every joint of a clip at `t` seconds, by name."""
+    glb = adopt_glb.Glb(raw)
+    skeleton = join_moves.Skeleton(glb)
+    rest = [list(row) for row in skeleton.rest]
+    for c in clip["channels"]:
+        sampler = clip["samplers"][c["sampler"]]
+        clock, (values, lanes) = glb.values(sampler["input"])[0], glb.values(sampler["output"])
+        k = max(sum(v <= t for v in clock) - 1, 0)
+        n = min(k + 1, len(clock) - 1)
+        part = min(max((t - clock[k]) / (clock[n] - clock[k]), 0), 1) if n > k else 0
+        a, b = values[k * lanes:(k + 1) * lanes], values[n * lanes:(n + 1) * lanes]
+        if lanes == 4 and sum(x * y for x, y in zip(a, b)) < 0:
+            b = [-v for v in b]
+        value = [x + (y - x) * part for x, y in zip(a, b)]
+        rest[c["target"]["node"]][("translation", "rotation", "scale").index(c["target"]["path"])] = join_moves.unit(value) if lanes == 4 else value
+    world = {}
+
+    def at(i):
+        if i not in world:
+            place, turn, size = at(skeleton.parent[i]) if skeleton.parent[i] != -1 else ((0, 0, 0), (0, 0, 0, 1), 1)
+            p, q, s = rest[i]
+            world[i] = [a + size * b for a, b in zip(place, join_moves.turned(turn, p))], join_moves.times(turn, q), size * sum(s) / 3
+        return world[i]
+    joints = {j for skin in glb.list("skins") for j in skin["joints"]} or range(len(skeleton.nodes))
+    return {join_moves.plain(skeleton.nodes[i]["name"]): at(i)[:2] for i in joints}
+
+
+def apart(one, other):
+    """The largest angle in degrees between the same joints of two stances, and the largest distance."""
+    turns = [2 * degrees(acos(min(1, abs(sum(a * b for a, b in zip(join_moves.unit(one[k][1]), join_moves.unit(other[k][1]))))))) for k in one]
+    return max(turns), max(sqrt(sum((a - b) ** 2 for a, b in zip(one[k][0], other[k][0]))) for k in one)
+
+
+def clip_of(raw, name):
+    return next(c for c in adopt_glb.Glb(raw).list("animations") if c["name"].split("|")[-1] == name)
 
 
 @unittest.skipUnless(READER.is_file(), "Needs bin/character")
@@ -664,6 +751,99 @@ class Moves(unittest.TestCase):
         again, notes = adopt_glb.adopt_moves(out, moves, "greet")
         self.assertIn("1 with the same name replaced.", notes)
         self.assertEqual(inspect(again)["clips"], ["Walk", "Wave"])
+
+    def test_movements_exported_in_a_pose_fit_the_same_skeleton(self):
+        hero, moves = figure("Walk"), adopt_glb.Glb(figure("Wave", mesh=False))
+        # The nodes stand bent, and one joint has no key, so that its pose is only there.
+        bend = (sin(.4), 0, 0, cos(.4))
+        for node in moves.doc["nodes"][:4]:
+            node["rotation"] = list(bend)
+        moves.doc["nodes"][0]["translation"] = [0, .1, .2]
+        gone = next(c for c in moves.doc["animations"][0]["channels"] if c["target"]["node"] == 2)
+        moves.doc["animations"][0]["channels"].remove(gone)
+        out, notes = adopt_glb.adopt_moves(hero, moves.pack(), "greet")
+        self.assertEqual(notes, ["Added 1 movement: Wave."])
+        clip = clip_of(out, "Wave")
+        held = next(c for c in clip["channels"] if c["target"] == {"node": 2, "path": "rotation"})
+        self.assertEqual([round(v, 5) for v in adopt_glb.Glb(out).values(clip["samplers"][held["sampler"]]["output"])[0]],
+                         [round(v, 5) for v in bend * 2])
+        clip["channels"].remove(held)
+        for t in (0, .25, .5, 1):
+            walk = clip_of(hero, "Walk")
+            walk["channels"] = [c for c in walk["channels"] if c["target"]["node"] != 2]
+            turn, place = apart(stance(hero, walk, t), stance(out, clip, t))
+            self.assertLess(turn, .05)
+            self.assertLess(place, 1e-4)
+
+    def test_arms_and_legs_that_rest_differently_and_a_joint_more(self):
+        same = walker("Stand")
+        for title, more in (("other rest", {"arms": 45, "legs": 20}), ("a joint more", {"extra": True}), ("both", {"arms": 45, "legs": 20, "extra": True})):
+            with self.subTest(title):
+                moves = walker("Walk", size=2, **more)
+                out, notes, _ = join_moves.join(same, moves)
+                self.assertEqual("The bends of LowerBack, which this character does not have, went into the next joints." in notes, "extra" in more)
+                self.assertEqual("Arms or legs rest at another angle in the two files. That is evened out." in notes, "arms" in more)
+                self.assertFalse(any("Look at the arms" in note for note in notes))
+                for t in (0, .5, .8, 1):
+                    ours, theirs = stance(out, clip_of(out, "Walk"), t), stance(moves, clip_of(moves, "Walk"), t)
+                    for a, b in (("spine", "neck"), *((f"{side}{a}", f"{side}{b}") for side in ("left", "right") for a, b in (("arm", "forearm"), ("forearm", "hand"), ("upleg", "leg"), ("leg", "foot")))):
+                        ways = [[x - y for x, y in zip(one[b][0], one[a][0])] for one in (ours, theirs)]
+                        self.assertLess(join_moves.angle(*ways), .1, (t, a))
+                    # The feet are as far from the floor, for a leg of this length.
+                    self.assertAlmostEqual(ours["leftfoot"][0][1], theirs["leftfoot"][0][1] / 2, places=3)
+        # A clip that leaves an arm alone does not line up that arm.
+        still = adopt_glb.Glb(walker("Walk", arms=45))
+        names = [n["name"] for n in still.doc["nodes"]]
+        channels = still.doc["animations"][0]["channels"]
+        channels[:] = [c for c in channels if not names[c["target"]["node"]].endswith(("Arm", "Hand"))]
+        out, notes, _ = join_moves.join(same, still.pack())
+        self.assertEqual(notes, ["Added 1 movement: Walk."])
+        self.assertLess(apart(stance(same, clip_of(same, "Stand"), 0), stance(out, clip_of(out, "Walk"), 0))[0], .1)
+
+    @unittest.skipUnless(shutil.which("blender") and shutil.which("bwrap"), "Needs Blender and bubblewrap")
+    def test_moves_that_blender_wrote_at_rest_and_in_a_pose_are_those_of_the_original(self):
+        import character
+        import intake
+        original = character.make_character("humanoid")[0]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder).resolve()
+            (home / "original.glb").write_bytes(original)
+            adopt_glb.blender_script("""
+import bpy, sys
+home = sys.argv[-1]
+for posed in (True, False):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.import_scene.gltf(filepath=home + "/original.glb")
+    rig = next(o for o in bpy.data.objects if o.type == "ARMATURE")
+    if posed:
+        bpy.ops.export_scene.gltf(filepath=home + "/still.glb", export_animations=False)
+    else:
+        for track in list(rig.animation_data.nla_tracks):
+            rig.animation_data.nla_tracks.remove(track)
+        rig.animation_data.action = None
+        for bone in rig.pose.bones:
+            bone.matrix_basis.identity()
+    for o in list(bpy.data.objects):
+        if o.type == "MESH":
+            bpy.data.objects.remove(o)
+    bpy.ops.export_scene.fbx(filepath=home + ("/posed.fbx" if posed else "/rest.fbx"), bake_anim_use_nla_strips=posed, add_leaf_bones=False)
+""", folder, folder)
+            still = adopt_glb.adopt((home / "still.glb").read_bytes())[0]
+            for name in ("posed", "rest"):
+                out, notes, added = join_moves.join(still, intake.convert(home, name + ".fbx", None, "--moves")[0], name)
+                self.assertEqual(len(notes), 1, notes)      # Neither another size nor another pose.
+                worst = [0, 0]
+                for title in added:
+                    mine, own = clip_of(out, title.split("|")[-1]), clip_of(original, title.split("|")[-1])
+                    glb = adopt_glb.Glb(original)
+                    clocks = [glb.values(s["input"])[0] for s in own["samplers"]]
+                    first, last = min(c[0] for c in clocks), max(c[-1] for c in clocks)
+                    # Blender writes 24 frames a second, and the first key becomes the start.
+                    for frame in range(int((last - first) * 24) + 1):
+                        worst = [max(a, b) for a, b in zip(worst, apart(stance(original, own, first + frame / 24), stance(out, mine, frame / 24)))]
+                print(f"{name}: {len(added)} movements, at most {worst[0]:.2f} degrees and {worst[1] * 1000:.1f} mm from the original")
+                self.assertLess(worst[0], 2)
+                self.assertLess(worst[1], .01)
 
     def test_movements_that_fit_nobody_are_refused(self):
         moves = figure("Wave", mesh=False)
@@ -707,7 +887,8 @@ class Files(unittest.TestCase):
             source.write_bytes(quad([]))
             command = [sys.executable, "-I", "-B", ROOT / "tools/adopt_glb.py", source, target]
             first = subprocess.run(command, capture_output=True, text=True, timeout=60)
-            self.assertEqual((first.returncode, json.loads(first.stdout)), (0, {"ok": True, "changed": [], "joined": False}))
+            said = json.loads(first.stdout)
+            self.assertEqual((first.returncode, said["ok"], said["joined"], said["archive"], said["changed"][0]), (0, True, False, True, adopt_glb.origin(source.read_bytes())[1]))
             self.assertEqual(target.read_bytes(), source.read_bytes())
             again = subprocess.run(command, capture_output=True, text=True, timeout=60)
             self.assertEqual((again.returncode, json.loads(again.stdout)["ok"]), (1, False))

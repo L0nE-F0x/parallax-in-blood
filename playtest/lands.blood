@@ -39,50 +39,61 @@ priv fn bind_world(doc:play.Doc,worlds:Vec<Place>,level:u32) -> Option<([u8;32],
     let none=[0u8;32]
     if folder.is_empty() { return .Some((none,play.scenery_target(doc,none))) }
     let w=read_world(folder) ?? return .None
-    .Some((w.hash,squares.scenery_targets(doc,w,folder)))
+    let why=squares.scenery_targets(doc,w[0],folder)
+    .Some((w[0].hash,if why.is_some() { why } else { squares.actor_targets(doc,w[0],folder) }))
 }
 
-priv fn read_world(folder:str) -> Option<regions.World> needs { std.sys.Fs, std.sys.Stdio } {
-    let w=regions.World {}
+/// The index of this folder, exactly one, see regions.new_world.
+priv fn read_world(folder:str) -> Option<Vec<regions.World>> needs { std.sys.Fs, std.sys.Stdio } {
+    let w=regions.new_world()
     let raw=std.sys.Fs.read_regular_bounded("$folder/index.pxr",regions.INDEX_BYTES) ?? {
         std.sys.Stdio.eprintln("Cannot read $folder/index.pxr.")
         return .None
     }
-    let code=regions.read_index(mut w,raw.view_of())
+    let code=regions.read_index(mut w[0],raw.view_of())
     if code==regions.OK { return .Some(move w) }
-    std.sys.Stdio.eprintln("$folder/index.pxr line ${w.line}: ${regions.reason(code)}")
+    std.sys.Stdio.eprintln("$folder/index.pxr line ${w[0].line}: ${regions.reason(code)}")
     .None
 }
 
-/// The scenery around a level, all of it. Nothing for a game without a world.
-priv fn land_for(payload:[u8],worlds:Vec<Place>,level:u32) -> Option<play.Land> needs { std.sys.Fs, std.sys.Stdio } {
+/// The world that this payload was packed with. Empty for a game without one.
+priv fn world_for(payload:[u8],worlds:Vec<Place>,level:u32) -> Option<Vec<regions.World>> needs { std.sys.Fs, std.sys.Stdio } {
     let need=play.world_hash(payload)
     let folder=folder_of(worlds,level)
-    if need==[0u8;32] { return .Some(play.Land {}) }
+    if need==[0u8;32] { return .Some([]) }
     if folder.is_empty() {
         std.sys.Stdio.eprintln("Level $level plays in a large world. Name its folder with --world $level=FOLDER.")
         return .None
     }
     let w=read_world(folder) ?? return .None
-    if w.hash!=need {
+    if w[0].hash!=need {
         std.sys.Stdio.eprintln("$folder is not the world this game was packed with. Pack it again.")
         return .None
     }
-    let land=squares.land_of(w)
+    .Some(move w)
+}
+
+/// Read these squares. "" or why not.
+priv fn read_squares(mut land:play.Land,w:regions.World,folder:str,rows:Vec<u64>) -> str needs { std.sys.Fs } {
     let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
-    for i in 0u64..w.regions.to_u64() {
+    for i in rows {
         let r=w.rows[i]
         let path="$folder/${r.rx}_${r.rz}.pxs"
-        let raw=std.sys.Fs.read_regular_bounded(path,regions.SCENE_BYTES) ?? {
-            std.sys.Stdio.eprintln("Cannot read $path.")
-            return .None
-        }
+        let raw=std.sys.Fs.read_regular_bounded(path,regions.SCENE_BYTES) ?? return "Cannot read $path."
         let code=regions.read_region(w,i,raw.view_of(),mut items.view_of_mut())
-        if code!=regions.OK {
-            std.sys.Stdio.eprintln("$path: ${regions.reason(code)}")
-            return .None
-        }
-        land.put(i,squares.blocks_of(w,items.view_of()[0..r.count.to_u64()]))
+        if code!=regions.OK { return "$path: ${regions.reason(code)}" }
+        squares.settle(mut land,w,i,items.view_of()[0..r.count.to_u64()],regions.read_ground(raw.view_of()).view_of())
     }
-    .Some(move land)
+    ""
+}
+
+/// The scenery around a level, all of it. Nothing for a game without a world.
+priv fn land_for(payload:[u8],worlds:Vec<Place>,level:u32) -> Option<play.Land> needs { std.sys.Fs, std.sys.Stdio } {
+    let w=world_for(payload,worlds,level) ?? return .None
+    if w.is_empty() { return .Some(play.Land {}) }
+    let land=squares.land_of(w[0])
+    let why=read_squares(mut land,w[0],folder_of(worlds,level),[i for i in 0u64..w[0].regions.to_u64()])
+    if why.is_empty() { return .Some(move land) }
+    std.sys.Stdio.eprintln(why)
+    .None
 }

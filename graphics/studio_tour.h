@@ -21,8 +21,8 @@ static const TourPage hub_tour[]={
      "Choose Ink for dark panels or Proof for ivory.",
      "The editor theme leaves your game unchanged."},
     {CONNECT,"Connect an agent",
-     "Press {agents} for setup, then C to copy the MCP entry.",
-     "Agents can propose edits for you to review."}
+     "Press {agents}, then C to copy a message for your agent.",
+     "Choose access and check the saved game in chat."}
 };
 
 static const TourPage editor_tour[]={
@@ -67,8 +67,8 @@ static const TourPage game_tour[]={
      "Export makes a folder with your game that runs",
      "on its own, or a page for the browser."},
     {TEAM_OPEN,"Work with an agent",
-     "Press {agents} to connect one. It edits the same roles and",
-     "rules. {review} shows its proposals next to your scene."}
+     "Press {agents} and paste the message into your agent. It",
+     "edits this game too. {review} shows what it proposes."}
 };
 
 static const TourPage *tour_pages(void) { return s.kind==1?hub_tour:sheet.on?game_tour:editor_tour; }

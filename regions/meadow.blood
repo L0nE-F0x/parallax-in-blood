@@ -1,0 +1,260 @@
+namespace regions
+
+// Meadows: many small plants or stones that only decorate. The index holds a
+// recipe for each, and every host plants the same ones from it around the
+// camera, tile by tile. They have no ID, nothing collides with them, and no
+// game digest sees them.
+pub const MAX_MEADOWS:u64 = 8
+pub const TILE:f64 = 8.0            // metres
+pub const TILES:u64 = 1024          // 32 by 32 around the camera, by remainder
+pub const TILE_PLANTS:u64 = 256     // the most of all meadows on one tile
+pub const PLANTS:u64 = 30000        // what one picture may hold besides the placements
+priv const AROUND:i32 = 32
+
+pub const OFF_ROAD:i32 = 1
+pub const OFF_WATER:i32 = 2
+pub const OFF_WOODS:i32 = 4
+pub const STILL:i32 = 8             // no wind
+
+@repr(C) @derive(Copy)
+pub struct Meadow {
+    pub seed:i32 = 0
+    pub density:i32 = 0             // plants on 100 square metres
+    pub reach:i32 = 0               // metres from the camera
+    pub low:i32 = 0                 // heights in centimetres
+    pub high:i32 = 0
+    pub clump:i32 = 0               // percent
+    pub flags:i32 = 0
+    pub area:[i32;3] = [0;3]        // x, z and radius in metres, radius 0 is everywhere
+    pub kinds:u32 = 0
+    pub slots:[u32;8] = [0u32;8]
+    pub holes:u32 = 0
+    pub hole:[[i32;4];16] = [[0i32;4];16]   // x, z and a radius, or half the width and length of a box
+}
+
+@repr(C) @derive(Copy)
+pub struct Plant {
+    pub x:f32 = 0.0f32
+    pub z:f32 = 0.0f32
+    pub y:f32 = 0.0f32              // of the land
+    pub height:f32 = 0.0f32
+    pub sin:f32 = 0.0f32            // of half the turn
+    pub cos:f32 = 1.0f32
+    pub slot:u16 = 0u16
+    pub rank:u8 = 0u8               // the highest go first in the distance
+    pub tone:u8 = 0u8               // the lowest bit is for wind
+}
+
+@repr(C) @derive(Copy)
+pub struct Tile {
+    pub x:i32 = 0
+    pub z:i32 = 0
+    pub count:u32 = 0
+    pub ready:u32 = 0
+    pub low:f32 = 0.0f32            // of the land below its plants
+    pub tall:f32 = 0.0f32           // from there to the highest tip
+}
+
+/// What grows around the camera. The host keeps it beside each * TILES plants.
+@repr(C)
+pub struct Lawn {
+    pub each:u32 = 0                // places for plants on a tile, 0 without a meadow
+    pub reach:i32 = 0
+    pub tiles:[Tile;1024] = [Tile {};1024]
+}
+
+/// The side of the grid that a tile is planted on, one plant for each cell.
+priv fn cells(m:Meadow) -> u64 { (m.density.to_f64()*TILE*TILE/100.0).sqrt().ceil().to_u64() }
+
+pub fn lawn_of(w:World) -> Lawn {
+    let l=Lawn {}
+    for i in 0u64..w.meadows.to_u64() {
+        l.each+=(cells(w.meadow[i])*cells(w.meadow[i])).to_u32()
+        l.reach=std.num.max(l.reach,w.meadow[i].reach)
+    }
+    l
+}
+
+@overflow(wrap)
+priv fn stir(a:u32,b:u32) -> u32 {
+    let h=(a^b)*2654435769
+    h=(h^(h>>15))*2246822519
+    h=(h^(h>>13))*3266489917
+    h^(h>>16)
+}
+priv fn part_of(h:u32) -> f32 { (h>>8).to_f32()/16777216.0f32 }
+
+priv fn corner(seed:u32,i:i32,j:i32) -> f32 { part_of(stir(stir(seed,i.to_u32()),j.to_u32())) }
+
+// Smooth noise from 0 to 1. One bump is about six metres wide.
+priv fn drift(seed:u32,x:f32,z:f32) -> f32 {
+    let (u,v)=(x/6.0f32,z/6.0f32)
+    let (i,j)=(u.floor(),v.floor())
+    let (a,b)=(u-i,v-j)
+    let (p,q)=(a*a*(3.0f32-2.0f32*a),b*b*(3.0f32-2.0f32*b))
+    let (c,d)=(i.to_i32()+65536,j.to_i32()+65536)
+    (corner(seed,c,d)*(1.0f32-p)+corner(seed,c+1,d)*p)*(1.0f32-q)+(corner(seed,c,d+1)*(1.0f32-p)+corner(seed,c+1,d+1)*p)*q
+}
+
+// Where ground.png lies: its corner and its width in metres. A chunk behind the
+// header says so (tools/ground_map.py). Without one it covers the squares.
+pub fn picture_place(png:[u8],w:World) -> [f32;3] {
+    let head=[0u8,0u8,0u8,12u8,112u8,120u8,80u8,108u8]    // pxPl
+    if png.len()>=57 && png[33..41]==head[..] {
+        let out=[0.0f32;3]
+        for i in 0u64..3 {
+            let n=0u32
+            for k in 0u64..4 { n=(n<<8)|png[41+i*4+k].to_u32() }
+            out[i]=((n.to_i64()-(if n>=2147483648u32 { 4294967296i64 } else { 0 })).to_f64()/1000.0).to_f32()
+        }
+        if out[2]>0.0f32 { return out }
+    }
+    [(w.min_rx*SIZE-HALF).to_f32(),(w.min_rz*SIZE-HALF).to_f32(),((w.max_rx-w.min_rx+1)*SIZE).to_f32()]
+}
+
+// The ground map says where roads, water and woods are, see mapped() in
+// look.glsl. place is its corner, its width and the height of the floor.
+priv fn allowed(m:Meadow,map:[u8],side:u64,place:[f32;4],x:f32,z:f32) -> bool {
+    for i in 0u64..m.holes.to_u64() {
+        let dx=x-m.hole[i][0].to_f32()
+        let dz=z-m.hole[i][1].to_f32()
+        let r=m.hole[i][2].to_f32()
+        let long=m.hole[i][3].to_f32()
+        if long>0.0f32 { if dx.abs()<r && dz.abs()<long { return false } }
+        else if dx*dx+dz*dz<r*r { return false }
+    }
+    if m.area[2]>0 {
+        let dx=x-m.area[0].to_f32()
+        let dz=z-m.area[1].to_f32()
+        let r=m.area[2].to_f32()
+        if dx*dx+dz*dz>r*r { return false }
+    }
+    if side==0 || map.len()!=side*side*4 || m.flags&(OFF_ROAD|OFF_WATER|OFF_WOODS)==0 { return true }
+    let far=(side-1).to_f32()
+    let u=std.num.clamp((x-place[0])/place[2]*side.to_f32(),0.0f32,far).to_u64()
+    let v=std.num.clamp((z-place[1])/place[2]*side.to_f32(),0.0f32,far).to_u64()
+    let at=(v*side+u)*4
+    // Roads and water end where the picture does, as in the shaders.
+    let ox=std.num.max(std.num.max(place[0]-x,x-place[0]-place[2]),0.0f32)
+    let oz=std.num.max(std.num.max(place[1]-z,z-place[1]-place[2]),0.0f32)
+    let out=(ox*ox+oz*oz).sqrt()
+    if m.flags&OFF_ROAD!=0 && (255.0f32-map[at].to_f32())/255.0f32*32.0f32+out<4.5f32 { return false }
+    if m.flags&OFF_WATER!=0 && (map[at+2].to_f32()/255.0f32-0.5f32)*64.0f32-out> -1.0f32 { return false }
+    m.flags&OFF_WOODS==0 || map[at+3]<90u8
+}
+
+// Something solid that stands on the ground here. A model without parts of its
+// own is solid as a whole, which for a tree is far more than its trunk.
+priv fn built(w:World,p:Item,x:f32,z:f32,land:f32) -> bool {
+    let m=w.models[p.slot.to_u64()]
+    let h=p.height.to_f32()*0.01f32
+    let (dx,dz)=(x-p.x.to_f32()*0.01f32,z-p.z.to_f32()*0.01f32)
+    let foot=p.y.to_f32()*0.01f32-land
+    // Turned back into the model, by the yaw alone.
+    let (s,c)=(2.0f32*p.spin[1]*p.spin[3],1.0f32-2.0f32*p.spin[1]*p.spin[1])
+    let (u,v)=((dx*c-dz*s)/h*10000.0f32,(dx*s+dz*c)/h*10000.0f32)
+    if m.parts==0 { return foot<0.5f32 && u.abs()<m.half_x.to_f32()*0.5f32 && v.abs()<m.half_z.to_f32()*0.5f32 }
+    for i in m.first.to_u64()..m.first.to_u64()+m.parts.to_u64() {
+        let q=w.parts[i]
+        if q.low[1].to_f32()*0.0001f32*h+foot<0.5f32 && u>q.low[0].to_f32() && u<q.high[0].to_f32() &&
+           v>q.low[2].to_f32() && v<q.high[2].to_f32() { return true }
+    }
+    false
+}
+
+// The squares whose things can stand on this tile: its own, and a neighbour
+// when the border is near. .None while one of them is still loading.
+priv fn squares_at(s:Stream,w:World,x:f64,z:f64) -> Option<[i32;4]> {
+    let out=[-1i32;4]
+    let n=0u64
+    for i in 0u64..4 {
+        let dx=if i%2==0 { -16.0f64 } else { 16.0 }
+        let dz=if i<2 { -16.0f64 } else { 16.0 }
+        let row=row_at(w,region_of((x+dx).floor().to_i32()),region_of((z+dz).floor().to_i32()))
+        if row<0 || row==out[0] || row==out[1] || row==out[2] { continue }
+        if s.state[row.to_u64()]!=LIVE { return .None }
+        out[n]=row
+        n+=1
+    }
+    .Some(out)
+}
+
+/// high is the land around the camera, see relief_put, and empty when it is flat.
+/// Plant what the camera came near to. Cheap when it stands still. Returns the
+/// number of tiles that wait for a square.
+pub fn sprout(mut l:Lawn,s:Stream,w:World,items:[Item],map:[u8],side:u32,place:[f32;4],high:[i16],x:f64,z:f64,mut plants:[Plant]) -> u32 {
+    let each=l.each.to_u64()
+    if each==0 || plants.len()<each*TILES || !(x.abs()<100000.0 && z.abs()<100000.0) { return 0 }
+    let ring=(l.reach.to_f64()/TILE).ceil().to_i32()
+    let (cx,cz)=((x/TILE).floor().to_i32(),(z/TILE).floor().to_i32())
+    let waiting=0u32
+    for tz in cz-ring..=cz+ring { for tx in cx-ring..=cx+ring {
+        let (mx,mz)=((tx.to_f64()+0.5)*TILE,(tz.to_f64()+0.5)*TILE)
+        let far=l.reach.to_f64()+TILE*0.75
+        if (mx-x)*(mx-x)+(mz-z)*(mz-z)>far*far { continue }
+        let at=((tz+65536)%AROUND*AROUND+(tx+65536)%AROUND).to_u64()
+        let t=l.tiles[at]
+        if t.ready==1 && t.x==tx && t.z==tz { continue }
+        let rows=squares_at(s,w,mx,mz) ?? { l.tiles[at].ready=0; waiting+=1; continue }
+        l.tiles[at]=plant(w,s,items,rows,map,side.to_u64(),place,high,tx,tz,mut plants[at*each..at*each+each])
+    } }
+    waiting
+}
+
+priv fn plant(w:World,s:Stream,items:[Item],rows:[i32;4],map:[u8],side:u64,place:[f32;4],high:[i16],tx:i32,tz:i32,mut out:[Plant]) -> Tile {
+    let t=Tile { x:tx,z:tz,ready:1 }
+    let (left,top)=(tx.to_f64()*TILE,tz.to_f64()*TILE)
+    // Few of the things near by reach this tile at all.
+    let close=[0u32;64]
+    let many=0u64
+    for row in rows {
+        if row<0 { continue }
+        let first=(s.cell[row.to_u64()].to_u64()-1)*CELL_ITEMS
+        for i in first..first+w.rows[row.to_u64()].count.to_u64() {
+            let p=items[i]
+            if p.flags&SOLID==0 || many>=64 { continue }
+            let m=w.models[p.slot.to_u64()]
+            let r=std.num.max(m.half_x,m.half_z).to_f64()*p.height.to_f64()*0.0000015+TILE*0.75
+            let dx=p.x.to_f64()*0.01-left-TILE*0.5
+            let dz=p.z.to_f64()*0.01-top-TILE*0.5
+            if dx*dx+dz*dz<r*r { close[many]=i.to_u32(); many+=1 }
+        }
+    }
+    let key=stir((tx+32768).to_u32(),(tz+32768).to_u32()*65536)
+    for k in 0u64..w.meadows.to_u64() {
+        let m=w.meadow[k]
+        let side_cells=cells(m)
+        let step=TILE/side_cells.to_f64()
+        // The grid is rounded up, so some cells stay empty.
+        let share=(m.density.to_f64()*TILE*TILE/100.0/(side_cells*side_cells).to_f64()).to_f32()
+        let from=stir(key,m.seed.to_u32()*16+k.to_u32())
+        for c in 0u64..side_cells*side_cells {
+            let a=stir(from,c.to_u32())
+            let b=stir(a,1)
+            let d=stir(a,2)
+            let e=stir(a,3)
+            if part_of(a)>=share { continue }
+            let x=(left+((c%side_cells).to_f64()+part_of(b).to_f64())*step).to_f32()
+            let z=(top+((c/side_cells).to_f64()+part_of(d).to_f64())*step).to_f32()
+            if m.clump>0 {
+                let full=std.num.clamp((drift(m.seed.to_u32(),x,z)-0.42f32)*6.0f32,0.0f32,1.0f32)
+                if part_of(stir(a,4))>1.0f32-(1.0f32-full)*m.clump.to_f32()*0.01f32 { continue }
+            }
+            if !allowed(m,map,side,place,x,z) { continue }
+            let y=relief_at(high,x,z)
+            let free=true
+            for i in 0u64..many { if built(w,items[close[i].to_u64()],x,z,y) { free=false; break } }
+            if !free || t.count.to_u64()>=out.len() { continue }
+            let (sin,cos)=(part_of(e).to_f64()*3.141592653589793).sin_cos()
+            let height=(m.low.to_f32()+(m.high-m.low).to_f32()*part_of(stir(a,5)))*0.01f32
+            out[t.count.to_u64()]=Plant { x,z,y,height,sin:sin.to_f32(),cos:cos.to_f32(),
+                slot:m.slots[(stir(a,6)%m.kinds).to_u64()].to_u16(),rank:(e%256).to_u8(),
+                tone:((stir(a,7)%128)*2+(if m.flags&STILL==0 { 1u32 } else { 0 })).to_u8() }
+            let top=std.num.max(if t.count==0 { y } else { t.low+t.tall },y+height)
+            t.low=if t.count==0 { y } else { std.num.min(t.low,y) }
+            t.tall=top-t.low
+            t.count+=1
+        }
+    }
+    t
+}

@@ -1,0 +1,344 @@
+namespace play
+
+// The surface of the basins as every host draws it. It is built from State
+// after a tick and never written back, so it is no part of a save or a digest.
+//
+// Every row is one quad, drawn as a strip of four corners, so no host needs
+// more than one buffer. POOL_ROW numbers:
+//   0..31   for each corner x y z in metres, the depth of the water there (0
+//           where a thin sheet ends), its flow along x and z in m/s, foam from
+//           0 to 1, and the metres to the next wall, or -1 on falling water
+//   32..39  for each corner how far the surface sinks in a metre along x and z
+//   40..43  colour of the basin as linear light, then 1 when no colour was
+//           chosen: beside ground that is water it looks like that. 2 more
+//           over beds, where the shader knows the depth at every point
+pub const POOL_ROW:u64 = 44
+pub const POOL_QUADS:u64 = 6144
+priv const FILM:f64 = 0.003              // thinner water is not drawn
+priv const POOL_TINT:i32 = 0x2a5a66
+
+priv struct Pool {
+    rows:Vec<f32> = []
+    end:u64 = 0                          // numbers of them that are written
+    walls:Vec<Block> = []                // what stands in one basin
+    ink:[f64;3] = [0.0;3]
+    free:bool = false
+    dug:bool = false
+    known:Vec<u32> = []                  // 1 + the place in shared, for each corner of the grid
+    shared:Vec<Brim> = []                // corners of four cells that all meet
+}
+
+/// One corner of one cell, alike for all cells that meet there without a step.
+@derive(Copy)
+priv struct Brim { x:f64 = 0.0, z:f64 = 0.0, y:f64 = 0.0, depth:f64 = 0.0, vx:f64 = 0.0, vz:f64 = 0.0, foam:f64 = 0.0, shore:f64 = 0.0, sx:f64 = 0.0, sz:f64 = 0.0 }
+
+pub fn pool_mesh(s:State) -> Vec<f32> {
+    let out=Pool {}
+    if !uses(s,WATER) { return out.rows }
+    // Room for most basins at once: written in place, far quicker than one by one.
+    out.rows=Vec.filled(std.num.min(s.parts.water.used.to_u64()*2,POOL_QUADS)*POOL_ROW,0.0f32)
+    let froth=[0.0f64;2048]
+    froth_of(s,mut froth)
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        out.ink=colour(if p.tint>=0 { p.tint } else { POOL_TINT })
+        out.free=p.tint<0
+        out.walls=walls_in(s,p)
+        out.dug=uses(s,BEDS)
+        out.known=Vec.filled(((p.nx+1)*(p.nz+1)).to_u64(),0u32)
+        out.shared=[]
+        for iz in 0i32..p.nz.to_i32() {
+            for ix in 0i32..p.nx.to_i32() { 
+                if wet_cell(s,p,ix,iz) { pool_cell(s,p,froth,ix,iz,mut out) } else if out.dug { bank_cell(s,p,froth,ix,iz,mut out) }
+            }
+        }
+    }
+    out.rows.truncate(out.end)
+    out.rows
+}
+
+priv fn inside_pond(p:Pond,ix:i32,iz:i32) -> bool { ix>=0 && iz>=0 && ix<p.nx.to_i32() && iz<p.nz.to_i32() }
+priv fn pond_cell(p:Pond,ix:i32,iz:i32) -> u64 { (p.first+iz.to_u32()*p.nx+ix.to_u32()).to_u64() }
+priv fn wet_cell(s:State,p:Pond,ix:i32,iz:i32) -> bool { inside_pond(p,ix,iz) && s.parts.water.cells[pond_cell(p,ix,iz)].h>FILM && !stranded(s,p,ix,iz) }
+
+/// A film left on the bank of a stream, above the water it ran down to. Drawn at
+/// the height of its cell it would be a step in the air, so it counts as dry.
+priv fn stranded(s:State,p:Pond,ix:i32,iz:i32) -> bool {
+    let c=s.parts.water.cells[pond_cell(p,ix,iz)]
+    if c.h>0.05 || !uses(s,BEDS) { return false }
+    for (dx,dz) in [(1i32,0i32),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)] {
+        if !inside_pond(p,ix+dx,iz+dz) { continue }
+        let w=s.parts.water.cells[pond_cell(p,ix+dx,iz+dz)]
+        if w.h>c.h*3.0+0.05 && w.bed+w.h<c.bed { return true }
+    }
+    false
+}
+
+priv fn walls_in(s:State,p:Pond) -> Vec<Block> {
+    let out:Vec<Block> = []
+    for i in 0u64..s.count.to_u64() {
+        if !dams(s,i) { continue }
+        let b=block_of(s,i)
+        let far=b.reach+2.0*p.step
+        if b.x+far>p.x && b.z+far>p.z && b.x-far<p.x+p.step*p.nx.to_f64() && b.z-far<p.z+p.step*p.nz.to_f64() { out.push(b) }
+    }
+    out
+}
+
+/// Foam rises where water runs faster than its own waves, where it lands
+/// after a fall and where a source or a pipe pours.
+priv fn froth_of(s:State,mut froth:[f64]) {
+    for n in 0u64..s.parts.water.ponds.to_u64() {
+        let p=s.parts.water.pond[n]
+        for iz in 0i32..p.nz.to_i32() {
+            for ix in 0i32..p.nx.to_i32() {
+                if !wet_cell(s,p,ix,iz) { continue }
+                let k=pond_cell(p,ix,iz)
+                let c=column(s.parts.water,k)
+                let fast=(c.vx*c.vx+c.vz*c.vz).sqrt()
+                let own=limit((fast-0.8)*0.5,0.0,1.0)*limit(fast/(GRAVITY_WATER*larger(c.h,0.05)).sqrt()*1.6-0.4,0.0,1.0)
+                froth[k]=larger(froth[k],own)
+                for (dx,dz) in [(1i32,0i32),(-1,0),(0,1),(0,-1)] {
+                    if wet_cell(s,p,ix+dx,iz+dz) && falls(s,p,ix+dx,iz+dz,ix,iz) { froth[k]=larger(froth[k],spill(s,p,ix+dx,iz+dz)) }
+                }
+            }
+        }
+    }
+    for n in 0u64..s.parts.water.works.to_u64() {
+        let w=s.parts.water.work[n]
+        if w.part!=PART_SOURCE && w.part!=PART_PIPE { continue }
+        let i=(w.who-1).to_u64()
+        if !running(s,i) { continue }
+        let m=mouth_of(s,i) ?? continue
+        if w.part==PART_SOURCE {
+            if m.level<tenths(w.level)+land_under(s,(w.who-1).to_u64())-0.02 { for a in 0u64..m.count { froth[m.cells[a].to_u64()]=0.9 } }
+            continue
+        }
+        let o=mouth_of(s,(w.link-1).to_u64()) ?? continue
+        if (m.level-o.level).abs()<0.05 { continue }
+        if m.level>o.level { for a in 0u64..o.count { froth[o.cells[a].to_u64()]=0.9 } }
+        else { for a in 0u64..m.count { froth[m.cells[a].to_u64()]=0.9 } }
+    }
+}
+
+/// Does the wet cell a stand on a ledge over b?
+priv fn falls(s:State,p:Pond,ax:i32,az:i32,bx:i32,bz:i32) -> bool {
+    let a=s.parts.water.cells[pond_cell(p,ax,az)]
+    let b=s.parts.water.cells[pond_cell(p,bx,bz)]
+    a.bed>b.bed+(if b.h>FILM { b.h } else { 0.0 })+0.05
+}
+
+/// How strong a fall from this cell is, 0 to 1. A film that drains off is none.
+priv fn spill(s:State,p:Pond,ix:i32,iz:i32) -> f64 {
+    let c=column(s.parts.water,pond_cell(p,ix,iz))
+    limit((c.h*distance(c.vx,c.vz)-0.01)*8.0,0.0,1.0)
+}
+
+/// Can both cells share a corner?
+priv fn joined(s:State,p:Pond,ax:i32,az:i32,bx:i32,bz:i32) -> bool {
+    wet_cell(s,p,ax,az) && wet_cell(s,p,bx,bz) && !falls(s,p,ax,az,bx,bz) && !falls(s,p,bx,bz,ax,az)
+}
+
+/// The corner of a wet cell towards (dx,dz), each -1 or 1.
+priv fn brim(s:State,p:Pond,froth:[f64],ix:i32,iz:i32,dx:i32,dz:i32,mut out:Pool) -> Brim {
+    let corner=((iz+(dz+1)/2).to_u32()*(p.nx+1)+(ix+(dx+1)/2).to_u32()).to_u64()
+    if out.known[corner]!=0 { return out.shared[out.known[corner].to_u64()-1] }
+    // The four cells around the corner, in a ring that begins here.
+    let ring=[(ix,iz),(ix+dx,iz),(ix+dx,iz+dz),(ix,iz+dz)]
+    let mine=[true,false,false,false]
+    mine[1]=joined(s,p,ix,iz,ix+dx,iz)
+    mine[3]=joined(s,p,ix,iz,ix,iz+dz)
+    mine[2]=(mine[1] && joined(s,p,ix+dx,iz,ix+dx,iz+dz)) || (mine[3] && joined(s,p,ix,iz+dz,ix+dx,iz+dz))
+    if mine[2] {
+        mine[1]=mine[1] || joined(s,p,ix+dx,iz+dz,ix+dx,iz)
+        mine[3]=mine[3] || joined(s,p,ix+dx,iz+dz,ix,iz+dz)
+    }
+    let b=Brim { shore:p.step,x:p.x+(ix+(dx+1)/2).to_f64()*p.step,z:p.z+(iz+(dz+1)/2).to_f64()*p.step }
+    let count=0.0f64
+    // West, east, north and south halves for the slope.
+    let half=[0.0f64;4]
+    let seen=[0.0f64;4]
+    for n in 0u64..4 {
+        if !mine[n] { continue }
+        let k=pond_cell(p,ring[n].0,ring[n].1)
+        let c=column(s.parts.water,k)
+        let y=c.bed+c.h
+        b.y+=y
+        b.depth+=c.h
+        b.vx+=c.vx
+        b.vz+=c.vz
+        b.foam+=froth[k]
+        count+=1.0
+        let across=if (n==1 || n==2)==(dx>0) { 1u64 } else { 0u64 }
+        let along=if (n>=2)==(dz>0) { 3u64 } else { 2u64 }
+        for h in [across,along] {
+            half[h]+=y
+            seen[h]+=1.0
+        }
+    }
+    b.y/=count
+    b.depth/=count
+    b.vx/=count
+    b.vz/=count
+    b.foam/=count
+    if seen[0]>0.0 && seen[1]>0.0 { b.sx=(half[0]/seen[0]-half[1]/seen[1])/p.step }
+    if seen[2]>0.0 && seen[3]>0.0 { b.sz=(half[2]/seen[2]-half[3]/seen[3])/p.step }
+    if count==4.0 {
+        out.shared.push(b)
+        out.known[corner]=out.shared.len().to_u32()
+        return b
+    }
+    // A sheet that runs out over dry ground ends on it.
+    for n in 1u64..4 {
+        let (cx,cz)=ring[n]
+        if mine[n] || !inside_pond(p,cx,cz) || wet_cell(s,p,cx,cz) || falls(s,p,ix,iz,cx,cz) { continue }
+        let bed=s.parts.water.cells[pond_cell(p,cx,cz)].bed
+        if bed>=b.y { continue }
+        b.depth=0.0
+        b.y=smaller(b.y,bed+0.01)
+    }
+    b
+}
+
+/// Metres from a point to the first wall in direction (dx,dz), at the height
+/// of the surface. .None when there is none within two cells.
+priv fn to_wall(walls:Vec<Block>,x:f64,y:f64,z:f64,dx:f64,dz:f64,far:f64) -> Option<f64> {
+    let best=far
+    let hit=false
+    for b in walls {
+        if b.y>y+0.05 || b.y+b.tall<y-0.02 { continue }
+        let (lx,lz)=local(b,x-b.x,z-b.z)
+        let (vx,vz)=local(b,dx,dz)
+        let near=0.0f64
+        let end=best
+        if b.round {
+            let m=lx*vx+lz*vz
+            let d=m*m-(lx*lx+lz*lz-b.reach*b.reach)
+            if d<0.0 { continue }
+            near=larger(0.0,-m-d.sqrt())
+            end=smaller(end,-m+d.sqrt())
+        } else {
+            for (at,way,side) in [(lx,vx,b.half_x),(lz,vz,b.half_z)] {
+                if way.abs()<0.000001 {
+                    if at.abs()>side { end= -1.0 }
+                    continue
+                }
+                let one=(-side-at)/way
+                let two=(side-at)/way
+                near=larger(near,smaller(one,two))
+                end=smaller(end,larger(one,two))
+            }
+        }
+        if near<=end && near<best {
+            best=near
+            hit=true
+        }
+    }
+    if hit { .Some(best) } else { .None }
+}
+
+priv fn quad(mut out:Pool,c:[Brim;4]) {
+    let at=out.end
+    if at>=POOL_QUADS*POOL_ROW { return }
+    if at==out.rows.len() { for _ in 0u64..POOL_ROW { out.rows.push(0.0f32) } }
+    for n in 0u64..4 {
+        let b=c[n]
+        let v=[b.x,b.y,b.z,b.depth,b.vx,b.vz,b.foam,b.shore]
+        for k in 0u64..8 { out.rows[at+n*8+k]=v[k].to_f32() }
+        out.rows[at+32+n*2]=b.sx.to_f32()
+        out.rows[at+33+n*2]=b.sz.to_f32()
+    }
+    for k in 0u64..3 { out.rows[at+40+k]=out.ink[k].to_f32() }
+    out.rows[at+43]=(if out.free { 1.0f32 } else { 0.0 })+(if out.dug { 2.0f32 } else { 0.0 })
+    out.end=at+POOL_ROW
+}
+
+/// The same corner at a wall, `far` along x and z.
+priv fn ashore(b:Brim,x:f64,z:f64) -> Brim {
+    let e=b
+    e.x+=x
+    e.z+=z
+    e.shore=0.0
+    e
+}
+
+/// A dry cell on a bank carries the surface of its wet neighbours on. The ground
+/// hides what is under it, so the shore follows the bank and not the cells.
+priv fn bank_cell(s:State,p:Pond,froth:[f64],ix:i32,iz:i32,mut out:Pool) {
+    let bed=s.parts.water.cells[pond_cell(p,ix,iz)].bed
+    let c=[Brim {};4]
+    let seen=[false;4]
+    let mean=Brim {}
+    let count=0.0f64
+    for n in 0u64..4 {
+        let (dx,dz)=(if n%2==0 { -1i32 } else { 1i32 },if n/2==0 { -1i32 } else { 1i32 })
+        for (ax,az) in [(dx,0i32),(0,dz),(dx,dz)] {
+            // Water that is higher than this bank runs over it by itself.
+            if seen[n] || !wet_cell(s,p,ix+ax,iz+az) { continue }
+            let w=s.parts.water.cells[pond_cell(p,ix+ax,iz+az)]
+            if w.bed+w.h>=bed || w.bed+w.h<bed-1.5 { continue }
+            // The same corner, seen from the wet cell.
+            c[n]=brim(s,p,froth,ix+ax,iz+az,if ax==0 { dx } else { -dx },if az==0 { dz } else { -dz },mut out)
+            seen[n]=true
+            mean.y+=c[n].y
+            count+=1.0
+        }
+    }
+    if count==0.0 { return }
+    for n in 0u64..4 {
+        if seen[n] { continue }
+        c[n]=Brim { x:p.x+(ix+(n%2).to_i32()).to_f64()*p.step,z:p.z+(iz+(n/2).to_i32()).to_f64()*p.step,y:mean.y/count,shore:p.step }
+    }
+    quad(mut out,c)
+}
+
+priv fn pool_cell(s:State,p:Pond,froth:[f64],ix:i32,iz:i32,mut out:Pool) {
+    let c=[brim(s,p,froth,ix,iz,-1,-1,mut out),brim(s,p,froth,ix,iz,1,-1,mut out),brim(s,p,froth,ix,iz,-1,1,mut out),brim(s,p,froth,ix,iz,1,1,mut out)]
+    // How far the surface goes on from each corner, along x and along z.
+    let reach=[[0.0f64;2];4]
+    for (side,dx,dz,a,b) in [(0u64,-1i32,0i32,0u64,2u64),(0,1,0,1,3),(1,0,-1,0,1),(1,0,1,2,3)] {
+        let there=inside_pond(p,ix+dx,iz+dz)
+        if there && (wet_cell(s,p,ix+dx,iz+dz) || s.parts.water.cells[pond_cell(p,ix+dx,iz+dz)].bed<c[a].y-0.001) { continue }
+        for n in [a,b] {
+            // From a little inside, or a wall that ends right here is missed.
+            let x=c[n].x+(if side==0 { 0.0 } else if n%2==0 { 0.01 } else { -0.01 })
+            let z=c[n].z+(if side==1 { 0.0 } else if n/2==0 { 0.01 } else { -0.01 })
+            let far=to_wall(out.walls,x,c[n].y,z,dx.to_f64(),dz.to_f64(),2.0*p.step) ?? continue
+            reach[n][side]=far+0.01
+            c[n].shore=smaller(c[n].shore,far)
+        }
+    }
+    quad(mut out,c)
+    for (side,way,a,b) in [(0u64,-1.0f64,0u64,2u64),(0,1.0,1,3),(1,-1.0,0,1),(1,1.0,2,3)] {
+        if reach[a][side]<=0.02 && reach[b][side]<=0.02 { continue }
+        let (gx,gz)=if side==0 { (way,0.0f64) } else { (0.0f64,way) }
+        let (ra,rb)=(reach[a][side],reach[b][side])
+        quad(mut out,[c[a],c[b],ashore(c[a],gx*ra,gz*ra),ashore(c[b],gx*rb,gz*rb)])
+    }
+    // The square between two walls that meet.
+    for n in 0u64..4 {
+        if reach[n][0]<=0.02 || reach[n][1]<=0.02 { continue }
+        let gx=(if n%2==0 { -1.0f64 } else { 1.0f64 })*reach[n][0]
+        let gz=(if n/2==0 { -1.0f64 } else { 1.0f64 })*reach[n][1]
+        quad(mut out,[c[n],ashore(c[n],gx,0.0),ashore(c[n],0.0,gz),ashore(c[n],gx,gz)])
+    }
+    // Falling water at a ledge, from this surface down to the one below.
+    let strong=spill(s,p,ix,iz)
+    if strong<=0.0 { return }
+    for (dx,dz,a,b) in [(-1i32,0i32,0u64,2u64),(1,0,1,3),(0,-1,0,1),(0,1,2,3)] {
+        if !inside_pond(p,ix+dx,iz+dz) || !falls(s,p,ix,iz,ix+dx,iz+dz) { continue }
+        let low=s.parts.water.cells[pond_cell(p,ix+dx,iz+dz)]
+        let foot=low.bed+(if low.h>FILM { low.h } else { 0.0 })
+        let q=[c[a],c[b],c[a],c[b]]
+        for n in 0u64..4 {
+            q[n].shore= -1.0
+            q[n].foam=strong
+            q[n].depth=larger(q[n].depth,0.02+0.08*strong)
+            if n<2 { continue }
+            q[n].x+=dx.to_f64()*0.12
+            q[n].z+=dz.to_f64()*0.12
+            q[n].y=smaller(q[n].y,foot)
+        }
+        quad(mut out,q)
+    }
+}

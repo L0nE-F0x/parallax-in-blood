@@ -8,6 +8,7 @@ pub fn layout(which:u32) -> u32 {
         2 => std.mem.size_of<play.Object>()
         3 => std.mem.size_of<play.Event>()
         4 => std.mem.align_of<play.State>()
+        5 => 1u64          // the rules alone. A module with own code says 2
         _ => 0u64
     }
     n.to_u32()
@@ -52,6 +53,19 @@ pub fn observe(mut s:play.State,x:i32,z:i32,buttons:u32,land:u64,mut out:[i32]) 
     1
 }
 
+/// Bytes of a save's state: less than the memory when optional systems are not in use.
+@export("px_dump_size")
+pub fn dumped(s:play.State) -> u32 { play.dump_size(s).to_u32() }
+
+@export("px_dump")
+pub fn dump(s:play.State,mut out:[u8]) -> u32 { copy_out(play.dump(s),mut out) }
+
+priv fn copy_out(bytes:[u8],mut out:[u8]) -> u32 {
+    if bytes.len()>out.len() { return 0 }
+    for i in 0u64..bytes.len() { out[i]=bytes[i] }
+    bytes.len().to_u32()
+}
+
 @export("px_load")
 pub fn load(mut s:play.State,data:[u8],payload:[u8]) -> u32 {
     if play.load(mut s,data,payload) { 1u32 } else { 0u32 }
@@ -70,6 +84,29 @@ pub fn inventory_shortage(s:play.State) -> u32 { play.shortage_word(s) }
 pub fn inventory(s:play.State,slot:u32) -> u32 {
     if slot==4 { play.inventory_mask(s) } else if slot<4 { s.inventory[slot.to_u64()] } else { 0 }
 }
+
+/// Live instance to point at when off screen. Zero means no guide.
+@export("px_guide")
+pub fn guide(s:play.State) -> u32 { play.guide_target(s).0 }
+
+/// The shop underfoot as a placement ID, or 0.
+@export("px_shop")
+pub fn shop(s:play.State) -> u32 { play.shop_here(s) }
+
+/// 1 when the bag has anything to use or choose.
+@export("px_bag")
+pub fn bag(s:play.State) -> u32 { if play.has_bag(s) { 1 } else { 0 } }
+
+/// A whole choice page in one call, including the translated labels.
+@export("px_choices")
+pub fn choices(s:play.State,place:u32,alternate:u32,raw:[u8],mut out:[u8]) -> u32 {
+    if alternate>1 { return 0 }
+    play.choice_page(s,place,alternate!=0,raw,mut out)
+}
+
+/// One number of the offers of a zone, or of the bag for 0. See play.offer_word.
+@export("px_offer")
+pub fn offer(s:play.State,place:u32,k:u32,field:u32) -> u32 { play.offer_word(s,place,k,field) }
 
 /// At level entry, distinguish values set by earlier rules from defaults.
 @export("px_changed")
@@ -104,6 +141,36 @@ pub fn droplets(path:play.Wake,mut out:[f32],strength:i32) -> u32 {
     play.spray_rows(path,strength,mut out)
 }
 
+@export("px_light")
+pub fn story_light(s:play.State,which:u32) -> i32 {
+    if which>=3 { return -1 }
+    play.light(s)[which.to_u64()]
+}
+
+@export("px_mood")
+pub fn mood(row:u32,field:u32) -> i32 {
+    if row.to_u64()>=play.LIGHT_PRESETS.len() || field>=4 { return -1 }
+    play.LIGHT_PRESETS[row.to_u64()][field.to_u64()]
+}
+
+@export("px_story_size")
+pub fn story_size() -> u32 { std.mem.size_of<play.LightTrack>().to_u32() }
+
+@export("px_story_tick")
+pub fn story_tick(mut t:play.LightTrack,s:play.State,reset:u32) -> u32 {
+    play.light_tick(mut t,s,reset!=0)
+}
+
+@export("px_story_flash")
+pub fn story_flash(t:play.LightTrack,calm:u32) -> u32 {
+    play.flash_share(t,calm!=0)
+}
+
+@export("px_story_frame")
+pub fn story_frame(t:play.LightTrack,mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words:[i32],calm:u32) -> u32 {
+    if play.story_sample(t,mut out,settings,exposure,sun,cover,words,calm!=0) { 1 } else { 0 }
+}
+
 @export("px_burst_size")
 pub fn burst_size() -> u32 { std.mem.size_of<play.BurstTrack>().to_u32() }
 
@@ -126,6 +193,35 @@ pub fn burst_sources(t:play.BurstTrack,mut out:[f64]) -> u32 {
 @export("px_burst_rows")
 pub fn burst_rows(t:play.BurstTrack,calm:u32,mut out:[f32]) -> u32 {
     play.particle_rows(t,calm!=0,mut out)
+}
+
+@export("px_effect_size")
+pub fn effect_size() -> u32 { std.mem.size_of<play.EffectTrack>().to_u32() }
+
+/// The author's own effects of a level. 1 if it has any.
+@export("px_effect_open")
+pub fn effect_open(mut t:play.EffectTrack,payload:[u8]) -> u32 { if play.effect_open(mut t,payload) { 1 } else { 0 } }
+
+/// Returns the particles in the air.
+@export("px_effect_tick")
+pub fn effect_tick(mut t:play.EffectTrack,s:play.State,reset:u32) -> u32 {
+    play.effect_tick(mut t,s,reset!=0)
+    t.particles
+}
+
+/// Effects in the air, begun in this tick, particles in the air and dropped in this tick, then asked for,
+/// dropped and cleared since the level began.
+@export("px_effect_counts")
+pub fn effect_counts(t:play.EffectTrack,mut out:[u32]) -> u32 {
+    if out.len()!=7 { return 0 }
+    let n=[t.active,t.added,t.particles,t.dropped,t.asked_all,t.dropped_all,t.cleared]
+    for i in 0u64..7 { out[i]=n[i] }
+    1
+}
+
+@export("px_effect_rows")
+pub fn effect_rows(t:play.EffectTrack,calm:u32,mut out:[f32]) -> u32 {
+    play.effect_rows(t,calm!=0,mut out)
 }
 
 @export("px_wake_size")
@@ -154,6 +250,38 @@ pub fn look(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32) -> u32 
     1
 }
 
+/// The atmosphere of a payload: 8 words, the usual ones without a row.
+@export("px_atmosphere")
+pub fn atmosphere(mut out:[i32],payload:[u8]) -> u32 {
+    if out.len()!=8 { return 0 }
+    let air=play.atmosphere_of(payload)
+    for i in 0u64..8 { out[i]=air[i] }
+    1
+}
+
+/// The pictures on the ground of a payload, 8 numbers for each layer. Returns how
+/// many layers, see play/soils.blood.
+@export("px_soils")
+pub fn soils(mut out:[f32],payload:[u8]) -> u32 {
+    if out.len()!=32 { return 0 }
+    let rows=play.soils_in(payload)
+    for i in 0u64..rows.len() { out[i]=rows[i] }
+    (rows.len()/play.SOIL_ROW).to_u32()
+}
+
+/// Puts these words into 60 numbers of px_look or px_weather.
+@export("px_aired")
+pub fn aired(mut rows:[f32],words:[i32]) -> u32 {
+    if rows.len()!=60 || words.len()!=8 { return 0 }
+    let look=[0.0f32;60]
+    let air=[0i32;8]
+    for i in 0u64..60 { look[i]=rows[i] }
+    for i in 0u64..8 { air[i]=words[i] }
+    look=play.aired(look,air)
+    for i in 0u64..60 { rows[i]=look[i] }
+    1
+}
+
 // Optional display-only transition. Identify the phase from the simulation
 // tick so that playback, seeking and loading a save give the same light.
 @export("px_weather")
@@ -167,6 +295,14 @@ pub fn weather(mut out:[f32],settings:[i32],exposure:i32,sun:i32,cover:i32,words
     if rows[63]==0.0 { return 0 }
     for i in 0u64..64 { out[i]=rows[i] }
     1
+}
+
+priv fn room_of(s:play.State,land:u64,set:[i32;48],g:play.Gaze,feet:[f64;3],tall:f64,wide:f64) -> (f64,f64) {
+    if land==0 { return play.camera_room(s,play.Land {},set,g,feet,tall,wide) }
+    let l=std.hot.box_take<play.Land>(land)
+    let room=play.camera_room(s,l,set,g,feet,tall,wide)
+    std.hot.box_put(land,move l)
+    room
 }
 
 /// A camera that the player turns, in the memory of the page. The page keeps
@@ -247,19 +383,34 @@ priv fn set_gaze(mut v:View,settings:[i32],g:play.Gaze) -> u32 {
 }
 
 /// The camera behind a player whose feet are at x, y, z. `ticks` is how many
-/// ticks passed since the last call, 0 for the same tick again.
+/// ticks passed since the last call, 0 for the same tick again. `land` is that
+/// of px_tick_in, or 0 for a game without a large world.
 @export("px_view")
-pub fn view(mut v:View,s:play.State,settings:[i32],x:f64,y:f64,z:f64,tall:f64,wide:f64,ticks:i32) {
+pub fn view(mut v:View,s:play.State,settings:[i32],x:f64,y:f64,z:f64,tall:f64,wide:f64,ticks:i32,land:u64) {
     let set=all_settings(settings)
     let g=play.Gaze { turn:v.turn,tilt:v.tilt }
-    let now=play.camera_room(s,set,g,[x,y,z],tall,wide)
-    for _ in 0i32..std.num.clamp(ticks,0,600) { v.room=play.ease_room(v.room,now) }
-    let (rise,high,away,yaw)=play.turned_camera(set,g,std.num.min(v.room,now),tall,wide)
+    let room=room_of(s,land,set,g,[x,y,z],tall,wide)
+    for _ in 0i32..std.num.clamp(ticks,0,600) { v.room=play.ease_room(v.room,room) }
+    let (rise,high,away,yaw)=play.turned_camera(set,g,std.num.min(v.room,room.0),tall,wide)
     v.rise=rise
     v.high=high
     v.away=away
     v.yaw=yaw
 }
+
+/// What goes out of the way of the camera, see squares/veil.blood. Its bytes, zero at first.
+@export("px_shade_size")
+pub fn shade_size() -> u32 { std.mem.size_of<squares.Backdrop>().to_u32() }
+
+/// Triangles of the model in a slot: eight floats a vertex, one metre tall, its foot at 0.
+@export("px_shade_model")
+pub fn shade_model(mut b:squares.Backdrop,slot:u32,wide:f64,deep:f64,vertices:[f32],indices:[u32]) -> u32 {
+    if squares.backdrop_add(mut b,slot,wide,deep,vertices,indices) { 1u32 } else { 0u32 }
+}
+
+/// Before a picture: pairs of an ID and 1 to 31, how far that thing is gone.
+@export("px_shade")
+pub fn shade(mut b:squares.Backdrop,s:play.State,a:[f64],mut out:[u32]) -> u32 { squares.backdrop_look(mut b,s,a,mut out) }
 
 /// Where the model held in view is, for an eye at x, y, z, `part` of the way through a tick.
 @export("px_held")
@@ -327,8 +478,50 @@ pub fn enter(mut s:play.State,payload:[u8],seed:u32,carried:Carried) -> u32 {
     if play.enter(mut s,payload,seed,carried.bytes) { 1u32 } else { 0u32 }
 }
 
+/// Like px_enter and px_resume, with what px_kept gave behind the 128 bytes.
+@export("px_enter_with")
+pub fn enter_with(mut s:play.State,payload:[u8],seed:u32,carried:[u8]) -> u32 {
+    if play.enter(mut s,payload,seed,carried) { 1u32 } else { 0u32 }
+}
+
+@export("px_resume_with")
+pub fn resume_with(mut s:play.State,data:[u8],payload:[u8],carried:[u8]) -> u32 {
+    if play.resume(mut s,data,payload,carried) { 1u32 } else { 0u32 }
+}
+
+/// Rows of play.extras, see there. Returns how many, and fills as many as fit.
+@export("px_extras")
+pub fn extras(s:play.State,mut out:[f32]) -> u32 {
+    let rows=play.extras(s)
+    for i in 0u64..std.num.min(rows.len(),out.len()) { out[i]=rows[i] }
+    (rows.len()/play.EXTRA).to_u32()
+}
+
+/// About the large worlds, for the next level: `before` is what this level got.
+/// Returns the bytes, at most those of `before` and one world more.
+@export("px_kept")
+pub fn kept(s:play.State,before:[u8],mut out:[u8]) -> u32 { copy_out(play.kept_after(s,before),mut out) }
+
 /// px_load for a level that was entered with these bytes.
 @export("px_resume")
 pub fn resume(mut s:play.State,data:[u8],payload:[u8],carried:Carried) -> u32 {
     if play.resume(mut s,data,payload,carried.bytes) { 1u32 } else { 0u32 }
+}
+
+/// The hollows of the ground, 200 numbers of bed_rows() in play/beds.blood. 0 when there are none.
+@export("px_beds")
+pub fn beds(s:play.State,mut out:[f32]) -> u32 {
+    let rows=play.bed_rows(s,play.Land {})
+    if rows[0]<=0.0 || out.len()!=200 { return 0u32 }
+    for i in 0u64..200 { out[i]=rows[i] }
+    1u32
+}
+
+/// The surface of the basins, rows of play/pool_mesh.blood. Returns how many
+/// quads there are, and fills them in when all of them fit.
+@export("px_pool")
+pub fn pool(s:play.State,mut out:[f32]) -> u32 {
+    let rows=play.pool_mesh(s)
+    if rows.len()<=out.len() { for i in 0u64..rows.len() { out[i]=rows[i] } }
+    (rows.len()/play.POOL_ROW).to_u32()
 }

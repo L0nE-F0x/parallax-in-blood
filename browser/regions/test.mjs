@@ -56,7 +56,8 @@ function instanceLayer(Backend,most){
     build(){
       this.buffers=[{},{}];
       if(gpu)for(const b of this.buffers)b.data=new Uint32Array(most*10);
-      this.kinds=[{ready:true,parts:[{count:3}]}];
+      const one=[{first:0,count:3,paint:null}];
+      this.kinds=[{ready:true,parts:[{count:3}],draws:[[one],[one]]}];
       this.lights=null;
       this.stats.bytes=0;
     }
@@ -216,13 +217,31 @@ for(const Backend of [RegionLayer,GPURegionLayer]){
   const layer=instanceLayer(RegionLayer,64),gl=layer.gl,port=[0,0,800,450];
   Object.assign(gl,{
     getParameter:()=>7,bindFramebuffer(_,id){this.target=id;},
-    viewport(...box){this.port=box;},activeTexture(){},bindTexture(){},clear(){},
-    enable(){this.offset=true;},disable(){this.offset=false;},polygonOffset(){}
+    viewport(...box){this.port=box;},activeTexture(){},bindTexture(){},
+    POLYGON_OFFSET_FILL:1,SCISSOR_TEST:2,scissor(...box){this.cut=box;},cleared:[],clear(){assert(this.cutting);this.cleared.push(this.cut[0]);},
+    enable(k){this[k===1?'offset':'cutting']=true;},disable(k){this[k===1?'offset':'cutting']=false;},polygonOffset(){}
   });
   layer.side=1024;layer.target=3;layer.use=()=>{};
   layer.batches=()=>{if(gl.port[0])throw new Error('far tile');};
   assert.throws(()=>RegionLayer.prototype.drawShadows.call(layer,port,[],new Float32Array(32)),/far tile/);
-  assert.equal(gl.target,7);assert.deepEqual(gl.port,port);assert.equal(gl.offset,false);
+  assert.equal(gl.target,7);assert.deepEqual(gl.port,port);assert.equal(gl.offset,false);assert.equal(gl.cutting,false);
+  // One tile alone leaves the other as it was.
+  layer.batches=()=>{};
+  for(const [tiles,cleared] of [[1,[0]],[2,[1024]],[3,[0,1024]]]){
+    gl.cleared=[];RegionLayer.prototype.drawShadows.call(layer,port,[],new Float32Array(32),64,tiles);
+    assert.deepEqual(gl.cleared,cleared);
+  }
+}
+// A walking camera redraws one tile a frame, with the old matrix for the other.
+for(const Backend of [RegionLayer,GPURegionLayer]){
+  const layer=instanceLayer(Backend,64),data=new Float32Array(640),seen=[];
+  let step=0;
+  layer.count={loads:1,drops:0,live:1,modelsLive:1};layer.sight=420;
+  Object.assign(layer.rules,{changeRevision:1,cull:c=>({data,sight:seen.sight=c.sight,runs:new Uint32Array([0,64]),count:64}),
+    cascades:()=>new Float32Array(32).map((_,i)=>i<16?step:Math.floor(step/2))});
+  layer.drawShadows=(_,runs,lights,count,tiles)=>{assert.equal(count,64);seen.push([tiles,lights[0],lights[16],seen.sight]);};
+  for(step of [0,1,1,2,2,2])layer.shadows({detail:220},null);
+  assert.deepEqual(seen.map(s=>[...s]),[[3,0,0,420],[1,1,0,206],[2,1,1,420],[1,2,1,206]]);
 }
 // Deliver stale requests after a return to the same slot. Neither the old
 // image nor its failure belongs to the new visit. No GPU is needed for this.
@@ -297,7 +316,7 @@ for(const Backend of [RegionLayer,GPURegionLayer]){
   }};
   const light=Object.assign(Object.create(GPURegionLayer.prototype),{
     gl:{device},rules,instances:[null,{capacity:64}],buffers:[null,{}],shadowFilters:[],shadowCapacity:0,
-    stats:{bytes:24,shadowVisibilityBytes:0},projector:{pipeline},kinds:[{parts:[{count:3,box:new Float32Array(8)}]}]
+    stats:{bytes:24,shadowVisibilityBytes:0},projector:{pipeline},kinds:[{parts:[{count:3,box:new Float32Array(8)}],draws:[[],[[{first:0,count:3,paint:null}]]]}]
   });
   const encoder={beginComputePass(){passes++;return {
     setPipeline(p){assert.equal(p,pipeline);},setBindGroup(){},
@@ -311,7 +330,7 @@ for(const Backend of [RegionLayer,GPURegionLayer]){
   draw();draw();
   assert.equal(passes,2);assert.equal(dispatches,4);
   assert.equal(made,12);assert.equal(freed,6);
-  assert.equal(light.stats.shadowVisibilityBytes,4*(20+12)*4);
+  assert.equal(light.stats.shadowVisibilityBytes,4*(20+12+5)*4);
   light.instances[1].capacity=128;
   draw();
   assert.equal(made,18);assert.equal(freed,12);
@@ -358,6 +377,28 @@ for(const Backend of [RegionLayer,GPURegionLayer]){
   await assert.rejects(expired,/Scene changed/);
 }
 
+// Meadows: the same plants from Wasm, without an ID, and none in the shadows.
+function meadow(rules,index,files){
+  const line='meadow Tufts 4 100 40 30 60 0 0 0 0 0 1 1 0\n';
+  const grown=new Rules(rules.e);
+  grown.open(new Uint8Array([...index,...new TextEncoder().encode(line)]),64);
+  assert.equal(grown.each,64);
+  for(let n=0;n<200;n++)for(const [kind,at,cell] of grown.step({x:0,z:0,sight:200,loads:32,memory:4194304,time:1e6})){
+    if(kind===LOAD)assert(grown.arrive(at));
+    if(kind===MODEL_LOAD)assert(grown.modelReady(at));
+    if(kind===PLACE)assert.equal(grown.place(at,cell,files[at]),0);
+  }
+  const c={eye:[0,3,0],right:[1,0,0],up:[0,1,0],forward:[0,0,-1],tanX:1,tanY:.6,sight:200};
+  const ids=n=>[...grown.cullIds(n)];
+  const seen=grown.cull(c),moods=[];
+  for(let i=0;i<seen.count;i++)moods.push(seen.data[i*10+9]);
+  const plants=ids(seen.count).filter(id=>!id).length;
+  assert(plants>400,`only ${plants} plants`);
+  assert.equal(moods.filter(tone=>tone>=2).length,plants,'wind moves the plants and nothing else');
+  assert(ids(grown.cull({...c,disc:true}).count).every(id=>id>0),'plants cast no shadow');
+  grown.dispose();
+}
+
 const wasm=readFileSync(new URL('./regions.wasm',import.meta.url));
 const temp=mkdtempSync(join(process.env.TMPDIR||tmpdir(),'px-regions-'));
 const world=join(temp,'world');
@@ -375,6 +416,7 @@ try{
   assert.equal(rules.solids(0,0,30),-1,'solids must wait for data');
   assert.equal(rules.ready(0,0,30),false);
   assert.equal(rules.walk(0,0,.1,0,.45),null,'a step must wait for data');
+  meadow(rules,index,files);
   while(rules.counters().live<info.regions){
     for(const [kind,at,cell] of rules.step(all)){
       if(kind===LOAD)assert(rules.arrive(at));
@@ -528,7 +570,7 @@ try{
     assert(check().every((n,i)=>n>=0&&n<present[i]));
     assert.deepEqual(rules.saveChanges(),original);
     assert.throws(()=>rules.projectGame({count:1,data:new Uint32Array(2)}),/removal/);
-    assert.throws(()=>rules.projectGame({count:65,data:new Uint32Array(195)}),/removal/);
+    assert.throws(()=>rules.projectGame({count:129,data:new Uint32Array(387)}),/removal/);
     assert.throws(()=>rules.projectGame({count:1,data:Uint32Array.of(4096,id,0)}),/placement ID/);
     const cold=new Game(open,payload,1,null,worlds);
     assert(cold.load(game.save()));
@@ -634,7 +676,9 @@ try{
   const manifest=JSON.parse(readFileSync(join(world,'parallax.json'),'utf8'));
   const cottage=new Uint8Array(readFileSync(join(world,manifest.model)));
   const m=rules.model(0,cottage);
-  assert.equal(m.factors.length,11);
+  assert.equal(m.paints.length,32);assert.equal(m.images.length,4);
+  assert.deepEqual([...m.paints.subarray(15,18)],m.meshes.map(k=>k.indices.length));
+  assert.equal(m.paints[11],0);
   assert(m.meshes[0].indices.length>m.meshes[1].indices.length&&m.meshes[1].indices.length>m.meshes[2].indices.length);
   for(const {vertices,indices} of m.meshes){let top=0;for(const i of indices)top=Math.max(top,i);assert(top<vertices.length/8);}
   assert.equal(m.images[0][0],0x89);

@@ -159,7 +159,7 @@ pub fn box_add(mut w:BoxWorld,b:BoxBody) fails { BodyError } {
         let a=w.boxes[i]
         if a.id==b.id { fail BodyError { why:"Duplicate box ID ${b.id}." } }
         if a.id<b.id { index+=1 }
-        if (a.kg>0.0 || b.kg>0.0) && box_axis(body_frame(a),frame,sub3(b.center,a.center),-1e-7) is .Some(_) {
+        if (a.kg>0.0 || b.kg>0.0) && box_axis(body_frame(a),frame,sub3(b.center,a.center),-1e-7,0.00001) is .Some(_) {
             fail BodyError { why:"Box ${b.id} overlaps box ${a.id}. Move it before spawning." }
         }
     }

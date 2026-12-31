@@ -1,0 +1,133 @@
+namespace parallax
+
+priv fn far_edit(id:i32,was:FarThing,now:FarThing) -> FarEdit { FarEdit { id,was,now } }
+
+test "changes of the large world compare by what they lead to" {
+    let a=FarThing { x:100,gone:false }
+    let b=FarThing { x:250,gone:false }
+    let none=FarThing {}
+    assert far_same([],[far_edit(7,a,a)]) && far_same([far_edit(7,a,a)],[])
+    assert !far_same([],[far_edit(7,a,b)]) && !far_same([far_edit(7,a,b)],[]) && far_same([far_edit(7,a,b)],[far_edit(7,a,b)])
+    // A copy that is gone again is no change, wherever it stood.
+    assert far_same([],[far_edit(FAR_NEW,none,FarThing { x:9,gone:true })])
+}
+
+test "saving sends only what differs, and new things in the order of their ids" {
+    let a=FarThing { x:-1205,z:31,height:240,yaw:455,slot:3,flags:1,gone:false }
+    let moved=a
+    moved.x= -5
+    moved.yaw=5
+    let gone=a
+    gone.gone=true
+    let made:Vec<i32> = []
+    assert far_operations([],[far_edit(7,a,a),far_edit(8,a,gone),far_edit(9,a,moved)],mut made)==
+        "[{\"op\":\"remove\",\"id\":8},{\"op\":\"edit\",\"id\":9,\"x\":-0.05,\"yaw\":0.5}]"
+    assert made.is_empty()
+    // What an undo took out of the list goes back to how the file had it.
+    assert far_operations([far_edit(9,a,moved)],[],mut made)=="[{\"op\":\"edit\",\"id\":9,\"x\":-12.05,\"yaw\":45.5}]"
+    let one=FarEdit { id:FAR_NEW+1,like:9,now:a }
+    let two=FarEdit { id:FAR_NEW,like:8,now:moved }
+    let text=far_operations([],[two,one],mut made)
+    assert made.len()==2 && made[0]==FAR_NEW && made[1]==FAR_NEW+1
+    assert text.starts_with("[{\"op\":\"add\",\"like\":8,\"x\":-0.05,\"z\":0.31,\"y\":0.00,\"height\":2.40,\"yaw\":0.5")
+    assert text.contains("\"solid\":true,\"shadow\":true,\"hidden\":false}")
+}
+
+test "after saving every step of undo speaks about the new file" {
+    let a=FarThing { x:100,gone:false }
+    let b=FarThing { x:250,gone:false }
+    let saved=[far_edit(9,a,b),FarEdit { id:31,like:9,now:b }].to_vec()
+    let names=[(FAR_NEW,31i32)].to_vec()
+    // The step before both changes, and the one with only the copy.
+    let first:Vec<FarEdit> = []
+    let second=[FarEdit { id:FAR_NEW,like:9,now:b }].to_vec()
+    far_settle(mut first,saved,names)
+    far_settle(mut second,saved,names)
+    let made:Vec<i32> = []
+    assert far_operations(saved,first,mut made)=="[{\"op\":\"edit\",\"id\":9,\"x\":1.00},{\"op\":\"remove\",\"id\":31}]"
+    assert far_operations(saved,second,mut made)=="[{\"op\":\"edit\",\"id\":9,\"x\":1.00}]"
+}
+
+test "metres and degrees are written like in a wish of an agent" {
+    assert metres(-5)=="-0.05" && metres(1234)=="12.34" && metres(-100)=="-1.00" && degrees(3599)=="359.9" && degrees(-5)=="-0.5"
+}
+
+test "the list stays in the order of the ids, and counts what is not saved" {
+    let a=FarThing { x:100,gone:false }
+    let b=FarThing { x:250,gone:false }
+    let list:Vec<FarEdit> = []
+    far_write(mut list,[far_edit(9,a,b),far_edit(3,a,b),far_edit(FAR_NEW,FarThing {},b),far_edit(5,a,a)])
+    far_write(mut list,[far_edit(4,a,b),far_edit(9,a,a)])
+    assert list.len()==5
+    for i in 1u64..list.len() { assert list[i-1].id<list[i].id }
+    for id in [3i32,4,5,9,FAR_NEW] { let .Some(i)=far_at(list,id) else { assert false; return }; assert list[i].id==id }
+    assert far_at(list,6) is .None && far_at([],6) is .None
+    // 9 is back where it was and 5 never moved.
+    assert far_unsaved([],list)==3 && far_unsaved(list,list)==0 && far_unsaved(list,[])==3
+}
+
+test "several things move, turn and grow as one, around the first" {
+    let a=FarThing { x:1000,z:2000,height:200,yaw:100,gone:false }
+    let b=FarThing { x:1300,z:2000,height:300,yaw:3500,y:-10,gone:false }
+    let picks=[far_edit(7,a,a),far_edit(8,b,b)].to_vec()
+    let moved=far_stepped(picks,FarStep { dx:50,dz:-30,lift:5 })
+    assert moved[0].now.x==1050 && moved[1].now.x==1350 && moved[1].now.z==1970 && moved[1].now.y== -5 && moved[0].was==a
+    let turned=far_stepped(picks,FarStep { turn:900 })
+    // A quarter turn is the same as in project_patch: x goes to -z.
+    assert turned[0].now.x==1000 && turned[0].now.yaw==1000 && turned[1].now.x==1000 && turned[1].now.z==1700 && turned[1].now.yaw==800
+    let back=far_stepped([far_edit(7,turned[0].now,a),far_edit(8,turned[1].now,b)],FarStep { turn:-900 })
+    assert back[0].now==a && back[1].now==b
+    let grown=far_stepped(picks,FarStep { height:300 })
+    assert grown[0].now.height==300 && grown[1].now.height==450 && grown[1].now.x==1300
+}
+
+test "what another program saves joins the edits of Studio, field by field" {
+    let old=FarThing { x:100,z:50,height:200,yaw:0,slot:3,gone:false }
+    let file=old
+    file.height=700
+    file.z=80
+    let mine=old
+    mine.x=400
+    mine.z=60
+    let both=far_merged(mine,old,file)
+    assert both.x==400 && both.z==60 && both.height==700 && both.yaw==0
+    assert far_merged(old,old,file)==file && far_merged(mine,old,FarThing {}).gone && far_merged(FarThing {},old,file).gone
+    // Every list hears of it, and after an undo the file is what counts.
+    let p=Project {}
+    let j=grid_fixture()
+    j.editor.far=[far_edit(9,old,mine)]
+    remember_scene(mut j)
+    j.editor.undo[0].far=[far_edit(9,old,old)]
+    assert far_known(p,j).len()==1 && far_known(p,j)[0].was==old
+    far_adopt(mut p,mut j,9,old,file)
+    let made:Vec<i32> = []
+    assert far_operations([],j.editor.far,mut made)=="[{\"op\":\"edit\",\"id\":9,\"x\":4.00,\"z\":0.60}]"
+    assert far_operations([],j.editor.undo[0].far,mut made)=="[]"
+}
+
+test "new things get their real ids everywhere" {
+    let names:Vec<(i32,i32)> = []
+    for i in 0i32..500 { names.push((FAR_NEW+i,2000+i)) }
+    assert far_named(names,FAR_NEW)==2000 && far_named(names,FAR_NEW+499)==2499 && far_named(names,FAR_NEW+500)==FAR_NEW+500 && far_named([],7)==7
+    let t=FarThing { gone:false }
+    let list=[far_edit(5000,t,t),FarEdit { id:FAR_NEW+3,like:FAR_NEW+1,now:t }].to_vec()
+    far_settle(mut list,[],names)
+    assert list[0].id==2003 && list[0].like==2001 && list[1].id==5000
+}
+
+test "the recovery draft holds the large world, and a damaged one is refused" {
+    let old=FarThing { x:-100,z:50,height:200,slot:3,gone:false }
+    let mine=old
+    mine.x=40000
+    let p=Project { slots:4 }
+    let j=grid_fixture()
+    assert far_draft(p,j).is_empty() && far_drafted("scene\n",4)==.Some(("scene\n",[]))
+    j.editor.far=[far_edit(7,old,old),far_edit(9,old,mine),FarEdit { id:FAR_NEW+2,like:9,now:mine }]
+    let text="scene\n${far_draft(p,j)}"
+    let .Some(read)=far_drafted(text,4) else { assert false; return }
+    assert read.0=="scene\n" && read.1.len()==2 && read.1[0]==j.editor.far[1] && read.1[1]==j.editor.far[2]
+    let next=grid_fixture()
+    far_regain(mut next,read.1)
+    assert far_same(next.editor.far,j.editor.far) && next.editor.far_next==FAR_NEW+3
+    assert far_drafted(text,3) is .None && far_drafted(text.replace(" 200 "," 0 "),4) is .None && far_drafted("${text}8 0 1\n",4) is .None
+}

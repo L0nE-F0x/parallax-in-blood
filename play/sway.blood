@@ -1,0 +1,54 @@
+namespace play
+
+// What the wind does to trees, bushes and tall grass. The players find out by
+// themselves which models have leaves, see regions/sway.blood. A row decides for
+// one model. Only drawn: nothing is part of a state, a save or a digest.
+pub const SWAY_ROWS:u64 = 64
+
+priv fn sway_system() -> System {
+    System { name:"sway",key:"index",most:SWAY_ROWS,
+        note:"Wind in the leaves of one model",
+        fields:[whole("slot",0,511,0,"",""),
+                whole("amount",0,300,100,"%","0 is still")] }
+}
+
+/// The model and percent of each row.
+pub fn sways_of(systems:Vec<Table>) -> Vec<(i32,i32)> {
+    for t in systems { if t.kind==SWAYS { return [(row[0],row[1]) for row in t.rows] } }
+    []
+}
+
+/// The same from a payload, for hosts without the scene.
+pub fn sways_in(payload:[u8]) -> Vec<(i32,i32)> {
+    if unpack(payload) is .Some(pair) { sways_of(pair.0.systems) } else { [] }
+}
+
+/// Percent for a model, whose leaves the player has found or not.
+pub fn sway_of(rows:[(i32,i32)],slot:i32,leafy:bool) -> i32 {
+    let out=if leafy { 100i32 } else { 0i32 }
+    for r in rows { if r.0==slot { out=r.1 } }
+    out
+}
+
+/// Every model of a scene, 1 as usual and 0 for what stands still.
+pub fn sways_24(systems:Vec<Table>,leafy:[bool;24]) -> [f32;24] {
+    let rows=sways_of(systems)
+    let out=[0.0f32;24]
+    for i in 0u64..24 { out[i]=sway_of(rows.view_of(),i.to_i32(),leafy[i]).to_f32()*0.01 }
+    out
+}
+
+/// The wind of these tables, for an editor whose weather is this cloudy.
+pub fn breeze_among(systems:Vec<Table>,cloud:f64) -> f64 {
+    let room=PLAIN_ROOM
+    for t in systems { if t.kind==ROOM { for i in 0u64..ROOM_WORDS { room[i]=t.rows[0][i] } } }
+    breeze(room,0.0,cloud)
+}
+
+/// How strong the wind is that moves the plants: 1 is a light breeze. A scene
+/// with wind in its room follows that, and the weather.
+pub fn breeze(room:[i32;9],rain:f64,cloud:f64) -> f64 {
+    if room[R_WIND]<=0 { return 1.0 }
+    let weather=0.45+0.55*larger(limit(rain,0.0,1.0),limit(cloud,0.0,1.0)*0.6)
+    0.5+tenths(room[R_WIND])*0.1*weather*2.0
+}

@@ -10,11 +10,14 @@ priv fn survey_placed(doc:Doc,extents:[i32]) -> Notes {
     // Placement checks also run before a streamed world has been bound.
     if !fits_models(doc,extents) { return out }
     let s=State { seed:1 }
-    build(mut s,doc,extents)
+    build(mut s,doc,extents,[0u8;32])
     let f=facts_of(doc)
     let near=Solids {}
     gather(s,mut near)
     if s.no_ground>0 { check_footing(s,f,near,mut out) }
+    water_doubts(doc,s,mut out)
+    crowd_notes(doc,s,f,mut out)
+    routine_notes(doc,f,mut out)
     let fixed=Solids {}
     let walls=Solids {}
     for n in 0u64..near.count {

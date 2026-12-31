@@ -140,8 +140,8 @@ test "one changed bit, another book or a false place is refused" {
     assert !run_error(save,book([sore_level(5,3,4),sore_level(21,1,4)])).is_empty()
     assert !run_error(save[0..save.len()-1],file).is_empty()
     // A right hash does not make up for a place that cannot be.
-    let wrongs=[Place { level:0,..at },Place { level:3,..at },Place { level:1,..at },Place { ticks:4000000001,..at },
-        Place { score:4000000001,..at },Place { carried:[0;128],..at },Place { level:1,carried:[0;128],..at }]
+    let wrongs=[Place { level:0,..at.clone() },Place { level:3,..at.clone() },Place { level:1,..at.clone() },Place { ticks:4000000001,..at.clone() },
+        Place { score:4000000001,..at.clone() },Place { carried:[0;128],..at.clone() },Place { level:1,carried:[0;128],..at.clone() }]
     for w in wrongs { assert !run_error(write_run(s,w,file),file).is_empty() }
     // Saves that fit their level in every number, but not the order: level 2
     // without anything carried in, and level 1 with it.

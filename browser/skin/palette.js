@@ -3,6 +3,8 @@
 // taken: joints, weights and the object's row. Row -1 leaves a mesh as it is,
 // so one program draws characters and everything else.
 
+import {SHEET} from './cast.js';
+
 export const skinVertex=`
 layout(location=9) in vec4 bones;
 layout(location=10) in vec4 weights;
@@ -11,12 +13,18 @@ uniform highp sampler2D joints;
 void bend(inout vec3 p,inout vec3 n){
   if(actor<-.5)return;
   vec4 a=vec4(0.),b=vec4(0.),c=vec4(0.);
-  int row=int(actor+.5);
+  // Somebody in a crowd mixes two rows of a sheet while its gait changes.
+  int code=int(actor+.5),row=code&4095,older=(row&~255)+((code>>12)&255);
+  float left=float(code>>20)/16.;
   for(int k=0;k<4;k++){
     float w=weights[k];
     if(w<=0.)continue;
     int x=int(bones[k]+.5)*3;
-    a+=w*texelFetch(joints,ivec2(x,row),0);b+=w*texelFetch(joints,ivec2(x+1,row),0);c+=w*texelFetch(joints,ivec2(x+2,row),0);
+    float v=w*(1.-left);
+    a+=v*texelFetch(joints,ivec2(x,row),0);b+=v*texelFetch(joints,ivec2(x+1,row),0);c+=v*texelFetch(joints,ivec2(x+2,row),0);
+    if(left<=0.)continue;
+    w*=left;
+    a+=w*texelFetch(joints,ivec2(x,older),0);b+=w*texelFetch(joints,ivec2(x+1,older),0);c+=w*texelFetch(joints,ivec2(x+2,older),0);
   }
   vec4 v=vec4(p,1.);
   p=vec3(dot(a,v),dot(b,v),dot(c,v));
@@ -47,9 +55,14 @@ export function rows(gl,offset=0,stride=4){
 /** The poses of one Cast on the GPU. Make a new one after a lost context. */
 export class Palette{
   constructor(gl,unit,cast){
-    this.gl=gl;this.unit=unit;this.cast=cast;this.data=new Float32Array(cast.joints*12*cast.limit);this.texture=gl.createTexture();
+    this.gl=gl;this.unit=unit;this.cast=cast;this.data=new Float32Array(cast.joints*12*cast.limit);this.#make();
+  }
+  #make(){
+    const {gl,cast}=this;
+    this.texture=gl.createTexture();
     this.bind();
-    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,cast.joints*3,cast.limit);
+    this.height=cast.height;this.known=new Set();
+    gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA32F,cast.joints*3,this.height);
     for(const key of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,key,gl.NEAREST);
     this.empty=true;
   }
@@ -59,9 +72,11 @@ export class Palette{
     const {gl,cast}=this;
     this.bind();
     if(!cast.dirty&&!this.empty)return;
+    if(cast.height>this.height){this.dispose();this.#make();}
     const n=cast.fill(this.data,cast.joints*12);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
     if(n)gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,cast.joints*3,n,gl.RGBA,gl.FLOAT,this.data);
+    cast.fillSheets(this.known,cast.joints*12,(row,data)=>gl.texSubImage2D(gl.TEXTURE_2D,0,0,row,cast.joints*3,SHEET,gl.RGBA,gl.FLOAT,data));
     this.empty=false;
   }
   dispose(){this.gl.deleteTexture(this.texture);}

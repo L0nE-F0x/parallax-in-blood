@@ -53,7 +53,14 @@ export function guest() {
       free(at,data); free(by,payload); free(on,carried);
       return ok;
     },
-    bytes() { return new Uint8Array(api.memory.buffer,state,size).slice(); },
+    // What a save keeps, which is less than the memory without optional systems.
+    bytes() {
+      const n=api.px_dump_size(state), at=api.blood_alloc(n,16);
+      assert.equal(api.px_dump(state,at,n),n);
+      const out=new Uint8Array(api.memory.buffer,at,n).slice();
+      api.blood_free(at,n);
+      return out;
+    },
   };
 }
 
@@ -93,7 +100,8 @@ function hash(bytes) {
 
 const abi = guest().api.px_abi;
 assert.deepEqual([0,2,3,4,9].map(n=>abi(n)),[2,56,32,8,0]);
-assert.ok(abi(1)<=65536 && abi(1)%8===0);
+// host.js refuses more than 262144, and a project with own code adds 65560.
+assert.ok(abi(1)<=262144-65560 && abi(1)%8===0,`State is ${abi(1)} bytes`);
 
 const folder = mkdtempSync(join(tmpdir(),'px-play-'));
 const samples = ['minimal','rich','runner','climb','waves','slide'], full = process.argv.includes('--all');
@@ -182,7 +190,7 @@ try {
       assert.equal(whole.setting(26),0);
       let keys = [0,0,0], t = 0;
       const both = (n,...games) => { for (let i=0;i<n;i++,t++) {
-        if (t%17===0) keys = [d.below(201)-100,d.below(201)-100,d.below(8)];
+        if (t%17===0) keys = [d.below(201)-100,d.below(201)-100,d.below(256)]; // also offers
         for (const g of games) g.tick(...keys);
       } };
       for (let part=0;part<3;part++) {
@@ -344,13 +352,14 @@ try {
 
   // The dearest scene there is: 120 platforms and jumps as wide as the world.
   // It once took minutes and half a gigabyte. The limits count processor time
-  // and memory of this one process, so a busy machine changes nothing.
+  // and memory of this one process. It takes 8.5 to 9.1 s on the RTX 4050 laptop, more
+  // when every core is busy, so 20 s leave room and still catch the old fault.
   {
     const far = [['player',0,0,1,2,0,{}],['pickup',150,150,1,1,0,{lift:500}]];
     for (let i=0;i<120;i++) far.push(['platform',i%11*30-165,Math.floor(i/11)*30-165,2,1,0,{}]);
     build('far',{win:1,bound_x:1850,bound_z:1850,jump:200,gravity:10,speed:500,health:99},far);
     for (const [style,...more] of full ? [['reckless'],['expert'],['careful'],['reckless','--seeds','50']] : [['reckless']]) {
-      const r = spawnSync('sh',['-c','ulimit -t 10; ulimit -v 262144; exec "$0" "$@"',native,'pilot',join(folder,'far'),'--style',style,'--ticks','72000',...more],{encoding:'utf8'});
+      const r = spawnSync('sh',['-c','ulimit -t 20; ulimit -v 262144; exec "$0" "$@"',native,'pilot',join(folder,'far'),'--style',style,'--ticks','72000',...more],{encoding:'utf8'});
       assert.equal(r.status,0,`${style} ${more} was stopped by ${r.signal ?? r.stderr}`);
       const report = JSON.parse(r.stdout);
       if (more.length) {

@@ -1,0 +1,168 @@
+namespace play
+
+// Things the player can buy or choose. An offer is one rule. Its event names
+// the good that pays, `subject` the zone of the shop or 0 for the bag, which is
+// open anywhere, `count` the price, and `text` the message that labels it.
+// Its action is what the player gets.
+//
+// A host shows the offers on a screen and holds the game meanwhile. The choice
+// comes back in bits 3 to 7 of `buttons` for one tick: the number of the offer,
+// counted from 1 through all offer rules of the level. So a recorded run, a
+// save and every host agree on what was bought and when.
+
+pub const MOST_OFFERS:i32 = 31
+priv const PICK_AT:u32 = 3
+priv const PICKS:u32 = 31
+
+/// Why an offer can be taken now, or not.
+pub const OFFER_READY:u32 = 0
+pub const OFFER_SHORT:u32 = 1   // too few of the good that pays
+pub const OFFER_TAKEN:u32 = 2   // sold once, and that was it
+pub const OFFER_FULL:u32 = 3    // it would change nothing: full health, a full bag, the same ability
+pub const OFFER_AWAY:u32 = 4    // not in the zone, or the player is down
+
+pub fn offer_event(event:i32) -> bool { within(event,BUY_A,CHOOSE_ONCE) }
+
+/// The good that pays, 0 to 3, or -1 for a free choice.
+pub fn offer_slot(event:i32) -> i32 { if event<CHOOSE { (event-BUY_A)%4 } else { -1 } }
+pub fn offer_once(event:i32) -> bool { within(event,BUY_ONCE_A,CHOOSE-1) || event==CHOOSE_ONCE }
+
+/// Can this event ask for n of its good? A free choice has no price.
+pub fn offer_price(event:i32,n:i32) -> bool { if offer_slot(event)<0 { n==0 } else { within(n,1,ITEM_LIMIT.to_i32()) } }
+
+/// The part of `buttons` that takes offer n, for exactly one tick. Held longer it counts once.
+pub fn pick_bits(n:i32) -> u32 { if within(n,1,MOST_OFFERS) { n.to_u32()<<PICK_AT } else { 0 } }
+pub fn pick_of(buttons:u32) -> i32 { ((buttons>>PICK_AT)&PICKS).to_i32() }
+
+@derive(Copy)
+pub struct Offer {
+    pub number:i32 = 0
+    pub rule:i32 = 0
+    pub state:u32 = 0
+    pub slot:i32 = -1
+    pub price:i32 = 0
+    pub missing:i32 = 0
+    pub once:bool = false
+    pub text:i32 = 0
+}
+
+/// Check once for display, and again just before paying. No rule or
+/// simulation step can run between this check and the action.
+priv fn offer_idle(s:State,i:u64) -> bool {
+    let action=rule(s,i,3)
+    let value=rule(s,i,5)
+    if set_by(action) is .Some(n) { return s.settings[n]==value }
+    if inventory_action(action) {
+        let slot=action-ADD_A
+        let cost=if slot==offer_slot(rule(s,i,0)) { rule(s,i,2) } else { 0 }
+        let left=s.inventory[slot.to_u64()].to_i32()-cost
+        // An unaffordable price is reported separately as OFFER_SHORT.
+        return value==0 || (left>=0 && !within(left+value,0,ITEM_LIMIT.to_i32()))
+    }
+    let object=rule(s,i,4)
+    if within(action,1,4) || action==11 || action==12 {
+        if object<=0 || object.to_u32()>s.base { return true }
+        let k=(object-1).to_u64()
+        if action<=2 { return s.role[k]!=DOOR || is(s.live[k],OPEN)==(action==1) }
+        if action<=4 {
+            if k==s.player.to_u64() || has(s.flags[k],TEMPLATE) { return true }
+            if action==3 { return present(s,k) }
+            return (s.live[k]&(PRESENT|DYING|GONE))==0
+        }
+        if action==11 {
+            return s.speed[k]==std.num.clamp(value,0,COLUMN_HIGH[5]) &&
+                   (s.motion[k]!=BOB || is(s.live[k],STOPPED)==(value<=0))
+        }
+        return !present(s,k) || s.role[k]!=SPAWNER || s.link[k]==0 ||
+               !spawner_has_room(s,k) || next_spawn_slot(s) is .None
+    }
+    if action==6 { return score_after(s.score,value)==s.score }
+    if action==7 { return s.health.to_i32()>=s.settings[14] }
+    if action==15 { return time_after(s.limit,value)==s.limit }
+    if action==FLASH { return !flash_ready(s) }
+    if light_action(action) { return s.reserve[4]==(action-LIGHT_START).to_u32() }
+    if action==SET_MUSIC { return s.music==value }
+    if action==LOOP_SOUND {
+        let at:Option<u64> = if object>0 { .Some((object-1).to_u64()) } else { .None }
+        return loop_slot(s,value,at) is .None
+    }
+    false
+}
+
+priv fn offer_state(s:State,i:u64) -> u32 {
+    let event=rule(s,i,0)
+    let subject=rule(s,i,1)
+    let slot=offer_slot(event)
+    if !alive(s) || (subject!=0 && !still_at_zone(s,subject)) { OFFER_AWAY }
+    else if offer_once(event) && s.seen[i]>0 { OFFER_TAKEN }
+    else if offer_idle(s,i) { OFFER_FULL }
+    else if slot>=0 && s.inventory[slot.to_u64()].to_i32()<rule(s,i,2) { OFFER_SHORT }
+    else { OFFER_READY }
+}
+
+/// Take the offer of rule i: pay, and let its action run. False leaves all as it was.
+priv fn take_offer(mut s:State,i:u64) -> bool {
+    if offer_state(s,i)!=OFFER_READY || s.event_count.to_u64()>=MAX_EVENTS { return false }
+    // A one-shot sound needs a second event after E_BUY. Check this
+    // tick's budget here, never the previous tick's on the idle screen.
+    if rule(s,i,3)==PLAY_SOUND && s.event_count+1>=SOUND_EVENTS { return false }
+    let slot=offer_slot(rule(s,i,0))
+    if slot>=0 { s.inventory[slot.to_u64()]-=rule(s,i,2).to_u32() }
+    s.seen[i]=bump(s.seen[i])
+    let me=s.objects[s.player.to_u64()]
+    emit(mut s,E_BUY,i.to_u32()+1,me.x,me.y,me.z)
+    true
+}
+
+/// The offers of one place, in authored order: 0 is the bag, else the placement ID of a zone.
+pub fn offers(s:State,place:u32) -> Vec<Offer> {
+    let out:Vec<Offer> = []
+    let number=0i32
+    for i in 0u64..s.rule_count.to_u64() {
+        let event=rule(s,i,0)
+        if !offer_event(event) { continue }
+        number+=1
+        let subject=rule(s,i,1)
+        if number>MOST_OFFERS || placed_id(s,subject)!=place { continue }
+        let slot=offer_slot(event)
+        let price=if slot>=0 { rule(s,i,2) } else { 0 }
+        let have=if slot>=0 { s.inventory[slot.to_u64()].to_i32() } else { 0 }
+        out.push(Offer { number,rule:i.to_i32(),state:offer_state(s,i),slot,price,missing:std.num.max(0,price-have),
+                         once:offer_once(event),text:rule(s,i,6) })
+    }
+    out
+}
+
+/// The zone underfoot that has offers, as a placement ID, or 0.
+pub fn shop_here(s:State) -> u32 {
+    if s.status!=PLAYING || !alive(s) { return 0 }
+    for i in 0u64..s.rule_count.to_u64() {
+        let subject=rule(s,i,1)
+        if offer_event(rule(s,i,0)) && subject>0 && still_at_zone(s,subject) { return placed_id(s,subject) }
+    }
+    0
+}
+
+/// Is there anything to use or choose from the bag? Goods alone show in play already.
+pub fn has_bag(s:State) -> bool {
+    for i in 0u64..s.rule_count.to_u64() { if offer_event(rule(s,i,0)) && rule(s,i,1)==0 { break true } } else { false }
+}
+
+/// One number of an offer for hosts without these types. Field 0 is how many
+/// there are at this place, and then for offer k from 0: 1 number, 2 state, 3 slot + 1, 4 price, 5 missing, 6 text, 7 once.
+pub fn offer_word(s:State,place:u32,k:u32,field:u32) -> u32 {
+    let list=offers(s,place)
+    if field==0 { return list.len().to_u32() }
+    if k.to_u64()>=list.len() { return 0 }
+    let o=list[k.to_u64()]
+    match field {
+        1 => o.number.to_u32()
+        2 => o.state
+        3 => (o.slot+1).to_u32()
+        4 => o.price.to_u32()
+        5 => o.missing.to_u32()
+        6 => o.text.to_u32()
+        7 => if o.once { 1 } else { 0 }
+        _ => 0
+    }
+}

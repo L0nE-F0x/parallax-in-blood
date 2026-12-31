@@ -1,0 +1,111 @@
+namespace figures
+
+// Steps for a model that came without a walk, and arms that hang down when it
+// came with its arms out. Written once into samples, so play is the same as
+// for a model with clips.
+priv const LESSON:u64 = 40
+
+/// Arms of a bind pose stick out. Without an idle clip that is also how it stands.
+priv fn loosen(mut m:Model,at:Vec<[f64;3]>) {
+    if !m.takes[IDLE].made || m.body.arms.len()!=2 { return }
+    let n=m.joints
+    let moves:Vec<[f64;12]> = Vec.filled(n,whole_pose())
+    let any=false
+    for j in m.body.order {
+        if m.parents[j]>=0 { moves[j]=moves[m.parents[j].to_u64()] }
+        for k in 0u64..2 {
+            let arm=m.body.arms[k]
+            if j!=arm[0] { continue }
+            let way=less(at[arm[1]],at[arm[0]])
+            let far=length3(way)
+            if far<0.01 || way[1]< -0.82*far { continue }
+            let side=if way[0]<0.0 { -1.0f64 } else { 1.0f64 }
+            moves[j]=chain(turn_at(swing(way,[0.24*side,-1.0,0.03]),at[arm[0]],[0.0;3]),moves[j])
+            any=true
+        }
+    }
+    if !any { return }
+    // Every pose that the importer made is a rigid gesture of the first one.
+    let old:Vec<[f64;12]> = [load_pose(m.frames.view_of(),j*12) for j in 0u64..n]
+    let back=undo(old[0])
+    for t in 0u64..TAKES {
+        let k=m.takes[t]
+        if !k.made || k.mode==STRIDE && !m.takes[MOVE].made { continue }
+        let again=false
+        for u in 0u64..t { if m.takes[u].first==k.first { again=true } }
+        if again { continue }
+        for f in k.first..=k.first+k.steps {
+            let g=chain(load_pose(m.frames.view_of(),f*n*12),back)
+            for j in 0u64..n { store_pose(mut m.frames.view_of_mut(),(f*n+j)*12,chain(g,chain(moves[j],old[j]))) }
+        }
+    }
+    for j in 0u64..n { store_pose(mut m.frames.view_of_mut(),j*12,chain(moves[j],old[j])) }
+}
+
+/// Where a foot is in a loop, about its home: forward, up and toes down.
+priv fn lesson_foot(u:f64,duty:f64,reach:f64,lift:f64,run:bool) -> (f64,f64,f64) {
+    let p=part_of(u)
+    if p<duty {
+        let k=p/duty
+        // Land on the heel, end on the toes.
+        let tilt=if run { 0.0 } else { -0.22*(1.0-soft(k/0.18)) }
+        return (reach*(0.5-k),0.0,tilt+0.55*soft((k-0.62)/0.38))
+    }
+    let k=(p-duty)/(1.0-duty)
+    // Leaves and arrives at the speed of the ground.
+    let slip=reach*(1.0-duty)/duty
+    let h=k*k*(3.0-2.0*k)
+    let z= -0.5*reach+reach*h-slip*(k*(1.0-k)*(1.0-2.0*k))
+    let s=k*(1.0-k)*4.0
+    (z,lift*s*(1.0+0.35*(1.0-k)),blend(0.55+(if run { 0.5 } else { 0.25 })*s,if run { 0.0 } else { -0.22 },soft(k/0.9)))
+}
+
+priv fn lesson(mut m:Model,run:bool) -> Take {
+    let n=m.joints
+    let legs=m.body.legs.len()
+    let duty=if run { 0.36 } else { 0.62 }
+    let stride=m.long*(if legs==4 { if run { 2.6 } else { 1.7 } } else if run { 2.7 } else { 1.75 })
+    let reach=stride*duty
+    let first=m.frames.len()/(n*12)
+    let rows:Vec<f32> = m.frames.view_of()[0..n*12].to_vec()
+    let stand=[Limb {};4]
+    for i in 0u64..legs { stand[i]=limb_in(m,m.body.legs[i],rows.view_of(),0) }
+    for f in 0u64..=LESSON {
+        let u=f.to_f64()/LESSON.to_f64()
+        let b=Bend { drop:0.6*m.long }
+        for i in 0u64..legs {
+            // Two legs take turns. Four walk one after the other and trot in pairs.
+            let phase=if legs==2 || i<2 { 0.5*(i%2).to_f64() } else if run { 0.5*((i+1)%2).to_f64() } else { 0.25+0.5*(i%2).to_f64() }
+            let (z,y,tilt)=lesson_foot(u+phase,duty,reach,(if run { 0.26 } else { 0.14 })*m.long,run)
+            let w=soft(0.5+tilt/0.2)
+            let p=sole_at(stand[i],w)
+            let mid=0.5*(m.body.legs[i].home[0]+m.body.legs[i^1].home[0])
+            b.feet[i]=Step { hold:1.0,at:[mid+(p[0]-mid)*0.8,y,p[2]+z],weight:w,tilt,floor:y,plant:1.0,load:1.0 }
+        }
+        let (s,_)=play.sin_cos(u+0.5*duty-0.25)     // one foot is under the body
+        let (_,double)=play.sin_cos(2.0*(u-0.5*duty))
+        b.rise=m.long*(if run { -0.09-0.05*double } else { -0.045+0.022*double })
+        b.lean=[if run { 0.10 } else { 0.02 },0.0]
+        b.spine=[if run { 0.10 } else { 0.03 },0.0,(if run { 0.16 } else { 0.09 })*s*(if legs==4 { 0.0 } else { -1.0 })]
+        b.nod=[if run { -0.16 } else { -0.04 },0.0]
+        b.look=[(if run { 0.13 } else { 0.07 })*s*(if legs==4 { 0.0 } else { 1.0 }),0.0]
+        let far=if run { 0.75 } else { 0.42 }
+        b.arms=[-far*s,far*s]
+        b.elbow=if run { 1.25 } else { 0.28 }
+        b.sag=sags(m,stand,b)
+        let out=rows.clone()
+        bend(m,mut out.view_of_mut(),b,[])
+        for v in out { m.frames.push(v) }
+    }
+    let leg_seconds=if run { 0.62 } else { 0.98 }
+    let ticks=(leg_seconds*120.0*(m.long/0.45).sqrt()).round().to_u64()
+    Take { first,steps:LESSON,ticks:std.num.max(ticks,30u64),mode:STRIDE,stride,made:true }
+}
+
+priv fn teach_steps(mut m:Model) {
+    let walk=lesson(mut m,false)
+    let run=lesson(mut m,true)
+    m.takes[MOVE]=walk
+    m.takes[RUN]=run
+    if m.takes[DASH].made { m.takes[DASH]=run }
+}

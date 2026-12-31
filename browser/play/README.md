@@ -23,10 +23,13 @@ The exporter writes one JSON object and the page reads it as `window.parallax`. 
   settings: [0, 55, 60, …],          // the 48 integers of PLAY.md section 3, in order
   light: {exposure: 0, sun: 6, cover: 0},        // optional, the scene's light row
   lamps: [[7, 0xffd08a, 60, 100, 80, 0, 0, 0, 0, 90, 0]],   // optional, the lights of objects, columns as in PLAY.md
+  look: "cinematic",                 // optional, the look of the project. Without it the classic one
   backend: "webgl2",                 // optional. "webgpu" requests the accelerated path
   gpu_effects: false,                // visual particles and water on WebGPU
   gpu_contacts: false,               // sweep sparks and droplets against up to 8 wall or door boxes
+  gpu_light: true,                   // bounce light, glow and lamp shadows on WebGPU, false for none
   shadow_lamp: 0,                    // optional, one cone light by placement ID
+  soils: [6, 7],                     // optional, slots whose material lies on the ground, see px_soils
   ruleIds: [41, 8],                  // optional, one stable ID per rule in payload order
   sounds: [                          // optional, the sound files of PLAY.md section 15
     {id: 3, uri: "assets/….wav", type: "audio/wav", kind: "effect", volume: 80, seconds: 1.25}
@@ -61,8 +64,18 @@ The template keeps `<link rel="stylesheet" href="./style.css">` and `<script typ
 | Move | WASD or arrows | left stick or pad | left thumb, anywhere on the left half |
 | Jump, dash, act | Space, Shift, E or click | A, B, X | only the buttons the game uses |
 | Pause | Esc or P | Start | pause button |
+| Nearby choices | E | X | tap the prompt |
+| Bag | B | Y | bag button |
+| Confirm | Enter or E | A | tap the row |
+| Leave choices | Escape | B | Close |
+| Pause in choices | P | Start | switching away pauses |
 
-R restarts and M mutes. F3 shows frame time, pixels and draw calls. A game pauses when its window is hidden or loses focus.
+On a moving camera, the direction arrow uses the same Blood target as the desktop HUD. `px_guide` returns the current instance ID, or zero when there is no active target. The page projects the point into its own viewport. It preserves the earlier browser selection for old modules without this export. The opening keyboard or touch hint can stay visible for up to 560 ticks.
+
+Choice lists also have **A+** for larger text. If the level includes a second set of words, the other language is a button beside it. The title and Pause offer the same switch, even in games without choices. Changing text or returning from Pause keeps the selected row. A missing translation uses the original line. The browser reads names, prices, shortage messages and selection status from the same Blood code as the desktop players. Older player modules without `px_choices` still use their original offer interface.
+
+
+R restarts and M mutes. F3 shows frame time, pixels and draw calls. A game pauses when its window is hidden or loses focus. A brief action pressed between ticks waits for the next tick. Opening a menu or losing focus cancels any waiting button press.
 
 A clock shows only in games with a time limit. It counts down in whole seconds, rounded up. Result screens show the played time with tenths, rounded down, from the tick count. The desktop player prints the same text.
 
@@ -81,6 +94,8 @@ Rules can change what the player can do. The page asks the rules after every ste
 Use [project_export](../../tools/MCP.md#request-webgpu-for-a-component-game) or add `?backend=webgpu` to a game URL. WebGL 2 remains the default. `?backend=webgl2` forces it without probing. Both render the same Blood steps, camera, models, joint poses, streamed regions and HUD. On WebGPU the host uses WGSL, a depth pass, four samples per pixel, instanced scenery and separate near and far terrain shadows.
 
 Check F3 and the `#view` dataset. `backend` is the active renderer. `presentation` is `direct` or `bitmap`. A failed canvas colour check triggers a second check via OffscreenCanvas and an image bitmap. This path needs no application readback during play. `?backend=webgpu&present=readback` explicitly requests a diagnostic copy. Missing adapters, failed probes or device loss can select WebGL 2 with a short `fallback` reason. A lost device pauses a live game, preserving the simulation. Release held buttons before resuming.
+
+For a [private replay](../../tools/MCP.md#request-webgpu-for-a-component-game), check the frame's `renderer.retry` and `renderer.adapter` as well as the active backend. If Vulkan prevents both display paths from starting in Linux Chrome, the replay can retry in a clean browser with a diagnostic copy after a failed canvas check, or with WebGL 2. Normal play keeps the player's chosen settings. A lost device during a run uses the in-page recovery path.
 
 `?backend=webgpu&effects=compute` adds GPU spray, debris and an 18 m patch of linear shallow water with foam. The 96 × 96 field uses a constant depth of 1.2 m. The 768 slots recycle older particles. These details never decide damage, buoyancy or saves. Reduced motion or `?effects=off` suppresses them. A dry level needs a relevant event to show particles.
 
@@ -104,7 +119,7 @@ Each spark loses 42% of its horizontal speed and rebounds with 34% of its vertic
 
 For an independent portable calculation use `play.contact_step(mut particle,plane)` with `play.SurfaceParticle` and `play.ParticlePlane`. One call advances one 120 Hz tick. Use the default plane for sparks or set `restitution:0.0` for droplets. Initial positions must lie on or above the plane. Positions are bounded to ±100,000 m, speeds to ±1,000 m/s, friction and restitution to 0 through 1. A failed call returns false and preserves the particle. Keep the same plane for the entire flight.
 
-For a private check, use `node browser/play/checks/gpu.cjs CASE NEW_OUTPUT`. Put a replay folder export at `CASE/replay` and `{"frames":[{"tick":65,"digest":"…"}]}` in `CASE/expect.json` using native trace rows. A matching ordinary folder export at `CASE/live` adds a simulated gamepad loss and resume check. The default test uses SwiftShader. Set `PARALLAX_GPU_ARGS` for a hardware browser and `PARALLAX_GPU_PRESENT=bitmap` when that path is expected. `node browser/play/checks/compute.cjs NEW_OUTPUT` compares the wave solver and particle contacts with independent calculations and checks GPU particle positions after batching and cuts. `contacts.json` records launches and six subsequent samples with XYZ positions, XYZ velocities, hit count, ticks since impact and impact speed. Set `PARALLAX_NO_TIMING=1` to skip its timestamp workload. Both checks need Chrome and Playwright.
+For a private check, use `node browser/play/checks/gpu.cjs CASE NEW_OUTPUT`. Put a replay folder export at `CASE/replay` and `{"frames":[{"tick":65,"digest":"…"}]}` in `CASE/expect.json` using native trace rows. A matching ordinary folder export at `CASE/live` adds a simulated gamepad loss and resume check. The comparison uses gathered light for the cinematic look and plain light for the classic look. It requires matching simulation states before comparing colours. The default test uses SwiftShader. Set `PARALLAX_GPU_ARGS` for a hardware browser and `PARALLAX_GPU_PRESENT=bitmap` when that path is expected. `node browser/play/checks/compute.cjs NEW_OUTPUT` compares the wave solver and particle contacts with independent calculations and checks GPU particle positions after batching and cuts. `contacts.json` records launches and six subsequent samples with XYZ positions, XYZ velocities, hit count, ticks since impact and impact speed. Set `PARALLAX_NO_TIMING=1` to skip its timestamp workload. Both checks need Chrome and Playwright.
 
 For native comparison, run the compute check with `PARALLAX_CONTACT_PARITY=1` and a new output directory. Inside its `parity` subdirectory run `blood test play --release` with the workspace compiler. This isolated fixture tests the actual 84 GPU launches against six later samples per particle. It checks all nine fields within 0.00005. The fixture excludes initialization randomness, rendering and the water grid.
 
@@ -161,6 +176,12 @@ Use `make bin/player bin/parallax` and append `--desktop` to the fixture command
 
 For timings on an idle machine only, use `node browser/play/checks/lamp.cjs NEW_OUTPUT --timing`. This alternates off and on for two rounds by default. Set `PARALLAX_LAMP_REPEAT` from 1 to 6. It measures 90 frames through tick 240 at 960 × 540. Screenshots are outside the window. WebGPU `shadowMs` covers both shadow passes when active. WebGL's GPU clock covers the scene as a whole. Check support and the number of samples before interpreting a timing.
 
+### Light between surfaces
+
+With `backend: "webgpu"` corners and the feet of objects darken, coloured surfaces throw light on what stands beside them, bright things glow and the lamps that objects carry throw shadows. Set `gpu_light: false` in the export, or open the page with `?backend=webgpu&light=plain`, for the picture without them. WebGL 2 and the native players never draw them. Rules, saves and digests never depend on them.
+
+The solid scene is drawn once more at half width (`nearMs`), then compute passes gather light within three metres and build the glow (`gatherMs`). Only what the camera sees takes part. No earlier frame is used, so nothing trails and a seek always gives the same picture. The four lamps nearest to the focus, weighed by reach, throw shadows (`lampsMs`). Each has a cube of 256 x 256 maps that is drawn again only when something in its light moves. Medium quality takes two thirds of the samples and two lamps. Low quality leaves out all of it and frees the pictures. Streamed scenery and grass throw no lamp shadows. `data-light` on the canvas says `gathered`, `plain` or what failed.
+
 ### Streamed scenery visibility
 
 Use `?backend=webgpu&cull=gpu` to refine streamed scenery submissions for the camera and both shadow maps on the GPU. A browser export can also request this with `gpu_cull:true`. Compare using `?cull=camera` for camera refinement alone and `?cull=off` for Blood selection alone. The default remains off. Missing storage or compute support keeps Blood visibility. WebGL 2 uses the same Blood path.
@@ -181,6 +202,8 @@ Run `node browser/regions/visibility.cjs` for clip-plane and camera-cut checks w
 ## Light
 
 `light.js` is generated from `shaders/look.glsl` and holds the tone curve, the light on models, the ground, the sky and the window around the player. The desktop compiles the same text. Run `make play-look` after a change there; `embed.mjs --check` in `make web-test` finds a stale copy. The constants come from `play/look.blood` through `px_look`.
+
+The hollows of streams and ponds are the same formula as `hollow()` in `play/beds.blood`, but a pixel looks at 12 of up to 46 pieces: those that may dig deepest there. After a change to it run `node browser/play/checks/hollow.mjs`. It compares those 12 with all pieces in WebGL 2 and WebGPU for three scenes and nine of chance, right below and from 2 metres away, as a slanting look does.
 
 ## Skinned slots
 
@@ -237,7 +260,8 @@ const clear = await window.parallaxPlay.pick(x, y, 16777216)
 
 - The reply includes `supported, backend, width, height, x, y, tick, hit, target, occluder`. A hit gives `kind, id, source, depth`. Near and far clip planes are 0 and 1. `object` names a game instance and its original placement, including spawned copies. `scenery` names a streamed placement in its own ID space. Ground, grass, solid effects and sky have zero IDs.
 - Give a game object ID from 1 to 2147483646 to test the same pixel against that object alone. `target` gives `id, status, depth`. A `visible` or `occluded` target has depth. For `occluded` the front hit is also `occluder`. A `miss` means the submitted object leaves this sample clear. `not-submitted` includes hidden, culled and unknown IDs. Both have null depth. The default 0 skips this pass and leaves `target` null.
-- The sample uses the displayed pose, triangles, depth order and cutouts on WebGL 2 or WebGPU. It ignores overlays and translucent particles. A single centre sample may differ from a multisampled edge. Inspect one or two neighbouring pixels when uncertain. Seek again after resizing or changing device. Older region modules without placement IDs can return `supported:false` with a reason.
+- `panels` lists the boxes over this pixel separately from the solid result. Each box has `id,left,top,right,bottom` in draw-buffer pixels, including left and top and excluding right and bottom. Pixel centres determine coverage. Check the image for transparent corners, rounded edges, overlapping boxes or fading text. No text content or DOM paths are returned. Panel IDs are `health, goal, inventory, score_time, combo, aim, arrow, message, hint, bag, sound, pause, stick, act, dash, jump, enter, menu, card, shop`. Older players can omit this list.
+- The solid sample uses the displayed pose, triangles, depth order and cutouts on WebGL 2 or WebGPU. It ignores overlays and translucent particles. A single centre sample may differ from a multisampled edge. Inspect one or two neighbouring pixels when uncertain. Seek again after resizing or changing device. Older region modules without placement IDs can return `supported:false` with a reason.
 - A request repeats solid geometry into a 1 × 1 integer target. It reads 16 bytes per pass, up to 32 bytes total. It can process up to 512 submitted game rows and 65,536 streamed rows, including a temporary 256 KiB stream index buffer. Allow time for shader compilation on the first call. Normal play has no inspection draws or readback.
 
 ### Trace the sun shadow
@@ -271,6 +295,8 @@ node browser/play/checks/test.mjs            # rules, saves, plans, pacing. No b
 node browser/play/checks/orders.mjs          # a seek sends the same picture whichever way it is reached. No browser
 node browser/play/checks/check.cjs ../Shots  # real Chrome: scenes, menus, saves, levels, new abilities, held keys, HUD, touch, sound, flicker, previews
 node browser/play/checks/perf.cjs ../Shots   # frame pacing and garbage
+python3 -I -B tools/test_live.py -v -k input -k focus_cancel # Linux and Chrome exports at simulated 30, 60 and 144 Hz. Build both desktop players first.
+python3 -I -B tools/test_web_shop.py -v      # shop and bag: keys, a gamepad, touch, small screens, own game code. PARALLAX_PICTURES keeps the pictures
 node browser/play/checks/bundle.mjs meadow ../Meadow.html
 ```
 

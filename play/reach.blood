@@ -1,0 +1,687 @@
+namespace play
+
+// Rules that wait for something that never comes, and levels nobody can win.
+//
+// This assumes a perfect player who reaches everything, and it ignores whatever
+// only might stand in the way: walls, distance, danger, a thing that is hidden
+// again. It counts how often each rule can happen at most, again and again
+// until nothing more becomes possible. What is still out of reach then surely
+// never happens. The rest is no promise that it does.
+//
+// Goods can be spent once. So a level is also lost before it starts if every
+// way to win pays more of a good than can ever come in, see `broke`.
+//
+// The numbers of a game with its own code can change without a rule. Hosts must
+// not ask for such a game.
+
+priv const ENDLESS:i64 = 1000000000000
+/// After so many rounds only a circle that feeds itself still grows.
+priv const PATIENT:u64 = 100
+
+/// What a player may bring from the levels before this one, see carry.blood.
+pub struct Brought {
+    pub goods:[i64;4] = [0;4]   // of each, at most
+    pub attacks:[bool;5] = [false;5]
+}
+
+/// The player goes on to the next level with whatever this one can give.
+pub fn Brought.after(mut b:Brought,doc:Doc) {
+    if !faults(doc).is_empty() { b=Brought.unknown(); return }
+    let x=reach_of(doc,b,0)
+    for n in 0u64..doc.rules.len() {
+        let r=doc.rules[n]
+        if x.fires[n]>0 && set_by(r[3])==.Some(8u64) && within(r[5],1,4) { b.attacks[r[5].to_u64()]=true }
+    }
+    b.goods=x.stock
+}
+
+/// Everything, for a level before this one that cannot be read.
+pub fn Brought.unknown() -> Brought { Brought { goods:[ENDLESS;4],attacks:[true;5] } }
+
+/// What can never happen. `sure` stops the game from being won, `doubts` are
+/// rules that do nothing in a level that can still be won.
+pub struct Unreached {
+    pub sure:Vec<Issue> = []
+    pub doubts:Vec<Issue> = []
+}
+
+/// `known` has the issues that are reported already. Their causes are not told twice.
+pub fn unreached(doc:Doc,brought:Brought,known:Vec<Issue>) -> Unreached {
+    let out=Unreached {}
+    if !faults(doc).is_empty() { return out }
+    let x=reach_of(doc,brought,0)
+    let dead=[false;64]
+    let first=[0u64;64]
+    let trails:Vec<Trail> = []
+    for n in 0u64..doc.rules.len() {
+        let t=Trail {}
+        if x.fires[n]==0 {
+            dead[n]=true
+            follow_rule(doc,x,mut t,n)
+            first[n]=t.root()
+        }
+        trails.push(move t)
+    }
+    let blamed= -1i32
+    if !can_win(doc,x) {
+        let t=Trail {}
+        follow_win(doc,x,mut t)
+        if !t.gap.is_empty() && !t.told(known) {
+            if !t.rules.is_empty() { blamed=t.root().to_i32() }
+            let why=way_words(t.steps)
+            report_at(mut out.sure,"unwinnable",t.id,"This level cannot be won.$why ${t.words()} ${t.fix}",blamed,false)
+        }
+    } else if broke(doc,brought,x) {
+        let (at,why)=broke_words(doc,brought,x)
+        report_at(mut out.sure,"unwinnable",0,"This level cannot be won. $why",at,false)
+    }
+    for n in 0u64..doc.rules.len() {
+        if !dead[n] || first[n]!=n || blamed==n.to_i32() || trails[n].gap.is_empty() || trails[n].told(known) { continue }
+        let others:Vec<str> = []
+        for k in 0u64..doc.rules.len() { if dead[k] && k!=n && first[k]==n { others.push("rule $k") } }
+        // A circle explains itself only with its steps.
+        let way=if trails[n].circle { way_words(trails[n].steps) } else { "" }
+        let also=if others.is_empty() { "" } else { " Then ${listed(others)} can happen too." }
+        report_at(mut out.doubts,"never_happens",trails[n].id,"${trails[n].words()}$way ${trails[n].fix}$also",n.to_i32(),false)
+    }
+    out
+}
+
+/// Where a way begins and where it ends. Nobody reads sixty steps.
+priv fn way_words(steps:Vec<str>) -> str {
+    let n=steps.len()
+    if n==0 { return "" }
+    if n<=8 { return " ${std.text.join(steps," ")}" }
+    " ${std.text.join(steps.slice(0,4)," ")} After ${n-7} more steps: ${std.text.join(steps.slice(n-3,n)," ")}"
+}
+
+priv fn listed(words:Vec<str>) -> str {
+    let n=words.len()
+    if n==1 { return words[0].clone() }
+    if n>4 { return "${std.text.join(words.slice(0,3),", ")} and ${n-3} more rules" }
+    "${std.text.join(words.slice(0,n-1),", ")} and ${words[n-1]}"
+}
+
+// ---- What can happen -------------------------------------------------------
+
+/// Things by the index of their component, rules by their own.
+priv struct Reach {
+    here:[bool;128] = [false;128]     // in the game at some time, a template through its copies
+    open:[bool;128] = [false;128]     // a door that opens
+    renewed:[bool;128] = [false;128]  // shown again after it was used up
+    link:[i32;128] = [-1;128]
+    fires:[i64;64] = [0;64]           // how often at most
+    stock:[i64;4] = [0;4]             // of each good, all that ever comes in
+    score:i64 = 0
+    armed:bool = false                // something here can hurt an enemy
+    goal:bool = false                 // one that allies can be led to
+    barred:u64 = 0                    // rules that are left out, one bit for each
+}
+
+priv fn index_of(doc:Doc,id:i32) -> i32 { if id<=0 { -1 } else if doc.find(id) is .Some(i) { i.to_i32() } else { -1 } }
+priv fn sum_of(a:i64,b:i64) -> i64 { std.num.min(ENDLESS,a+b) }
+
+/// Can the player fight like this here? Shooting needs a shot.
+priv fn arms(doc:Doc,attack:i32) -> bool { within(attack,1,4) && (attack!=BY_SHOT || doc.settings[9]!=0) }
+
+priv fn reach_of(doc:Doc,brought:Brought,barred:u64) -> Reach {
+    let x=Reach { armed:arms(doc,doc.settings[8]),barred }
+    for k in 1i32..5 { if brought.attacks[k.to_u64()] && arms(doc,k) { x.armed=true } }
+    x.stock=brought.goods
+    // Squares of a large world hold copies of any template, and a gauge is a
+    // zone that water enters.
+    let wide=doc.table(STREAMING).is_some()
+    let wet=doc.table(WATER).is_some()
+    for i in 0u64..doc.components.len() {
+        let c=doc.components[i]
+        x.link[i]=index_of(doc,c[3])
+        x.here[i]=if is_template(c) { wide || doc.settings[9]==c[0] } else { !has(c[11],INACTIVE) || (wet && c[1]==ZONE) }
+    }
+    for i in 0u64..doc.components.len() { if doc.components[i][1]==ZONE && x.link[i]>=0 { x.renewed[x.link[i].to_u64()]=true } }
+    for r in doc.rules { if r[3]==3 && index_of(doc,r[4])>=0 { x.renewed[index_of(doc,r[4]).to_u64()]=true } }
+    let round=0u64
+    while reach_more(doc,brought,mut x,round>PATIENT) { round+=1 }
+    x
+}
+
+/// One round. False when nothing more became possible.
+priv fn reach_more(doc:Doc,brought:Brought,mut x:Reach,grown:bool) -> bool {
+    let more=false
+    for i in 0u64..doc.components.len() {
+        let c=doc.components[i]
+        if c[1]==GOAL && x.here[i] && !is_template(c) && !x.goal { x.goal=true; more=true }
+        if c[1]==DOOR && !x.open[i] && unlocked(doc,x,i) { x.open[i]=true; more=true }
+        if !x.here[i] || x.link[i]<0 { continue }
+        let k=x.link[i].to_u64()
+        let to=doc.components[k]
+        // A shot from a turret only hurts the player.
+        if drops_shots(doc,c) && !x.armed { x.armed=true; more=true }
+        if c[1]==ZONE && to[1]==DOOR { if !x.open[k] { x.open[k]=true; more=true } }
+        else if !x.here[k] && ((c[1]==ZONE && !is_template(to)) || c[1]==SPAWNER || c[1]==TURRET) { x.here[k]=true; more=true }
+    }
+    for n in 0u64..doc.rules.len() {
+        let now=most_fires(doc,x,n)
+        if now<=x.fires[n] { continue }
+        x.fires[n]=if grown { ENDLESS } else { now }
+        more=true
+        let r=doc.rules[n]
+        let k=if world_action(r[3]) { -1 } else { index_of(doc,r[4]) }
+        if k>=0 && r[3]==1 { x.open[k.to_u64()]=true }
+        if k>=0 && r[3]==3 && !is_template(doc.components[k.to_u64()]) { x.here[k.to_u64()]=true }
+        if set_by(r[3])==.Some(8u64) && arms(doc,r[5]) { x.armed=true }
+    }
+    for slot in 0i32..4 {
+        let k=slot.to_u64()
+        if x.stock[k]==ENDLESS { continue }
+        let all=brought.goods[k]
+        for n in 0u64..doc.rules.len() {
+            let r=doc.rules[n]
+            if r[3]==ADD_A+slot && r[5]>0 { all=sum_of(all,x.fires[n]*r[5].to_i64()) }
+        }
+        if all>x.stock[k] { x.stock[k]=all; more=true }
+    }
+    let score=most_score(doc,x)
+    if score>x.score { x.score=score; more=true }
+    more
+}
+
+/// Every key and switch of a door has to be used, copies of a template aside.
+priv fn unlocked(doc:Doc,x:Reach,door:u64) -> bool {
+    let any=false
+    for i in 0u64..doc.components.len() {
+        let c=doc.components[i]
+        if x.link[i]!=door.to_i32() || (c[1]!=KEY && c[1]!=SWITCH) { continue }
+        if most_times(doc,x,i)>0 { any=true } else if !is_template(c) { return false }
+    }
+    any
+}
+
+/// How often thing i can be collected, opened, pressed, defeated or entered.
+priv fn most_times(doc:Doc,x:Reach,i:u64) -> i64 {
+    let c=doc.components[i]
+    let role=c[1]
+    if role==DOOR { return if x.open[i] { ENDLESS } else { 0 } }
+    if !x.here[i] { return 0 }
+    if role==ZONE || role==GOAL || role==CHECKPOINT { return ENDLESS }
+    if role==ALLY && !x.goal { return 0 }
+    if fights(role) && (!x.armed || full_health(c)==0) { return 0 }
+    if is_template(c) || has(c[11],RESPAWNS) || has(c[11],ONCE) || x.renewed[i] { ENDLESS } else { 1 }
+}
+
+priv fn fights(role:i32) -> bool { role==ENEMY || role==TURRET || role==SPAWNER || role==WALL }
+priv fn full_health(c:[i32;15]) -> i32 { if c[1]==ENEMY { std.num.max(1,c[10]) } else { c[10] } }
+
+/// The same for a rule about one thing or about any.
+priv fn most_events(doc:Doc,x:Reach,r:[i32;7]) -> i64 {
+    if r[0]==12 || blow_event(r[0]) { return ENDLESS }
+    if r[1]!=0 { return if index_of(doc,r[1])>=0 { most_times(doc,x,index_of(doc,r[1]).to_u64()) } else { ENDLESS } }
+    let all=0i64
+    for i in 0u64..doc.components.len() {
+        if counts_for_any(r[0],doc.components[i][1]) { all=sum_of(all,most_times(doc,x,i)) }
+    }
+    all
+}
+
+priv fn most_score(doc:Doc,x:Reach) -> i64 {
+    let all=0i64
+    let combo=if doc.settings[25]>0 { 9i64 } else { 1i64 }
+    for i in 0u64..doc.components.len() {
+        let c=doc.components[i]
+        if pays(c) { all=sum_of(all,most_times(doc,x,i)*c[9].to_i64()*combo) }
+    }
+    for n in 0u64..doc.rules.len() {
+        if doc.rules[n][3]==6 && doc.rules[n][5]>0 { all=sum_of(all,x.fires[n]*doc.rules[n][5].to_i64()) }
+    }
+    all
+}
+
+/// See run_rules, which this must never fall short of.
+priv fn most_fires(doc:Doc,x:Reach,n:u64) -> i64 {
+    let r=doc.rules[n]
+    let event=r[0]
+    let count=r[2].to_i64()
+    if (x.barred>>n.to_u32())&1!=0 { return 0 }
+    if event==ON_PHASE {
+        if too_late(doc,x,r[2]) { return 0 }
+        let all=0i64
+        for k in 0u64..doc.rules.len() {
+            if sets_phase(doc.rules[k],r[1]) && cut_short(doc,doc.rules[k][5],r[2]) is .None { all=sum_of(all,x.fires[k]) }
+        }
+        return all
+    }
+    let at=index_of(doc,r[1])
+    let once=if in_place(event) {
+        if at>=0 && !x.here[at.to_u64()] { return 0 }
+        if surface_event(event) { return ENDLESS }
+        let slot=good_of(event)
+        let most=if slot<0 || x.stock[slot.to_u64()]==ENDLESS { ENDLESS } else { x.stock[slot.to_u64()]/std.num.max(1,count) }
+        if offer_event(event) && !offer_once(event) { return most }
+        most>0
+    } else if counted(event) {
+        let all=most_events(doc,x,r)
+        if count==0 && (r[1]==0 || (at>=0 && has(doc.components[at.to_u64()][11],RESPAWNS))) { return all }
+        all>=std.num.max(1,count)
+    } else {
+        match event {
+            7 => x.score>=count
+            8 => at<0 || !fights(doc.components[at.to_u64()][1]) || is_template(doc.components[at.to_u64()]) ||
+                 full_health(doc.components[at.to_u64()]).to_i64()<=count || most_times(doc,x,at.to_u64())>0
+            9 => !too_late(doc,x,r[2])
+            10 => wanted_pickups(doc)>0 && missing_pickup(doc,x)<0
+            11 => wanted_enemies(doc)>0 && missing_enemy(doc,x)<0
+            _ => true
+        }
+    }
+    if once { 1 } else { 0 }
+}
+
+/// Events that happen where the player stands: goods, offers and steps.
+priv fn in_place(event:i32) -> bool { inventory_event(event) || offer_event(event) || surface_event(event) }
+/// The good that an event asks for, or -1.
+priv fn good_of(event:i32) -> i32 { if inventory_event(event) { (event-HAS_A)%4 } else if offer_event(event) { offer_slot(event) } else { -1 } }
+priv fn sets_phase(r:[i32;7],phase:i32) -> bool { r[3]==14 && (phase==0 || std.num.max(0,r[5])==phase) }
+/// The rule that always ends this phase before it lasts `count` tenths of a
+/// second. It happens each time the phase is set, so nothing can hold it back.
+priv fn cut_short(doc:Doc,phase:i32,count:i32) -> Option<u64> {
+    let now=std.num.max(0,phase)
+    for n in 0u64..doc.rules.len() {
+        let r=doc.rules[n]
+        if r[0]==ON_PHASE && r[3]==14 && (r[1]==0 || r[1]==now) && r[2]<count { return .Some(n) }
+    }
+    .None
+}
+/// Is the time up before this many tenths of a second have passed?
+priv fn too_late(doc:Doc,x:Reach,count:i32) -> bool { doc.settings[17]!=0 && count>doc.settings[17] && !longer(doc,x) }
+priv fn longer(doc:Doc,x:Reach) -> bool {
+    for n in 0u64..doc.rules.len() { if doc.rules[n][3]==15 && doc.rules[n][5]>0 && x.fires[n]>0 { return true } }
+    false
+}
+
+priv fn is_wanted_pickup(c:[i32;15]) -> bool { required(c) && (c[1]==PICKUP || c[1]==ALLY) }
+priv fn is_wanted_enemy(doc:Doc,c:[i32;15]) -> bool {
+    required(c) && (c[1]==ENEMY || (c[1]==SPAWNER && c[9]>0 && role_of(doc,c[3])==ENEMY))
+}
+priv fn wanted_pickups(doc:Doc) -> i32 { let n=0i32; for c in doc.components { if is_wanted_pickup(c) { n+=1 } } ; n }
+priv fn wanted_enemies(doc:Doc) -> i32 { let n=0i32; for c in doc.components { if is_wanted_enemy(doc,c) { n+=1 } } ; n }
+
+priv fn missing_pickup(doc:Doc,x:Reach) -> i32 {
+    for i in 0u64..doc.components.len() { if is_wanted_pickup(doc.components[i]) && most_times(doc,x,i)==0 { return i.to_i32() } }
+    -1
+}
+/// The enemies of a spawner count, and it needs no health of its own.
+priv fn missing_enemy(doc:Doc,x:Reach) -> i32 {
+    for i in 0u64..doc.components.len() { if is_wanted_enemy(doc,doc.components[i]) && !(x.here[i] && x.armed) { return i.to_i32() } }
+    -1
+}
+
+priv fn can_win(doc:Doc,x:Reach) -> bool {
+    let s=doc.settings
+    if s[18]==1 && s[17]>0 { return true }
+    for n in 0u64..doc.rules.len() { if doc.rules[n][3]==9 && x.fires[n]>0 { return true } }
+    let win=s[19]
+    win!=0 && (!has(win,WIN_COLLECT) || missing_pickup(doc,x)<0) && (!has(win,WIN_DEFEAT) || missing_enemy(doc,x)<0) &&
+        (!has(win,WIN_SCORE) || x.score>=s[20].to_i64()) && (!has(win,WIN_GOAL) || some_goal(doc,x))
+}
+priv fn some_goal(doc:Doc,x:Reach) -> bool {
+    for i in 0u64..doc.components.len() { if doc.components[i][1]==GOAL && x.here[i] { return true } }
+    false
+}
+
+// ---- What it costs ---------------------------------------------------------
+
+/// So many ways to pay are tried. Beyond that the level gets the benefit of the doubt.
+priv const PURSES:i32 = 400
+
+/// Which good a rule takes each time it happens, and how many. -1 for none.
+priv fn price_of(r:[i32;7]) -> (i32,i64) {
+    if within(r[0],SPEND_A,SPEND_A+3) || (offer_event(r[0]) && offer_slot(r[0])>=0) { (good_of(r[0]),std.num.max(1,r[2]).to_i64()) } else { (-1,0) }
+}
+
+/// The good of which every rule that can happen, once each, takes more than there ever is. -1 for none.
+priv fn short_of(doc:Doc,x:Reach) -> i32 {
+    let bill=[0i64;4]
+    for n in 0u64..doc.rules.len() {
+        let (slot,price)=price_of(doc.rules[n])
+        if slot>=0 && x.fires[n]>0 { bill[slot.to_u64()]=sum_of(bill[slot.to_u64()],price) }
+    }
+    for k in 0i32..4 { if x.stock[k.to_u64()]<ENDLESS && bill[k.to_u64()]>x.stock[k.to_u64()] { return k } }
+    -1
+}
+
+/// Every way to win takes more of some good than can ever be had. A player who
+/// wins has paid for some of the rules. So one looks for a set of them that
+/// wins and is paid for, and leaves out one payment after another.
+priv fn broke(doc:Doc,brought:Brought,x:Reach) -> bool {
+    if short_of(doc,x)<0 { return false }
+    let tries=PURSES
+    !affords(doc,brought,x,0,mut tries) && tries>0
+}
+
+/// `kept` are rules that the other branches leave out. Fewer rules never make
+/// anything else possible, so a branch that cannot win ends at once.
+priv fn affords(doc:Doc,brought:Brought,x:Reach,kept:u64,mut tries:i32) -> bool {
+    if !can_win(doc,x) { return false }
+    let slot=short_of(doc,x)
+    if slot<0 { return true }
+    let kept_too=kept
+    for n in 0u64..doc.rules.len() {
+        let one=1u64<<n.to_u32()
+        if price_of(doc.rules[n]).0!=slot || x.fires[n]==0 || kept&one!=0 { continue }
+        tries-=1
+        if tries<=0 { return true }
+        if affords(doc,brought,reach_of(doc,brought,x.barred|one),kept_too,mut tries) { return true }
+        kept_too|=one
+    }
+    false
+}
+
+/// The rule to mend, and what is too dear.
+priv fn broke_words(doc:Doc,brought:Brought,x:Reach) -> (i32,str) {
+    // Without these there is no win at all, whatever else the player buys.
+    let bill=[0i64;4]
+    let needed:Vec<u64> = []
+    for n in 0u64..doc.rules.len() {
+        let (slot,price)=price_of(doc.rules[n])
+        if slot<0 || x.fires[n]==0 || can_win(doc,reach_of(doc,brought,1u64<<n.to_u32())) { continue }
+        needed.push(n)
+        bill[slot.to_u64()]=sum_of(bill[slot.to_u64()],price)
+    }
+    for k in 0i32..4 {
+        let have=x.stock[k.to_u64()]
+        if have==ENDLESS || bill[k.to_u64()]<=have { continue }
+        let parts:Vec<str> = []
+        let first= -1i32
+        for n in needed {
+            let (slot,price)=price_of(doc.rules[n])
+            if slot!=k { continue }
+            if first<0 { first=n.to_i32() }
+            parts.push("rule $n for $price")
+        }
+        let good=good_words(doc,k)
+        let more=ACTIONS[(ADD_A+k).to_u64()].clone()
+        if parts.len()==1 { return (first,"Winning needs ${parts[0]} of $good, and no more than $have can ever be had. Lower its price, or add more with action $more.") }
+        return (first,"Winning needs ${listed(parts)} of $good. That is ${bill[k.to_u64()]} together, and no more than $have can ever be had. Lower a price, or add more with action $more.")
+    }
+    let k=short_of(doc,x)
+    let first= -1i32
+    for n in 0u64..doc.rules.len() { if first<0 && price_of(doc.rules[n]).0==k && x.fires[n]>0 { first=n.to_i32() } }
+    (first,"Every way to win takes more of ${good_words(doc,k)} than the ${x.stock[k.to_u64()]} that can ever be had. Lower a price, or add more with action ${ACTIONS[(ADD_A+k).to_u64()]}.")
+}
+
+// ---- Why it cannot ---------------------------------------------------------
+
+/// The way from something that never happens to the first thing that is missing.
+priv struct Trail {
+    rules:Vec<u64> = []
+    seen:[i32;128] = [-1;128]   // things on the way, and how many rules came before
+    steps:Vec<str> = []
+    from:u64 = 0                // where a circle begins in `rules`
+    circle:bool = false
+    code:str = ""               // what check calls the same thing
+    id:i32 = 0
+    gap:str = ""
+    fix:str = ""
+}
+
+priv fn Trail.end(mut t:Trail,id:i32,code:str,gap:str,fix:str) {
+    t.id=id
+    t.code=code.clone()
+    t.gap=gap.clone()
+    t.fix=fix.clone()
+}
+
+priv fn Trail.close(mut t:Trail,from:u64) {
+    t.circle=true
+    t.from=from
+    t.end(0,"","it waits for something that only comes after it.","Let one of them wait for something else that the player can do.")
+}
+
+/// The rule to mend. Every rule of a circle names the same one.
+priv fn Trail.root(t:Trail) -> u64 {
+    let n=t.rules.len()
+    if n==0 { return 0 }
+    if !t.circle || t.from>=n { return t.rules[n-1] }
+    let out=t.rules[t.from]
+    for k in t.from..n { out=std.num.min(out,t.rules[k]) }
+    out
+}
+
+priv fn Trail.words(t:Trail) -> str { if t.rules.is_empty() { t.gap.clone() } else { "Rule ${t.root()} never happens: ${t.gap}" } }
+
+priv fn Trail.told(t:Trail,known:Vec<Issue>) -> bool {
+    if t.code.is_empty() { return false }
+    for i in known {
+        if i.code==t.code && (i.id==t.id || i.id==0) && (t.code!="no_effect" || i.message.starts_with("Rule ${t.root()} ")) { return true }
+    }
+    false
+}
+
+priv fn thing_words(c:[i32;15]) -> str { "${ROLES[c[1].to_u64()]} ${c[0]}" }
+priv fn good_words(doc:Doc,slot:i32) -> str {
+    let name=doc.text(ITEM_TEXT+slot.to_u64())
+    let letter=["A","B","C","D"][slot.to_u64()].clone()
+    if name.is_empty() { letter } else { "$letter ($name)" }
+}
+priv fn done_words(event:i32) -> str { match event { 2 => "collected", 3 => "opened", 4 => "pressed", 5 => "defeated", _ => "entered" } }
+priv fn times_words(n:i64) -> str { if n==1 { "once" } else { "$n times" } }
+
+/// Go on with the first of these rules, none of which ever happens.
+priv fn follow_first(doc:Doc,x:Reach,mut t:Trail,list:Vec<u64>,does:str) {
+    let more=if list.len()==1 { "" } else { ", like ${list.len()-1} more that never happen," }
+    t.steps.push("Only rule ${list[0]}$more $does.")
+    follow_rule(doc,x,mut t,list[0])
+}
+
+priv fn dead_rules(doc:Doc,x:Reach,action:i32,object:i32) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for n in 0u64..doc.rules.len() {
+        let r=doc.rules[n]
+        if x.fires[n]==0 && r[3]==action && (object==0 || r[4]==object) { out.push(n) }
+    }
+    out
+}
+
+priv fn follow_rule(doc:Doc,x:Reach,mut t:Trail,n:u64) {
+    for k in 0u64..t.rules.len() { if t.rules[k]==n { t.close(k); return } }
+    t.rules.push(n)
+    let r=doc.rules[n]
+    let event=r[0]
+    let at=index_of(doc,r[1])
+    if event==ON_PHASE {
+        let list:Vec<u64> = []
+        for k in 0u64..doc.rules.len() { if sets_phase(doc.rules[k],r[1]) { list.push(k) } }
+        let phase=if r[1]==0 { "a phase" } else { "phase ${r[1]}" }
+        if list.is_empty() { t.end(0,"no_effect","it waits for $phase, and no rule sets it.","Add a rule with action phase and value ${std.num.max(1,r[1])}."); return }
+        if too_late(doc,x,r[2]) { t.end(0,"","it waits until $phase has lasted ${r[2]} tenths of a second, and the time limit ends the level after ${doc.settings[17]}.","Lower the count, or raise time_limit."); return }
+        for k in list {
+            if x.fires[k]==0 { continue }
+            let .Some(m)=cut_short(doc,doc.rules[k][5],r[2]) else { continue }
+            t.end(0,"","it waits until $phase has lasted ${r[2]} tenths of a second, and rule $m always sets the phase again after ${doc.rules[m][2]}.","Lower the count to ${doc.rules[m][2]} or less, or let rule $m wait longer.")
+            return
+        }
+        t.steps.push("Rule $n waits for $phase.")
+        follow_first(doc,x,mut t,list,"sets it")
+        return
+    }
+    if in_place(event) {
+        if at>=0 && !x.here[at.to_u64()] {
+            t.steps.push("Rule $n needs the player at ${thing_words(doc.components[at.to_u64()])}.")
+            follow_thing(doc,x,mut t,at.to_u64())
+            return
+        }
+        let slot=good_of(event)
+        let list:Vec<u64> = []
+        for k in dead_rules(doc,x,ADD_A+slot,0) { if doc.rules[k][5]>0 { list.push(k) } }
+        let good=good_words(doc,slot)
+        let have=x.stock[slot.to_u64()]
+        if !list.is_empty() {
+            let some=if have>0 { ", and at most $have can come from elsewhere" } else { "" }
+            t.steps.push("Rule $n needs ${r[2]} of $good$some.")
+            follow_first(doc,x,mut t,list,if have>0 { "adds more" } else { "adds any" })
+            return
+        }
+        if have==0 { t.end(0,"","it needs ${r[2]} of $good, and no rule adds any.","Add a rule with action ${ACTIONS[(ADD_A+slot).to_u64()]}.") }
+        else { t.end(0,"","it needs ${r[2]} of $good, and no more than $have can ever be had.","Ask for $have or less, or add more with action ${ACTIONS[(ADD_A+slot).to_u64()]}.") }
+        return
+    }
+    match event {
+        2 | 3 | 4 | 5 | 6 => { follow_event(doc,x,mut t,n) }
+        7 => {
+            let list=dead_points(doc,x,n.to_i32())
+            if !list.is_empty() {
+                t.steps.push("Rule $n waits for a score of ${r[2]}, and at most ${x.score} can come from elsewhere.")
+                follow_first(doc,x,mut t,list,"gives more points")
+                return
+            }
+            t.end(0,"","it waits for a score of ${r[2]}, and everything here gives ${x.score} at most.","Lower the count, or give more points.")
+        }
+        8 => { follow_thing(doc,x,mut t,at.to_u64()) }
+        9 => { t.end(0,"","it waits for ${r[2]} tenths of a second, and the time limit ends the level after ${doc.settings[17]}.","Lower the count, or raise time_limit.") }
+        10 => {
+            let k=missing_pickup(doc,x)
+            if k<0 { t.end(0,"","it waits until everything is collected, and no pickup or ally here is required.","Add a pickup without the optional flag."); return }
+            t.steps.push("Rule $n waits until everything is collected, and that includes ${thing_words(doc.components[k.to_u64()])}.")
+            follow_thing(doc,x,mut t,k.to_u64())
+        }
+        11 => {
+            let k=missing_enemy(doc,x)
+            if k<0 { t.end(0,"","it waits until every enemy is defeated, and no enemy here is required.","Add an enemy without the optional flag."); return }
+            t.steps.push("Rule $n waits until every enemy is defeated, and that includes ${thing_words(doc.components[k.to_u64()])}.")
+            follow_thing(doc,x,mut t,k.to_u64())
+        }
+        _ => {}
+    }
+}
+
+/// Rules that would give points, apart from the one that waits for them.
+priv fn dead_points(doc:Doc,x:Reach,own:i32) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for n in dead_rules(doc,x,6,0) { if doc.rules[n][5]>0 && n.to_i32()!=own { out.push(n) } }
+    out
+}
+
+/// Rule n waits for something collected, opened, pressed, defeated or entered.
+priv fn follow_event(doc:Doc,x:Reach,mut t:Trail,n:u64) {
+    let r=doc.rules[n]
+    let done=done_words(r[0])
+    let all=most_events(doc,x,r)
+    if r[1]!=0 {
+        let i=index_of(doc,r[1]).to_u64()
+        let what=thing_words(doc.components[i])
+        if all>0 {
+            t.end(r[1],"","it waits until $what was $done ${r[2]} times, and that can happen ${times_words(all)} at most.","Lower the count, or give $what the respawns flag.")
+            return
+        }
+        t.steps.push("Rule $n waits until $what is $done.")
+        follow_thing(doc,x,mut t,i)
+        return
+    }
+    for i in 0u64..doc.components.len() {
+        if !counts_for_any(r[0],doc.components[i][1]) || most_times(doc,x,i)>0 { continue }
+        t.steps.push("Rule $n waits until ${std.num.max(1,r[2])} are $done, and ${thing_words(doc.components[i])} never is.")
+        follow_thing(doc,x,mut t,i)
+        return
+    }
+    if all==0 { t.end(0,"","it waits until something is $done, and nothing here can be.","Add something for it, or let the rule wait for something else.") }
+    else { t.end(0,"","it waits until ${r[2]} are $done, and that can happen ${times_words(all)} at most.","Lower the count to $all or less, or add more.") }
+}
+
+/// Why thing i is not in the game, or cannot be used.
+priv fn follow_thing(doc:Doc,x:Reach,mut t:Trail,i:u64) {
+    if t.seen[i]>=0 { t.close(t.seen[i].to_u64()); return }
+    t.seen[i]=t.rules.len().to_i32()
+    let c=doc.components[i]
+    let what=thing_words(c)
+    if c[1]==DOOR {
+        let list=dead_rules(doc,x,1,c[0])
+        if !list.is_empty() { follow_first(doc,x,mut t,list,"opens $what"); return }
+        for k in 0u64..doc.components.len() {
+            let by=doc.components[k]
+            if x.link[k]!=i.to_i32() || !((by[1]==ZONE && !x.here[k]) || ((by[1]==KEY || by[1]==SWITCH) && most_times(doc,x,k)==0)) { continue }
+            t.steps.push("Opening $what needs ${thing_words(by)}.")
+            follow_thing(doc,x,mut t,k)
+            return
+        }
+        t.end(c[0],"door_never_opens","nothing opens $what.","Link a key, switch or zone to it, or add an open rule.")
+        return
+    }
+    if !x.here[i] {
+        if !is_template(c) {
+            let list=dead_rules(doc,x,3,c[0])
+            if !list.is_empty() { follow_first(doc,x,mut t,list,"shows $what"); return }
+        }
+        for k in 0u64..doc.components.len() {
+            let by=doc.components[k]
+            let brings=if is_template(c) { by[1]==SPAWNER || by[1]==TURRET } else { by[1]==ZONE }
+            if x.link[k]!=i.to_i32() || !brings { continue }
+            t.steps.push("Only ${thing_words(by)} brings $what into the game.")
+            follow_thing(doc,x,mut t,k)
+            return
+        }
+        if is_template(c) { t.end(c[0],"","$what is a template, and nothing makes copies of it.","Link a spawner to it, or remove the template flag.") }
+        else { t.end(c[0],"never_shown","$what starts inactive and nothing shows it.","Add a show rule or a zone linked to it, or remove the inactive flag.") }
+        return
+    }
+    if c[1]==ALLY {
+        for k in 0u64..doc.components.len() {
+            if doc.components[k][1]!=GOAL || is_template(doc.components[k]) { continue }
+            t.steps.push("Allies are led to a goal, and ${thing_words(doc.components[k])} is not in the game.")
+            follow_thing(doc,x,mut t,k)
+            return
+        }
+        t.end(c[0],"ally_needs_goal","allies are saved by leading them to a goal, and there is none.","Add a goal.")
+        return
+    }
+    if fights(c[1]) {
+        if c[1]!=SPAWNER && full_health(c)==0 { t.end(c[0],"","$what has no health, so nothing can defeat it.","Give it health."); return }
+        if !x.armed {
+            for n in 0u64..doc.rules.len() {
+                if set_by(doc.rules[n][3])!=.Some(8u64) || !arms(doc,doc.rules[n][5]) { continue }
+                t.steps.push("The player needs an attack, and only rule $n gives one.")
+                follow_rule(doc,x,mut t,n)
+                return
+            }
+            t.end(c[0],"no_attack","the player has no attack.","Set attack to dash, shoot, melee or stomp, or let a rule give one with set_attack.")
+            return
+        }
+        t.end(c[0],"","$what has no health, so nothing can defeat it.","Give it health.")
+    }
+}
+
+/// The first condition that cannot be met, or else the first rule that wins.
+priv fn follow_win(doc:Doc,x:Reach,mut t:Trail) {
+    let win=doc.settings[19]
+    if has(win,WIN_COLLECT) && missing_pickup(doc,x)>=0 {
+        let i=missing_pickup(doc,x).to_u64()
+        t.steps.push("Winning needs ${thing_words(doc.components[i])}.")
+        follow_thing(doc,x,mut t,i)
+        return
+    }
+    if has(win,WIN_DEFEAT) && missing_enemy(doc,x)>=0 {
+        let i=missing_enemy(doc,x).to_u64()
+        t.steps.push("Winning needs ${thing_words(doc.components[i])} defeated.")
+        follow_thing(doc,x,mut t,i)
+        return
+    }
+    if has(win,WIN_SCORE) && x.score<doc.settings[20].to_i64() {
+        let list=dead_points(doc,x,-1)
+        if !list.is_empty() {
+            t.steps.push("Winning needs ${doc.settings[20]} points, and at most ${x.score} can come from elsewhere.")
+            follow_first(doc,x,mut t,list,"gives more")
+            return
+        }
+        t.end(0,"score_unreachable","Winning needs ${doc.settings[20]} points, and everything here gives ${x.score} at most.","Lower target_score or raise some values.")
+        return
+    }
+    if has(win,WIN_GOAL) && !some_goal(doc,x) {
+        for i in 0u64..doc.components.len() {
+            if doc.components[i][1]!=GOAL { continue }
+            t.steps.push("Winning needs ${thing_words(doc.components[i])}.")
+            follow_thing(doc,x,mut t,i)
+            return
+        }
+        return
+    }
+    let list=dead_rules(doc,x,9,0)
+    if !list.is_empty() { follow_first(doc,x,mut t,list,"wins") }
+}

@@ -31,8 +31,11 @@ typedef struct {
     PFNGLDRAWARRAYSINSTANCEDPROC DrawArraysInstanced;
     PFNGLDRAWELEMENTSINSTANCEDPROC DrawElementsInstanced;
     PFNGLENABLEVERTEXATTRIBARRAYPROC EnableVertexAttribArray;
+    PFNGLDRAWBUFFERSPROC DrawBuffers;
     PFNGLENDQUERYPROC EndQuery;
     PFNGLFRAMEBUFFERTEXTURE2DPROC FramebufferTexture2D;
+    PFNGLFRAMEBUFFERTEXTURELAYERPROC FramebufferTextureLayer;
+    PFNGLBLITFRAMEBUFFERPROC BlitFramebuffer;
     PFNGLGENBUFFERSPROC GenBuffers;
     PFNGLGENERATEMIPMAPPROC GenerateMipmap;
     PFNGLGENFRAMEBUFFERSPROC GenFramebuffers;
@@ -109,8 +112,11 @@ void px_draw_instanced_tiles(GLsizei vertex_count, GLsizei instance_count,
 #undef glDrawArraysInstanced
 #undef glDrawElementsInstanced
 #undef glEnableVertexAttribArray
+#undef glDrawBuffers
 #undef glEndQuery
 #undef glFramebufferTexture2D
+#undef glFramebufferTextureLayer
+#undef glBlitFramebuffer
 #undef glGenBuffers
 #undef glGenerateMipmap
 #undef glGenFramebuffers
@@ -164,8 +170,11 @@ void px_draw_instanced_tiles(GLsizei vertex_count, GLsizei instance_count,
 #define glDrawArraysInstanced px_gl.DrawArraysInstanced
 #define glDrawElementsInstanced px_gl.DrawElementsInstanced
 #define glEnableVertexAttribArray px_gl.EnableVertexAttribArray
+#define glDrawBuffers px_gl.DrawBuffers
 #define glEndQuery px_gl.EndQuery
 #define glFramebufferTexture2D px_gl.FramebufferTexture2D
+#define glFramebufferTextureLayer px_gl.FramebufferTextureLayer
+#define glBlitFramebuffer px_gl.BlitFramebuffer
 #define glGenBuffers px_gl.GenBuffers
 #define glGenerateMipmap px_gl.GenerateMipmap
 #define glGenFramebuffers px_gl.GenFramebuffers

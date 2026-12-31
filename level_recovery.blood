@@ -1,0 +1,192 @@
+namespace parallax
+
+// Match tools/level_tools.py. A missing sidecar must never downgrade a
+// list-only restore to a whole-manifest restore.
+priv const LEVEL_MARK:str = "-1e7e1570"
+
+priv fn level_hash(text:str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn level_order_hash(rows:Vec<LevelRef>) -> str {
+    let text=""
+    for r in rows { text.push("${r.scene}\t${r.name}\n") }
+    level_hash(text)
+}
+
+priv fn level_receipt(before:str,rows:Vec<LevelRef>,after:str) -> str {
+    "PARALLAX LEVELS 1\n${level_hash(before)}\n${level_order_hash(rows)}\n${level_hash(after)}\n"
+}
+
+// Return the exact JSON value so a change to sounds or another setting
+// never reformats the saved link map during recovery.
+priv fn link_metadata(manifest:str) -> str {
+    try {
+        let cursor=std.json.Cursor.new(manifest)
+        let doc=cursor.next_doc()? ?? return ""
+        while doc.next_field()? is .Some(field) {
+            if field.key_eq("prefabs") {
+                let out=""
+                out.push_utf8(field.value.raw()?) ?? return "null"
+                return out
+            }
+        }
+        ""
+    } catch {
+        // An invalid map must never be treated as a project without links.
+        std.json.Bad { .. } => "null"
+    }
+}
+
+// Only changed levels switch files. Include detached files in the check
+// so recovery cannot discard a new save on either side of the edit.
+priv fn link_version(root:str,rows:Vec<LevelRef>,stay:Vec<LevelRef>,mut text:str) -> bool needs { std.sys.Fs } {
+    for r in rows {
+        if has_level(stay,r.scene) { continue }
+        let data=level_bytes(root,r.scene,PROJECT_SCENE_BYTES) ?? return false
+        let world=world_folder(r.scene)
+        let .Err(err)=try std.sys.Fs.lstat("$root/$world") else { return false }
+        if !(err.kind is .NotFound) { return false }
+        text.push("${r.scene}\t${std.enc.hex_32(std.crypto.sha256(data))}\n")
+    }
+    true
+}
+
+priv fn link_history_hash(root:str,before:Vec<LevelRef>,after:Vec<LevelRef>,links:str) -> Option<str> needs { std.sys.Fs } {
+    let state="${level_order_hash(after)}\n${level_hash(links)}\n"
+    if !link_version(root,before,after,mut state) || !link_version(root,after,before,mut state) { return .None }
+    .Some(level_hash(state))
+}
+
+priv struct LevelRestore {
+    stamp:str
+    next:str
+    rows:Vec<LevelRef>
+    linked:bool = false
+}
+
+priv fn has_level(rows:Vec<LevelRef>,file:str) -> bool {
+    for r in rows { if r.scene==file { return true } }
+    false
+}
+
+priv fn level_summary(now:Vec<LevelRef>,previous:Vec<LevelRef>) -> str {
+    for i in 0u64..previous.len() {
+        if !has_level(now,previous[i].scene) { return "Bring back \"${previous[i].name}\" in position ${i+1}." }
+    }
+    for row in now {
+        if !has_level(previous,row.scene) { return "Take \"${row.name}\" out of the list." }
+    }
+    for i in 0u64..previous.len() {
+        if now[i].scene!=previous[i].scene { return "Put \"${previous[i].name}\" back in position ${i+1}." }
+        if now[i].name!=previous[i].name { return "Rename \"${now[i].name}\" to \"${previous[i].name}\"." }
+    }
+    "Restore ${previous.len()} levels."
+}
+
+// The latest list edit can be from Studio or an agent. Never skip a
+// damaged or overlapping edit to apply something older without asking.
+priv fn level_previous(p:Project) -> Result<LevelRestore,str> needs { std.sys.Fs,std.os.Libc } {
+    let locked=levels_locked(p)
+    if !locked.is_empty() { return .Err(locked) }
+    if !project_current(p) { return .Err("A saved level changed. Reload to review the list again.") }
+    let empty="There is no previous level list to restore."
+    let folder=project_file(p.root,HISTORY_DIR) ?? return .Err(empty)
+    let names=history_names(folder,"",false,0) ?? return .Err(HISTORY_BLOCKED)
+    let token=for k in 0u64..names.len() {
+        let name=names[names.len()-1-k]
+        if name.ends_with("$LEVEL_MARK.json") { break name.clone() }
+    } else { return .Err(empty) }
+    let file="$HISTORY_DIR/$token"
+    let broken="Cannot verify the last level change. Recover its .json and .refs files together."
+    let original=project_text(p.root,file,65536) ?? return .Err(broken)
+    let proof=project_text(p.root,"$file.refs",256) ?? return .Err(broken)
+    let parts=proof.trim().lines()
+    if parts.len()!=4 || parts[1]!=level_hash(original) { return .Err(broken) }
+    let linked=parts[0]=="PARALLAX LINKS 1"
+    if !linked && parts[0]!="PARALLAX LEVELS 1" { return .Err(broken) }
+    for i in 1u64..4 {
+        if parts[i].len()!=64 { return .Err(broken) }
+        for k in 0u64..64 {
+            let b=parts[i].byte(k)
+            if !(b>=48 && b<=57 || b>=97 && b<=102) { return .Err(broken) }
+        }
+    }
+    if proof!="${parts[0]}\n${parts[1]}\n${parts[2]}\n${parts[3]}\n" { return .Err(broken) }
+    let prior=parse_project(original) ?? return .Err(broken)
+    if !prior.levels_problem.is_empty() || (environment_fields(original) ?? (0i32,0i32,0i32)).2!=GAME { return .Err(broken) }
+    let rows=level_rows(prior)
+    let old=link_metadata(original)
+    let now=link_metadata(p.manifest)
+    if linked {
+        if old==now || link_history_hash(p.root,rows,level_rows(p),now)!=.Some(parts[2].clone()) {
+            return .Err("A linked scene or its groups changed. Review newer edits first. No level was replaced.")
+        }
+    } else if parts[2]!=level_order_hash(level_rows(p)) || old!=now {
+        return .Err("The level list has changed since that edit. Review Changes first.")
+    }
+    let omit:Vec<str> = ["levels","scene","prefabs"]
+    let exact=parts[3]==level_hash(p.manifest) && without(original,omit)==without(p.manifest,omit)
+    let next=if exact { original.clone() } else { manifest_levels(p.manifest,rows) ?? return .Err("The previous list no longer fits in parallax.json.") }
+    if !exact && linked {
+        let value:Option<str> = if old.is_empty() { .None } else { .Some(old.clone()) }
+        next=with_value(next,"prefabs",value) ?? return .Err("The linked groups no longer fit in parallax.json.")
+    }
+    let state="$token\n$proof${level_hash(p.manifest)}"
+    for row in rows {
+        state.push(invite_stamp(p.root,row.scene) ?? return .Err("A needed level is missing. Recover its scene file first."))
+        state.push(square_stamp(p.root,"${world_folder(row.scene)}/index.pxr") ?? return .Err("Cannot read a level's world."))
+    }
+    .Ok(LevelRestore { stamp:level_hash(state),next:move next,rows:move rows,linked })
+}
+
+// Do all fallible work before changing either the manifest or the open
+// scene. Reordering or renaming a level leaves local edits and undo intact.
+priv fn level_replace(mut p:Project,mut j:Journey,next:str,rows:Vec<LevelRef>) -> str needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    if rows.is_empty() { return "A game needs at least one level." }
+    let at=for k in 0u64..rows.len() { if rows[k].scene==p.scene { break k } } else { std.num.min(p.at,rows.len()-1) }
+    let change=rows[at].scene!=p.scene
+    if change && project_dirty(p,j) { return "This level has unsaved edits. Save or undo them first." }
+    let open:Option<(Layout,Settings,str)> = .None
+    let links=link_metadata(next)
+    let linked=links!=link_metadata(p.manifest)
+    let bindings=if linked { clips_list(next) ?? return "Check the sounds before restoring links." } else { Clips {} }
+    for k in 0u64..rows.len() {
+        let file=rows[k].scene
+        // A damaged sibling can still be taken out. Only newly attached
+        // levels and a new open scene have to be loadable here.
+        let existing=has_level(level_rows(p),file)
+        if !linked && !(change && k==at) && existing { continue }
+        let text=project_text(p.root,file,PROJECT_SCENE_BYTES) ?? return "Level ${k+1} is missing. Restore its file first."
+        let (scene,settings)=validated_layout(j,text,true,p.slots) ?? return "Level ${k+1} cannot open with these models."
+        if !links.is_empty() {
+            let issue=play.prefab_refs(links,file,game_doc(scene))
+            if !issue.is_empty() { return "Level ${k+1}. $issue" }
+        }
+        if linked && !existing {
+            for id in 1i32..65i32 {
+                if !scene_names_sound(scene,id) { continue }
+                let known=for f in bindings.files { if f.id==id { break true } } else { false }
+                if !known { return "Level ${k+1} needs sound #$id. Restore the sound first." }
+            }
+        }
+        if !(change && k==at) && existing { continue }
+        let written:Vec<str> = []
+        let problem=level_world(p,file,"",mut written)
+        if !problem.is_empty() { return problem }
+        if change && k==at { open=.Some((move scene,settings,move text)) }
+    }
+    let why=levels_commit(mut p,next,at)
+    if !why.is_empty() { return why }
+    if open is .Some(found) {
+        let (scene,settings,text)=found
+        level_display(mut p,mut j,rows[at].scene,text,move scene,settings)
+    }
+    ""
+}
+
+priv fn level_restore(mut p:Project,mut j:Journey,expected:str) -> str needs { std.sys.Fs,std.sys.Clock,std.os.Libc,std.sys.Stdio } {
+    let plan=match level_previous(p) { .Ok(plan) => plan, .Err(reason) => return reason }
+    if plan.stamp!=expected { return "The project changed. Review the previous list again." }
+    level_replace(mut p,mut j,plan.next,plan.rows)
+}

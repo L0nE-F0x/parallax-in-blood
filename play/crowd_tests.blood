@@ -1,0 +1,287 @@
+namespace play
+
+// A square 60 m wide with a row of houses, a pillar and two zones at the ends.
+// Player 1, person 2 (a template 60 cm wide), places 3 and 4, then what is solid.
+priv fn town(move rows:Vec<Vec<i32>>) -> Doc {
+    let d=world_of(0)
+    d.settings[21]=400
+    d.settings[22]=400
+    d.items[0].z=30
+    d.items[0].height=2
+    let _=add(mut d,SCENERY,0,-35,1,2)
+    put(mut d,2,11,TEMPLATE)
+    put(mut d,2,4,3)
+    let _=add(mut d,ZONE,-28,0,0,10)
+    let _=add(mut d,ZONE,28,0,0,10)
+    // Houses 6 m wide with lanes of 2 m between them.
+    for k in 0i32..5 { let _=add(mut d,WALL,0,k*8-16,0,6) }
+    let _=add(mut d,WALL,14,3,1,4)
+    let _=add(mut d,WALL,-14,-4,0,3)
+    d.items[10].yaw=30
+    d.systems=[Table { kind:CROWD,rows:move rows }]
+    d
+}
+
+/// A group with the usual numbers but these.
+priv fn people_of(set:[(u64,i32)]) -> Vec<i32> {
+    let .Some(kind)=system(CROWD) else { return [] }
+    let row=[f.usual for f in kind.fields]
+    row[G_FIGURE]=2
+    row[G_PLACE]=3
+    for (k,v) in set { row[k]=v }
+    row
+}
+
+priv fn two_groups() -> Doc {
+    town([people_of([(G_COUNT,180),(G_MOOD,M_COMMUTE),(G_PLACE+1,4)]),people_of([(G_COUNT,120),(G_SPEED,16),(G_PLACE+1,4),(G_AREA,120),(G_FEARS,1)])])
+}
+
+priv fn issues_of(d:Doc) -> str { std.text.join([i.message.clone() for i in faults(d)]," ") }
+
+test "three hundred people cross a square with houses and never walk through anything" {
+    let d=two_groups()
+    assert issues_of(d)==""
+    let s=begin(d)
+    let out=Census {}
+    census(s,Land {},mut out)
+    assert out.here==300
+    for k in 0i32..3000 {
+        // The player walks right into them.
+        assert step(mut s,if k%600<300 { 0 } else { 70 },if k%600<300 { -100 } else { 40 },0)
+        if k%4==0 { census(s,Land {},mut out) }
+        // Every way leads somewhere: hardly anybody is held up for long.
+        if k%600==599 { assert out.here==300 && out.idle<30 && out.pace>0.9 }
+    }
+    assert out.closest>0.97 && out.deepest<0.01 && out.leap<0.06
+}
+
+test "people go around a wall that cuts the straight way" {
+    // One wall across the whole square, with a gap at its south end.
+    let d=town([people_of([(G_COUNT,30),(G_MOOD,M_COMMUTE),(G_PLACE+1,4),(G_THROUGH,1)])])
+    for id in 5i32..12 { put(mut d,id,11,TEMPLATE) }
+    for k in 0i32..12 { let _=add(mut d,WALL,0,k*6-39,0,6) }
+    let s=begin(d)
+    let far=0.0f64
+    for k in 0i32..6000 {
+        assert step(mut s,0,0,0)
+        for i in 0u64..30 {
+            let p=s.parts.crowd.people[i]
+            // The middle of the wall is never crossed north of the gap at z=30.
+            if doing(p)!=AWAY && metric(p.x).abs()<2.0 { far=if far==0.0 { metric(p.z) } else { smaller(far,metric(p.z)) } }
+        }
+    }
+    assert far>30.0
+    let came=0i32
+    for i in 0u64..30 { if s.parts.crowd.people[i].walked>0 { came+=1 } }
+    assert came>20
+}
+
+test "a closed door holds people back, and they go through once it opens" {
+    let d=town([people_of([(G_COUNT,40),(G_MOOD,M_COMMUTE),(G_PLACE+1,4),(G_AREA,80)])])
+    for id in 5i32..12 { put(mut d,id,11,TEMPLATE) }
+    let door=0i32
+    for k in 0i32..15 {
+        let id=add(mut d,if k==7 { DOOR } else { WALL },0,k*6-42,0,6)
+        if k==7 { door=id }
+    }
+    d.rules.push([9,0,15,1,door,0,0])
+    let s=begin(d)
+    let side=[metric(p.x)<0.0 for p in s.parts.crowd.people]
+    let crossed=0i32
+    for k in 0i32..6000 {
+        assert step(mut s,0,0,0)
+        crossed=0
+        for i in 0u64..40 { if doing(s.parts.crowd.people[i])!=AWAY && (metric(s.parts.crowd.people[i].x)<0.0)!=side[i] { crossed+=1 } }
+        if s.tick<1800 { assert crossed==0 }
+    }
+    assert crossed>10
+}
+
+test "they step aside for the player, who is slowed and never stopped" {
+    let d=town([people_of([(G_COUNT,200),(G_MOOD,M_GATHER),(G_PLACE,3),(G_SPACING,0)])])
+    d.items[0].x= -28
+    d.items[0].z=20
+    let s=begin(d)
+    let first=crowd_now(s,0).0
+    // Alone it takes as long as this over the same 40 m.
+    let empty=world_of(0)
+    empty.settings[21]=500
+    empty.settings[22]=500
+    let alone=begin(empty)
+    let walk=0i32
+    while alone.objects[0].z> -40.0 && walk<3000 { assert step(mut alone,0,-100,0); walk+=1 }
+    let ticks=0i32
+    let least=10.0f64
+    while s.objects[0].z> -20.0 && ticks<3000 {
+        assert step(mut s,0,-100,0)
+        ticks+=1
+        for i in 0u64..200 {
+            let p=s.parts.crowd.people[i]
+            least=smaller(least,distance(metric(stand_x(p,s.tick))-s.objects[0].x,metric(stand_z(p,s.tick))-s.objects[0].z)/(s.reach[0]+0.3))
+        }
+    }
+    assert ticks>walk+15 && ticks<walk*3
+    assert least>0.75
+    // Afterwards as many stand as before. The zone is full, so the others still wait outside.
+    for _ in 0i32..1200 { assert step(mut s,0,0,0) }
+    let back=0u32
+    for i in 0u64..200 { if doing(s.parts.crowd.people[i])==STAYING { back+=1 } }
+    assert first>150 && back>=first
+}
+
+test "a phase changes what people do, and leaving empties the square without a jump" {
+    let d=town([people_of([(G_COUNT,40),(G_PLACE+1,4),(G_PHASE,3),(G_THEN,M_LEAVE)]),
+                people_of([(G_COUNT,20),(G_MOOD,M_LEAVE),(G_PLACE+1,4),(G_PHASE,3),(G_THEN,M_GATHER)])])
+    d.rules.push([9,0,20,14,0,3,0])
+    assert issues_of(d)=="" && std.text.join([i.message.clone() for i in warnings(d,SHAPES)]," ")==""
+    let s=begin(d)
+    assert crowd_now(s,0).0==40 && crowd_now(s,1).0==0
+    let sizes=[0.0f32;60]
+    for _ in 0i32..9000 {
+        assert step(mut s,0,0,0)
+        let rows=extras(s)
+        let seen=[false;60]
+        assert rows.len()==60*EXTRA
+        for n in 0u64..60 {
+            if rows[n*EXTRA+7]==0.0 { continue }
+            let i=(PERSON_ID-rows[n*EXTRA+9].to_i32()).to_u64()
+            // Nobody appears or goes at full size.
+            assert (rows[n*EXTRA+7]-sizes[i]).abs()<0.04 || s.tick==1
+            sizes[i]=rows[n*EXTRA+7]
+            seen[i]=true
+        }
+        for i in 0u64..60 { if !seen[i] { assert sizes[i]<0.04; sizes[i]=0.0 } }
+    }
+    assert crowd_now(s,0).0==0 && crowd_now(s,1).0==20 && crowd_now(s,1).1>=19
+}
+
+test "people who fear the player keep away and come back" {
+    let d=town([people_of([(G_COUNT,40),(G_FEARS,1),(G_DISTANCE,60),(G_AREA,80),(G_PAUSE,0)])])
+    d.items[0].x= -28
+    d.items[0].z=16
+    let s=begin(d)
+    for _ in 0i32..400 { assert step(mut s,0,if s.objects[0].z>0.0 { -40 } else { 0 },0) }
+    let near=0i32
+    for i in 0u64..40 { if distance(metric(s.parts.crowd.people[i].x)-s.objects[0].x,metric(s.parts.crowd.people[i].z)-s.objects[0].z)<4.0 { near+=1 } }
+    assert near<=2
+    for _ in 0i32..900 { assert step(mut s,100,100,0) }
+    for _ in 0i32..1500 { assert step(mut s,0,0,0) }
+    near=0
+    for i in 0u64..40 { if distance(metric(s.parts.crowd.people[i].x)+28.0,metric(s.parts.crowd.people[i].z))<9.0 { near+=1 } }
+    assert near>=36
+}
+
+test "a crowd is saved at any tick and goes on exactly, and impossible crowds are refused" {
+    let d=two_groups()
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let s=begin(d)
+    for _ in 0i32..501 { assert step(mut s,0,-100,0) }
+    for round in 0i32..5 {
+        let t=State {}
+        let file=write_save(s,bytes)
+        assert file.len()==SAVE_HEAD+state_size(bytes) && save_error(file,bytes)==""
+        assert read_save(mut t,file,bytes) && digest(t)==digest(s)
+        for _ in 0i32..61 {
+            assert step(mut s,30*round,-80,0) && step(mut t,30*round,-80,0)
+            assert digest(s)==digest(t)
+        }
+    }
+    let u=State {}
+    assert load(mut u,dump(s),bytes)
+    for k in 0i32..12 {
+        let bad=s.clone()
+        match k {
+            0 => { bad.parts.crowd.count=299 }
+            1 => { bad.parts.crowd.rows[1]=200 }
+            2 => { bad.parts.crowd.dice=0 }
+            3 => { bad.parts.crowd.people[7].x=bad.parts.crowd.people[8].x; bad.parts.crowd.people[7].z=bad.parts.crowd.people[8].z }
+            4 => { bad.parts.crowd.people[300].x=1 }
+            5 => { bad.parts.crowd.people[5].dx=90000 }
+            6 => { bad.parts.crowd.people[5].due=s.tick+9 }
+            7 => { bad.parts.crowd.people[5].act=7 }
+            8 => { bad.parts.crowd.people[5].act=2|(2u32<<PLACE_AT) }
+            9 => { bad.parts.crowd.mood[0]=9 }
+            10 => { bad.parts.crowd.asked[0]=s.tick+1 }
+            _ => { bad.parts.crowd.people[5].yaw=70000 }
+        }
+        assert !load(mut u,dump(bad),bytes)
+    }
+}
+
+test "the crowd keeps to its share of the state" {
+    // Every game carries it in each copy of its state.
+    assert std.mem.size_of<Crowd>()==34192 && std.mem.size_of<Crowd>()<=40960
+}
+
+test "a group far from the player rests, and 512 people are the most" {
+    let d=town([people_of([(G_COUNT,512),(G_PLACE+1,4),(G_AREA,200)])])
+    d.settings[21]=0
+    d.settings[22]=0
+    d.items[0].z=400
+    let s=begin(d)
+    let before=s.parts.crowd.people
+    for _ in 0i32..60 { assert step(mut s,0,0,0) }
+    for i in 0u64..512 { assert before[i].x==s.parts.crowd.people[i].x && before[i].z==s.parts.crowd.people[i].z }
+    s.objects[0].z=60.0
+    for _ in 0i32..60 { assert step(mut s,0,0,0) }
+    let moved=0i32
+    for i in 0u64..512 { if before[i].x!=s.parts.crowd.people[i].x { moved+=1 } }
+    assert moved>400
+    d.systems[0].rows.push(people_of([(G_COUNT,1)]))
+    assert issues_of(d).contains("513 people") && encode(d,SHAPES).is_none()
+}
+
+test "what an author gets wrong in a crowd is named" {
+    let wrong:Vec<([(u64,i32);2],str)> = [([(G_FIGURE,77),(G_COUNT,5)],"figure 77"),([(G_PLACE,0),(G_COUNT,5)],"has no place"),
+        ([(G_PLACE+2,4),(G_COUNT,5)],"in this order"),([(G_PLACE,99),(G_COUNT,5)],"names place 99"),([(G_PLACE,2),(G_COUNT,5)],"is a template"),
+        ([(G_MOOD,M_COMMUTE),(G_COUNT,5)],"has one place")]
+    for (set,word) in wrong { assert issues_of(town([people_of(set)])).contains(word) }
+    let doubt:Vec<([(u64,i32);2],str)> = [([(G_PLACE,7),(G_COUNT,5)],"is solid"),([(G_PHASE,4),(G_COUNT,5)],"no rule sets it"),([(G_AREA,20),(G_COUNT,200)],"square metres")]
+    for (set,word) in doubt {
+        let d=town([people_of(set)])
+        let said=std.text.join([i.message.clone() for i in check_placed(d,SHAPES)]," ")
+        said.push(std.text.join([i.message.clone() for i in warnings(d,SHAPES)]," "))
+        assert said.contains(word)
+    }
+}
+
+test "people walk around the solids of streamed squares, and a missing square only delays them" {
+    let d=town([people_of([(G_COUNT,100),(G_MOOD,M_COMMUTE),(G_PLACE+1,4)])])
+    for id in 5i32..12 { put(mut d,id,11,TEMPLATE) }
+    let bytes=encode_in(d,SHAPES,HASH) ?? { assert false; return }
+    let s=State {}
+    let t=State {}
+    assert start(mut s,bytes,1) && start(mut t,bytes,1)
+    let here=walled_square(true)
+    let late=walled_square(false)
+    let out=Census {}
+    let waits=0i32
+    for k in 0i32..1800 {
+        assert step_in(mut s,0,0,0,mut here)==1
+        while step_in(mut t,0,0,0,mut late)==WAIT {
+            waits+=1
+            assert waits<400
+            for n in late.wanted() { fill_square(mut late,n) }
+        }
+        if k%90==0 { late.drop(0) }
+        assert digest(s)==digest(t)
+        if k>8 && k%4==0 { census(s,here,mut out) }
+    }
+    assert waits>3 && out.here>90 && out.deepest<0.01 && out.closest>0.97
+}
+
+priv fn walled_square(load:bool) -> Land {
+    let l=Land {}
+    let _=l.announce(0,0,-64.0,-64.0,64.0,64.0)
+    if load { fill_square(mut l,0) }
+    l
+}
+
+priv fn fill_square(mut l:Land,n:u64) {
+    let blocks:Vec<Block> = []
+    for k in 0i32..6 {
+        let (sin,cos)=sin_cos(k.to_f64()*0.07)
+        blocks.push(Block { x:k.to_f64()*7.0-18.0,z:(k%3).to_f64()*5.0-5.0,half_x:1.0,half_z:3.0,reach:3.2,tall:4.0,sin,cos,id:1000001+k.to_u32() })
+    }
+    l.put(n,move blocks)
+}

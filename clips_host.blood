@@ -14,6 +14,7 @@ pub struct ClipJob {
     at:u64                             // first frame in the file
     from:u64                           // the same, counted on after each round
     frames:u64                         // 0 for the head
+    bed:i32 = -1
 }
 
 pub struct ClipPiece {
@@ -26,7 +27,7 @@ pub struct ClipPiece {
 }
 
 // By event code. Sparks and messages keep their own sound.
-priv const CUE_NAMES:[str;20] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open","checkpoint","key","power","spawn","","","push","respawn"]
+priv const CUE_NAMES:[str;27] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open","checkpoint","key","power","spawn","","","push","respawn","","","","","","thunder","buy"]
 
 // sounds/<1 to 40 of a-z 0-9 _>_<16 hex digits>.wav
 priv fn sound_path(path:str,ending:str) -> bool {
@@ -57,10 +58,16 @@ pub fn clips_list(manifest:str) -> Option<Clips> {
             let row=rows.at_view(i) ?? return .None
             if !row.is_object() { return .None }
             let fields=5u64
+            let (near,far)=(4i64,40i64)
+            if row.get_view("near").is_some() { near=whole(row,"near",0,399,.None) ?? return .None; fields+=1 }
+            if row.get_view("far").is_some() { far=whole(row,"far",1,400,.None) ?? return .None; fields+=1 }
+            if near>=far { return .None }
             if row.get_view("original") is .Some(first) {
                 let path=first.as_str() ?? return .None
-                if !sound_path(path,".wav") && !sound_path(path,".mp3") && !sound_path(path,".ogg") { return .None }
-                fields=6
+                let known=false
+                for ending in [".wav",".mp3",".ogg",".flac",".aiff",".m4a"] { known=known || sound_path(path,ending) }
+                if !known { return .None }
+                fields+=1
             }
             if row.len()!=fields || !plain_name((row.get_view("name") ?? return .None).as_str() ?? return .None) { return .None }
             let id=whole(row,"id",last+1,64,.None) ?? return .None
@@ -70,14 +77,14 @@ pub fn clips_list(manifest:str) -> Option<Clips> {
             }
             let path=(row.get_view("file") ?? return .None).as_str() ?? return .None
             if !sound_path(path,".wav") { return .None }
-            c.files.push(ClipFile { id:id.to_i32(),path:path.clone(),kind,volume:volume.to_f32()/100.0 })
+            c.files.push(ClipFile { id:id.to_i32(),path:path.clone(),kind,volume:volume.to_f32()/100.0,near:near.to_f32(),far:far.to_f32() })
             last=id
         }
     }
     if doc.get_view("cues") is .Some(cues) {
         if !cues.is_object() { return .None }
         let known=0u64
-        for code in 0u64..20u64 {
+        for code in 0u64..CUE_NAMES.len() {
             let name=CUE_NAMES[code]
             if name.is_empty() || cues.get_view(name) is .None { continue }
             c.cues[code]=(whole(cues,name,0,64,.None) ?? return .None).to_i32()
@@ -152,7 +159,12 @@ pub fn clip_reader(jobs:std.sync.Channel<ClipJob>,pieces:std.sync.Channel<ClipPi
     loop {
         let .Ok(job)=(try jobs.recv()) else { return }
         let p=ClipPiece { file:job.file,ticket:job.ticket,from:job.from,form:soundfile.Wav {},bytes:[],good:false }
-        if read_piece(job) is .Some(r) { p.form=r.0; p.bytes=r.1.clone(); p.good=true }
+        if job.bed>=0 {
+            let all=soundfile.bed(job.bed)
+            p.form=soundfile.bed_form(job.bed)
+            p.bytes=all.slice(soundfile.HEADER,all.len())
+            p.good=true
+        } else if read_piece(job) is .Some(r) { p.form=r.0; p.bytes=r.1.clone(); p.good=true }
         if pieces.try_send(move p) is .Err(_) { return }
     }
 }
@@ -202,15 +214,12 @@ pub fn clips_feed(mut c:Clips,jobs:std.sync.Channel<ClipJob>,pieces:std.sync.Cha
         let .Ok(p)=pieces.try_recv() else { break }
         clips_take(mut c,move p)
     }
-    if !c.asked {
-        c.asked=true
-        // Music first, since the title already plays it.
-        for kind in [MUSIC,EFFECT,VOICE] {
-            for i in 0u64..c.files.len() {
-                if c.files[i].kind!=kind { continue }
-                let job=ClipJob { root:c.root.clone(),path:c.files[i].path.clone(),file:i,ticket:c.first,kind,at:0,from:0,frames:0 }
-                if jobs.try_send(move job) is .Ok { c.waiting+=1 }
-            }
+    // Music first, since the title already plays it.
+    for kind in [MUSIC,EFFECT,VOICE] {
+        for i in 0u64..c.files.len() {
+            if c.files[i].asked || c.files[i].state!=0 || c.files[i].kind!=kind { continue }
+            let job=ClipJob { root:c.root.clone(),path:c.files[i].path.clone(),file:i,ticket:c.first,kind,at:0,from:0,frames:0,bed:c.files[i].bed }
+            if jobs.try_send(move job) is .Ok { c.waiting+=1; c.files[i].asked=true }
         }
     }
     for k in 0u64..c.shots.len() { clip_ask(c.files[c.shots[k].file],mut c.shots[k],c.root,mut c.waiting,jobs) }

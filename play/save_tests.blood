@@ -80,8 +80,9 @@ test "a save of another game, a cut or damaged file is refused and changes nothi
 
 test "the save covers the whole struct, whose size is fixed" {
     let s=State {}
-    // Changing this number breaks every save. Take the space from `reserve`.
-    assert std.mem.size_of<State>()==41512 && dump(s).len()==41512 && std.mem.align_of<State>()==8
+    // Changing this number breaks every save. Take the space from `reserve`,
+    // or add a system, see parts.blood.
+    assert PLAIN_STATE==41512 && std.mem.size_of<State>()==PLAIN_STATE+std.mem.size_of<Parts>() && dump(s).len()==41512 && std.mem.align_of<State>()==8
     assert std.mem.size_of<Object>()==56 && std.mem.size_of<Event>()==32
 }
 

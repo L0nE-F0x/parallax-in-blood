@@ -20,7 +20,7 @@ typedef struct {
 
 typedef struct {
     GLint field, quality, squall, restored, lens, camera, beam, coast, history;
-    GLint transition, islandWeight, exposure, direction, overlay, game, look;
+    GLint transition, islandWeight, exposure, direction, overlay, game, look, cinema;
 } FinishLocs;
 
 typedef struct {
@@ -84,6 +84,7 @@ static void cache_finish_locs(GLuint id, FinishLocs *l) {
     l->exposure = glGetUniformLocation(id, "exposure");
     l->game = glGetUniformLocation(id, "game");
     l->look = glGetUniformLocation(id, "look");
+    l->cinema = glGetUniformLocation(id, "cinema");
     l->direction = glGetUniformLocation(id, "direction");
     l->overlay = glGetUniformLocation(id, "overlay");
 }
@@ -93,6 +94,7 @@ static int failure(const char *message) {
     return -1;
 }
 
+bool look_classic(void) { return !app.cinematic; }
 #include "graphics/look.h"
 static GLuint shader(const char *name, GLenum type) {
     char path[4096], log[4096];
@@ -123,6 +125,16 @@ void px_look(int enabled,int aa,int mist) {
     app.antialias=aa!=0;
     app.mist=mist>=0 && mist<=100?mist:35;
 }
+// The window of a game carries the name of that game.
+void px_title(const char *text,size_t n) {
+    char name[256];
+    if(!app.window || !text || !n || n>=sizeof name) return;
+    memcpy(name,text,n);
+    name[n]=0;
+    SDL_SetWindowTitle(app.window,name);
+}
+// The letters of the game that starts now. Nothing for the built-in ones.
+int px_play_font(const unsigned char *sheet,size_t size) { return ui_game_sheet(sheet,size); }
 #include "graphics/storm.h"
 
 void px_weather(float amount,int safe,int village,const float *street,size_t count) {
@@ -163,7 +175,7 @@ static GLuint program(const char *vertex, const char *fragment) {
         { "albedoMap", 3 }, { "sceneDepth", 3 },
         { "detailMap", 4 }, { "surfaceMap", 5 }, { "shadowMap", 6 },
         { "island", 7 }, { "emissionMap", 8 }, { "horizons", 9 }, { "nearby", 10 }, { "priorTransforms", 13 },
-        { "landShadow", LAND_SHADOW }, { "groundMap", LAND_MAP }
+        { "landShadow", LAND_SHADOW }, { "groundMap", LAND_MAP }, { "heightMap", LAND_HEIGHTS }, { "nearLight", 9 }, { "blaze", 10 }
     };
     glUseProgram(id);
     GLint look=glGetUniformLocation(id,"cinematic");
@@ -210,6 +222,7 @@ static void triangle(GLuint program_id) {
 
 #include "graphics/temporal.h"
 #include "graphics/play_screen.h"
+#include "graphics/near_light.h"
 
 static int resize(void) {
     int w,h;
@@ -218,11 +231,17 @@ static int resize(void) {
     int vx,vy,vw,vh;
     studio_view(w,h,&vx,&vy,&vw,&vh);
     bool same_size=w==app.width && h==app.height;
+    if(!same_size && app.width && app.replay && app.windowed) {
+        fprintf(stderr,"Present | replay window changed from %dx%d to %dx%d, aborting mixed-size run\n",
+                app.width,app.height,w,h);
+        return -1;
+    }
     if(same_size && app.in_studio==studio_active() && vx==app.vx && vy==app.vy &&
        vw==app.vw && vh==app.vh) return 0;
     app.in_studio=studio_active();
     bool changed=app.width!=0;
     history_release();
+    near_release();
     glDeleteTextures(1,&app.hdr);
     app.hud_key=UINT64_MAX;
     app.width=w;
@@ -311,6 +330,7 @@ void px_close(void) {
     }
     storm_reset();
     play_close();
+    near_close();
     // The context owns all GL objects, including partially built programs.
     history_release();
     studio_close();
@@ -344,33 +364,41 @@ void px_telemetry(const int *stats, size_t n) {
 }
 
 // Mode 0 is a still or export, 1 is a live window, 2 is the timed replay and 3
-// is a live window with every pixel of the display, for Studio.
+// is a live window with every pixel of the display, for Studio. Mode 4
+// presents the same fixed replay as 2 and times swap returns instead of reads.
 int px_open(int mode,int quality,int cap,int width,int height,const float *stars,size_t n,const float *links,size_t m) {
     if (n<4 || n%4 || n>4000000 || m%8 || m>8*2400) return -1;
     if (width<800 || width>3840 || height<450 || height>2160) return -1;
     bool interactive=mode==1 || mode==3;
+    bool showing=mode==4;
     if((unsigned)quality>2 || (cap && cap!=30 && cap!=60)) return -1;
     app.quality=quality;
     app.cap=cap;
-    app.windowed=interactive;
-    app.replay=mode==2;
+    app.windowed=interactive || showing;
+    app.replay=mode==2 || showing;
     if (!SDL_Init(SDL_INIT_VIDEO)) return failure("SDL video");
+    if(showing && !strcmp(SDL_GetCurrentVideoDriver(),"offscreen")) {
+        fprintf(stderr,"Present | --present needs a display. Use --replay without --present for offscreen timing.\n");
+        return -1;
+    }
     const char *env_gl41=getenv("PARALLAX_GL41");
     bool force_gl41=env_gl41 && env_gl41[0]=='1';
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS,SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER,1);
-    SDL_WindowFlags flags=SDL_WINDOW_OPENGL|(interactive?SDL_WINDOW_RESIZABLE:SDL_WINDOW_HIDDEN)|
-        (mode==3?SDL_WINDOW_HIGH_PIXEL_DENSITY:0);
+    SDL_WindowFlags flags=SDL_WINDOW_OPENGL;
+    if(!app.windowed) flags|=SDL_WINDOW_HIDDEN;
+    if(interactive) flags|=SDL_WINDOW_RESIZABLE;
+    if(mode==3) flags|=SDL_WINDOW_HIGH_PIXEL_DENSITY;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,force_gl41?1:3);
-    app.window=SDL_CreateWindow("Parallax   /   Tidal to Cape Aster",width,height,flags);
+    app.window=SDL_CreateWindow("Parallax",width,height,flags);
     if (app.window) app.context=SDL_GL_CreateContext(app.window);
     if (!app.context && !force_gl41) {
         if(app.window) SDL_DestroyWindow(app.window);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,1);
-        app.window=SDL_CreateWindow("Parallax   /   Tidal to Cape Aster",width,height,flags);
+        app.window=SDL_CreateWindow("Parallax",width,height,flags);
         if (!app.window) return failure("window");
         app.context=SDL_GL_CreateContext(app.window);
         if (app.context) force_gl41=true;
@@ -381,9 +409,9 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
     fprintf(stderr,"GL %s (%s) | %s | %s\n",glGetString(GL_VERSION),
             px_gl_is_gl41_compat()?"4.1 compat":"4.3",
             glGetString(GL_RENDERER),SDL_GetCurrentVideoDriver());
-    SDL_GL_SetSwapInterval(interactive && cap==0?1:0);
+    SDL_GL_SetSwapInterval(app.windowed && cap==0?1:0);
     const char *present=getenv("PARALLAX_PRESENT");
-    if(interactive && present && !strcmp(present,"1")) {
+    if(showing || (interactive && present && !strcmp(present,"1"))) {
         app.present=calloc(1,sizeof(*app.present));
         if(app.present) {
             const SDL_DisplayMode *display=SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(app.window));
@@ -394,7 +422,10 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
             int interval;
             if(SDL_GL_GetSwapInterval(&interval)) fprintf(stderr,"%d\n",interval);
             else fprintf(stderr,"unknown\n");
-        } else fprintf(stderr,"Present | diagnostic allocation failed\n");
+        } else {
+            fprintf(stderr,"Present | diagnostic allocation failed\n");
+            if(showing) return -1;
+        }
     }
     if(interactive) SDL_SetWindowMinimumSize(app.window,800,450);
     app.passes=passes_init();
@@ -429,7 +460,8 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
     fprintf(stderr,"%dx%d | %d stars | %d expansion links\n",app.width,app.height,app.count,app.edges/2);
     fprintf(stderr,"Quality %s | scene %dx%d | live cap %d\n",
         quality==2?"high":quality==1?"balanced":"low",app.rw,app.rh,cap);
-    if(!interactive && (app.width!=width || app.height!=height)) return failure("unexpected offscreen size");
+    if(!interactive && (app.width!=width || app.height!=height))
+        return failure(showing?"unexpected replay window size":"unexpected offscreen size");
     return glGetError()==GL_NO_ERROR ? 0 : failure("GL initialization");
 }
 
@@ -521,6 +553,7 @@ int px_world_init(int id,const float *heights,size_t n) {
         app.mist=0;
         if(land_stage_init(program)<0 || prop_init(app.quality,program)<0)
             return failure("grid initialization");
+        if(app.cinematic && app.quality!=0) near_load();
         return 0;
     }
     if(n && (n!=2049*2049 || !chart_band(&app.island,id,0,heights,n))) return failure("landing chart");
@@ -1275,10 +1308,33 @@ static void galaxy(const float *axes,float distance,float t,float front,int flag
 }
 
 // Every scene writes linear color to the same target before the final grade.
+// Keep out-of-band checks (for example, reading both sides of a seam)
+// off the screen and out of the measured swaps. A hidden replay is unchanged.
+int px_replay_end(uint64_t frames) {
+    if(!app.replay || !app.windowed) return 0;
+    app.windowed=false;
+    if(!app.present || present_count(app.present)!=frames || app.present->swaps!=PRESENT_WARMUP+frames) {
+        fprintf(stderr,"Present | incomplete replay, expected %" PRIu64 " measured swaps\n",frames);
+        return -1;
+    }
+    fprintf(stderr,"Present replay | %" PRIu64 " frames | frame 0 at swap #%d\n",frames,PRESENT_WARMUP+1);
+    return 0;
+}
+
 // config contains view, display flags, telemetry, exposure, sun and cloud levels.
 int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             const float *extra,size_t nx,const int *tiles,size_t nt,
             const float *motion,size_t nm,const int *config,size_t nc,const int *status,size_t nh,const float *l,size_t nl,float time,float front) {
+    if(app.replay && app.windowed) {
+        SDL_Event event;
+        while(SDL_PollEvent(&event)) {
+            if(event.type==SDL_EVENT_QUIT || event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
+               (event.type==SDL_EVENT_KEY_DOWN && event.key.key==SDLK_ESCAPE)) {
+                fprintf(stderr,"Present | replay cancelled\n");
+                return -1;
+            }
+        }
+    }
     Uint64 draw_start=app.present?SDL_GetTicksNS():0;
     if(!config || nc!=33) return -1;
     if(app.grid) {
@@ -1375,13 +1431,14 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
         // a short, footprint-matched altitude range using the same height grid.
         if((n!=5 && n!=43) || front<0.f || front>1.f || (front<1.f && n!=43)) return -1;
         if(front<1.f) {
+            // During the overlap the two colour targets have the same size
+            // and format. Draw the orbit directly into the texture the fade
+            // samples. The terrain clears depth before reusing it.
+            if(front>0.f && !attach(app.previous)) return failure("orbit framebuffer");
             land_bind_atlas();
             if(sky_draw(app.cloud,app.vao[0],data+5,38,ships,ns,NULL,0,app.rw,app.rh,8,0,app.chart[3],0)<0)
                 return failure("planet approach");
-            if(front>0.f) {
-                glBindTexture(GL_TEXTURE_2D,app.previous);
-                glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,app.rw,app.rh);
-            }
+            if(front>0.f && !attach(app.hdr)) return failure("terrain framebuffer");
         }
         if(front>0.f) {
             land_options(flags&16,app.clouds*.1f,app.chart[3]);
@@ -1399,12 +1456,14 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
             if(prop_draw(data,extra+16,nx-16,app.sunlight*.1f,(float)app.rw/app.rh,
                          app.placing && !studio_nothing()?config[6]:-1,flags&16,time,motion,nm,config+13,temporal.active && temporal.motion)<0) return failure("prop");
             if(!draw_gates(data,time)) return failure("gate");
+            if((play.on || play.dressed) && !play_water(data,app.rw,app.rh)) return failure("game water");
             if(play.on && (!play_weather(data,app.rw,app.rh) || !play_effects(data,app.rw,app.rh))) return failure("game effects");
             if(!passage && data[1]<350.f) land_snow(app.quality);
             passes_end(app.passes,P_ACTORS);
         }
     } else if(sky_draw(app.cloud,app.vao[0],data,n,ships,ns,extra,nx,app.rw,app.rh,
                        app.view,flags&16,app.chart[3],(flags&4096)!=0)<0) return failure("3D scene");
+    bool cinema=app.view==8 && near_draw(data);
     glBindFramebuffer(GL_FRAMEBUFFER,0);
     GLuint resolved=history_draw(data,time,motion,nm,config+13);
     passes_end(app.passes,P_HISTORY);
@@ -1424,11 +1483,13 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     glBindTexture(GL_TEXTURE_2D,app.previous);
     glActiveTexture(GL_TEXTURE3);
     glBindTexture(GL_TEXTURE_2D,app.depth);
+    if(cinema) near_bind();
     glUseProgram(app.finish);
     glUniform1f(app.finish_loc.field,play_lens());
     glUniform1i(app.finish_loc.game,play.on || play.dressed);
     if(play.on || play.dressed) glUniform4fv(app.finish_loc.look,PLAY_LENS/4,play.stage);
     glUniform1i(app.finish_loc.quality,app.quality);
+    glUniform1i(app.finish_loc.cinema,cinema);
     glUniform1i(app.finish_loc.history,resolved?(temporal.viewport?2:1):0);
     bool lit=app.view==8 && nl==4 && l[3]>1.f;
     bool squall=app.game && (app.rescue[6]==1 || app.rescue[6]==2) && app.view==8;
@@ -1444,7 +1505,8 @@ int px_draw(const float *data,size_t n,const float *ships,size_t ns,
     float fade=app.changed?fminf(1.f,(app.now-app.changed)/650000000.f):1.f;
     glUniform1f(app.finish_loc.transition,fade);
     glUniform1f(app.finish_loc.islandWeight,passage?front:1.f);
-    glUniform1f(app.finish_loc.exposure,exp2f(app.exposure*.1f));
+    // A game sends its exposure with every picture, so that lightning reaches the final grade.
+    glUniform1f(app.finish_loc.exposure,play.on?play.stage[11]:exp2f(app.exposure*.1f));
     glUniform1f(app.finish_loc.direction,app.view>app.prior?1.f:-1.f);
     glUniform1i(app.finish_loc.overlay,(flags&1)!=0);
     triangle(app.finish);

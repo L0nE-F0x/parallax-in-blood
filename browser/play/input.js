@@ -1,6 +1,7 @@
 // Keyboard, gamepad and touch for one player. `poll` fills x, z, held and
 // tapped without allocating. Meanings follow PLAY.md "Controls and camera".
 import {ACTION,DASH,JUMP,aim} from './host.js';
+import {ATTACK,BACK,BAG,Binding,FORWARD,LEFT,RIGHT} from './controls.js';
 
 export function abilities(g){
   const jump=g.jump>0,dash=g.dash_speed>0,action=g.attack===2||g.attack===3;
@@ -17,13 +18,13 @@ export class Input{
     this.settings=settings;this.hooks=hooks;this.can=abilities(settings);
     this.x=this.z=this.held=this.tapped=0;
     this.keys=new Set();this.touch=0;this.mouse=false;this.ax=this.ay=0;this.finger=null;
-    this.pad=false;this.padWas=0;this.padMoved=0;this.padOld=0;this.axes={x:0,z:0};
+    this.pad=false;this.padWas=0;this.rawWas=0;this.padMoved=0;this.padOld=0;this.axes={x:0,z:0};
     // For a camera that the player turns: the way since the last `look`, the
     // right stick, and the mouse button or finger that drags.
     this.way={x:0,y:0};this.gaze={dx:0,dy:0,x:0,y:0};this.lean={x:0,y:0};this.drag=null;this.locked=false;this.freed=-1e9;this.fixed=false;this.asked=-1e9;this.click=false;
     this.stop=new AbortController();
     const on=(node,name,fn,more)=>node.addEventListener(name,fn,{signal:this.stop.signal,...more});
-    const playing=()=>hooks.mode()==='play';
+    const playing=()=>hooks.mode()==='play',bind=this.bind=hooks.binding??new Binding(()=>null);
     on(window,'keydown',e=>{
       if(e.ctrlKey||e.altKey||e.metaKey)return;
       const {code}=e,inButton=e.target.closest?.('button,a');
@@ -32,19 +33,25 @@ export class Input{
       // A key still down from the last screen must not press the button that
       // just appeared under it. Browsers do that with key repeats.
       if(e.repeat){if(code==='Space'||code==='Enter'||code.startsWith('Arrow'))e.preventDefault();return;}
+      // A row of the controls that asks takes the key, whatever it does elsewhere.
+      if(hooks.asks?.(code)){e.preventDefault();return;}
       if(!playing()&&code.startsWith('Arrow'))hooks.keyboard?.();
       if(code==='Space'||code.startsWith('Arrow'))if(playing()||!inButton||code!=='Space')e.preventDefault();
       // On the card between levels and at the question Escape leads to the title.
-      if(code==='Escape'&&['next','ask'].includes(hooks.mode()))hooks.back();
+      if(code==='Escape'&&['next','ask','shop','controls'].includes(hooks.mode()))hooks.back();
       else if(code==='Escape'||code==='KeyP')hooks.pause();
       else if(code==='KeyM')hooks.mute();
       else if(code==='KeyR')hooks.restart();
+      else if(code===bind.keys[BAG])hooks.bag();
+      // The key that opened the shop also buys.
+      else if(code===bind.keys[ATTACK]&&hooks.mode()==='shop'&&!(inButton&&code==='Space'))hooks.accept();
       else if(playing()){
-        if(/^(Key[WASDEJ]|Arrow(Left|Right|Up|Down)|Shift(Left|Right)|Space)$/.test(code))hooks.keyboard?.();
+        const bit=bind.bit(code,this.can.main);
+        if(bit||bind.keys.includes(code)||/^Arrow(Left|Right|Up|Down)$/.test(code))hooks.keyboard?.();
         this.keys.add(code);
-        this.tapped|=code==='Space'?this.can.main:code==='ShiftLeft'||code==='ShiftRight'?DASH:code==='KeyE'||code==='KeyJ'?ACTION:0;
-      }else if(code==='ArrowUp'||code==='ArrowLeft')hooks.move(-1);
-      else if(code==='ArrowDown'||code==='ArrowRight')hooks.move(1);
+        this.tapped|=bit;
+      }else if(code==='ArrowUp'||code==='ArrowLeft')hooks.move(-1,code==='ArrowLeft');
+      else if(code==='ArrowDown'||code==='ArrowRight')hooks.move(1,code==='ArrowRight');
       else if(code==='Enter'&&!inButton)hooks.accept();
     });
     on(window,'keyup',e=>{this.keys.delete(e.code);});
@@ -170,9 +177,10 @@ export class Input{
   }
   clear(){this.padOld=-1;this.keys.clear();this.mouse=false;this.touch=this.held=this.tapped=this.x=this.z=0;this.drag=null;this.way.x=this.way.y=this.lean.x=this.lean.y=0;this.#release();}
   poll(){
-    const k=this.keys,has=c=>k.has(c)?1:0;
-    let right=this.ax+has('KeyD')-has('KeyA')+has('ArrowRight')-has('ArrowLeft'),back=this.ay+has('KeyS')-has('KeyW')+has('ArrowDown')-has('ArrowUp');
-    let held=this.touch|(has('Space')?this.can.main:0)|(has('ShiftLeft')|has('ShiftRight')?DASH:0)|(has('KeyE')|has('KeyJ')||this.mouse?ACTION:0);
+    const k=this.keys,own=this.bind.keys,pads=this.bind.pads,has=c=>k.has(c)?1:0;
+    let right=this.ax+has(own[RIGHT])-has(own[LEFT])+has('ArrowRight')-has('ArrowLeft'),back=this.ay+has(own[BACK])-has(own[FORWARD])+has('ArrowDown')-has('ArrowUp');
+    let held=this.touch|(this.mouse?ACTION:0);
+    for(const code of k)held|=this.bind.bit(code,this.can.main);
     this.lean.x=this.lean.y=0;
     if(this.pad){
       let pad=null;
@@ -181,20 +189,26 @@ export class Input{
       if(pad){
         let raw=0;for(let i=0;i<pad.buttons.length&&i<31;i++)if(pad.buttons[i].pressed)raw|=1<<i;
         this.padOld&=raw;raw&=~this.padOld;
+        // The row that asks gets the button, and nothing else happens with it.
+        const fresh=raw&~this.rawWas;this.rawWas=raw;
+        for(let i=0;i<16;i++)if(fresh>>i&1&&this.hooks.asksPad?.(i)){this.padOld|=1<<i;raw&=~(1<<i);}
         const down=i=>raw>>i&1,axis=i=>{const v=pad.axes[i]??0;return Math.abs(v)>.18?v:0;};
-        const h=axis(0)+down(15)-down(14),v=axis(1)+down(13)-down(12),now=down(0)|down(1)<<1|down(9)<<2;
+        const h=axis(0)+down(15)-down(14),v=axis(1)+down(13)-down(12),menu=this.hooks.mode()!=='play';
+        // In a menu A accepts and B goes back, whatever they do in play.
+        const now=down(0)|down(1)<<1|down(9)<<2|(menu&&pads[3]<2?0:down(pads[3]))<<3;
         right+=h;back+=v;this.lean.x=axis(2);this.lean.y=axis(3);
-        held|=(down(0)?this.can.main:0)|(down(2)?ACTION:0)|(down(1)?DASH:0);
+        held|=(down(pads[0])?this.can.main:0)|(down(pads[2])?ACTION:0)|(down(pads[1])?DASH:0);
         const pressed=now&~this.padWas;this.padWas=now;
         const step=Math.abs(v)>.5?Math.sign(v):Math.abs(h)>.5?Math.sign(h):0;
         if(this.hooks.mode()!=='play'){
-          if(step&&!this.padMoved)this.hooks.move(step);
+          if(step&&!this.padMoved)this.hooks.move(step,Math.abs(v)<=.5);
           if(pressed&1)this.hooks.accept();
           if(pressed&2)this.hooks.back();
           held=0;
         }
         this.padMoved=step;
         if(pressed&4)this.hooks.pause();
+        if(pressed&8)this.hooks.bag();
       }
     }
     aim(right,back,this.settings,this.axes,this.yaw);

@@ -1,0 +1,102 @@
+namespace gamerun
+
+// The project's Game follows the player across levels. At a checkpoint
+// there are two different moments. Retry begins with the previous win,
+// while Continue starts at the saved tick, even if that tick is zero.
+pub const OLD_GAME:str = "The save comes from an earlier version of this game and cannot be loaded. Start a new game."
+
+pub fn saved_game(own:[u8],level:u32,padded:bool) -> Vec<u8> {
+    play.game_bytes(own,level,SHAPE,SAVE_VERSION,padded)
+}
+
+// LIMIT migrate
+priv fn upgrade(version:u32,layout:u32,old:Vec<u8>) -> Option<game.Game> {
+    game.migrate(version,layout,old)
+}
+
+/// Accept a packed value only after checking the version, length, padding
+/// and the actual fields. The caller still owns its last good value.
+pub fn unpack_game(data:[u8],level:u32,padded:bool) -> Option<Vec<u8>> {
+    let end=play.game_length(data,level)
+    if end==0 || data.len()!=(if padded { play.GAME_DUMP } else { end }) { return .None }
+    let layout=std.bytes.load_u32_le(data,8)
+    let version=std.bytes.load_u32_le(data,12)
+    if version>SAVE_VERSION || (OWN_CODE && layout%2==0) { return .None }
+    for i in end..data.len() { if data[i]!=0 { return .None } }
+    let bytes=data[play.GAME_HEAD..end].to_vec()
+    if version==SAVE_VERSION {
+        if layout!=SHAPE && layout!=PREVIOUS_LAYOUT { return .None }
+    } else {
+        // Only an explicit version increase may change a layout. Check
+        // the converted bytes exactly as on the next tick before accepting.
+        let g=upgrade(version,layout,bytes) ?? return .None
+        if !write_own(g,mut bytes,0).is_empty() { return .None }
+    }
+    if read_own(bytes).is_none() { return .None }
+    .Some(move bytes)
+}
+
+pub fn brought(at:play.Place) -> Option<Vec<u8>> {
+    if at.level==1 && at.prior.is_empty() { return .Some([]) }
+    if at.level<2 || at.level.to_u64()>play.MAX_LEVELS { return .None }
+    unpack_game(at.prior,at.level-1,false)
+}
+
+/// Prepare the first tick of a level with its carried world and Game.
+/// A streamed world may need the call again when more ground is ready.
+pub fn open_level(mut r:Run,move s:play.State,at:play.Place,mut land:play.Land) -> i32 {
+    let next=Run { w:play.World.from(move s),level:at.level }
+    if OWN_CODE {
+        next.own=brought(at) ?? { r.problem=OLD_GAME; return 0 }
+        let code=first_in(mut next.w,mut next.own,at.level,mut land,mut r.problem)
+        if code!=1 { return code }
+    }
+    r=move next
+    1
+}
+
+pub fn onward(at:play.Place,r:Run) -> play.Place {
+    let next=play.onward(at,r.w.state())
+    if OWN_CODE { next.prior=saved_game(r.own,r.level,false) }
+    next
+}
+
+pub fn write_course(r:Run,at:play.Place,file:[u8]) -> Vec<u8> {
+    if !OWN_CODE { return play.write_run(r.w.state(),at,file) }
+    if at.level!=r.level { return [] }
+    play.write_run_with(r.w.state(),at,file,saved_game(r.own,r.level,true))
+}
+
+/// Read both values before committing either. On failure nothing changes.
+/// A loaded Game has already run begin, including on a level card.
+pub fn read_course(mut r:Run,mut at:play.Place,save:[u8],file:[u8]) -> str {
+    let s=play.State {}
+    let place=play.Place {}
+    let own:Vec<u8> = []
+    if OWN_CODE {
+        let why=play.read_code_run(mut s,mut place,save,file)
+        if !why.is_empty() { return why }
+        let prior=brought(place) ?? return OLD_GAME
+        if place.level>1 { place.prior=saved_game(prior,place.level-1,false) }
+        own=unpack_game(save[save.len()-play.GAME_DUMP..save.len()],place.level,true) ?? return OLD_GAME
+    } else if !play.read_run(mut s,mut place,save,file) { return play.run_error(save,file) }
+    r=Run { w:play.World.from(move s),own:move own,level:place.level }
+    at=move place
+    ""
+}
+
+/// Studio can start at a later scene without playing earlier levels.
+/// This local preview uses the scene's own defaults and a fresh Game.
+pub fn preview(mut at:play.Place,file:[u8],seed:u32) -> bool {
+    if at.level==1 { return true }
+    let s=play.State {}
+    if !play.enter_level(mut s,file,at,seed) { return false }
+    s.status=play.WON
+    at.carried=play.carry(s)
+    if OWN_CODE {
+        let own:Vec<u8> = []
+        if !write_own(game.fresh_game(),mut own,0).is_empty() { return false }
+        at.prior=saved_game(own,at.level-1,false)
+    }
+    true
+}

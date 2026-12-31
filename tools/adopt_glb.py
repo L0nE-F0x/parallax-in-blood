@@ -2,7 +2,7 @@
 
 Usage from the Parallax directory:
     python3 tools/adopt_glb.py MODEL.glb OUT.glb
-    python3 tools/adopt_glb.py MODEL.gltf OUT.glb  # also keeps OUT.glb.source.zip
+    python3 tools/adopt_glb.py MODEL.fbx OUT.glb   # or any other file that tools/intake.py opens. Also keeps OUT.glb.source.zip
     python3 tools/adopt_glb.py MOVES.glb OUT.glb --onto CHARACTER.glb
 
 --onto adds the movements of the first file to a character with the same
@@ -287,8 +287,25 @@ def with_blender(jobs):
         return [Path(row.rsplit(":", 1)[0] + ".out").read_bytes() for row in rows]
 
 
+def with_own_reader(jobs):
+    """bin/picture needs no other program. It takes up to 8192 x 8192 and writes at most 4096."""
+    if __package__:
+        from . import pictures
+    else:
+        import pictures
+    tool = Path(__file__).resolve().parents[1] / "bin" / ("picture.exe" if os.name == "nt" else "picture")
+    if not tool.is_file():
+        raise ImportError("no bin/picture")
+    with tempfile.TemporaryDirectory(prefix="px-pictures-") as folder:
+        shop = pictures.Shop(folder, tool)
+        try:
+            return [shop.ready(data)[0] for data, _ in jobs]
+        except ValueError as error:
+            raise OSError(str(error)) from None
+
+
 def decode(jobs):
-    for tool in (with_pillow, with_blender):
+    for tool in (with_pillow, with_own_reader, with_blender):
         try:
             return tool(jobs)
         except (ImportError, OSError, subprocess.SubprocessError, SyntaxError):
@@ -342,7 +359,7 @@ def adopt_pictures(glb):
     glb.new.update(made)
     for image in images:
         if image.get("bufferView") in made:
-            image["mimeType"] = "image/png" if todo[image["bufferView"]][1] else "image/jpeg"
+            image["mimeType"] = "image/png" if made[image["bufferView"]][:4] == b"\x89PNG" else "image/jpeg"
     webp = sum(data[:4] == b"RIFF" for data, _ in todo.values())
     return ([f"{webp} WebP picture{'s are' if webp > 1 else ' is'} now PNG or JPEG."] if webp else []) + (
         [f"{wide_ones} picture{'s' if wide_ones > 1 else ''} shrunk to {ROOM} pixels."] if wide_ones else [])
@@ -794,6 +811,26 @@ def adopt_colours(glb):
         [f"Left out: vertex colours over a picture in {lost} part{'s' if lost > 1 else ''}."] if lost else [])
 
 
+def adopt_pieces(glb):
+    """The readers of the players take 64 nodes and 16 materials of a prop. Programs write thousands."""
+    if __package__:
+        from . import intake_mesh
+    else:
+        import intake_mesh
+    return intake_mesh.join_pieces(glb)
+
+
+def adopt_occlusion(glb):
+    """The players read soft shadows only from the picture that also holds roughness and metal. tools/intake.py joins the two."""
+    lost = 0
+    for material in glb.list("materials"):
+        own, other = material.get("occlusionTexture"), material.get("pbrMetallicRoughness", {}).get("metallicRoughnessTexture")
+        if own is not None and (other is None or glb.list("textures")[own["index"]].get("source") != glb.list("textures")[other["index"]].get("source")):
+            del material["occlusionTexture"]
+            lost += 1
+    return [f"Left out: the ambient occlusion of {lost} material{'s' if lost > 1 else ''}."] if lost else []
+
+
 def adopt_edges(glb):
     """Both players draw solid surfaces only."""
     if glb.list("skins") or glb.list("animations"):
@@ -832,6 +869,63 @@ def standing(glb):
         out[i] = tuple(sum(above[k * 4 + r] * own[c * 4 + k] for k in range(4)) for c in range(4) for r in range(4))
         todo += [(child, out[i]) for child in node.get("children", [])]
     return out
+
+
+def bounds(glb):
+    """Lowest and highest corner of what anybody sees, as the file has it, and whether that is exact. Or None."""
+    low, high, exact = [math.inf] * 3, [-math.inf] * 3, True
+    nodes, place = glb.list("nodes"), standing(glb)
+    solid = {i for i in place if str(nodes[i].get("name", "")).lower().startswith("collision")}
+    todo = list(solid)
+    while todo:
+        kids = nodes[todo.pop()].get("children", [])
+        solid.update(kids)
+        todo += kids
+    for i, m in place.items():
+        if "mesh" not in nodes[i] or i in solid:
+            continue
+        skin = nodes[i].get("skin")
+        if skin is not None:
+            # In the pose at rest every bone moves the skin in the same way. Poses that differ from it make this "about".
+            own, exact = glb.list("skins")[skin], False
+            if "inverseBindMatrices" in own and own["joints"][0] in place:
+                back, m = glb.values(own["inverseBindMatrices"])[0][:16], place[own["joints"][0]]
+                m = tuple(sum(m[k * 4 + r] * back[c * 4 + k] for k in range(4)) for c in range(4) for r in range(4))
+        straight = all(sum(abs(m[c * 4 + r]) > 1e-6 * max(map(abs, m[:11])) for c in range(3)) <= 1 for r in range(3))
+        for part in glb.list("meshes")[nodes[i]["mesh"]]["primitives"]:
+            row = glb.list("accessors")[part["attributes"]["POSITION"]]
+            if not straight and skin is None and row["count"] <= 200_000 or len(row.get("min", [])) != 3 or len(row.get("max", [])) != 3:
+                p = glb.values(part["attributes"]["POSITION"])[0]
+                axes = p[0::3], p[1::3], p[2::3]
+                for a in range(3):
+                    along = [m[a] * x + m[4 + a] * y + m[8 + a] * z for x, y, z in zip(*axes)]
+                    low[a], high[a] = min(low[a], min(along) + m[12 + a]), max(high[a], max(along) + m[12 + a])
+                continue
+            exact = exact and straight
+            for corner in range(8):
+                v = [(row["max"] if corner >> k & 1 else row["min"])[k] for k in range(3)]
+                for a in range(3):
+                    at = m[a] * v[0] + m[4 + a] * v[1] + m[8 + a] * v[2] + m[12 + a]
+                    low[a], high[a] = min(low[a], at), max(high[a], at)
+    return (low, high, exact) if all(isfinite(v) for v in low + high) and high[1] > low[1] else None
+
+
+def origin(raw, unit="m"):
+    """The players put the middle of the foot of a model on its place. Where the file had it: (fields, sentence), or None where that is the same."""
+    try:
+        found = bounds(Glb(raw))
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError, struct.error):
+        return None
+    if not found:
+        return None
+    low, high, exact = found
+    x, y, z = (low[0] + high[0]) / 2, low[1], (low[2] + high[2]) / 2
+    if math.hypot(x, y, z) <= .05 * max(b - a for a, b in zip(low, high)):
+        return None
+    x, y, z, tall = (round(v, 3) + 0.0 for v in (x, y, z, high[1] - low[1]))
+    return {"x": x, "y": y, "z": z, "height": tall}, (
+        f"The model now stands on the middle of its foot. In the file that point is {'' if exact else 'about '}x {x:g}, y {y:g}, z {z:g} {unit} away from the origin. "
+        f"At height {tall:g}, add {x:g} to x and {z:g} to z of a placement to have it where the file had it. Another height scales these numbers.")
 
 
 def adopt_lamps(glb):
@@ -968,7 +1062,7 @@ def adopt(raw, name="", moves=False):
         check(moves or glb.list("meshes") or not clips,
               f"This file holds only movements ({', '.join(clips[:4])}). Add them to a character with the same skeleton: "
               "project_animation takes this file, and in Studio choose Replace file under the character.")
-        for step in (adopt_empty, adopt_compressed, adopt_draco, adopt_pictures, adopt_shapes, adopt_numbers, adopt_colours, adopt_coordinates,
+        for step in (adopt_empty, adopt_compressed, adopt_draco, adopt_pictures, adopt_shapes, adopt_numbers, adopt_colours, adopt_occlusion, adopt_coordinates, adopt_pieces,
                      adopt_edges, adopt_lamps, adopt_extensions):
             notes += step(glb)
         return (glb.pack() if notes or json.dumps(glb.doc) != before else raw), notes
@@ -993,24 +1087,88 @@ def adopt_moves(raw, moves, name=""):
     return out, notes + more
 
 
+def other_file(source, onto, join, how):
+    """FBX, OBJ and all the others for Studio. Its answer has 4096 bytes."""
+    if __package__:
+        from . import intake
+    else:
+        import intake
+    out, originals, report = intake.convert(source.absolute().parent.resolve(), source.name, onto, join, **how)
+    notes, room = [], 2600
+    packed = [f"Packed {report['opened']['format']} from {report['files']} local files."] if report["files"] > 1 else []
+    for note in [*report["left_out"], *packed, *report["changed"]]:
+        room -= len(json.dumps(note))
+        if room < 0:
+            notes.append("More is in the source archive.")
+            break
+        notes.append(note)
+    return out, originals, {"ok": True, "archive": bool(originals), "joined": report["joined"], "changed": notes}
+
+
+def records():
+    if __package__:
+        from . import origins
+    else:
+        import origins
+    return origins
+
+
+def remember(source, out, originals, before, how, same, report):
+    """Studio keeps the same record of an import as the agent tools: rights, settings and cost. See origins.py."""
+    origins = records()
+    raw = None if originals else source.read_bytes()
+    originals, _, told, unknown = origins.keep(originals or (None if raw == out else origins.pack(source.name, raw)), out, source.name, how, report,
+                                               source.absolute().parent, before, report["joined"])
+    room, notes = 3400, []
+    for note in [*report["changed"], *same, *told, *unknown]:
+        room -= len(json.dumps(note)) + 2
+        if room < 0:
+            break
+        notes.append(note)
+    report.update(archive=True, changed=notes)
+    return originals
+
+
+def person(source):
+    """Whether a GLB is a VRM, whose joints and direction need the reader of tools/intake.py."""
+    with source.open("rb") as f:
+        head = f.read(20)
+        return b'"VRM' in f.read(min(int.from_bytes(head[12:16], "little"), 64 << 20))
+
+
 def main():
     if len(sys.argv) != 3 and not (len(sys.argv) == 5 and sys.argv[3] in ("--onto", "--slot")):
         sys.exit(__doc__.strip())
     source, target, *onto = (Path(arg) for i, arg in enumerate(sys.argv[1:]) if i != 2)
     try:
         for path in (source, *onto):
-            check(path.is_file() and path.stat().st_size <= LIMIT, "Expected a GLB file of at most 128 MiB.")
-        originals = None
-        if source.suffix == ".gltf":
-            out, originals, report = gltf_source.convert(source, onto[0] if onto else None, sys.argv[3] if onto else "")
-        else:
+            check(path.is_file() and path.stat().st_size <= LIMIT, "Expected a file of at most 128 MiB.")
+        with source.open("rb") as f:
+            head = f.read(4096)
+        plain = head[:4] == b"glTF" and not person(source)
+        before = records().read(onto[0]) if onto else None
+        how, same = {}, []
+        if plain:
             raw = source.read_bytes()
             joined = bool(onto) and (sys.argv[3] == "--onto" or only_moves(raw))
-            if joined:
-                out, notes = adopt_moves(onto[0].read_bytes(), raw, source.stem)
-            else:
-                out, notes = adopt(raw, source.stem)
-            report = {"ok": True, "changed": notes, "joined": joined}
+            try:
+                if joined:
+                    out, notes = adopt_moves(onto[0].read_bytes(), raw, source.stem)
+                else:
+                    out, notes = adopt(raw, source.stem)
+                plain = joined or not any(note.startswith("Left out") for note in notes)
+            except ValueError:
+                if joined or not (Path(__file__).resolve().parents[1] / "bin/picture").is_file():
+                    raise
+                plain = False
+        if plain:
+            place = None if joined else origin(out)
+            originals, report = None, {"ok": True, "changed": notes + ([place[1]] if place else []), "joined": joined}
+        else:
+            # Everything else has a reader of its own, in a process of its own.
+            how, same = records().again({}, before, source.name, head, source.stat().st_size)
+            out, originals, report = other_file(source, onto[0] if onto else None, sys.argv[3] if onto else "", how)
+        originals = remember(source, out, originals, before, how, same, report)
         with target.open("xb") as f:
             try:
                 f.write(out)

@@ -13,28 +13,54 @@ pub const RESERVED:u64 = 48
 pub const ROLES:[str;19] = ["scenery","player","pickup","goal","hazard","enemy","wall","door","key","switch",
     "checkpoint","spawner","turret","power","crate","zone","shot","platform","ally"]
 pub const MOTIONS:[str;12] = ["still","patrol","orbit","chase","flee","wander","spin","bob","fall","scroll","track","follow"]
-pub const EVENTS:[str;24] = ["","start","collected","opened","pressed","defeated","entered","score","health","time",
+pub const EVENTS:[str;37] = ["","start","collected","opened","pressed","defeated","entered","score","health","time",
     "all_collected","all_defeated","died","phase",
-    "has_a","has_b","has_c","has_d","spend_a","spend_b","spend_c","spend_d","footstep","landing"]
+    "has_a","has_b","has_c","has_d","spend_a","spend_b","spend_c","spend_d","footstep","landing",
+    // Offers on a screen, see offers.blood.
+    "buy_a","buy_b","buy_c","buy_d","buy_once_a","buy_once_b","buy_once_c","buy_once_d","choose","choose_once",
+    // Blows, see effects.blood.
+    "blocked","struck","missed"]
 /// The event whose subject is a number, the phase, and not a placement.
+pub const ON_COLLECTED:i32 = 2
+pub const ON_DEFEATED:i32 = 5
 pub const ON_PHASE:i32 = 13
 pub const HAS_A:i32 = 14
 pub const SPEND_A:i32 = 18
 pub const FOOTSTEP:i32 = 22
 pub const LANDING:i32 = 23
+pub const BUY_A:i32 = 24
+pub const BUY_ONCE_A:i32 = 28
+pub const CHOOSE:i32 = 32
+pub const CHOOSE_ONCE:i32 = 33
 pub const ADD_A:i32 = 35
 /// Remove an item of a streamed square. Object is its persistent placement
 /// ID. Value is (rz+32)*64+(rx+32), independent of index or cell order.
 pub const REMOVE_SCENERY:i32 = 39
+pub const RESTORE_SCENERY:i32 = 40
+/// Global lighting. The offset from LIGHT_START is a row of LIGHT_PRESETS.
+/// Items, particles and scenery keep their original action numbers.
+pub const LIGHT_START:i32 = 41
+pub const LIGHT_DANGER:i32 = 47
+pub const FLASH:i32 = 48
 pub const ITEM_LIMIT:u32 = 9999
 pub const ITEM_TEXT:u64 = 37
-pub const ACTIONS:[str;40] = ["","open","close","show","hide","say","score","heal","damage","win","lose","speed","spawn",
+pub const SHOP_TEXT:u64 = 41        // what the shop and the bag are called
+pub const BAG_TEXT:u64 = 42
+pub const CLOSE_TEXT:u64 = 43
+pub const CHOSEN_TEXT:u64 = 44
+pub const SOLD_TEXT:u64 = 45
+pub const FREE_TEXT:u64 = 46
+pub const NEED_TEXT:u64 = 47        // # marks the missing quantity
+pub const BLOCKED_TEXT:u64 = 48
+pub const LANGUAGE_TEXT:u64 = 49    // each language names itself
+pub const ACTIONS:[str;49] = ["","open","close","show","hide","say","score","heal","damage","win","lose","speed","spawn",
     "teleport","phase","time",
     // From here on "set_" and the name of the setting, in the order of PLAYER_NUMBERS.
     "set_speed","set_accel","set_dash_speed","set_dash_ticks","set_dash_cooldown","set_jump","set_gravity","set_attack",
     "set_shot_speed","set_shot_range","set_shot_cooldown","set_shot_damage","set_health","set_invulnerable",
     // Sound files, see heard.blood.
-    "play","loop","stop","music","particle_burst","add_a","add_b","add_c","add_d","remove_scenery"]
+    "play","loop","stop","music","particle_burst","add_a","add_b","add_c","add_d","remove_scenery","restore_scenery",
+    "light_start","light_dawn","light_day","light_dusk","light_night","light_storm","light_danger","flash"]
 
 /// The numbers of the player that a rule may set, as positions in the settings.
 pub const PLAYER_NUMBERS:[u64;14] = [1,2,3,4,5,6,7,8,10,11,12,13,14,15]
@@ -53,7 +79,7 @@ pub const CAMERAS:[str;5] = ["fixed","follow","side","third_person","first_perso
 pub const GROUND_STYLES:[str;8] = ["plain","tiles","meadow","court","water","none","sand","snow"]
 pub const MUSIC:[str;6] = ["none","calm","adventure","tense","bright","mystery"]
 pub const LIGHTS:[str;4] = ["day","dusk","night","indoor"]
-pub const FLAGS:[str;6] = ["solid","inactive","respawns","optional","template","once"]
+pub const FLAGS:[str;7] = ["solid","inactive","respawns","optional","template","once","important"]
 pub const WINS:[str;4] = ["collect","goal","defeat","score"]
 
 // Kinds: int, bool, enum, bits, colour, id. `names_of` has the words for enum
@@ -61,7 +87,7 @@ pub const WINS:[str;4] = ["collect","goal","defeat","score"]
 pub const COLUMN_NAMES:[str;15] = ["id","role","motion","link","radius","speed","range","angle","period","value","health",
     "flags","scale","lift","tint"]
 pub const COLUMN_LOW:[i32;15] = [1,0,0,0,0,0,0,0,0,-9999,0,0,10,0,-1]
-pub const COLUMN_HIGH:[i32;15] = [2147483646,18,11,2147483646,500,500,5000,359,6000,9999,999,63,1000,500,16777215]
+pub const COLUMN_HIGH:[i32;15] = [2147483646,18,11,2147483646,500,500,5000,359,6000,9999,999,127,1000,500,16777215]
 pub const COLUMN_DEFAULT:[i32;15] = [0,0,0,0,0,0,0,0,0,0,0,0,100,0,-1]
 
 pub const COLUMN_KINDS:[str;15] = ["id","enum","enum","id","int","int","int","int","int","int","int","bits","int","int","colour"]
@@ -69,7 +95,7 @@ pub const COLUMN_UNITS:[str;15] = ["","","","","0.1 m","0.1 m/s","0.1 m","degree
 
 pub const RULE_NAMES:[str;7] = ["event","subject","count","action","object","value","text"]
 pub const RULE_LOW:[i32;7] = [1,0,0,1,0,-9999,0]
-pub const RULE_HIGH:[i32;7] = [LANDING,2147483646,1000000,REMOVE_SCENERY,2147483646,9999,31]
+pub const RULE_HIGH:[i32;7] = [MISSED,2147483646,1000000,FLASH,2147483646,9999,31]
 pub const RULE_DEFAULT:[i32;7] = [0,0,0,0,0,0,0]
 
 pub const RULE_KINDS:[str;7] = ["enum","id","int","enum","id","int","int"]
@@ -144,6 +170,7 @@ pub const RESPAWNS:i32 = 4
 pub const OPTIONAL:i32 = 8
 pub const TEMPLATE:i32 = 16
 pub const ONCE:i32 = 32
+pub const IMPORTANT:i32 = 64         // of a template: a large world forgets its copies last
 
 // Attacks.
 pub const BY_DASH:i32 = 1
@@ -182,9 +209,15 @@ pub fn names_of(field:str) -> Vec<str> {
 priv fn words(names:[str]) -> Vec<str> { [name.clone() for name in names] }
 
 /// The longest text a message index may hold.
-pub fn text_limit(index:u64) -> u64 {
+pub fn text_limit(slot:u64) -> u64 {
+    if slot>=MAX_TEXTS { return 0 }
+    if slot>=MENU_TEXT { return if (slot-MENU_TEXT)/2==WORD_ASK_AGAIN { 80u64 } else { 24u64 } }
+    let index=slot%TEXT_SET
     if index<6 { TEXT_LIMIT[index] } else if index==COUNTER_TEXT { 40u64 } else if index==GOAL_OPEN_TEXT { 60u64 }
-    else if index==DAMAGE_TIP_TEXT || index==TIME_TIP_TEXT { 56u64 } else if index>=ITEM_TEXT && index<MAX_TEXTS { 10u64 } else { 80u64 }
+    else if index==DAMAGE_TIP_TEXT || index==TIME_TIP_TEXT { 56u64 }
+    else if index>=ITEM_TEXT && index<SHOP_TEXT { 10u64 }
+    else if index==LANGUAGE_TEXT || (index>=CLOSE_TEXT && index<=FREE_TEXT) { 16u64 }
+    else if index>=SHOP_TEXT { 24u64 } else { 80u64 }
 }
 
 /// A component with every default. Callers set the ID and role.

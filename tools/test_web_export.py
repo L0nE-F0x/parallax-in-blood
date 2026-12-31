@@ -222,7 +222,7 @@ class BrowserExport(unittest.TestCase):
         (imports / "door.glb").write_bytes(raw)
         with patch.object(project, "render", return_value=b"image"):
             added = self.call("add_asset", asset="project_glb", file="door.glb", sha256=hashlib.sha256(raw).hexdigest())
-        self.assertEqual(added["changed"], ["3 WebP pictures are now PNG or JPEG."])
+        self.assertIn("3 WebP pictures are now PNG or JPEG.", added["changed"])
         self.assertEqual((imports / "door.glb").read_bytes(), raw)
         row, = added["changes"]["assets"]
         self.assertEqual(row["slot"], added["added_slot"])

@@ -7,10 +7,14 @@ static void search_add(int action,const char *title,const char *key,const char *
     if(*q && !SDL_strcasestr(title,q) && !SDL_strcasestr(terms,q) && !SDL_strcasestr(key,q)) return;
     if(s.results<(int)SDL_arraysize(s.matches)) s.matches[s.results++]=(SearchResult){title,key,action};
 }
+static bool dressed(void);
 static void search_filter(void) {
     s.results=s.cursor=s.first=s.nhits=0;
     if(s.objects) {
-        for(int i=0;i<s.count;i++) {
+        // A whole group by its name, ahead of what is in it.
+        if(*s.query && *s.query!='#') for(int i=0;i<s.nbranches && s.results<(int)SDL_arraysize(s.matches);i++)
+            if(SDL_strcasestr(s.branches[i].path,s.query)) s.matches[s.results++]=(SearchResult){s.branches[i].path,"GROUP",BRANCH+i};
+        for(int i=0;i<s.count && s.results<(int)SDL_arraysize(s.matches);i++) {
             int slot=node_slot((size_t)i);
             const char *model=model_title(slot),*file=(unsigned)slot<PROP_SLOTS?s.label[slot]:"";
             const SceneNode *item=&s.nodes[i];
@@ -21,6 +25,9 @@ static void search_filter(void) {
                (SDL_strcasestr(name,s.query) || SDL_strcasestr(model,s.query) || SDL_strcasestr(file,s.query) || SDL_strcasestr(item->group,s.query))))
                 s.matches[s.results++]=(SearchResult){name,"",FRAME_OBJECT+i};
         }
+        // Without a word the list is that of the Outliner.
+        if(*s.query && *s.query!='#') for(int i=0;i<far_world.n && s.results<(int)SDL_arraysize(s.matches);i++)
+            if(SDL_strcasestr(far_world.name[i],s.query)) s.matches[s.results++]=(SearchResult){far_world.name[i],"LARGE WORLD",FIND_FAR+i};
         return;
     }
     if(s.kind==1) {
@@ -43,6 +50,8 @@ static void search_filter(void) {
         if(sheet.on) {
             search_add(SHEET_TAB+1,"Object behavior","","role motion enemy player");
             search_add(SHEET_TAB+2,"Game settings","","goal rules camera world music check");
+            if(dressed()) search_add(SHEET_LIGHT,"Sun and sky","","light atmosphere warmth exposure haze fog beams shafts bloom saturation colour");
+            if(far_world.count) search_add(PLANTS_PAGE,"Plants of the large world","","place paint erase brush tree grass rock forest scenery");
             if(*s.root) search_add(LEVELS_PAGE,"Levels","","add copy rename order remove scenes");
             if(levels.n) search_add(PLAY_START,"Play from the start","","first level run");
             for(int i=0;i<levels.n;i++) if(i!=levels.at) search_add(LEVEL_OPEN+i,levels.name[i],"LEVEL","open");
@@ -107,7 +116,9 @@ static void search_input(const char *text) {
     s.query[n]=0;
     search_filter();
 }
+static bool search_adds; // Ctrl+Enter: one more, as a click with Ctrl
 static int search_key(SDL_Keycode k,bool ctrl) {
+    search_adds=ctrl;
     if(k==SDLK_ESCAPE || (ctrl && (k==SDLK_K || (s.objects && k==SDLK_F)))) return CANCEL;
     if(k==SDLK_RETURN || k==SDLK_KP_ENTER) return CONFIRM;
     if(k==SDLK_UP || k==SDLK_DOWN) return k==SDLK_UP?SEARCH_UP:SEARCH_DOWN;
@@ -139,7 +150,11 @@ static int search_action(int a) {
     if(a==CONFIRM && s.results) a=SEARCH_ROW+s.cursor;
     if(a>=SEARCH_ROW && a<SEARCH_ROW+s.results) a=s.matches[a-SEARCH_ROW].action;
     else if(a!=CANCEL && a!=QUIT) return 0;
-    if(s.objects && a>=FRAME_OBJECT && a<FRAME_OBJECT+s.count) s.reveal=true;
+    if(s.objects && a>=FRAME_OBJECT && a<FRAME_OBJECT+s.count) {
+        s.reveal=true;
+        if(search_adds) a=TOGGLE_OBJECT+a-FRAME_OBJECT;
+    }
+    search_adds=false;
     s.objects=false;
     s.searching=false;
     s.nhits=0;
@@ -183,7 +198,11 @@ static void search_draw(void) {
         bool active=i==s.cursor;
         choice_row(x+22,top,622,44,active,inside(x+22,top,622,44));
         float tx=x+40;
-        if(s.objects) {
+        bool own=s.objects && item.action<TOGGLE_OBJECT;
+        char held[32]="";
+        if(s.objects && item.action>=BRANCH && item.action<BRANCH+s.nbranches)
+            SDL_snprintf(held,sizeof held,"%d objects",s.branches[item.action-BRANCH].total);
+        if(own) {
             int index=item.action-FRAME_OBJECT;
             char id[24];
             SDL_snprintf(id,sizeof id,"#%d",node_id((size_t)index));
@@ -192,7 +211,7 @@ static void search_draw(void) {
             tx=x+fmaxf(151,102+ui_measure(UI_MONO,14,id));
             item.shortcut=index==s.selected && !s.none?"SELECTED":"FRAME";
         }
-        const char *path=s.objects?s.nodes[item.action-FRAME_OBJECT].group:"";
+        const char *path=own?s.nodes[item.action-FRAME_OBJECT].group:held;
         float right=x+625-ui_measure(UI_MONO,13,item.shortcut);
         clipped(tx,top+(*path?2:11),right-tx-12,16,p->text,item.name);
         if(*path) clipped(tx,top+24,right-tx-12,12,p->muted,path);
@@ -200,7 +219,7 @@ static void search_draw(void) {
         hit(x+22,top,622,44,SEARCH_ROW+i);
     }
     ui_rect(x+22,y+460,622,1,0,p->line);
-    label(x+35,y+474,14,p->muted,s.objects?"Up / Down    Navigate         Enter    Frame         Esc    Close":"Up / Down    Navigate         Enter    Open         Esc    Close");
+    label(x+35,y+474,14,p->muted,s.objects?"Up / Down    Navigate      Enter    Frame      Ctrl+Enter    Add      Esc    Close":"Up / Down    Navigate         Enter    Open         Esc    Close");
     char progress[32];
     SDL_snprintf(progress,sizeof progress,"%d / %d",s.results?s.cursor+1:0,s.results);
     mono(x+626-ui_measure(UI_MONO,13,progress),y+475,13,p->muted,progress);
@@ -211,7 +230,7 @@ static void search_draw(void) {
 static const char *action_help(int action) {
     if(in_slots(action,IMPORT_A))
         return action==IMPORT_A+s.slots?"Add a GLB or glTF model to the project library.":
-            "Replace this model everywhere in the project. Imports cannot be undone.";
+            "Replace this model everywhere in the project. Undo brings the old file back.";
     if(in_slots(action,ASSIGN_A))
         return "Use this model for the selected object only.";
     if((action>=LOCK_OBJECT && action<LOCK_OBJECT+PROP_LIMIT) || action>=LOCK_BRANCH)
@@ -249,6 +268,7 @@ static const char *action_help(int action) {
     case PLAY_WEB: return s.dirty?"Save your edits before previewing.   {save}":"Open a new standalone HTML preview in your browser.";
     case SHEET_TAB: return "Place, size and name the selected object.   {object-page}";
     case SHEET_TAB+1: return "Choose what the selected object does in the game.   {behavior-page}";
+    case SHEET_LIGHT: return "Turn, raise and warm the sun, and set haze, sunbeams and tone of this level.";
     case SHEET_TAB+2: return "Set the goal, player, camera, world, rules and words.   {game-page}";
     case MAKE_GAME: return "Add roles, rules, a HUD and saves to this project. Your scene stays as it is.";
     case PLAY: return "Play a copy of your scene. Your edits stay intact.   {play}";
@@ -262,7 +282,7 @@ static const char *action_help(int action) {
     case 'v': return "Switch between surfaces and wireframe.   {wire}";
     case SHOW_GRID: return "Switch between the world of your game and plain metres.   {grid}";
     case TEAM_OPEN: return "Compare agent proposals against the saved scene.   {review}";
-    case CONNECT: return "Copy local MCP settings for an agent to propose edits.   {agents}";
+    case CONNECT: return "Copy a setup prompt for your coding agent.   {agents}";
     case THEME_MENU: return "Choose Ink (dark) or Proof (light).   {theme} switches instantly.";
     case SETTINGS: return "Change the theme, startup screen and camera controls.   {settings}";
     case TOUR: return "Follow the highlighted controls in this window.   {tour}";

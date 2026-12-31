@@ -8,7 +8,7 @@ In a new Keeper or Vale project, select the fox. **Pose** cycles through Idle, M
 
 The **Built by ApexForge** footer opens [ApexForge](https://ame-apexforge.org/) in the system browser when you press and release the left mouse button over the link. Drag off or switch focus to cancel. Playing and launching a project work offline.
 
-Start `./bin/parallax` in a release build. On the RTX laptop use `prime-run ./bin/parallax --hub --quality high --fps 60`. Choose **Enter Parallax** on Welcome to open the Project Hub. After the first visit, the Hub opens directly when the app can save preferences. **Welcome** in its top bar brings the start screen back. Press **N** or **O** on either screen to create or open a project. The Hub offers four finished games: **Fox Garden** (collect and escape), **Slime Yard** (an arena), **Sky Climb** (jumping) and **Trail Run** (a runner). One click makes a project from it and opens it. **Take the tour** beside them shows the way around. **Explore samples** in **Ctrl+K** reveals the live island preview. **Landscapes** in New project offers optional islands and their games. Harbor includes a lighthouse and a lookout. **Circuit** starts a playable five-gate flight. [Build and modify it in Blood](GAMEPLAY.md). **[Salvage](SALVAGE.md)** challenges you to bring suspended cargo home under control. [Tempest](TEMPEST.md) generates a village with a five-step repair mission. Its initial island is Rime unless you choose another.
+Start `./bin/parallax` in a release build. On the RTX laptop use `prime-run ./bin/parallax --hub --quality high --fps 60`. Choose **Enter Parallax** on Welcome to open the Project Hub. After the first visit, the Hub opens directly when the app can save preferences. **Welcome** in its top bar brings the start screen back. Press **N** or **O** on either screen to create or open a project. The Hub offers six finished games: **Beacon Valley** (a walk through a large land at sunset), **Fox Garden** (collect and escape), **Slime Yard** (an arena), **Sky Climb** (jumping), **Trail Run** (a runner) and **Wide Valley** (a road through a large world). One click makes a project from it and opens it. **Take the tour** beside them shows the way around. **Explore samples** in **Ctrl+K** reveals the live island preview. **Landscapes** in New project offers optional islands and their games. Harbor includes a lighthouse and a lookout. **Circuit** starts a playable five-gate flight. [Build and modify it in Blood](GAMEPLAY.md). **[Salvage](SALVAGE.md)** challenges you to bring suspended cargo home under control. [Tempest](TEMPEST.md) generates a village with a five-step repair mission. Its initial island is Rime unless you choose another.
 
 ## Appearance and onboarding
 
@@ -28,7 +28,15 @@ Open **Settings** with the gear or **Ctrl+,**. Choose **Ink** (dark, default) or
 
 To persist these settings in a Linux source build, run `mkdir -p .studio` in the SDK root and start with `PARALLAX_HOME="$PWD/.studio" ./bin/parallax --hub`. The installed launcher supplies its own home. Preferences are local to that installation. Without a writable home they last for the session. Set `PARALLAX_THEME=proof` or `PARALLAX_THEME=ink` to preview a theme temporarily. See [local releases](PORTABILITY.md) for updates.
 
-**F2** opens agent setup directly in the Hub or while editing. On POSIX, use an existing, dedicated project library without links. **Copy MCP settings** or **C** copies a local proposal-only entry. Merge the parallax entry into a compatible client's mcpServers, restart it and request project_list. Review proposed changes in **F4**. See [agent configuration and access](tools/MCP.md).
+### Connect an agent
+
+Press **F2** on Welcome, in the Hub or while editing. You can also search for **Connect agents**. The panel shows the library. **L** copies its full path. With a project open, the panel checks its last saved revision. Only the first 16 characters appear on the card. **V** previews the full prompt. Use Page Up and Page Down for longer messages. A cached project preview can be older than the save. Split Sun artwork is labeled separately.
+
+1. Leave **My usual agent** selected or use the left and right arrows to name a client. **1** requests edits across the library. **2** requests proposals on saved games. A saved proposal-only setting keeps edits disabled here. You can also choose access later in chat.
+2. Press **C** to copy the setup prompt. Paste it into your agent. Continue the conversation if you have already described the game. For a new idea, add it in the same paste. Copying grants no access. Escape closes the preview or panel.
+3. Confirm the actual folder and access in your agent. Decide whether to trust the folder and server. Have the agent verify both IDs, the effective role and session, then inspect the saved revision. Recheck if another person has saved since you opened the panel. A draft remains local until you deliberately save.
+
+**P** copies a separate manual proposal-only JSON entry for a compatible client. **F4** reviews proposals for a saved game. See [agent configuration and verification](tools/MCP.md#connect-from-the-editor).
 
 ## Arrange the Workbench
 
@@ -38,7 +46,7 @@ Text and buttons have the size that your display asks for. A larger window shows
 
 The Aperture layout floats the Outliner, Inspector and shelf over the scene. Click the chevron on each palette to fold or reopen it. Drag the divider beside the Outliner or Inspector, or above the shelf. A red guide previews the new edge. Release to resize, or press **Esc** to cancel. **F11** hides all three palettes while keeping the top bar and footer. Press F11 again to restore your layout. Folding and resizing keep the camera fixed. Folded states last for the session. **Ctrl+Shift+0** resets the three panel sizes. On Linux a writable `PARALLAX_HOME` keeps them in `studio-panels.txt`. A smaller window temporarily limits their size.
 
-On Welcome or in the Hub, press **Tab** to highlight the primary action. While editing, **Ctrl+Tab** starts at Play. Use **Tab** and **Shift+Tab** to move between available controls, **Enter** or **Space** to activate and **Esc** to leave. Outside this mode, plain Tab still cycles scene objects. Dialogs have their own shortcuts.
+On Welcome or in the Hub, press **Tab** to highlight the primary action. While editing, **Ctrl+Tab** starts at Play. Use **Tab** and **Shift+Tab** to move between available controls, **Enter** or **Space** to activate and **Esc** to leave. The Inspector scrolls along, and **Home**, **End**, **Page Up** and **Page Down** jump on a long page. After typing a value or pressing a stepper the highlight stays, so **Enter** repeats and **Tab** goes on. **Ctrl+Tab** later returns to the control you used last. On a row of the Outliner, **Ctrl+Enter** adds the object to the selection. Outside this mode, plain Tab still cycles scene objects. Dialogs have their own shortcuts.
 
 ### Browse models without the mouse
 
@@ -60,6 +68,10 @@ first model. This also restores hidden panels. Change the shortcut under
   Scene Undo covers placement and assignment. To recover an earlier model,
   choose its original file again or restore a project checkpoint.
 
+Each import keeps the untouched original, its settings, its rights and what it
+takes when it is unpacked in `<model>.glb.source.zip`. Put a text such as
+`Oak-LICENSE.txt` beside `Oak.fbx`, and it is kept as the rights of that model.
+
 If another writer saves, reload before importing. A failed replacement keeps
 the old slot usable. After a successful import, a new MCP inspection returns
 the changed model path. New GLB and glTF imports made over MCP retain the
@@ -67,13 +79,13 @@ source name on the shelf, with a short code when needed to tell files apart.
 
 ### Find and adjust an object
 
-1. Press **Ctrl+F**. Type part of a model name, such as `wall`, or an exact object ID such as `#2`. Use the arrow keys and **Enter** to select and frame the result. **Ctrl+Backspace** clears the query. Search leaves the edit history intact. Shapes go by the name of their file without the code that keeps two files of one name apart: `mail-coach_3d5da302324feae1.glb` reads **Mail coach**. The end of the code follows only where two shapes share a name. The tooltip of a shape shows the whole file name, and search finds it too.
+1. Press **Ctrl+F**. Type part of a model name, such as `wall`, or an exact object ID such as `#2`. Use the arrow keys and **Enter** to select and frame the result. The name of a group comes first in the list, and **Enter** selects everything in it. **Ctrl+Enter** adds an object to the selection instead of replacing it. **Ctrl+Backspace** clears the query. Search leaves the edit history intact. Shapes go by the name of their file without the code that keeps two files of one name apart: `mail-coach_3d5da302324feae1.glb` reads **Mail coach**. The end of the code follows only where two shapes share a name. The tooltip of a shape shows the whole file name, and search finds it too.
 2. Click the number between the minus and plus buttons in the Inspector. **Ctrl+T** opens Position X directly. For other fields, try **Ctrl+K** and type `height`, `position Z` or `rotation`.
 3. Type to replace the highlighted value. X and Z accept whole metres from −1850 to 1850. Height sets the object's size from 1 to 100 metres above the surface. Rotation accepts whole degrees from 0 to 359. **Enter** applies one edit, **Esc** cancels and **Ctrl+Z** undoes a change. Invalid values stay in the field for correction.
 
 ### Name and group a scene
 
-Select a placement and click **Rename** or press **Shift+F2**. Names last through model changes. **Ctrl+F** searches the name, model, group and exact ID. Names may repeat. Use the ID for unambiguous agent references.
+Select a placement and click **Rename** or press **Shift+F2**. Names last through model changes. **Ctrl+F** searches the name, model, group and exact ID. The Outliner lists the level and says how many things the [large world](WORLD.md) adds around it. A search by model name finds those too, marked **LARGE WORLD**, and goes to the nearest one. Names may repeat. Use the ID for unambiguous agent references.
 
 1. **Ctrl-click** in the Outliner or viewport to toggle another object. **Shift+drag** in the viewport selects everything in a box, and with **Ctrl** adds it. **Ctrl+A** selects the entire scene. The first selection is the pivot. The Inspector shows its ID.
 2. **Ctrl+G** assigns the selection to a path such as `Town/Pier/Lamps`. Use one to three levels. Click a folder to select its descendants or its chevron to fold it. Grouping assigns each selected object the same path. **Ctrl+Shift+G** clears its path. The folders organize world-space placements and have no separate transform or persistent empty state.
@@ -84,13 +96,23 @@ Object names allow 24 ASCII characters. A group path allows 39 including separat
 
 A group with more than eleven objects of its own starts closed. Click its arrow to open it. Point at a row for two marks at its end. The **eye** hides an object or a whole group while you work. The game always shows it. The **lock** keeps an object as it is: the mouse passes it in the viewport, and nothing moves, resizes, replaces or removes it. Both are in the right-click menu too, and **Show everything** is in Search (**Ctrl+K**). Studio remembers them until you open another level or project. They are not part of the scene, so agents are not held by a lock.
 
+### Plants and things of a large world
+
+Click a tree, a rock or anything else that stands in the squares of a [large world](WORLD.md). It moves, turns, grows, copies and goes like an object of the level, with the same handles, keys and Inspector, but in centimetres and tenths of a degree, and it stays on the land. **Above ground** lifts or sinks it. **Ctrl-click** and **Shift+drag** select up to 1,000 at once, and they turn around the first one. Things of the level and of the large world are selected apart. Names, groups and behavior stay with your agent.
+
+**Game > Plants** has a brush. **Place** puts one plant where you click. **Paint** plants while you hold the mouse, and **Erase** takes away the chosen kinds, or every kind. Set the density, the brush, the size and how much sizes vary, and choose one or more kinds. **Plant more** beside a selected plant starts with its kind. One stroke is one undo step. **Esc** puts the brush down. A square of 128 m holds 512 things, and Studio says when one is full. Before you save, up to 4,000 changed things fit. Grass and flowers of a meadow grow by a rule and are not single things.
+
+**Save** writes the level and the large world, with a snapshot in **Changes**. When an agent saves the same world while you work, both edits stay: if you moved a tree and the agent made it taller, it is moved and taller. Where both changed the same value, yours is saved. A tree that the agent removed stays removed. The recovery draft keeps unsaved plants too.
+
 ## First project
 
 1. Press **N**. The up and down arrows choose one of the finished games or the empty grid, which is where it starts. Enter a name such as `Blockout` and press **Enter**. The empty grid opens with **zero placements** and five shapes in the tray. Click **Cube** to place the first block at the origin or drag a shape onto the grid. Use **Esc** to cancel a drag. Positions snap to whole metres. Dropping outside the viewport cancels. Use an ASCII letter first, then letters, digits and underscores. The native field accepts 35 characters. Scaffolding and Build use Python 3.11+ (`PARALLAX_PYTHON` selects the executable).
-2. Click an object or its row in the scene tree. A game opens with nothing selected and its whole level in view, and **Tab** picks the first object. **B** frames the selected object, or the whole level without one. **Right-click** opens a menu: its first line moves the selected object to that point, then come Paste here, Duplicate, Copy, Go to it, Rename, Group and Remove. Objects in the Outliner have the menu too. The selected object has handles: **X** and **Z** move it, the square **H** changes its size, and the knob on the ring turns it. The small arrow on the ring shows where it faces. Click a handle for one step or drag it to preview, then release to commit a single undo step. The new value stands beside the object. Moving and sizing go by 1 m, turning by 5°. Hold Shift for steps of 5 m and 45°. Several objects turn together around the pivot, by quarters. Copy, duplicate and remove work on several objects too, each as one undo step. Copies keep their behaviour, and a copied key opens the copied door. What you copied also goes into another level of the same project. Agents have the same through `project_patch`: `edit` sets `x`, `z`, `height` and `yaw`, and `transform` moves and turns several objects. **Esc** or losing focus cancels. A rejected move leaves the original placement intact. Check the final height in the inspector, which clamps it to 1–100 m. Use the inspector for both directions, rotation, sun, island clouds, brightness, roughness and metal. A change of the surface affects **every object with that model**. Go below zero to return to **As made**, the value in the model's file.
+2. Click an object or its row in the scene tree. The mouse takes what you see at that point: it goes through the holes of a fence or between leaves, and past the empty middle of a path. It takes the plants and things of a [large world](WORLD.md) too, see [Plants and things of a large world](#plants-and-things-of-a-large-world). A game opens with nothing selected and its whole level in view, and **Tab** picks the first object. **B** frames the selected object, or the whole level without one. **Right-click** opens a menu: its first line moves the selected object to that point, then come Paste here, Duplicate, Copy, Go to it, Rename, Group and Remove. Objects in the Outliner have the menu too. The selected object has handles: **X** and **Z** move it, the square **H** changes its size, and the knob on the ring turns it. The small arrow on the ring shows where it faces. Click a handle for one step or drag it to preview, then release to commit a single undo step. The new value stands beside the object. Moving and sizing go by 1 m, turning by 5°. Hold Shift for steps of 5 m and 45°. Several objects turn together around the pivot, by quarters. Copy, duplicate and remove work on several objects too, each as one undo step. Copies keep their behaviour, and a copied key opens the copied door. What you copied also goes into another level of the same project. Agents have the same through `project_patch`: `edit` sets `x`, `z`, `height` and `yaw`, and `transform` moves and turns several objects. **Esc** or losing focus cancels. A rejected move leaves the original placement intact. Check the final height in the inspector, which clamps it to 1–100 m. Use the inspector for both directions, rotation, sun, island clouds, brightness, roughness and metal. A change of the surface affects **every object with that model**. Go below zero to return to **As made**, the value in the model's file.
 3. Try **Play**, **Pause**, resume and **Stop**. Use **Enter** to land and **J** to jump. Grid play is silent. Crates and weather are available on the islands. Play shares the immutable terrain and uses a snapshot of mutable state. Stop restores the previous camera, scene, selection, clock and edit history including unsaved work. Paused play disables editing. Use **F3** for CPU and delayed GPU timing. The whole frame includes waiting for the display.
 4. Choose **Save** and return to the Hub. Reopen the project from the library. **Export > Desktop game** writes the saved scene to a fresh `builds/<name>-<timestamp>/` inside the project. Launch `bin/<name>` there. Keep the whole export together when moving it. The native scene player needs the build platform, SDL3 and OpenGL 4.1 or later. It has its own project data, GLBs, shaders, atlas and notices.
-5. The **Shapes** tray holds a picture of every model of the project. Click one to add it, or drag it to its place on a grid. Drag the edge above the tray up for more rows. The wheel and the arrows show the rest. A right-click on a picture, or its three dots, opens a menu: **Add to the scene**, **Use it on** the selected object, and **Replace the file**, which changes the model everywhere it is used, with a GLB or [glTF 2.0 file](#separate-gltf-files). Dropping a model on the window targets the selected model, or the first one if nothing is there. **Add a model** at the end of the tray takes a file as a new model. Confirm with **Add model** or **Replace**. **Esc** cancels. Search (**Ctrl+K**) also has **Add a Forge station**, a two-bay station made in Blood.
+5. The **Shapes** tray holds a picture of every model of the project. Click one to add it, or drag it to its place on a grid. Drag the edge above the tray up for more rows. The wheel and the arrows show the rest. A right-click on a picture, or its three dots, opens a menu: **Add to the scene**, **Use it on** the selected object, and **Replace the file**, which changes the model everywhere it is used, with a [file of another program](#models-from-other-programs). **Add a model** at the end of the tray takes a file as a new model.
+
+   You can also drop files on the window, up to 24 at once. A model stands where you drop it. When it lands on an object, or something is selected, Studio asks: **Add** (Enter) keeps what is there, **Replace** gives every object with that model the new file. For a picture the question is **Use as texture**. Several models at once are always added. An OBJ, glTF or FBX file takes the pictures beside it along, so drop them together or only the model. **Ctrl+Z** brings a replaced model back, with its old file and the old lines in `parallax.json`. The tray holds 24 models. When it is full, a drop can only replace. Search (**Ctrl+K**) also has **Add a Forge station**, a two-bay station made in Blood.
 
 The grid uses X and Z from −1850 to 1850 m, with the construction plane at Y = 1 m. New grid projects have a 1 m cube, 4 × 2 × 0.25 m wall, 3 m pillar, 2 × 1 × 3 m ramp and 4 × 1 × 4 m slab. Heights scale the whole model. Placement is floor-based. The ramp uses the same oriented box collider as other static props, so its slope is visual. Use **I** to check a footprint. The editor supports 128 placements and 24 models on a grid.
 
@@ -104,7 +126,7 @@ A saved grid project becomes a game when you choose **Make it a game** at the bo
 
 - **Object** (**Ctrl+1**) holds the name, position, height and rotation, as before.
 - **Behavior** (**Ctrl+2**) says what the selected object does. With several objects selected, a role or a number goes to all of them in one undo step. Pick a role such as Player, Pickup, Enemy, Door or Goal, then a motion. Only the numbers that matter for that choice are shown. **Show more** lists the rest. To link a key to a door, open **Opens** and choose the door from the list or click it in the scene.
-- **Game** (**Ctrl+3**) holds the goal, player, attack, camera, world, music, rules and words on screen. The number beside the tab counts what still stops the game from working. **Check** lists each problem in words. Click one to go to the object or rule it is about.
+- **Game** (**Ctrl+3**) holds the goal, player, attack, camera, world, music, rules and words on screen. The number beside the tab counts what still stops the game from working. **Check** lists each problem in words. Click one to go to the object or rule it is about. When a level cannot be won, Check follows the rules back to the first one that is broken, such as a price of 5 where only 3 coins exist. Other rules that can never happen are listed under **Worth a look**. A game with its own code gets neither, because code can do what no rule does.
 
 In **Behavior** and **Game**, a click selects a field's contents. Click again to place the caret. **Home** and **End** reveal either end of long lines. Use **Shift** with the arrows or Home and End to select, **Ctrl+Left/Right** to move by word, and **Ctrl+A/C/X/V** to select all, copy, cut or paste. Press **Enter** to apply one edit or **Esc** to cancel. Scene text accepts printable ASCII through `}`. A tilde is reserved for spaces in saved scenes.
 
@@ -112,19 +134,28 @@ In **Behavior** and **Game**, a click selects a field's contents. Click again to
 
 **Particle burst** puts a decorative effect at the player or at a named placement on the triggering tick. Pick Sparks, Dust or Water splash and a size. Removing the placement leaves its missing ID visible until you choose another target or undo the deletion. [Limits and timing](PLAY.md#particle-burst).
 
-Click a value to type it. **Enter** or **Tab** keeps it, **Esc** leaves it as it was. Every change is one step for **Ctrl+Z** and **Ctrl+Y**, is part of the recovery draft and is saved with **Ctrl+S**.
+Click a value to type it. **Enter** or **Tab** keeps it, **Esc** leaves it as it was. Every change is one step for **Ctrl+Z** and **Ctrl+Y**, is part of the recovery draft and is saved with **Ctrl+S**. The button of the window asks before it drops unsaved edits. When another program ends Studio (logout, `kill`), it writes the draft and leaves at once, and the next start offers it.
 
 **F5** plays a copy in the viewport. While playing or pausing a component game, the scene fills the area between the Studio header and status bar. The palettes move out of the way of the game's HUD. **Stop** brings the edited scene back with its history and layout. Move with **WASD** or the arrows, or a gamepad. **Space** jumps, **Shift** dashes, **E** uses the attack, **R** starts over, **M** mutes and **Esc** pauses. A game only shows the keys it uses.
 
 ### Several levels
 
+**Linked groups** in **Game > Levels** lists reusable objects, their sources and copy counts. On Linux, save a source edit and choose **Update** beside its name. Check which copies will keep local edits before applying. For these changes **Restore previous list** also restores the linked scenes. See [Reuse a door, a light and a rule](PREFABS.md) for creation through the author tool, nesting and recovery.
+
 A saved game can have up to 12 levels. Winning one starts the next, with the health, lives and score of the player. Click the name above the Outliner to see the levels, open another one or add the first.
 
-- **Add a level** offers a copy of the open level with everything on screen, or a blank one. A blank level has the player, a goal and what they stand on, in the same look and with the same camera and moves. A new level is a file of its own in `levels/`.
-- **Game > Levels** lists all of them. Click one to rename it, open it, move it earlier or later, copy it or take it out. These steps are written to `parallax.json` at once and have no undo. Taking a level out asks first and leaves its file in the project folder.
+- **Add a level** offers a copy, a blank level or a player draft. A blank level keeps your player, a goal and what they stand on. A player draft gives you the player and their equipment. Both keep the look, camera and moves. Copy to keep rules and dialogue. When a link would lose its target, Studio asks before clearing it in the new level. Each new level gets its own file in `levels/`. Use **Check** to see what you still need to add, such as a way to lose.
+- **Game > Levels** lists all of them. Click one to rename it, open it, move it earlier or later, copy it or take it out. These steps are written to `parallax.json` at once. Taking a level out asks first and leaves its files in the project folder. Save large-world edits before making a copy. Studio checks and copies the saved world, including its ground image, into a folder of its own.
+- **Restore previous list** in **Game > Levels** on Linux reviews the latest list change, including one made by an agent. Cancel leaves everything alone. Restore changes names, order and membership only. The latest scenes, sounds and other settings stay in place. This works after reopening Studio. Restore again to reverse it. If the open level would leave the list, save or undo its unsaved edits first. A changed list or missing recovery record needs review.
 - Opening another level with unsaved edits asks whether to save them, drop them or stay. Undo, Save and the recovery draft always belong to the open level.
 - **F5** plays the open level as it is on screen, with unsaved edits, and then the levels after it as they were saved. **Ctrl+F5** plays from the first level. If another level cannot start yet, **F5** plays the open one alone and says why.
 - **Check** looks at every level and at their order. A click on a problem opens its level at the right place.
+
+**Sun and sky...** in the Inspector opens **Game > World** at **Light**. **Sun turned by**, **Sun height**, **Warmth**, **Exposure**, **Haze strength**, **Sunbeams**, **Bloom** and **Saturation** change this level, and the view shows each step at once. Every change is one step for Undo. **Reset light** goes back to the usual light. Agents write the same values with `{"op":"atmosphere"}`.
+
+Basins, streams and their beds stand in the view the way the level starts, and follow every edit.
+
+**Game > Systems > Add ground** puts a picture of yours on the grass, the woods, the paths or steep land. It starts with the newest model of the project, so bring the picture in first. **Slot** picks another one, and **Size** is the width of one picture in cm. See `ground` in [SYSTEMS.md](SYSTEMS.md).
 
 **Game > Sound** holds the sound files of the game. **+ Effect**, **+ Voice** and **+ Music** open a file dialog for WAV, MP3 or OGG (MP3 and OGG need `ffmpeg`). Click a sound to rename it, set its volume, give it another file or take it out. A sound that a rule, a level or an event still uses stays, and Studio says where. **When something happens** replaces the built-in sound of an event. A piece of music becomes the music of the level in **Sound file** above. Rules choose sounds by name too. The list is written at once and has no undo; the files stay in `sounds/`.
 
@@ -133,6 +164,8 @@ An agent may add, rename or move levels or sounds in `parallax.json`, or change 
 The exported player opens on a title screen. It saves at checkpoints and when you leave, and offers **Continue** next time. A damaged save is ignored and never overwrites the game. [PLAY.md](PLAY.md) lists every role, setting, rule and file format.
 
 ## Review a moment from an agent
+
+For a blocked door, the agent can share the exact collision tick. Studio replays the saved controls, checks the contact and link counts, highlights the door and shows the first missing key or switch. Stop review before editing the level. Replaying does not alter your selection or save a change.
 
 On a saved, single-level grid game with data-only rules, enable **Follow** from the project menu or start Studio with `--project projects/garden --follow`. An agent can work with Studio closed and leave a recording with [project_show](tools/MCP.md). Only the latest offered moment is stored. Look for the small dot at **Agent review** beside Changes, or **Review** at narrow widths. Nothing opens or moves the editor camera until you choose **Show moment**.
 
@@ -321,6 +354,10 @@ For a saved single-level data-only grid, have an agent share a recording of that
 
 To change the goal when a player has enough items, open **Game → Words** and try `[A>=2?Head home|Find two jars]` for the goal. With two or more items in A, the player sees “Head home”. Spend one of two and the direction changes back. This also works for a rule's message. Keep both choices in the same text field.
 
+To open a shop, give a zone to a thing beside the stall. In **Game → Rules**, add what the player gets, then set **When** to **Buy with A**, or to **Buy once with A** for something sold once. Write the name, a colon and what it does, such as `Potion: heals one heart`. Set the **Price** and choose the **Shop zone**. More rules with the same zone join the same screen. **The bag** instead of a zone makes an offer that opens anywhere with B. **Choose** costs nothing. Name both screens in **Words → Inventory**. Press Play, walk to the zone and press E.
+
+To let players switch languages, open **Game → Words → Edit translation**. Give each language a name and translate a title or goal. A player can switch on the title screen before moving, on pause, and in a choice list. Leave a line blank to use the original wording. These are two sets of authored words per level, currently limited to printable ASCII. To translate buttons such as Resume, and the captions for sounds, choose **Edit the menu words** under **Menus** in the same tab. A blank word stays English. The words of the first level are used in every level.
+
 For a streamed level, choose **Game → Rules → Add a rule → Remove scenery**.
 Choose the square and the placement. Use a time or gameplay condition, then
 Play to check the result. Your original square stays intact. If a colleague
@@ -394,9 +431,17 @@ Exports omit editor-only manifest extensions. A manually authored display name w
 
 Use `make studio-test` for the workbench replay, export relocation and isolated Linux SDL flow. Use `--frames N` only for automated runs. It exits at the chosen frame without a save prompt. [Portability](PORTABILITY.md) covers local installation, signing, project upgrades and rollback. [Sample controls](GUIDE.md) covers the original exploration and rescue applications.
 
+## Models from other programs
+
+Drop an FBX, COLLADA (DAE), OBJ, STL, PLY, 3MF, VRM, GLB or glTF file on Studio, or a ZIP containing one, or choose **Add a model**. Python 3 has to be installed.
+
+For BLEND or USD, pack textures and drop the unpacked model itself. These files need Linux with bubblewrap and an offline-capable Blender with the glTF exporter. File scripts are disabled. Run `python3 -IB tools/intake.py --blender-check` from the kit to test setup without a project. You can also export GLB in Blender. Keep any external media yourself. For these formats only the primary source file is archived.
+
+The message says what came in, what did not, and where the file had the model if that differs from the middle of its foot. The untouched files stay in `<model>.glb.source.zip` beside the converted model. An FBX or COLLADA file that holds only movements, or a BVH recording, joins the character that you replace with it. Drop a COLLADA file without its pictures. They are taken from the folder it lies in. A picture dropped on a model becomes its texture, together with the normal, roughness and other maps that have the same name. [What each kind brings](tools/MCP.md#open-a-file-from-another-program) is the same list for agents and for Studio.
+
 ## Separate glTF files
 
-On Linux with Python 3, bubblewrap and `bin/character` installed, drop a
+With Python 3 and `bin/character` installed, drop a
 `.gltf` file into Studio or choose **Add a model**. Keep its referenced files
 beside it or in subfolders. Use **Replace the file** on an existing slot to
 update every placement. Confirm the import to save the model binding.

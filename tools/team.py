@@ -196,6 +196,8 @@ def prepare(sdk, current, staged, patch, difference=False, submitting=False):
     worlds.check_scenery(staged, worlds.scenery_refs(current.scene.game))
     staged.path.write_bytes(staged.scene.encode())
     candidate = p.Project(staged.root).open(staged.level)
+    if "prefabs" in candidate.doc:
+        p.prefab_module().guard(sdk, current, candidate)
     changes = p.review.scene_delta(current.scene, candidate.scene)
     p.check(any(changes.values()), "No changes remain. Revise or reject this proposal.")
     with p.lock(current.root.parent, True):
@@ -225,7 +227,7 @@ def tool(sdk, root, name, args):
             facing(current, patch)
         if len(current.levels) > 1:
             result["level"] = current.level
-    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".mcp-team-") as tmp:
+    with p.scratch(root.parent) as tmp:
         with p.lock(root):
             p.Project(root).expect(current.revision)
             current.stage(Path(tmp) / "scene")
@@ -266,7 +268,7 @@ def decide(sdk, root, token, revision, approve, *, structured=False):
             save(root, board)
             return report("Rejected proposal. Saved scene unchanged.", revision)
         facing(current, patch)
-    with tempfile.TemporaryDirectory(dir=root.parent, prefix=".mcp-approval-") as tmp:
+    with p.scratch(root.parent) as tmp:
         with p.lock(root):
             p.Project(root).expect(revision)
             current.stage(Path(tmp) / "scene")

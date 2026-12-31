@@ -1,0 +1,81 @@
+namespace play
+
+test "language selection preserves the original, the price and the saved simulation" {
+    let (d,near,_)=stall()
+    d.texts=Vec.filled(MAX_TEXTS,"")
+    d.texts[LANGUAGE_TEXT]="English"
+    d.texts[SHOP_TEXT]="Outpost"
+    d.texts[ITEM_TEXT]="Coins"
+    d.texts[6]="Map: shows the ridge"
+    assert d.switch_to(false)=="" && d.line(6,true)==d.line(6,false)
+    d.texts[TEXT_SET+LANGUAGE_TEXT]="Indonesia"
+    d.texts[TEXT_SET+6]="Peta: ke bukit"
+    d.texts[TEXT_SET+NEED_TEXT]="Kurang # lagi"
+    d.texts[TEXT_SET+ITEM_TEXT]="Koin"
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    let place=near.to_u32()
+    assert priced(s,place) && d.switch_to(false)=="Indonesia" && d.switch_to(true)=="English"
+    let before=dump(s)
+    assert d.menu_title(menu_at(s,place,true))=="Outpost"
+    let o=offers(s,place)[0]
+    assert choice_words(d,s,o,menu_at(s,place,false))==["Map","shows the ridge","3 Coins",""]
+    assert choice_words(d,s,o,menu_at(s,place,true))==["Peta","ke bukit","3 Koin",""]
+    assert purse(d,s,true)=="Koin 10   B 0" && dump(s)==before
+    take(mut s,1)
+    take(mut s,1)
+    take(mut s,1)
+    let later=offers(s,place)[0]
+    assert later.state==OFFER_SHORT && choice_words(d,s,later,menu_at(s,place,true))[3]=="Kurang 2 lagi"
+    assert choice_words(d,s,later,menu_at(s,place,false))[3]=="Need 2 more"
+    assert d.text(6)=="Map: shows the ridge" && d.line(TEXT_SET,true)==""
+}
+
+test "language selection keeps a free choice independent of the other menus" {
+    let d=world_of(0)
+    let dock=add(mut d,ZONE,0,0,3,1)
+    label(mut d,CHOOSE_ONCE,dock,0,14,0,2,6)
+    label(mut d,BUY_A,0,1,6,0,9,7)
+    d.texts=Vec.filled(MAX_TEXTS,"")
+    d.texts[6]="Take the boat: Cross the bay"
+    d.texts[TEXT_SET+6]="Naik perahu: Seberangi teluk"
+    d.texts[TEXT_SET+CHOSEN_TEXT]="Dipilih"
+    let s=begin(d)
+    let _=hold(mut s,2,0,0,0)
+    let place=dock.to_u32()
+    assert !priced(s,place) && priced(s,0)
+    assert d.menu_title(menu_at(s,place,false))=="Choose" && d.menu_title(menu_at(s,0,false))=="Bag"
+    assert choice_words(d,s,offers(s,place)[0],menu_at(s,place,true))==["Naik perahu","Seberangi teluk","",""]
+    take(mut s,1)
+    assert s.phase==2 && choice_words(d,s,offers(s,place)[0],menu_at(s,place,true))[2]=="Dipilih"
+    let old=world_of(0)
+    assert !old.two_languages() && old.line(6,true)=="" && old.switch_to(false)==""
+}
+
+test "choice page fits maximum words, rejects malformed lines and leaves short output alone" {
+    let d=world_of(0)
+    for _ in 0i32..MOST_OFFERS { label(mut d,BUY_A,0,9999,6,0,3,6) }
+    for k in 0u64..MENU_TEXT {
+        let word=""
+        for _ in 0u64..text_limit(k) { word.push("x") }
+        d.texts.push(move word)
+    }
+    let s=begin(d)
+    let _=hold(mut s,1,0,0,0)
+    let before=digest(s)
+    let raw=std.bytes.of_str(std.text.join(d.texts,"\n"))
+    let out=[0u8;8192]
+    let got=choice_page(s,0,true,raw,mut out)
+    assert got>0 && got.to_u64()<=PAGE_BYTES && digest(s)==before
+    let lines=std.text.from_utf8_lossy(out[0..got.to_u64()]).split("\n")
+    assert lines.len()==4+5*MOST_OFFERS.to_u64() && lines[4]=="1 1 0 9999 9999 6 0"
+    assert lines[5].len()==80 && lines[154]=="31 1 0 9999 9999 6 0"
+    let small=[19u8;4]
+    assert choice_page(s,0,true,raw,mut small)==0 && small==[19u8;4]
+    let extra=[10u8;100]
+    let long=[97u8;41]
+    let huge=[10u8;8193]
+    assert choice_page(s,0,true,extra,mut out)==0 && choice_page(s,0,true,long,mut out)==0
+    assert choice_page(s,0,true,huge,mut out)==0 && choice_page(s,0,true,[0u8],mut out)==0
+    assert digest(s)==before
+}

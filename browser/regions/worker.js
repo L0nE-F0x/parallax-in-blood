@@ -11,11 +11,11 @@ self.onmessage=async({data})=>{
     rules.catch(()=>{});
     return;
   }
-  const {id,slot,url,sha256,shrink}=data;
+  const {id,slot,url,sha256,look,sharp,given}=data;
   const ticket=new AbortController();
   pending.set(id,ticket);
   try{
-    const model=await decodeModel(await rules,slot,url,sha256,shrink,ticket.signal);
+    const model=await decodeModel(await rules,slot,url,sha256,look,ticket.signal,sharp,given);
     self.postMessage({id,model},transferables(model));
   }catch(error){self.postMessage({id,error:String(error?.message??error)});}
   finally{pending.delete(id);}

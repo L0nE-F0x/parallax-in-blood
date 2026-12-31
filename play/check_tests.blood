@@ -99,6 +99,31 @@ test "a rule that hides a door or a wall opens the way" {
     judged("hidden after 5 s",g,"|")
 }
 
+test "a script may win, lose, open a door or supply points but cannot cure a broken project" {
+    let d=world_of(0)
+    let gate=add(mut d,DOOR,4,-4,2,2)
+    let off=add(mut d,PICKUP,6,5,3,1)
+    put(mut d,off,11,INACTIVE)
+    assert !check(d).is_empty() && check_for(d,true).is_empty()
+    let warnings=warnings_for(d,SHAPES,true)
+    for key in ["no_win","no_lose","door_never_opens","never_shown"] {
+        let found=for w in warnings { if w.code==key && w.message.contains("code") { break true } } else { false }
+        assert found
+    }
+    assert warnings[0].id==gate
+    d.settings[19]=WIN_SCORE
+    d.settings[20]=3000
+    assert check_for(d,true).is_empty()
+    let scored=for w in warnings_for(d,SHAPES,true) { if w.code=="score_unreachable" { break true } } else { false }
+    assert scored
+    // A score of zero ends the built-in game at once, and removing the
+    // player means there is no runnable scene for code to take over.
+    d.settings[20]=0
+    assert !check_for(d,true).is_empty()
+    d.components.clear()
+    assert !check_for(d,true).is_empty() && warnings_for(d,SHAPES,true).is_empty()
+}
+
 test "outside the play area is a matter of size and path" {
     // The area ends at 20 m. The slab is 2 m wide each way.
     for case in [(21i32,2i32,STILL,"|"),(24,2,STILL,"outside_bounds|"),(21,3,STILL,"outside_bounds|"),
@@ -145,6 +170,37 @@ test "beside the line, behind the runner and too high, unless something helps" {
     let door=add(mut d,DOOR,5,5,0,4)
     when(mut d,9,0,50,1,door,0,0)
     judged("something to climb",d,"|")
+}
+
+test "a spawner of shots may defeat for a player without an attack" {
+    let d=sound_world(WIN_DEFEAT)
+    d.settings[17]=300
+    let foe=add(mut d,ENEMY,4,-4,3,1)
+    judged("no attack at all",d,"no_attack|")
+    let shot=add(mut d,SHOT,8,8,3,1)
+    put(mut d,shot,11,TEMPLATE)
+    let maker=add(mut d,SPAWNER,4,-4,3,1)
+    put(mut d,maker,3,shot)
+    put(mut d,maker,13,3)
+    judged("shots that nobody fired",d,"|no_effect no_attack")
+    // The same scene as the players run it.
+    let s=begin(d)
+    for _ in 0i32..600 { let _=step(mut s,0,0,0) }
+    assert d.settings[8]==0 && s.status==WON
+    // One that never appears defeats nothing, and a turret only hurts the player.
+    put(mut d,maker,11,INACTIVE)
+    judged("a hidden spawner",d,"never_shown no_attack|no_effect")
+    when(mut d,9,0,50,3,maker,0,0)
+    judged("shown by a rule",d,"|no_effect no_attack")
+    d.rules.clear()
+    d.components[(maker-1).to_u64()][1]=TURRET
+    put(mut d,maker,11,0)
+    judged("a turret",d,"no_attack|")
+    // With nothing to hit, the spawner is a plain mistake.
+    d.components[(maker-1).to_u64()][1]=SPAWNER
+    d.components[(foe-1).to_u64()][1]=PICKUP
+    d.settings[19]=WIN_COLLECT
+    judged("nothing to hit",d,"no_effect|")
 }
 
 test "a condition without work is a mistake only when nothing else is asked" {

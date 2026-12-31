@@ -129,7 +129,7 @@ async function spawned(page,mode){
   assert.equal(before.hit.kind,'ground');assert.equal(before.shadow.caster.id,id);
   assert.equal(before.shadow.caster.source,2);assert.equal(sun.shadow.visibility,1);
   await seek(page,360);
-  const after=await pick(page,217,177,0,true),moved=await pick(page,212,200,0,true);
+  const after=await pick(page,225,174,0,true),moved=await pick(page,212,200,0,true);
   assert.equal(after.hit.kind,'ground');assert.equal(after.shadow.caster.id,id+3);
   assert.equal(after.shadow.caster.source,2);assert.equal(moved.shadow.caster.id,id);
   assert.ok(moved.shadow.visibility<.01);

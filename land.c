@@ -649,6 +649,10 @@ int land_draw(const float *pose, size_t n, float time, float sun, int w, int h,
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
+    // The last program belonged to the shadow pass. Leaving it bound
+    // during this clear costs ~10 ms on a cold NVIDIA driver cache.
+    // Both sky and terrain bind their own program before drawing.
+    glUseProgram(0);
     glClear(GL_DEPTH_BUFFER_BIT);
     if(world.sky_first) draw_sky(pose,basis,aspect,time,sun,neighbor,false);
     glEnable(GL_DEPTH_TEST);

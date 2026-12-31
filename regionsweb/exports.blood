@@ -15,6 +15,10 @@ pub fn layout(which:u32) -> u32 {
         7 => regions.BATCHES
         8 => std.mem.size_of<regions.Restore>()
         9 => regions.MAX_CHANGES_BYTES
+        10 => std.mem.size_of<regions.Lawn>()
+        11 => std.mem.size_of<regions.Plant>()
+        12 => regions.TILES
+        13 => regions.PLANTS
         _ => 0u64
     }
     n.to_u32()
@@ -54,8 +58,24 @@ pub fn reason(code:i32,mut out:[u8]) -> u32 {
 @export("px_region_read")
 pub fn read(w:regions.World,at:u32,data:[u8],mut items:[regions.Item]) -> i32 { regions.read_region(w,at.to_u64(),data,mut items) }
 
+/// Does this world have hills? 1024 when px_region_relief has something to say.
+@export("px_region_land")
+pub fn land(w:regions.World) -> u32 { if w.land>0 { regions.RELIEF_SPAN.to_u32() } else { 0u32 } }
+
+/// Put the heights in the bytes of a square into those around the camera, or
+/// make it flat without bytes. tile gets its 64 by 64 heights for the GPU.
+@export("px_region_relief")
+pub fn relief(w:regions.World,at:u32,data:[u8],mut high:[i16],mut tile:[i16]) -> u32 {
+    if at>=w.regions || tile.len()!=4096 { return 0 }
+    let list=regions.relief_tile(regions.read_ground(data).view_of())
+    let r=w.rows[at.to_u64()]
+    regions.relief_put(mut high,r.rx,r.rz,list.view_of())
+    for i in 0u64..4096 { tile[i]=if list.is_empty() { 0i16 } else { list[i] } }
+    1
+}
+
 @export("px_region_begin")
-pub fn begin(mut s:regions.Stream,cells:u32,shrink:u32) -> u32 { if regions.begin(mut s,cells,shrink) { 1u32 } else { 0u32 } }
+pub fn begin(mut s:regions.Stream,cells:u32,shrink:u32,fine:u32) -> u32 { if regions.begin(mut s,cells,shrink) { 1u32 } else { 0u32 } }
 
 @export("px_region_restart")
 pub fn restart(mut s:regions.Stream) -> u32 { if regions.restart_stream(mut s) { 1u32 } else { 0u32 } }
@@ -70,6 +90,10 @@ pub fn removed(mut s:regions.Stream,w:regions.World,items:[regions.Item],rx:i32,
 pub fn projection(mut s:regions.Stream,w:regions.World,rows:[u32]) -> i32 {
     regions.project_game(mut s,w,rows)
 }
+
+/// One bit for each thing in the squares that the game draws itself, 512 words.
+@export("px_region_actors")
+pub fn actors(mut s:regions.Stream,w:regions.World,bits:[u32]) -> i32 { regions.project_actors(mut s,w,bits) }
 
 @export("px_region_change_revision")
 pub fn change_revision(s:regions.Stream) -> u64 { regions.change_revision(s) }
@@ -143,7 +167,8 @@ pub fn lost(mut s:regions.Stream,at:u32) -> u32 { if regions.lost(mut s,at) { 1u
 @export("px_region_placed")
 pub fn placed(mut s:regions.Stream,w:regions.World,at:u32,code:i32) -> u32 { if regions.placed(mut s,w,at,code) { 1u32 } else { 0u32 } }
 @export("px_region_model_ready")
-pub fn model_ready(mut s:regions.Stream,slot:u32) -> u32 { if regions.model_ready(mut s,slot) { 1u32 } else { 0u32 } }
+/// kib is what the model takes on the GPU.
+pub fn model_ready(mut s:regions.Stream,slot:u32,kib:u32) -> u32 { if regions.model_ready(mut s,slot,kib) { 1u32 } else { 0u32 } }
 @export("px_region_model_lost")
 pub fn model_lost(mut s:regions.Stream,w:regions.World,slot:u32) -> u32 { if regions.model_lost(mut s,w,slot) { 1u32 } else { 0u32 } }
 
@@ -174,17 +199,34 @@ priv fn camera(c:[f64]) -> Option<regions.Camera> {
 /// runs receives first and count for each batch.
 @export("px_region_cull")
 pub fn cull(s:regions.Stream,w:regions.World,items:[regions.Item],c:[f64],mut scratch:[u32],mut out:[f32],mut runs:[u32]) -> u32 {
+    cull_all(s,w,items,regions.Lawn {},[],c,mut scratch,mut out,mut runs)
+}
+
+/// Places for plants on a tile of the meadows, 0 without one.
+@export("px_region_lawn")
+pub fn lawn(w:regions.World,mut l:regions.Lawn) -> u32 { l=regions.lawn_of(w); l.each }
+
+/// Plant the meadows around a camera. map is ground.png as it lies in the
+/// file, and at its corner x, corner z and width, then the camera's x and z.
+@export("px_region_sprout")
+pub fn sprout(mut l:regions.Lawn,s:regions.Stream,w:regions.World,items:[regions.Item],map:[u8],side:u32,at:[f64],high:[i16],mut plants:[regions.Plant]) -> u32 {
+    if at.len()!=5 { return 0 }
+    regions.sprout(mut l,s,w,items,map,side,[at[0].to_f32(),at[1].to_f32(),at[2].to_f32(),0.0],high,at[3],at[4],mut plants)
+}
+
+@export("px_region_cull_all")
+pub fn cull_all(s:regions.Stream,w:regions.World,items:[regions.Item],l:regions.Lawn,plants:[regions.Plant],c:[f64],mut scratch:[u32],mut out:[f32],mut runs:[u32]) -> u32 {
     let v=camera(c) ?? return 0
     if runs.len()<regions.BATCHES*2 { return 0 }
     let list=[regions.Run {};1536]
-    let n=regions.cull(s,w,items,v,mut scratch,mut out,mut list)
+    let n=regions.cull_all(s,w,items,l,plants,v,mut scratch,mut out,mut list)
     for i in 0u64..regions.BATCHES { runs[i*2]=list[i].first; runs[i*2+1]=list[i].count }
     n
 }
 
 /// Turn the scratch of the last cull into stable IDs, in draw order. Two
 /// LOD rows for the same placement return the same ID. Requested only for
-/// an explicit inspection. Never expose an item address or a cell number.
+/// an explicit inspection. A plant of a meadow has no ID and gets 0. Never expose an item address or a cell number.
 @export("px_region_cull_ids")
 pub fn cull_ids(items:[regions.Item],scratch:[u32],mut out:[i32]) -> u32 {
     let n=out.len()
@@ -194,8 +236,8 @@ pub fn cull_ids(items:[regions.Item],scratch:[u32],mut out:[i32]) -> u32 {
         let word=scratch[i*2]
         let item=(word/2048).to_u64()
         let batch=(word%2048).to_u64()
-        if item>=items.len() || batch>=regions.BATCHES { return 0 }
-        if items[item].slot.to_u64()!=batch/regions.LODS || items[item].id<=0 { return 0 }
+        if batch>=regions.BATCHES { return 0 }
+        if item<items.len() && (items[item].slot.to_u64()!=batch/regions.LODS || items[item].id<=0) { return 0 }
         next[batch]+=1
     }
     let at=0u32
@@ -207,17 +249,18 @@ pub fn cull_ids(items:[regions.Item],scratch:[u32],mut out:[i32]) -> u32 {
     for i in 0u64..n {
         let word=scratch[i*2]
         let batch=(word%2048).to_u64()
-        out[next[batch].to_u64()]=items[(word/2048).to_u64()].id
+        let item=(word/2048).to_u64()
+        out[next[batch].to_u64()]=if item<items.len() { items[item].id } else { 0 }
         next[batch]+=1
     }
     1
 }
 
 @export("px_region_cascades")
-pub fn cascades(c:[f64],sun:[f64],map:f64,mut out:[f32]) -> u32 {
+pub fn cascades(c:[f64],sun:[f64],map:f64,high:[i16],mut out:[f32]) -> u32 {
     let v=camera(c) ?? return 0
     if sun.len()!=3 || out.len()<32 { return 0 }
-    let all=regions.cascades(v,[sun[0],sun[1],sun[2]],map)
+    let all=regions.cascades_on(v,[sun[0],sun[1],sun[2]],map,high)
     for i in 0u64..32 { out[i]=all[i] }
     1
 }
@@ -243,17 +286,20 @@ pub fn survey(s:regions.Stream,w:regions.World,items:[regions.Item],tick:u32,tic
 }
 
 /// Decode a GLB with the native importer and build its levels of detail.
-/// info: for each level first float, floats, first index, indices, then the
-/// first byte and length of the colour and surface images: 16 numbers. A call
-/// with short buffers writes only info, so ask for sizes first. factors gets
-/// the 11 material numbers. Returns 1, 0 for a bad model, 2 for a footprint
+/// info: for each level first float, floats, first index and indices, then the
+/// number of materials and the first byte and length of each picture, 64 of
+/// them in the order material * 4 + kind: 141 numbers. A call with short
+/// buffers writes only info, so ask for sizes first. paints gets regions.PAINT
+/// numbers for each material. Returns 1, 0 for a bad model, 2 for a footprint
 /// that differs from the index.
 @export("px_region_model")
-pub fn model(w:regions.World,slot:u32,data:[u8],mut vertices:[f32],mut indices:[u32],mut images:[u8],mut factors:[f32],mut info:[u32]) -> u32 {
-    if info.len()<16 || factors.len()<11 { return 0 }
+pub fn model(w:regions.World,slot:u32,data:[u8],mut vertices:[f32],mut indices:[u32],mut images:[u8],mut paints:[f32],mut info:[u32]) -> u32 {
+    if info.len()<13+regions.PICTURES*2 || paints.len()<regions.PAINT*regions.MAX_PAINTS { return 0 }
     let m=assets.decode(data) ?? return 0
     if slot>=w.slots || !regions.fits(w.models[slot.to_u64()],m.vertices.view_of()) { return 2 }
-    let list=regions.levels(m.vertices.view_of(),m.indices.view_of())
+    let counts=assets.material_counts(m)
+    if counts.len()>regions.MAX_PAINTS { return 0 }
+    let list=regions.levels(m.vertices.view_of(),m.indices.view_of(),counts.view_of())
     let v=0u64
     let n=0u64
     for i in 0u64..3 {
@@ -264,22 +310,77 @@ pub fn model(w:regions.World,slot:u32,data:[u8],mut vertices:[f32],mut indices:[
         v+=list[i].vertices.len()
         n+=list[i].indices.len()
     }
-    info[12]=0
-    info[13]=m.albedo.len().to_u32()
-    info[14]=info[13]
-    info[15]=m.orm.len().to_u32()
-    for i in 0u64..11 { factors[i]=m.factors[i] }
-    regions.look(w.models[slot.to_u64()],mut factors)
-    if vertices.len()<v || indices.len()<n || images.len()<m.albedo.len()+m.orm.len() { return 1 }
+    info[12]=counts.len().to_u32()
+    for i in 13u64..13+regions.PICTURES*2 { info[i]=0 }
+    let size=0u64
+    for i in 0u64..counts.len() {
+        let at=[-1i32;4]
+        for k in 0u64..4 {
+            at[k]=assets.picture_at(m,i,k)
+            let bytes=assets.picture(m,i,k).len()
+            info[13+(i*4+k)*2]=size.to_u32()
+            info[14+(i*4+k)*2]=bytes.to_u32()
+            size+=bytes
+        }
+        let row=regions.paint(w.models[slot.to_u64()],assets.material_factors(m,i),at,list.view_of(),i)
+        for k in 0u64..regions.PAINT { paints[i*regions.PAINT+k]=row[k] }
+    }
+    if vertices.len()<v || indices.len()<n || images.len()<size { return 1 }
     for i in 0u64..3 {
         let a=info[i*4].to_u64()
         let b=info[i*4+2].to_u64()
         for k in 0u64..list[i].vertices.len() { vertices[a+k]=list[i].vertices[k] }
         for k in 0u64..list[i].indices.len() { indices[b+k]=list[i].indices[k] }
     }
-    for k in 0u64..m.albedo.len() { images[k]=m.albedo[k] }
-    for k in 0u64..m.orm.len() { images[m.albedo.len()+k]=m.orm[k] }
+    for i in 0u64..counts.len() { for k in 0u64..4 {
+        let from=assets.picture(m,i,k)
+        let first=info[13+(i*4+k)*2].to_u64()
+        for j in 0u64..from.len() { images[first+j]=from[j] }
+    } }
     1
+}
+/// The factors that keep the holes of a picture in its smaller copies. alpha is
+/// one byte for each pixel, solid the alpha of the material. 0 without holes.
+@export("px_region_coverage")
+pub fn coverage(alpha:[u8],width:u32,height:u32,solid:f32,mut out:[f32]) -> u32 {
+    let f=regions.coverage(alpha,width.to_u64(),height.to_u64(),solid)
+    if f.is_empty() || out.len()!=f.len() { return 0 }
+    for i in 0u64..f.len() { out[i]=f[i] }
+    1
+}
+
+/// Whether the memory in KiB has room for images of 2,048 pixels, not 1,024.
+@export("px_region_fine")
+pub fn fine(w:regions.World,sight:f64,memory:u32) -> u32 {
+    if sight>=64.0 && sight<=704.0 && regions.fine_for(w,sight,memory) { 1u32 } else { 0u32 }
+}
+
+/// How far the wind bends a model, in percent. The host finds out, see regions/sway.blood.
+@export("px_region_sway")
+pub fn sway(mut w:regions.World,slot:u32,percent:u32) -> u32 {
+    if slot>=w.slots || percent>300 { return 0 }
+    w.models[slot.to_u64()].sway=percent
+    1
+}
+
+/// The grid of a model for px_region_cover: regions.MATTER words. An empty grid asks how many.
+@export("px_region_matter")
+pub fn matter(w:regions.World,slot:u32,vertices:[f32],indices:[u32],mut out:[u32]) -> u32 {
+    if out.len()==0 { return regions.MATTER.to_u32() }
+    if slot>=w.slots { return 0 }
+    let parts=regions.parts_of(w,slot.to_u64())
+    if regions.matter_of(w.models[slot.to_u64()],parts.view_of(),vertices,indices,mut out) { 1u32 } else { 0u32 }
+}
+
+/// Before px_region_cull: what covers this camera, `ticks` after the last look.
+/// hero: x, y above the ground, z and height, 0 when nothing should fade.
+@export("px_region_cover")
+pub fn cover(mut s:regions.Stream,w:regions.World,items:[regions.Item],matter:[u32],c:[f64],hero:[f64],ticks:u32) -> u32 {
+    let v=camera(c) ?? return 0
+    if hero.len()!=4 { return 0 }
+    for n in hero { if !n.is_finite() { return 0 } }
+    regions.cover(mut s,w,items,matter,v,[hero[0],hero[1],hero[2]],hero[3],ticks)
+    s.veils.count
 }
 
 /// SHA-256, so a page on a plain local network can check files as well.

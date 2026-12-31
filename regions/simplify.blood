@@ -6,6 +6,7 @@ namespace regions
 pub struct Mesh {
     pub vertices:Vec<f32> = []  // position, normal, uv
     pub indices:Vec<u32> = []
+    pub counts:Vec<u32> = []    // indices of each material, one after the other
 }
 
 priv fn facing(x:f32,y:f32,z:f32) -> u64 {
@@ -19,10 +20,18 @@ priv fn facing(x:f32,y:f32,z:f32) -> u64 {
 
 /// grid is the number of cubes along the longest side, 2 to 64. A malformed
 /// mesh gives an empty result.
-pub fn simplify(vertices:[f32],indices:[u32],grid:u64) -> Mesh {
+pub fn simplify(vertices:[f32],indices:[u32],grid:u64) -> Mesh { simplify_parts(vertices,indices,[indices.len().to_u32()],grid) }
+
+/// The same for a mesh of several materials. counts holds the indices of each,
+/// one after the other. Corners of different materials never become one, so
+/// every material keeps its own place, and the order stays.
+pub fn simplify_parts(vertices:[f32],indices:[u32],counts:[u32],grid:u64) -> Mesh {
     let out=Mesh {}
     let n=vertices.len()/8
     if n==0 || vertices.len()%8!=0 || indices.len()%3!=0 || grid<2 || grid>64 { return out }
+    let total=0u64
+    for c in counts { if c%3!=0 { return out }; total+=c.to_u64() }
+    if total!=indices.len() { return out }
     let low=[vertices[0],vertices[1],vertices[2]]
     let high=low
     for i in 0u64..n {
@@ -36,30 +45,58 @@ pub fn simplify(vertices:[f32],indices:[u32],grid:u64) -> Mesh {
     let span=std.num.max(high[0]-low[0],std.num.max(high[1]-low[1],high[2]-low[2]))
     if !(span>0.0f32) { return out }
     let scale=grid.to_f32()/span
-    let found:Map<u64,u32> = Map.new<u64,u32>()
-    let target:Vec<u32> = Vec.with_capacity(n)
+    let target:Vec<u32> = Vec.filled(n,0u32)
+    let part:Vec<u32> = Vec.filled(n,0u32)
     let weight:Vec<f32> = []
-    for i in 0u64..n {
-        let b=i*8
-        let key=facing(vertices[b+3],vertices[b+4],vertices[b+5])
-        for k in 0u64..3 { key=key*128+((vertices[b+k]-low[k])*scale).to_u64() }
-        // Quarters of the texture match the Forge atlas. Colours never mix.
-        for k in 6u64..8 {
-            let t=vertices[b+k]
-            key=key*4+(std.num.clamp(t-t.floor(),0.0f32,0.999f32)*4.0f32).to_u64()
+    let start=0u64
+    for p in 0u64..counts.len() {
+        let end=start+counts[p].to_u64()
+        let mark=p.to_u32()+1
+        for i in start..end {
+            if indices[i].to_u64()>=n { return Mesh {} }
+            part[indices[i].to_u64()]=mark
         }
-        if found.lookup(key) is .Some(id) {
-            let a=id.to_u64()*8
-            for k in 0u64..6 { out.vertices[a+k]+=vertices[b+k] }
-            weight[id.to_u64()]+=1.0f32
-            target.push(id)
-        } else {
-            let id=weight.len().to_u32()
-            found.insert(key,id)
-            for k in 0u64..8 { out.vertices.push(vertices[b+k]) }
-            weight.push(1.0f32)
-            target.push(id)
+        let found:Map<u64,u32> = Map.new<u64,u32>()
+        for i in 0u64..n {
+            if part[i]!=mark { continue }
+            let b=i*8
+            let key=facing(vertices[b+3],vertices[b+4],vertices[b+5])
+            for k in 0u64..3 { key=key*128+((vertices[b+k]-low[k])*scale).to_u64() }
+            // Quarters of the texture match the Forge atlas. Colours never mix.
+            for k in 6u64..8 {
+                let t=vertices[b+k]
+                key=key*4+(std.num.clamp(t-t.floor(),0.0f32,0.999f32)*4.0f32).to_u64()
+            }
+            if found.lookup(key) is .Some(id) {
+                let a=id.to_u64()*8
+                for k in 0u64..6 { out.vertices[a+k]+=vertices[b+k] }
+                weight[id.to_u64()]+=1.0f32
+                target[i]=id
+            } else {
+                let id=weight.len().to_u32()
+                found.insert(key,id)
+                for k in 0u64..8 { out.vertices.push(vertices[b+k]) }
+                weight.push(1.0f32)
+                target[i]=id
+            }
         }
+        let seen:Set<u64> = []
+        let before=out.indices.len()
+        for i in start/3..end/3 {
+            let x=target[indices[i*3].to_u64()]
+            let y=target[indices[i*3+1].to_u64()]
+            let z=target[indices[i*3+2].to_u64()]
+            if x==y || y==z || x==z { continue }
+            // Overlapping boards collapse onto the same triangle. Draw it once.
+            let first=std.num.min(x,std.num.min(y,z))
+            let (q,r)=if first==x { (y,z) } else if first==y { (z,x) } else { (x,y) }
+            if weight.len()<2097152 && !seen.insert((first.to_u64()<<42)|(q.to_u64()<<21)|r.to_u64()) { continue }
+            out.indices.push(x)
+            out.indices.push(y)
+            out.indices.push(z)
+        }
+        out.counts.push((out.indices.len()-before).to_u32())
+        start=end
     }
     for i in 0u64..weight.len() {
         let a=i*8
@@ -70,54 +107,384 @@ pub fn simplify(vertices:[f32],indices:[u32],grid:u64) -> Mesh {
         let l=(x*x+y*y+z*z).sqrt()
         if l>0.0f32 { for k in 3u64..6 { out.vertices[a+k]/=l } }
     }
-    let seen:Set<u64> = []
-    for i in 0u64..indices.len()/3 {
-        let a=indices[i*3].to_u64()
-        let b=indices[i*3+1].to_u64()
-        let c=indices[i*3+2].to_u64()
-        if a>=n || b>=n || c>=n { return Mesh {} }
-        let x=target[a]
-        let y=target[b]
-        let z=target[c]
-        if x==y || y==z || x==z { continue }
-        // Overlapping boards collapse onto the same triangle. Draw it once.
-        let first=std.num.min(x,std.num.min(y,z))
-        let (p,q)=if first==x { (y,z) } else if first==y { (z,x) } else { (x,y) }
-        if weight.len()<2097152 && !seen.insert((first.to_u64()<<42)|(p.to_u64()<<21)|q.to_u64()) { continue }
-        out.indices.push(x)
-        out.indices.push(y)
-        out.indices.push(z)
+    out
+}
+
+// Where a texture is cut into many small islands, corners never meet above. Here
+// only the place decides, and every triangle takes its colours from the largest
+// one it stands for. Nothing is culled, so one side of a leaf is enough.
+priv fn merge_parts(vertices:[f32],indices:[u32],counts:[u32],grid:u64) -> Mesh {
+    let out=Mesh {}
+    let n=vertices.len()/8
+    if n==0 || indices.is_empty() { return out }
+    let low=[vertices[0],vertices[1],vertices[2]]
+    let high=low
+    for i in 0u64..n { for k in 0u64..3 {
+        low[k]=std.num.min(low[k],vertices[i*8+k])
+        high[k]=std.num.max(high[k],vertices[i*8+k])
+    } }
+    let span=std.num.max(high[0]-low[0],std.num.max(high[1]-low[1],high[2]-low[2]))
+    if !(span>0.0f32) { return out }
+    let scale=grid.to_f32()/span
+    let start=0u64
+    for c in counts {
+        let end=start+c.to_u64()
+        let found:Map<u64,u32> = Map.new<u64,u32>()
+        let cells:Vec<f32> = []     // the sums of place and normal, and how many
+        let target:Vec<u32> = []
+        for i in indices[start..end] {
+            let b=i.to_u64()*8
+            let key=0u64
+            for k in 0u64..3 { key=key*128+((vertices[b+k]-low[k])*scale).to_u64() }
+            let id=if found.lookup(key) is .Some(j) { j } else {
+                let j=(cells.len()/7).to_u32()
+                found.insert(key,j)
+                for _ in 0u64..7 { cells.push(0.0f32) }
+                j
+            }
+            let a=id.to_u64()*7
+            for k in 0u64..6 { cells[a+k]+=vertices[b+k] }
+            cells[a+6]+=1.0f32
+            target.push(id)
+        }
+        // The largest triangle between each three cells.
+        let chosen:Map<u64,u32> = Map.new<u64,u32>()
+        let best:Vec<u32> = []
+        let area:Vec<f32> = []
+        for t in 0u64..target.len()/3 {
+            let (x,y,z)=(target[t*3].to_u64(),target[t*3+1].to_u64(),target[t*3+2].to_u64())
+            if x==y || y==z || x==z { continue }
+            let first=std.num.min(x,std.num.min(y,z))
+            let last=std.num.max(x,std.num.max(y,z))
+            let key=(first<<42)|((x+y+z-first-last)<<21)|last
+            let v=cross(vertices,indices[start+t*3].to_u64(),indices[start+t*3+1].to_u64(),indices[start+t*3+2].to_u64())
+            let size=dot(v,v)
+            if chosen.lookup(key) is .Some(j) {
+                if size>area[j.to_u64()] { area[j.to_u64()]=size; best[j.to_u64()]=t.to_u32() }
+            } else { chosen.insert(key,best.len().to_u32()); best.push(t.to_u32()); area.push(size) }
+        }
+        for t in best {
+            for k in 0u64..3 {
+                let a=target[t.to_u64()*3+k].to_u64()*7
+                let b=indices[start+t.to_u64()*3+k].to_u64()*8
+                for j in 0u64..3 { out.vertices.push(cells[a+j]/cells[a+6]) }
+                let v=[cells[a+3],cells[a+4],cells[a+5]]
+                let own=[vertices[b+3],vertices[b+4],vertices[b+5]]
+                let long=dot(v,v).sqrt()
+                // Needles that point everywhere have no common side.
+                if long>cells[a+6]*0.4f32 && dot(v,own)>0.0f32 { for j in 0u64..3 { out.vertices.push(v[j]/long) } }
+                else { for j in 0u64..3 { out.vertices.push(own[j]) } }
+                out.vertices.push(vertices[b+6])
+                out.vertices.push(vertices[b+7])
+                out.indices.push(out.indices.len().to_u32())
+            }
+        }
+        out.counts.push((best.len()*3).to_u32())
+        start=end
     }
     out
 }
 
 // Triangles that the middle and the far copy may have, and their finest grids.
-// A thousand things in sight must stay within what a laptop draws.
+// A thousand things in sight must stay within what a laptop draws, so a small
+// model has to give up its share as well, down to the last few.
 priv const ENOUGH:[u64;2] = [3000,500]
+priv const SHARE:[u64;2] = [45,12]
+priv const FEWEST:[u64;2] = [500,120]
 priv const FINEST:[u64;2] = [40,14]
 
+priv fn thinned(vertices:[f32],solid:[u32],left:[u32],k:u64,most:u64) -> Mesh {
+    let grid=FINEST[k]
+    let m=simplify_parts(vertices,solid,left,grid)
+    // The triangles of a surface go with the square of the grid.
+    for _ in 0u64..3 {
+        let count=m.indices.len()/3
+        if count<=most || grid<=4 { break }
+        let next=(grid.to_f64()*(most.to_f64()/count.to_f64()).sqrt()).floor().to_u64()
+        grid=std.num.clamp(next,4u64,grid-1)
+        m=simplify_parts(vertices,solid,left,grid)
+    }
+    if m.indices.len()/3<=most*5/4 { return m }
+    grid=FINEST[k]
+    let best=merge_parts(vertices,solid,left,grid)
+    for _ in 0u64..6 {
+        let count=best.indices.len()/3
+        if count<=most || grid<=4 { break }
+        let next=(grid.to_f64()*(most.to_f64()/count.to_f64()).sqrt()).floor().to_u64()
+        grid=std.num.clamp(next,4u64,grid-1)
+        best=merge_parts(vertices,solid,left,grid)
+    }
+    // The steps down are long ones, so look for more of it on the way back.
+    for _ in 0u64..8 {
+        if best.indices.len()/3*4>=most*3 || grid>=FINEST[k] { break }
+        grid+=1
+        let more=merge_parts(vertices,solid,left,grid)
+        if more.indices.len()/3>most*5/4 { break }
+        best=more
+    }
+    if best.indices.is_empty() || best.indices.len()>=m.indices.len() { m } else { best }
+}
+
 /// Full, middle and far copies of a model. A small one repeats itself, since
-/// a coarse copy would save nothing.
-pub fn levels(vertices:[f32],indices:[u32]) -> Vec<Mesh> {
-    let out:Vec<Mesh> = [Mesh { vertices:vertices.to_vec(),indices:indices.to_vec() }]
+/// a coarse copy would save nothing. counts holds the indices of each material.
+/// Foliage made of loose cards keeps some of them, larger. Clustering would melt them.
+pub fn levels(vertices:[f32],indices:[u32],counts:[u32]) -> Vec<Mesh> {
+    let out:Vec<Mesh> = [Mesh { vertices:vertices.to_vec(),indices:indices.to_vec(),counts:counts.to_vec() }]
+    // What is no foliage, in its old order, and the cards of what is.
+    let solid:Vec<u32> = []
+    let left:Vec<u32> = []
+    let cards:Vec<Cards> = []
+    let start=0u64
+    for c in counts {
+        let end=start+c.to_u64()
+        if end>indices.len() { return out }
+        let found=if c.to_u64()/3>ENOUGH[1] { cards_of(vertices,indices[start..end]) } else { Cards {} }
+        if found.starts.is_empty() { for i in indices[start..end] { solid.push(i) }; left.push(c) } else { for i in found.rest { solid.push(i) }; left.push(found.rest.len().to_u32()) }
+        cards.push(move found)
+        start=end
+    }
     for k in 0u64..2 {
-        let grid=FINEST[k]
-        let m=simplify(vertices,indices,grid)
-        // The triangles of a surface go with the square of the grid.
-        for _ in 0u64..3 {
-            let count=m.indices.len()/3
-            if count<=ENOUGH[k] || grid<=4 { break }
-            let next=(grid.to_f64()*(ENOUGH[k].to_f64()/count.to_f64()).sqrt()).floor().to_u64()
-            grid=std.num.clamp(next,4u64,grid-1)
-            m=simplify(vertices,indices,grid)
-        }
+        let most=std.num.clamp(indices.len()/3*SHARE[k]/100,FEWEST[k],ENOUGH[k])
+        // Beside its leaves a trunk needs less.
+        if solid.len()<indices.len() { most=std.num.min(most,ENOUGH[k]/2) }
+        let m=thinned(vertices,solid.view_of(),left.view_of(),k,most)
+        if solid.len()<indices.len() { m=with_cards(vertices,m,cards.view_of(),k) }
         let last=out[out.len()-1].indices.len()
         if m.indices.is_empty() || m.indices.len()*5>last*4 {
-            m=Mesh { vertices:out[out.len()-1].vertices.clone(),indices:out[out.len()-1].indices.clone() }
+            m=Mesh { vertices:out[out.len()-1].vertices.clone(),indices:out[out.len()-1].indices.clone(),counts:out[out.len()-1].counts.clone() }
         }
         out.push(move m)
     }
     out
+}
+
+// The cards of a material: loose pieces of a few triangles. Corners of the
+// triangles, piece after piece. Empty when it is no foliage.
+struct Cards {
+    corners:Vec<u32> = []
+    starts:Vec<u32> = []    // first corner of each piece, and the end
+    rest:Vec<u32> = []      // corners of what is no leaf, such as a trunk
+    flat:bool = false       // no picture on them, so their outline is their shape
+    low:[f32;3] = [0.0f32;3]
+    high:[f32;3] = [0.0f32;3]
+}
+priv const CARD:u32 = 24        // most triangles of a card
+priv const FEW_CARDS:u64 = 100
+
+priv fn root(mut of:Vec<u32>,i:u32) -> u32 {
+    let at=i
+    while of[at.to_u64()]!=at { of[at.to_u64()]=of[of[at.to_u64()].to_u64()]; at=of[at.to_u64()] }
+    at
+}
+
+priv fn cards_of(vertices:[f32],indices:[u32]) -> Cards {
+    let n=vertices.len()/8
+    let out=Cards {}
+    if n==0 || vertices.len()%8!=0 { return out }
+    for k in 0u64..3 { out.low[k]=vertices[k]; out.high[k]=vertices[k] }
+    for i in 0u64..n { for k in 0u64..3 {
+        let v=vertices[i*8+k]
+        if !v.is_finite() { return Cards {} }
+        out.low[k]=std.num.min(out.low[k],v)
+        out.high[k]=std.num.max(out.high[k],v)
+    } }
+    let span=std.num.max(out.high[0]-out.low[0],std.num.max(out.high[1]-out.low[1],out.high[2]-out.low[2]))
+    if !(span>0.0f32) { return Cards {} }
+    // Corners on the same spot belong together, whatever their normals.
+    let of:Vec<u32> = [i.to_u32() for i in 0u64..n]
+    let spots:Map<u64,u32> = Map.new<u64,u32>()
+    for i in indices {
+        if i.to_u64()>=n { return Cards {} }
+        if of[i.to_u64()]!=i { continue }
+        let key=0u64
+        for k in 0u64..3 { key=key*2097152+((vertices[i.to_u64()*8+k]-out.low[k])/span*1048576.0f32).to_u64() }
+        if spots.lookup(key) is .Some(j) { of[i.to_u64()]=j } else { spots.insert(key,i) }
+    }
+    for t in 0u64..indices.len()/3 {
+        let a=root(mut of,indices[t*3])
+        for k in 1u64..3 { let b=root(mut of,indices[t*3+k]); of[b.to_u64()]=a }
+    }
+    let many:Vec<u32> = Vec.filled(n,0u32)
+    for t in 0u64..indices.len()/3 { many[root(mut of,indices[t*3]).to_u64()]+=1 }
+    // A leaf faces one way, front and back. A board has sides, so it is no card.
+    let facing:Vec<u32> = Vec.filled(n,0u32)
+    let boxy:Vec<bool> = Vec.filled(n,false)
+    for i in indices {
+        let r=root(mut of,i).to_u64()
+        if facing[r]==0 { facing[r]=i+1; continue }
+        if dot(facing_of(vertices,i.to_u64()),facing_of(vertices,facing[r].to_u64()-1)).abs()<0.3 { boxy[r]=true }
+    }
+    // Nor is a bent blade a board: what it faces adds up, around a closed shape it does not.
+    let sum:Vec<f32> = Vec.filled(n*4,0.0f32)
+    for t in 0u64..indices.len()/3 {
+        let r=root(mut of,indices[t*3]).to_u64()
+        if !boxy[r] { continue }
+        let q=cross(vertices,indices[t*3].to_u64(),indices[t*3+1].to_u64(),indices[t*3+2].to_u64())
+        for k in 0u64..3 { sum[r*4+k]+=q[k] }
+        sum[r*4+3]+=dot(q,q).sqrt()
+    }
+    for r in 0u64..n {
+        if !boxy[r] { continue }
+        let q=[sum[r*4],sum[r*4+1],sum[r*4+2]]
+        if dot(q,q).sqrt()>sum[r*4+3]*0.6f32 { boxy[r]=false }
+    }
+    // Without a picture its outline is all there is to a leaf.
+    let flat=true
+    for t in 0u64..indices.len()/3 {
+        let (a,b,c)=(indices[t*3].to_u64()*8+6,indices[t*3+1].to_u64()*8+6,indices[t*3+2].to_u64()*8+6)
+        let area=(vertices[b]-vertices[a])*(vertices[c+1]-vertices[a+1])-(vertices[b+1]-vertices[a+1])*(vertices[c]-vertices[a])
+        if area.abs()>0.000001f32 { flat=false; break }
+    }
+    let most=CARD
+    out.flat=flat
+    let (pieces,small)=(0u64,0u64)
+    for r in 0u64..n { let m=many[r]; if m>0 && m<=most && !boxy[r] { pieces+=1; small+=m.to_u64() } }
+    if pieces<FEW_CARDS || small*5<indices.len()/3*(if flat { 2u64 } else { 4 }) { return Cards {} }
+    // Pieces in the order of their first triangle. A trunk is no leaf.
+    let place:Vec<u32> = Vec.filled(n,0u32)
+    let sum=0u32
+    for t in 0u64..indices.len()/3 {
+        let r=root(mut of,indices[t*3]).to_u64()
+        if many[r]==0 || many[r]>most || boxy[r] { continue }
+        out.starts.push(sum)
+        place[r]=sum+1
+        sum+=many[r]*3
+        many[r]=0
+    }
+    out.starts.push(sum)
+    out.corners=Vec.filled(sum.to_u64(),0u32)
+    for t in 0u64..indices.len()/3 {
+        let r=root(mut of,indices[t*3]).to_u64()
+        if place[r]==0 { for k in 0u64..3 { out.rest.push(indices[t*3+k]) }; continue }
+        for k in 0u64..3 { out.corners[place[r].to_u64()-1+k]=indices[t*3+k] }
+        place[r]+=3
+    }
+    out
+}
+
+// The largest a card may grow, as a share of the model.
+priv const GROWN:[f32;2] = [0.11,0.22]
+
+priv fn with_cards(vertices:[f32],solid:Mesh,cards:[Cards],k:u64) -> Mesh {
+    let out=Mesh { vertices:solid.vertices.clone() }
+    let from=0u64
+    for p in 0u64..cards.len() {
+        let count=if p<solid.counts.len() { solid.counts[p].to_u64() } else { 0 }
+        let before=out.indices.len()
+        for i in solid.indices.view_of()[from..from+count] { out.indices.push(i) }
+        from+=count
+        if !cards[p].starts.is_empty() { add_cards(vertices,cards[p],mut out,k) }
+        out.counts.push((out.indices.len()-before).to_u32())
+    }
+    out
+}
+
+priv fn add_cards(vertices:[f32],c:Cards,mut out:Mesh,k:u64) {
+    let all=c.starts.len()-1
+    // Two triangles for each card that stays, four for a near blade.
+    let keep=std.num.min(all,if !c.flat { ENOUGH[k]/2 } else if k==0 { ENOUGH[0]/4 } else { std.num.min(std.num.max(all/2,30u64),ENOUGH[1]/2) })
+    let span=std.num.max(c.high[0]-c.low[0],std.num.max(c.high[1]-c.low[1],c.high[2]-c.low[2]))
+    let share=(all.to_f32()/keep.to_f32()).sqrt()
+    for i in 0u64..all {
+        // An even choice, since neighbours in the file are neighbours in the crown.
+        if (i+1)*keep/all==i*keep/all { continue }
+        let corners=c.corners.view_of()[c.starts[i].to_u64()..c.starts[i+1].to_u64()]
+        let low=[vertices[corners[0].to_u64()*8],vertices[corners[0].to_u64()*8+1],vertices[corners[0].to_u64()*8+2]]
+        let high=low
+        // The corners of its picture: the ends of u + v and of u - v.
+        let ends=[corners[0].to_u64();4]
+        for x in corners {
+            let a=x.to_u64()*8
+            for j in 0u64..3 { low[j]=std.num.min(low[j],vertices[a+j]); high[j]=std.num.max(high[j],vertices[a+j]) }
+            for e in 0u64..4 {
+                let side=if e%2==0 { 1.0f32 } else { -1.0 }
+                let sign=if e<2 { 1.0f32 } else { -1.0 }
+                if sign*(vertices[a+6]+side*vertices[a+7])>sign*(vertices[ends[e]*8+6]+side*vertices[ends[e]*8+7]) { ends[e]=x.to_u64() }
+            }
+        }
+        // Around the card they come as u+v, u-v, -u-v, v-u.
+        let size=((high[0]-low[0])*(high[0]-low[0])+(high[1]-low[1])*(high[1]-low[1])+(high[2]-low[2])*(high[2]-low[2])).sqrt()
+        let grow=std.num.max(1.0f32,std.num.min(share,GROWN[k]*span/std.num.max(size,span*0.0001)))
+        let flat=!c.flat && corners.len()>6 && ends[0]!=ends[1] && ends[1]!=ends[2] && ends[2]!=ends[3] && ends[3]!=ends[0] && ends[0]!=ends[2] && ends[1]!=ends[3]
+        let list:Vec<u64> = []
+        if flat {
+            // Wind it like the triangle that starts the piece.
+            let same=dot(cross(vertices,ends[0],ends[1],ends[2]),facing_of(vertices,corners[0].to_u64()))>=0.0
+            for e in (if same { [0u64,1,2,0,2,3] } else { [0u64,2,1,0,3,2] }) { list.push(ends[e]) }
+        } else if c.flat && corners.len()>(if k==0 { 12u64 } else { 6 }) { blade(vertices,corners,k==0,mut list) }
+        else { for x in corners { list.push(x.to_u64()) } }
+        let made:Vec<u64> = []
+        let first=out.vertices.len()/8
+        for x in list {
+            let at=0u64
+            while at<made.len() && made[at]!=x { at+=1 }
+            if at==made.len() {
+                made.push(x)
+                for j in 0u64..3 {
+                    let mid=(low[j]+high[j])*0.5
+                    // Inside the old outline, so grass keeps its feet on the ground.
+                    out.vertices.push(std.num.clamp(mid+(vertices[x*8+j]-mid)*grow,c.low[j],c.high[j]))
+                }
+                for j in 3u64..8 { out.vertices.push(vertices[x*8+j]) }
+            }
+            out.indices.push((first+at).to_u32())
+        }
+    }
+}
+
+priv fn farthest_corner(v:[f32],corners:[u32],from:u64) -> u64 {
+    let (best,most)=(from,-1.0f32)
+    for x in corners {
+        let i=x.to_u64()*8
+        let e=[v[i]-v[from*8],v[i+1]-v[from*8+1],v[i+2]-v[from*8+2]]
+        if dot(e,e)>most { most=dot(e,e); best=x.to_u64() }
+    }
+    best
+}
+
+// A blade or a petal by its ends and its width, with a bend in the middle for the
+// near copy. The corners are old ones, so it keeps its colours.
+priv fn blade(v:[f32],corners:[u32],bent:bool,mut list:Vec<u64>) {
+    let a=farthest_corner(v,corners,corners[0].to_u64())
+    let b=farthest_corner(v,corners,a)
+    let axis=[v[b*8]-v[a*8],v[b*8+1]-v[a*8+1],v[b*8+2]-v[a*8+2]]
+    let long=dot(axis,axis)
+    if !(long>0.0f32) { return }
+    let up=facing_of(v,corners[0].to_u64())
+    let side=[up[1]*axis[2]-up[2]*axis[1],up[2]*axis[0]-up[0]*axis[2],up[0]*axis[1]-up[1]*axis[0]]
+    // For the ends and the middle the nearest corner on the left and on the right,
+    // for a far one the widest corners.
+    let rows=[a;6]
+    let score=[1.0e30f32;6]
+    for x in corners {
+        let i=x.to_u64()
+        let e=[v[i*8]-v[a*8],v[i*8+1]-v[a*8+1],v[i*8+2]-v[a*8+2]]
+        let t=dot(e,axis)/long
+        let s=dot(e,side)/long
+        for r in 0u64..3 { for h in 0u64..2 {
+            let out=if h==0 { s } else { -s }
+            let off=if bent { (t-r.to_f32()*0.5f32).abs()*4.0f32-out } else { -out }
+            if off<score[r*2+h] { score[r*2+h]=off; rows[r*2+h]=i }
+        } }
+    }
+    let wanted=if bent { [rows[0],rows[1],rows[2],rows[1],rows[3],rows[2],rows[2],rows[3],rows[4],rows[3],rows[5],rows[4]] }
+               else { [a,rows[1],b,a,b,rows[0],a,a,a,a,a,a] }
+    for t in 0u64..4 {
+        let (x,y,z)=(wanted[t*3],wanted[t*3+1],wanted[t*3+2])
+        if x==y || y==z || x==z { continue }
+        let q=cross(v,x,y,z)
+        if dot(q,q)<long*long*0.0000001f32 { continue }
+        list.push(x)
+        if dot(q,up)>=0.0f32 { list.push(y); list.push(z) } else { list.push(z); list.push(y) }
+    }
+}
+
+priv fn facing_of(v:[f32],i:u64) -> [f32;3] { [v[i*8+3],v[i*8+4],v[i*8+5]] }
+priv fn dot(a:[f32;3],b:[f32;3]) -> f32 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn cross(v:[f32],a:u64,b:u64,c:u64) -> [f32;3] {
+    let p=[v[b*8]-v[a*8],v[b*8+1]-v[a*8+1],v[b*8+2]-v[a*8+2]]
+    let q=[v[c*8]-v[a*8],v[c*8+1]-v[a*8+1],v[c*8+2]-v[a*8+2]]
+    [p[1]*q[2]-p[2]*q[1],p[2]*q[0]-p[0]*q[2],p[0]*q[1]-p[1]*q[0]]
 }
 
 /// The index promised a footprint for this slot. False means the model was
@@ -138,4 +505,70 @@ pub fn look(m:Model,mut factors:[f32]) {
     if factors.len()<6 { return }
     if m.roughness>=0 { factors[4]=m.roughness.to_f32()*0.1f32 }
     if m.metallic>=0 { factors[5]=m.metallic.to_f32()*0.1f32 }
+}
+
+// How a renderer learns about the materials of a model: PAINT numbers for each,
+// the same for every host. 0 to 10 are the factors of assets.Model, 11 to 14 the
+// pictures of colour, relief, surface and glow as material * 4 + kind, or -1, and
+// 15 to 17 the indices in the three copies. 18 is 1 for leaves and grates, whose
+// picture has holes, and 20 to 31 are their factors of coverage(). 19 is zero.
+pub const PAINT:u64 = 32
+pub const MAX_PAINTS:u64 = 16
+pub const PICTURES:u64 = 64     // four kinds for each material
+
+/// One row for a material. n is its place in the counts of the meshes.
+pub fn paint(m:Model,factors:[f32],pictures:[i32;4],meshes:[Mesh],n:u64) -> Vec<f32> {
+    let out:Vec<f32> = Vec.filled(PAINT,0.0f32)
+    if factors.len()!=11 || meshes.len()!=3 { return out }
+    for i in 0u64..11 { out[i]=factors[i] }
+    look(m,mut out.view_of_mut())
+    for i in 0u64..4 { out[11+i]=pictures[i].to_f32() }
+    for i in 0u64..3 { if n<meshes[i].counts.len() { out[15+i]=meshes[i].counts[n].to_f32() } }
+    out
+}
+
+pub const EDGE:f32 = 0.4        // a pixel with less alpha than this is a hole
+pub const LEVELS:u64 = 12
+
+/// Smaller copies of a picture blur its holes, and thin leaves would vanish in
+/// the distance. This gives the factor for the alpha of each copy that keeps the
+/// covered share of the picture. alpha is one byte for each pixel, solid the
+/// alpha of the material. Empty when the picture has no holes.
+pub fn coverage(alpha:[u8],width:u64,height:u64,solid:f32) -> Vec<f32> {
+    if width==0 || height==0 || width>65536 || height>65536 || alpha.len()!=width*height || !(solid>0.0f32) { return [] }
+    let edge=EDGE/solid*255.0f32
+    let open=0u64
+    for a in alpha { if a.to_f32()<edge { open+=1 } }
+    if open==0 { return [] }
+    let share=1.0-open.to_f64()/alpha.len().to_f64()
+    let out:Vec<f32> = Vec.filled(LEVELS,1.0f32)
+    let now=alpha.to_vec()
+    let (w,h)=(width,height)
+    for level in 1u64..LEVELS {
+        if share<=0.0 || std.num.min(w,h)<=8 { out[level]=out[level-1]; continue }
+        let (hw,hh)=(w/2,h/2)
+        let many:[u64;256] = [0u64;256]
+        for y in 0u64..hh { for x in 0u64..hw {
+            let a=y*2*w+x*2
+            let v=(now[a].to_u32()+now[a+1].to_u32()+now[a+w].to_u32()+now[a+w+1].to_u32()+2)/4
+            now[y*hw+x]=v.to_u8()
+            many[v.to_u64()]+=1
+        } }
+        w=hw
+        h=hh
+        // The alpha that as large a share of this copy reaches.
+        let want=(share*(w*h).to_f64()+0.5).to_u64()
+        let sum=0u64
+        let at=256u64
+        while at>1 && sum<want { at-=1; sum+=many[at] }
+        out[level]=std.num.clamp(edge/at.to_f32(),1.0f32,6.0f32)
+    }
+    out
+}
+
+/// Write the result of coverage() into the row of a material.
+pub fn pierce(mut row:[f32],factors:[f32]) {
+    if row.len()!=PAINT || factors.len()!=LEVELS { return }
+    row[18]=1.0
+    for i in 0u64..LEVELS { row[20+i]=factors[i] }
 }

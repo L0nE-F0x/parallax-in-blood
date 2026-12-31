@@ -106,27 +106,52 @@ test "the camera stops in front of a wall, a round thing and the ground" {
     let focus=[0.0f64,1.7,0.0]
     let level=Gaze { turn:std.f64.PI }
     assert s.half_z[1]>1.9 && s.half_z[1]<2.1
-    let way=free_way(s,focus,[0.0,1.7,8.0],0.25)
+    let way=free_way(s,focus,[0.0,1.7,8.0],0.25,0.0)
     assert close_to(way,(6.0-s.half_z[1]-0.25)/8.0)
     // Beside it, above it and away from it nothing is in the way.
-    assert free_way(s,focus,[8.0,1.7,0.0],0.25)==1.0 && free_way(s,focus,[0.0,1.7,-8.0],0.25)==1.0
-    assert free_way(s,focus,[0.0,40.0,8.0],0.25)==1.0
+    assert free_way(s,focus,[8.0,1.7,0.0],0.25,0.0)==1.0 && free_way(s,focus,[0.0,1.7,-8.0],0.25,0.0)==1.0
+    assert free_way(s,focus,[0.0,40.0,8.0],0.25,0.0)==1.0
     let b=body_of(s,1)
     b.round=true
     b.reach=2.0
     assert close_to(way_to(b,focus,[0.0,1.7,8.0],0.25),(6.0-2.25)/8.0) && way_to(b,focus,[8.0,1.7,0.0],0.25)==1.0
     // Low over the ground it comes nearer and does not go below it.
-    assert close_to(free_way(yard(90),focus,[0.0,-2.0,4.0],0.25),1.45/3.7)
+    assert close_to(free_way(yard(90),focus,[0.0,-2.0,4.0],0.25,0.0),1.45/3.7)
     let st=SETTING_DEFAULT
     st[26]=THIRD_PERSON
     st[27]=20
     st[28]=40
-    assert camera_room(yard(90),st,level,[0.0,0.0,0.0],2.0,1.0)==1.0
+    assert camera_room(yard(90),Land {},st,level,[0.0,0.0,0.0],2.0,1.0)==(1.0,1.0)
     st[28]=90
-    let near=camera_room(s,st,level,[0.0,0.0,0.0],2.0,1.0)
+    let (near,soon)=camera_room(s,Land {},st,level,[0.0,0.0,0.0],2.0,1.0)
     assert near<0.5 && near>0.0
-    // In at once, out slowly.
-    assert ease_room(1.0,near)==near && ease_room(near,1.0)>near && ease_room(near,1.0)<near+0.05
+    assert soon<near && soon>near-0.1
+    // Never into the wall, and out slowly.
+    assert ease_room(1.0,(near,soon))==near && ease_room(near,(1.0,1.0))>near && ease_room(near,(1.0,1.0))<near+0.05
+    // What only comes near lets it move in step by step before it must.
+    let step=ease_room(1.0,(1.0,0.4))
+    assert step<0.95 && step>0.85
+}
+
+test "a tree in the large world stops the camera like one in the scene" {
+    let land=Land {}
+    let n=land.announce(0,0,-64.0,-64.0,64.0,64.0)
+    let st=SETTING_DEFAULT
+    st[26]=THIRD_PERSON
+    st[27]=20
+    st[28]=90
+    let level=Gaze { turn:std.f64.PI }
+    let feet=[0.0f64,0.0,0.0]
+    // Not loaded yet: nothing is in the way, and the rules are asked for nothing.
+    assert camera_room(yard(90),land,st,level,feet,2.0,1.0)==(1.0,1.0) && !land.missed.get() && land.wanted().is_empty()
+    land.put(n,[Block { x:0.0,z:5.0,half_x:0.6,half_z:0.6,reach:0.6,tall:6.0,round:true },
+                Block { x:0.0,z:3.0,half_x:0.2,half_z:0.2,reach:0.2,tall:6.0,round:true }])
+    let far=distance(2.0,9.0)
+    let (near,_)=camera_room(yard(90),land,st,level,feet,2.0,1.0)
+    assert close_to(near*far,5.0-0.6-0.25)
+    // Half a metre beside the way it is free, but the camera is already on its way in.
+    let (free,soon)=camera_room(yard(90),land,st,level,[-1.1,0.0,0.0],2.0,1.0)
+    assert free==1.0 && soon<0.55
 }
 
 test "a turned wall stops the camera where it really stands" {

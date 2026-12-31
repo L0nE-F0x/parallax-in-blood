@@ -1,22 +1,42 @@
 // A playing "game" project: its ground and sky, effects, HUD, menus and pad.
 // Blood owns every number. This file only draws them and reports input. It is
 // included by desktop.c, which owns the GL context and the window.
-enum { PLAY_STAGE=108, PLAY_WAKE=64, PLAY_LENS=96, PLAY_AIR=100, PLAY_SPARKS=192, PLAY_INFO=45, PLAY_TEXTS=16, PLAY_BUTTONS=4 };
+enum { PLAY_STAGE=108, PLAY_WAKE=64, PLAY_BEDS=200, PLAY_LENS=96, PLAY_AIR=100, PLAY_SPARKS=192, PLAY_QUAD=44, PLAY_QUADS=6144, PLAY_INFO=62, PLAY_TEXTS=16, PLAY_BUTTONS=12 };
 enum { PLAY_ACCEPT=900, PLAY_BACK, PLAY_RESTART, PLAY_MUTE, PLAY_UP, PLAY_DOWN, PLAY_PAUSE,
-       PLAY_CHOOSE=910, PLAY_HOVER=920 };
-enum { SCREEN_NONE, SCREEN_TITLE, SCREEN_PAUSED, SCREEN_WON, SCREEN_LOST, SCREEN_CARD };
-typedef struct { GLuint id; GLint at[8]; } PlayProgram; // basis, eye, aspect, lens, look, LIGHT, LIGHTS, wake
+       PLAY_LEFT, PLAY_RIGHT, PLAY_BAG, PLAY_CHOOSE, PLAY_HOVER=920,
+       PLAY_SLIDE=930, // + 11 * row + volume
+       PLAY_PICK=20000, PLAY_ABOVE=20100, PLAY_TAKEN=20200, PLAY_PAD_TAKEN=20800 }; // see play_controls.blood
+enum { SCREEN_NONE, SCREEN_TITLE, SCREEN_PAUSED, SCREEN_WON, SCREEN_LOST, SCREEN_CARD, SCREEN_SHOP, SCREEN_CONTROLS };
+enum { SHOP_INFO=14, SHOP_ROWS=6, SHOP_LINES=5+4*SHOP_ROWS };
+// The words of the menus, in the order of play/menu_words.blood.
+enum { W_START, W_CONTINUE, W_NEW_GAME, W_START_OVER, W_QUIT, W_PAUSED, W_RESUME, W_RESTART, W_RESTART_LEVEL, W_MAIN_MENU,
+       W_NEXT_LEVEL, W_PLAY_AGAIN, W_LEVEL, W_TIME_LEFT, W_NEXT, W_SOUND_ON, W_SOUND_OFF, W_MUSIC, W_EFFECTS, W_VOICES,
+       W_AMBIENCE, W_SCORE, W_ELAPSED, W_TIME, W_TOTAL, W_COLLECTED, W_DEFEATED, W_BEST, W_BEST_TIME, W_NEW_BEST,
+       W_NEW_BEST_TIME, W_WIN, W_WINS, W_CONTROLS, W_MOVE, W_LOOK, W_JUMP, W_DASH, W_ATTACK, W_PAUSE, W_SOUND,
+       W_FORWARD, W_BACK, W_LEFT, W_RIGHT, W_PRESS_KEY, W_STANDARD_KEYS, W_DONE, W_CAPTIONS, W_ON, W_OFF, W_HEARD_HIT,
+       W_HEARD_DEFEAT, W_HEARD_SWITCH, W_HEARD_SHOT, W_HEARD_DOOR, W_HEARD_CHECKPOINT, W_HEARD_KEY, W_HEARD_POWER,
+       W_HEARD_SPAWN, W_HEARD_PUSH, W_HEARD_THUNDER, W_HOW_TO_PLAY, W_TRY_AGAIN, W_ASK_AGAIN, W_USE, W_SHIELD, W_HASTE, W_GATE_OPEN, W_GATE_CLOSED, PLAY_WORDS };
+// After the words: labels of the keys and pad buttons, three captions, then three lines for each row of the controls.
+enum { PLAY_KEYS=8, PLAY_PADS=4, LABEL_MOVE=PLAY_WORDS, LABEL_STRAFE, LABEL_MAIN, LABEL_DASH, LABEL_ATTACK, LABEL_BAG,
+       LABEL_PAD, PLAY_HEARD=LABEL_PAD+PLAY_PADS, PLAY_ROWS=PLAY_HEARD+3, PLAY_LINES=PLAY_ROWS+3*PLAY_BUTTONS, KEY_INFO=2+PLAY_KEYS+PLAY_PADS };
+typedef struct { GLuint id; GLint at[9]; } PlayProgram; // basis, eye, aspect, lens, look, LIGHT, LIGHTS, wake, beds
 static struct {
     bool on,hud,lost,pads,mouse,dressed;
-    float stage[PLAY_STAGE],wake[PLAY_WAKE],sparks[PLAY_SPARKS*12];
-    int nsparks,info[PLAY_INFO],nbuttons,stick;
+    float stage[PLAY_STAGE],wake[PLAY_WAKE],beds[PLAY_BEDS],sparks[PLAY_SPARKS*12];
+    float pool[PLAY_QUADS*PLAY_QUAD]; // water of the basins, from play/pool_mesh.blood
+    GLuint sheet[2];
+    int npool,nsparks,info[PLAY_INFO],nbuttons,stick;
     char text[PLAY_TEXTS][256];
+    int shop[SHOP_INFO];               // see shop_page in play_shop.blood
+    char wares[SHOP_LINES][256];
+    char line[PLAY_LINES][96];         // see words_page in play_controls.blood
+    int keys[KEY_INFO];                // rows, the one that waits for a key, eight scancodes, four pad buttons
     struct { float x,y,w,h; } button[PLAY_BUTTONS]; // window pixels
     unsigned tapped;
     int stale,grab;      // the mouse of a game that turns its camera, see px_play_capture
     float turn[2];       // its counts since the last px_play_look
     SDL_Gamepad *pad;
-    PlayProgram ground,spark,grass,air;
+    PlayProgram ground,water,spark,grass,air;
     GLuint scatter[2];
     GLint s_spark;
 } play;
@@ -32,25 +52,32 @@ static void play_copy_stage(const float *v,size_t n) {
     memcpy(play.stage,v,sizeof play.stage);
     if(n>PLAY_STAGE) memcpy(play.wake,v+PLAY_STAGE,sizeof play.wake);
     else memset(play.wake,0,sizeof play.wake);
+    if(n>PLAY_STAGE+PLAY_WAKE) memcpy(play.beds,v+PLAY_STAGE+PLAY_WAKE,sizeof play.beds);
+    else memset(play.beds,0,sizeof play.beds);
+    regions_beds(play.beds);
+    prop_wind(v[3],v[PLAY_LENS+2]);
     if(play.stage[95]>0 && px_reduced_motion()) play.stage[95]=-play.stage[95];
+    // Blood sends the cinematic numbers. The classic look has none of them.
+    if(!app.cinematic) play.stage[43]=0.f;
     prop_stage(play.stage,PLAY_LENS);
 }
 
 // The 96 floats of `look` in shaders/look.glsl, a row with the lens tangent and
-// the ground style, and two rows for the air and optional wake data. An empty slice ends the game.
+// the ground style, and two rows for the air, then optional wake data and after it optional beds. An empty slice ends the game.
 int px_play_capture(int on);
 int px_play_stage(const float *v,size_t n) {
-    if(n && ((n!=PLAY_STAGE && n!=PLAY_STAGE+PLAY_WAKE) || !v)) return -1;
+    if(n && ((n!=PLAY_STAGE && n!=PLAY_STAGE+PLAY_WAKE && n!=PLAY_STAGE+PLAY_WAKE+PLAY_BEDS) || !v)) return -1;
     for(size_t i=0;i<n;i++) if(!isfinite(v[i])) return -1;
     play.on=n!=0;
     if(!n) {
         px_play_capture(0);
-        play.hud=false; play.nsparks=0; play.tapped=0;
+        play.hud=false; play.nsparks=play.npool=0; play.tapped=0;
         prop_stage(NULL,0);
         prop_view(0.f,NULL);
         prop_lamps(NULL,0);
         px_tints(NULL,0);
         px_actors(NULL,0);
+        px_extras(NULL,0,NULL,0);
         return 0;
     }
     play_copy_stage(v,n);
@@ -62,10 +89,25 @@ int px_play_stage(const float *v,size_t n) {
     return 0;
 }
 
+// The pictures of the ground, see play/soils.blood. The programs that draw them
+// are made with the first ones.
+int px_soils(const float *rows,size_t n) {
+    if(n && !look_soils()) {
+        prop_soils_start();
+        for(int i=0;i<2;i++) {
+            PlayProgram *p=i?&play.grass:&play.ground;
+            if(p->id) { prop_forget_receiver(p->id); glDeleteProgram(p->id); }
+            *p=(PlayProgram){0};
+        }
+        if(!regions_repaint()) return -1;
+    }
+    return prop_soils(rows,n,app.quality);
+}
+
 // The same numbers while a level is edited. An empty slice, or the switch
 // in the View menu, brings the construction grid back.
 int px_play_scene(const float *v,size_t n) {
-    if((n && (n!=PLAY_STAGE || !v)) || play.on) return -1;
+    if((n && ((n!=PLAY_STAGE && n!=PLAY_STAGE+PLAY_WAKE+PLAY_BEDS) || !v)) || play.on) return -1;
     for(size_t i=0;i<n;i++) if(!isfinite(v[i])) return -1;
     bool on=n && !studio_grid();
     if(on!=play.dressed) {
@@ -96,12 +138,21 @@ int px_play_sparks(const float *v,size_t n) {
     return 0;
 }
 
+int px_play_pool(const float *v,size_t n) {
+    if(n%PLAY_QUAD || n>PLAY_QUADS*PLAY_QUAD || (n && !v)) return -1;
+    for(size_t i=0;i<n;i++) if(!isfinite(v[i])) return -1;
+    if(n) memcpy(play.pool,v,n*sizeof *v);
+    play.npool=(int)(n/PLAY_QUAD);
+    return 0;
+}
+
 int px_play_hud(const int *info,size_t n,const char *text,size_t len) {
     if(!n) { play.hud=false; return 0; }
-    if((n!=40 && n!=PLAY_INFO) || !info || !text || (unsigned)info[0]>SCREEN_CARD) return -1;
-    unsigned mask=n==PLAY_INFO?(unsigned)info[40]:0;
+    if((n!=40 && n!=46 && n!=PLAY_INFO) || !info || !text || (unsigned)info[0]>SCREEN_CONTROLS) return -1;
+    unsigned mask=n>=46?(unsigned)info[40]:0;
     if(mask>15) return -1;
-    for(size_t i=41;i<n;i++) if((unsigned)info[i]>9999) return -1;
+    for(size_t i=41;i<n && i<45;i++) if((unsigned)info[i]>9999) return -1;
+    for(size_t i=46;i<n;i++) if((unsigned)info[i]>16384) return -1;
     size_t limit=mask?PLAY_TEXTS:12, line=0, at=0;
     if(len>limit*256) return -1;
     char rows[PLAY_TEXTS][256]={{0}};
@@ -120,6 +171,63 @@ int px_play_hud(const int *info,size_t n,const char *text,size_t len) {
     return 0;
 }
 
+// A shop in reach or on the screen. Numbers first, then lines as in play_shop.blood.
+int px_play_shop(const int *info,size_t n,const char *text,size_t len) {
+    if(n!=SHOP_INFO || !info || (len && !text) || len>SHOP_LINES*256 ||
+       (unsigned)info[0]>1 || (unsigned)info[1]>1 || (unsigned)info[3]>1 || (unsigned)info[4]>1 ||
+       (unsigned)info[12]>1 || (unsigned)info[13]>1 || (unsigned)info[2]>SHOP_ROWS-(unsigned)info[13] ||
+       (info[12] && info[2]>4) || (unsigned)info[5]>(unsigned)(info[2]+1+info[13])) return -1;
+    if((play.info[0]==SCREEN_SHOP)!=(info[2]>0) || (info[2] && !info[0] && !info[1])) return -1;
+    char rows[SHOP_LINES][256]={{0}};
+    size_t line=0,at=0;
+    for(size_t i=0;i<len;i++) {
+        if(text[i]=='\n') { if(++line>=SHOP_LINES) return -1; at=0; continue; }
+        if(at>=sizeof rows[0]-1) return -1;
+        rows[line][at++]=text[i];
+    }
+    const size_t count=(size_t)info[2];
+    const bool language_only=!count && info[13];
+    if(language_only) {
+        if((play.info[0]!=SCREEN_TITLE && play.info[0]!=SCREEN_PAUSED) || !len || len>16) return -1;
+        for(size_t i=0;i<13;i++) if(info[i]) return -1;
+        for(size_t i=0;i<len;i++) if(text[i]<32 || text[i]>125) return -1;
+    }
+    const size_t expected=language_only?1:count?5+4*count:(info[0] || info[1]?3:0);
+    if((len?line+1:0)!=expected) return -1;
+    if(count && (info[13]!=!!rows[4+4*count][0] || !rows[3+4*count][0])) return -1;
+    memcpy(play.shop,info,sizeof play.shop);
+    memcpy(play.wares,rows,sizeof rows);
+    return 0;
+}
+
+// The words of the menus, what keys are called and do, captions and the page of the controls.
+int px_play_words(const int *info,size_t n,const char *text,size_t len) {
+    if(n!=KEY_INFO || !info || !text || len>PLAY_LINES*96 || (unsigned)info[0]>PLAY_BUTTONS || info[1]<-1 || info[1]>=PLAY_BUTTONS) return -1;
+    for(int i=0;i<PLAY_KEYS;i++) if(info[2+i]<4 || info[2+i]>=SDL_SCANCODE_COUNT) return -1;
+    for(int i=0;i<PLAY_PADS;i++) if(info[2+PLAY_KEYS+i]<0 || info[2+PLAY_KEYS+i]>=SDL_GAMEPAD_BUTTON_COUNT) return -1;
+    static char rows[PLAY_LINES][96];
+    memset(rows,0,sizeof rows);
+    size_t line=0,at=0;
+    for(size_t i=0;i<len;i++) {
+        if(text[i]=='\n') { if(++line>=PLAY_LINES) return -1; at=0; continue; }
+        if(at>=sizeof rows[0]-1) return -1;
+        rows[line][at++]=text[i];
+    }
+    if(line+1<(size_t)(PLAY_ROWS+3*info[0])) return -1;
+    memcpy(play.line,rows,sizeof rows);
+    memcpy(play.keys,info,sizeof play.keys);
+    return 0;
+}
+// What the keyboard in use calls a key at this place.
+int px_key_name(int code,char *out,size_t cap) {
+    if(code<0 || code>=SDL_SCANCODE_COUNT || !out || !cap) return -1;
+    const char *name=SDL_GetKeyName(SDL_GetKeyFromScancode((SDL_Scancode)code,SDL_KMOD_NONE,false));
+    if(!name || !*name) name=SDL_GetScancodeName((SDL_Scancode)code);
+    size_t n=name?strlen(name):0;
+    if(!n || n>cap) return -1;
+    memcpy(out,name,n);
+    return (int)n;
+}
 static float play_lens(void) { return play.on?play.stage[PLAY_LENS]:.59f; }
 
 // The camera of every program here. True when the program is ready to draw.
@@ -127,8 +235,8 @@ static bool play_program(PlayProgram *p,const char *vertex,const char *fragment,
     if(!p->id) {
         p->id=program(vertex,fragment);
         if(!p->id) return false;
-        const char *names[]={"basis","eye","aspect","lens","look","LIGHT","LIGHTS","wake[0]"};
-        for(int i=0;i<8;i++) p->at[i]=glGetUniformLocation(p->id,names[i]);
+        const char *names[]={"basis","eye","aspect","lens","look","LIGHT","LIGHTS","wake[0]","beds"};
+        for(int i=0;i<9;i++) p->at[i]=glGetUniformLocation(p->id,names[i]);
     }
     float s=sinf(pose[3]),c=cosf(pose[3]),u=sinf(pose[4]),v=cosf(pose[4]);
     float basis[]={c,0,s,-u*s,v,u*c,s*v,u,-c*v};
@@ -139,6 +247,7 @@ static bool play_program(PlayProgram *p,const char *vertex,const char *fragment,
     glUniform1f(p->at[3],play_lens());
     if(p->at[4]>=0) glUniform4fv(p->at[4],PLAY_LENS/4,play.stage);
     if(p->at[7]>=0) glUniform4fv(p->at[7],PLAY_WAKE/4,play.wake);
+    if(p->at[8]>=0) glUniform4fv(p->at[8],PLAY_BEDS/4,play.beds);
     if(p->at[6]>=0) {
         int count;
         const float *lights=prop_lit(&count);
@@ -226,6 +335,7 @@ static bool play_weather(const float *pose,int w,int h) {
         glDrawArraysInstanced(GL_TRIANGLES,0,BLADES,TUFTS/part);
     }
     if(!play_program(&play.air,"air.vert","air.frag",pose,w,h)) return false;
+    prop_receiver(play.air.id);
     glUniform4fv(glGetUniformLocation(play.air.id,"weather"),2,play.stage+PLAY_AIR);
     glBindVertexArray(play.scatter[1]);
     glDepthMask(GL_FALSE);
@@ -239,9 +349,39 @@ static bool play_weather(const float *pose,int w,int h) {
     return true;
 }
 
+// Basins lie over everything solid and under everything in the air.
+static bool play_water(const float *pose,int w,int h) {
+    if(!play.npool) return true;
+    if(!play_program(&play.water,"pool.vert","pool.frag",pose,w,h)) return false;
+    prop_receiver(play.water.id);
+    if(!play.sheet[0]) {
+        glGenVertexArrays(1,play.sheet);
+        glGenBuffers(1,play.sheet+1);
+        glBindVertexArray(play.sheet[0]);
+        glBindBuffer(GL_ARRAY_BUFFER,play.sheet[1]);
+        for(GLuint i=0;i<PLAY_QUAD/4;i++) {
+            glEnableVertexAttribArray(i);
+            glVertexAttribPointer(i,4,GL_FLOAT,GL_FALSE,PLAY_QUAD*sizeof(float),(void *)(i*4*sizeof(float)));
+            glVertexAttribDivisor(i,1);
+        }
+    }
+    glBindVertexArray(play.sheet[0]);
+    glBindBuffer(GL_ARRAY_BUFFER,play.sheet[1]);
+    glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)play.npool*PLAY_QUAD*(GLsizeiptr)sizeof(float),play.pool,GL_STREAM_DRAW);
+    glEnable(GL_DEPTH_TEST);
+    glDepthMask(GL_TRUE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP,0,4,play.npool);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    return true;
+}
+
 static bool play_effects(const float *pose,int w,int h) {
     if(!play.nsparks) return true;
     if(!play_program(&play.spark,"spark.vert","spark.frag",pose,w,h)) return false;
+    prop_receiver(play.spark.id);
     if(play.s_spark<=0) play.s_spark=glGetUniformLocation(play.spark.id,"spark");
     glUniform4fv(play.s_spark,play.nsparks*3,play.sparks);
     glBindVertexArray(app.vao[0]);
@@ -265,8 +405,40 @@ enum { P_MENU,P_CHOICE,P_SAVED,P_HEALTH,P_HEALTH_MAX,P_LIVES,P_LIVES_MAX,P_SCORE
        P_LEVEL,P_LEVELS,P_SUM,P_BACK,
        P_BEST,P_WINS,P_BEST_TIME,P_NEW,    // records, P_NEW: 1 score, 2 time
        P_POINTS, // 0: this game has no score to show
-       P_INVENTORY,P_STOCK }; // visible mask and four quantities
+       P_INVENTORY,P_STOCK, // visible mask and four quantities
+       P_MIX=P_STOCK+4, // four volumes of four bits, then which of them are there
+       P_GUIDE }; // dark outline and accent, each four (x,y) pairs
 enum { INK=0xf6f4efff, SOFT=0xc3c9d4ff, PLATE=0x0a1019b8, DANGER=0xff5b57ff, GOLDEN=0xffc861ff };
+static const char *W(int i) { return play.line[i]; }
+// The word with values where it has #. Without one they come behind it.
+static const char *play_filled(char *out,size_t cap,const char *word,const char *a,const char *b) {
+    const char *value[2]={a,b},*hash;
+    int used=0;
+    *out=0;
+    if(!strchr(word,'#')) { SDL_snprintf(out,cap,"%s %s",word,a); return out; }
+    while((hash=strchr(word,'#'))) {
+        size_t n=strlen(out);
+        SDL_snprintf(out+n,cap-n,"%.*s%s",(int)(hash-word),word,used<2 && value[used]?value[used]:"");
+        used++;
+        word=hash+1;
+    }
+    SDL_strlcat(out,word,cap);
+    return out;
+}
+static const char *play_level(char *out,size_t cap) {
+    char a[16],b[16];
+    SDL_snprintf(a,sizeof a,"%d",play.info[P_LEVEL]);
+    SDL_snprintf(b,sizeof b,"%d",play.info[P_LEVELS]);
+    return play_filled(out,cap,W(W_LEVEL),a,b);
+}
+// Small captions over a number are capitals.
+static const char *play_capital(char *out,size_t cap,const char *word) {
+    size_t i=0;
+    for(;word[i] && word[i]!='#' && i+1<cap;i++) out[i]=(char)SDL_toupper(word[i]);
+    while(i && out[i-1]==' ') i--;
+    out[i]=0;
+    return out;
+}
 
 static unsigned fade(unsigned c,float a) {
     return (c&0xffffff00u)|(unsigned)((c&255u)*SDL_clamp(a,0.f,1.f)+.5f);
@@ -329,31 +501,77 @@ static void play_number(char *out,size_t cap,int n) {
     else if(n<1000000) SDL_snprintf(out,cap,"%d,%03d",n/1000,n%1000);
     else SDL_snprintf(out,cap,"%d,%03d,%03d",n/1000000,n/1000%1000,n%1000);
 }
+// Where button i can be clicked.
+static void play_place(int i,float x,float y,float w,float h,float scale) {
+    if(i>=PLAY_BUTTONS) return;
+    play.button[i].x=x*scale; play.button[i].y=y*scale;
+    play.button[i].w=w*scale; play.button[i].h=h*scale;
+    if(play.nbuttons<=i) play.nbuttons=i+1;
+}
+static float play_fitting(UiFont f,float size,float least,float room,const char *t);
 static void play_button(int i,float x,float y,float w,float h,float scale,float a,const char *t) {
     bool picked=i==play.info[P_CHOICE];
+    const int menu=play.info[P_MENU];
+    const float size=play_fitting(UI_BOLD,menu==SCREEN_SHOP && play.shop[12]?25:20,12,w-22,t);
     if(picked) {
         ui_rect(x,y,w,h,h*.5f,fade(play_accent(),a));
-        play_centre(UI_BOLD,x+w*.5f,y+h*.5f+7,20,fade(on_accent(),a),t);
+        play_centre(UI_BOLD,x+w*.5f,y+h*.5f+7,size,fade(on_accent(),a),t);
     } else {
         ui_rect(x,y,w,h,h*.5f,fade(0xffffff1a,a));
         ui_outline(x,y,w,h,h*.5f,1.5f,fade(0xffffff55,a));
-        play_centre(UI_BOLD,x+w*.5f,y+h*.5f+7,20,fade(INK,a),t);
+        play_centre(UI_BOLD,x+w*.5f,y+h*.5f+7,size,fade(INK,a),t);
     }
-    if(i<PLAY_BUTTONS) {
-        play.button[i].x=x*scale; play.button[i].y=y*scale;
-        play.button[i].w=w*scale; play.button[i].h=h*scale;
-        if(play.nbuttons<=i) play.nbuttons=i+1;
-    }
+    play_place(i,x,y,w,h,scale);
+}
+// The volumes in the pause menu, as in host/screen.blood.
+enum { SLIDER_W=332, SLIDER_AT=110, SLIDER_LINE=166 };
+static int play_volumes(void) {
+    int n=0;
+    for(int i=16;i<20;i++) n+=play.info[P_MIX]>>i&1;
+    return n;
+}
+static int play_volume_at(int row,int *part) {
+    for(int i=0;i<4;i++)
+        if(play.info[P_MIX]>>(16+i)&1 && !row--) { if(part) *part=i; return play.info[P_MIX]>>(4*i)&15; }
+    return 0;
+}
+static void play_volume(int row,float x,float y,float scale,float a) {
+    int part=0,value=play_volume_at(row,&part),i=3+row;
+    const bool picked=play.info[P_CHOICE]==i;
+    const unsigned ink=fade(picked?INK:SOFT,a);
+    const float at=x+SLIDER_AT,on=SLIDER_LINE*value*.1f;
+    char buf[8];
+    if(picked) ui_rect(x,y,SLIDER_W,32,10,fade(0xffffff1f,a));
+    ui_label(UI_SANS,x+10,y+21,play_fitting(UI_SANS,15,9,SLIDER_AT-24,W(W_MUSIC+part)),ink,W(W_MUSIC+part));
+    ui_rect(at,y+13,SLIDER_LINE,6,3,fade(0xffffff2e,a));
+    if(value) ui_rect(at,y+13,on,6,3,fade(play_accent(),a));
+    ui_rect(at+on-7,y+9,14,14,7,fade(INK,a));
+    SDL_snprintf(buf,sizeof buf,"%d",value*10);
+    play_right(UI_SANS,x+SLIDER_W-10,y+21,15,ink,buf);
+    play_place(i,x,y,SLIDER_W,32,scale);
+}
+// The volume at this place on the slider of button i, or 0 for a button.
+static int play_slide(int i,float x) {
+    if(play.info[P_MENU]!=SCREEN_PAUSED || i<3 || i>=3+play_volumes()) return 0;
+    const float s=play.button[i].w/SLIDER_W;
+    int step=(int)floorf((x-play.button[i].x-SLIDER_AT*s)/(SLIDER_LINE*s)*10+.5f);
+    return PLAY_SLIDE+(i-3)*11+SDL_clamp(step,0,10);
 }
 static void play_controls(char *out,size_t cap) {
     // Same rules as the button mapping in play_host.blood.
     int m=play.info[P_MOVES];
     bool jump=m&1,dash=m&2,act=m&4,pad=play.pad!=NULL;
-    SDL_strlcpy(out,pad?"Stick  Move":(m&8)?"A D  Move":"WASD  Move",cap);
-    if(jump) SDL_strlcat(out,pad?"     A  Jump":"     Space  Jump",cap);
-    if(dash) SDL_strlcat(out,pad?(jump?"     B  Dash":"     A  Dash"):jump?"     Shift  Dash":"     Space  Dash",cap);
-    if(act) SDL_strlcat(out,pad?"     X  Attack":"     E  Attack",cap);
-    SDL_strlcat(out,pad?"     Start  Pause":"     Esc  Pause     M  Sound",cap);
+    const int first=pad?LABEL_PAD:LABEL_MAIN;
+    size_t n=0;
+    *out=0;
+#define ADD(KEY,WORD) do { n=strlen(out); SDL_snprintf(out+n,cap-n,"%s%s  %s",n?"     ":"",KEY,W(WORD)); } while(0)
+    ADD(pad?"Stick":W(m&8?LABEL_STRAFE:LABEL_MOVE),W_MOVE);
+    if(jump) ADD(W(first),W_JUMP);
+    if(dash) ADD(W(first+(jump?1:0)),W_DASH);
+    if(act) ADD(W(first+2),W_ATTACK);
+    ADD(pad?"Start":"Esc",W_PAUSE);
+    if(!pad) ADD("M",W_SOUND);
+#undef ADD
 }
 
 // Fit the objective and opening hint beside the action. Split long words
@@ -490,7 +708,7 @@ static void play_meters(float l,float t,float w,float h,float scale) {
     x=l+w-26;
     if(v[P_POINTS]) {
         ui_rect(x-wide,t+24,wide,58,14,PLATE);
-        play_right(UI_SANS,x-18,t+43,13,SOFT,"SCORE");
+        { char over[32]; play_right(UI_SANS,x-18,t+43,13,SOFT,play_capital(over,32,W(W_SCORE))); }
         play_right(UI_BOLD,x-18,t+72,30,INK,num);
     }
     if(v[P_POINTS] && v[P_STREAK]>1) {
@@ -529,12 +747,12 @@ static void play_meters(float l,float t,float w,float h,float scale) {
     // Timed powers and the dash, bottom left.
     x=l+26; y=t+h-50;
     const struct { const char *name; int left,span; unsigned ink; } bars[]={
-        {(v[P_MOVES]&2)?"Dash":NULL,v[P_DASH],100,INK},{v[P_SHIELD]>0?"Shield":NULL,v[P_SHIELD],80,0x7cc4ffff},
-        {v[P_HASTE]>0?"Haste":NULL,v[P_HASTE],80,GOLDEN}};
+        {(v[P_MOVES]&2)?W(W_DASH):NULL,v[P_DASH],100,INK},{v[P_SHIELD]>0?W(W_SHIELD):NULL,v[P_SHIELD],80,0x7cc4ffff},
+        {v[P_HASTE]>0?W(W_HASTE):NULL,v[P_HASTE],80,GOLDEN}};
     for(int i=0;i<3;i++) if(bars[i].name) {
         float part=SDL_clamp((float)bars[i].left/bars[i].span,0.f,1.f);
         ui_rect(x,y,124,30,15,PLATE);
-        ui_label(UI_BOLD,x+14,y+20,13,part>=1 || i?INK:SOFT,bars[i].name);
+        ui_label(UI_BOLD,x+14,y+20,play_fitting(UI_BOLD,13,8,46,bars[i].name),part>=1 || i?INK:SOFT,bars[i].name);
         ui_rect(x+64,y+13,46,5,2.5f,0xffffff2e);
         if(part>0) ui_rect(x+64,y+13,fmaxf(5,46*part),5,2.5f,i?bars[i].ink:play_accent());
         x+=132;
@@ -550,13 +768,13 @@ static bool play_records(char *out,size_t cap) {
     char part[3][64]={"","",""},number[32];
     if(v[P_POINTS] && v[P_BEST]>0) {
         play_number(number,sizeof number,v[P_BEST]);
-        SDL_snprintf(part[0],sizeof part[0],"%s %s",v[P_NEW]&1?"New best":"Best",number);
+        SDL_snprintf(part[0],sizeof part[0],"%s %s",W(v[P_NEW]&1?W_NEW_BEST:W_BEST),number);
     }
     if(v[P_WINS]>0) {
         play_number(number,sizeof number,v[P_WINS]);
-        SDL_snprintf(part[1],sizeof part[1],"%s %s",number,v[P_WINS]==1?"win":"wins");
+        SDL_snprintf(part[1],sizeof part[1],"%s %s",number,W(v[P_WINS]==1?W_WIN:W_WINS));
         play_time(number,sizeof number,v[P_BEST_TIME]);
-        SDL_snprintf(part[2],sizeof part[2],"%s %s",v[P_NEW]&2?"New best time":"Best time",number);
+        SDL_snprintf(part[2],sizeof part[2],"%s %s",W(v[P_NEW]&2?W_NEW_BEST_TIME:W_BEST_TIME),number);
     }
     *out=0;
     for(int i=0;i<3;i++) if(*part[i]) {
@@ -569,8 +787,8 @@ static bool play_records(char *out,size_t cap) {
 // stays visible behind it.
 static void play_card(float l,float t,float w,float h,float scale,float a) {
     const int *v=play.info;
-    char buf[200],stats[3][32];
-    const char *names[3]={v[P_POINTS]?"SCORE":NULL,"TIME",v[P_POINTS]?"TOTAL":NULL};
+    char buf[200],stats[3][32],over[3][32];
+    const char *names[3]={v[P_POINTS]?play_capital(over[0],32,W(W_SCORE)):NULL,play_capital(over[1],32,W(W_TIME)),v[P_POINTS]?play_capital(over[2],32,W(W_TOTAL)):NULL};
     bool words=*play.text[3];
     float wide=560,tall=words?372:340,x=l+(w-wide)*.5f,y=t+(h-tall)*.5f+(1-a)*18,cx=l+w*.5f;
     ui_rect(l,t,w,h,0,fade(0x05080e8c,a));
@@ -578,8 +796,7 @@ static void play_card(float l,float t,float w,float h,float scale,float a) {
     // One dot for each level, filled up to this one.
     float gap=fminf(26,300.f/v[P_LEVELS]),dx=cx-gap*(v[P_LEVELS]-1)*.5f;
     for(int i=0;i<v[P_LEVELS];i++) ui_rect(dx+i*gap-5,y+27,10,10,5,fade(i<v[P_LEVEL]?play_accent():0xffffff33,a));
-    SDL_snprintf(buf,sizeof buf,"Level %d of %d",v[P_LEVEL],v[P_LEVELS]);
-    play_centre(UI_SANS,cx,y+68,16,fade(SOFT,a),buf);
+    play_centre(UI_SANS,cx,y+68,16,fade(SOFT,a),play_level(buf,sizeof buf));
     float size=38;
     while(size>20 && ui_measure(UI_BOLD,size,play.text[6])>wide-60) size-=2;
     play_centre(UI_BOLD,cx,y+110,size,fade(INK,a),play.text[6]);
@@ -599,9 +816,90 @@ static void play_card(float l,float t,float w,float h,float scale,float a) {
         play_centre(UI_SANS,bx+79,at+30,13,fade(SOFT,a),names[i]);
         play_centre(UI_BOLD,bx+79,at+59,24,fade(INK,a),stats[i]);
     }
-    SDL_snprintf(buf,sizeof buf,"Next: %s",play.text[7]);
-    play_centre(UI_BOLD,cx,at+107,17,fade(accent_text(),a),buf);
-    play_button(0,cx-150,at+128,300,54,scale,a,"Next level");
+    play_filled(buf,sizeof buf,W(W_NEXT),play.text[7],NULL);
+    play_centre(UI_BOLD,cx,at+107,play_fitting(UI_BOLD,17,10,wide-60,buf),fade(accent_text(),a),buf);
+    play_button(0,cx-150,at+128,300,54,scale,a,W(W_NEXT_LEVEL));
+}
+
+static float play_cap_wide(const char *cap) { return fmaxf(30,ui_measure(UI_BOLD,18,cap)+16); }
+static float play_prompt_wide(const char *cap,const char *name) { return ui_measure(UI_BOLD,19,name)+46+play_cap_wide(cap); }
+// A key and what it opens, centred on x.
+static void play_prompt(float x,float y,const char *cap,const char *name) {
+    const float box=play_cap_wide(cap),wide=play_prompt_wide(cap,name),left=x-wide*.5f;
+    ui_rect(left,y,wide,46,23,0x0a1019d8);
+    ui_rect(left+9,y+8,box,30,8,play_accent());
+    play_centre(UI_BOLD,left+9+box*.5f,y+30,18,on_accent(),cap);
+    ui_label(UI_BOLD,left+22+box,y+30,19,INK,name);
+}
+// The largest size, down to a floor, in which the words fit.
+static float play_fitting(UiFont f,float size,float least,float room,const char *t) {
+    while(size>least && ui_measure(f,size,t)>room) size-=1;
+    return size;
+}
+// The shop or the bag, as Hud.counter in host/screen.blood draws it.
+static void play_counter(float l,float t,float w,float h,float scale,float a) {
+    const int *v=play.shop,rows=v[2];
+    const bool big=v[12]!=0;
+    const float wide=big?1036:820,step=big?96:74,head=big?128:110,high=head+rows*step+90;
+    const float font=big?26:20,small=big?20:16,cx=l+w*.5f,x=cx-wide*.5f,y=t+(h-high)*.5f;
+    ui_rect(l,t,w,h,0,fade(0x05080ea6,a));
+    ui_rect(x,y,wide,high,20,fade(0x0f1622f2,a));
+    ui_rect(x+34,y+28,40,5,2.5f,fade(play_accent(),a));
+    // The bag has no zone. Its name is the second line.
+    const char *name=play.wares[v[0]?0:1],*goods=play.wares[2];
+    const float size=play_fitting(UI_BOLD,big?37:30,18,wide-68,name);
+    const float base=!*goods?head*.65f:big?73:65;
+    ui_label(UI_BOLD,x+33,y+base,size,fade(INK,a),name);
+    ui_label(UI_BOLD,x+34,y+head-18,play_fitting(UI_BOLD,small+2,9,wide-68,goods),fade(accent_text(),a),goods);
+    float top=y+head;
+    if(v[3]) ui_triangle(cx-7,top-4,cx+7,top-4,cx,top-13,fade(SOFT,a));
+    for(int k=0;k<rows;k++) {
+        const bool ready=!v[6+k],picked=v[5]==k;
+        const unsigned ink=fade(picked?on_accent():ready?INK:SOFT,picked && !ready?a*.72f:a);
+        const char *line[4];
+        for(int i=0;i<4;i++) line[i]=play.wares[3+4*k+i];
+        ui_rect(x+20,top,wide-40,step-8,14,fade(picked?play_accent():0xffffff14,a));
+        const float price=play_fitting(UI_BOLD,font-1,10,wide*.32f,line[2]);
+        const float why=play_fitting(UI_SANS,small,9,wide*.32f,line[3]);
+        const float room=wide-100-fmaxf(ui_measure(UI_BOLD,price,line[2]),ui_measure(UI_SANS,why,line[3]));
+        const float mid=top+step*.5f+3,first=mid-(big?13:10),next=mid+(big?16:13);
+        ui_label(UI_BOLD,x+38,*line[1]?first:mid,play_fitting(UI_BOLD,font,7,room,line[0]),ink,line[0]);
+        ui_label(UI_SANS,x+38,next,play_fitting(UI_SANS,small,7,room,line[1]),ink,line[1]);
+        play_right(UI_BOLD,x+wide-38,*line[3]?first:mid,price,ink,line[2]);
+        play_right(UI_SANS,x+wide-38,next,why,ink,line[3]);
+        play_place(k,x+20,top,wide-40,step-8,scale);
+        top+=step;
+    }
+    if(v[4]) ui_triangle(cx-7,top-3,cx+7,top-3,cx,top+6,fade(SOFT,a));
+    const int end=3+4*rows;
+    const float each=(wide-176)*.5f,bottom=y+high-70,shift=v[13]?0:(each+12)*.5f;
+    play_button(rows,x+24+shift,bottom,each,50,scale,a,play.wares[end]);
+    play_button(rows+1,cx-52+shift,bottom,104,50,scale,a,big?"A-":"A+");
+    if(v[13]) play_button(rows+2,x+wide-24-each,bottom,each,50,scale,a,play.wares[end+1]);
+}
+
+// The controls: an action, its key and its pad button on each row, then captions, the usual keys and Done.
+static void play_keys_page(float l,float t,float w,float h,float scale) {
+    const int rows=play.keys[0];
+    const float wide=620,step=46,high=106+rows*step+24,cx=l+w*.5f,x=cx-wide*.5f,y=t+(h-high)*.5f;
+    ui_rect(l,t,w,h,0,0x05080ecc);
+    ui_rect(x,y,wide,high,20,0x0f1622f2);
+    ui_rect(x+34,y+28,40,5,2.5f,play_accent());
+    ui_label(UI_BOLD,x+33,y+72,play_fitting(UI_BOLD,30,14,wide-68,W(W_CONTROLS)),INK,W(W_CONTROLS));
+    for(int i=0;i<rows;i++) {
+        const char *name=play.line[PLAY_ROWS+3*i],*key=play.line[PLAY_ROWS+3*i+1],*pad=play.line[PLAY_ROWS+3*i+2];
+        const float at=y+100+i*step;
+        const bool picked=i==play.info[P_CHOICE],asks=i==play.keys[1];
+        const unsigned ink=picked?on_accent():INK;
+        ui_rect(x+20,at,wide-40,step-6,12,picked?play_accent():0xffffff14);
+        ui_label(UI_BOLD,x+38,at+26,play_fitting(UI_BOLD,18,9,240,name),ink,name);
+        if(asks) play_right(UI_BOLD,x+wide-38,at+26,play_fitting(UI_BOLD,18,9,270,W(W_PRESS_KEY)),ink,W(W_PRESS_KEY));
+        else {
+            play_right(UI_BOLD,x+wide-(*pad?118:38),at+26,play_fitting(UI_BOLD,18,9,190,key),ink,key);
+            if(*pad) play_right(UI_SANS,x+wide-38,at+26,18,ink,pad);
+        }
+        play_place(i,x+20,at,wide-40,step-6,scale);
+    }
 }
 
 static void play_screens(float l,float t,float w,float h,float scale) {
@@ -609,7 +907,7 @@ static void play_screens(float l,float t,float w,float h,float scale) {
     const int menu=v[P_MENU];
     float a=SDL_clamp(v[P_AGE]/22.f,0.f,1.f),cx=l+w*.5f;
     char buf[200];
-    const char *leave=v[P_STUDIO]?"Back to editor":"Quit";
+    const char *leave=v[P_STUDIO]?"Back to editor":W(W_QUIT);
     a=a*a*(3-2*a);
     if(menu==SCREEN_TITLE) {
         // A soft shade behind the words keeps the level visible on the right.
@@ -622,38 +920,46 @@ static void play_screens(float l,float t,float w,float h,float scale) {
         y=play_words(play_lines(UI_SANS,23,play.text[1],w*.46f),UI_SANS,x,y+42,23,30,0xe3e6ecff);
         y=play_wrap(UI_SANS,x,y+6,17,w*.40f,25,SOFT,play.text[4],false)+8;
         int i=0;
-        if(v[P_SAVED]) { play_button(i++,x,y,224,54,scale,1,"Continue"); play_button(i++,x+238,y,190,54,scale,1,v[P_SAVED]>1?"Start over":"New game"); }
-        else play_button(i++,x,y,224,54,scale,1,"Start");
-        if(!v[P_STUDIO]) play_button(i,x+(v[P_SAVED]?442:238),y,120,54,scale,1,leave);
+        if(v[P_SAVED]) { play_button(i++,x,y,224,54,scale,1,W(W_CONTINUE)); play_button(i++,x+238,y,190,54,scale,1,W(v[P_SAVED]>1?W_START_OVER:W_NEW_GAME)); }
+        else play_button(i++,x,y,224,54,scale,1,W(W_START));
+        if(!v[P_STUDIO]) play_button(i++,x+(v[P_SAVED]?442:238),y,120,54,scale,1,leave);
+        if(play.shop[13]) play_button(i++,l+w-294,t+36,248,48,scale,1,play.wares[0]);
+        play_button(i,l+w-294,t+(play.shop[13]?96:36),248,48,scale,1,W(W_CONTROLS));
         // Something the player must know, such as a save that was put aside.
         if(*play.text[5]) play_wrap(UI_SANS,x,y+88,15,w*.46f,22,GOLDEN,play.text[5],false);
         else if(play_records(buf,sizeof buf)) ui_label(UI_SANS,x,y+88,15,SOFT,buf);
         play_controls(buf,sizeof buf);
-        ui_label(UI_SANS,x,t+h-42,15,SOFT,buf);
+        ui_label(UI_SANS,x,t+h-42,play_fitting(UI_SANS,15,9,w-2*78,buf),SOFT,buf);
         return;
     }
     if(menu==SCREEN_PAUSED) {
         ui_rect(l,t,w,h,0,fade(0x05080ea6,a));
-        float x=cx-190,y=t+h*.5f-182;
-        ui_rect(x,y,380,364,20,fade(0x0f1622f2,a));
+        const int rows=play_volumes();
+        const float space=rows?rows*34+12.f:0;
+        const float more=space+(play.shop[13]?116:58);
+        float x=cx-190,y=t+(h-more)*.5f-182;
+        ui_rect(x,y,380,364+more,20,fade(0x0f1622f2,a));
         ui_rect(x+34,y+34,40,5,2.5f,fade(play_accent(),a));
-        ui_label(UI_BOLD,x+33,y+76,32,fade(INK,a),"Paused");
-        if(v[P_LEVELS]) {
-            SDL_snprintf(buf,sizeof buf,"Level %d of %d",v[P_LEVEL],v[P_LEVELS]);
-            play_right(UI_SANS,x+346,y+74,16,fade(SOFT,a),buf);
-        }
+        ui_label(UI_BOLD,x+33,y+76,32,fade(INK,a),W(W_PAUSED));
+        if(v[P_LEVELS]) play_right(UI_SANS,x+346,y+74,16,fade(SOFT,a),play_level(buf,sizeof buf));
         // Reserve enough space above Resume for the full objective.
         float size=16;
         PlayLines task=play_lines(UI_SANS,size,play.text[1],312);
         while(task.count>3 && size>12) task=play_lines(UI_SANS,--size,play.text[1],312);
         play_words(task,UI_SANS,x+34,y+104,size,task.count>3?14:21,fade(SOFT,a));
-        play_button(0,x+34,y+156,312,48,scale,a,"Resume");
-        play_button(1,x+34,y+214,312,48,scale,a,v[P_LEVELS]?"Restart level":"Restart");
+        play_button(0,x+34,y+156,312,48,scale,a,W(W_RESUME));
+        play_button(1,x+34,y+214,312,48,scale,a,W(v[P_LEVELS]?W_RESTART_LEVEL:W_RESTART));
         play_button(2,x+34,y+272,312,48,scale,a,leave);
-        play_centre(UI_SANS,cx,y+346,14,fade(SOFT,a),v[P_MUTED]?"Sound is off   /   M":"Sound is on   /   M");
+        for(int i=0;i<rows;i++) play_volume(i,x+24,y+332+i*34,scale,a);
+        if(play.shop[13]) play_button(3+rows,x+34,y+330+space,312,48,scale,a,play.wares[0]);
+        play_button(3+rows+!!play.shop[13],x+34,y+272+more,312,48,scale,a,W(W_CONTROLS));
+        SDL_snprintf(buf,sizeof buf,"%s   /   M",W(v[P_MUTED]?W_SOUND_OFF:W_SOUND_ON));
+        play_centre(UI_SANS,cx,y+346+more,14,fade(SOFT,a),buf);
         return;
     }
     if(menu==SCREEN_CARD) { play_card(l,t,w,h,scale,a); return; }
+    if(menu==SCREEN_SHOP) { play_counter(l,t,w,h,scale,a); return; }
+    if(menu==SCREEN_CONTROLS) { play_keys_page(l,t,w,h,scale); return; }
     bool won=menu==SCREEN_WON;
     ui_rect(l,t,w,h,0,fade(won?0x060b1299:0x12060ab8,a));
     const bool explain=!won && *play.text[5];
@@ -667,12 +973,13 @@ static void play_screens(float l,float t,float w,float h,float scale) {
         play_centre(UI_SANS,cx,y+8,19,fade(0xe3e6ecff,a),play.text[5]);
         y+=30;
     }
-    const char *names[3]={v[P_POINTS]?"SCORE":NULL,NULL,"ELAPSED"};
+    char over[3][32];
+    const char *names[3]={v[P_POINTS]?play_capital(over[0],32,W(W_SCORE)):NULL,NULL,play_capital(over[2],32,W(W_ELAPSED))};
     char stats[3][32]={"","",""};
     play_number(stats[0],sizeof stats[0],v[P_SUM]);
-    if(v[P_LEVELS]) { names[1]="LEVEL"; SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_LEVEL],v[P_LEVELS]); }
-    else if(v[P_TOTAL]>0) { names[1]="COLLECTED"; SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_GOT],v[P_TOTAL]); }
-    else if(v[P_FOES]>0) { names[1]="DEFEATED"; SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_BEATEN],v[P_FOES]); }
+    if(v[P_LEVELS]) { names[1]=play_capital(over[1],32,W(W_LEVEL)); SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_LEVEL],v[P_LEVELS]); }
+    else if(v[P_TOTAL]>0) { names[1]=play_capital(over[1],32,W(W_COLLECTED)); SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_GOT],v[P_TOTAL]); }
+    else if(v[P_FOES]>0) { names[1]=play_capital(over[1],32,W(W_DEFEATED)); SDL_snprintf(stats[1],sizeof stats[1],"%d / %d",v[P_BEATEN],v[P_FOES]); }
     play_time(stats[2],sizeof stats[2],v[P_ELAPSED]);
     int count=(names[0]!=NULL)+(names[1]!=NULL)+1;
     float x=cx-count*83+5;
@@ -691,16 +998,20 @@ static void play_screens(float l,float t,float w,float h,float scale) {
         float at=cx-(back?each+16+430:430)*.5f;
         int i=0;
         if(back) {
-            SDL_strlcpy(buf,"Continue",sizeof buf);
-            if(v[P_BACK]>=0) SDL_snprintf(buf,sizeof buf,"Continue, %d:%02d left",(v[P_BACK]+9)/600,(v[P_BACK]+9)/10%60);
+            SDL_strlcpy(buf,W(W_CONTINUE),sizeof buf);
+            if(v[P_BACK]>=0) {
+                char left[32],full[64];
+                SDL_snprintf(left,sizeof left,"%d:%02d",(v[P_BACK]+9)/600,(v[P_BACK]+9)/10%60);
+                SDL_snprintf(buf,sizeof buf,"%s, %s",W(W_CONTINUE),play_filled(full,sizeof full,W(W_TIME_LEFT),left,NULL));
+            }
             play_button(i++,at,y,each,54,scale,a,buf);
             at+=each+16;
         }
-        play_button(i++,at,y,207,54,scale,a,"Restart level");
-        play_button(i,at+223,y,207,54,scale,a,"Main menu");
+        play_button(i++,at,y,207,54,scale,a,W(W_RESTART_LEVEL));
+        play_button(i,at+223,y,207,54,scale,a,W(W_MAIN_MENU));
         return;
     }
-    play_button(0,cx-222,y,214,54,scale,a,"Play again");
+    play_button(0,cx-222,y,214,54,scale,a,W(W_PLAY_AGAIN));
     play_button(1,cx+8,y,214,54,scale,a,leave);
 }
 
@@ -708,11 +1019,20 @@ static bool play_overlay(void) {
     if(!play.on || !play.hud) return true;
     float scale=fminf(app.vw/1280.f,app.vh/720.f);
     if(scale<=0 || !ui_begin(app.width,app.height,scale)) return false;
+    ui_game_fonts(true);
     float l=app.vx/scale,t=app.vy/scale,w=app.vw/scale,h=app.vh/scale;
     const int *v=play.info;
     play.nbuttons=0;
     // Hits tint the rim of the view. Shield and low health stay readable.
     if(v[P_HURT]>0) ui_shade(l,t,w,h,true,fade(0xf0262cff,v[P_HURT]*.0075f));
+    // Positions come from the same Blood camera as the game.
+    if(v[P_MENU]==SCREEN_NONE && v[P_GUIDE]) {
+        for(int i=P_GUIDE;i<PLAY_INFO;i+=8) {
+            unsigned ink=i==P_GUIDE?0x0a1019ffu:play_accent();
+            ui_triangle(l+v[i],t+v[i+1],l+v[i+2],t+v[i+3],l+v[i+4],t+v[i+5],ink);
+            ui_triangle(l+v[i],t+v[i+1],l+v[i+4],t+v[i+5],l+v[i+6],t+v[i+7],ink);
+        }
+    }
     if(v[P_MENU]==SCREEN_NONE || v[P_MENU]==SCREEN_PAUSED) play_meters(l,t,w,h,scale);
     if(v[P_MENU]==SCREEN_NONE) {
         float y=t+h-78;
@@ -720,8 +1040,23 @@ static bool play_overlay(void) {
             float a=v[P_SAY]/100.f,b=fminf(w-120,ui_measure(UI_BOLD,21,play.text[5])+56);
             ui_rect(l+(w-b)*.5f,y-10*(1-a),b,50,25,fade(0x0a1019d8,a));
             play_centre(UI_BOLD,l+w*.5f,y+32-10*(1-a),21,fade(INK,a),play.text[5]);
+            y-=60;
+        }
+        const char *use=W(play.pad?LABEL_PAD+2:LABEL_ATTACK),*bag=W(play.pad?LABEL_PAD+3:LABEL_BAG);
+        if(play.shop[0]) play_prompt(l+w*.5f,y,use,play.wares[0]);
+        if(play.shop[1]) play_prompt(l+w-30-play_prompt_wide(bag,play.wares[1])*.5f,t+h-78,bag,play.wares[1]);
+        // What is heard, for who does not hear it. An arrow says from which side.
+        for(int i=0,n=0;i<3;i++) {
+            const char *said=play.line[PLAY_HEARD+2-i];
+            if(!*said) continue;
+            const float wide=ui_measure(UI_BOLD,17,said+1)+72,x=l+w-30-wide,top=t+h-132-44*n++;
+            ui_rect(x,top,wide,36,18,0x0a1019d8);
+            play_centre(UI_BOLD,x+wide*.5f,top+24,17,INK,said+1);
+            if(*said=='<') ui_triangle(x+14,top+18,x+25,top+11,x+25,top+25,play_accent());
+            if(*said=='>') ui_triangle(x+wide-14,top+18,x+wide-25,top+11,x+wide-25,top+25,play_accent());
         }
     } else play_screens(l,t,w,h,scale);
+    ui_game_fonts(false);
     ui_end();
     return true;
 }
@@ -766,6 +1101,12 @@ int px_play_capture(int on) {
 
 // One event. -1: not for the game, 0: consumed, otherwise a PLAY_ code. Taps
 // are kept until the next tick, so a press shorter than a frame still counts.
+// Right Shift and J also work as long as nobody changed the key beside them or needs them elsewhere.
+static int play_second(int action,int usual,int second) {
+    if(play.keys[2+action]!=usual) return -1;
+    for(int i=0;i<PLAY_KEYS;i++) if(play.keys[2+i]==second) return -1;
+    return second;
+}
 int play_event(const SDL_Event *e) {
     if(!play.on || !play.hud) return -1;
     bool menu=play.info[P_MENU]!=SCREEN_NONE;
@@ -790,21 +1131,33 @@ int play_event(const SDL_Event *e) {
         play.stick=way;
         return way?way>0?PLAY_DOWN:PLAY_UP:0;
     }
-    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-        switch(e->gbutton.button) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+        const int *pads=play.keys+2+PLAY_KEYS,b=e->gbutton.button;
+        if(menu && play.keys[1]>=0) return b==SDL_GAMEPAD_BUTTON_START?PLAY_BACK:PLAY_PAD_TAKEN+b;
+        if(b==pads[3] && b!=SDL_GAMEPAD_BUTTON_SOUTH && b!=SDL_GAMEPAD_BUTTON_EAST) return PLAY_BAG;
+        if(!menu) {
+            if(b==pads[3]) return PLAY_BAG;
+            for(int i=0;i<3;i++) if(b==pads[i]) { play.tapped|=1u<<i; return 0; }
+        }
+        switch(b) {
         case SDL_GAMEPAD_BUTTON_START: return PLAY_PAUSE;
-        case SDL_GAMEPAD_BUTTON_DPAD_UP: case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return menu?PLAY_UP:0;
-        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return menu?PLAY_DOWN:0;
-        case SDL_GAMEPAD_BUTTON_SOUTH: if(menu) return PLAY_ACCEPT; play.tapped|=1; return 0;
-        case SDL_GAMEPAD_BUTTON_EAST: if(menu) return PLAY_BACK; play.tapped|=2; return 0;
-        case SDL_GAMEPAD_BUTTON_WEST: if(!menu) play.tapped|=4; return 0;
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: return menu?PLAY_UP:0;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return menu?PLAY_DOWN:0;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return menu?PLAY_LEFT:0;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return menu?PLAY_RIGHT:0;
+        case SDL_GAMEPAD_BUTTON_SOUTH: return menu?PLAY_ACCEPT:0;
+        case SDL_GAMEPAD_BUTTON_EAST: return menu?PLAY_BACK:0;
         default: return 0;
         }
+    }
     case SDL_EVENT_MOUSE_MOTION: {
         if(play.grab==GRAB_HELD && !menu) { play.turn[0]+=e->motion.xrel; play.turn[1]+=e->motion.yrel; return 0; }
         if(!play_spot(e->motion.x,e->motion.y,&x,&y)) return -1;
+        // A held button drags the volume that it took.
+        int code=menu && e->motion.state&SDL_BUTTON_LMASK?play_slide(play.info[P_CHOICE],x):0;
+        if(code) return play_volume_at((code-PLAY_SLIDE)/11,NULL)==(code-PLAY_SLIDE)%11?0:code;
         int i=menu?play_over(x,y):-1;
-        return i>=0 && i!=play.info[P_CHOICE]?PLAY_HOVER+i:0;
+        return i>=0 && i!=play.info[P_CHOICE]?(play.info[P_MENU]==SCREEN_CONTROLS?PLAY_ABOVE:PLAY_HOVER)+i:0;
     }
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if(e->button.button==SDL_BUTTON_LEFT) play.mouse=false;
@@ -814,25 +1167,30 @@ int play_event(const SDL_Event *e) {
         if((menu || play.grab!=GRAB_HELD) && !play_spot(e->button.x,e->button.y,&x,&y)) return -1;
         if(e->button.button!=SDL_BUTTON_LEFT) return 0;
         if(!menu && play.grab==GRAB_WAITING) { play_grab(); return 0; } // this click is no attack
-        if(menu) { int i=play_over(x,y); return i>=0?PLAY_CHOOSE+i:0; }
+        if(menu) { int i=play_over(x,y),code=play_slide(i,x); return code?code:i>=0?(play.info[P_MENU]==SCREEN_CONTROLS?PLAY_PICK:PLAY_CHOOSE)+i:0; }
         play.tapped|=4; play.mouse=true;
         return 0;
     case SDL_EVENT_KEY_DOWN: {
         SDL_Keycode k=e->key.key;
         if(e->key.mod&(SDL_KMOD_CTRL|SDL_KMOD_ALT|SDL_KMOD_GUI)) return -1;
-        // Only Escape and B may leave the game. P and Start stop and go on.
+        const int *keys=play.keys+2,code=e->key.scancode;
+        // Only Escape and the bag's key may leave the game. P and Start stop and go on.
         if(k==SDLK_ESCAPE) return e->key.repeat?0:PLAY_BACK;
+        if(menu && play.keys[1]>=0) return e->key.repeat?0:PLAY_TAKEN+code;
         if(k==SDLK_P) return e->key.repeat?0:PLAY_PAUSE;
         if(k==SDLK_M) return e->key.repeat?0:PLAY_MUTE;
         if(k==SDLK_R) return e->key.repeat?0:PLAY_RESTART;
+        if(code==keys[7]) return e->key.repeat?0:PLAY_BAG;
         if(menu) {
-            if(k==SDLK_UP || k==SDLK_W || k==SDLK_LEFT || k==SDLK_A) return PLAY_UP;
-            if(k==SDLK_DOWN || k==SDLK_S || k==SDLK_RIGHT || k==SDLK_D || k==SDLK_TAB) return PLAY_DOWN;
+            if(k==SDLK_UP || k==SDLK_W) return PLAY_UP;
+            if(k==SDLK_LEFT || k==SDLK_A) return PLAY_LEFT;
+            if(k==SDLK_RIGHT || k==SDLK_D) return PLAY_RIGHT;
+            if(k==SDLK_DOWN || k==SDLK_S || k==SDLK_TAB) return PLAY_DOWN;
             if(!e->key.repeat && (k==SDLK_RETURN || k==SDLK_KP_ENTER || k==SDLK_SPACE || k==SDLK_E)) return PLAY_ACCEPT;
         } else if(!e->key.repeat) {
-            if(k==SDLK_SPACE) play.tapped|=1;
-            if(k==SDLK_LSHIFT || k==SDLK_RSHIFT) play.tapped|=2;
-            if(k==SDLK_E || k==SDLK_J) play.tapped|=4;
+            if(code==keys[4]) play.tapped|=1;
+            if(code==keys[5] || code==play_second(5,SDL_SCANCODE_LSHIFT,SDL_SCANCODE_RSHIFT)) play.tapped|=2;
+            if(code==keys[6] || code==play_second(6,SDL_SCANCODE_E,SDL_SCANCODE_J)) play.tapped|=4;
         }
         // Function keys and full screen stay with the host.
         return (k>=SDLK_F1 && k<=SDLK_F12) || k==SDLK_F?-1:0;
@@ -861,19 +1219,19 @@ int px_play_pad(float *axes,size_t n) {
     if(!app.windowed || !play.on) return bits;
     if(SDL_GetKeyboardFocus()==app.window) {
         const bool *k=SDL_GetKeyboardState(NULL);
-        axes[0]=(float)((k[SDL_SCANCODE_D] || k[SDL_SCANCODE_RIGHT])-(k[SDL_SCANCODE_A] || k[SDL_SCANCODE_LEFT]));
-        axes[1]=(float)((k[SDL_SCANCODE_S] || k[SDL_SCANCODE_DOWN])-(k[SDL_SCANCODE_W] || k[SDL_SCANCODE_UP]));
-        if(k[SDL_SCANCODE_SPACE]) held|=1;
-        if(k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT]) held|=2;
-        if(k[SDL_SCANCODE_E] || k[SDL_SCANCODE_J] || play.mouse) held|=4;
+        const int *own=play.keys+2;
+        const int shift=play_second(5,SDL_SCANCODE_LSHIFT,SDL_SCANCODE_RSHIFT),j=play_second(6,SDL_SCANCODE_E,SDL_SCANCODE_J);
+        axes[0]=(float)((k[own[3]] || k[SDL_SCANCODE_RIGHT])-(k[own[1]] || k[SDL_SCANCODE_LEFT]));
+        axes[1]=(float)((k[own[2]] || k[SDL_SCANCODE_DOWN])-(k[own[0]] || k[SDL_SCANCODE_UP]));
+        if(k[own[4]]) held|=1;
+        if(k[own[5]] || (shift>=0 && k[shift])) held|=2;
+        if(k[own[6]] || (j>=0 && k[j]) || play.mouse) held|=4;
     }
     if(play.pad) {
         play_stick(SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,axes);
         axes[0]+=(float)(SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_DPAD_RIGHT)-SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_DPAD_LEFT));
         axes[1]+=(float)(SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_DPAD_DOWN)-SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_DPAD_UP));
-        if(SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_SOUTH)) held|=1;
-        if(SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_EAST)) held|=2;
-        if(SDL_GetGamepadButton(play.pad,SDL_GAMEPAD_BUTTON_WEST)) held|=4;
+        for(int i=0;i<3;i++) if(SDL_GetGamepadButton(play.pad,(SDL_GamepadButton)play.keys[2+PLAY_KEYS+i])) held|=1<<i;
     }
     play.stale=play.info[P_MENU]!=SCREEN_NONE?held:play.stale&held;
     return bits|(held&~play.stale);

@@ -18,6 +18,7 @@ pub struct Gameplay {
     priv scenery:Vec<SceneryChoice> = []
     texts:Vec<str> = []
     lamps:Vec<[i32;11]> = []    // lights that objects carry, play/lamps.blood
+    systems:Vec<play.Table> = [] // optional systems, play/systems.blood
 }
 
 priv fn rule_id(g:Gameplay,i:u64) -> i32 {
@@ -41,10 +42,16 @@ pub fn game_equal(a:Gameplay,b:Gameplay) -> bool {
     a.lamps==b.lamps && same_game_rules(a,b)
 }
 
+priv fn same_systems(a:Vec<play.Table>,b:Vec<play.Table>) -> bool {
+    if a.len()!=b.len() { return false }
+    for i in 0u64..a.len() { if a[i].kind!=b[i].kind || a[i].rows!=b[i].rows { return false } }
+    true
+}
+
 // Lights have independent stable placement IDs. Rules and text still form
 // a single graph because rules can reference text by index.
 priv fn same_game_rules(a:Gameplay,b:Gameplay) -> bool {
-    if a.components.len()!=b.components.len() || a.rules.len()!=b.rules.len() { return false }
+    if a.components.len()!=b.components.len() || a.rules.len()!=b.rules.len() || !same_systems(a.systems,b.systems) { return false }
     for i in 0u64..48u64 { if a.settings[i]!=b.settings[i] { return false } }
     for i in 0u64..a.components.len() {
         for k in 0u64..15u64 { if a.components[i][k]!=b.components[i][k] { return false } }
@@ -108,6 +115,7 @@ priv fn encode_game_scene(scene:Layout,s:Settings) -> str {
         for k in 1u64..play.LAMP_COLUMNS { out.push(" ${row[k]}") }
         out.push("\n")
     }
+    out.push(play.write_systems(g.systems))
     out
 }
 
@@ -151,7 +159,7 @@ priv fn parse_game_scene(text:str,mut scene:Layout,mut s:Settings) -> bool {
     let doc=play.parse(text) ?? return false
     if doc.items.len()!=count { return false }
     next.game=Gameplay { settings:doc.settings,components:doc.components.clone(),rules:doc.rules.clone(),
-        rule_ids:doc.rule_ids.clone(),next_rule_id:doc.next_rule_id,texts:doc.texts.clone(),lamps:doc.lamps.clone() }
+        rule_ids:doc.rule_ids.clone(),next_rule_id:doc.next_rule_id,texts:doc.texts.clone(),lamps:doc.lamps.clone(),systems:doc.systems.clone() }
     scene=move next
     s.exposure=exposure
     s.sun=sun
@@ -164,7 +172,7 @@ pub fn game_doc(scene:Layout) -> play.Doc {
     let doc=play.Doc { settings:scene.game.settings,components:scene.game.components.clone(),
                        rules:scene.game.rules.clone(),texts:Vec.filled(play.MAX_TEXTS,""),
                        rule_ids:scene.game.rule_ids.clone(),next_rule_id:next_rule(scene.game),
-                       lamps:scene.game.lamps.clone() }
+                       lamps:scene.game.lamps.clone(),systems:scene.game.systems.clone() }
     for i in 0u64..play.MAX_TEXTS { doc.texts[i]=text_at(scene.game,i) }
     for i in 0u64..scene.count {
         let p=scene.items[i]
@@ -235,6 +243,8 @@ priv fn game_light_field(mut j:Journey,id:i32,column:i32,value:i32) -> bool {
 
 priv fn game_copy(mut g:Gameplay,from:i32,to:i32) {
     if from<=0 { return }
+    let old=g.systems.clone()
+    play.systems_copy(mut g.systems,old,[(from,to)])
     for i in 0u64..g.lamps.len() {
         let row=g.lamps[i]
         if row[0]==from { row[0]=to; lamp_set(mut g,to,.Some(row)); break }
@@ -248,6 +258,7 @@ priv fn game_copy(mut g:Gameplay,from:i32,to:i32) {
 // Links to a removed placement become 0. The checker then names what broke.
 priv fn game_forget(mut g:Gameplay,id:i32) {
     lamp_set(mut g,id,.None)
+    play.systems_forget(mut g.systems,id)
     if component_of(g,id) is .Some(i) { let _=g.components.remove(i) ?? return }
     for i in 0u64..g.components.len() {
         if g.components[i][COLUMN_LINK]==id { g.components[i][COLUMN_LINK]=0 }
@@ -255,11 +266,11 @@ priv fn game_forget(mut g:Gameplay,id:i32) {
     for k in [9u64,44] { if g.settings[k]==id { g.settings[k]=0 } }
     for i in 0u64..g.rules.len() {
         // A missing shop must not turn into a purchase anywhere.
-        if g.rules[i][1]==id && g.rules[i][0]!=play.ON_PHASE && !play.surface_event(g.rules[i][0]) && !play.inventory_event(g.rules[i][0]) { g.rules[i][1]=0 }
+        if g.rules[i][1]==id && g.rules[i][0]!=play.ON_PHASE && !play.surface_event(g.rules[i][0]) && !play.inventory_event(g.rules[i][0]) && !play.offer_event(g.rules[i][0]) { g.rules[i][1]=0 }
         // Zero means Player for bursts. Keep the stale ID visible until
         // the author repairs the rule or undoes the deletion.
         // Streamed scenery belongs to a separate ID space.
-        if g.rules[i][4]==id && g.rules[i][3]!=play.PARTICLE_BURST && g.rules[i][3]!=play.REMOVE_SCENERY { g.rules[i][4]=0 }
+        if g.rules[i][4]==id && g.rules[i][3]!=play.PARTICLE_BURST && !play.world_action(g.rules[i][3]) { g.rules[i][4]=0 }
     }
 }
 
@@ -370,44 +381,78 @@ pub fn game_rule(mut j:Journey,index:i32,column:i32,value:i32) -> bool {
     if index.to_u64()>=g.rules.len() { return false }
     let r=g.rules[index.to_u64()]
     // Only the square picker binds the streamed ID and location together.
-    if r[3]==play.REMOVE_SCENERY && (column==4 || column==5) { return false }
+    if play.world_action(r[3]) && (column==4 || column==5) { return false }
     if column==1 && r[0]==play.ON_PHASE { if value>play.RULE_HIGH[5] { return false } }
     else if (column==1 || column==4) && value!=0 && !placement_exists(j.editor.scene,value) { return false }
     if column==2 && r[0]==play.LANDING && (value<0 || value>400) { return false }
     if column==2 && r[0]==play.FOOTSTEP && (value<0 || value>2) { return false }
     if column==2 && play.inventory_event(r[0]) && (value<1 || value>play.ITEM_LIMIT.to_i32()) { return false }
-    if column==5 && r[3]==play.PARTICLE_BURST && (value<0 || value>8) { return false }
+    if column==2 && play.offer_event(r[0]) && !play.offer_price(r[0],value) { return false }
+    if column==4 && (play.light_action(r[3]) || r[3]==play.FLASH) && value!=0 { return false }
+    if column==5 && ((play.light_action(r[3]) && value<0) || (r[3]==play.FLASH && value!=0)) { return false }
+    if column==5 && r[3]==play.PARTICLE_BURST && (value<0 || value>=play.OWN_EFFECT+play.EFFECT_MOST.to_i32()) { return false }
     if column==5 && play.set_by(r[3]) is .Some(k) && (value<play.SETTING_LOW[k] || value>play.SETTING_HIGH[k]) { return false }
     if r[column.to_u64()]!=value && (column==0 || column==3) {
         // A new event or action starts with numbers that do something.
-        if column==0 { r[1]=if value==play.ON_PHASE { 1 } else { 0 }; r[2]=if play.inventory_event(value) { 1 } else { match value { 7 => 50, 8 => 1, 9 => 300, _ => 0 } } }
-        else if !start_action(mut g,mut r,value) { return false }
+        if column==0 && play.offer_event(value) {
+            if !start_offer(mut g,mut r,value) { return false }
+        } else if column==0 {
+            // The words of an offer mean nothing to other rules.
+            if play.offer_event(r[0]) && r[3]!=5 { r[6]=0 }
+            r[1]=if value==play.ON_PHASE { 1 } else { 0 }; r[2]=if play.inventory_event(value) { 1 } else { match value { 7 => 50, 8 => 1, 9 => 300, _ => 0 } }
+        } else if play.world_action(value) {
+            // The square picker has bound the target. Taking away and giving back use the same one.
+            if !play.world_action(r[3]) { return false }
+        } else if !start_action(mut g,mut r,value) { return false }
     }
+    let left=g.rules[index.to_u64()][6]
     r[column.to_u64()]=value
     g.rules[index.to_u64()]=r
+    // Trying out events and actions must not use up the messages. Only words
+    // that nobody wrote go: the same edit put them there or an earlier one.
+    if left>=6 && r[6]!=left && !text_said(g,left,play.MAX_RULES) {
+        let words=text_at(g,left.to_u64())
+        if words==OFFER_WORDS || words==SAY_WORDS { put_text(mut g,left.to_u64(),"") }
+    }
     commit_game(mut j,move g)
 }
+
+priv const OFFER_WORDS:str = "New offer: what it does"
+priv const SAY_WORDS:str = "Here we go!"
 
 // Empty is different from unreferenced. A message may be kept for a later
 // rule or read directly by a game's Blood code.
 priv fn free_message(g:Gameplay) -> Option<u64> {
     for i in 6u64..play.MESSAGES_END {
-        if text_at(g,i).is_empty() && !text_said(g,i.to_i32(),play.MAX_RULES) { return .Some(i) }
+        if text_at(g,i).is_empty() && text_at(g,i+play.TEXT_SET).is_empty() && !text_said(g,i.to_i32(),play.MAX_RULES) { return .Some(i) }
     }
     .None
 }
 
+// Something to buy or choose. It needs words, and keeps shop and price when only the good changes.
+priv fn start_offer(mut g:Gameplay,mut r:[i32;7],value:i32) -> bool {
+    if !play.offer_event(r[0]) { r[1]=0; r[2]=0 }
+    r[2]=if play.offer_slot(value)<0 { 0 } else { std.num.clamp(r[2],1i32,play.ITEM_LIMIT.to_i32()) }
+    if r[6]<6 {
+        let i=free_message(g) ?? return false
+        put_text(mut g,i,OFFER_WORDS)
+        r[6]=i.to_i32()
+    }
+    true
+}
+
 priv fn start_action(mut g:Gameplay,mut r:[i32;7],value:i32) -> bool {
-    if value<1 || value>play.RULE_HIGH[3] || value==play.REMOVE_SCENERY { return false }
+    if value<1 || value>play.RULE_HIGH[3] || play.world_action(value) { return false }
     r[3]=value
     r[4]=0
     r[5]=match value { 6 => 10, 7 | 8 => 1, 11 => 50, 14 => 1, 15 => 100, play.PLAY_SOUND | play.LOOP_SOUND => 1, _ => 0 }
     if play.inventory_action(value) { r[5]=1 }
     if play.set_by(value) is .Some(k) { r[5]=match k { 6 => 25, 8 => play.BY_MELEE, _ => play.SETTING_DEFAULT[k] } }
-    r[6]=0
-    if value==5 {
+    let labelled=play.offer_event(r[0]) && r[6]>=6
+    if !labelled { r[6]=0 }
+    if value==5 && !labelled {
         let i=free_message(g) ?? return false
-        put_text(mut g,i,"Here we go!")
+        put_text(mut g,i,SAY_WORDS)
         r[6]=i.to_i32()
     }
     true
@@ -415,7 +460,7 @@ priv fn start_action(mut g:Gameplay,mut r:[i32;7],value:i32) -> bool {
 
 // Does any rule but the one in row `but` say this message?
 priv fn text_said(g:Gameplay,text:i32,but:u64) -> bool {
-    for i in 0u64..g.rules.len() { if i!=but && g.rules[i][3]==5 && g.rules[i][6]==text { return true } }
+    for i in 0u64..g.rules.len() { if i!=but && (g.rules[i][3]==5 || play.offer_event(g.rules[i][0])) && g.rules[i][6]==text { return true } }
     false
 }
 
@@ -444,12 +489,13 @@ priv fn bind_scenery(mut j:Journey,index:i32,choice:SceneryChoice) -> bool {
         let i=index.to_u64()
         if i>=g.rules.len() || g.rule_ids[i]!=choice.rule { return false }
         for k in 0u64..3 { row[k]=g.rules[i][k] }
+        if play.world_action(g.rules[i][3]) { row[3]=g.rules[i][3] }
         g.rules[i]=row
     }
     let keep:Vec<SceneryChoice> = []
     for prior in g.scenery {
         if prior.rule==choice.rule { continue }
-        if rule_row(g,prior.rule) is .Some(i) && g.rules[i][3]==play.REMOVE_SCENERY { keep.push(prior) }
+        if rule_row(g,prior.rule) is .Some(i) && play.world_action(g.rules[i][3]) { keep.push(prior) }
     }
     keep.push(choice)
     if game_equal(g,j.editor.scene.game) {

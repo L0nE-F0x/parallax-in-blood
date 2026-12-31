@@ -102,7 +102,9 @@ test "burst target and preset must resolve before play" {
     when(mut d,1,0,0,PARTICLE_BURST,17,8,0)
     assert check(d)[0].code=="rule_target"
     d.rules[0][4]=0
-    d.rules[0][5]=9
+    d.rules[0][5]=9          // an effect of the author that no row describes
+    assert check(d)[0].code=="rule_target"
+    d.rules[0][5]=25
     assert check(d)[0].code=="range"
     d.rules[0][5]= -1
     assert check(d)[0].code=="range"
@@ -124,4 +126,35 @@ test "health is a threshold even on the first tick and when damage overshoots" {
         burst_tick(mut t,s,false)
         assert t.active==1 && t.added==0
     }
+}
+
+test "the ring of a splash stays on the water, and lies on its surface" {
+    let (s,_)=flood(stream_doc(-2))
+    soak(mut s,600)
+    // The middle of the brook, and a place far from any water.
+    let wet=[0.0f64;2]
+    let wide=0.0f64
+    for iz in -40i32..41 { for ix in -40i32..41 {
+        let (x,z)=(ix.to_f64()*0.4,iz.to_f64()*0.4)
+        let e=Emission { preset:7,object:1,x,z }
+        afloat(s,mut e)
+        if e.reach<9.0 && e.reach>wide { wide=e.reach; wet=[x,z] }
+    } }
+    assert wide>0.5 && wide<3.3
+    let e=Emission { preset:7,object:1,x:wet[0],y:-1.0,z:wet[1] }
+    afloat(s,mut e)
+    let here=water_at(s,wet[0],wet[1])
+    assert here.there && (e.top-here.level).abs()<0.001
+    for i in 0u64..24 {
+        let a=i.to_f64()*std.f64.PI/12.0
+        assert water_at(s,wet[0]+a.cos()*(e.reach-0.3),wet[1]+a.sin()*(e.reach-0.3)).there
+    }
+    let rows=[0.0f32;720]
+    for age in 0u32..70 {
+        let n=emit_layer(e,age,false,mut rows)
+        for i in 0u64..n { if i==n-1 { assert rows[i*10+3].to_f64()<=e.reach+0.001 } }
+    }
+    let dry=Emission { preset:7,object:1,x:300.0,z:300.0 }
+    afloat(s,mut dry)
+    assert dry.reach==9.0 && dry.top==dry.y
 }

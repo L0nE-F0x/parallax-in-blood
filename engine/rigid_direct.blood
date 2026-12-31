@@ -1,0 +1,237 @@
+namespace engine
+
+// Pins and hinges at once, not one after the other. Passes over a row of
+// planks need the square of its length before they agree, and until then a
+// bridge swings like a rubber band. So the rows of all these joints are solved
+// together, as chain_solve.blood does for its trees: here with blocks of five
+// for any mesh of joints, in an order that keeps the blocks between them few.
+priv const ALL_JOINTS:u64 = 18446744073709551615
+
+priv struct JointRows {
+    joint:u64                       // in the list of the world
+    r:[f64;3]
+    s:[f64;3]
+    u:[f64;3]                       // across the axis of a hinge
+    v:[f64;3]
+    later:u64 = 0                   // neighbours that are eliminated after it
+    y:[f64;5] = [0.0;5]
+}
+
+priv struct JointSystem {
+    rows:Vec<JointRows> = []        // in the order of elimination
+    at:Vec<i32> = []                // rows × rows, which block couples two of them
+    blocks:Vec<[f64;25]> = []
+    inverse:Vec<[f64;25]> = []
+}
+
+/// Which joints take part, in an order that joins few others: always the one
+/// with the fewest neighbours that are left.
+priv fn direct_order(joints:Vec<RigidJoint>,frames:Vec<BodyFrame>,active:[bool;64],mut sys:JointSystem) {
+    sys.rows.clear()
+    let list:Vec<u64> = []
+    for i in 0u64..joints.len() { if active[i] && (joints[i].kind==JOINT_HINGE || joints[i].kind==JOINT_PIN) { list.push(i) } }
+    let n=list.len()
+    let near=[0u64;64]
+    for i in 0u64..n { for k in 0u64..n {
+        let (p,q)=(joints[list[i]],joints[list[k]])
+        let shared=(frames[p.a].inv_mass>0.0 && (p.a==q.a || p.a==q.b)) || (frames[p.b].inv_mass>0.0 && (p.b==q.a || p.b==q.b))
+        if i!=k && shared { near[i]|=1u64<<k.to_u32() }
+    } }
+    let left=if n==64 { ALL_JOINTS } else { (1u64<<n.to_u32())-1 }
+    let place=[0u64;64]
+    let after=[0u64;64]
+    for step in 0u64..n {
+        let best=64u64
+        let few=65u64
+        for i in 0u64..n {
+            if (left>>i.to_u32())&1==0 { continue }
+            let c=(near[i]&left).popcount()
+            if c<few { few=c; best=i }
+        }
+        left&=(1u64<<best.to_u32())^ALL_JOINTS
+        place[best]=step
+        after[step]=near[best]&left
+        for i in 0u64..n { if (after[step]>>i.to_u32())&1==1 { near[i]|=after[step]&((1u64<<i.to_u32())^ALL_JOINTS) } }
+        sys.rows.push(JointRows { joint:list[best],r:[0.0;3],s:[0.0;3],u:[0.0;3],v:[0.0;3] })
+    }
+    // From positions in the list to places in the order.
+    sys.at.clear()
+    sys.blocks.clear()
+    sys.inverse.clear()
+    for _ in 0u64..n*n { sys.at.push(-1) }
+    for k in 0u64..n {
+        sys.inverse.push([0.0;25])
+        for i in 0u64..n {
+            if (after[k]>>i.to_u32())&1==0 { continue }
+            let p=place[i]
+            sys.rows[k].later|=1u64<<p.to_u32()
+            sys.at[p*n+k]=sys.blocks.len().to_i32()
+            sys.blocks.push([0.0;25])
+        }
+    }
+}
+
+// Five unit impulses of joint `from` on one body, as seen by joint `to`.
+priv fn direct_couple(mut out:[f64;25],f:BodyFrame,arm:[f64;3],q:JointRows,hinge_q:bool,back:[f64;3],p:JointRows,hinge_p:bool,sign:f64) {
+    if f.inv_mass==0.0 { return }
+    for c in 0u64..5 {
+        let v=[0.0f64;3]
+        let spin=[0.0f64;3]
+        if c<3 {
+            v[c]=f.inv_mass
+            let e=[0.0f64;3]
+            e[c]=1.0
+            spin=angular_delta(f,bx(back,e))
+        } else {
+            if !hinge_p { break }
+            spin=angular_delta(f,if c==3 { p.u } else { p.v })
+        }
+        let speed=plus3(v,bx(spin,arm),1.0)
+        for i in 0u64..3 { out[i*5+c]+=sign*speed[i] }
+        if hinge_q {
+            out[15+c]+=sign*bd(q.u,spin)
+            out[20+c]+=sign*bd(q.v,spin)
+        }
+    }
+}
+
+priv fn block_product(a:[f64;25],b:[f64;25],mut out:[f64;25],transposed:bool) {
+    for i in 0u64..5 { for j in 0u64..5 {
+        let x=0.0f64
+        for k in 0u64..5 { x+=a[i*5+k]*(if transposed { b[j*5+k] } else { b[k*5+j] }) }
+        out[i*5+j]=x
+    } }
+}
+
+// The inverse of a symmetric positive block. A row that says nothing new,
+// as the last hinge of a closed ring, is held by a trace of softness.
+priv fn block_inverse(a:[f64;25]) -> [f64;25] {
+    let m=a
+    let out=[0.0f64;25]
+    for i in 0u64..5 { out[i*6]=1.0; m[i*6]=m[i*6]*1.000001+1e-12 }
+    for c in 0u64..5 {
+        let pivot=m[c*6]
+        let k=if pivot>1e-14 { 1.0/pivot } else { 0.0 }
+        for j in 0u64..5 { m[c*5+j]*=k; out[c*5+j]*=k }
+        for i in 0u64..5 {
+            let t=m[i*5+c]
+            if i==c || t==0.0 { continue }
+            for j in 0u64..5 { m[i*5+j]-=t*m[c*5+j]; out[i*5+j]-=t*out[c*5+j] }
+        }
+    }
+    out
+}
+
+/// Arms, axes and the factors of the system where the bodies are now.
+priv fn direct_factor(boxes:Vec<BoxBody>,frames:Vec<BodyFrame>,joints:Vec<RigidJoint>,mut sys:JointSystem) {
+    let n=sys.rows.len()
+    for k in 0u64..n {
+        let j=joints[sys.rows[k].joint]
+        sys.rows[k].r=turned3(boxes[j.a].rotation,j.at)
+        sys.rows[k].s=turned3(boxes[j.b].rotation,j.to)
+        if j.kind==JOINT_HINGE {
+            let (u,v)=across(turned3(boxes[j.b].rotation,j.axis_b))
+            sys.rows[k].u=u
+            sys.rows[k].v=v
+        }
+    }
+    for k in 0u64..n {
+        let p=joints[sys.rows[k].joint]
+        let hinge_p=p.kind==JOINT_HINGE
+        let own=[0.0f64;25]
+        direct_couple(mut own,frames[p.a],sys.rows[k].r,sys.rows[k],hinge_p,sys.rows[k].r,sys.rows[k],hinge_p,1.0)
+        direct_couple(mut own,frames[p.b],sys.rows[k].s,sys.rows[k],hinge_p,sys.rows[k].s,sys.rows[k],hinge_p,1.0)
+        if !hinge_p { own[18]=1.0; own[24]=1.0 }
+        sys.inverse[k]=own
+        for i in k+1..n {
+            let at=sys.at[i*n+k]
+            if at<0 { continue }
+            let q=joints[sys.rows[i].joint]
+            let hinge_q=q.kind==JOINT_HINGE
+            let x=[0.0f64;25]
+            if p.a==q.a { direct_couple(mut x,frames[p.a],sys.rows[i].r,sys.rows[i],hinge_q,sys.rows[k].r,sys.rows[k],hinge_p,1.0) }
+            if p.a==q.b { direct_couple(mut x,frames[p.a],sys.rows[i].s,sys.rows[i],hinge_q,sys.rows[k].r,sys.rows[k],hinge_p,-1.0) }
+            if p.b==q.a { direct_couple(mut x,frames[p.b],sys.rows[i].r,sys.rows[i],hinge_q,sys.rows[k].s,sys.rows[k],hinge_p,-1.0) }
+            if p.b==q.b { direct_couple(mut x,frames[p.b],sys.rows[i].s,sys.rows[i],hinge_q,sys.rows[k].s,sys.rows[k],hinge_p,1.0) }
+            sys.blocks[at.to_u64()]=x
+        }
+    }
+    let next:Vec<u64> = Vec.with_capacity(64)
+    for k in 0u64..n {
+        sys.inverse[k]=block_inverse(sys.inverse[k])
+        next.clear()
+        for i in k+1..n { if (sys.rows[k].later>>i.to_u32())&1==1 { next.push(i) } }
+        for i in next {
+            let a=sys.blocks[sys.at[i*n+k].to_u64()]
+            let l=[0.0f64;25]
+            block_product(a,sys.inverse[k],mut l,false)
+            for j in next {
+                if j>i { break }
+                let x=[0.0f64;25]
+                block_product(l,sys.blocks[sys.at[j*n+k].to_u64()],mut x,true)
+                if i==j { for c in 0u64..25 { sys.inverse[i][c]-=x[c] } }
+                else { let at=sys.at[i*n+j].to_u64(); for c in 0u64..25 { sys.blocks[at][c]-=x[c] } }
+            }
+        }
+        // Keep the factor in place of the block, now that nobody reads it.
+        for i in next {
+            let at=sys.at[i*n+k].to_u64()
+            let l=[0.0f64;25]
+            block_product(sys.blocks[at],sys.inverse[k],mut l,false)
+            sys.blocks[at]=l
+        }
+    }
+}
+
+/// Impulses that stop every pin and hinge from coming apart, all at once.
+priv fn direct_solve(mut boxes:[BoxBody],frames:Vec<BodyFrame>,mut joints:Vec<RigidJoint>,mut sys:JointSystem,mend:bool) {
+    let n=sys.rows.len()
+    let pull=if mend { 30.0 } else { 0.0 }
+    for k in 0u64..n {
+        let q=sys.rows[k].clone()
+        let j=joints[q.joint]
+        let (a,b)=(boxes[j.a],boxes[j.b])
+        let speed=relative_speed(a,b,q.r,q.s)
+        let y=[0.0f64;5]
+        if mend {
+            let (p,o)=joint_ends(a,b,j)
+            speed=plus3(speed,sub3(o,p),pull)
+        }
+        for c in 0u64..3 { y[c]=speed[c] }
+        if j.kind==JOINT_HINGE {
+            let spin=sub3(b.spin,a.spin)
+            if mend { spin=plus3(spin,bx(turned3(b.rotation,j.axis_b),turned3(a.rotation,j.axis)),-pull) }
+            y[3]=bd(q.u,spin)
+            y[4]=bd(q.v,spin)
+        }
+        sys.rows[k].y=y
+    }
+    for k in 0u64..n {
+        let y=sys.rows[k].y
+        for i in k+1..n {
+            if (sys.rows[k].later>>i.to_u32())&1==0 { continue }
+            let l=sys.blocks[sys.at[i*n+k].to_u64()]
+            for r in 0u64..5 { for c in 0u64..5 { sys.rows[i].y[r]-=l[r*5+c]*y[c] } }
+        }
+    }
+    for back in 0u64..n {
+        let k=n-1-back
+        let y=sys.rows[k].y
+        let x=[0.0f64;5]
+        for r in 0u64..5 { for c in 0u64..5 { x[r]+=sys.inverse[k][r*5+c]*y[c] } }
+        for i in k+1..n {
+            if (sys.rows[k].later>>i.to_u32())&1==0 { continue }
+            let l=sys.blocks[sys.at[i*n+k].to_u64()]
+            for r in 0u64..5 { for c in 0u64..5 { x[c]-=l[r*5+c]*sys.rows[i].y[r] } }
+        }
+        sys.rows[k].y=x
+    }
+    for k in 0u64..n {
+        let q=sys.rows[k].clone()
+        let j=joints[q.joint]
+        let now=JointNow { ma:frames[j.a].inv_mass,mb:frames[j.b].inv_mass,r:q.r,s:q.s,apart:[0.0;3] }
+        joint_push(mut boxes,frames,j,now,[q.y[0],q.y[1],q.y[2]])
+        if j.kind==JOINT_HINGE { joint_twist(mut boxes,frames,j,plus3(scale3(q.u,q.y[3]),q.v,q.y[4])) }
+        for c in 0u64..5 { joints[q.joint].push[c]+=q.y[c] }
+    }
+}

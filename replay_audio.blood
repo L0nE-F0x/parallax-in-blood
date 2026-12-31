@@ -4,9 +4,10 @@ namespace parallax
 // then a WAV go to stdout. There is no output path, window or audio device.
 priv const PREVIEW_TICKS:u64 = 360
 priv const PREVIEW_FILES:u64 = 32*1024*1024
-priv const MIX_TICK:u64 = 200               // 24 kHz / 120 Hz
+priv const PREVIEW_MUSIC:u64 = 128*1024*1024
+priv const MIX_TICK:u64 = 400               // 48 kHz / 120 Hz
 priv const MIX_NOTES:u64 = 24
-priv const MIX_BUDGET:u64 = 24000000        // weighted frames, including pre-roll
+priv const MIX_BUDGET:u64 = 240000000       // weighted frames, including pre-roll
 
 priv fn audio_problem(why:str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(why)
@@ -17,13 +18,13 @@ priv fn audio_cue(code:i32) -> str {
     if code==16 { return "spark" }
     if code==17 { return "message" }
     if code==21 { return "clock" }
-    if code>0 && code<20 { CUE_NAMES[code.to_u64()] } else { "" }
+    if code>0 && code<27 { CUE_NAMES[code.to_u64()] } else { "" }
 }
 
 priv fn cue_filter(name:str) -> Option<i32> {
     if name=="all" { return .Some(0) }
     if !name.is_empty() {
-        for i in 1i32..22 {
+        for i in 1i32..27 {
             if name==audio_cue(i) { return .Some(i) }
         }
     }
@@ -31,24 +32,24 @@ priv fn cue_filter(name:str) -> Option<i32> {
 }
 
 /// Read the player format with the same limits and decoder as clips_host.
-/// This short offline run keeps complete effects and voices. It never loads
-/// a soundtrack. Reject the size before allocating or reading any PCM.
+/// This short offline run keeps complete files. Reject the size before
+/// allocating or reading any PCM.
 priv fn preview_clips(mut clips:Clips,root:str) -> str needs { std.sys.Fs } {
-    let remaining=PREVIEW_FILES
+    let left=[PREVIEW_FILES,PREVIEW_MUSIC]
     for i in 0u64..clips.files.len() {
         let kind=clips.files[i].kind
-        if kind==MUSIC { continue }
+        let pot=if kind==MUSIC { 1u64 } else { 0u64 }
         let id=clips.files[i].id
         let why="Cannot read sound $id. Reimport its WAV with project_sound."
         let path=project_file(root,clips.files[i].path) ?? return why
         let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return why
         let bytes=std.sys.Fs.size(fd) ?? (PREVIEW_FILES+1)
-        if bytes>remaining {
+        if bytes>left[pot] {
             std.sys.Fs.close(move fd) ?? return why
-            return "Replay audio exceeds 32 MiB of effects and voices. Select one cue."
+            return if kind==MUSIC { "Replay music exceeds 128 MiB. Select one cue." } else { "Replay audio exceeds 32 MiB of effects and voices. Select one cue." }
         }
-        remaining-=bytes
-        let piece=read_open(fd,ClipJob { root:"",path:"",file:i,ticket:0,kind,at:0,from:0,frames:120*48000 })
+        left[pot]-=bytes
+        let piece=read_open(fd,ClipJob { root:"",path:"",file:i,ticket:0,kind,at:0,from:0,frames:600*48000 })
         std.sys.Fs.close(move fd) ?? return why
         let (form,data)=piece ?? return why
         if data.len()+soundfile.HEADER!=bytes || data.len()!=form.frames*2*form.channels.to_u64() { return why }
@@ -59,8 +60,8 @@ priv fn preview_clips(mut clips:Clips,root:str) -> str needs { std.sys.Fs } {
     ""
 }
 
-priv fn replay_audio(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
-    if words.len()!=6 { return audio_problem("Expected --replay-audio ROOT SEED FROM TICKS all|CUE.") }
+priv fn replay_audio(words:Vec<str>) -> u8 needs { Desktop,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    if words.len()!=6 && words.len()!=8 { return audio_problem("Expected --replay-audio ROOT SEED FROM TICKS all|CUE [WORLD_ROOT NAME.world].") }
     let root=words[1]
     let seed=std.num.parse_u64(words[2]) ?? 4294967296
     let first=std.num.parse_u64(words[3]) ?? (PLAN_TICKS+1)
@@ -74,7 +75,12 @@ priv fn replay_audio(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     let raw=std.sys.Fs.read_regular_bounded_nofollow(file,65536) ?? return audio_problem("Use one packed grid level.")
     let payload=std.bytes.Bytes.into_vec(move raw)
     let doc=play.payload_scene(payload) ?? return audio_problem("Invalid game.bin. Pack one grid level.")
-    if play.world_hash(payload)!=[0u8;32] { return audio_problem("Audio preview needs a grid level.") }
+    let world:Vec<regions.World> = []
+    if play.world_hash(payload)!=[0u8;32] || words.len()==8 {
+        if words.len()!=8 { return audio_problem("Name the large world of this level.") }
+        world=match world_index(words[6],words[7]) { .Ok(w) => w, .Err(why) => return audio_problem(why) }
+        if world[0].hash!=play.world_hash(payload) { return audio_problem("The large world changed since the game was packed.") }
+    }
     let plan=project_text(root,"plan.json",8388608) ?? return audio_problem("Cannot read plan.json. Use up to 8 MiB.")
     let steps:Vec<PlanStep> = []
     let wrong=read_plan(plan,mut steps)
@@ -85,10 +91,22 @@ priv fn replay_audio(words:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     let issue=preview_clips(mut clips,root)
     if !issue.is_empty() { return audio_problem(issue) }
     let h=PlayHost { doc:move doc,payload:move payload }
-    if !host_restart(mut h,seed.to_u32()) { return audio_problem("Could not start the audio replay.") }
+    if words.len()==8 {
+        h.world=words[7].clone()
+        h.land=squares.land_of(world[0])
+        h.land_at=h.world.clone()
+    }
+    // The code of the project lies in ROOT/game, and its program where a build has left it.
+    let code=Code.new()
+    defer Code.close(move code)
+    let why=code_open(mut h,mut code,root,if words.len()==8 { words[6] } else { root })
+    if !why.is_empty() { return audio_problem(why) }
+    if !own_restart(mut h,mut code,seed.to_u32()) { return audio_problem(if code.problem.is_empty() { "Could not start the audio replay." } else { code.problem }) }
     let m=ReplayMix { first,stop:first+ticks,only,clips:move clips }
-    let error=render_preview(mut m,mut h,steps)
-    if !error.is_empty() { return audio_problem(error) }
+    m.clips.work.metered=true
+    if only==0 { m.tune=music_start(h.doc.settings[38],h.doc.settings[39]) }
+    let error=render_preview(mut m,mut h,mut code,steps,world,if words.len()==8 { "${words[6]}/${words[7]}" } else { "" })
+    if !error.is_empty() { return audio_problem(if code.problem.is_empty() { error } else { code.problem }) }
     let wav=m.wave.view_of()
     let measured=soundfile.measure(wav) ?? return audio_problem("Could not measure the mixed audio.")
     if measured.form.frames!=MIX_TICK*ticks { return audio_problem("The preview was interrupted.") }

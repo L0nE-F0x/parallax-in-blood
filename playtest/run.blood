@@ -2,8 +2,8 @@ namespace playtest
 
 // One game being played, with the notes both replay and pilot report.
 // 20 and 21 are the players' own cues, 22 to 25 are kept for sounds and light.
-priv const EVENT_NAMES:[str;26] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open",
-    "checkpoint","key","power","spawn","spark","message","push","respawn","20","21","sound_at","sound","sound_end","flash"]
+priv const EVENT_NAMES:[str;27] = ["","dash","collect","hit","defeat","press","win","lose","shoot","jump","land","open",
+    "checkpoint","key","power","spawn","spark","message","push","respawn","20","21","sound_at","sound","sound_end","flash","buy"]
 
 @derive(Copy) priv struct Hurt { tick:u32, id:u32, x:i32, y:i32, z:i32, died:bool, detail:play.HitDetail }
 
@@ -29,6 +29,7 @@ priv struct Run {
 @overflow(wrap)
 priv fn likeness_of(r:Run) -> u64 {
     let h=(r.s.status.to_u64()^(r.s.tick.to_u64()<<2)^(r.s.score.to_u64()<<32))*1099511628211
+    if gamerun.OWN_CODE && !r.g.is_empty() { h=h^gamerun.likeness(r.g[0]) }
     for step in r.steps {
         for v in [step.ticks.to_i64(),step.x.to_i64(),step.z.to_i64(),step.keys.to_i64()] { h=(h^v.to_u64())*1099511628211 }
         h=h^(h>>29)
@@ -36,7 +37,8 @@ priv fn likeness_of(r:Run) -> u64 {
     h
 }
 
-priv fn ended(r:Run) -> bool { r.s.status!=play.PLAYING }
+priv fn code_failed(r:Run) -> bool { gamerun.OWN_CODE && !r.g.is_empty() && !r.g[0].problem.is_empty() }
+priv fn ended(r:Run) -> bool { r.s.status!=play.PLAYING || code_failed(r) }
 
 priv fn tenth(v:f64) -> i32 { if v<0.0 { (v*10.0-0.5).to_i32() } else { (v*10.0+0.5).to_i32() } }
 
@@ -45,19 +47,29 @@ priv fn mark(mut r:Run) { r.trace.push("{\"tick\":${r.s.tick},\"digest\":\"${hex
 priv fn digest_of(r:Run) -> u64 { if gamerun.OWN_CODE { gamerun.digest(r.g[0]) } else { play.digest(r.s) } }
 
 /// The project's own code sees tick 0 before anybody else. True when it could.
-priv fn ready(mut r:Run) -> bool {
+priv fn ready(mut r:Run,mut land:play.Land) -> bool {
     if !gamerun.OWN_CODE || !r.g.is_empty() { return true }
     r.g.push(gamerun.Run.new())
-    let fine=gamerun.begin(mut r.g[0],r.s.clone()).is_empty()
+    let fine=gamerun.begin(mut r.g[0],r.s.clone(),mut land).is_empty()
     if fine { r.s=r.g[0].w.state().to_owned() }
     fine
 }
 
-/// play.step with the project's own code around it.
-priv fn turn(mut r:Run,x:i32,z:i32,keys:u32) -> bool {
-    if !gamerun.OWN_CODE { return play.step(mut r.s,x,z,keys) }
-    if !ready(mut r) { return false }
-    let fine=gamerun.step(mut r.g[0],x,z,keys)
+/// One authoritative tick for replay, pilot and inspection. A comparison
+/// without a requested row can skip the side log. Hooks see the same world
+/// and keep the same execution budget in both cases.
+priv fn turn(mut r:Run,mut land:play.Land,x:i32,z:i32,keys:u32,noting:bool) -> bool {
+    if !gamerun.OWN_CODE {
+        if !noting { return play.step_in(mut r.s,x,z,keys,mut land)==1 }
+        return play.step_observed(mut r.s,x,z,keys,mut land,mut r.hit_log)==1
+    }
+    if !ready(mut r,mut land) { return false }
+    let fine=if noting {
+        let trace=play.observe_world(mut r.g[0].w,std.mem.replace(mut r.hit_log,play.HitLog {}))
+        let ok=gamerun.step_in(mut r.g[0],x,z,keys,mut land)==1
+        r.hit_log=play.finish_world(mut r.g[0].w,move trace)
+        ok
+    } else { gamerun.step_in(mut r.g[0],x,z,keys,mut land)==1 }
     r.s=r.g[0].w.state().to_owned()
     fine
 }
@@ -78,8 +90,7 @@ priv fn advance(mut r:Run,x:i32,z:i32,keys:u32) -> bool {
 
 /// The same with the scenery of a world, all of it, so no tick waits.
 priv fn advance_in(mut r:Run,mut land:play.Land,x:i32,z:i32,keys:u32) -> bool {
-    if gamerun.OWN_CODE { if !turn(mut r,x,z,keys) { return false } }
-    else if play.step_observed(mut r.s,x,z,keys,mut land,mut r.hit_log)!=1 { return false }
+    if !turn(mut r,mut land,x,z,keys,true) { return false }
     let hit=0u64
     r.missed+=r.hit_log.missed
     for k in 0u64..r.watch.len() { if using(r.s,r.watch[k]) { r.used[r.watch[k]]=true } }
@@ -90,8 +101,7 @@ priv fn advance_in(mut r:Run,mut land:play.Land,x:i32,z:i32,keys:u32) -> bool {
         let e=r.s.events[i]
         if e.code<26 { r.counts[e.code.to_u64()]+=1 }
         if e.code==play.EVENT_HIT {
-            // Custom game code supplies the original event only. The shared
-            // rules can also tell two hits apart across a heal in one tick.
+            // Health at each hit stays correct across a heal in the same tick.
             let detail=if hit<r.hit_log.hits.len() { r.hit_log.hits[hit] } else { play.HitDetail {} }
             hit+=1
             let died=if detail.kind==0 { r.s.health==0 || (r.s.status==play.LOST && e.id==0) }
@@ -136,6 +146,8 @@ priv fn inventory_json(s:play.State) -> str {
     ",\"inventory\":[${s.inventory[0]},${s.inventory[1]},${s.inventory[2]},${s.inventory[3]}]"
 }
 
+priv fn memory_json(s:play.State) -> str { if play.forgotten(s)==0 { "" } else { ",\"forgotten\":${play.forgotten(s)}" } }
+
 /// The common report. `more` is extra JSON, starting with a comma.
 priv fn report(r:Run,more:str) -> str {
     let s=r.s
@@ -160,6 +172,7 @@ priv fn report(r:Run,more:str) -> str {
     let omitted=r.missed+r.counts[play.EVENT_HIT.to_u64()]-r.hurts.len().to_u32()
     if omitted>0 { out.push(",\"hurt_more\":$omitted") }
     out.push(loss_json(s))
+    out.push(memory_json(s))
     out.push(heard_json(r))
     if r.every>0 { out.push(",\"trace\":[${std.text.join(r.trace,",")}]") }
     out.push(more)

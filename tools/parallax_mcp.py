@@ -252,9 +252,14 @@ def error(rid, code, message):
 
 
 class Server:
-    def __init__(self):
+    def __init__(self, *, one_shot=False):
         self.initialized = False
-        self.library = os.environ.get("PARALLAX_PROJECTS")
+        self.one_shot = one_shot
+        binding = tuple(os.environ.get(key) for key in
+                        ("PARALLAX_CLIENT", "PARALLAX_LIBRARY_ID", "PARALLAX_DESTINATION_ID"))
+        self.binding = binding if any(value is not None for value in binding) else None
+        # A partial setup must never fall through to the legacy checkout tools.
+        self.library = os.environ.get("PARALLAX_PROJECTS", "" if self.binding else None)
         self.reviewed = None
         self.listed = set()
         limited = os.environ.get("PARALLAX_PROPOSALS_ONLY", "0") != "0"
@@ -278,10 +283,13 @@ class Server:
             if os.environ.get("PARALLAX_WEB_PREVIEW") == "1":
                 self.tools = {**self.tools, "project_web_preview": project_mcp.WEB_PREVIEW}
                 self.read_only = self.read_only | {"project_web_preview"}
+            self.role = "author"
             if limited:
+                self.role = "worker"
                 self.tools = {key: value for key, value in self.tools.items()
                               if key in self.read_only or key == "project_propose"}
             elif lead:
+                self.role = "lead"
                 self.tools = {**self.tools, "project_decide": project_mcp.DECIDE}
 
     def invoke(self, name, arguments):
@@ -289,6 +297,8 @@ class Server:
             raise ValueError("Tool unavailable for this client.")
         if self.library is None:
             return {"content": call(name, arguments)}
+        if self.binding:
+            self.projects.check_binding(self.library, self.role, *self.binding)
         if name == "project_decide":
             # One decision per successful visual review on this connection.
             # Review authorizes no other project, patch or scene revision.
@@ -301,7 +311,7 @@ class Server:
                 self.reviewed = None
             if name == "project_proposals":
                 self.listed.clear()
-            data, media = self.projects.call(ROOT, self.library, name, arguments)
+            data, media = self.projects.call(ROOT, self.library, name, arguments, role=self.role, one_shot=self.one_shot)
             if (name == "project_review" and "project_decide" in self.tools
                     and "difference" in data and media):
                 self.reviewed = (data["project"], data["token"], data["revision"])
@@ -335,7 +345,9 @@ class Server:
                       "serverInfo": {"name": "parallax", "version": "1.9.0"},
                       "capabilities": {"tools": {"listChanged": False}}}
             if self.guide:
-                result["instructions"] = self.guide
+                # Results name files counted from here. Claude Code cuts longer instructions off at 2 KB.
+                place = f"\nResults count paths from {self.library}"
+                result["instructions"] = self.guide + (place if len((self.guide + place).encode()) <= 2040 else "")
             self.initialized = True
         elif method == "ping":
             result = {}
@@ -344,9 +356,11 @@ class Server:
         elif method == "tools/list":
             tools = self.tools if self.library is None else self.projects.listing(self.tools)
             result = {"tools": [{"name": name, "description": text, "inputSchema": spec,
+                                 # The protocol gives destructiveHint a meaning only for a tool that writes.
                                  "annotations": {"readOnlyHint": name in self.read_only,
-                                                 "destructiveHint": name in ("project_patch", "project_revert", "project_merge",
-                                                                             "project_decide"),
+                                                 **({} if name in self.read_only else
+                                                    {"destructiveHint": name in ("project_patch", "project_revert", "project_merge",
+                                                                                 "project_decide")}),
                                                  "openWorldHint": False}}
                                 for name, (text, spec) in tools.items()]}
         elif method == "tools/call":
@@ -363,7 +377,7 @@ class Server:
                     message = "File already exists. Choose a new name."
                 elif isinstance(exc, subprocess.TimeoutExpired):
                     message = f"Local operation timed out after {exc.timeout} seconds."
-                elif isinstance(exc, OSError):
+                elif isinstance(exc, OSError) and not isinstance(exc, ValueError):
                     message = "Check local files, permissions and the Parallax build."
                 elif isinstance(exc, RecursionError):
                     message = "Input nested too deeply."

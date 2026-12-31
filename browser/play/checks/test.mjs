@@ -8,12 +8,13 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {ACTION,aim,CARRY,DASH,EVENT_NAMES,Game,initPlay,JUMP,PLAYING,readPayload,ROLES,SETTINGS,stand} from '../host.js';
-import {format,hasher,pack,ripe,several,sha256,single,unpack,vault,verifyResume} from '../save.js';
+import {format,hasher,pack,ripe,several,sha256,single,unpack,vault,verifyResume,verifyPair} from '../save.js';
 import {moment,MOST,onward,outset,Run,split,total} from '../levels.js';
 import {readSave,writeSave} from '../savefile.mjs';
 import {player,readPlan,readRun} from '../plan.js';
 import {Pace} from '../pace.js';
 import {startTick,sample as motionSample,summarize} from '../motion.js';
+import {offerLabel,offerWords} from '../shop.js';
 import {countdown,finalHint,gainPosition,gateLabel,goalTally,goals,helpText,openingHint,records,result,streakBefore} from '../ui.js';
 import {replay} from '../replay.mjs';
 import {bind,encode,game,levels,names} from './demo.mjs';
@@ -60,6 +61,81 @@ test('inventory words are read by Blood and never alter a run',()=>{
   const older=open('meadow',patched(()=>({px_guidance:undefined})));
   assert.equal(older.guidance(line),line);
   older.dispose();game.dispose();
+});
+test('an offer splits into a name and what it does, and says why it cannot be had',()=>{
+  assert.deepEqual(offerLabel('Potion: heals one heart'),['Potion','heals one heart']);
+  assert.deepEqual(offerLabel('Old map'),['Old map','']);
+  assert.deepEqual(offerLabel('Key: for the gate: north'),['Key','for the gate: north']);
+  assert.deepEqual(offerLabel(undefined),['','']);
+  const goods=['Coins','B','C','D'],offer={number:4,slot:0,price:3,missing:2,state:1};
+  assert.deepEqual(offerWords(offer,'Potion: heals',goods),['Potion','heals','3 Coins','Need 2 more']);
+  assert.deepEqual(offerWords({...offer,state:2},'Potion',goods),['Potion','','Sold','']);
+  assert.deepEqual(offerWords({...offer,state:3},'Potion',goods),['Potion','','3 Coins','No use now']);
+  assert.deepEqual(offerWords({...offer,slot:-1,state:0},'',goods),['Offer 4','','Free','']);
+  assert.deepEqual(offerWords({...offer,slot:-1,state:2},'Rest',goods),['Rest','','Chosen','']);
+});
+test('a game without offers has no shop and no bag, also with an older module',()=>{
+  const game=open('meadow'),before=game.digest();
+  assert.equal(game.shop,0);assert.equal(game.bag,false);assert.deepEqual(game.offers(0),[]);
+  assert.equal(game.digest(),before);
+  const older=open('meadow',patched(()=>({px_shop:undefined,px_bag:undefined,px_offer:undefined})));
+  assert.equal(older.shop,0);assert.equal(older.bag,false);assert.deepEqual(older.offers(0),[]);
+});
+test('the menu is a single read from Blood with translated prices and no game changes',()=>{
+  const rows=[{id:1,role:'player',model:'box',x:0,z:0,yaw:0,height:2},{id:2,role:'pickup',model:'box',x:9,z:9,yaw:0,height:1}];
+  const file=encode({rows,settings:{win:2,time_limit:0},rules:[[1,0,0,35,0,4,0],[24,0,3,36,0,1,6],[33,0,0,6,0,5,7]]},['box'],[[5000,5000]]).bytes;
+  const game=new Game(start,file,1),texts=Array(100).fill('');
+  Object.assign(texts,{6:'Map: the long road',7:'Accept',37:'Coins',49:'English',56:'Peta: jalan jauh',87:'Koin',92:'Tas',93:'Tutup',96:'Gratis',97:'Kurang # lagi',99:'Indonesia'});
+  for(let t=0;t<4;t++)game.advance(0,0,0);
+  const before=game.digest(),a=game.choicePage(0,texts),b=game.choicePage(0,texts,true);
+  assert.equal(a.heading,'Bag');assert.equal(a.other,'Indonesia');assert.equal(b.other,'English');
+  assert.equal(b.purse,'Koin 4   B 0');assert.equal(b.heading,'Tas');assert.equal(b.close,'Tutup');
+  assert.deepEqual(a.offers[0].words,['Map','the long road','3 Coins','']);
+  assert.deepEqual(b.offers[0].words,['Peta','jalan jauh','3 Koin','']);
+  assert.deepEqual(b.offers[1].words,['Accept','','Gratis','']);
+  assert.deepEqual(b.offers.map(({words,...row})=>row),game.offers(0));
+  assert.throws(()=>game.choicePage(0,['a\nb']),/invalid choice text/);
+  assert.throws(()=>game.choicePage(0,['x'.repeat(41)]),/rejected/);
+  assert.equal(game.digest(),before);assert.equal(game.pick(1),true);
+  assert.equal(game.choicePage(0,texts,true).offers[0].words[3],'Kurang 2 lagi');
+  const old=open('meadow',patched(()=>({px_choices:undefined})));
+  assert.equal(old.choicePage(0,texts),null);
+});
+test('one choice is one tick with the offer and one without, and a plan takes the same way',()=>{
+  const rows=[{id:1,role:'player',model:'box',x:0,z:0,yaw:0,height:2},{id:2,role:'pickup',model:'box',x:9,z:9,yaw:0,height:1}];
+  // Four coins at the start, a potion for three in the bag and one free gift.
+  const file=encode({rows,settings:{win:2,time_limit:0},rules:[[1,0,0,35,0,4,0],[24,0,3,36,0,1,6],[33,0,0,6,0,5,7]]},['box'],[[5000,5000]]).bytes;
+  const game=new Game(start,file,1);
+  while(game.tick<4)game.advance(0,0,0);
+  assert.equal(game.bag,true);assert.equal(game.shop,0);
+  const [potion,gift]=game.offers(0);
+  assert.deepEqual([potion.number,potion.slot,potion.price,potion.state,potion.once],[1,0,3,0,false]);
+  assert.deepEqual([gift.number,gift.slot,gift.state,gift.once],[2,-1,0,true]);
+  assert.equal(game.pick(1),true);assert.equal(game.tick,6);
+  assert.deepEqual([game.offers(0)[0].state,game.offers(0)[0].missing],[1,2]);
+  assert.equal(game.pick(2),true);assert.equal(game.offers(0)[1].state,2);
+  const plan={steps:[{ticks:4},{ticks:1,pick:1},{ticks:1},{ticks:1,pick:2},{ticks:1}]};
+  assert.equal(replay(start,file,plan).report.digest,game.digest());
+  // Snapping the drawing to the newest pose after picking cannot put
+  // an extra simulation tick on the clock when play resumes.
+  const checkpoint=game.save();
+  for(const rate of [30,60,144]){
+    const run=new Game(start,file,1);
+    while(run.tick<4)run.advance(0,0,0);
+    run.pick(1);run.pick(2);
+    assert.equal(run.part,1);
+    assert.deepEqual(run.save(),checkpoint);
+    let steps=0;
+    for(let frame=0;frame<rate;frame++){
+      steps+=run.step(1/rate,0,0,0);
+      assert.equal(steps,Math.floor((frame+1)*120/rate),'after a choice at '+rate+' Hz, frame '+(frame+1));
+    }
+    assert.equal(run.step(.7,0,0,0),30);
+    assert.equal(run.tick,158);
+    assert.equal(run.digest(),replay(start,file,{steps:[...plan.steps,{ticks:150}]}).report.digest);
+    run.dispose();
+  }
+  for(const pick of [0,32,1.5,'1'])assert.throws(()=>readPlan({steps:[{ticks:1,pick}]}),/pick must be 1..31/);
 });
 test('title camera clears non-solid scenery in both layouts without changing gameplay',()=>{
   const rows=[{id:3,role:'player',model:'hero',x:0,z:0,height:2,yaw:0},
@@ -113,8 +189,10 @@ test('names match play/schema.blood and PLAY.md',()=>{
 test('an exit explains real contact, keeps authored directions and opens on the last pickup',()=>{
   const rows=['player','goal','pickup','pickup'].map((role,i)=>({role,id:i+1,x:[0,0,3,6][i],z:0,height:1,yaw:0,model:'box'}));
   const payload=win=>encode({rows,settings:{win}},['box'],[[5000,5000]]).bytes;
-  const old=new Game(patched(()=>({px_gate:undefined})),payload(3)),g=new Game(start,payload(3));
+  const old=new Game(patched(()=>({px_gate:undefined,px_guide:undefined})),payload(3)),g=new Game(start,payload(3));
   const label=()=>gateLabel(g,'Gems','Head north');
+  assert.equal(old.guide,null);
+  assert.equal(g.guide,3);
   assert.equal(label(),'');
   const advance=x=>{
     for(const game of [old,g])game.advance(x,0,0);
@@ -124,11 +202,11 @@ test('an exit explains real contact, keeps authored directions and opens on the 
   assert.equal(label(),'Gate closed · 2 Gems left');
   assert.equal(gateLabel(g,''),'Gate closed · 0 of 2');
   for(let i=0;i<130&&!g.collected;i++)advance(100);
-  assert.equal(label(),'Gate closed · 1 of 2');
+  assert.equal(label(),'Gate closed · 1 of 2');assert.equal(g.guide,4);
   for(let i=0;i<130&&!g.goalOpen;i++)advance(100);
-  assert.equal(label(),'Gate open · Head north');
+  assert.equal(label(),'Gate open · Head north');assert.equal(g.guide,2);
   assert.equal(gateLabel(g,''),'Gate open');
-  g.restart();assert.equal(label(),'');
+  g.restart();assert.equal(label(),'');assert.equal(g.guide,3);
   const free=new Game(start,payload(2));
   assert.equal(free.gate,0);
   for(const game of [old,g,free])game.dispose();
@@ -172,6 +250,21 @@ test('an optional touch hint falls back to the unchanged keyboard line',()=>{
   assert.equal(openingHint({hint:'Jump!'},true),'Jump!');
   assert.equal(openingHint({hint:'Jump!',touchHint:''},true),'Jump!');
 });
+test('comparing plans checks both initial states and bounds tick evidence',()=>{
+  const bytes=scenes.get('meadow'),plan=readPlan({steps:[{ticks:2}]}),sample=open('meadow');
+  const first=sample.digest();
+  sample.dispose();
+  const check=(left,right)=>verifyPair(start,bytes,1,plan,plan,player(plan),player(plan),{left,right});
+  assert.deepEqual(check(first,first),{through:0,first_input_tick:null,left_digest:first,right_digest:first});
+  for(const bad of ['','9','a'.repeat(16*4098),'!'.repeat(16)])assert.throws(()=>check(bad,bad),/prefix/);
+  assert.throws(()=>check(first,first+first),/prefix/);
+  const changed=check('f'.repeat(16),first);
+  assert.equal(changed.host_mismatch,'left');
+  assert.equal(changed.through,0);
+  assert.equal(stand(single(bytes).unpack(changed.snapshot)).tick,0);
+  assert.deepEqual(check(first,first),{through:0,first_input_tick:null,left_digest:first,right_digest:first});
+});
+
 test('a preview checks a separate game at a control change, then restarts with its seed',()=>{
   const bytes=scenes.get('meadow'),plan=readPlan({steps:[{ticks:20,x:62},{ticks:50,z:-88},{ticks:17}],seed:41});
   const check=at=>verifyResume(start,bytes,41,plan.ticks,player(plan),at);
@@ -263,6 +356,42 @@ test('Ripples packs a fixed window only on safe water and never changes a tick d
   waves.restart();assert.deepEqual(waves.wake,blank);
   assert.ok(waves.load(saved));assert.deepEqual(waves.wake,blank);
   for(const g of [plain,waves,dry])g.dispose();
+});
+test('story lighting uses the current level, handles a delayed sound and restores a fade silently',()=>{
+  const rows=[{id:1,role:'player',model:'box',x:0,z:0,yaw:0,height:2},{id:2,role:'pickup',model:'box',x:9,z:9,yaw:0,height:1}];
+  const make=rules=>encode({rows,settings:{win:2,time_limit:0},rules},['box'],[[5000,5000]]).bytes;
+  const plain=make([]),file=make([[1,0,0,45,0,5,0],[1,0,0,48,0,0,0],[9,0,3,48,0,0,0],[9,0,8,41,0,0,0]]);
+  const carry=new Uint8Array(CARRY),api=start(),g=new Game(()=>api,plain,1,carry);
+  const cue=[0,60,3,75,45,35,8],none=new Int32Array(7),out=new Float32Array(64),safe=new Float32Array(64);
+  assert.equal(g.storyLight(),null);assert.equal(g.takeThunder(),0);
+  assert.equal(api.px_mood(4,1),0x0b1230);assert.equal(api.px_mood(7,4),-1);
+  g.enter(file,carry);assert.deepEqual(g.storyLight(),{from:0,to:0,share:1000,flash:0});
+  assert.ok(g.weather(none,out));assert.deepEqual(out.slice(0,60),g.look());
+  const initial=out.slice();
+  g.advance(0,0,0);
+  assert.ok(g.weather(none,out));assert.ok(g.weather(none,safe,{},true));
+  assert.equal(out[11],2*safe[11]);assert.equal(g.storyLight().flash,1000);assert.equal(g.storyLight(true).flash,0);
+  assert.equal(g.weather([0,0,0,0,1,0,0],out),false);assert.equal(g.weather(none,out,{exposure:-2147483648}),false);
+  assert.equal(g.weather(none,out,{cover:0x100000000}),false);
+  while(g.tick<24)g.advance(0,0,0);
+  assert.equal(g.takeThunder(),0);const save=g.save();
+  for(let i=0;i<7;i++)g.advance(0,0,0);
+  assert.equal(g.takeThunder(),25);assert.equal(g.takeThunder(),0);
+  assert.deepEqual(g.storyLight(true),{from:0,to:4,share:500,flash:180});
+  assert.ok(g.weather(cue,out));assert.ok(out[60]>0&&out[60]<1&&out[61]>0&&out[61]<75);
+  assert.ok(g.load(save));
+  while(g.tick<31)g.advance(0,0,0);
+  assert.equal(g.takeThunder(),0);assert.equal(g.storyLight().flash,0);
+  assert.ok(g.weather(cue,safe));assert.deepEqual(safe,out);
+  while(g.tick<61)g.advance(0,0,0);
+  assert.equal(g.storyLight().flash,0);assert.ok(g.weather(none,out));assert.equal(out[60],1);
+  while(g.tick<96)g.advance(0,0,0);
+  assert.ok(g.weather(none,out));assert.deepEqual(out,initial);
+  g.enter(plain,carry);assert.equal(g.storyLight(),null);assert.equal(g.takeThunder(),0);
+  g.enter(file,carry);assert.equal(g.storyLight().to,0);g.dispose();
+  const legacy=new Game(patched(()=>({px_story_tick:undefined})),plain,1,carry);
+  assert.throws(()=>legacy.enter(file,carry),/Story lighting needs/);legacy.dispose();
+  assert.throws(()=>new Game(patched(()=>({px_story_size:()=>8196})),file),/history size/);
 });
 test('weather uses the saved tick and never enters simulation or save bytes',()=>{
   const wet=open('meadow'),dry=open('meadow');
@@ -419,6 +548,19 @@ test('a slow frame is bounded and a short tap still counts once',()=>{
   h.step(1/240,0,0,0,DASH);assert.equal(seen.length,0);h.step(1/240,0,0,0);h.step(1/60,0,0,0);
   assert.deepEqual(seen,[DASH,0,0]);h.dispose();
 });
+test('a gamepad button seen for one fast frame is used once and pause cancels pending input',()=>{
+  const seen=[],g=open('meadow',patched(({px_tick})=>({px_tick:(s,x,z,b)=>{seen.push(b);return px_tick(s,x,z,b);}})));
+  assert.equal(g.step(1/144,0,0,DASH),0);
+  assert.equal(g.step(1/60,0,0,0),2);
+  assert.deepEqual(seen,[DASH,0]);
+  g.settle();
+  g.step(1/144,0,0,0,DASH);
+  const before=g.part;
+  g.releaseButtons();
+  assert.equal(g.part,before,'clearing input moved the camera');
+  assert.equal(g.step(1/144,0,0,0),1);
+  assert.deepEqual(seen,[DASH,0,0]);g.dispose();
+});
 test('a malformed state stops the game, and restart recovers',()=>{
   const spoil={
     'NaN':f=>{f[9]=NaN;},'infinity':f=>{f[10]=Infinity;},'far away':f=>{f[11]=1e9;},'negative scale':f=>{f[13]=-1;},
@@ -466,7 +608,8 @@ test('save files have the PXSAVE02 layout and refuse damage',()=>{
   const payload=scenes.get('meadow'),g=open('meadow');
   for(let t=0;t<90;t++)g.advance(...path(t));
   const state=g.save(),bytes=pack(payload,state),work=mkdtempSync(join(tmpdir(),'px-web-'));
-  assert.equal(bytes.length,40+g.stateSize);
+  // The size from before optional systems. A game without them keeps it, whatever the State in memory takes.
+  assert.equal(bytes.length,40+41512);
   assert.equal(Buffer.from(bytes.subarray(0,8)).toString(),'PXSAVE02');
   assert.deepEqual(Buffer.from(bytes.subarray(8,40)),createHash('sha256').update(payload).update(state).digest());
   for(const at of [0,7,8,39,40,9000,bytes.length-1]){const bad=bytes.slice();bad[at]^=1;assert.equal(unpack(payload,bad),null,'byte '+at);}
@@ -664,6 +807,8 @@ test('missing, full or poisoned storage never stops a game',()=>{
     map.set('parallax.play.x.profile',poison);
     assert.deepEqual(vault('x',single(payload),()=>good).profile,{best:0,wins:0,bestTime:0,muted:false},poison);
   }
+  assert.deepEqual(v.volumes,[10,10,10,10]);v.keepVolumes([0,10,5,7]);assert.deepEqual(vault('y',single(payload),()=>good).volumes,[0,10,5,7],'every game shares the volumes');
+  for(const poison of ['','1 2 3','1 2 3 11','1 2 3 -1','[1,2,3,4]']){map.set('parallax.play.volumes',poison);assert.deepEqual(vault('x',single(payload),()=>good).volumes,[10,10,10,10],poison);}
   // A save that cannot be opened moves aside, and no later save touches it.
   const main='parallax.play.x.save',kept=()=>[...map.keys()].filter(k=>k.startsWith(main+'.kept.')).map(k=>map.get(k));
   map.set(main,'first broken');assert.equal(v.setAside(),true);assert.equal(map.has(main),false);assert.deepEqual(kept(),['first broken']);

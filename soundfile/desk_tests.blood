@@ -1,0 +1,164 @@
+namespace soundfile
+
+test "the weights keep a steady value and pass a tone at any step" {
+    for class in [0u64,2,4] {
+        let rows=bank(class)
+        for p in 0u64..481 {
+            let sum=0.0f32
+            for j in 0u64..TAPS { sum+=rows[p*TAPS+j] }
+            assert (sum-1.0).abs()<0.00001
+        }
+    }
+    assert bank_class(0.5)==0 && bank_class(1.0)==0 && bank_class(1.19)==2 && bank_class(2.0)==4 && bank_class(9.0)==8
+}
+
+// Loudness of one pitch in a list of samples at 48 kHz.
+priv fn tone_in(v:[f32],hz:f64) -> f64 {
+    let (a,b,all)=(0.0f64,0.0f64,0.0f64)
+    for i in 0u64..v.len() {
+        let w=0.5-0.5*(2.0*std.f64.PI*i.to_f64()/v.len().to_f64()).cos()
+        let t=2.0*std.f64.PI*hz*i.to_f64()/48000.0
+        a+=v[i].to_f64()*t.cos()*w
+        b+=v[i].to_f64()*t.sin()*w
+        all+=w
+    }
+    2.0*(a*a+b*b).sqrt()/all
+}
+
+priv fn tone(hz:f64,rate:f64,n:u64) -> Vec<f32> { [(2.0*std.f64.PI*hz*i.to_f64()/rate).sin().to_f32() for i in 0u64..n] }
+
+test "44.1 kHz reaches 48 kHz with its treble and without false tones" {
+    let rows=bank(0)
+    let out=Vec.filled(9600,0.0f32)
+    for hz in [1000.0f64,9000.0,15000.0,18000.0] {
+        resample(rows.view_of(),tone(hz,44100.0,9200).view_of(),40.0,0.91875,mut out.view_of_mut())
+        let level=tone_in(out.view_of(),hz)
+        let false_tone=tone_in(out.view_of(),44100.0-hz)
+        assert level>0.93 && level<1.01 && (44100.0-hz>24000.0 || false_tone<0.001)
+    }
+    // Played an octave up, 15 kHz has no place any more and must not fold back to 18 kHz.
+    resample(bank(4).view_of(),tone(15000.0,48000.0,19300).view_of(),40.0,2.0,mut out.view_of_mut())
+    assert tone_in(out.view_of(),18000.0)<0.001
+    // Between the exact places the weights blend.
+    resample(bank(1).view_of(),tone(3000.0,48000.0,12000).view_of(),40.3,1.0594630943592953,mut out.view_of_mut())
+    assert (tone_in(out.view_of(),3178.3892830778861)-1.0).abs()<0.002
+}
+
+test "24 kHz widens to 48 kHz without a mirror image" {
+    let w=Wide {}
+    let out:Vec<f32> = []
+    let v=tone(6000.0,24000.0,256*40)
+    for b in 0u64..40 {
+        let low=[0.0f32;512]
+        for i in 0u64..256 { low[2*i]=v[b*256+i]; low[2*i+1]=0.5 }
+        let full=[0.0f32;1024]
+        widen(mut w,low,mut full)
+        for i in 0u64..512 { out.push(full[2*i]) }
+        assert b==0 || (full[1001]-0.5).abs()<0.00001
+    }
+    let part=out[1024..20224]
+    assert (tone_in(part,6000.0)-1.0).abs()<0.002 && tone_in(part,18000.0)<0.0005
+}
+
+test "the limiter leaves a quiet mix alone, bit for bit, and never lets a peak through" {
+    let l=Limiter {}
+    let seed=77u32
+    let was:Vec<f32> = []
+    let got:Vec<f32> = []
+    for b in 0u64..200 {
+        let block=[0.0f32;1024]
+        let loud=if b>=60 && b<90 { 3.0f32 } else { 0.9f32 }
+        for i in 0u64..1024 {
+            seed^=seed<<13; seed^=seed>>17; seed^=seed<<5
+            block[i]=((seed>>8).to_f32()/8388608.0-1.0)*loud
+            was.push(block[i])
+        }
+        limit(mut l,mut block)
+        for v in block { got.push(v); assert v.abs()<=0.9501 }
+    }
+    for i in 0u64..60*1024 { if i>=320 { assert got[i]==was[i-320] } }
+    for i in 185u64*1024..200*1024 { assert got[i]==was[i-320] }
+}
+
+test "the limiter turns down in a straight line and never steps" {
+    let l=Limiter {}
+    let last=0.4f32
+    for b in 0u64..60 {
+        let block=[0.4f32;1024]
+        if b==10 { for i in 500u64..1024 { block[i]=2.0 } }
+        limit(mut l,mut block)
+        if b<10 { for i in 160u64..512 { assert b==0 || block[2*i]==0.4 } }
+        if b==11 { last=block[0]; for i in 1u64..100 { assert (block[2*i]-block[2*i-2]).abs()<0.03 } }
+    }
+    assert last<=0.95 && l.lowest<0.48 && l.gain>0.9
+}
+
+// checks/mixer.mjs sends the same mix through the browser's limiter and expects these numbers too.
+test "both players limit alike" {
+    let want=[0.8418f32,0.6295,-0.2742,-0.0226,0.7844,-0.4738,-0.4653,-0.3511,-0.3514,0.2534,0.2627,-0.2839,-0.5638,-0.3223,0.721,-0.3152]
+    let l=Limiter {}
+    let seed=77u32
+    let n=0u64
+    for b in 0u64..40 {
+        let block=[0.0f32;1024]
+        let loud=if b>=10 && b<20 { 3.0f32 } else { 0.9f32 }
+        for i in 0u64..1024 {
+            seed^=seed<<13; seed^=seed>>17; seed^=seed<<5
+            block[i]=((seed>>8).to_f32()/8388608.0-1.0)*loud
+        }
+        limit(mut l,mut block)
+        if b%5==4 { assert (block[600]-want[n]).abs()<0.0003 && (block[155]-want[n+1]).abs()<0.0003; n+=2 }
+    }
+    assert n==16
+}
+
+test "each bed is a file of its own form, even in loudness, and has no seam" {
+    for kind in 0i32..BEDS {
+        let raw=bed(kind)
+        let form=wav(raw.view_of(),raw.len()) ?? { assert false; return }
+        let want=bed_form(kind)
+        assert form.rate==want.rate && form.channels==want.channels && form.frames==want.frames
+        let v:Vec<f32> = []
+        wav_samples(raw[HEADER..raw.len()],mut v)
+        let ch=form.channels.to_u64()
+        let sum=0.0f64
+        let step=0.0f64
+        for i in ch..v.len() { sum+=(v[i]*v[i]).to_f64(); let d=(v[i]-v[i-ch]).to_f64(); step+=d*d }
+        let rms=(sum/v.len().to_f64()).sqrt()
+        assert rms>0.04 && rms<0.14
+        // From the last frame to the first is no bigger a step than usual.
+        assert (v[0]-v[v.len()-ch]).abs().to_f64()<5.0*(step/v.len().to_f64()).sqrt()+0.001
+        assert raw==bed(kind)
+    }
+}
+
+test "a room answers as long and as loud as it should, and a click tells all of it" {
+    let last=0.0f64
+    for space in 1i32..6 {
+        let n=echo_frames(space,48000.0)
+        let click=Vec.filled(2*n,0.0f32)
+        echo_click(space,48000.0,mut click.view_of_mut())
+        let sum=0.0f64
+        for v in click { sum+=(v*v).to_f64() }
+        let loud=(sum*0.5).sqrt()
+        assert loud>0.12 && loud<0.62 && (space==3 || loud>last)
+        if space!=3 { last=loud }
+        // It ends far below what can be heard.
+        for i in 2*n-2000..2*n { assert click[i].abs()<0.0005 }
+        // The live echo gives the same for two clicks as the sum of two answers.
+        let e=echo_new(space,48000.0)
+        let v=[0.0f32;512]
+        v[3]=0.5; v[200]= -0.25
+        for b in 0u64..12 {
+            let out=[0.0f32;1024]
+            echo_add(mut e,v,1.0,mut out)
+            v=[0.0f32;512]
+            for i in 0u64..512 {
+                let at=b*512+i
+                let want=(if at>=3 { 0.5*click[2*(at-3)] } else { 0.0f32 })-(if at>=200 { 0.25*click[2*(at-200)] } else { 0.0f32 })
+                assert (out[2*i]-want).abs()<0.00001
+            }
+        }
+    }
+    assert echo_frames(0,48000.0)==0
+}

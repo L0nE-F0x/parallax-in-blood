@@ -157,11 +157,37 @@ static int test_stride(const Rig *rig) {
     return 0;
 }
 
+static int test_sheet(const Rig *rig) {
+    // Check all three gait ranges, both when sampling and when a host bakes the sheet.
+    float poses[SHEET*12],out[12];
+    Rig baked=*rig;
+    baked.crowd=poses; baked.ways[0]=1.f; baked.ways[1]=2.f;
+    for(int row=0;row<SHEET;row++) {
+        int start=row<48?0:row<160?48:160;
+        int count=start==0?48:start==48?112:96;
+        sheet_pose(rig,row,poses+row*12);
+        sheet_pose(&baked,row,out);
+        CHECK(fabsf(out[3]-(float)(row-start)/count)<1e-6f);
+        CHECK(out[7]==(start==0?CLIP_IDLE:start==48?CLIP_MOVE:CLIP_RUN));
+    }
+    // Last sheet, including a loop from the last row, a partial step and
+    // the middle of a walk-to-run fade. Packed rows must survive float storage.
+    int base=SHEET_FAR-SHEET;
+    float looks[][4]={{0,1,0,237.5f},{.25f,2,0,0},{.5f,3,0,0},{.5f,11.5f,0,0},{0,3,.99999f,0}};
+    int rows[]={47+SHEET_FAR*(8*SHEET),76,184,184+SHEET_FAR*(104+8*SHEET),160};
+    for(size_t i=0;i<sizeof rows/sizeof *rows;i++) {
+        int code=gait_code(rig,base,looks[i]);
+        CHECK(code==base+rows[i] && code==gait_code(&baked,base,looks[i]));
+        CHECK((int)(float)code==code);
+    }
+    return 0;
+}
+
 int main(void) {
     Rig rig=fixture();
-    int bad=test_pacing(&rig) || test_order(&rig) || test_fades(&rig) || test_states(&rig) || test_stride(&rig);
+    int bad=test_pacing(&rig) || test_order(&rig) || test_fades(&rig) || test_states(&rig) || test_stride(&rig) || test_sheet(&rig);
     free(rig.frames);
     if(bad) return 1;
-    puts("Actors passed | pacing, order, interrupted fades, one-shots, gait and stride");
+    puts("Actors passed | pacing, order, interrupted fades, one-shots, gait, stride and crowds");
     return 0;
 }

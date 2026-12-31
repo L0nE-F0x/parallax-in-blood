@@ -36,6 +36,18 @@ class NativeScenes(unittest.TestCase):
         self.assertGreater(len(data), 100000)
         return data
 
+    def test_window_replay_refuses_simulated_offscreen_swaps(self):
+        result = subprocess.run(
+            [BINARY, "--islands", "--replay", "--present", "--profile"],
+            cwd=self.tmp, env={**ENV, "SDL_VIDEO_DRIVER": "offscreen"},
+            capture_output=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"--replay without --present", result.stderr)
+        self.assertNotIn(b"Present interval |", result.stderr)
+        self.assertNotIn(b"Profile islands", result.stdout)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
     def test_editor_layout_and_default_asset_from_another_directory(self):
         original = self.capture("harbor")
         saved = self.tmp / "test.pxs"

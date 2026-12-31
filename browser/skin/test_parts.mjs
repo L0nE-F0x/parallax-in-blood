@@ -121,21 +121,23 @@ assert.notEqual(actor.parts[1].material.map,actor.parts[2].material.map);
 assert.equal(actor.parts[1].material.map.width,256);
 actor.dispose();actor.dispose();assert.equal(world.children.length,0);assert.equal(closes,2);
 assert.throws(()=>actor.prepareTextures(),/disposed/);
+// Both pictures are asked for at once, and the second one fails.
+let asked=0;
 globalThis.createImageBitmap=async blob=>{
-  if(decodes===3)throw Error('codec failure');
+  if(++asked===2)throw Error('codec failure');
   return mock(blob);
 };
 const broken=createActor(bytes,clips);
 await assert.rejects(broken.prepareTextures(),/codec failure/);
-assert.ok(broken.parts.every(p=>!p.material.map));broken.dispose();assert.equal(closes,3);
+assert.ok(broken.parts.every(p=>!p.material.map));broken.dispose();assert.equal(closes,3);assert.equal(decodes,3);
 globalThis.createImageBitmap=async blob=>({...await mock(blob),width:32});
 await assert.rejects(loadActor(bytes,clips),/dimensions/);
-assert.equal(closes,4);
+assert.equal(closes,5);
 globalThis.createImageBitmap=mock;
 const pending=createActor(bytes,clips),loading=pending.prepareTextures();
-pending.dispose();await assert.rejects(loading,/disposed/);assert.equal(closes,5);
+pending.dispose();await assert.rejects(loading,/disposed/);assert.equal(closes,7);
 const complete=await loadActor(bytes,clips);
 assert.equal(complete.parts[2].material.map.height,128);
-complete.dispose();assert.equal(closes,7);
+complete.dispose();assert.equal(closes,9);assert.equal(decodes,9);
 delete globalThis.createImageBitmap;
 console.log('Three meshes, five primitives, two embedded maps, 25 pose comparisons, palette rollback, codec ownership and '+bad.length+' malformed inputs passed.');

@@ -14,6 +14,7 @@ pub const MAX_SLOTS:u64 = 512
 pub const MAX_PARTS:u64 = 32      // solid parts of one model
 pub const ALL_PARTS:u64 = 4096    // and of all models
 pub const OVERHANG:i32 = 64     // how far a model may reach past its region
+pub const MAX_ACTORS:i32 = 16384 // things that act, in one world
 pub const INDEX_BYTES:u64 = 2097152
 pub const SCENE_BYTES:u64 = 262144
 
@@ -42,10 +43,14 @@ pub const E_CAPACITY:i32 = 20
 pub const E_REVISION:i32 = 21
 pub const E_DAMAGED:i32 = 22
 pub const E_UNLOADED:i32 = 23
+pub const E_MEADOW:i32 = 24
 
 pub const SOLID:u16 = 1u16
 pub const UNSHADED:u16 = 2u16  // casts no shadow
 pub const HIDDEN:u16 = 4u16
+// Set while reading a square that says so: a thing that can act in a game. The
+// bits above it count the acting things of the square, in the order of IDs.
+pub const ACTS:u16 = 8u16
 
 // A set of model slots.
 @repr(C) @derive(std.Eq,Copy)
@@ -72,6 +77,7 @@ pub struct Model {
     pub metallic:i32 = -1
     pub first:u32 = 0           // its solid parts in World.parts. Without any the
     pub parts:u32 = 0           // whole box of the model is solid
+    pub sway:u32 = 0            // how far wind bends it, in percent. Not in the index
 }
 
 // A solid part of a model, in 1/10000 of its height: x and z from the middle,
@@ -98,6 +104,9 @@ pub struct Row {
     pub bytes:u32 = 0
     pub hash:[u8;32] = [0u8;32]
     pub used:Slots = Slots {}
+    pub acting:u32 = 0          // things that act
+    pub first_actor:u32 = 0     // how many act in the rows before
+    pub land:u32 = 0            // 65 when squares of this world may have heights
 }
 
 @repr(C)
@@ -111,13 +120,24 @@ pub struct World {
     pub max_rx:i32 = 0
     pub max_rz:i32 = 0
     pub next_id:i32 = 0
-    pub pad:u32 = 0
+    pub actors:u32 = 0
+    pub land:u32 = 0            // 65 when it has hills, else 0. See relief.blood
+    pub meadows:u32 = 0
+    pub meadow:[Meadow;8] = [Meadow {};8]
+    pub grown:Slots = Slots {}  // models of the meadows, wanted everywhere
     pub hash:[u8;32] = [0u8;32] // of the index, which holds the hash of every square
     pub models:[Model;512] = [Model {};512]
     pub parts:[Part;4096] = [Part {};4096]
     pub rows:[Row;4096] = [Row {};4096]
     pub at:[u16;4096] = [0u16;4096] // row + 1 for each square, 0 when empty
 }
+
+/// An empty index for read_index. It takes 640 KB, and every function that passes
+/// one on by value keeps two or three on its stack. Studio and a game with its own
+/// code once ended that way. So it lies in a Vec, alone, and only this function
+/// ever has one in its frame.
+@inline(never)
+pub fn new_world() -> Vec<World> { [World {}] }
 
 // One thing in world centimetres and tenths of a degree. It is turned about
 // the middle of its foot: first yaw, then pitch, then roll. spin is the same as
@@ -135,7 +155,12 @@ pub struct Item {
     pub pitch:i16 = 0i16
     pub roll:i16 = 0i16
     pub spin:[f32;4] = [0.0f32,0.0f32,0.0f32,1.0f32]
+    pub template:i32 = 0        // of the scene, whose copy it is while it acts
 }
+
+/// Its number among everything in the world that acts, or -1. The index fixes it.
+@inline
+pub fn actor_of(r:Row,p:Item) -> i32 { if p.flags&ACTS==0 { -1 } else { (r.first_actor+(p.flags>>4).to_u32()).to_i32() } }
 
 pub fn reason(code:i32) -> str {
     match code {
@@ -149,9 +174,9 @@ pub fn reason(code:i32) -> str {
         7 => "The things reach outside the bounds in the index. Rebuild the index."
         8 => "The file does not match its hash. Rebuild the index, or restore the file."
         9 => "IDs must be unique, in order and below the next ID in the index."
-        10 => "This version reads scenery on flat ground only."
+        10 => "The land needs 65 rows of 65 heights in each square that has any."
         11 => "A thing lies outside its square."
-        12 => "A square holds 1 to 512 things, as counted in the index."
+        12 => "A square holds 1 to 512 things, as counted in the index. Only one with heights may be empty."
         13 => "The square was not waiting for data."
         14 => "This world has the format of an early test version. Create it again."
         15 => "Keep the world position between -100000 and 100000 metres on each axis."
@@ -163,6 +188,7 @@ pub fn reason(code:i32) -> str {
         21 => "The world or its changes no longer match. Check the index and retry the restore."
         22 => "The world changes failed their checksum. Restore a previous copy."
         23 => "Load the required square before changing the world."
+        24 => "A meadow is malformed, or all of them together are too dense."
         _ => "Unknown error."
     }
 }
@@ -231,7 +257,10 @@ pub fn read_index(mut w:World,d:[u8]) -> i32 {
     if code!=OK {
         w.regions=0
         w.placements=0
+        w.actors=0
         w.slots=0
+        w.meadows=0
+        w.grown=Slots {}
         for i in 0u64..MAX_REGIONS { w.at[i]=0u16 }
     }
     code
@@ -248,14 +277,14 @@ priv fn index_rows(mut w:World,d:[u8]) -> i32 {
     let size=number(mut s,d,1,65536,' ')
     let regions=number(mut s,d,0,4096,' ').to_u64()
     let placements=number(mut s,d,0,524288,' ')
-    // Acting things and ground heights have their place here. They come later.
-    let acting=number(mut s,d,0,524288,' ')
+    let acting=number(mut s,d,0,MAX_ACTORS,' ')
     let slots=number(mut s,d,1,512,' ').to_u64()
     let ground=number(mut s,d,0,65,' ')
     w.next_id=number(mut s,d,1,2147483647,'\n')
     if !s.ok { return E_NUMBER }
     if size!=SIZE { return E_HEADER }
-    if acting!=0 || ground!=0 { return E_GAMEPLAY }
+    if ground!=0 && ground!=HEIGHTS.to_i32() { return E_GAMEPLAY }
+    w.land=ground.to_u32()
     for i in 0u64..MAX_SLOTS { w.models[i]=Model {} }
     let parts=0u64
     for i in 0u64..slots {
@@ -283,11 +312,14 @@ priv fn index_rows(mut w:World,d:[u8]) -> i32 {
         }
     }
     let total=0i64
+    let actors=0u32
     let last= -1i64
     for i in 0u64..regions {
         w.line=s.line
-        let r=Row { rx:number(mut s,d,FIRST,LAST,' '),rz:number(mut s,d,FIRST,LAST,' '),count:number(mut s,d,1,512,' ').to_u32() }
-        if number(mut s,d,0,512,' ')!=0 { return E_GAMEPLAY }
+        let r=Row { rx:number(mut s,d,FIRST,LAST,' '),rz:number(mut s,d,FIRST,LAST,' '),count:number(mut s,d,if w.land>0 { 0i32 } else { 1i32 },512,' ').to_u32(),land:w.land }
+        r.acting=number(mut s,d,0,r.count.to_i32(),' ').to_u32()
+        r.first_actor=actors
+        actors+=r.acting
         r.min_x=number(mut s,d,-HALF-OVERHANG,HALF,' ')
         r.min_y=number(mut s,d,-1000,1000,' ')
         r.min_z=number(mut s,d,-HALF-OVERHANG,HALF,' ')
@@ -304,7 +336,9 @@ priv fn index_rows(mut w:World,d:[u8]) -> i32 {
         }
         s.at+=65
         let least=0i32
-        loop {
+        // Land with nothing on it uses no model.
+        if r.count==0 && !literal(mut s,d,b"-\n") { return if s.ok { E_SLOT } else { E_NUMBER } }
+        while r.count>0 {
             let end=stop_of(s,d)
             let slot=number(mut s,d,least,slots.to_i32()-1,if end==',' { ',' } else { '\n' })
             if !s.ok { return E_SLOT }
@@ -325,12 +359,48 @@ priv fn index_rows(mut w:World,d:[u8]) -> i32 {
         w.rows[i]=r
         total+=r.count.to_i64()
     }
+    if regions==0 { w.min_rx=0; w.max_rx=0; w.min_rz=0; w.max_rz=0 }
+    w.meadows=0
+    w.grown=Slots {}
+    let planted=0u64
+    while s.at<d.len() {
+        w.line=s.line
+        if d[s.at]!='m' { return E_TOTAL }
+        if w.meadows.to_u64()>=MAX_MEADOWS { return E_MEADOW }
+        let m=read_meadow(mut s,d,slots) ?? return E_MEADOW
+        for i in 0u64..m.kinds.to_u64() { put(mut w.grown,m.slots[i].to_u64()) }
+        planted+=cells(m)*cells(m)
+        if planted>TILE_PLANTS { return E_MEADOW }
+        w.meadow[w.meadows.to_u64()]=m
+        w.meadows+=1
+    }
     w.line=s.line
-    if s.at!=d.len() || total!=placements.to_i64() { return E_TOTAL }
+    if s.at!=d.len() || total!=placements.to_i64() || actors!=acting.to_u32() { return E_TOTAL }
+    w.actors=actors
     w.regions=regions.to_u32()
     w.placements=placements.to_u32()
     w.slots=slots.to_u32()
     OK
+}
+
+// meadow NAME SEED DENSITY REACH LOW HIGH CLUMP FLAGS X Z RADIUS KINDS SLOT.. HOLES (X Z A B)..
+priv fn read_meadow(mut s:Scan,d:[u8],slots:u64) -> Option<Meadow> {
+    let word=b"meadow "
+    if s.at+word.len()>d.len() { return .None }
+    for i in 0u64..word.len() { if d[s.at+i]!=word[i] { return .None } }
+    s.at+=word.len()
+    skip_token(mut s,d,' ')
+    let m=Meadow { seed:number(mut s,d,0,999999,' '),density:number(mut s,d,1,400,' '),reach:number(mut s,d,10,120,' '),
+        low:number(mut s,d,2,1000,' '),high:number(mut s,d,2,1000,' '),clump:number(mut s,d,0,100,' '),flags:number(mut s,d,0,15,' ') }
+    m.area=[number(mut s,d,-4096,4096,' '),number(mut s,d,-4096,4096,' '),number(mut s,d,0,4096,' ')]
+    m.kinds=number(mut s,d,1,8,' ').to_u32()
+    for i in 0u64..m.kinds.to_u64() { m.slots[i]=number(mut s,d,0,slots.to_i32()-1,' ').to_u32() }
+    m.holes=number(mut s,d,0,16,if stop_of(s,d)=='\n' { '\n' } else { ' ' }).to_u32()
+    for i in 0u64..m.holes.to_u64() {
+        let last=i+1==m.holes.to_u64()
+        m.hole[i]=[number(mut s,d,-4096,4096,' '),number(mut s,d,-4096,4096,' '),number(mut s,d,1,1000,' '),number(mut s,d,0,1000,if last { '\n' } else { ' ' })]
+    }
+    if !s.ok || m.low>m.high || d[s.at-1]!='\n' { .None } else { .Some(m) }
 }
 
 // The character that ends the number here.
@@ -365,14 +435,21 @@ pub fn read_square(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i3
     parse_items(models,next_id,r,d,mut out)
 }
 
-priv fn square_header(mut s:Scan,d:[u8],mut things:u32) -> i32 {
+priv fn square_header(mut s:Scan,d:[u8],mut things:u32,mut acting:u32,mut land:Vec<i16>) -> i32 {
     if !literal(mut s,d,b"PARALLAX SQUARE 1\n") { return E_HEADER }
     things=number(mut s,d,0,512,' ').to_u32()
-    let acting=number(mut s,d,0,512,' ')
+    acting=number(mut s,d,0,things.to_i32(),' ').to_u32()
     let ground=number(mut s,d,0,65,'\n')
     if !s.ok { return E_NUMBER }
-    if acting!=0 || ground!=0 { return E_GAMEPLAY }
-    OK
+    land_rows(mut s,d,ground.to_u32(),mut land)
+}
+
+/// One row after the things: the ID of one of them and the template it copies.
+priv fn acting_row(mut s:Scan,d:[u8]) -> Option<(i32,i32)> {
+    if s.at>=d.len() { return .None }
+    let id=number(mut s,d,1,2147483646,' ')
+    let template=number(mut s,d,1,2147483646,'\n')
+    if s.ok { .Some((id,template)) } else { .None }
 }
 
 /// A placement and its two printable tokens in the source bytes.
@@ -417,7 +494,9 @@ pub fn inspect_square(rx:i32,rz:i32,d:[u8]) -> Option<Vec<SquareEntry>> {
     if !inside_grid(rx,rz) || d.is_empty() || d.len()>SCENE_BYTES { return .None }
     let s=Scan {}
     let count=0u32
-    if square_header(mut s,d,mut count)!=OK || count==0 { return .None }
+    let acting=0u32
+    let land:Vec<i16> = []
+    if square_header(mut s,d,mut count,mut acting,mut land)!=OK || (count==0 && land.is_empty()) { return .None }
     let rows:Vec<SquareEntry> = Vec.with_capacity(count.to_u64())
     let last=0i32
     for _ in 0u32..count {
@@ -426,6 +505,15 @@ pub fn inspect_square(rx:i32,rz:i32,d:[u8]) -> Option<Vec<SquareEntry>> {
         last=entry.item.id
         rows.push(entry)
     }
+    let at=0u64
+    for k in 0u32..acting {
+        let (id,template)=acting_row(mut s,d)?
+        while at<rows.len() && rows[at].item.id<id { at+=1 }
+        if at==rows.len() || rows[at].item.id!=id { return .None }
+        rows[at].item.template=template
+        rows[at].item.flags|=ACTS|(k.to_u16()<<4)
+        at+=1
+    }
     if s.at!=d.len() { return .None }
     .Some(move rows)
 }
@@ -433,9 +521,13 @@ pub fn inspect_square(rx:i32,rz:i32,d:[u8]) -> Option<Vec<SquareEntry>> {
 priv fn parse_items(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i32 {
     let s=Scan {}
     let things=0u32
-    let code=square_header(mut s,d,mut things)
+    let acting=0u32
+    let land:Vec<i16> = []
+    let code=square_header(mut s,d,mut things,mut acting,mut land)
     if code!=OK { return code }
-    if things!=r.count { return E_COUNT }
+    if !land.is_empty() && r.land==0 { return E_HEADER }
+    if things==0 && land.is_empty() { return E_COUNT }
+    if things!=r.count || acting!=r.acting { return E_COUNT }
     if !inside_grid(r.rx,r.rz) { return E_OUTSIDE }
     let used=Slots {}
     let last=0i32
@@ -450,6 +542,8 @@ priv fn parse_items(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i
         if p.id<=last || p.id>=next_id { return E_ID }
         last=p.id
         put(mut used,p.slot.to_u64())
+        // In the file it counts from the ground.
+        if !land.is_empty() { p.y+=land_at(land.view_of(),x,z) }
         let (low,high)=reach(models[p.slot.to_u64()],p)
         let at=[x.to_f64()*0.01,p.y.to_f64()*0.01,z.to_f64()*0.01]
         let least=[r.min_x,r.min_y,r.min_z]
@@ -458,6 +552,15 @@ priv fn parse_items(models:[Model],next_id:i32,r:Row,d:[u8],mut out:[Item]) -> i
         for k in 0u64..3 { if at[k]+low[k]<least[k].to_f64()-1e-5 || at[k]+high[k]>most[k].to_f64()+1e-5 { return E_BOUNDS } }
         p.spin=spin_of(p)
         out[i]=p
+    }
+    let at=0u64
+    for k in 0u32..acting {
+        let (id,template)=acting_row(mut s,d) ?? return E_NUMBER
+        while at<things.to_u64() && out[at].id<id { at+=1 }
+        if at==things.to_u64() || out[at].id!=id { return E_ID }
+        out[at].template=template
+        out[at].flags|=ACTS|(k.to_u16()<<4)
+        at+=1
     }
     if s.at!=d.len() { return E_COUNT }
     if used!=r.used { return E_SLOT }

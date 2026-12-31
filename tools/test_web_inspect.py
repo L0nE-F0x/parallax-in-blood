@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +26,20 @@ class BrowserPreview(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, PARALLAX_WEB_PREVIEW="1"))
         fixtures.BrowserExport.setUp(self)
+
+    def test_a_package_brings_its_own_playwright(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kit = Path(tmp) / "browser-preview/node_modules/playwright"
+            kit.mkdir(parents=True)
+            (kit / "index.mjs").write_text("")
+            clean = {k: v for k, v in os.environ.items() if k != "PARALLAX_PLAYWRIGHT"}
+            with patch.dict(os.environ, {**clean, "PARALLAX_CHROME": sys.executable}, clear=True), \
+                    patch.object(web_inspect, "__file__", str(Path(tmp) / "parallax/tools/web_inspect.py")), \
+                    patch.object(web_inspect.shutil, "which", lambda name: sys.executable if name == "node" else None):
+                self.assertEqual(web_inspect.dependencies()[2], (kit / "index.mjs").resolve())
+                (kit / "index.mjs").unlink()
+                with self.assertRaises(ValueError):
+                    web_inspect.dependencies()
 
     def test_opt_in_and_proposal_permissions(self):
         for value in ("", "0", "true"):
@@ -86,7 +101,7 @@ class BrowserPreview(unittest.TestCase):
             result = self.call("web_preview", error=True)
         self.assertEqual(result["structuredContent"]["error"], "stale_revision")
         self.assertEqual([c["type"] for c in result["content"]], ["text"])
-        self.assertFalse(list(self.library.glob(".mcp-*")))
+        self.assertFalse([p for p in self.library.iterdir() if p.name.startswith((".mcp-", ".parallax-work-"))])
         self.assertFalse((self.root / ".mcp-history").exists())
 
     def test_private_profile_and_launcher_failure(self):
@@ -110,6 +125,62 @@ class BrowserPreview(unittest.TestCase):
                 patch.object(subprocess, "run", side_effect=timeout):
             with self.assertRaisesRegex(ValueError, "45 seconds"):
                 web_inspect.capture(fixtures.SDK, self.root, {})
+        self.assertFalse(list(self.library.glob(".view-*")))
+
+    def test_a_crashed_worker_does_not_send_private_paths(self):
+        with patch.object(web_inspect, "dependencies", return_value=("node", "/bin/browser", "/module")), \
+                patch.object(subprocess, "run") as run:
+            for response in (b"", b"[]", b"worker crashed", b'{"error":42}', b"x" * 2049):
+                run.return_value = subprocess.CompletedProcess([], 1, response, b"at file:///hidden/preview/worker:92")
+                with self.assertRaisesRegex(ValueError, "preview worker stopped") as error:
+                    web_inspect.capture(fixtures.SDK, self.root, {})
+                self.assertNotIn("hidden", str(error.exception))
+        self.assertFalse(list(self.library.glob(".view-*")))
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("PARALLAX_MCP_BROWSER_TEST") == "1",
+                         "Set PARALLAX_MCP_BROWSER_TEST=1 for Linux Chrome")
+    def test_graphics_startup_can_retry_without_masking_a_game_failure(self):
+        """Simulate the two startup reports, even on a machine with a working canvas."""
+        page = """<!doctype html><body data-mode="error"><canvas id="view"></canvas>
+        <div id="load">Game step failed at the WebGL 2 gate.</div><script>
+        const q=new URLSearchParams(location.search),gpu=q.get('backend')==='webgpu';
+        const copy=q.get('present')==='readback',view=document.querySelector('canvas').dataset;
+        if(gpu&&(!copy||FAIL_COPY)){
+          view.unavailable=copy?'device':'FIRST';
+        }else{
+          document.body.dataset.mode='play';
+          view.backend=gpu?'webgpu':'webgl2';view.presentation=copy?'readback':'direct';
+          if(gpu)view.adapter=JSON.stringify({vendor:'test',architecture:'test',fallback:true});
+          window.parallaxPlay={seek:async tick=>({tick,at:tick}),verifyResume:at=>({tick:at})};
+        }
+        </script>"""
+        folder = self.library / "temporary-build"
+        folder.mkdir()
+
+        def capture(reason, *, fail_copy=False):
+            (folder / "index.html").write_text(page.replace("FIRST", reason).replace("FAIL_COPY", str(fail_copy).lower()))
+            result, images = web_inspect.frames(fixtures.SDK, folder, ["6", "10"], (480, 270),
+                                                backend="webgpu", resume_at=7)
+            self.assertEqual(result["resume"], {"tick": 7})
+            self.assertEqual(len(images), 2)
+            self.assertEqual([row["tick"] for row in result["rows"]], [6, 10])
+            a, b = [row["renderer"] for row in result["rows"]]
+            self.assertEqual(a, b)
+            return a
+
+        with patch.dict(os.environ, PARALLAX_PREVIEW_VULKAN="1"):
+            copied = capture("surface")
+            self.assertEqual((copied["backend"], copied["presentation"]), ("webgpu", "readback"))
+            self.assertTrue(copied["adapter"]["fallback"])
+            self.assertIn("copy", copied["retry"])
+            for mode in (capture("device"), capture("surface", fail_copy=True)):
+                self.assertEqual((mode["backend"], mode["presentation"]), ("webgl2", "direct"))
+                self.assertIn("separately", mode["fallback"])
+            with self.assertRaisesRegex(ValueError, "Game step failed"):
+                capture("unrelated")
+        with patch.dict(os.environ, PARALLAX_PREVIEW_VULKAN="0"):
+            with self.assertRaisesRegex(ValueError, "Game step failed"):
+                capture("surface")
         self.assertFalse(list(self.library.glob(".view-*")))
 
     @unittest.skipUnless(os.getenv("PARALLAX_MCP_BROWSER_TEST") == "1", "Set PARALLAX_MCP_BROWSER_TEST=1 for Chrome")
@@ -153,7 +224,7 @@ class BrowserPreview(unittest.TestCase):
         self.assertEqual((paused["mode"], paused["width"], paused["tick"]), ("paused", 960, 20))
         self.assertEqual([s["mode"] for s in paused["trace"]], ["run", "run", "paused"])
         self.assertFalse((self.root / "builds").exists())
-        self.assertFalse(list(self.library.glob(".mcp-*")))
+        self.assertFalse([p for p in self.library.iterdir() if p.name.startswith((".mcp-", ".parallax-work-"))])
 
 
 if __name__ == "__main__":

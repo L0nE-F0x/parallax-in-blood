@@ -33,13 +33,13 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 EXT = ".exe" if os.name == "nt" else ""
-RUNTIME = ("play", "gamerun", "playtest", "assets", "regions", "squares", "codeweb")
+RUNTIME = ("play", "gamerun", "playtest", "assets", "regions", "squares", "codeweb", "engine", "figures", "soundfile")
 FILES, BYTES = 64, 1 << 20
 CACHE_BYTES = 1 << 30
 OWN = "parallax.blood"                      # the runtime's file in the package game
 REFUSAL = ".parallax-refused.blood"          # invalid by design, in a private copy only
 ATTRIBUTES = ("derive", "inline", "overflow", "budget", "repr")
-OPTIONAL = ("begin", "progress", "likeness")
+OPTIONAL = ("begin", "progress", "likeness", "migrate")
 TICK_LIMIT, TICK_MOST = 20, 1000            # microseconds
 STEPS = 64_000                              # that the compiler counts in one
 OUR_STEPS = 100_000_000                     # ten times what our own rules needed at most
@@ -80,6 +80,8 @@ def validate(files):
         except UnicodeDecodeError:
             raise CodeError(f"{where} is not UTF-8 text.") from None
         inspect(where, text)
+    if files:
+        save_format(files)
 
 
 def sources(project):
@@ -121,6 +123,9 @@ def inspect(where, text):
     found = re.search(r"\bperf\b", text)
     if found:
         stop(found.start(), "A game cannot ask for the real time (perf), or no two runs would be the same. Count ticks with w.tick().")
+    found = re.search(r"\bstd\s*\.\s*hot\b", text)
+    if found:
+        stop(found.start(), "std.hot reads and writes memory by its number, which a game must not do. Use a list or a Map.")
     # @export could replace a function that the whole program relies on, such as malloc.
     for found in re.finditer(r"(?<!\w)@(\w*)", text):
         if found[1] not in ATTRIBUTES:
@@ -153,6 +158,81 @@ def tick_limit(files):
 
 # ---- The copy that is compiled -------------------------------------------------
 
+# Keep the old identifier readable. The old match could include the code of
+# a following function when the packed type fitted on a single line.
+DERIVE = re.compile(r"@derive\(([^()]*)\)")
+DECLARATION = re.compile(r"\s*(?:(?:pub|priv)\s+)?(?:struct|enum)\s+\w+[^@{}]*\{")
+LEGACY = re.compile(r"\s*(?:pub |priv )?(?:struct|enum) \w+[^@{]*\{")
+VERSION = re.compile(r"^[ \t]*(?:(?:pub|priv)[ \t]+)?const[ \t]+SAVE_VERSION\b", re.M)
+VALUE = re.compile(r"[ \t]*pub[ \t]+const[ \t]+SAVE_VERSION[ \t]*:[ \t]*u32[ \t]*=[ \t]*([0-9_]+)[ \t\r]*")
+COMMENT = re.compile(r'//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/|\Z)|"(?:\\.|[^"\\])*(?:"|\\?\Z)', re.S)
+
+
+def previous_layout(text):
+    """Match the earlier compiler copy for valid declarations. A file of
+    one-line types need only be read once, even when no closing line follows."""
+    types, start, last = [], 0, text.rfind("\n}")
+    for match in DERIVE.finditer(text):
+        if match.start() < start or "bind.Pack" not in match[1]:
+            continue
+        block = LEGACY.match(text, match.end())
+        if block and block.end() <= last:
+            start = text.find("\n}", block.end()) + 2
+        else:
+            # Earlier fallback took the last closing brace on this or the next line.
+            line = text.find("\n", match.end())
+            stop = text.find("\n", line + 1) if line >= 0 else -1
+            at = text.rfind("}", match.end(), stop if stop >= 0 else len(text))
+            if at < 0:
+                continue
+            start = at + 1
+        types.append(text[match.start():start])
+    return layout_id(types)
+
+
+def layout_id(types):
+    return int.from_bytes(hashlib.sha256("\0".join(sorted(types)).encode()).digest()[:4], "little") | 1
+
+
+def unquoted(text):
+    """Mask comments and strings without shifting any offsets or line numbers."""
+    return COMMENT.sub(lambda m: re.sub(r"[^\n]+", lambda w: " " * len(w[0]), m[0]), text)
+
+
+def save_format(files):
+    """Only packed declarations belong to the layout. Blood validates the values."""
+    types, version, migration = [], 0, False
+    for name in sorted(files):
+        text = files[name].decode()
+        masked = unquoted(text)
+        start = 0
+        for match in DERIVE.finditer(masked):
+            if match.start() < start or not re.search(r"\bbind\s*\.\s*Pack\b", match[1]):
+                continue
+            block = DECLARATION.match(masked, match.end())
+            if not block:
+                continue
+            depth, start = 1, block.end()
+            while depth and start < len(masked):
+                depth += (masked[start] == "{") - (masked[start] == "}")
+                start += 1
+            types.append(text[match.start():start])
+        migration |= bool(re.search(r"^pub fn migrate\s*\(", masked, re.M))
+        for decl in VERSION.finditer(masked):
+            line = masked.count("\n", 0, decl.start()) + 1
+            stop = masked.find("\n", decl.end())
+            found = VALUE.fullmatch(masked, decl.start(), stop if stop >= 0 else len(masked))
+            value = found[1].replace("_", "") if found else ""
+            refuse(not version and 0 < len(value) <= 10 and 1 <= int(value) <= 4294967295,
+                   f"game/{name}:{line}: Set pub const SAVE_VERSION:u32 = 1 once. Use a positive whole number up to 4294967295.")
+            version = int(value)
+    text = "\n".join(files[n].decode() for n in sorted(files))
+    shape = layout_id(types or [text])
+    legacy = previous_layout(text) if not version else shape
+    return dict(version=version, layout=shape, migrate=migration,
+                **({"previous_layout": legacy} if legacy != shape else {}))
+
+
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise RuntimeError(f"tools/game_code.py does not fit gamerun: {old!r}")
@@ -171,7 +251,7 @@ def staged(sdk, files, purpose):
     out["workspace.blood"] = ('Workspace {\n    members: ["%s"]\n    toolchain: "%s"\n}\n'
                               % ('", "'.join(("game", *RUNTIME)), px.PINNED_BLOOD)).encode()
     extras = (sdk / "game" / OWN).read_text()
-    everything = "\n".join(files[n].decode() for n in sorted(files))
+    everything = "\n".join(unquoted(files[n].decode()) for n in sorted(files))
     for name in OPTIONAL:
         if re.search(rf"^pub fn {name}\s*\(", everything, re.M):
             extras, n = re.subn(rf"(^///.*\n)*^pub fn {name}\(.*\n", "", extras, flags=re.M)
@@ -181,23 +261,29 @@ def staged(sdk, files, purpose):
     out.update({f"game/{n}": data for n, data in files.items()})
 
     limit = tick_limit(files)
-    # An older save fits as long as the types that it holds are the same.
-    types = re.findall(r"@derive\([^)]*bind\.Pack[^)]*\)\s*(?:pub |priv )?(?:struct|enum) \w+[^{]*\{.*?^\}|"
-                       r"@derive\([^)]*bind\.Pack[^)]*\)[^\n]*\n?[^\n]*\}", everything, re.M | re.S)
-    shape = int.from_bytes(hashlib.sha256("\0".join(sorted(types)).encode()).digest()[:4], "little") | 1
+    schema = save_format(files)
+    shape = schema["layout"]
+    legacy = schema.get("previous_layout", shape)
     built = out["gamerun/built.blood"].decode()
     built = replace_once(built, "OWN_CODE:bool = false", "OWN_CODE:bool = true")
     built = replace_once(built, "SHAPE:u32 = 0", f"SHAPE:u32 = {shape}")
+    built = replace_once(built, "PREVIOUS_LAYOUT:u32 = 0", f"PREVIOUS_LAYOUT:u32 = {legacy}")
+    built = replace_once(built, "SAVE_VERSION:u32 = 0", f"SAVE_VERSION:u32 = {schema['version']}")
     built = replace_once(built, "CODE_COST:u64 = 0", f"CODE_COST:u64 = {limit * 1000}")
     if purpose == "trace":
         built = replace_once(built, "priv fn note(_tick:u32) {}", "priv fn note(tick:u32) { let _=dbg(tick) }")
     out["gamerun/built.blood"] = built.encode()
+    # The desktop checks compiler steps. The linked Wasm build below uses
+    # a function and loop counter to avoid instrumenting every expression.
     if purpose != "wasm":
-        # A page is safe from code without this, and the module is five times smaller.
         run = out["gamerun/run.blood"].decode()
         run = replace_once(run, "// LIMIT opening\n", "@budget(max_steps: 2000000000)\n")
-        run = replace_once(run, "// LIMIT turn\n", f"@budget(max_steps: {OUR_STEPS + limit * STEPS})\n")
+        for name in ("turn", "likeness"):
+            run = replace_once(run, f"// LIMIT {name}\n", f"@budget(max_steps: {OUR_STEPS + limit * STEPS})\n")
         out["gamerun/run.blood"] = run.encode()
+        course = out["gamerun/course.blood"].decode()
+        course = replace_once(course, "// LIMIT migrate\n", "@budget(max_steps: 2000000000)\n")
+        out["gamerun/course.blood"] = course.encode()
     return out
 
 
@@ -343,7 +429,7 @@ def errors_of(report, files):
         return mine[:20]
     if not found:
         return []
-    everything = "\n".join(files[n].decode() for n in sorted(files))
+    everything = "\n".join(unquoted(files[n].decode()) for n in sorted(files))
     first = next((n for n in sorted(files) if re.search(r"^pub fn tick\b", files[n].decode(), re.M)), sorted(files)[0])
     at = re.search(r"^pub fn tick\b", files[first].decode(), re.M)
     line = files[first].decode().count("\n", 0, at.start()) + 1 if at else 1
@@ -364,7 +450,7 @@ def check_in(shop, sdk, files):
     if report.get("ok") is True and result.returncode == 0:
         return []
     return errors_of(report, files) or [{"file": "", "line": 0, "column": 0, "message": "The compiler refused the code. "
-                                         + last_words("\n".join(report.get("diagnostics", [])) + result.stderr), "hint": ""}]
+                                         + last_words("\n".join(report.get("diagnostics", [])) + str(report.get("message") or "") + result.stderr), "hint": ""}]
 
 
 def tests_in(shop, files):
@@ -546,7 +632,17 @@ def make(shop, sdk, files, home):
     note = ""
     if find_linker():
         shop.stage(sdk, files, "wasm")
-        program(shop, "build", "codeweb", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "-o", "../out/play.wasm")
+        program(shop, "build", "codeweb", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "-o", "../out/linked.wasm")
+        # Use the matching Blood reader from this build. Never put an
+        # unmetered linked module under a name that an export could select.
+        try:
+            guarded = subprocess.run([made / f"play{EXT}", "guard-web", made / "linked.wasm", made / "play.wasm"],
+                                     capture_output=True, stdin=subprocess.DEVNULL, timeout=40)
+        except subprocess.TimeoutExpired:
+            raise CodeError("The browser step limit could not be installed in time. The build was discarded.") from None
+        refuse(guarded.returncode == 0, "Could not limit the browser module. " +
+               guarded.stderr[:300].decode("utf-8", "replace").strip())
+        (made / "linked.wasm").unlink()
     else:
         note = "There is no browser module, because wasm-ld is missing. Install the package lld."
     wasm = hashlib.sha256(plain(made / "play.wasm", 64 << 20)).hexdigest() if not note else None
@@ -622,7 +718,7 @@ def failure(words, returncode):
         out["message"] = ("A tick took too long: a loop without end, or more work than TICK_LIMIT allows. "
                           f"Raise it with `pub const TICK_LIMIT:u32 = {TICK_LIMIT * 2}`, in microseconds, up to {TICK_MOST}.")
     elif "stack overflow" in words or returncode == -signal.SIGSEGV:
-        out["message"] = "The code calls itself without end, or too deeply."
+        out["message"] = "The game used up its stack. Usually the code calls itself without end, or too deeply."
     elif returncode in (-signal.SIGABRT, -getattr(signal, "SIGKILL", 9)):
         out["message"] = REASONS["arena_out_of_memory"]
     else:

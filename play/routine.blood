@@ -1,0 +1,97 @@
+namespace play
+
+// A timetable for the groups of a crowd: in this phase of the game this group
+// has that mood, everywhere or at one of its places. Phases have a clock and
+// are saved, and rules can open a shop or light a lamp in the same moment.
+//
+// A group rests while the player is far away. When the player comes near again
+// its people are where the phase has them, as if the day had gone on.
+pub const ROUTINE:i32 = 13
+priv const ROUTINES:u64 = 64
+priv const ROUTINE_ROW:u64 = 4
+priv const NEARS:f64 = 250.0            // metres. Whoever comes this near finds a group in its place
+priv const AFAR:u32 = 31                // in `mood` of a crowd: farther than that, so its people have no place yet
+
+// Columns of a row.
+priv const R_CROWD:u64 = 0
+priv const R_PHASE:u64 = 1
+priv const R_MOOD:u64 = 2
+priv const R_PLACE:u64 = 3
+
+priv fn routine_system() -> System {
+    System { name:"routine",key:"index",most:ROUTINES,
+        note:"Crowd timetable by phase",
+        fields:[whole("crowd",0,15,0,"","Its row"),
+                whole("phase",0,9999,0,"",""),
+                pick("mood",MOODS,0,""),
+                whole("place",0,4,0,"","Only its 1st to 4th. 0 all")] }
+}
+
+@repr(C)
+pub struct Routine {
+    pub count:u32 = 0
+    pub spare:u32 = 0
+    pub rows:[i32;256] = [0;256]        // as in the scene
+}
+
+priv fn visit_routine(mut t:Tape,mut r:Routine) {
+    t.word(mut r.count)
+    t.word(mut r.spare)
+    t.numbers(mut r.rows)
+}
+
+priv fn start_routine(mut s:State,rows:Vec<Vec<i32>>) {
+    s.parts.routine.count=rows.len().to_u32()
+    for n in 0u64..rows.len() { for k in 0u64..ROUTINE_ROW { s.parts.routine.rows[n*ROUTINE_ROW+k]=rows[n][k] } }
+}
+
+priv fn sound_routine(s:State,o:State) -> bool {
+    s.parts.routine.count==o.parts.routine.count && s.parts.routine.rows==o.parts.routine.rows && s.parts.routine.spare==0
+}
+
+/// What group g does in this phase and the only place it does it at, or -1.
+priv fn stage_of(s:State,c:Crowd,g:u64) -> (i32,i32) {
+    let r=s.parts.routine
+    for n in 0u64..r.count.to_u64() {
+        let at=n*ROUTINE_ROW
+        if r.rows[at+R_CROWD]==g.to_i32() && r.rows[at+R_PHASE].to_u32()==s.phase { return (r.rows[at+R_MOOD],r.rows[at+R_PLACE]-1) }
+    }
+    (mood_now(s,c,g),-1)
+}
+
+// ---- For authors -----------------------------------------------------------
+
+priv fn routine_rows(doc:Doc) -> Vec<Vec<i32>> { if doc.table(ROUTINE) is .Some(i) { doc.systems[i].rows.clone() } else { [] } }
+
+priv fn routine_faults(doc:Doc,mut out:Vec<Issue>) {
+    let rows=routine_rows(doc)
+    let crowds=crowd_rows(doc)
+    for n in 0u64..rows.len() {
+        let row=rows[n]
+        let g=row[R_CROWD].to_u64()
+        if g>=crowds.len() {
+            report(mut out,"routine",0,"Routine $n is for crowd $g, and there are ${crowds.len()} counted from 0. Name one that exists, or remove the row.")
+            continue
+        }
+        let places=crowd_places(crowds[g]).len().to_i32()
+        if row[R_PLACE]>places { report(mut out,"routine",0,"Routine $n sends crowd $g to its place ${row[R_PLACE]}, and it has $places. Add the place to the crowd, or name another.") }
+        if row[R_MOOD]==M_COMMUTE && (row[R_PLACE]>0 || places<2) {
+            report(mut out,"routine",0,"Routine $n lets crowd $g commute, which takes two places or more. Set place to 0 and give the crowd a second place, or set mood to wander.")
+        }
+        for k in 0u64..n {
+            if rows[k][R_CROWD]==row[R_CROWD] && rows[k][R_PHASE]==row[R_PHASE] {
+                report(mut out,"routine",0,"Routines $k and $n are both for crowd $g in phase ${row[R_PHASE]}. Remove one.")
+            }
+        }
+    }
+}
+
+priv fn routine_notes(doc:Doc,f:Facts,mut out:Notes) {
+    let rows=routine_rows(doc)
+    for n in 0u64..rows.len() {
+        let phase=rows[n][R_PHASE]
+        if phase>0 && !f.phases.contains(phase) {
+            note(mut out,false,"routine",0,"Routine $n waits for phase $phase, and no rule sets it. Add a rule with action phase and value $phase.")
+        }
+    }
+}

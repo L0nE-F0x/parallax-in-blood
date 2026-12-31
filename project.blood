@@ -65,6 +65,9 @@ priv fn block_height(path:str) -> i32 {
 }
 
 pub fn project_begin(mut p:Project,mut j:Journey) {
+    j.editor.far=[]
+    j.editor.far_pick=0
+    j.editor.far_more=[]
     j.editor.project=true
     j.editor.slots=p.slots
     if j.islands.stream.active==surface.GRID {
@@ -76,6 +79,11 @@ pub fn project_begin(mut p:Project,mut j:Journey) {
 
 pub fn project_dirty(p:Project,j:Journey) -> bool {
     if p.mode!=0 { return p.dirty_before_play }
+    scene_dirty(p,j) || far_dirty(p,j)
+}
+
+/// The scene alone, without the large world around it.
+priv fn scene_dirty(p:Project,j:Journey) -> bool {
     if p.saved.exposure!=j.settings.exposure || p.saved.sun!=j.settings.sun ||
        p.saved.cover!=j.settings.cover || p.saved.scene.count!=j.editor.scene.count { return true }
     for i in 0u64..MAX_SLOTS.to_u64() {
@@ -154,17 +162,21 @@ pub fn project_select(mut j:Journey,index:i32) -> bool {
 priv fn picked_node(j:Journey,screen_x:f64,screen_y:f64) -> i32 {
     if !j.settings.open || j.view!=COAST || j.editor.scene.count==0 ||
        !screen_x.is_finite() || !screen_y.is_finite() { return -1 }
-    let (dx,dy,dz)=pointer_direction(j.pilot,screen_x,screen_y)
-    let eye=j.pilot.clone()
-    for i in 0u64..j.editor.scene.count { if out_of_reach(j,i) { surface.see_through(mut eye,i) } }
-    let hit=surface.raycast_scene_accel(j.terrain,j.heights,eye,eye.x,eye.y,eye.z,
-                                        dx,dy,dz,3000.0) ?? return -1
-    hit.solid_index
+    under_pointer(j,[],screen_x,screen_y).index
 }
 
 pub fn project_pick(mut j:Journey,screen_x:f64,screen_y:f64) -> bool {
     let hit=picked_node(j,screen_x,screen_y)
     project_select(mut j,hit)
+}
+
+/// A click on something of the large world. Nothing stays selected, so Remove
+/// cannot take what happens to lie behind it.
+pub fn project_pick_none(mut j:Journey) {
+    if j.editor.scene.count==0 || j.editor.scene.none { return }
+    j.editor.scene.none=true
+    j.editor.scene.active=[false;128]
+    j.editor.revision+=1
 }
 
 pub fn project_toggle_pick(mut j:Journey,screen_x:f64,screen_y:f64) -> bool {
@@ -226,7 +238,7 @@ priv fn place_near_selection(mut j:Journey,item:Placement) -> bool {
         let x=anchor.x+distance*[-1i32,1,0,0,-1,1,-1,1][dir]
         let z=anchor.z+distance*[0i32,0,-1,1,-1,-1,1,1][dir]
         if x< -1850 || x>1850 || z< -1850 || z>1850 ||
-           surface.height(j.heights,x.to_f64(),z.to_f64())<0.5 { continue }
+           !dry(j,x,z) { continue }
         let free=for i in 0u64..j.editor.scene.count {
             let other=j.editor.scene.items[i]
             if (x-other.x).abs()<gaps[i] && (z-other.z).abs()<gaps[i] { break false }
@@ -415,6 +427,11 @@ priv fn save_problem(p:Project,j:Journey,text:str) -> str needs { std.sys.Fs } {
         let why=if text.starts_with("PARALLAX 6\n") { play.parse_error(text) } else { "" }
         return if why.is_empty() { "An object stands outside the world or uses a missing model." } else { why }
     }
+    let links=link_metadata(p.manifest)
+    if !links.is_empty() {
+        let blocked=play.prefab_refs(links,p.scene,game_doc(j.editor.scene))
+        if !blocked.is_empty() { return blocked }
+    }
     scenery_save_problem(p,j.editor.scene.game)
 }
 
@@ -425,14 +442,21 @@ pub fn project_save(mut p:Project,j:Journey) -> bool needs { std.sys.Fs } {
     let _=levels_follow(mut p,mut listed)
     p.problem=save_problem(p,j,text)
     if !p.problem.is_empty() { return false }
-    if p.original==text { p.saved=edit_state(j); return true }
+    if p.original==text { keep_saved(mut p,j); return true }
     std.sys.Fs.write_atomic(std.path.join(p.root,p.scene),text) ?? {
         p.problem="${p.scene} could not be written. Check free space and folder permissions."
         return false
     }
     p.original=move text
-    p.saved=edit_state(j)
+    keep_saved(mut p,j)
     true
+}
+
+// The large world has files of its own, see far_save.
+priv fn keep_saved(mut p:Project,j:Journey) {
+    let far=p.saved.far.clone()
+    p.saved=edit_state(j)
+    p.saved.far=move far
 }
 
 priv fn project_model(root:str,path:str) -> assets.Import needs { std.sys.Fs } {
@@ -445,6 +469,10 @@ priv fn project_model(root:str,path:str) -> assets.Import needs { std.sys.Fs } {
 pub fn project_open(mut p:Project,mut j:Journey,root:str) -> bool needs { Desktop,std.sys.Fs,std.sys.Stdio } {
     if p.mode!=0 || root.is_empty() || j.view!=COAST { return false }
     let dir=std.path.resolve(root) ?? return false
+    // The lock finishes what another program was cut off in. Who holds it
+    // already, like Reload, has done that.
+    let lock=Desktop.project_lock(dir)
+    if lock>=0 { Desktop.project_unlock(lock) }
     let manifest=project_text(dir,"parallax.json",65536) ?? return false
     let next=parse_project(manifest) ?? {
         std.sys.Stdio.eprintln("Expected a schema 1 scene project for Parallax 0.1.0 / Blood 0.0.24, 0.0.25 or 0.0.26.")
@@ -484,7 +512,7 @@ pub fn project_open(mut p:Project,mut j:Journey,root:str) -> bool needs { Deskto
     next.scenes=read_scenes(next)
     project_begin(mut next,mut j)
     p=move next
-    if j.islands.stream.active==surface.GRID { frame_grid(mut j,0) }
+    if j.islands.stream.active==surface.GRID { look_around(mut j,p.root,p.scene); frame_grid(mut j,0) }
     else { focus_prop(mut j) }
     true
 }
@@ -569,8 +597,9 @@ pub fn project_import(mut p:Project,mut j:Journey,slot:i32,path:str) -> bool nee
     p.adopted=""
     if slot<0 || slot>p.slots || slot>=MAX_SLOTS || p.mode!=0 || !project_current(p) { return false }
     let leaf=std.path.file_name(path) ?? return false
-    let separate=relative_file(leaf,".gltf")
-    if (!separate && !relative_file(leaf,".glb")) || leaf.len()>200 { return false }
+    if leaf.starts_with(".") || !relative_file(leaf,"") || leaf.len()>200 { return false }
+    // FBX, OBJ, a ZIP and the others. tools/intake.py reads them and keeps the original in an archive.
+    let separate= !leaf.ends_with(".glb")
     let raw:Vec<u8> = if separate { [] } else {
         std.bytes.Bytes.into_vec(std.sys.Fs.read_regular_bounded_nofollow(path,134217728) ?? return false)
     }
@@ -582,7 +611,7 @@ pub fn project_import(mut p:Project,mut j:Journey,slot:i32,path:str) -> bool nee
     let answer=Vec.filled(4096,0u8)
     let n=Desktop.adopt(path,copy,character,mut answer.view_of_mut())
     // Without Python it goes on as far as the importer can.
-    if n<=0 && separate { p.problem="Opening .gltf files needs Python, bubblewrap and bin/character on Linux."; return false }
+    if n<=0 && separate { p.problem="Only GLB files open without Python. Install Python 3, or export the model as GLB."; return false }
     if n<=0 { return import_bytes(mut p,mut j,slot,leaf,raw) }
     let doc=std.json.Value.parse(std.text.from_utf8(answer.slice(0,n.to_u64())) ?? return false) ?? return false
     if !json_true(doc,"ok") {
@@ -594,12 +623,12 @@ pub fn project_import(mut p:Project,mut j:Journey,slot:i32,path:str) -> bool nee
     let changed=std.sys.Fs.read_regular_bounded_nofollow(copy,134217728) ?? return false
     // New movements do not rename the character.
     let name=if json_true(doc,"joined") { std.path.file_name(character) ?? return false }
-             else if separate { let stem=leaf.strip_suffix(".gltf") ?? return false; "$stem.glb" }
+             else if separate { glb_name(leaf) }
              else { leaf.clone() }
-    if separate {
+    if json_true(doc,"archive") {
         let archive="$copy.source.zip"
         defer discard_import(archive)
-        let original=std.sys.Fs.read_regular_bounded_nofollow(archive,42991616) ?? return false
+        let original=std.sys.Fs.read_regular_bounded_nofollow(archive,268435456) ?? return false
         let model=assets.read_glb(changed.view_of())
         if !place_import(mut p,mut j,slot,name,model,changed.view_of(),original.view_of()) { return false }
     } else if !import_bytes(mut p,mut j,slot,name,std.bytes.Bytes.into_vec(move changed)) { return false }
@@ -610,6 +639,13 @@ pub fn project_import(mut p:Project,mut j:Journey,slot:i32,path:str) -> bool nee
         }
     }
     true
+}
+
+// The model is called like its file: Oak.fbx becomes Oak.glb.
+priv fn glb_name(leaf:str) -> str {
+    let end=leaf.len()
+    for i in 1u64..leaf.len() { if leaf.byte(i)==46 { end=i } }
+    "${leaf[0..end]}.glb"
 }
 
 priv fn json_true(doc:std.json.Value,key:str) -> bool {
@@ -636,33 +672,37 @@ priv fn place_import(mut p:Project,mut j:Journey,slot:i32,leaf:str,loaded:assets
     let id=std.perf.now_ns()
     let relative="models/$leaf"
     if std.sys.Fs.exists(std.path.join(p.root,relative)) ?? return false {
-        let stem=leaf.strip_suffix(".glb") ?? return false
+        let stem=plain_stem(leaf.strip_suffix(".glb") ?? return false)
         relative="models/$stem-$id.glb"
     }
     let target=std.path.join(p.root,relative)
-    let manifest=with_model(p.manifest,slot,relative) ?? return false
-    let staged=std.path.join(p.root,".import-$id.tmp")
-    if !write_new(staged,manifest) { return false }
-    if !write_new(target,bytes) {
-        discard_import(staged)
-        return false
-    }
+    if !write_new(target,bytes) { return false }
     let archive="$target.source.zip"
     if source.len()>0 && !write_new(archive,source) {
-        discard_import(staged)
         discard_import(target)
-        p.problem="Cannot save the original glTF files. Check space and the models folder."
+        p.problem="Cannot save the original files. Check space and the models folder."
         return false
     }
+    if bind_slot(mut p,mut j,slot,relative,m,with_model(p.manifest,slot,relative) ?? "") { return true }
+    if source.len()>0 { discard_import(archive) }
+    discard_import(target)
+    false
+}
+
+/// Draw another file of the project for a model and write that to
+/// parallax.json. Changes nothing when a step fails.
+priv fn bind_slot(mut p:Project,mut j:Journey,slot:i32,file:str,m:assets.Model,manifest:str) -> bool needs { std.sys.Fs,Desktop,std.sys.Stdio } {
+    let relative=file.clone()
+    if manifest.is_empty() { return false }
+    let staged=std.path.join(p.root,".import-${std.perf.now_ns()}.tmp")
+    if !write_new(staged,manifest) { return false }
     let index=slot.to_u64()
     let editor=Editor {}
     Desktop.begin_assets(0)
     if !upload_slot(mut editor,index,m) || !project_current(p) ||
        (try std.sys.Fs.rename(staged,std.path.join(p.root,"parallax.json"))) is .Err {
         Desktop.finish_assets(0)
-        if source.len()>0 { discard_import(archive) }
         discard_import(staged)
-        discard_import(target)
         return false
     }
     Desktop.finish_assets(1)
@@ -671,6 +711,7 @@ priv fn place_import(mut p:Project,mut j:Journey,slot:i32,leaf:str,loaded:assets
     j.editor.radii[index]=editor.radii[index]
     j.editor.half_x[index]=editor.half_x[index]
     j.editor.half_z[index]=editor.half_z[index]
+    keep_shape(mut j.editor,index,editor.shapes[index])
     if slot==0 { p.model=move relative }
     else if slot==1 { p.second=move relative }
     else if slot==p.slots {
@@ -678,7 +719,7 @@ priv fn place_import(mut p:Project,mut j:Journey,slot:i32,leaf:str,loaded:assets
         p.slots+=1
         j.editor.slots=p.slots
     } else { p.extra[index-2]=move relative }
-    p.manifest=move manifest
+    p.manifest=manifest.clone()
     j.editor.revision+=1
     attach_props(mut j)
     true
@@ -696,9 +737,13 @@ priv fn drag_units(axis:i32,raw:f32) -> i32 {
 priv struct HandleDrag {
     axis:i32 = -1
     origin:Layout = Layout {}
+    far:bool = false            // a thing of the large world, see far_drag
+    list:Vec<FarEdit> = []
+    picks:Vec<FarEdit> = []
 }
 
 priv fn project_drag(mut drag:HandleDrag,mut j:Journey,key:i32,axis:i32,offset:i32) -> bool {
+    if drag.far { if key==211 { far_drop(mut drag,mut j) }; return false }
     if !node_editable(j) || j.editor.scene.none || key<209 || key>211 { return false }
     let i=j.editor.scene.selected
     let current=j.editor.scene.items[i]
@@ -712,13 +757,13 @@ priv fn project_drag(mut drag:HandleDrag,mut j:Journey,key:i32,axis:i32,offset:i
     let next=drag.origin.clone()
     let valid=axis==drag.axis && offset>= -4000 && offset<=4000
     if valid && key!=211 {
-        if axis==0 { valid=transform_nodes(mut next,j.heights,offset,0,0) }
+        if axis==0 { valid=transform_nodes(mut next,j,offset,0,0) }
         if axis==1 { next.items[i].height=std.num.clamp(start.height+offset,1i32,100i32) }
-        if axis==2 { valid=transform_nodes(mut next,j.heights,0,offset,0) }
+        if axis==2 { valid=transform_nodes(mut next,j,0,offset,0) }
         // Several objects turn around the pivot, and only quarter turns keep
         // all of them on whole metres.
         if axis==3 && node_count(next)>1 {
-            valid=offset%90==0 && offset.abs()<=270 && transform_nodes(mut next,j.heights,0,0,offset/90)
+            valid=offset%90==0 && offset.abs()<=270 && transform_nodes(mut next,j,0,0,offset/90)
         } else if axis==3 { next.items[i].yaw=((start.yaw+offset)%360+360)%360 }
     }
     if key==209 && !valid { return false }

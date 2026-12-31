@@ -1,0 +1,62 @@
+namespace parallax
+
+// Where the player stands among the sounds: side, distance, walls, the room of
+// the scene and the beds of its weather. The live player asks once per frame,
+// project_replay once per tick. Nothing here changes a rule.
+priv const LOOK_AGAIN:u32 = 6          // ticks between two looks at the walls
+priv const AIR_AGAIN:u32 = 12          // and at the water
+
+priv fn wall_share(h:PlayHost) -> f64 { play.room_of(h.doc)[play.R_WALLS].to_f64()*0.01 }
+
+priv fn dulled(h:PlayHost,x:f64,y:f64,z:f64) -> f32 {
+    let share=wall_share(h)
+    if share<=0.0 { return 0.0 }
+    (play.behind(h.state,h.land,x,y-surface.GRID_Y,z)*share).to_f32()
+}
+
+/// Side and distance now. The walls stay as they were known.
+priv fn side_of(h:PlayHost,x:f64,y:f64,z:f64,dull:f32) -> Spot {
+    let p=h.now[player_row(h)]
+    let (dx,dy,dz)=(x-p.x,y-p.y-surface.GRID_Y,z-p.z)
+    Spot { x,y,z,pan:pan_of(h,x,z),metres:(dx*dx+dy*dy+dz*dz).sqrt(),dull }
+}
+
+priv fn spot_here(h:PlayHost,x:f64,y:f64,z:f64) -> Spot { side_of(h,x,y,z,dulled(h,x,y,z)) }
+
+/// Every sound with a place follows the player, each at its own rhythm for walls.
+priv fn ears(mut h:PlayHost,mut clips:Clips) {
+    let tick=h.state.tick
+    for k in 0u64..clips.shots.len() {
+        let old=clips.shots[k].spot ?? continue
+        let again=tick<clips.shots[k].seen || tick-clips.shots[k].seen>=LOOK_AGAIN
+        let at=side_of(h,old.x,old.y,old.z,if again { dulled(h,old.x,old.y,old.z) } else { old.dull })
+        if again { clips.shots[k].seen=tick }
+        clips.shots[k].spot=.Some(at)
+        clip_move(clips.files[clips.shots[k].file],mut clips.shots[k],at)
+    }
+    for k in 0u64..clips.loops.len() {
+        let slot=clips.loops[k].object
+        if slot<=0 { continue }
+        let o=h.state.objects[(slot-1).to_u64()]
+        let again=!clips.loops[k].begun || tick<clips.loops[k].seen || tick-clips.loops[k].seen>=LOOK_AGAIN
+        let (x,y,z)=(o.x,o.y+surface.GRID_Y,o.z)
+        let at=side_of(h,x,y,z,if again { dulled(h,x,y,z) } else { clips.loops[k].to_dull })
+        if again { clips.loops[k].seen=tick }
+        clip_move(clips.files[clips.loops[k].file],mut clips.loops[k],at)
+    }
+    let room=play.room_of(h.doc)
+    if room[play.R_WIND]+room[play.R_RAIN]+room[play.R_WATER]+room[play.R_INSECTS]==0 {
+        if !clips.airs.is_empty() { clips_airs(mut clips,[0.0f32;4],0.0) }
+        return
+    }
+    if room[play.R_WATER]>0 && (h.brook_at>tick || tick-h.brook_at>=AIR_AGAIN || h.brook[3]<0.0) {
+        h.brook=play.brook(h.state)
+        h.brook_at=tick
+    }
+    // `rows` holds rain, night and cloud of the picture.
+    let l=h.looks.rows
+    let air=play.beds(room,l[59].to_f64(),l[15].to_f64(),l[27].to_f64(),tick.to_f64()/120.0)
+    let water=std.num.max(0.0,h.brook[3])*room[play.R_WATER].to_f64()*0.01
+    let pan=if water>0.0 { pan_of(h,h.brook[0],h.brook[2]) } else { 0.0f32 }
+    clips_airs(mut clips,[air[0].to_f32(),air[1].to_f32(),air[2].to_f32(),water.to_f32()],pan)
+}

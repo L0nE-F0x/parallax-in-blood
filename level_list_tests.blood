@@ -19,8 +19,30 @@ priv fn scenes_of(p:Project) -> str {
     out
 }
 
+test "level saves and recovery protect the placement IDs of a linked source" {
+    provide { std.sys.Host,std.os.Libc } {
+        let root="bin/links-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let source="{\"file\":\"scene.pxs\",\"ids\":[3],\"rules\":[],\"members\":[]}"
+        let links="{\"schema\":1,\"sets\":{\"Watch\":$source}}"
+        let first=p.manifest.clone()
+        let .Some(linked)=with_value(first,"prefabs",.Some(links)) else { assert false; return }
+        assert levels_commit(mut p,linked,0).is_empty()
+        assert project_select(mut j,2) && project_remove(mut j)==1
+        assert !project_save(mut p,j) && p.problem.contains("Watch source needs placement #3")
+        assert std.sys.Fs.read_text("$root/scene.pxs")?==p.original
+        assert levels_commit(mut p,first,0).is_empty()
+        assert project_save(mut p,j)
+        let .Ok(restoring)=level_previous(p) else { assert false; return }
+        assert level_restore(mut p,mut j,restoring.stamp).contains("Watch source needs placement #3")
+        assert std.sys.Fs.read_text("$root/parallax.json")?==first
+    }
+}
+
 test "levels are added, renamed, ordered and taken out, and no scene file is ever lost" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         let root="bin/levels-${std.perf.now_ns()}"
         defer { let _=try std.sys.Fs.remove_tree(root) }
         let j=grid_fixture()
@@ -68,7 +90,7 @@ test "levels are added, renamed, ordered and taken out, and no scene file is eve
 }
 
 test "each level keeps its own edits, undo, save and draft" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         let root="bin/levels-${std.perf.now_ns()}"
         defer { let _=try std.sys.Fs.remove_tree(root) }
         let j=grid_fixture()
@@ -103,7 +125,7 @@ test "each level keeps its own edits, undo, save and draft" {
 }
 
 test "an agent may change the list and closed levels, and nothing open is lost" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         let root="bin/levels-${std.perf.now_ns()}"
         defer { let _=try std.sys.Fs.remove_tree(root) }
         let j=grid_fixture()
@@ -137,7 +159,7 @@ test "an agent may change the list and closed levels, and nothing open is lost" 
 }
 
 test "a blank level has the player, a goal and their ground, and plays at once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         for sample in ["minimal","rich","climb","slide","waves","runner"] {
             let j=grid_fixture()
             j.editor.slots=4
@@ -145,7 +167,9 @@ test "a blank level has the player, a goal and their ground, and plays at once" 
             let (scene,s)=validated_layout(j,text,true,4) ?? { assert false; return }
             j.settings=s
             apply_edit(mut j,move scene)
-            let .Some(blank)=blank_level(j) else { assert false; return }
+            let why=""
+            let .Some(draft)=level_draft(j,true,mut why) else { std.r#test.assert_eq(sample,why,""); assert false; return }
+            let (blank,_)=validated_layout(j,draft.text,true,4) ?? { assert false; return }
             let roles:[i32;19]=[0;19]
             for c in blank.game.components { roles[c[COLUMN_ROLE].to_u64()]+=1; assert c[COLUMN_LINK]==0 }
             assert roles[play.PLAYER.to_u64()]==1 && roles[play.GOAL.to_u64()]>=1 && roles[play.ENEMY.to_u64()]==0 && roles[play.PICKUP.to_u64()]==0
@@ -160,7 +184,7 @@ test "a blank level has the player, a goal and their ground, and plays at once" 
 }
 
 test "the page of levels only notes wishes, and Check speaks about every level" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         let root="bin/levels-${std.perf.now_ns()}"
         defer { let _=try std.sys.Fs.remove_tree(root) }
         let j=grid_fixture()
@@ -170,6 +194,7 @@ test "the page of levels only notes wishes, and Check speaks about every level" 
         sheet_build(mut t,j)
         assert sound_rows(t) && !labels(t).contains("Take it out") && press_row(mut t,mut j,"+ Copy of the open level",1,"")
         assert t.wish.step==L_COPY && t.wish.level==0
+        assert press_row(mut t,mut j,"+ Player draft",1,"") && t.wish.step==L_PLAYER
         let made= -1i32
         for _ in 0i32..2 { assert level_add(mut p,j,0,mut made).is_empty() }
         t.levels=level_rows(p)
@@ -208,8 +233,47 @@ test "the page of levels only notes wishes, and Check speaks about every level" 
     }
 }
 
+test "Check counts the goods of earlier levels and says nothing of a game with its own code" {
+    provide { std.sys.Host,std.os.Libc } {
+        let root="bin/levels-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let made= -1i32
+        assert level_add(mut p,j,0,mut made).is_empty() && p.at==0
+        // Level 2 is won with one of A, and only level 1 can give any.
+        let why=""
+        let .Some(found)=level_scene(p,j,1,mut why) else { assert false; return }
+        let second=found.0
+        second.game.settings[17]=100
+        second.game.settings[19]=0
+        second.game.rules=[[play.HAS_A,0,1,9,0,0,0]]
+        second.game.rule_ids=[1]
+        second.game.next_rule_id=2
+        std.sys.write_text("$root/${p.levels[1].scene}",encode_project_scene(second,found.1,4))?
+        let _=levels_refresh(mut p)
+        let t=Sheet { tab:2,section:S_CHECK,levels:level_rows(p) }
+        levels_check(mut t,p,j)
+        assert t.checks.len()==1 && t.checks[0].issues.len()==1 && t.checks[0].issues[0].code=="unwinnable"
+        // The same level in a game whose own code may give the goods.
+        t.own=true
+        levels_check(mut t,p,j)
+        assert t.checks[0].issues.is_empty() && t.checks[0].doubts.is_empty()
+        t.own=false
+        // An unsaved rule of the open level counts already.
+        j.editor.scene.game.rules=[[1,0,0,play.ADD_A,0,1,0]]
+        j.editor.scene.game.rule_ids=[1]
+        j.editor.scene.game.next_rule_id=2
+        levels_check(mut t,p,j)
+        assert t.checks[0].issues.is_empty()
+        // Seen from level 2: level 1 brings nothing as saved.
+        p.at=1
+        assert levels_brought(p,j).goods[0]==0
+    }
+}
+
 test "Studio plays from the open level or from the start, with the open level as on screen" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host,std.os.Libc } {
         let root="bin/levels-${std.perf.now_ns()}"
         defer { let _=try std.sys.Fs.remove_tree(root) }
         let j=grid_fixture()
@@ -229,5 +293,47 @@ test "Studio plays from the open level or from the start, with the open level as
         std.sys.Fs.remove("$root/${p.levels[2].scene}")?
         assert game_begin(mut host,mut tune,mut clips,p,j,false,mut note).1.is_empty() && !has_levels(host) && note.contains("Level 3")
         assert game_begin(mut host,mut tune,mut clips,p,j,true,mut note).1.contains("Level 3")
+    }
+}
+
+
+test "level recovery checks the confirmation, open edits and every history pair" {
+    provide { std.sys.Host,std.os.Libc } {
+        if std.os.target() is .Windows { return }
+        let root="bin/list-recovery-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let made= -1i32
+        assert level_previous(p) is .Err
+        assert level_add(mut p,j,0,mut made).is_empty()
+        let .Ok(early)=level_previous(p) else { assert false; return }
+        assert level_open(mut p,mut j,1).is_empty()
+        assert project_select(mut j,2) && project_transform(mut j,0,7) && project_dirty(p,j)
+        let kept=p.manifest.clone()
+        assert level_restore(mut p,mut j,early.stamp).contains("unsaved")
+        assert p.manifest==kept && p.at==1 && project_dirty(p,j)
+        assert level_rename(mut p,0,"Prologue").is_empty()
+        let renamed=p.manifest.clone()
+        assert level_restore(mut p,mut j,early.stamp).contains("changed")
+        assert p.manifest==renamed && p.at==1 && project_dirty(p,j)
+        let .Ok(latest)=level_previous(p) else { assert false; return }
+        assert level_restore(mut p,mut j,latest.stamp).is_empty()
+        assert same_levels(level_rows(p),latest.rows) && p.at==1 && project_dirty(p,j)
+        let .Ok(redo)=level_previous(p) else { assert false; return }
+        assert level_restore(mut p,mut j,redo.stamp).is_empty()
+        assert p.manifest==renamed && p.at==1 && project_dirty(p,j)
+        let folder="${p.root}/$HISTORY_DIR"
+        let .Some(names)=history_names(folder,"",false,0) else { assert false; return }
+        assert names.len()==4
+        let file="$folder/${names[3]}.refs"
+        let proof=std.sys.Fs.read_text(file)?
+        std.sys.Fs.write_atomic(file,proof.trim())?
+        assert level_previous(p) is .Err
+        std.sys.Fs.remove(file)?
+        assert level_previous(p) is .Err
+        std.sys.Fs.symlink("../parallax.json",file)?
+        assert level_previous(p) is .Err && project_dirty(p,j)
+        assert std.sys.Fs.read_text("$root/parallax.json")?==renamed
     }
 }

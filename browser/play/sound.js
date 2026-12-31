@@ -2,6 +2,7 @@
 // game are in mixer.js. Nothing plays before a player's gesture.
 import {EVENT_NAMES} from './host.js';
 import {Mixer} from './mixer.js';
+import {limiter} from './limit.js';
 
 const ratio=n=>440*2**((n-69)/12);
 
@@ -55,24 +56,29 @@ class Tune{
   }
 }
 
-// Nothing changes up to half of full scale, then it gets ever flatter.
-function bend(c){
-  const RANGE=8,N=8193,down=c.createGain(),shape=c.createWaveShaper(),curve=new Float32Array(N);
-  for(let i=0;i<N;i++){const v=(i/(N-1)*2-1)*RANGE,over=Math.abs(v)-.5;curve[i]=over<=0?v:Math.sign(v)*(.5+over/(1+2*over));}
-  shape.curve=curve;down.gain.value=1/RANGE;down.connect(shape).connect(c.destination);
-  return down;
-}
-
 export class Sound{
   // `sounds` and `cues` are the files of the game, see PLAY.md section 15.
   constructor(settings,{muted=false,sounds=[],cues={},load}={}){
     this.muted=muted;this.load=load;this.sounds=sounds;
     this.cues=EVENT_NAMES.map(name=>cues[name]);
-    this.context=this.mixer=null;this.last=new Float64Array(24);this.step=0;this.held=false;this.chosen=0;
+    this.cues[25]=cues.thunder; // A host cue. It never takes a gameplay event slot.
+    this.context=this.mixer=null;this.last=new Float64Array(32);this.step=0;
+    this.source=this.room=null;this.volumes=[1,1,1,1];this.held=false;this.chosen=0;
     this.level(settings);
   }
-  // Each level has its own music.
-  level(settings){this.settings=settings;}
+  // Each level has its own music, and its own room.
+  level(settings,room=null){this.settings=settings;this.room=room;this.#furnish();}
+  #furnish(){
+    if(!this.mixer||!this.room)return;
+    this.mixer.source=this.source;this.mixer.room(this.room,this.source?.echo);
+  }
+  // Volumes of music, effects, voices and ambience, 0 to 1.
+  fade(values){
+    this.volumes=values;
+    if(!this.context)return;
+    const t=this.context.currentTime;
+    this.effects.gain.setTargetAtTime(.9*values[1],t,.02);this.mixer.fade(values,t);
+  }
   // Only call this from a click, key or touch.
   unlock(){
     if(!globalThis.AudioContext||this.muted)return;
@@ -86,13 +92,16 @@ export class Sound{
         this.effects=c.createGain();this.effects.gain.value=.9;this.effects.connect(this.master);
         this.band=c.createGain();this.band.gain.value=.95;this.band.connect(this.master);
         this.extra=c.createGain();
-        const all=this.sounds.length?bend(c):c.destination;
+        const all=limiter(c,c.destination);
         this.master.connect(limit).connect(all);this.extra.connect(all);
         this.hiss=c.createBuffer(1,c.sampleRate,c.sampleRate);
         const d=this.hiss.getChannelData(0);let s=9;
         for(let i=0;i<d.length;i++){s=Math.imul(s,1664525)+1013904223|0;d[i]=s/2147483648;}
         this.mixer=new Mixer(c,this.extra,this.band,this.sounds,this.load);
         this.mixer.screen(this.step,this.held,c.currentTime);
+        const tap=c.createGain();
+        tap.gain.value=.8;this.effects.connect(tap).connect(this.mixer.wet);
+        this.#furnish();this.fade(this.volumes);
       }catch{this.context=this.mixer=null;return;}
     }
     if(this.context.state==='suspended')this.context.resume().catch(()=>{});
@@ -155,6 +164,8 @@ export class Sound{
       case 19:v('sine',220,880,.5,.15);v('noise',700,3200,.45,.08);break;
       case 20:v('sine',620,500,.06,.12);break;            // menu
       case 21:v('square',880,880,.05,.05);break;          // last seconds
+      case 25:v('noise',480,86,.185,.38);v('noise',105,42,.92,.34,.034);v('sine',73,47,.81,.14,.16);break;
+      case 26:v('sine',1480,1480,.08,.13);v('sine',1976,1976,.26,.15,.062);v('triangle',3951,3951,.18,.03,.062);break; // bought or chosen
     }
   }
   // How loud the music is on this screen, and whether the game waits behind it.
@@ -168,18 +179,22 @@ export class Sound{
     // Reset gameplay retriggers even on a quick restart. The menu click
     // (20) can cross this transition and still needs its own debounce.
     this.last.fill(-Infinity,1,20);
-    this.last[21]=-Infinity;
+    this.last.fill(-Infinity,21);
     this.mixer?.quiet(this.context.currentTime);
   }
   // A sound file of a rule, once.
   play(id,how){if(this.#on)this.mixer.play(id,how,this.context.currentTime);}
   halt(id){this.mixer?.stop(id,this.context.currentTime);}
   // What the rules want to hear now, see `heard` in host.js. `place` gives the
-  // place of a row of the game.
-  hear(numbers,place){
+  // place of a row of the game, `stays` that of a sound which began somewhere.
+  hear(numbers,place,stays){
     this.chosen=numbers[0];
-    if(this.#on)this.mixer.repeat(numbers,place,this.context.currentTime);
+    if(!this.#on)return;
+    this.mixer.repeat(numbers,place,this.context.currentTime);
+    if(stays)this.mixer.follow(stays,this.context.currentTime);
   }
+  // The beds of the scene, see airs in ears.js.
+  airs(values){if(this.#on)this.mixer.airs(values,this.context.currentTime);}
   // A hidden page is silent, whatever still plays.
   sleep(on){
     if(!this.context)return;

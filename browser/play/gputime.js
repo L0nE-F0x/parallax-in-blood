@@ -1,6 +1,6 @@
 // Optional GPU timestamps for Play. A slot owns all the queries of one
 // scene. Reading a completed frame never waits in the animation callback.
-const feature='timestamp-query',capacity=3,passes=6,bytes=passes*2*8;
+const feature='timestamp-query',capacity=3,passes=9,bytes=passes*2*8;
 
 export async function playDevice(requestAdapter,profile=false){
   const select=async()=>{
@@ -9,7 +9,14 @@ export async function playDevice(requestAdapter,profile=false){
     return adapter;
   };
   let adapter=await select();
-  if(profile!==true)return {adapter,device:await adapter.requestDevice(),timer:null};
+  if(profile!==true){
+    let device;
+    // A browser that has just started may restart its graphics process between
+    // the two questions. Then the adapter is void, and the next one is good.
+    try{device=await adapter.requestDevice();}
+    catch{adapter=await select();device=await adapter.requestDevice();}
+    return {adapter,device,timer:null};
+  }
   const timer=new SceneClock();
   if(adapter.features?.has(feature)){
     let device;
@@ -123,7 +130,7 @@ class Slot{
     this.frame={renderId,tick,epoch};
     this.generation=this.clock.generation;
     this.count=0;
-    this.land=this.shadowVisibility=this.visibility=this.effects=this.shadow=this.main=-1;
+    this.land=this.shadowVisibility=this.visibility=this.effects=this.shadow=this.lamps=this.near=this.gather=this.main=-1;
   }
   stamp(pass){
     if(this[pass]>=0||this.count>=passes)return;
@@ -158,7 +165,7 @@ class Slot{
         this.clock.publish(Object.freeze({...this.frame,sceneMs:duration(data,0,this.main+1),
           shadowVisibilityMs:elapsed(this.shadowVisibility),landMs:elapsed(this.land),
           visibilityMs:elapsed(this.visibility),effectsMs:elapsed(this.effects),
-          shadowMs:elapsed(this.shadow),mainMs:elapsed(this.main)}));
+          shadowMs:elapsed(this.shadow),lampsMs:elapsed(this.lamps),nearMs:elapsed(this.near),gatherMs:elapsed(this.gather),mainMs:elapsed(this.main)}));
       }finally{this.read.unmap();}
     }catch{
       if(s.supported)s.rejected++;

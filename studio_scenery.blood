@@ -36,11 +36,11 @@ priv fn square_label(key:i32) -> str {
 }
 
 priv fn has_scenery(g:Gameplay) -> bool {
-    for r in g.rules { if r[3]==play.REMOVE_SCENERY { return true } }
+    for r in g.rules { if play.world_action(r[3]) { return true } }
     false
 }
 
-priv fn scenery_index(root:str,scene:str) -> Option<regions.World> needs { std.sys.Fs } {
+priv fn scenery_index(root:str,scene:str) -> Option<Vec<regions.World>> needs { std.sys.Fs } {
     let folder=world_folder(scene)
     let _=project_file(root,"$folder/index.pxr")?
     match world_index(root,folder) { .Ok(w) => .Some(move w), .Err(_) => .None }
@@ -52,11 +52,11 @@ priv fn scenery_report(root:str,scene:str,doc:play.Doc,expected:Option<[u8;32]>)
     let none=[0u8;32]
     let first=play.scenery_target(doc,none) ?? return (.None,none)
     let w=scenery_index(root,scene) ?? return (.Some(move first),none)
-    if expected is .Some(hash) && hash!=w.hash {
+    if expected is .Some(hash) && hash!=w[0].hash {
         first.message="The streamed world changed. Check the scenery again before playing."
         return (.Some(move first),none)
     }
-    (squares.scenery_targets(doc,w,"$root/${world_folder(scene)}"),w.hash)
+    (squares.scenery_targets(doc,w[0],"$root/${world_folder(scene)}"),w[0].hash)
 }
 
 // A saved scene may already be unfinished. Recheck only newly introduced
@@ -66,7 +66,7 @@ priv fn scenery_save_problem(p:Project,g:Gameplay) -> str needs { std.sys.Fs } {
     let expected=[0u8;32]
     for i in 0u64..g.rules.len() {
         let row=g.rules[i]
-        if row[3]!=play.REMOVE_SCENERY { continue }
+        if !play.world_action(row[3]) { continue }
         let id=rule_id(g,i)
         if rule_row(p.saved.scene.game,id) is .Some(k) {
             let old=p.saved.scene.game.rules[k]
@@ -98,7 +98,7 @@ priv fn scenery_open(mut t:Sheet,j:Journey,row:i32) -> str {
         if row.to_u64()>=g.rules.len() { return "That rule changed. Reopen Rules." }
         picker.expected=rule_id(g,row.to_u64())
         picker.before=g.rules[row.to_u64()]
-        if picker.before[3]==play.REMOVE_SCENERY && picker.before[5]>=0 && picker.before[5].to_u64()<regions.MAX_REGIONS {
+        if play.world_action(picker.before[3]) && picker.before[5]>=0 && picker.before[5].to_u64()<regions.MAX_REGIONS {
             picker.square=picker.before[5]
         }
     }
@@ -122,15 +122,15 @@ priv fn scenery_page(mut pick:SceneryMenu,p:Project,j:Journey) -> str needs { st
         return "The level or rule changed. Cancel and reopen the rule."
     }
     let w=scenery_index(p.root,p.scene) ?? return "Cannot read this level's index. Restore the streamed squares and try again."
-    if pick.hash!=[0u8;32] && pick.hash!=w.hash { return "The scenery changed. Cancel and reopen the rule." }
-    pick.hash=w.hash
+    if pick.hash!=[0u8;32] && pick.hash!=w[0].hash { return "The scenery changed. Cancel and reopen the rule." }
+    pick.hash=w[0].hash
     pick.file=p.scene.clone()
     let start=pick.page*SCENERY_PAGE
     if pick.square<0 {
-        pick.count=w.regions.to_u64()
+        pick.count=w[0].regions.to_u64()
         if pick.count==0 { return "This level has no scenery yet. Add a streamed placement first." }
         for k in start..std.num.min(start+SCENERY_PAGE,pick.count) {
-            let r=w.rows[k]
+            let r=w[0].rows[k]
             let key=regions.square(r.rx,r.rz).to_i32()
             let count=if r.count==1 { "1 placement" } else { "${r.count} placements" }
             pick.entries.push(SceneryEntry { key,title:"Square ${square_label(key)}",detail:count })
@@ -139,11 +139,11 @@ priv fn scenery_page(mut pick:SceneryMenu,p:Project,j:Journey) -> str needs { st
     }
     let rx=pick.square%regions.SPAN+regions.FIRST
     let rz=pick.square/regions.SPAN+regions.FIRST
-    let row=regions.row_at(w,rx,rz)
+    let row=regions.row_at(w[0],rx,rz)
     if row<0 { return "This square is empty. Choose another square." }
     let source=project_text(p.root,"${world_folder(p.scene)}/${rx}_$rz.pxs",regions.SCENE_BYTES) ?? return "Cannot read this square. Restore it and try again."
     let items=Vec.filled(regions.CELL_ITEMS,regions.Item {})
-    let code=regions.read_region(w,row.to_u64(),std.bytes.of_str(source),mut items.view_of_mut())
+    let code=regions.read_region(w[0],row.to_u64(),std.bytes.of_str(source),mut items.view_of_mut())
     if code!=regions.OK { return "Cannot use this square. ${regions.reason(code)}" }
     let entries=saved_square(rx,rz,source) ?? return "The placement names are invalid. Repair this square."
     pick.count=entries.len()
@@ -239,7 +239,7 @@ priv fn scenery_rows(mut t:Sheet) {
     for entry in t.scenery.entries.clone() {
         let code=act(mut t,.Scenery,f,entry.key)
         let old=t.scenery.before
-        let on=old[3]==play.REMOVE_SCENERY && old[5]==key && old[4]==entry.key
+        let on=play.world_action(old[3]) && old[5]==key && old[4]==entry.key
         put_row(mut t,[ROW_CARD,code,0,0,if on { 1i32 } else { 0i32 },-1],entry.title,entry.detail)
     }
 }

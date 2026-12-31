@@ -2,9 +2,13 @@
 // and every animated value comes from game ticks, so frames can be repeated.
 import {rgb} from '../engine/scene.js';
 import {abilities} from './input.js';
+import {Shop} from './shop.js';
+import {Captions,ControlsPage,ATTACK,BACK,BAG,DASHING,FORWARD,LEFT,MAIN,RIGHT} from './controls.js';
+import {DEFAULTS,filled,ownWord} from './words.js';
 import {HIDDEN,PLAYING,GATE_READY,GATE_COLLECT,GATE_NOTICE} from './host.js';
 
 const $=id=>document.getElementById(id);
+const padHere=()=>{try{return [...navigator.getGamepads()].some(p=>p?.connected);}catch{return false;}};
 const touchGuidance=()=>document.body.dataset.touch==='1'&&!document.body.dataset.keyboard;
 // During the brief impact animation the clock is already stopped. Only
 // a message deliberately authored on that last tick is still current.
@@ -20,12 +24,13 @@ export function helpText(words,touch,control,actions){
   return names.length?move+' Tap '+names.join(' or ')+'.':move;
 }
 // Only a short override of the objective. The authored text stays intact.
-export function gateLabel(g,noun,open){
+export function gateLabel(g,noun,open,say=(name,word)=>word){
+  const shut=say('gate_closed','Gate closed'),free=say('gate_open','Gate open');
   if(!(g.gate>=GATE_NOTICE))return '';
-  if(g.gate&GATE_READY)return open?'Gate open · '+open:'Gate open';
-  if(!(g.gate&GATE_COLLECT))return 'Gate closed';
-  if(g.requiredLeft>1&&noun)return 'Gate closed · '+g.requiredLeft+' '+noun+' left';
-  return 'Gate closed · '+g.collected+' of '+g.total;
+  if(g.gate&GATE_READY)return open?free+' · '+open:free;
+  if(!(g.gate&GATE_COLLECT))return shut;
+  if(g.requiredLeft>1&&noun)return shut+' · '+filled(say('time_left','# left'),g.requiredLeft+' '+noun);
+  return shut+' · '+g.collected+' of '+g.total;
 }
 const linear=c=>.2126*c[0]+.7152*c[1]+.0722*c[2];
 const hex=n=>'#'+(n>>>0&0xffffff).toString(16).padStart(6,'0');
@@ -81,24 +86,58 @@ export function goals(s){
 
 // Best score, wins and best time in the words of the desktop. `broken` names
 // what this run has set. What does not exist yet is left out.
-export function records({best,wins,bestTime},broken={}){
-  return [best&&[(broken.best?'New best ':'Best ')+number(best),broken.best],wins&&[number(wins)+(wins===1?' win':' wins')],
-    bestTime&&[(broken.time?'New best time ':'Best time ')+result(bestTime),broken.time]].filter(Boolean).map(([words,fresh])=>[words,!!fresh]);
+export function records({best,wins,bestTime},broken={},say=(name,word)=>word){
+  return [best&&[(broken.best?say('new_best','New best'):say('best','Best'))+' '+number(best),broken.best],wins&&[number(wins)+' '+(wins===1?say('win','win'):say('wins','wins'))],
+    bestTime&&[(broken.time?say('new_best_time','New best time'):say('best_time','Best time'))+' '+result(bestTime),broken.time]].filter(Boolean).map(([words,fresh])=>[words,!!fresh]);
+}
+
+// The title as large as the page allows.
+function enlarge(lines){
+  const w=innerWidth,h=innerHeight,tall=w<=h,longest=Math.max(...lines.map(l=>l.length));
+  // Anton is about 0.46 em wide per capital. A font of the game brings its own width.
+  const room=tall?w-36:Math.min(w*.46,640),wide=parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--wide'))||.475,
+    size=Math.min(room/(longest*wide),h*(tall?.115:h<480?.2:.19),150);
+  document.documentElement.style.setProperty('--title',Math.max(30,size).toFixed(1)+'px');
+}
+// The name of the game, from its first level, on the title and the tab.
+// Read a translated line when present. Untranslated lines keep the original.
+const lineAt=(texts,i,other)=>((other&&texts?.[50+i]?.trim())||texts?.[i]?.trim()||'');
+export function entitle(project,alternate=false){
+  const name=lineAt((project.levels??[project])[0].texts,0,alternate)||project.name,lines=headline(name);
+  document.title=name;
+  $('title').replaceChildren(...lines.map(line=>{const e=document.createElement('span');e.textContent=line;return e;}));
+  enlarge(lines);
+  return {name,lines};
 }
 
 export class UI{
   constructor(project,game,points,actions){
     this.game=game;this.points=points;this.actions=actions;this.cache=new Map();this.mode='boot';this.popups=[];this.streak=0;this.told='';this.known=new Set();
     // The name of the game and its first goal come from level 1.
-    this.stages=project.levels??[project];
-    this.name=(this.stages[0].texts?.[0]??'').trim()||project.name;this.level(1);
-    document.title=this.name;
-    this.lines=headline(this.name);
-    $('title').replaceChildren(...this.lines.map(line=>{const e=document.createElement('span');e.textContent=line;return e;}));
-    $('tagline').textContent=game.guidance(this.words.goal)||'Ready when you are.';
+    this.stages=project.levels??[project];this.alternate=false;this.binding=actions.binding;
+    this.captions=new Captions($('captions'));
+    Object.assign(this,entitle(project));this.level(1);
     for(let i=0;i<8;i++){const b=document.createElement('b');$('notes').append(b);this.popups.push({node:b,x:0,y:0,z:0,at:-1e9});}
-    this.link={start:actions.start,continue:actions.resumeSave,how:actions.help,resume:actions.accept,again:actions.again,home:actions.home,pause:actions.pause,sound:actions.mute};
+    this.link={start:actions.start,continue:actions.resumeSave,how:actions.help,resume:actions.accept,again:actions.again,home:actions.home,pause:actions.pause,sound:actions.mute,enter:actions.enter,bag:actions.bag,titleControls:actions.controls,pauseControls:actions.controls};
     for(const id in this.link)$(id).addEventListener('click',()=>{$(id).blur();this.link[id]();});
+    const translate=()=>{
+      this.alternate=!this.alternate;
+      Object.assign(this,entitle(project,this.alternate));
+      this.level(this.number,this.base);
+      if(this.mode==='shop')this.wares(this.choicePlace);
+      else{
+        this.#languages();
+        if(this.mode==='paused')this.#card('paused',this.pausedFacts);
+        if(this.recorded)this.record(...this.recorded);
+        actions.tick();
+      }
+    };
+    $('titleLanguage').addEventListener('click',translate);
+    $('pauseLanguage').addEventListener('click',translate);
+    this.controls=new ControlsPage($('controls'),this.binding,{say:(name,word)=>this.say(name,word),done:actions.settled,tick:actions.tick,
+      rows:()=>this.#actions(),changed:()=>{this.captions.clear();this.#names();}});
+    this.binding.learn().then(()=>{this.#names();if(this.mode==='controls')this.controls.show();else this.guidance();});
+    this.shop=new Shop($('shop'),{take:actions.buy,close:actions.leave,tick:actions.tick,translate});
     // Centre the task in the available space on compact displays. The width
     // can change mid-game with the number of hearts, keys and score digits.
     const panels=new ResizeObserver(()=>{
@@ -112,12 +151,12 @@ export class UI{
         toast.style.setProperty('--centre',(start+pads.left)*.5+'px');
       }
       const left=$('vitals').getBoundingClientRect(),right=$('figures').getBoundingClientRect();
-      const edge=right.width?right.left:$('corner').getBoundingClientRect().left;
+      const corner=$('corner').getBoundingClientRect(),edge=right.width?right.left:corner.left;
       if(!left.height||!edge)return;
       // Leave the clock a gap even after earning another heart on a phone.
       $('vitals').style.setProperty('--room',Math.max(44,Math.floor(edge-left.left-6))+'px');
       const goal=$('objective'),gap=Math.floor(edge-left.right-24);
-      goal.style.setProperty('--vitals',Math.ceil(Math.max(left.height,right.height))+'px');
+      goal.style.setProperty('--vitals',Math.ceil(Math.max(left.height,right.height,corner.height))+'px');
       goal.style.setProperty('--gap',Math.max(150,gap)+'px');
       goal.style.setProperty('--centre',(left.right+edge)*.5+'px');
       goal.classList.toggle('below',gap<150);
@@ -126,21 +165,46 @@ export class UI{
     for(const node of [document.body,$('vitals'),$('figures'),$('corner'),$('pads'),$('stick')])panels.observe(node);
     this.fit();
   }
+  // A menu word of this level or of the first one, else the page's own.
+  say(name,word=DEFAULTS[name]??''){return ownWord(this.stageTexts,this.stages[0].texts,name,this.alternate)||word;}
+  // Words that stay on the page, and the keys on the buttons in play.
+  #names(){
+    const put=(id,name,word)=>{$(id).firstElementChild.textContent=this.say(name,word);};
+    put('continue','continue','Continue');put('how','how_to_play','How to play');
+    for(const id of ['titleControls','pauseControls'])$(id).textContent=this.say('controls','Controls');
+    $('enter').firstElementChild.textContent=this.binding.label(ATTACK);
+    $('bag').title=this.#traders[1]+' ('+this.binding.label(BAG)+')';
+    $('pause').title=this.say('pause','Pause')+' (Esc)';$('pause').setAttribute('aria-label',this.say('pause','Pause'));
+    $('sound').title=this.say('sound','Sound')+' (M)';
+  }
+  // The actions of this game for the page of the controls.
+  #actions(){
+    // A phone alone has no keys to choose, only the captions.
+    if(touchGuidance()&&!padHere())return [];
+    const {jump,dash,action}=this.can,line=this.settings.control!==0,say=(name,word)=>this.say(name,word);
+    return [...line?[]:[[FORWARD,say('forward','Forward')],[BACK,say('back','Backward')]],[LEFT,say('left','Left')],[RIGHT,say('right','Right')],
+      ...jump||dash||action?[[MAIN,jump?say('jump','Jump'):dash?say('dash','Dash'):say('attack','Attack')]]:[],
+      ...jump&&dash?[[DASHING,say('dash','Dash')]]:[],
+      ...action&&(jump||dash)||this.offers?[[ATTACK,action?say('attack','Attack'):say('use','Use')]]:[],...this.game.bag?[[BAG,this.#traders[1]]]:[]];
+  }
   // Everything that belongs to one level. `base` is the score of those before.
   level(number,base=0){
-    const {game}=this,stage=this.stages[number-1],s=game.settings,t=i=>(stage.texts?.[i]??'').trim();
+    const {game}=this,stage=this.stages[number-1],s=game.settings,t=i=>lineAt(stage.texts,i,this.alternate);
+    this.number=number;this.stageTexts=stage.texts??[];
     this.base=base;this.learn(s);$('aim').hidden=s.camera!==4;
-    this.place=this.stages.length>1?'Level '+number+' of '+this.stages.length:'';this.called=(stage.name??'').trim();
+    this.place=this.stages.length>1?filled(this.say('level','Level # of #'),number,this.stages.length):'';
+    this.offers=[...game.info.components.values()].some(c=>c.role===15);this.called=(stage.name??'').trim();
     this.after=(this.stages[number]?.name??'').trim();
-    this.words={title:this.name,goal:t(1)||goals(s),hint:t(2),touchHint:t(34),cheer:t(3),win:t(3)||'You win',lose:t(4)||'Game over',how:t(5),starterControls:stage.starterControls===true,open:t(33),say:stage.texts??[]};
+    this.words={title:this.name,goal:t(1)||goals(s),hint:t(2),touchHint:t(34),cheer:t(3),win:t(3)||'You win',lose:t(4)||'Game over',how:t(5),starterControls:stage.starterControls===true,open:t(33),say:Array.from({length:50},(_,i)=>t(i))};
+    if(number===1)$('tagline').textContent=game.guidance(this.words.goal)||'Ready when you are.';
     theme(s);
     // A game that never gives points has no score to show.
     $('score').hidden=!this.points;$('figures').hidden=!this.points&&!s.time_limit;
     this.main={collect:s.win&1,goal:s.win&2,defeat:s.win&4,score:s.win&8};
     // One bar for every goal that can be counted. The corner shows the points
     // of the whole run, so a bar about points says that it means this level.
-    this.bars=[this.main.collect&&['Collected',()=>game.collected,()=>game.total],this.main.defeat&&['Defeated',()=>game.defeated,()=>game.enemies],
-      this.main.score&&[this.place?'This level':'Score',()=>game.score,()=>s.target_score,true]].filter(Boolean);
+    this.bars=[this.main.collect&&[this.say('collected','Collected'),()=>game.collected,()=>game.total],this.main.defeat&&[this.say('defeated','Defeated'),()=>game.defeated,()=>game.enemies],
+      this.main.score&&[this.say('score',this.place?'This level':'Score'),()=>game.score,()=>s.target_score,true]].filter(Boolean);
     // Text 32 names the counters on screen in turn, with commas. An empty name keeps the word.
     const own=t(32).split(',').map(n=>n.trim());
     this.gateNoun=new TextEncoder().encode(own[0]).length<=18?own[0]:'';
@@ -154,13 +218,16 @@ export class UI{
     this.cache.clear();$('clock').textContent='';
     this.itemLabels=Array.from({length:4},(_,i)=>t(37+i)||'ABCD'[i]);
     this.itemMask=0;$('inventory').replaceChildren();
+    this.#traders=[t(41)||'Shop',t(42)||'Bag'];
+    $('enter').lastElementChild.textContent=this.#traders[0];
+    $('bag').setAttribute('aria-label',this.#traders[1]);this.#names();
   }
   // What the player can do now, as [icon, key, words].
   #moves(){
-    const {attack}=this.settings,c=this.can;
-    return [c.jump&&['#i-jump','Space',attack===4?'Jump and stomp':'Jump'],
-      c.dash&&['#i-dash',c.main===1?'Space or Shift':'Shift',attack===1?'Dash and attack':'Dash'],
-      c.action&&['#i-act',c.main===2?'Space, E or click':'E or click',attack===2?'Fire':'Strike']].filter(Boolean);
+    const {attack}=this.settings,c=this.can,key=i=>this.binding.label(i);
+    return [c.jump&&['#i-jump',key(MAIN),this.say('jump',attack===4?'Jump and stomp':'Jump')],
+      c.dash&&['#i-dash',c.main===1?key(MAIN)+' or '+key(DASHING):key(DASHING),this.say('dash',attack===1?'Dash and attack':'Dash')],
+      c.action&&['#i-act',(c.main===2?key(MAIN)+', ':'')+key(ATTACK)+' or click',this.say('attack',attack===2?'Fire':'Strike')]].filter(Boolean);
   }
   // Rules can change the player's numbers. With `news` it happened just now, so
   // show it: the button and the new hearts pop in, and a line names the key the
@@ -191,47 +258,103 @@ export class UI{
   text(id,value){if(this.cache.get(id)!==value){this.cache.set(id,value);$(id).textContent=value;}}
   style(id,name,value){const k=id+name;if(this.cache.get(k)!==value){this.cache.set(k,value);$(id).style[name]=value;}}
   toggle(id,name,on){const k=id+'.'+name;if(this.cache.get(k)!==on){this.cache.set(k,on);$(id).classList.toggle(name,on);}}
-  fit(){
-    const w=innerWidth,h=innerHeight,tall=w<=h,longest=Math.max(...this.lines.map(l=>l.length));
-    // Anton is about 0.46 em wide per capital.
-    const room=tall?w-36:Math.min(w*.46,640),size=Math.min(room/(longest*.475),h*(tall?.115:h<480?.2:.19),150);
-    document.documentElement.style.setProperty('--title',Math.max(30,size).toFixed(1)+'px');
+  fit(){enlarge(this.lines);}
+  // Replay only. Map the CSS boxes of the game's panels to pixel centres
+  // in the draw buffer. A box can include a rounded or transparent corner.
+  panelsAt(canvas,{x,y,width,height}){
+    const frame=canvas.getBoundingClientRect(),boxes=[];
+    if(!(frame.width>0&&frame.height>0))throw Error('The game view is hidden. Show it and seek again.');
+    const bound=(v,start,span,n)=>Math.max(0,Math.min(n,Math.ceil((v-start)*n/span-.5)));
+    const X=v=>bound(v,frame.left,frame.width,width),Y=v=>bound(v,frame.top,frame.height,height);
+    const add=(key,id=key)=>{
+      const node=$(key),r=node.getBoundingClientRect();
+      const left=X(r.left),top=Y(r.top),right=X(r.right),bottom=Y(r.bottom);
+      if(x<left||x>=right||y<top||y>=bottom)return;
+      for(let el=node;el;el=el.parentElement){
+        const s=getComputedStyle(el);
+        if(s.visibility!=='visible'||Number(s.opacity)===0)return;
+      }
+      boxes.push({id,left,top,right,bottom});
+    };
+    add('vitals','health');add('objective','goal');add('inventory');
+    add('figures','score_time');add('combo');add('aim');add('arrow');
+    add('toast','message');add('lesson','hint');
+    for(const key of ['bag','sound','pause','stick','act','dash','jump','enter','menu','card','shop'])add(key);
+    return boxes;
+  }
+  // Use the very same destination label as an in-world choice. Drawing
+  // the title or pause menu does not require a shop, a bag or a purchase.
+  #languages(){
+    const button=$(this.mode==='menu'?'titleLanguage':'pauseLanguage');
+    const other=this.stageTexts.length>50?this.game.choicePage(0,this.stageTexts.slice(0,100),this.alternate)?.other:'';
+    button.hidden=!other;
+    button.textContent=other??'';
   }
   show(mode,facts){
     this.mode=mode;document.body.dataset.mode=mode;
     const menu=mode==='menu',card=['help','paused','won','lost','stopped','next','ask','broken'].includes(mode);
-    $('menu').hidden=!menu;$('card').hidden=!card;
+    $('menu').hidden=!menu;$('card').hidden=!card;$('shop').hidden=mode!=='shop';$('controls').hidden=mode!=='controls';
+    if(mode==='controls'){this.controls.open();return;}
+    if(mode==='shop'){
+      this.choicePlace=facts.place;this.wares(facts.place,true);
+      this.shop.restore(facts.focus);
+      return;
+    }
+    this.pausedFacts=mode==='paused'?facts:undefined;
+    $('pauseLanguage').hidden=true;$('pauseControls').hidden=mode!=='paused';
+    if(menu||mode==='paused')this.#languages();
     if(card)this.#card(mode,facts);
     // Focus the main choice, so Enter, Space and a gamepad work at once.
     if(menu||card)(menu?($('continue').hidden?$('start'):$('continue')):$('resume')).focus({preventScroll:true});
     else document.activeElement?.blur?.();
   }
+  // Back from the controls to the button that led there.
+  returned(from){$(from==='paused'?'pauseControls':'titleControls').focus({preventScroll:true});}
+  // The offers as they stand, after opening and after every purchase.
+  wares(place,open=false){
+    const g=this.game,page=g.choicePage(place,this.stageTexts.slice(0,100),this.alternate);
+    const offers=page?.offers??g.offers(place);
+    if(open)this.shop.open(offers,page?.heading??this.#traders[place?0:1]);
+    const counts=g.inventory,mask=g.inventoryMask;
+    this.shop.show(offers,i=>g.guidance(this.words.say[i]??''),this.itemLabels,
+      page?.purse??this.itemLabels.map((name,i)=>mask&1<<i?name+' '+counts[i]:'').filter(Boolean).join('   '),page);
+  }
+  // The title can be different for a free choice and a purchase.
+  #traders=['Shop','Bag'];
+  #trade(){
+    const g=this.game,near=this.mode==='play'?g.shop:0,bag=g.bag;
+    if(this.cache.get('near')!==near){
+      this.cache.set('near',near);$('enter').hidden=!near;
+      if(near)$('enter').lastElementChild.textContent=g.choicePage(near,this.stageTexts.slice(0,100),this.alternate)?.heading??this.#traders[0];
+    }
+    if(this.cache.get('bag')!==bag){this.cache.set('bag',bag);$('bag').hidden=!bag;}
+  }
   #card(mode,facts={}){
     const w=this.words,line=(k,v,best)=>{const d=document.createElement('div'),a=document.createElement('dt'),b=document.createElement('dd');a.textContent=k;b.textContent=v;if(best)d.className='best';d.append(a,b);return d;};
     const set=(eyebrow,heading,copy,button,again)=>{$('eyebrow').textContent=eyebrow;$('heading').textContent=heading;$('copy').textContent=copy;$('copy').hidden=!copy;$('resume').firstElementChild.textContent=button;$('again').hidden=!again;$('again').firstElementChild.textContent=again;};
-    const score=v=>this.points?[line('Score',number(v))]:[];
-    const restart=this.place?'Restart level':'Restart',here=this.place?[this.place,this.called].filter(Boolean).join(': '):'';
-    $('facts').replaceChildren();$('keys').replaceChildren();$('home').hidden=mode==='stopped'||mode==='next'||mode==='help'&&!facts.back;
-    $('home').firstElementChild.textContent=this.place?'Main menu':'Title screen';$('next').textContent=mode==='next'&&this.after?'Next: '+this.after:'';$('best').replaceChildren();
+    const score=v=>this.points?[line(this.say('score','Score'),number(v))]:[];
+    const restart=this.place?this.say('restart_level','Restart level'):this.say('restart','Restart'),here=this.place?[this.place,this.called].filter(Boolean).join(': '):'';
+    $('facts').replaceChildren();$('keys').replaceChildren();$('mix').replaceChildren();$('home').hidden=mode==='stopped'||mode==='next'||mode==='help'&&!facts.back;
+    $('home').firstElementChild.textContent=this.say('main_menu',this.place?'Main menu':'Title screen');$('next').textContent=mode==='next'&&this.after?filled(this.say('next','Next: #'),this.after):'';$('best').replaceChildren();
     if(mode==='help'){
-      set(w.title,'How to play',this.#help(),facts.back?'Back':facts.saved?'Continue':'Play','');
+      set(w.title,this.say('how_to_play','How to play'),this.#help(),facts.back?'Back':facts.saved?this.say('continue','Continue'):this.say('start','Play'),'');
       $('home').hidden=!!facts.back;
       this.#controls();
     }
-    if(mode==='paused'){set(here||w.title,'Paused',facts.note||this.game.guidance(w.goal),'Resume',restart);this.#controls();}
+    if(mode==='paused'){set(here||w.title,this.say('paused','Paused'),facts.note||this.game.guidance(w.goal),this.say('resume','Resume'),restart);this.#controls();this.#mix();}
     if(mode==='ask')set(w.title,'Start a new game?','Your run is in level '+facts.level+' of '+this.stages.length+'. A new one replaces it at its first checkpoint or in level 2.','Continue level '+facts.level,'New game');
     if(mode==='stopped')set(w.title,'The picture stopped','The browser took the graphics away. They usually return by themselves in a moment. If not, load the page again.','Load again','');
-    if(mode==='broken')set(w.title,'The game stopped','There is a mistake in '+(facts.own?'the code of this game':'the rules of this game')+'.'+(facts.saved?' Your last save is kept.':''),'Start again','');
-    if(mode==='won')set(w.title,w.win,'','Play again','');
+    if(mode==='broken')set(w.title,'The game stopped',(facts.overBudget?'The game code took too long.':'There is a mistake in '+(facts.own?'the code of this game':'the rules of this game')+'.')+(facts.saved?' Your last save is kept.':''),'Start again','');
+    if(mode==='won')set(w.title,w.win,'',this.say('play_again','Play again'),'');
     if(mode==='next'){
-      set(this.place,this.called||'Level complete',w.cheer,'Next level','');
-      $('facts').append(...score(facts.score),line('Time',facts.time),...(this.points?[line('Total',number(facts.total))]:[]));
+      set(this.place,this.called||'Level complete',w.cheer,this.say('next_level','Next level'),'');
+      $('facts').append(...score(facts.score),line(this.say('time','Time'),facts.time),...(this.points?[line(this.say('total','Total'),number(facts.total))]:[]));
     }
     // Continue goes back to a checkpoint. Without one, only the start is left.
-    if(mode==='lost')set(here||w.title,w.lose,facts.reason??'',facts.go?'Continue'+(facts.left?', '+facts.left+' left':''):this.place?restart:'Try again',facts.go?restart:'');
+    if(mode==='lost')set(here||w.title,w.lose,facts.reason??'',facts.go?this.say('continue','Continue')+(facts.left?', '+filled(this.say('time_left','# left'),facts.left):''):this.place?restart:this.say('try_again','Try again'),facts.go?restart:'');
     if(mode==='won'||mode==='lost'){
-      $('facts').append(...score(facts.score),line('Elapsed',facts.time));
-      $('best').append(...records(facts.profile,facts.broken).flatMap(([words,fresh],i)=>{
+      $('facts').append(...score(facts.score),line(this.say('elapsed','Elapsed'),facts.time));
+      $('best').append(...records(facts.profile,facts.broken,(name,word)=>this.say(name,word)).flatMap(([words,fresh],i)=>{
         const part=document.createElement(fresh?'b':'span');part.textContent=words;return i?[' / ',part]:[part];
       }));
     }
@@ -245,24 +368,41 @@ export class UI{
   #controls(){
     const s=this.settings,touch=touchGuidance(),rows=[];
     const add=(k,v)=>rows.push([k,v]);
-    add(touch?'Left thumb':s.control===0?'WASD or arrows':'A D or arrows',s.control===0?'Move':s.control===1?'Move left and right':'Steer');
-    if(s.camera>2)add(touch?'Right side':'Mouse','Look around');
+    add(touch?'Left thumb':(s.control===0?this.binding.ways:this.binding.label(LEFT)+' '+this.binding.label(RIGHT))+' or arrows',this.say('move',s.control===0?'Move':s.control===1?'Move left and right':'Steer'));
+    if(s.camera>2)add(touch?'Right side':'Mouse',this.say('look','Look around'));
     for(const [icon,key,words] of this.#moves())add(touch?icon:key,words);
-    if(!touch){add('Esc','Pause');add('R',this.place?'Restart level':'Restart');}
+    if(this.game.bag&&!touch)add(this.binding.label(BAG),this.#traders[1]);
+    if(!touch){add('Esc',this.say('pause','Pause'));add('R',this.place?this.say('restart_level','Restart level'):this.say('restart','Restart'));}
     $('keys').replaceChildren(...rows.map(([k,v])=>{const li=document.createElement('li'),b=document.createElement('b'),t=document.createElement('span');if(k[0]==='#')b.innerHTML='<svg viewBox="0 0 24 24"><use href="'+k+'"/></svg>';else b.textContent=k;t.textContent=v;li.append(b,t);return li;}));
   }
   record(profile,saved,lost=false){
+    this.recorded=[profile,saved,lost];
     $('lost').hidden=!lost;
-    $('record').textContent=records(profile).map(([words])=>words).join(' / ');
-    $('continue').hidden=!saved;$('start').firstElementChild.textContent=saved?'New game':'Play';
+    $('record').textContent=records(profile,{},(name,word)=>this.say(name,word)).map(([words])=>words).join(' / ');
+    $('continue').hidden=!saved;$('start').firstElementChild.textContent=saved?this.say('new_game','New game'):this.say('start','Play');
     if(saved)$('saved').textContent=saved;
   }
-  sound(on){$('sound').setAttribute('aria-pressed',String(on));$('sound').setAttribute('aria-label',on?'Sound on':'Sound off');}
-  move(delta){
-    const list=[...document.querySelectorAll('.screen:not([hidden]) nav button:not([hidden])')];
+  sound(on){$('sound').setAttribute('aria-pressed',String(on));$('sound').setAttribute('aria-label',on?this.say('sound_on','Sound on'):this.say('sound_off','Sound off'));}
+  // The volumes a game has a use for. Half way sounds half as loud.
+  #mix(){
+    const {volumes,parts,fade}=this.actions.mix;
+    $('mix').replaceChildren(...['Music','Effects','Voices','Ambience'].map((word,i)=>this.say(['music','effects','voices','ambience'][i],word)).flatMap((name,i)=>{
+      if(!parts[i])return [];
+      const label=document.createElement('label'),words=document.createElement('span'),input=document.createElement('input'),out=document.createElement('output');
+      words.textContent=name;Object.assign(input,{type:'range',min:0,max:10,step:1,value:volumes[i]});out.textContent=volumes[i]*10;
+      input.addEventListener('input',()=>{volumes[i]=input.valueAsNumber;out.textContent=volumes[i]*10;fade(volumes);if(i===1)this.actions.tick();});
+      label.append(words,input,out);return [label];
+    }));
+  }
+  // `side` is a step to the left or right, which turns the volume that is chosen.
+  move(delta,side=false){
+    const on=document.activeElement;
+    if(side&&on?.type==='range'){delta<0?on.stepDown():on.stepUp();on.dispatchEvent(new Event('input'));return;}
+    const list=[...document.querySelectorAll('.screen:not([hidden]) :is(#mix input,nav button:not([hidden]))')];
     if(!list.length)return;
     const at=list.indexOf(document.activeElement);
     list[at<0?0:(at+delta+list.length)%list.length].focus();
+    document.activeElement.scrollIntoView?.({block:'nearest'});
     this.actions.tick();
   }
   press(){
@@ -290,7 +430,7 @@ export class UI{
       p.at=g.tick;p.x=e.x;p.y=e.y+.5;p.z=e.z;p.node.textContent=(value>0?'+':'')+value;
     }
   }
-  resetPopups(){this.streak=0;for(const p of this.popups){p.at=-1e9;p.node.style.opacity='0';p.on=false;}}
+  resetPopups(){this.streak=0;this.captions.clear();for(const p of this.popups){p.at=-1e9;p.node.style.opacity='0';p.on=false;}}
   // Only slots in this level's rules or carried from an earlier level
   // belong on screen. Preserve a visible zero after spending the last one.
   #items(){
@@ -316,7 +456,7 @@ export class UI{
   }
   update(view){
     const g=this.game,s=this.settings,w=innerWidth,h=innerHeight;
-    this.#items();
+    this.#items();this.#trade();this.captions.draw(g.tick);
     if(this.hearts){
       if(this.cache.get('health')!==g.health){this.cache.set('health',g.health);this.icons.forEach((n,i)=>n.classList.toggle('lost',i>=g.health));$('hearts').setAttribute('aria-label','Health '+g.health+' of '+s.health);}
     }else if(this.cache.get('health')!==g.health){this.cache.set('health',g.health);$('hearts').lastElementChild.textContent=g.health;}
@@ -324,7 +464,7 @@ export class UI{
     this.text('lives',s.lives>1?'× '+g.lives:'');
     if(this.cache.get('k')!==g.keys){this.cache.set('k',g.keys);$('carried').textContent=g.keys;$('key').setAttribute('aria-label','Keys '+g.keys);this.toggle('key','on',g.keys>0);}
     const shield=Math.ceil(g.shield/120),haste=Math.ceil(g.haste/120);
-    if(this.cache.get('p')!==shield*1000+haste){this.cache.set('p',shield*1000+haste);$('powers').textContent=[shield&&'Shield '+shield,haste&&'Haste '+haste].filter(Boolean).join('  ');}
+    if(this.cache.get('p')!==shield*1000+haste){this.cache.set('p',shield*1000+haste);$('powers').textContent=[shield&&this.say('shield','Shield')+' '+shield,haste&&this.say('haste','Haste')+' '+haste].filter(Boolean).join('  ');}
     if(this.cache.get('s')!==g.score){this.cache.set('s',g.score);$('score').textContent=number(this.base+g.score);}
     this.text('combo',s.combo&&g.streak>1?'×'+g.streak:'');
     if(s.time_limit){
@@ -357,7 +497,7 @@ export class UI{
   #objective(){
     const g=this.game,m=this.main;let label=g.guidance(this.words.goal),rows=0;
     if(m.goal&&g.goalOpen&&(this.words.open||this.bars.length))label=this.words.open||'Now get to the exit';
-    if(this.mode==='play')label=gateLabel(g,this.gateNoun,this.words.open)||label;
+    if(this.mode==='play')label=gateLabel(g,this.gateNoun,this.words.open,(name,word)=>this.say(name,word))||label;
     this.text('goal',label);
     for(let i=0;i<this.bars.length;i++){
       const [,done,all,score]=this.bars[i],have=done(),need=all();
@@ -410,7 +550,10 @@ export class UI{
   // Point at the nearest thing that still matters when it is off screen.
   #arrow(view,w,h){
     const g=this.game,t=g.now,s=this.settings,m=this.main;let best=-1,near=1e9;
-    if(s.camera!==0)for(let i=0;i<t.count;i++){
+    if(g.guide!=null){
+      if(s.camera!==0&&g.guide)for(let i=0;i<t.count;i++)if(t.id[i]===g.guide&&!(t.flags[i]&HIDDEN)){best=i;break;}
+    }else if(s.camera!==0)for(let i=0;i<t.count;i++){
+      // Older WebAssembly modules predate the shared Blood objective.
       if(t.flags[i]&HIDDEN)continue;
       const c=g.info.components.get(t.source[i]);
       if(!c||c.flags&24)continue;

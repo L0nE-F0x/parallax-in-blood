@@ -27,6 +27,8 @@ pub struct Rig {
     joints:u64 = 0 // 0 without a skeleton
     takes:[Take;9] = [Take {};9]
     frames:Vec<f32> = [] // sample x joint x 12, model height 1
+    crowd:Vec<f32> = []  // SHEET poses that a host made for crowds, or none
+    ways:[f32;2] = [0.0;2] // and how far their walk and run loops go, in model heights
 }
 
 pub struct Performer {
@@ -153,4 +155,57 @@ priv fn actor_advance(mut p:Performer,rig:Rig,clip:i32,ticks:i32,speed:i32) {
         metres=std.num.min(metres,4.0*t.stride.to_f64()*p.height.to_f64()*elapsed.to_f64()/120.0)
     }
     p.travel+=metres
+}
+
+// Hundreds of figures share one sheet of poses for each model, which is made
+// once: rows of standing, walking and running. A figure picks its rows from the
+// body heights it has walked, so its steps fit the way at any speed, like the player's.
+priv const SHEET:u64 = 256
+priv const SHEET_FAR:i32 = 4096
+priv const GAIT_TAKE:[i32;3] = [IDLE,MOVE,RUN]
+priv const GAIT_FIRST:[i32;3] = [0,48,160]
+priv const GAIT_MANY:[i32;3] = [48,112,96]
+
+priv fn sheet_pose(rig:Rig,row:i32,mut out:[f32]) {
+    if !rig.crowd.is_empty() {
+        let n=rig.joints*12
+        let at=row.to_u64()*n
+        for k in 0u64..n { out[k]=rig.crowd[at+k] }
+        return
+    }
+    let g=if row<GAIT_FIRST[1] { 0u64 } else if row<GAIT_FIRST[2] { 1u64 } else { 2u64 }
+    let mode=rig.takes[GAIT_TAKE[g].to_u64()].mode
+    let cycle=if mode!=LOOP && mode!=STRIDE { 1.0f64 } else { (row-GAIT_FIRST[g]).to_f64()/GAIT_MANY[g].to_f64() }
+    rig_sample(rig,GAIT_TAKE[g],cycle,mut out)
+}
+
+/// How far a figure is in the loop of a gait, in rows.
+priv fn gait_at(rig:Rig,g:u64,heights:f64,seed:f64,ticks:f64) -> f64 {
+    let t=rig.takes[GAIT_TAKE[g].to_u64()]
+    let way=if !rig.crowd.is_empty() && g>0 { rig.ways[g-1] } else { t.stride }
+    wrap(seed+(if t.mode==STRIDE { heights/way.to_f64() } else { ticks/t.ticks.to_f64() }))*GAIT_MANY[g].to_f64()
+}
+priv fn gait_row(g:u64,at:f64) -> i32 { GAIT_FIRST[g]+(at+0.5).to_i32()%GAIT_MANY[g] }
+
+/// look: body heights walked, gait + 4 x the one before + how far it has
+/// changed, seed, tick. Two rows of the sheet that starts at `first` and the share
+/// of the second in 16 parts, in one number that a float holds exactly: the older
+/// gait while a change lasts, else the next row of the loop, so slow steps are smooth.
+priv fn gait_code(rig:Rig,first:i32,look:[f32;4]) -> i32 {
+    let code=look[1].to_i32()
+    let now=(code&3)-1
+    let before=(code>>2)-1
+    let (far,seed,ticks)=(look[0].to_f64(),look[2].to_f64(),look[3].to_f64())
+    let g=now.to_u64()
+    let at=gait_at(rig,g,far,seed,ticks)
+    let u=look[1].to_f64()-code.to_f64()
+    let left=((1.0-u*u*(3.0-2.0*u))*16.0+0.5).to_i32()
+    if before>=0 && before!=now && left>0 {
+        let old=before.to_u64()
+        return first+gait_row(g,at)+SHEET_FAR*(gait_row(old,gait_at(rig,old,far,seed,ticks))+SHEET.to_i32()*std.num.min(15,left))
+    }
+    let row=std.num.min(at.to_i32(),GAIT_MANY[g]-1)
+    let next=GAIT_FIRST[g]+(row+1)%GAIT_MANY[g]
+    let part=((at-row.to_f64())*16.0+0.5).to_i32()
+    first+(if part>15 { next } else { GAIT_FIRST[g]+row+(if part>0 { SHEET_FAR*(next+SHEET.to_i32()*part) } else { 0i32 }) })
 }

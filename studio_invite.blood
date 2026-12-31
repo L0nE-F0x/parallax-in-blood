@@ -2,11 +2,13 @@ namespace parallax
 
 // Match Project.revision for data-only projects. Hash scene and index
 // bytes first, then generations of manifest, scenes, models and indices.
+// A device number is not part of them, as Btrfs gives a new one with each
+// start of the computer.
 priv fn invite_stamp(root:str,name:str) -> Option<str> needs { std.sys.Fs } {
     let path=project_file(root,name) ?? return .None
     let st=std.sys.Fs.lstat(path) ?? return .None
     if !(st.kind is .File) { return .None }
-    .Some("(${st.dev}, ${st.inode}, ${st.len}, ${st.changed.ns})")
+    .Some("(${st.inode}, ${st.len}, ${st.changed.ns})")
 }
 
 priv fn invite_revision(p:Project) -> Option<str> needs { std.sys.Fs } {
@@ -83,7 +85,8 @@ priv fn invite_parse(text:str) -> Option<Invitation> {
     let before=whole(doc,"before",0,2147483647,.None)?.to_u32()
     let after=whole(doc,"after",0,2147483647,.None)?.to_u32()
     let kind=doc.get_view("kind")?.as_str()?
-    if kind!="hit" && kind!="player" && kind!="closed" && kind!="open" { return .None }
+    if kind!="hit" && kind!="player" && kind!="closed" && kind!="open" && kind!="door" { return .None }
+    if kind=="door" && (tick==0 || subject==0 || before>after || after>128) { return .None }
     if kind=="hit" && (tick==0 || before<=after) { return .None }
     let revision=invite_hex(doc,"revision",64)?
     let frame=invite_hex(doc,"frame",16)?
@@ -95,6 +98,7 @@ priv fn invite_parse(text:str) -> Option<Invitation> {
 priv fn invite_info(a:Invitation,scene:Layout) -> str {
     let name=if a.subject>0 { review_name(scene,a.subject) } else { "Damage" }
     if a.kind=="hit" { return "$name · Health ${a.before} → ${a.after}" }
+    if a.kind=="door" { return "$name · Blocked movement" }
     if a.kind=="closed" { return "$name · Closed" }
     if a.kind=="open" { return "$name · Open" }
     "$name · Health ${a.after}"
@@ -198,6 +202,22 @@ priv fn invite_match(mut r:StudioReview) -> bool {
             let h=r.hits[i]
             if a.tick==h.tick && a.subject==h.id && a.before==h.detail.before && a.after==h.detail.after {
                 r.index=i
+                return true
+            }
+        }
+        return false
+    }
+    if a.kind=="door" {
+        let gate=play.contacted_gate(r.probe,r.log) ?? return false
+        if gate.0!=a.subject || gate.1!=play.DOOR { return false }
+        let path=play.door_path(r.probe,a.subject) ?? return false
+        if path.ready!=a.before || path.linked!=a.after { return false }
+        for hit in r.log.solids {
+            if hit.role==play.DOOR && hit.id==a.subject {
+                r.door_hint=play.door_hint(path,hit.opening)
+                r.missing_link=if !path.open && !hit.opening && path.ready<path.linked && !path.links.is_empty() {
+                    path.links[0].id
+                } else { 0u32 }
                 return true
             }
         }

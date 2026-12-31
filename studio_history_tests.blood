@@ -188,20 +188,20 @@ test "Studio snapshots stay readable after reorder and failed or repeated saves"
         assert level_add(mut p,j,0,mut made).is_empty() && p.levels.len()==2
         assert studio_save(mut p,j)
         let folder=std.path.join(p.root,HISTORY_DIR)
-        assert !std.sys.Fs.exists(folder)?
+        assert std.sys.Fs.list(folder)?.len()==2
         assert project_select(mut j,2) && project_transform(mut j,0,7)
         assert studio_save(mut p,j)
-        let names=std.sys.Fs.list(folder)?
-        assert names.len()==1 && history_for(names[0].name,history_mark("scene.pxs"),true)
-        let recorded=std.path.join(folder,names[0].name)
+        let names:Vec<str> = [d.name.clone() for d in std.sys.Fs.list(folder)? if d.name.ends_with(".pxs")]
+        assert names.len()==1 && history_for(names[0],history_mark("scene.pxs"),true)
+        let recorded=std.path.join(folder,names[0])
         assert std.sys.Fs.read_text(recorded)?==original
         let saved=p.original.clone()
-        assert studio_save(mut p,j) && std.sys.Fs.list(folder)?.len()==1
+        assert studio_save(mut p,j) && std.sys.Fs.list(folder)?.len()==3
         assert level_move(mut p,0,1).is_empty() && p.at==1
         assert project_select(mut j,2) && project_transform(mut j,0,8)
         std.sys.Fs.write_atomic(std.path.join(p.root,p.scene),original)?
         assert !studio_save(mut p,j)
-        assert project_dirty(p,j) && p.original==saved && std.sys.Fs.list(folder)?.len()==1
+        assert project_dirty(p,j) && p.original==saved && std.sys.Fs.list(folder)?.len()==5
         assert std.sys.Fs.read_text(recorded)?==original
     }
 }

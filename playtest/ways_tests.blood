@@ -1,0 +1,108 @@
+namespace playtest
+
+// The test player in worlds that no single map can show.
+
+priv const WORLD_HASH:[u8;32] = [7u8;32]
+
+/// A level with templates 2 coin, 3 enemy, in a world without scenery so far.
+priv fn out_there(wins:i32,event:i32,subject:i32,count:i32) -> play.Doc {
+    let d=world_of(wins)
+    d.settings[21]=0
+    d.settings[22]=0
+    let coin=add(mut d,play.PICKUP,0,-1,3,1)
+    let foe=add(mut d,play.ENEMY,0,-2,1,2)
+    for id in [coin,foe] { put(mut d,id,11,play.TEMPLATE) }
+    put(mut d,coin,9,5)
+    d.systems=[play.Table { kind:play.STREAMING,rows:[[24,0]] }]
+    if event>0 { d.rules.push([event,subject,count,9,0,0,0]) }
+    d
+}
+
+priv fn begun(d:play.Doc) -> play.State {
+    let s=play.State {}
+    let bytes=play.encode_in(d,SHAPES,WORLD_HASH) ?? { assert false; [] }
+    assert play.start(mut s,bytes,1)
+    s
+}
+
+/// Squares from -4 to 4 with these walls and things, each in the square of its middle.
+priv fn land_with(blocks:Vec<play.Block>,crew:Vec<play.Actor>) -> play.Land {
+    let l=play.Land {}
+    let first=0u32
+    for rz in -4i32..5 { for rx in -4i32..5 {
+        let x=rx.to_f64()*play.SQUARE
+        let z=rz.to_f64()*play.SQUARE
+        let inside=[b for b in blocks if (b.x-x).abs()<=64.0 && (b.z-z).abs()<=64.0]
+        let who:Vec<play.Actor> = [a for a in crew if (a.x-x).abs()<64.0 && (a.z-z).abs()<64.0]
+        for i in 0u64..who.len() { who[i].number=first+i.to_u32() }
+        let n=l.announce(rx,rz,x-200.0,z-200.0,x+200.0,z+200.0)
+        l.staff(n,first,who.len().to_u32())
+        first+=who.len().to_u32()
+        l.put(n,inside)
+        l.man(n,who)
+    } }
+    l
+}
+
+priv fn wall(x:f64,z:f64,half_x:f64,half_z:f64,tall:f64,id:u32) -> play.Block {
+    play.Block { x,z,half_x,half_z,reach:distance(half_x,half_z),tall,id }
+}
+
+priv fn coin_at(x:f64,z:f64,id:u32) -> play.Actor { play.Actor { x,z,id,template:2 } }
+
+priv fn tour(d:play.Doc,move land:play.Land,style:str,ticks:u32) -> Pilot { play_in(begun(d),move land,style,1,ticks,WORK) }
+
+/// The plan alone brings about the same end.
+priv fn holds_true(d:play.Doc,p:Pilot,move land:play.Land) {
+    let r=Run { s:begun(d) }
+    for h in p.run.steps { for _ in 0u32..h.ticks { assert advance_in(mut r,mut land,h.x,h.z,h.keys) } }
+    assert digest_of(r)==digest_of(p.run)
+}
+
+test "a coin that sleeps far away is found, around a wall that no fine map shows whole" {
+    let d=out_there(0,2,1000001,1)
+    let walls:Vec<play.Block> = [wall(0.0,-120.0,90.0,1.0,6.0,1000100)]
+    let coins:Vec<play.Actor> = [coin_at(0.0,-200.0,1000001),coin_at(30.0,10.0,1000002)]
+    for style in ["expert","careful","reckless"] {
+        let p=tour(d,land_with(walls,coins),style,14400)
+        expect_same(style,ending(p),"won")
+        // Only the one the rule names counts. The way around is over 270 m.
+        assert p.run.s.tick>2000
+        holds_true(d,p,land_with(walls,coins))
+    }
+}
+
+test "any five things of a template win, the nearest first" {
+    let d=out_there(0,2,0,5)
+    let coins:Vec<play.Actor> = [coin_at(-60.0+n.to_f64()*40.0,(n%2).to_f64()*50.0-25.0,1000001+n.to_u32()) for n in 0i32..9]
+    let p=tour(d,land_with([],coins),"expert",14400)
+    expect_same("five coins",ending(p),"won")
+    assert p.run.s.gathered==5
+    holds_true(d,p,land_with([],coins))
+}
+
+test "a score that only sleeping things can give is still an aim, and a sealed one is named" {
+    let d=out_there(play.WIN_SCORE,0,0,0)
+    d.settings[20]=10
+    let coins:Vec<play.Actor> = [coin_at(-70.0,0.0,1000001),coin_at(90.0,0.0,1000002)]
+    expect_same("score",ending(tour(d,land_with([],coins),"careful",14400)),"won")
+    // Four walls around the second one. Then nothing can win.
+    let cage:Vec<play.Block> = [wall(90.0,-4.0,5.0,0.5,6.0,1000101),wall(90.0,4.0,5.0,0.5,6.0,1000102),wall(86.0,0.0,0.5,5.0,6.0,1000103),wall(94.0,0.0,0.5,5.0,6.0,1000104)]
+    let p=tour(d,land_with(cage,coins),"expert",36000)
+    expect_same("caged",ending(p),"unreachable")
+    assert std.text.contains(ending_json(p),"1000002")
+}
+
+test "without ground, floors of scenery carry the way" {
+    let d=out_there(play.WIN_GOAL,0,0,0)
+    d.settings[6]=20
+    d.settings[33]=5
+    let goal=add(mut d,play.GOAL,0,-60,1,2)
+    let floors:Vec<play.Block> = [wall(0.0,-n.to_f64()*6.0,2.0,2.0,0.5,1000100+n.to_u32()) for n in 0i32..12]
+    for n in 0u64..floors.len() { floors[n].y=-0.5 }
+    let p=tour(d,land_with(floors,[]),"expert",14400)
+    let me=p.run.s.objects[0]
+    expect_same("floors at ${tenth(me.x)} ${tenth(me.y)} ${tenth(me.z)} tick ${p.run.s.tick} steps ${p.run.steps.len()} work ${(WORK-p.work)/1000000} ${ending_json(p)}",ending(p),"won")
+    assert goal>0
+    holds_true(d,p,land_with(floors,[]))
+}

@@ -1,0 +1,81 @@
+namespace play
+
+// What an author should hear about @crowd before a game starts.
+
+priv fn crowd_rows(doc:Doc) -> Vec<Vec<i32>> { if doc.table(CROWD) is .Some(i) { doc.systems[i].rows.clone() } else { [] } }
+
+priv fn crowd_places(row:Vec<i32>) -> Vec<i32> { [row[G_PLACE+k] for k in 0u64..PLACES if row[G_PLACE+k]>0] }
+
+/// A crowd that cannot run.
+priv fn crowd_faults(doc:Doc,mut out:Vec<Issue>) {
+    let all=0i32
+    let rows=crowd_rows(doc)
+    for g in 0u64..rows.len() {
+        let row=rows[g]
+        all+=row[G_COUNT]
+        if place(doc,row[G_FIGURE]).is_none() {
+            report(mut out,"crowd",row[G_FIGURE],"Crowd $g has figure ${row[G_FIGURE]}, which is no placement. Set figure to the one whose model the people have, usually a template.")
+        }
+        for k in 0u64..PLACES {
+            let id=row[G_PLACE+k]
+            if id==0 {
+                if k==0 { report(mut out,"crowd",0,"Crowd $g has no place. Set place to the ID of a zone or anything else that marks where its people are.") }
+                else if k<PLACES-1 && row[G_PLACE+k+1]>0 { report(mut out,"crowd",0,"Crowd $g leaves out a place. Fill place, second, third and fourth in this order.") }
+                continue
+            }
+            if place(doc,id).is_none() { report(mut out,"crowd",id,"Crowd $g names place $id, which is no placement. Name one that exists, or 0 for none.") }
+            else if is_shot_or_template(doc,id) { report(mut out,"crowd",id,"Crowd $g names $id as a place, and that is a template. Name a placement that is in the game.") }
+        }
+        if (row[G_MOOD]==M_COMMUTE || (row[G_PHASE]>0 && row[G_THEN]==M_COMMUTE)) && row[G_PLACE+1]==0 {
+            report(mut out,"crowd",row[G_PLACE],"Crowd $g commutes and has one place. Set second to where they go, or mood to wander.")
+        }
+    }
+    if all>PEOPLE.to_i32() { report(mut out,"crowd",0,"The crowds have $all people together. $PEOPLE is the most.") }
+}
+
+priv fn is_shot_or_template(doc:Doc,id:i32) -> bool {
+    if doc.find(id) is .Some(i) { is_template(doc.components[i]) } else { false }
+}
+
+/// What will not look as meant. `s` is tick 0, with the real sizes.
+priv fn crowd_notes(doc:Doc,s:State,f:Facts,mut out:Notes) {
+    if !uses(s,CROWD) { return }
+    let c=s.parts.crowd
+    let near=Solids {}
+    gather(s,mut near)
+    if s.no_ground==1 { note(mut out,false,"crowd",0,"People walk on the ground at height 0, and this scene has none. Choose a ground style, or expect them to walk on air.") }
+    let first=0u64
+    for g in 0u64..c.groups.to_u64() {
+        let folk=folk_of(s,c,g,first)
+        first+=folk.count
+        let phase=group_row(c,g,G_PHASE)
+        if phase>0 && !f.phases.contains(phase) {
+            note(mut out,false,"crowd",0,"Crowd $g waits for phase $phase, and no rule sets it. Add a rule with action phase and value $phase, or set phase to 0.")
+        }
+        let room=0.0f64
+        for k in 0u64..folk.places {
+            let i=(group_row(c,g,G_PLACE+k)-1).to_u64()
+            let id=s.objects[i].id.to_i32()
+            let a=area_of(s,c,g,k)
+            room+=4.0*larger(0.0,a.half_x-folk.r)*larger(0.0,a.half_z-folk.r)*(if a.round { 0.785 } else { 1.0 })
+            if group_row(c,g,G_AREA)==0 && is_solid(s,i) && s.objects[i].y<1.0 {
+                note(mut out,true,"crowd",id,"Crowd $g goes to $id, which is solid, so nobody gets in. Set area to a radius around it, such as ${((a.reach+3.0)*10.0).to_i32()} for ${(a.reach+3.0).to_i32()} m.")
+            }
+            if s.objects[i].y>0.5 { note(mut out,false,"crowd",id,"Place $id of crowd $g is above the ground, and people walk at height 0. They stay below it.") }
+            if k+1==folk.places { continue }
+            let b=area_of(s,c,g,k+1)
+            if distance(b.x-a.x,b.z-a.z)>200.0 {
+                note(mut out,true,"crowd",id,"Places ${k+1} and ${k+2} of crowd $g are ${distance(b.x-a.x,b.z-a.z).to_i32()} m apart. People find ways up to 200 m. Put a place between them.")
+            }
+        }
+        // Walkers spread along their way. Those who stay need the room.
+        let each=2.0*folk.r+folk.gap
+        if folk.mood==M_WANDER && folk.count.to_f64()*each*each>room {
+            note(mut out,false,"crowd",group_row(c,g,G_PLACE),"Crowd $g has ${folk.count} people for ${room.to_i32()} square metres. Set area to a larger radius, use a larger zone, or expect them to stand shoulder to shoulder.")
+        }
+        let here=crowd_now(s,g).0
+        if folk.mood!=M_LEAVE && here.to_u64()*10<folk.count*9 {
+            note(mut out,false,"crowd",group_row(c,g,G_PLACE),"Only $here of ${folk.count} people of crowd $g find room at the start. The others come in later at the first place, as soon as there is room.")
+        }
+    }
+}

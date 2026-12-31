@@ -12,7 +12,8 @@ Studio, the desktop player, exported games and the browser all play the same run
 
 * Start with `project_code` and `action=read`. Keep the returned `code` hash for the next write, build or restore. Omit it on a first write when the project has no code. Use the returned `revision` for scene edits and exports. Changing the rules makes an earlier playtest out of date.
 * A write returns `before` if it changed the files. To undo it, call `project_code` with `action=restore`, the current `code` and that token as `token`. A damaged snapshot leaves your files alone. Run `action=read` to see earlier tokens.
-* If the build is missing or has changed, replay and export stop. Read the code and run `action=build` again if you trust the source. An old cache may need this once after an SDK update. A broken game can still be edited. `project_check` reports bad source files without running them.
+* If the build is missing or has changed, replay and export stop. Read the code and run `action=build` again if you trust the source. An old cache may need this once after an SDK update. A broken game can still be edited. `project_check` reports bad source files without running them. It skips `unwinnable` and `never_happens` because your code can change what is possible.
+* A warning with `verify_code:true` means the scene leaves something to the script. For example, a level with no win rule can still win through `w.win()`. A door can open through `w.open(id,true)`. Prove the path with `project_replay` and supply the same `replay` with `status:"won"` to `project_export`. A warning alone does not show that a game can be won.
 
 ## Blood in two minutes
 
@@ -30,7 +31,17 @@ Studio, the desktop player, exported games and the browser all play the same run
 
 `Game` is what your code remembers. Every field has a default, and it may hold numbers, text, lists, tables and other structs with `@derive(bind.Pack)`, at most 64 KB. It is part of every save. `tick` runs in every tick and calls `w.step(keys)` once: this moves everything and applies the rules. What you do before it counts in this tick already, and after it you see what has happened.
 
-`keys` has `x` and `z` from -100 to 100, `dash`, `action` and `jump` while they are held, and `dash_pressed`, `action_pressed` and `jump_pressed` in the first tick. With a camera that the player turns, `looking` is true, and `turn` and `tilt` are the direction of the look in degrees, `tilt` upwards. You may change `keys` before you pass it on.
+`keys` has `x` and `z` from -100 to 100, `dash`, `action` and `jump` while they are held, and `dash_pressed`, `action_pressed` and `jump_pressed` in the first tick. With a camera that the player turns, `looking` is true, and `turn` and `tilt` are the direction of the look in degrees, `tilt` upwards. `keys.pick` is a **request**. It names an offer from 1 to 31 on the first tick of a press and is zero while the same choice stays held. The offers are numbered in rule order, including other zones and the bag. You can set `keys.pick=0` before `w.step(keys)` to decline it. The engine checks the zone, stock and effect again when it processes the request.
+
+To reward a purchase, check `w.happened(play.EVENT_BUY,0)` **after** `w.step(keys)`. The event ID is the one-based row in the full rule list. It can differ from the offer number. A save remembers a held press. Continuing with the same button held does not spend again.
+
+```blood
+pub fn tick(mut w:play.World, mut g:Game, keys:play.Keys) {
+    w.step(keys)
+    if keys.pick==1 && w.happened(play.EVENT_BUY,0) { w.add_score(7) }
+}
+```
+
 
 Metres and seconds, +x is right, -z is away from the camera, y is up. Angles are in degrees: 0 looks along +z, 90 along +x.
 
@@ -39,7 +50,9 @@ Metres and seconds, +x is right, -z is away from the camera, y is up. Angles are
 | `player()` | the player as a `play.Thing`: `id role x y z yaw health value here template` |
 | `thing(id)`, `here(id)` | one thing, and whether it is in the game now |
 | `things(play.ENEMY)`, `near(x,z,radius)` | lists of things. Roles: `PICKUP GOAL HAZARD ENEMY WALL DOOR KEY SWITCH CHECKPOINT SPAWNER TURRET POWER CRATE ZONE SHOT PLATFORM ALLY` |
-| `happened(play.EVENT_HIT,id)` | in this tick, to this thing, or to any with 0. Events: `DASH COLLECT HIT DEFEAT PRESS WIN LOSE SHOOT JUMP LAND OPEN CHECKPOINT KEY POWER SPAWN SPARK MESSAGE PUSH RESPAWN`. A hit on the player has the ID of who did it. `events()` is the list of all in this tick, with `code` and `id` |
+| `ground(x,z)` | height of the ground in metres: the hills of a large world and the hollows of streams. `put` and `spawn` take heights from 0, so add it |
+| `scenery(x,z,radius)` | the solid scenery of a large world up to 64 m around a place, such as trunks and walls: `id x y z radius tall` |
+| `happened(play.EVENT_HIT,id)` | in this tick, to this thing, or to any with 0. Events: `DASH COLLECT HIT DEFEAT PRESS WIN LOSE SHOOT JUMP LAND OPEN CHECKPOINT KEY POWER SPAWN SPARK MESSAGE PUSH RESPAWN BUY`. `BUY` has the index of the rule plus 1 as its ID. A hit on the player has the ID of who did it. `events()` is the list of all in this tick, with `code` and `id` |
 | `tick()`, `seconds()`, `every(120)` | time since the start. `every(120)` is true once a second |
 | `velocity()`, `on_ground()` | of the player |
 | `get(play.PLAYER_JUMP)` | a number of the player, in the units of the scene settings |
@@ -61,11 +74,63 @@ Metres and seconds, +x is right, -z is away from the camera, y is up. Angles are
 
 `play.metres(a,b)` is the distance of two things, `play.angle(x,z)` the direction of a step, and `play.along(degrees,metres)` that step again.
 
+### In a large world
+
+`w.step(keys)`, `walk`, `ground` and `scenery` know the whole world with its hills. What acts in the squares is in `near` and `things` while it is awake, with the ID it has in the world, and `walk` keeps it on the ground. The game loads squares as it goes. Within 32 metres of the player everything is always there. If your code asks for a place farther away whose square is missing, the answer is flat and empty land for the moment. Then the whole tick is undone, with everything in `Game`, and runs again once the square has loaded. So the result is always the right one, but code must not stop at a height of 0 or an empty list, and it should not ask for far places in every tick, or players wait.
+
 Three more functions are possible, and each may be left out:
 
-* `pub fn begin(mut w:play.World,mut g:Game,level:u32)` runs once, before the first tick.
+* `pub fn begin(mut w:play.World,mut g:Game,level:u32)` runs once, before the first tick. In a large world the game stands on its hills by then.
 * `pub fn progress(g:Game) -> i64`: a larger number says that this run is closer to the goal. It is there for the test player, which does not use it yet.
-* `pub fn likeness(g:Game) -> u64`: the same number for two games that feel the same. The test player does not use it yet either.
+* `pub fn likeness(g:Game) -> u64` lets the test player distinguish runs that look the same from controls, score and time alone. Give two similar runs the same number. This runs under the same work limit as a tick.
+
+## Carrying progress into another level
+
+`Game` lives for the whole run. `begin` receives the number of the level, starting at 1. Your project can use it to keep an ability, count visits or reset a temporary counter. The common rules already handle health, lives, inventory and the running score. Only add the new points you earned.
+
+```blood
+namespace game
+
+@derive(bind.Pack)
+pub struct Game { pub stamps:Vec<u32> = [] }
+
+pub fn begin(mut w:play.World,mut g:Game,level:u32) {
+    g.stamps.push(level)
+    w.add_score(level.to_i32()*10+g.stamps.len().to_i32())
+}
+
+pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) { w.step(keys) }
+```
+
+This adds 11, 22 and 33 points on entering the first three levels. Win level one to carry its first stamp to level two. **Retry level** starts again with the stamps you had just before entering. **Continue** resumes the saved tick and keeps the current stamps. Neither awards a second copy. Opening an isolated level for editing gives you a fresh Game with no earlier wins. The single-level agent preview numbers that isolated scene 1. For a real transition, play the full project.
+
+After `project_code` builds your files, call `project_replay` with `plan.levels` and a list of step sequences. Check `level`, `score`, `ticks` and `digest`. Request `"inspect":{"card_after":1}` on a run that wins level one to test [restoring at the next level](INSPECT.md#continue-at-a-level-card). Add `"host":"both"` to compare the native and browser saves, final result and restart. Ask for `1-card` and `2-0` to see the change. Give the same controls and a required ending or minimum score to `project_export` as `replay`. The check uses seed 1 and runs the project's compiled rules. A failed check leaves the previous build in place.
+
+## Keeping earlier saves after a change
+
+Look at `project_code` with `action=read` before changing a packed type. Write down `save_format.version`, `layout` and any `previous_layout`. You can also find them in `project_inspect.code.save_format`. The default version is 0. Changes inside functions keep the type identifier. Changing the text of a packed declaration, even its field order or whitespace, can change it. The older reader sometimes counted the next function after a one-line type. A version 0 build accepts its earlier identifier too.
+
+To add tickets to the stamps example, keep its `begin` and `tick`. Replace the old type with the declarations below. The two layout numbers are for the example exactly as printed above. Use the values recorded for **your** build. The earlier type describes the fields on disk, in order.
+
+```blood
+pub const SAVE_VERSION:u32 = 1
+@derive(bind.Pack)
+priv struct Earlier { stamps:Vec<u32> = [] }
+
+@derive(bind.Pack)
+pub struct Game { pub stamps:Vec<u32> = [], pub tickets:i32 = 8 }
+
+pub fn migrate(version:u32,layout:u32,data:Vec<u8>) -> Option<Game> {
+    if version!=0 || (layout!=3720631111 && layout!=2985720275) { return .None }
+    let old=saved_as<Earlier>(data) ?? return .None
+    if old.stamps.len()>12 { return .None }
+    .Some(Game { stamps:old.stamps.clone(),tickets:8 })
+}
+```
+
+Declare `SAVE_VERSION` once on its own line, from 1 to 4294967295. Raise it only when you mean to support a conversion. Return `.None` for unknown data. `saved_as` checks the bytes and rejects extra data. Check ranges and relationships yourself. Keep this function deterministic. A later level needs two conversions, one for Retry and one for Continue. Both must succeed. The engine refuses newer versions, changed layouts at the same version, missing conversions and results larger than 65,536 bytes.
+
+This handles changes to `Game` with the **same playable scene data**. Editing a level can still invalidate its saves. Keep a copy of the old save. Test Continue and Retry separately against an uninterrupted run of the new build. Loading leaves the file alone. The next save uses the new format, which an older build will refuse.
 
 ## Ten patterns
 
@@ -322,7 +387,7 @@ pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) {
 }
 ```
 
-**10. More time for a tick.** Code may take 20 microseconds in a tick. If yours needs more, say how much, up to 1000. Phones are several times slower than your computer.
+**10. More work in a tick.** The default allowance is 20 microseconds of estimated work. If yours needs more, say how much, up to 1000. Try both exports on your target devices. Actual time depends on the machine.
 
 ```blood
 namespace game
@@ -343,6 +408,8 @@ pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) {
 
 ## Finding mistakes
 
+* With a trusted build, [inspect a replay](INSPECT.md#inspect-custom-blood-code) around the tick in question. On one level, `inspect.rows` includes damage from `w.hurt` and the first change to the packed `Game` in each tick. Use `compare` to find the first difference between two plans or `resume_at` to check a save and continuation.
+
 * `test "name" { assert 1+1==2 }` in any file of `game/` runs with every build. Pattern 8 has one.
 * `let _=dbg(g.row)` prints nothing in the finished game. When the code stops the game, the tools run it once more and send these lines along, the last 20.
 * The test player finds its way by the roles and rules of the scene. It does not know a goal that only your code knows, so prove such a goal with a plan for `project_replay`.
@@ -350,16 +417,18 @@ pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) {
 ## Limits
 
 * At most 64 regular Blood files directly in `game/`, together 1 MB, with names such as `my_enemies.blood`. Keep folders and links out of `game/`. Other plain files such as notes stay there and do not count toward these limits.
-* `Game` keeps at most 64 KB. A save goes on in a later version of your game only while the types in it stay the same.
-* Own code works in a game with one level so far.
+* `Game` keeps at most 64 KB. Keep the same packed types, or [convert the previous version](#keeping-earlier-saves-after-a-change).
+* Games have 1 to 12 levels. To test a carried Game, use the whole route, including the earlier levels.
 * Models, menus, the HUD, the camera and shaders cannot be changed by code yet.
 
 ## What the code can and cannot do to a computer
 
 The code gets no files, no network, no other programs and no C. The compiler enforces this, and tests try to get around it. On the desktop the game runs in a process of its own: on Linux with at most 1 GB of memory, and with a limit for the work in one tick. A mistake ends that process and never Studio.
 
-Some things are weaker, so build only code from people you trust:
+New browser exports also stop a runaway game. Each tick starts with 1,000,000 steps plus 32,000 per unit of `TICK_LIMIT`. Entering a function or a loop costs one step, including the engine's own work. Other calls from the page, such as starting or loading, get 50 million each. The desktop uses Blood's own cost estimate. Neither limit guarantees a frame time. If the page reports that the game code took too long, the last save remains available. Check for loops that never finish before increasing the limit.
 
-* The real time and functions for other programs (`perf`, `@export`) are refused by a search of the text, not by the compiler.
-* In a page the limit for one tick is missing, so an endless loop hangs that tab. The desktop tools find such a loop before you export.
+Build only code from people you trust.
+
+* The real time, functions for other programs and memory by its number (`perf`, `@export`, `std.hot`) are refused by a search of the text, not by the compiler.
+* Older exports keep their original behaviour. Rebuild and export again to get the browser limit.
 * The memory limit does not exist on macOS and Windows. None of this was tried there yet.

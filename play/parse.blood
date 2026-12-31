@@ -60,7 +60,7 @@ priv fn valid_name(token:str,path:bool) -> bool {
 
 /// Printable ASCII without `~`, which stands for a space in the file.
 pub fn valid_text(text:str,index:u64) -> bool {
-    if text.len()>text_limit(index) { return false }
+    if index>=MAX_TEXTS || text.len()>text_limit(index) { return false }
     for i in 0u64..text.len() {
         let c=text.byte(i)
         if c<32 || c>125 { return false }
@@ -95,7 +95,9 @@ priv fn read_scene(text:str,mut why:str) -> Option<Doc> {
         return refuse(mut why,2,"expected counts of placements (0..128), components, rules (0..64), texts (0..$MAX_TEXTS) and lights, if any.")
     }
     let total=(counts[0]+counts[1]+counts[2]+counts[3]+lit).to_u64()+4
-    if rows.len()!=total { return refuse(mut why,2,"the counts promise $total lines but the scene has ${rows.len()}.") }
+    if rows.len()<total || (rows.len()>total && !rows[total].starts_with("@")) {
+        return refuse(mut why,2,"the counts promise $total lines but the scene has ${rows.len()}.")
+    }
 
     let doc=Doc { texts:Vec.filled(MAX_TEXTS,""),next_rule_id:counts[2]+1 }
     if counts.len()>5 {
@@ -201,6 +203,7 @@ priv fn read_scene(text:str,mut why:str) -> Option<Doc> {
         doc.lamps.push(row)
         at+=1
     }
+    if !read_systems(rows,total,mut doc,mut why) { return .None }
     .Some(move doc)
 }
 
