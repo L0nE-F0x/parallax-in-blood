@@ -1,0 +1,533 @@
+namespace figures
+
+// Two people of boxes with hands, one 1.8 m and one 1.2 m tall, a crate and a
+// table, in the real rules. What is measured are palms, soles and the drawn
+// place of the crate, never what the solver thinks of them.
+priv const NAMES:[str;20] = ["Hips","Spine","Head","LeftUpLeg","LeftLeg","LeftFoot","RightUpLeg","RightLeg","RightFoot","LeftArm","LeftForeArm","RightArm","RightForeArm",
+    "LeftHand","RightHand","LeftHandIndex1","RightHandIndex1","LeftHandThumb1","RightHandThumb1","Mouth"]
+priv const MORE_AT:[[f64;3];7] = [[0.185,0.44,0.0],[-0.185,0.44,0.0],[0.19,0.39,0.0],[-0.19,0.39,0.0],[0.185,0.42,0.03],[-0.185,0.42,0.03],[0.0,0.86,0.07]]
+priv const MORE_UP:[i32;7] = [10,12,13,14,13,14,2]
+
+priv fn joint_at(j:u64) -> [f64;3] { if j<13 { JOINT_AT[j] } else { MORE_AT[j-13] } }
+
+/// The clip for falling lays it on its back, or on its face.
+priv fn person(prone:bool) -> Option<Model> { person_with(prone,0) }
+/// `made` has a bit for each take that nobody made for it.
+priv fn person_with(prone:bool,made:u32) -> Option<Model> { person_turned(prone,made,0.0,"Mouth",[0.0,0.0]) }
+/// The mesh was made looking `yaw` to the side and is turned back on import. The skin of the
+/// last joint reaches from one height to the other beside it.
+priv fn person_turned(prone:bool,made:u32,yaw:f64,face:str,skin_of_it:[f64;2]) -> Option<Model> {
+    let b=Bones { names:[n.clone() for n in NAMES] }
+    b.names[19]=face.clone()
+    let onto=turn_at(upright(yaw),[0.0;3],[0.0;3])
+    let bind:Vec<f32> = []
+    let skin:Vec<u8> = []
+    let weights:Vec<u16> = []
+    let frames:Vec<f32> = []
+    for j in 0u64..20 {
+        b.parents.push(if j<13 { HANGS[j] } else { MORE_UP[j-13] })
+        let q=joint_at(j)
+        let p=carry3(undo(onto),q)
+        for v in [1.0f64,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, -p[0],-p[1],-p[2],1.0] { b.inverse.push(v.to_f32()) }
+        let corners:Vec<[f64;3]> = [q]
+        if j==5 || j==8 {
+            corners=[]
+            for y in [0.0f64,0.05] { for z in [-0.04f64,0.1] { for x in [-0.03f64,0.03] { corners.push([q[0]+x,y,z]) } } }
+        }
+        if j==13 || j==14 || j==15 || j==16 {
+            corners=[]
+            for y in [-0.045f64,-0.02,0.0] { for z in [-0.02f64,0.0,0.02] { for x in [-0.012f64,0.012] { corners.push([q[0]+x,q[1]+y,q[2]+z]) } } }
+        }
+        if j==19 { corners=[plus(q,[0.0,1.0,0.0],h) for h in skin_of_it] }
+        for corner in corners {
+            let c=carry3(undo(onto),corner)
+            for v in [c[0],c[1],c[2],0.0,1.0,0.0,0.0,0.0] { bind.push(v.to_f32()) }
+            for k in 0u64..4 { skin.push(if k==0 { j.to_u8() } else { 0 }); weights.push(if k==0 { 65535 } else { 0 }) }
+        }
+    }
+    // Standing, and lying as if it had turned over about its heels.
+    for n in 0u64..2 { for _ in 0u64..20 {
+        let m=if n==0 { whole_pose() } else { turn_at(posture(0.0,if prone { 1.5 } else { -1.5 },0.0),[0.0;3],[0.0,0.09,if prone { -0.5 } else { 0.5 }]) }
+        for v in chain(m,onto) { frames.push(v.to_f32()) }
+    } }
+    let takes:Vec<i32> = []
+    let strides:Vec<f32> = []
+    for state in 0u64..9 { for v in [if state==DIE { 1i32 } else { 0 },1,120,[0i32,3,1,2,0,2,1,1,3][state]] { takes.push(v) }; strides.push(if state==MOVE || state==RUN { 0.8 } else { 0.0 }) }
+    // Takes of one frame, so there is one more of each at the end.
+    let all:Vec<f32> = []
+    for n in 0u64..2 { for _ in 0u64..2 { for v in frames.slice(n*240,n*240+240) { all.push(v) } } }
+    for k in 0u64..9 { if takes[k*4]==1 { takes[k*4]=2 } }
+    read_model(b,bind.view_of(),skin.view_of(),weights.view_of(),all.view_of(),takes.view_of(),strides.view_of(),made)
+}
+
+/// 1 is the player far away, 2 the tall one, 3 the small one, 4 the crate and 5 the table.
+priv fn meeting(deeds:str,count:i32,thick:i32) -> (play.State,Vec<u8>) { meeting_with(deeds,count,thick,5000) }
+
+/// The crate is `thick` cm high, and `wide` is half its width in 1/10000 of that.
+priv fn meeting_with(deeds:str,count:i32,thick:i32,wide:i32) -> (play.State,Vec<u8>) { meeting_over(deeds,count,thick,wide,0) }
+
+priv fn meeting_over(deeds:str,count:i32,thick:i32,wide:i32,role:i32) -> (play.State,Vec<u8>) {
+    let t="PARALLAX 6\n0 2 2 6"
+    for _ in 0u64..48 { t.push(" -1") }
+    t.push("\n5 5 0 0\n0 20 60 180 22 150 60 250 0 0 160 120 30 1 9 150 1 0 0 0 0 0 0 0 0 0 0 180 120 0 46 10 2832970 0 3530960 1714773 9417944 20 0 100 0 0 0 0 0 0 0 0\n")
+    t.push("-20 0 2 0 0 1 - -\n0 0 2 0 0 2 - -\n3 1 2 180 0 3 - -\n1 1 1 0 2 4 - -\n3 -2 1 0 2 5 - -\n")
+    // id role motion link radius speed range angle period value health flags scale lift tint
+    t.push("1 1 0 0 0 0 0 0 0 0 0 0 100 0 -1\n2 0 0 0 0 0 0 0 0 0 0 0 90 0 -1\n3 0 0 0 0 0 0 0 0 0 0 0 60 0 -1\n4 $role 0 0 0 0 0 0 0 0 0 0 $thick 0 -1\n5 6 0 0 0 0 0 0 0 0 0 0 60 0 -1\n")
+    t.push("@acting $count\n$deeds")
+    let doc=play.parse(t) ?? { assert play.parse_error(t)==""; play.Doc {} }
+    let payload=play.encode(doc,[2500,2000,30000,30000,wide,wide]) ?? { assert false; [] }
+    let s=play.State {}
+    assert play.start(mut s,payload.view_of(),1)
+    (move s,move payload)
+}
+
+priv fn cast_of(payload:Vec<u8>,s:play.State,prone:bool) -> Stage { cast_with(payload,s,person(prone)) }
+priv fn cast_with(payload:Vec<u8>,s:play.State,move model:Option<Model>) -> Stage {
+    let st=open(payload.view_of())
+    assert st.model(0,move model)==2
+    st.tick(s,play.Land {},[],true)
+    st
+}
+
+priv fn shown(mut st:Stage,s:play.State,i:u64) -> Vec<f32> {
+    let o=s.objects[i]
+    let out=Vec.filled(20*12,0.0f32)
+    assert st.pose(o.id,o.x,o.y,o.z,o.yaw,2.0*o.scale,1.0,mut out.view_of_mut())==20
+    out
+}
+
+priv fn in_world_of(p:[f64;3],o:play.Object) -> [f64;3] {
+    let (s,c)=turned(o.yaw)
+    let t=2.0*o.scale
+    [o.x+(p[0]*c+p[2]*s)*t,o.y+p[1]*t,o.z+(p[2]*c-p[0]*s)*t]
+}
+
+/// Middle of the palm of a hand in the world: 0 left, 1 right.
+priv fn palm_of(st:Stage,rows:Vec<f32>,o:play.Object,k:u64) -> [f64;3] {
+    let .Some(m)=st.models[0] else { return [0.0;3] }
+    in_world_of(carry3(load_pose(rows.view_of(),m.hands[k].wrist*12),m.hands[k].mid),o)
+}
+
+/// How far a point is from the skin of a box that stands at p.
+priv fn off_box(p:[f64;3],at:Place,half:f64,tall:f64) -> f64 {
+    let back=[-at.turn[0],-at.turn[1],-at.turn[2],at.turn[3]]
+    let d=turn_dir(turn_at(back,[0.0;3],[0.0;3]),less(p,at.at))
+    let (x,y,z)=(d[0].abs()-half,higher(-d[1],d[1]-tall),d[2].abs()-half)
+    let inside=higher(x,higher(y,z))
+    if inside<=0.0 { inside.abs() } else { length3([higher(0.0,x),higher(0.0,y),higher(0.0,z)]) }
+}
+
+test "palms and fingers are where the joints and the skin say" {
+    let m=person(false) ?? { assert false; return }
+    assert m.hands.len()==2 && m.body.digits.len()==4 && m.body.mouth==19
+    for k in 0u64..2 {
+        let h=m.hands[k]
+        assert h.side==(if k==0 { 1.0 } else { -1.0 }) && near3(h.long,0.33,0.03)
+        // The thumbs are in front, so palms look at the body and fingers down.
+        assert h.palm[0]*h.side< -0.95 && h.way[1]< -0.95
+        assert near3(h.mid[0],h.side*(0.185-0.012),0.006) && near3(h.mid[1],0.41,0.03)
+    }
+    assert man_of(plain_names()) is .Some(p) && p.hands.is_empty()
+}
+
+test "a thing goes from hands to hands, every palm is on it and it never jumps" {
+    for thick in [30i32,12] {
+        let both=if thick==30 { 2i32 } else { 0 }
+        // who phase at does thing to hand long text sound
+        let (s,payload)=meeting("2 0 0 0 4 0 $both 0 0 0\n2 0 5 1 4 3 $both 0 0 0\n3 0 60 2 4 5 0 0 0 0\n",3,thick)
+        let st=cast_of(payload,s,false)
+        let (half,tall)=(0.005*thick.to_f64(),0.01*thick.to_f64())
+        let last:Option<Place> = .None
+        let apart=9.0f64
+        let (worst,fast,held,shared,feet)=(0.0f64,0.0f64,0i32,0i32,0.0f64)
+        for t in 0i32..2000 {
+            assert play.step(mut s,0,0,0)
+            st.tick(s,play.Land {},[],false)
+            let out=[0.0f64;7]
+            let there=st.thing(4,1.0,mut out)
+            let p=if there { Place { at:[out[0],out[1],out[2]],turn:[out[3],out[4],out[5],out[6]] } } else { Place { at:[s.objects[3].x,s.objects[3].y,s.objects[3].z],turn:upright(s.objects[3].yaw) } }
+            if last is .Some(l) { fast=higher(fast,length3(less(p.at,l.at))) }
+            last=.Some(p)
+            let hands=0i32
+            let heads:Vec<[f64;3]> = []
+            for i in 1u64..3 {
+                let rows=shown(mut st,s,i)
+                for v in rows { assert v.is_finite() }
+                heads.push(in_world_of(carry3(load_pose(rows.view_of(),24),joint_at(2)),s.objects[i]))
+                let n=find_fig(st.figs,s.objects[i].id,i) ?? continue
+                for k in 0u64..2 {
+                    if st.figs[n].hands[k].hold<0.999 || st.figs[n].hands[k].curl<0.05 { continue }
+                    let off=off_box(palm_of(st,rows,s.objects[i],k),p,half,tall)
+                    if off>worst { worst=off }
+                    hands+=1
+                }
+                // Whatever the arms do, nobody goes through the floor.
+                for y in [5u64,8] { feet=higher(feet,-in_world_of(carry3(load_pose(rows.view_of(),y*12),[joint_at(y)[0],0.0,0.03]),s.objects[i])[1]) }
+            }
+            if t>600 { apart=lower(apart,length3(less(heads[0],heads[1]))) }
+            if hands>0 { held+=1 }
+            if hands>=(if both==2 { 4 } else { 2 }) { shared+=1 }
+        }
+        std.r#test.assert_eq("$thick cm: palms up to ${worst*1000.0} mm off, ${fast*1000.0} mm a tick, held $held ticks, by both $shared, feet ${feet*1000.0} mm deep, heads $apart m apart",worst<0.015 && fast<0.035 && held>500 && shared>=12 && feet<0.02 && apart>0.45,true)
+        // On the table, where the rules have it, and nobody holds on to it.
+        let none=[0.0f64;7]
+        assert !st.thing(4,1.0,mut none) && near3(s.objects[3].y,0.6,0.001)
+        for f in st.figs { assert f.hands[0].hold<0.001 && f.hands[1].hold<0.001 }
+    }
+}
+
+/// The same person as other programs would name and hang the joints.
+priv fn body_as(names:[str;20],moved:[[i32;2]]) -> Body {
+    let b=Bones { names:[n.clone() for n in names] }
+    let at:Vec<[f64;3]> = []
+    for j in 0u64..20 { b.parents.push(if j<13 { HANGS[j] } else { MORE_UP[j-13] }); at.push(joint_at(j)) }
+    for m in moved { b.parents[m[0].to_u64()]=m[1] }
+    read_body(adopted(b,at),at)
+}
+
+test "feet beside their legs, palms of several bones and numbered arms still make a person" {
+    // A rig for inverse kinematics: the feet hang from the root, and palm and thumb both from the forearm.
+    let free=body_as(["Body","Abdomen","Head","UpperLeg.L","LowerLeg.L","Foot.L","UpperLeg.R","LowerLeg.R","Foot.R","UpperArm.L","LowerArm.L","UpperArm.R","LowerArm.R",
+        "Palm2.L","Palm2.R","Palm1.L","Palm1.R","Thumb.L","Thumb.R","Mouth"],[[5i32,0],[8,0],[15,10],[16,12],[17,10],[18,12]])
+    assert free.legs.len()==2 && free.legs[0].ankle==5 && free.legs[1].ankle==8
+    assert free.wrists[0]==13 && free.wrists[1]==14
+    // Every bone of an arm is called arm, and only a number tells them apart.
+    let told=body_as(["Skeleton_torso_joint_1","Skeleton_torso_joint_2","head","leg_joint_L_1","leg_joint_L_2","leg_joint_L_3","leg_joint_R_1","leg_joint_R_2","leg_joint_R_3",
+        "Skeleton_arm_joint_L__4_","Skeleton_arm_joint_L__3_","Skeleton_arm_joint_R","Skeleton_arm_joint_R__2_","Skeleton_arm_joint_L__2_","Skeleton_arm_joint_R__3_","a","b","c","d","Mouth"],[])
+    assert told.legs.len()==2 && told.arms.len()==2 && told.wrists[0]==13 && told.wrists[1]==14
+    // A foot that carries its own leg would make a loop. It stays where it is, and there is no figure.
+    let odd=body_as(["Body","Abdomen","Head","UpperLeg.L","LowerLeg.L","Foot.L","UpperLeg.R","LowerLeg.R","Foot.R","UpperArm.L","LowerArm.L","UpperArm.R","LowerArm.R",
+        "Hand.L","Hand.R","i","j","k","l","Mouth"],[[5i32,0],[3,5]])
+    assert odd.legs.is_empty()
+}
+
+test "a model without a fall of its own sits down and ends on back and heels" {
+    let m=person_with(false,1u32<<DIE.to_u32()) ?? { assert false; return }
+    let k=m.takes[DIE]
+    assert k.steps==TOPPLE && k.made
+    let (deep,fast)=(0.0f64,0.0f64)
+    let last:Vec<[f64;3]> = []
+    let lines=""
+    for f in 0u64..=k.steps {
+        let rows=m.frames.view_of()[(k.first+f)*240..(k.first+f+1)*240]
+        let now:Vec<[f64;3]> = [carry3(load_pose(rows,j*12),joint_at(j)) for j in 0u64..20]
+        for j in 0u64..20 {
+            for v in now[j] { assert v.is_finite() }
+            deep=higher(deep,-now[j][1])
+            if f>0 { fast=higher(fast,length3(less(now[j],last[j]))) }
+        }
+        if f%8==0 { lines.push("$f hips ${now[0][1]} ${now[0][2]} head ${now[2][1]} ${now[2][2]} knee ${now[4][1]} ankle ${now[5][1]} ${now[5][2]} hand ${now[13][1]}\n") }
+        last=move now
+    }
+    std.r#test.assert_eq("$deep deep, $fast fast\n$lines",last[0][1]<0.1 && last[2][1]<0.15 && last[5][1]<0.12 && last[2][2]< -0.4 && deep<0.02 && fast<0.08,true)
+}
+
+test "a stick that falls lies on its side, and a hand lifts it from there without letting it slip" {
+    // Taken at 0 s, dropped by the fall at 4 s, taken again after getting up, and laid down.
+    let (s,payload)=meeting_with("2 0 0 0 4 0 0 0 0 0\n2 0 40 6 0 0 0 0 0 0\n2 0 70 7 0 0 0 0 0 0\n2 0 100 0 4 0 0 0 0 0\n2 0 150 2 4 0 0 0 0 0\n",5,90,300)
+    let st=cast_of(payload,s,false)
+    let last:Option<Place> = .None
+    let (worst,fast,held,flat)=(0.0f64,0.0f64,0i32,0i32)
+    let (when,far_at)=(0i32,0i32)
+    for t in 0i32..2600 {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        let out=[0.0f64;7]
+        let there=st.thing(4,1.0,mut out)
+        let o=s.objects[3]
+        let p=if there { Place { at:[out[0],out[1],out[2]],turn:[out[3],out[4],out[5],out[6]] } } else { Place { at:[o.x,o.y,o.z],turn:upright(o.yaw) } }
+        let whole=turn_at(p.turn,[0.0;3],[0.0;3])
+        let top=plus(p.at,turn_dir(whole,[0.0,1.0,0.0]),0.9)
+        assert lower(p.at[1],top[1])> -0.02
+        if last is .Some(l) {
+            let far=higher(length3(less(p.at,l.at)),length3(less(top,plus(l.at,turn_dir(turn_at(l.turn,[0.0;3],[0.0;3]),[0.0,1.0,0.0]),0.9))))
+            if far>fast { fast=far; when=t }
+        }
+        last=.Some(p)
+        if play.on_side(s,3) && play.hold_of(s,3) is .None {
+            flat+=1
+            // Somebody who only comes now sees it lie just there.
+            if flat%200==150 {
+                let late=cast_of(payload,s,false)
+                let its=[0.0f64;7]
+                assert late.thing(4,1.0,mut its)
+                for k in 0u64..7 { assert near3(its[k],out[k],0.0001) }
+                std.r#test.assert_eq("at $t: ${p.at[1]} ${top[1]} ${o.y}",near3(p.at[1],0.03,0.0001) && near3(top[1],0.03,0.0001),true)
+            }
+        }
+        let rows=shown(mut st,s,1)
+        let n=find_fig(st.figs,s.objects[1].id,1) ?? continue
+        if st.figs[n].hands[1].hold>=0.999 && st.figs[n].hands[1].curl>=0.05 {
+            held+=1
+            let off=off_box(palm_of(st,rows,s.objects[1],1),p,0.03,0.9)
+            if off>worst { worst=off; far_at=t }
+        }
+    }
+    std.r#test.assert_eq("palm up to ${worst*1000.0} mm off at $far_at in $held ticks, an end moves ${fast*1000.0} mm a tick at $when, $flat ticks on its side",worst<0.015 && fast<0.06 && held>700 && flat>600,true)
+    assert play.on_side(s,3) && play.hold_of(s,3) is .None
+}
+
+test "somebody who fell gets up over hands and feet, from the back and from the face" {
+    for prone in [false,true] {
+        let (s,payload)=meeting("2 0 5 6 0 0 0 0 0 0\n2 0 30 7 0 0 0 0 0 0\n",2,20)
+        let st=cast_of(payload,s,prone)
+        let (deep,fast,low)=(0.0f64,0.0f64,9.0f64)
+        let last:Vec<[f64;3]> = []
+        let (when,which)=(0i32,0u64)
+        let who=""
+        for t in 0i32..900 {
+            assert play.step(mut s,0,0,0)
+            st.tick(s,play.Land {},[],false)
+            let rows=shown(mut st,s,1)
+            let now:Vec<[f64;3]> = [in_world_of(carry3(load_pose(rows.view_of(),j*12),joint_at(j)),s.objects[1]) for j in 0u64..20]
+            for p in now { for v in p { assert v.is_finite() } }
+            if t>355 { for j in 0u64..20 {
+                if -now[j][1]>deep { deep= -now[j][1]; who="${NAMES[j]} at $t" }
+                let far=length3(less(now[j],last[j]))
+                if far>fast { fast=far; when=t; which=j }
+            } }
+            if t==355 { low=now[2][1] }
+            last=move now
+        }
+        let head=last[2][1]
+        std.r#test.assert_eq("prone $prone: head from $low to $head m, ${deep*1000.0} mm deep by $who, ${fast*1000.0} mm a tick by ${NAMES[which]} at $when",low<0.45 && near3(head,0.82*1.8,0.04) && deep<0.03 && fast<0.06,true)
+        // It stands with its feet under it.
+        for j in [5u64,8] { assert length3(less(last[j],in_world_of(joint_at(j),s.objects[1])))<0.06 }
+    }
+}
+
+priv fn mouth_high(rows:Vec<f32>) -> f64 { let m=load_pose(rows.view_of(),19*12); (m[1]*m[1]+m[5]*m[5]+m[9]*m[9]).sqrt() }
+
+test "a mouth follows the words, shuts at a full stop and says nothing for others" {
+    let (s,payload)=meeting("2 0 5 3 0 3 0 0 6 0\n",1,20)
+    let st=cast_of(payload,s,false)
+    st.words(6,"Amma. Oh!")
+    let (most,changes,last,quiet)=(0.0f64,0i32,0.0f64,0.0f64)
+    let turned_to=0.0f64
+    for t in 0i32..600 {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        let now=mouth_high(shown(mut st,s,1))
+        most=higher(most,now)
+        if (now>3.0)!=(last>3.0) { changes+=1 }
+        last=now
+        quiet=higher(quiet,mouth_high(shown(mut st,s,2)))
+        if t>200 { turned_to=head_turn(shown(mut st,s,1)) }
+    }
+    std.r#test.assert_eq("opens $most times, $changes changes, the other $quiet, shut $last, head $turned_to",most>4.0 && changes>=6 && changes<=10 && quiet<1.001 && last<1.05,true)
+    // Without words it still moves, and a language never changes a game.
+    let (o,again)=meeting("2 0 5 3 0 3 0 0 6 0\n",1,20)
+    let mute=cast_of(again,o,false)
+    let top=0.0f64
+    for _ in 0i32..600 { assert play.step(mut o,0,0,0); mute.tick(o,play.Land {},[],false); top=higher(top,mouth_high(shown(mut mute,o,1))) }
+    assert top>3.0 && play.digest(o)==play.digest(s)
+}
+
+test "a stage that starts in the middle shows the thing in the hands at once" {
+    let (s,payload)=meeting("2 0 0 0 4 0 2 0 0 0\n",1,30)
+    for _ in 0i32..200 { assert play.step(mut s,0,0,0) }
+    let st=cast_of(payload,s,false)
+    let rows=shown(mut st,s,1)
+    let out=[0.0f64;7]
+    assert st.thing(4,1.0,mut out)
+    for k in 0u64..2 { assert off_box(palm_of(st,rows,s.objects[1],k),Place { at:[out[0],out[1],out[2]],turn:[out[3],out[4],out[5],out[6]] },0.15,0.3)<0.015 }
+}
+
+/// How far the quickest joint of person 2 goes in one of the ticks from `from` on, in metres, and which and when.
+/// The figures are looked at from tick `start`.
+priv fn quickest(deeds:str,count:i32,made:u32,start:i32,from:i32,to:i32) -> (f64,str) {
+    let (s,payload)=meeting(deeds,count,20)
+    for _ in 0i32..start { assert play.step(mut s,0,0,0) }
+    let st=cast_with(payload,s,person_with(false,made))
+    st.words(6,"Amma. Oh! And then we took it over the hill, all of us, and back again.")
+    let last:Vec<[f64;3]> = []
+    let (fast,who)=(0.0f64,"nobody")
+    for t in start..to {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        let rows=shown(mut st,s,1)
+        let now:Vec<[f64;3]> = [in_world_of(carry3(load_pose(rows.view_of(),j*12),joint_at(j)),s.objects[1]) for j in 0u64..19]
+        if t>=from && !last.is_empty() { for j in 0u64..19 {
+            let far=length3(less(now[j],last[j]))
+            if far>fast { fast=far; who="${NAMES[j]} at $t" }
+        } }
+        last=move now
+    }
+    (fast,who)
+}
+
+test "hands are on what can be picked up, and not where the rules begin to collect it" {
+    for role in [play.PICKUP,play.KEY] {
+        let (s,payload)=meeting_over("2 0 0 0 4 0 2 0 0 0\n",1,30,5000,role)
+        assert s.half_x[3]>0.25
+        for _ in 0i32..400 { assert play.step(mut s,0,0,0) }
+        let st=cast_of(payload,s,false)
+        let out=[0.0f64;7]
+        assert st.thing(4,1.0,mut out)
+        let rows=shown(mut st,s,1)
+        for k in 0u64..2 { assert off_box(palm_of(st,rows,s.objects[1],k),Place { at:[out[0],out[1],out[2]],turn:[out[3],out[4],out[5],out[6]] },0.15,0.3)<0.015 }
+    }
+}
+
+test "a hand that gestures goes to a thing without a jump, whenever that begins" {
+    let (worst,who)=(0.0f64,"nobody")
+    for at in [8i32,10,12,14,16,18,20,22,24,26] { for both in [0i32,2] {
+        let (fast,which)=quickest("2 0 2 3 0 3 0 0 6 0\n2 0 $at 0 4 0 $both 0 0 0\n",2,0,0,12,500)
+        if fast>worst { worst=fast; who="$which, taken at $at with $both" }
+    } }
+    std.r#test.assert_eq("${worst*1000.0} mm a tick by $who",worst<0.075,true)
+}
+
+test "a hand whose thing is gone goes on to gesture without a jump" {
+    let (worst,gestures)=(0.0f64,0i32)
+    for gone in [300i32,330,360,390,420,450] {
+        let (s,payload)=meeting("2 0 0 0 4 0 2 0 0 0\n2 0 20 3 0 3 0 0 6 0\n",2,20)
+        let st=cast_of(payload,s,false)
+        let last:Vec<[f64;3]> = []
+        for t in 0i32..600 {
+            if t==gone { s.parts.acting.by[3]=0 }
+            assert play.step(mut s,0,0,0)
+            st.tick(s,play.Land {},[],false)
+            let rows=shown(mut st,s,1)
+            let now:Vec<[f64;3]> = [palm_of(st,rows,s.objects[1],k) for k in 0u64..2]
+            if t>250 { for k in 0u64..2 { worst=higher(worst,length3(less(now[k],last[k]))) } }
+            if t>gone && (st.figs[1].talks[0] || st.figs[1].talks[1]) { gestures+=1 }
+            last=move now
+        }
+    }
+    std.r#test.assert_eq("${worst*1000.0} mm a tick, $gestures ticks of gestures",worst<0.06 && gestures>100,true)
+}
+
+test "who fell before anybody looked lies there, and does not fall again" {
+    let (s,payload)=meeting("2 0 5 6 0 0 0 0 0 0\n",1,20)
+    let seen=cast_with(payload,s,person_with(false,128))
+    for _ in 0i32..700 { assert play.step(mut s,0,0,0); seen.tick(s,play.Land {},[],false) }
+    let late=cast_with(payload,s,person_with(false,128))
+    for t in 0i32..150 {
+        let (a,b)=(shown(mut seen,s,1),shown(mut late,s,1))
+        for j in [2u64,13,14] {
+            let far=length3(less(carry3(load_pose(a.view_of(),j*12),joint_at(j)),carry3(load_pose(b.view_of(),j*12),joint_at(j))))
+            std.r#test.assert_eq("${NAMES[j]} is $far off after $t ticks",far<0.02,true)
+        }
+        assert play.step(mut s,0,0,0)
+        seen.tick(s,play.Land {},[],false)
+        late.tick(s,play.Land {},[],false)
+    }
+}
+
+test "somebody who gets up before the fall is over, or falls again on the way up, never jumps" {
+    for made in [0u32,128] { for rise in [8i32,10,12] {
+        let (fast,who)=quickest("2 0 5 6 0 0 0 0 0 0\n2 0 $rise 7 0 0 0 0 0 0\n",2,made,0,rise*12-3,rise*12+300)
+        std.r#test.assert_eq("made $made, up at $rise: ${fast*1000.0} mm a tick by $who",fast<0.06,true)
+    } }
+    for made in [0u32,128] { for again in [36i32,40,44,48] {
+        let (fast,who)=quickest("2 0 5 6 0 0 0 0 0 0\n2 0 30 7 0 0 0 0 0 0\n2 0 $again 6 0 0 0 0 0 0\n",3,made,0,again*12-3,again*12+3)
+        std.r#test.assert_eq("made $made, down again at $again: ${fast*1000.0} mm a tick by $who",fast<0.06,true)
+    } }
+}
+
+test "nothing of the lying pose is left when a short rise ends, or one that was loaded" {
+    for long in [3i32,4,5] {
+        let end=360+12*long
+        let (fast,who)=quickest("2 0 5 6 0 0 0 0 0 0\n2 0 30 7 0 0 0 $long 0 0\n",2,0,0,end-1,end+20)
+        std.r#test.assert_eq("$long tenths: ${fast*1000.0} mm a tick by $who",fast<0.06,true)
+    }
+    for start in [450i32,500,560,600] {
+        let (fast,who)=quickest("2 0 5 6 0 0 0 0 0 0\n2 0 30 7 0 0 0 0 0 0\n",2,0,start,start,700)
+        std.r#test.assert_eq("seen from $start: ${fast*1000.0} mm a tick by $who",fast<0.045,true)
+    }
+}
+
+/// The lowest that the chin of person 2 gets on the head while it says something, and the most that it is stretched.
+/// Both as the model has it before anybody looks at what the head does.
+priv fn chin_of(yaw:f64,face:str,skin:[f64;2]) -> (Vec<[f64;3]>,f64,f64,str) {
+    let (s,payload)=meeting("2 0 5 3 0 3 0 0 6 0\n",1,20)
+    let model=person_turned(false,0,yaw,face,skin)
+    let found=if model is .Some(m) { m.found() } else { "" }
+    let st=cast_with(payload,s,move model)
+    st.words(6,"Amma. Oh!")
+    let back=undo(turn_at(upright(yaw),[0.0;3],[0.0;3]))
+    let way:Vec<[f64;3]> = []
+    let (high,nod)=(0.0f64,0.0f64)
+    for _ in 0i32..300 {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        let rows=shown(mut st,s,1)
+        let head=chain(load_pose(rows.view_of(),24),back)
+        // A point in front of the mouth and a little lower, as the head sees it.
+        way.push(carry3(chain(undo(head),chain(load_pose(rows.view_of(),19*12),back)),[0.0,0.85,0.12]))
+        high=higher(high,mouth_high(rows))
+        nod=higher(nod,play.atan2(-head[6],head[10]).abs())
+    }
+    (move way,high,nod,found)
+}
+
+test "a jaw and lips open the same way on a mesh that was turned on import" {
+    for (face,skin) in [("Jaw",[-0.05f64,0.0]),("Mouth",[-0.002,0.002])] {
+        let (plain,_,_,_)=chin_of(0.0,face,skin)
+        for yaw in [1.5708f64,3.1416,-1.5708] {
+            let (other,_,_,_)=chin_of(yaw,face,skin)
+            let (off,low)=(0.0f64,0.0f64)
+            for i in 0u64..plain.len() { off=higher(off,length3(less(plain[i],other[i]))); low=lower(low,plain[i][1]-0.85) }
+            std.r#test.assert_eq("$face turned by $yaw: $off off, opens $low",off<0.0001 && low< -0.004,true)
+        }
+    }
+}
+
+test "a mouth with a face on it is never stretched, and then the jaw or the head speaks" {
+    for (skin,speaks) in [([-0.08f64,0.0],"jaw"),([-0.02,0.05],"head"),([-0.002,0.002],"mouth")] {
+        let (way,high,nod,found)=chin_of(0.0,"Mouth",skin)
+        let low=0.0f64
+        for p in way { low=lower(low,p[1]-0.85) }
+        std.r#test.assert_eq("$speaks: $found, $high high, opens $low, nods $nod",found.contains("\"speaks_with\":\"$speaks\"") && (high>3.0)==(speaks=="mouth") && (high<1.001)==(speaks!="mouth") && (low< -0.004)==(speaks!="head") && nod>0.02,true)
+    }
+    // The corner of a mouth is no mouth.
+    if person_turned(false,0,0.0,"Mouth_L",[-0.002,0.002]) is .Some(m) { assert m.found().contains("\"speaks_with\":\"head\"") } else { assert false }
+}
+
+test "who has only a head to speak with nods" {
+    let (s,payload)=meeting("2 0 5 3 0 3 0 0 6 0\n",1,20)
+    let st=open(payload.view_of())
+    let model=man_of(plain_names())
+    if model is .Some(m) { assert m.hands.is_empty() && m.body.mouth<0 && m.body.jaw<0 && m.body.head>=0 } else { assert false }
+    assert st.model(0,move model)==2
+    st.words(6,"Amma. Oh!")
+    st.tick(s,play.Land {},[],true)
+    let most=[0.0f64;2]
+    for _ in 0i32..300 {
+        assert play.step(mut s,0,0,0)
+        st.tick(s,play.Land {},[],false)
+        for i in 1u64..3 { most[i-1]=higher(most[i-1],st.figs[i].now.nod[0].abs()) }
+    }
+    std.r#test.assert_eq("the one who speaks nods ${most[0]}, the other ${most[1]}",most[0]>0.02 && most[1]==0.0,true)
+}
+
+test "what the player holds turns and shrinks with a player that is drawn so" {
+    let (s,payload)=meeting("1 0 0 0 4 0 2 0 0 0\n",1,30)
+    let st=cast_of(payload,s,false)
+    for _ in 0i32..60 { assert play.step(mut s,0,0,0); st.tick(s,play.Land {},[],false) }
+    let o=s.objects[0]
+    for (yaw,tall) in [(0.0f64,1.0f64),(1.4,1.0),(-2.5,1.0),(0.7,0.4)] {
+        // As a host does on the title, in a blow, and while the player grows into view.
+        o.yaw=s.objects[0].yaw+yaw
+        o.scale=s.objects[0].scale*tall
+        st.draws(o.id,o.x,o.y,o.z,o.yaw,2.0*o.scale)
+        let rows=Vec.filled(20*12,0.0f32)
+        assert st.pose(o.id,o.x,o.y,o.z,o.yaw,2.0*o.scale,1.0,mut rows.view_of_mut())==20
+        let out=[0.0f64;7]
+        assert st.thing(4,1.0,mut out)
+        // The size of the crate stays, so in smaller hands its middle is where it belongs and not its sides.
+        let at=Place { at:[out[0],out[1],out[2]],turn:[out[3],out[4],out[5],out[6]] }
+        for k in 0u64..2 {
+            let off=off_box(palm_of(st,rows,o,k),at,0.15*tall,0.3*tall)
+            std.r#test.assert_eq("turned by $yaw, $tall as big: ${off*1000.0} mm off",off<0.015,true)
+        }
+    }
+    // Nobody drawn, or somebody else: as the rules have it.
+    let (a,b)=([0.0f64;7],[0.0f64;7])
+    st.draws(0,0.0,0.0,0.0,0.0,0.0)
+    assert st.thing(4,1.0,mut a)
+    st.draws(2,3.0,0.0,0.0,1.0,1.0)
+    assert st.thing(4,1.0,mut b)
+    for k in 0u64..7 { assert a[k]==b[k] }
+}

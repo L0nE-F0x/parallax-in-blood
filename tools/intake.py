@@ -74,6 +74,8 @@ def sniff(head, name="", size=0):
             return "level", "ldtk"
         if ending in ("tmj", "tsj") or b'"tiledversion"' in head or b'"tilewidth"' in head and b'"layers"' in head:
             return "level", "tmj"
+        if b'"frames"' in head and b'"frame"' in head and re.search(rb'"[wh]"\s*:', head):
+            return "picture", "sheet"
         if ending == "gltf" or re.search(rb'"(?:asset|scenes|nodes|meshes|accessors|bufferViews)"\s*:', head) and ending != "json":
             return "model", "gltf"
         return "table", "json"
@@ -82,12 +84,12 @@ def sniff(head, name="", size=0):
     if text[:1] == b"<":
         if re.search(rb"<map[\s>]", head):
             return "level", "tmx"
-        if re.search(rb"<svg[\s>]", head):
-            return "other", "svg"
         if re.search(rb"<COLLADA", head):
             return "model", "dae"
         if re.search(rb"(?i)<!doctype html|<html", head):
             return "other", "html"
+        if re.search(rb"<(?:\w+:)?svg[\s>]", head) or ending == "svg":
+            return "picture", "svg"
         return "other", "xml"
     if head[:26].startswith(b"version https://git-lfs"):
         return "other", "lfs"
@@ -100,6 +102,10 @@ def sniff(head, name="", size=0):
         return "model", "obj"
     if plain and re.search(rb"(?m)^\s*newmtl\s", head):
         return "other", "mtl"
+    if ending in ("po", "pot") and plain and re.search(rb'(?m)^\s*(?:msgid|msgctxt)\s+"', head):
+        return "words", "po"
+    if ending in ("yarn", "ink"):
+        return "other", ending
     if ending in ("csv", "tsv") and (plain or head[:2] in (b"\xff\xfe", b"\xfe\xff")):
         return "table", ending
     if ending in ("max", "ma", "mb", "c4d", "ztl", "lwo", "3ds", "skp", "step", "stp", "sldprt", "x", "dae", "abc", "bvh", "3mf"):
@@ -108,7 +114,6 @@ def sniff(head, name="", size=0):
 
 
 ADVICE = {
-    "svg": "This is an SVG drawing. Export it as PNG at the size that you need.",
     "html": "This is a web page, not the file itself. The download needs a sign-in or another link. Download the file again.",
     "lfs": "This is a Git LFS pointer, not the file itself. Run git lfs pull, or download the file from its page.",
     "mtl": "This holds only materials. Name the OBJ file instead. It takes its MTL file along.",
@@ -116,8 +121,10 @@ ADVICE = {
     "dae": "The name says COLLADA, but the file holds something else. Export or download it again.",
     "bvh": "The name says BVH, but the file does not begin with a skeleton. Export or download it again.",
     "3mf": "The name says 3MF, but the file is no archive. Export or download it again.",
+    "yarn": "Parallax does not run Yarn conversations yet. Write the lines as texts 6 to 31 and the answers as rules with the event choose, see PLAY.md, Offers and choices.",
+    "ink": "Parallax does not run Ink stories yet. Write the lines as texts 6 to 31 and the answers as rules with the event choose, see PLAY.md, Offers and choices.",
     "": "Parallax does not know this kind of file. It opens GLB, glTF, VRM, FBX, COLLADA, OBJ, STL, PLY, 3MF, BVH and Blender files, ZIP archives with one of them, "
-        "pictures, WAV, MP3 and OGG sounds, TTF and OTF fonts, Tiled and LDtk maps, and CSV and JSON tables.",
+        "pictures, SVG drawings, Aseprite sprites, WAV, MP3 and OGG sounds, TTF, OTF and WOFF fonts, Tiled and LDtk maps, PO translations, and CSV and JSON tables.",
 }
 
 
@@ -281,13 +288,19 @@ def by_blender(home, form):
 
 def read_model(raw, form, beside, shop, options):
     """(GLB before adopt_glb, Found)"""
-    from intake_mesh import Found, build
+    if __package__:
+        from .intake_mesh import Found, build
+    else:
+        from intake_mesh import Found, build
     up = options.get("up")
     if form in ("glb", "gltf", "blend", "usd"):
         found = Found({"glb": "GLB", "gltf": "glTF", "blend": "Blender", "usd": "USD"}[form], metres=1.0)
         glb = gather(raw, beside) if form == "gltf" else adopt_glb.Glb(by_blender(beside.work, form) if form in ("blend", "usd") else raw)
         found.program = re.sub(r"[^ -~]+", " ", str((glb.doc.get("asset") or {}).get("generator", "")))[:60]
-        import intake_vrm
+        if __package__:
+            from . import intake_vrm
+        else:
+            import intake_vrm
         turned = form == "glb" and intake_vrm.settle(glb, found)
         changed = common_pictures(glb, shop)
         if changed:
@@ -302,7 +315,10 @@ def read_model(raw, form, beside, shop, options):
         reader = getattr(importlib.import_module("intake_" + form), "read_" + form)
         found = reader(raw, beside, *([up] if up and form == "bvh" else []))
     else:
-        import intake_plain
+        if __package__:
+            from . import intake_plain
+        else:
+            import intake_plain
         reader = getattr(intake_plain, "read_" + form)
         found = reader(raw, *(() if form == "stl" else (beside,)), *([up] if up else []))
     missing = found.missing = getattr(found, "missing", [])
@@ -338,7 +354,10 @@ def inside(store, wanted):
 
 def work(home, files, sdk, options):
     """Read, convert, check. Everything untrusted happens here."""
-    from intake_files import Archive, Beside, Folder
+    if __package__:
+        from .intake_files import Archive, Beside, Folder
+    else:
+        from intake_files import Archive, Beside, Folder
     import io
     home, sdk, name = Path(home), Path(sdk), options["name"]
     store = Folder(files)
@@ -352,7 +371,10 @@ def work(home, files, sdk, options):
         store = Archive(io.BytesIO(raw))
         lead, rest = inside(store, options.get("inside"))
         if not lead:
-            from intake_maps import lead_of
+            if __package__:
+                from .intake_maps import lead_of
+            else:
+                from intake_maps import lead_of
             lead = lead_of(store.sizes)
         if not lead and store.unsafe:
             raise ValueError(f"This ZIP archive has no model at a safe place. The path {re.sub('[^ -~]', '?', store.unsafe[0])[:80]} leads out of the archive, so it was not opened. Pack the files again without folders above them.")
@@ -376,10 +398,39 @@ def work(home, files, sdk, options):
     onto, join = home / "base.glb" if options.get("onto") else None, options.get("join", "")
     if Path("/base.glb").is_file():
         onto = Path("/base.glb")
-    maps = kind == "picture"
+    maps, sprite = kind == "picture", False
+    if options.get("frames") or options.get("fps") or options.get("faces") or form == "sheet":
+        check(maps, "The fields frames, fps and faces belong to pictures with several frames.")
     if maps:
-        import intake_maps
-        from intake_mesh import Found
+        if __package__:
+            from . import intake_sprite
+        else:
+            import intake_sprite
+        sprite, was = intake_sprite.moving(raw, form, options), intake_sprite.is_board(onto.read_bytes()) if onto else ""
+        if was == "sprite" and not sprite:      # The picture has one frame now.
+            sprite, onto, options = form == "ase", None, {**options, "onto": False}
+        if sprite and onto and not was:
+            check(form == "ase", "A sheet with several frames becomes a model of its own. Leave slot and replace_model out, or name a sprite that came in before.")
+            sprite = False
+            notes.append("The first frame of the sprite went onto the model. Without replace_model it becomes a board that moves.")
+    check(sprite or not options.get("faces"), "The field faces is for a sprite with frames. For one picture give frames=1x1 as well.")
+    if sprite:
+        if __package__:
+            from .intake_mesh import Found
+        else:
+            from intake_mesh import Found
+        check(join != "--moves", f"{Path(beside.name).name} is a sprite. Its movements belong to its own pictures.")
+        made, facts, told, lost = intake_sprite.work(raw, form, beside, shop, options, re.sub(r"[^ -~]+", "", title)[:80] or "Sprite")
+        found, maps = Found(facts["format"], metres=1.0), False
+        found.notes, found.lost = told, lost
+        join = ""
+    elif maps:
+        if __package__:
+            from . import intake_maps
+            from .intake_mesh import Found
+        else:
+            import intake_maps
+            from intake_mesh import Found
         check(join != "--moves", f"{Path(beside.name).name} is a picture and holds no movements.")
         made, facts, told, lost = intake_maps.work(home, beside, beside.name, onto.read_bytes() if onto else None, shop, options)
         found = Found(facts["format"], metres=1.0)
@@ -389,7 +440,7 @@ def work(home, files, sdk, options):
             check(options.get(key) is None, f"The field {key} belongs to pictures, and this file is a model.")
         made, found, facts = read_model(raw, form, beside, shop, options)
     moves = not maps and adopt_glb.only_moves(made)
-    joined = bool(options.get("onto")) and (maps or join == "--onto" or join == "--slot" and moves)
+    joined = bool(options.get("onto")) and not sprite and (maps or join == "--onto" or join == "--slot" and moves)
     if joined and not maps:
         out, more = adopt_glb.adopt_moves(onto.read_bytes(), made, title)
     else:
@@ -411,6 +462,13 @@ def work(home, files, sdk, options):
         size = None if said.get("clips") or said.get("joints") else adopt_glb.bounds(adopt_glb.Glb(out))
         if size:
             opened["size_m"] = [round(b - a, 4) for a, b in zip(*size[:2])]
+    if said.get("joints") and not maps and not sprite:
+        # What the players take for legs, hands and a face, whatever kind of file it was. None is a thing to them.
+        opened["body"] = said.get("body")
+        only = said.get("states", {}).get("idle", {}).get("clip")
+        if len(said.get("clips") or []) == 1 and only and (said.get("body") or {}).get("legs"):
+            # Nobody can tell by such a name what it shows.
+            opened["one_clip"] = f"{only[:80]} plays while it stands. If it is a walk, call project_animation with clips move set to it and own_motion idle."
     origin = None if joined or join == "--moves" else adopt_glb.origin(out, "m" if "size_units" not in opened else "units")
     if origin:
         changed.append(origin[1])
@@ -712,6 +770,9 @@ def main():
     parser.add_argument("--material")
     parser.add_argument("--normal", choices=("opengl", "directx"))
     parser.add_argument("--repeat", type=float)
+    parser.add_argument("--frames", help="Columns x rows of a sheet, such as 8x4")
+    parser.add_argument("--fps", type=float)
+    parser.add_argument("--faces", choices=("right", "left"), help="Where a figure looks that is drawn from the side")
     args = parser.parse_args()
     try:
         if args.blender_check:
@@ -722,7 +783,7 @@ def main():
         if not args.file or not args.out:
             parser.error("Give a source and destination, or --blender-check")
         source = args.file.absolute()
-        out, originals, note = convert(source.parent.resolve(), source.name, args.onto, "--onto" if args.onto else "", up=args.up, inside=args.inside, material=args.material, normal=args.normal, repeat=args.repeat)
+        out, originals, note = convert(source.parent.resolve(), source.name, args.onto, "--onto" if args.onto else "", up=args.up, inside=args.inside, material=args.material, normal=args.normal, repeat=args.repeat, frames=args.frames, fps=args.fps, faces=args.faces)
         with args.out.open("xb") as f:
             f.write(out)
         if originals:

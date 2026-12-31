@@ -34,6 +34,14 @@ test "sounds of a game are named, set, used and taken out, and a used one stays"
         assert project_save(mut p,j) && game_setting(mut j,42,0)
         assert sound_used(p,j,kept,5).contains("saved")
         assert project_save(mut p,j) && sound_used(p,j,kept,5).is_empty()
+        // Neither a rule nor the music, but somebody says it. The desktop player keeps the file too.
+        assert game_system_add(mut j,play.ACTING,0) && spoken_sounds(j.editor.scene.game.systems).is_empty()
+        for (column,value) in [(0u64,2i32),(3,3),(9,5)] { j.editor.scene.game.systems[0].rows[0][column]=value }
+        assert sound_used(p,j,kept,5).contains("open level")
+        let host=PlayHost {}
+        host.doc=game_doc(j.editor.scene)
+        assert named_sounds(host).contains(5)
+        assert game_system_drop(mut j,play.ACTING,0) && !named_sounds(PlayHost {}).contains(5) && sound_used(p,j,kept,5).is_empty()
         // An agent edited this scene since Studio last looked.
         let prior=p.original.clone()
         std.sys.write_text("$root/scene.pxs","$prior\n")?

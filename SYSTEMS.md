@@ -1,6 +1,6 @@
 # Optional systems of a game
 
-Water with a level of its own, the sound of a place, loose bodies, joints, crowds, characters that step, the light of a level,
+Water with a level of its own, the sound of a place, loose bodies, joints, crowds, characters that step, people who act a scene, the light of a level,
 and large worlds where things act. Each is an operation of `project_patch`, and a game can use several at once. `project_inspect` with `operation=water` or another
 name shows the fields. Below is one part for each, with an example and its limits. How they are built comes last.
 
@@ -260,6 +260,64 @@ gone on. At that distance they change their places at once.
 
 Limits: 64 rows. All groups share the one phase of the game. A group that is far away uses no time, so nothing happens to
 its people there that rules could notice.
+
+## acting
+
+People who play a scene: they pick things up, hand them over, put them down, speak, look, go to each other, fall and get
+up again. Each row is one thing that one of them does in one phase, `at` tenths of a second after the phase began:
+
+    {"op":"acting","index":0,"who":2,"at":0,"does":"hold","thing":4,"hand":"both"}
+    {"op":"acting","index":1,"who":2,"at":6,"does":"say","to":3,"text":6,"long":24}
+    {"op":"acting","index":2,"who":2,"at":24,"does":"give","thing":4,"to":3}
+    {"op":"acting","index":3,"who":3,"at":88,"does":"put","thing":4,"to":5}
+    {"op":"acting","index":4,"who":2,"at":128,"does":"fall"}
+    {"op":"acting","index":5,"who":2,"at":158,"does":"rise"}
+
+Here 2 and 3 are characters, 4 is a basket and 5 a table, all of them plain placements. You say what happens, not how. They
+walk up to each other, face each other and wait until the other one is there, and what is due waits until the hands are
+free. Only `say` and `fall` come at once. Of rows that waited, the one with the smaller `at` begins first, and the smaller
+index if they are the same. Leave time between the rows, or give `long`, the tenths of a second that a deed takes. `go`
+and `fall` take as long as they take. A `hold` at 0 in phase 0 is in the hand from the first moment, also of somebody whom
+a rule shows later.
+
+- `hold` picks `thing` up with `hand` `right`, `left` or `both`, also from the floor. `give` hands it `to` somebody and
+  goes after them if they walk away. `put` lays it on top of `to`, or on the floor without one. Whoever is to put down
+  what they do not have yet waits for it.
+- `say` shows text 6 to 31 and plays `sound`, a file of `project_sound`, or one of the two. The mouth follows the words as
+  the player reads them, translated ones too. While `to` stands still, the two look at each other. The words stay for 3.5
+  seconds. `long` is how long the mouth moves, 30 without it: give it the length of a recording.
+- `look` turns to somebody for a while, `go` walks up to them.
+- `fall` drops what the hands hold and stays down until `rise`. Nobody has to have a clip for it: a model without one sits
+  down and rolls onto its back, and `rise` starts from however the clip for `die` lies there.
+
+A new phase starts the next part of the scene, by a switch, a zone, a choice or the clock, like everything else that rules
+do. Rows of the old phase that did not begin are left out, and nobody waits on for a thing or for the player. Replays, saves
+and both players have the same scene at the same tick.
+
+**Limits.** Somebody who gets no nearer for 20 seconds, because a wall is in the way, the other one runs or stands more
+than an arm higher, gives up and goes on with the next row. The player and whoever waits for a thing have the whole phase.
+After a deed, people on a `patrol`, `scroll` or `orbit` walk back to it. Bodies of the `bodies` system can only speak.
+
+**Any model.** A character from `project_character`, a VRM or a GLB from elsewhere acts without being prepared. Hands
+close around the real size of the thing, big and small people meet halfway, and the taller one bends. `opened.body` in the
+report of an import and `animation.body` of `project_animation` say what was found: `legs`, `arms`, `hands`,
+`finger_joints`, `head` and `speaks_with`. With two hands it grasps. Without fingers the hand rests against the thing. Four
+legs carry with the mouth. For any other shape the thing goes along in front of it. `speaks_with` is a joint named `mouth`
+that holds nothing but closed lips, up to 2 % of the height, which open by its size. Else it is one named `jaw`, or a `mouth` whose
+skin hangs below it, which turn. Or else it is the nodding head. `"body":null` has no legs that the players know, so it moves as a whole.
+Robots of stiff parts that hang on bones have a body like skin does. `opened.one_clip` means that the only clip plays
+while they stand: if it shows a walk, set `clips.move` to it and `own_motion` to `idle` with `project_animation`.
+
+**Look closely.** `project_replay` with `"close_up":{"id":2,"part":"face"}` takes its moments from close by, on both players.
+`part` is `body`, `face`, `hands` or `feet` and follows them, also to the ground. `turn` goes round from the front, `lift` up,
+both in degrees, and `distance_cm` is how far away. The game does not notice: digests stay the same.
+
+Who acts is an ally, an enemy, plain scenery or the player, who can `hold`, `give`, `put` and `say` but is never moved: it
+happens when they are near enough. What they carry is plain scenery, a pickup, a key or a power that stands still and is no
+loose body. Limits: 128 rows. One thing at a time in a pair of hands. They walk straight at their goal and around what is
+small, but find no way through a building. Give the clip `idle` a pose that stands: somebody whose only clip is a walk
+walks on the spot until `project_animation` gives that clip to `move`. Things that hang on somebody, such as a second pair
+of arms, go through the floor when they lie down.
 
 ## effects
 

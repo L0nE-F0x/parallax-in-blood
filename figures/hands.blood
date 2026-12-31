@@ -1,0 +1,237 @@
+namespace figures
+
+// Hands of a figure: where the palm and the fingers of a model are, and an arm
+// that brings the palm to a place, looking where it should, and closes the
+// fingers. Shoulder, elbow and wrist are solved like hip, knee and ankle.
+@derive(Copy)
+priv struct Hand {
+    upper:u64 = 0
+    fore:u64 = 0
+    wrist:u64 = 0
+    side:f64 = 1.0              // 1 left, which is +X, and -1 right
+    // In the space of the mesh, to be carried by the pose of the wrist
+    way:[f64;3] = [0.0;3]       // along the fingers
+    palm:[f64;3] = [0.0;3]      // out of the palm
+    mid:[f64;3] = [0.0;3]       // middle of its surface
+    // In model heights
+    long:f64 = 0.0              // upper and lower arm
+    grip:f64 = 0.0              // from the wrist to that middle
+    fingers:f64 = 0.0           // from there to the tips
+}
+
+@derive(Copy)
+priv struct Digit { joint:u64 = 0, side:u64 = 0, thumb:bool = false, deep:u64 = 0 }
+
+/// Where a palm goes. In the world for a figure, in model space for an arm.
+@derive(Copy)
+priv struct Reach {
+    at:[f64;3] = [0.0;3]
+    out:[f64;3] = [1.0,0.0,0.0] // where the palm looks
+    way:[f64;3] = [0.0,0.0,1.0] // where the fingers point
+    hold:f64 = 0.0              // 0 is the arm of the clip
+    curl:f64 = 0.0              // 0 a flat hand, 1 a fist
+    knees:f64 = 0.0             // 1 goes down to it on the knees, where a bent back would push the face into somebody
+}
+
+priv fn turn_dir(m:[f64;12],v:[f64;3]) -> [f64;3] { [m[0]*v[0]+m[1]*v[1]+m[2]*v[2],m[4]*v[0]+m[5]*v[1]+m[6]*v[2],m[8]*v[0]+m[9]*v[1]+m[10]*v[2]] }
+priv fn unit3(v:[f64;3],other:[f64;3]) -> [f64;3] { let n=length3(v); if n<1e-9 { other } else { plus([0.0;3],v,1.0/n) } }
+/// v without what it has of the unit vector u.
+priv fn beside(v:[f64;3],u:[f64;3],other:[f64;3]) -> [f64;3] { unit3(plus(v,u,-dot3(v,u)),other) }
+
+/// Is this a joint of a finger? 1 yes, 2 of the thumb, 3 inside the palm.
+priv fn digit_kind(key:str) -> i32 {
+    if key.contains("metacarpal") { return 3 }
+    if key.contains("thumb") { return 2 }
+    for w in ["finger","index","middle","ring","pinky","pinkie","little"] { if key.contains(w) { return 1 } }
+    0
+}
+
+priv fn read_digits(mut b:Body,labels:Vec<Label>,parents:Vec<i32>) {
+    if b.wrists[0]<0 { return }
+    let mine:Vec<i32> = Vec.filled(parents.len(),-1i32)
+    let deep:Vec<u64> = Vec.filled(parents.len(),0u64)
+    for k in 0u64..2 { mine[b.wrists[k].to_u64()]=k.to_i32() }
+    for j in b.order {
+        if parents[j]<0 || mine[j]>=0 { continue }
+        let up=parents[j].to_u64()
+        if mine[up]<0 { continue }
+        mine[j]=mine[up]
+        let kind=digit_kind(labels[j].key)
+        deep[j]=deep[up]+(if kind==1 || kind==2 { 1u64 } else { 0u64 })
+        if kind==1 || kind==2 { b.digits.push(Digit { joint:j,side:mine[j].to_u64(),thumb:kind==2,deep:deep[j]-1 }) }
+    }
+}
+
+/// Palms and fingers in the standing pose. A thumb that stands forward beside
+/// fingers that hang down or point aside has its palm towards the body or down.
+priv fn read_hands(mut m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) {
+    if m.body.arms.len()!=2 || m.body.wrists[0]<0 || m.body.legs.len()!=2 { return }
+    let first:Vec<[f64;12]> = [load_pose(m.frames.view_of(),j*12) for j in 0u64..m.joints]
+    let out:Vec<Hand> = []
+    for k in 0u64..2 {
+        let (u,e,w)=(m.body.arms[k][0],m.body.arms[k][1],m.body.wrists[k].to_u64())
+        let (upper,fore)=(length3(less(at[e],at[u])),length3(less(at[w],at[e])))
+        if upper<0.012 || fore<0.012 { return }
+        let h=Hand { upper:u,fore:e,wrist:w,side:if k==0 { 1.0 } else { -1.0 },long:upper+fore }
+        let line=unit3(less(at[w],at[e]),[0.0,-1.0,0.0])
+        // Its skin, without a sword that is welded to it.
+        let mine:Vec<bool> = Vec.filled(m.joints,false)
+        mine[w]=true
+        for d in m.body.digits { if d.side==k { mine[d.joint]=true } }
+        let near=plus(at[w],line,0.25*fore)
+        let skin:Vec<[f64;3]> = []
+        for v in 0u64..bones.len()/4 {
+            let top=0u64
+            for i in 1u64..4 { if weights[v*4+i]>weights[v*4+top] { top=i } }
+            let j=bones[v*4+top].to_u64()
+            if j>=m.joints || !mine[j] { continue }
+            let q=carry3(first[j],[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()])
+            if length3(less(q,near))<(if j==w { 0.62 } else { 1.1 })*fore { skin.push(q) }
+        }
+        let (tips,thumb,fingers,thumbs)=([0.0f64;3],[0.0f64;3],0.0f64,0.0f64)
+        for d in m.body.digits {
+            if d.side!=k { continue }
+            if d.thumb { thumb=plus(thumb,at[d.joint],1.0); thumbs+=1.0 } else { tips=plus(tips,at[d.joint],1.0); fingers+=1.0 }
+        }
+        let way=line
+        if fingers>0.0 { way=unit3(less(plus([0.0;3],tips,1.0/fingers),at[w]),line) }
+        else if skin.len()>8 {
+            let sum=[0.0f64;3]
+            for q in skin { sum=plus(sum,q,1.0/skin.len().to_f64()) }
+            if length3(less(sum,at[w]))>0.15*fore { way=unit3(less(sum,at[w]),line) }
+        }
+        let ahead=beside([0.0,0.0,1.0],way,[0.0,1.0,0.0])
+        if thumbs>0.0 { ahead=beside(less(plus([0.0;3],thumb,1.0/thumbs),at[w]),way,ahead) }
+        let palm=plus([0.0;3],cross3(way,ahead),h.side)
+        // Middle of the palm: a third of the hand along, on its surface.
+        let (far,high)=(0.0f64,0.0f64)
+        for q in skin { far=higher(far,dot3(less(q,at[w]),way)) }
+        far=bound(far,0.3*fore,1.0*fore)
+        for q in skin {
+            let d=less(q,at[w])
+            let along=dot3(d,way)
+            if along>0.15*far && along<0.65*far && dot3(d,ahead).abs()<0.35*fore { high=higher(high,dot3(d,palm)) }
+        }
+        high=bound(high,0.04*fore,0.5*fore)
+        let mid=plus(plus(at[w],way,0.42*far),palm,high)
+        let back=undo(first[w])
+        h.way=turn_dir(back,way)
+        h.palm=turn_dir(back,palm)
+        h.mid=carry3(back,mid)
+        h.grip=0.42*far
+        h.fingers=0.58*far
+        out.push(h)
+    }
+    m.hands=move out
+}
+
+/// How far the chest and belly stand out in front, and where the face is.
+priv fn read_front(mut m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) {
+    let first:Vec<[f64;12]> = [load_pose(m.frames.view_of(),j*12) for j in 0u64..m.joints]
+    let trunk:Vec<bool> = Vec.filled(m.joints,false)
+    for j in m.body.spine { trunk[j]=true }
+    if m.body.hips>=0 { trunk[m.body.hips.to_u64()]=true }
+    let (low,high)=(at[m.body.legs[0].thigh][1],if m.body.arms.is_empty() { 0.75 } else { at[m.body.arms[0][0]][1] })
+    m.front=0.06
+    let face:Vec<bool> = [m.body.head>=0 && (j==m.body.head.to_u64() || is_below(m.parents,j,m.body.head.to_u64())) for j in 0u64..m.joints]
+    if m.body.head>=0 { m.chin=at[m.body.head.to_u64()][1]; m.snout=at[m.body.head.to_u64()] }
+    for v in 0u64..bones.len()/4 {
+        let top=0u64
+        for i in 1u64..4 { if weights[v*4+i]>weights[v*4+top] { top=i } }
+        let j=bones[v*4+top].to_u64()
+        if j>=m.joints || !trunk[j] && !face[j] { continue }
+        let q=carry3(first[j],[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()])
+        if face[j] {
+            if q[0].abs()<0.03 && q[2]>0.05 { m.chin=lower(m.chin,q[1]) }
+            if q[0].abs()<0.03 && q[2]>m.snout[2] { m.snout=q }
+            continue
+        }
+        if q[1]>low && q[1]<high && q[0].abs()<0.12 { m.front=higher(m.front,q[2]) }
+    }
+    m.front=lower(m.front,0.22)
+}
+
+/// The turn that takes the pair of directions (way,palm) of the unit frame there.
+priv fn frame_of(way:[f64;3],palm:[f64;3]) -> [f64;4] {
+    let c=cross3(way,palm)
+    posed_turn([way[0],palm[0],c[0],0.0, way[1],palm[1],c[1],0.0, way[2],palm[2],c[2],0.0])
+}
+
+/// The part of a turn that goes about the unit axis u.
+priv fn twist_of(q:[f64;4],u:[f64;3]) -> [f64;4] {
+    let p=q[0]*u[0]+q[1]*u[1]+q[2]*u[2]
+    if p*p+q[3]*q[3]<1e-12 { return [0.0,0.0,0.0,1.0] }
+    unit_turn([u[0]*p,u[1]*p,u[2]*p,q[3]])
+}
+
+priv const CURLS:[f64;4] = [0.95,1.15,0.8,0.3]
+priv const THUMBS:[f64;4] = [0.35,0.55,0.55,0.2]
+
+/// Bring the palm of hand k to g, which is in model space. Returns how far it misses.
+priv fn arm_to(m:Model,mut rows:[f32],k:u64,g:Reach) -> f64 {
+    if g.hold<=0.0005 { return 0.0 }
+    let h=m.hands[k]
+    let hand=load_pose(rows,h.wrist*12)
+    let shoulder=carry3(load_pose(rows,h.upper*12),m.bind[h.upper])
+    let elbow=carry3(load_pose(rows,h.fore*12),m.bind[h.fore])
+    let wrist=carry3(hand,m.bind[h.wrist])
+    let way=unit3(turn_dir(hand,h.way),[0.0,-1.0,0.0])
+    let palm=beside(turn_dir(hand,h.palm),way,[1.0,0.0,0.0])
+    let out=unit3(g.out,palm)
+    let along=beside(g.way,out,way)
+    let whole=after(frame_of(along,out),back_turn(frame_of(way,palm)))
+    let q=mix_turn([0.0,0.0,0.0,1.0],whole,g.hold)
+    let mid=carry3(hand,h.mid)
+    let move_=turn_at(q,mid,plus([0.0;3],less(g.at,mid),g.hold))
+    let goal=carry3(move_,wrist)
+    let (upper,lower_)=(length3(less(elbow,shoulder)),length3(less(wrist,elbow)))
+    // An elbow hangs down, a little out and back. The nearer the hand is to the clip the more it does what that does.
+    let middle=between3(shoulder,goal,0.5)
+    // On a hand that rests on the ground it stands out to the side instead.
+    let usual=plus(middle,between3([0.45*h.side,-1.0,-0.35],[1.0*h.side,0.45,-0.6],soft(-out[1])),h.long)
+    let pole=between3(plus(middle,unit3(less(elbow,middle),[0.0,-1.0,0.0]),h.long),usual,g.hold)
+    let pose=engine.foot_leg(shoulder,pole,engine.SolePose { point:goal },upper,lower_,0.0) catch { engine.FootingError { .. } => return 1.0 }
+    let gone=less(pose.ankle,goal)
+    for r in 0u64..3 { move_[r*4+3]+=gone[r] }
+    let arm=turn_at(swing(less(elbow,shoulder),less(pose.knee,shoulder)),shoulder,[0.0;3])
+    let fore=chain(turn_at(swing(less(carry3(arm,wrist),pose.knee),less(pose.ankle,pose.knee)),pose.knee,[0.0;3]),arm)
+    // Half of the roll of the hand goes into the forearm, or its skin would wring at the wrist.
+    let roll=twist_of(after(posed_turn(move_),back_turn(posed_turn(fore))),unit3(less(pose.ankle,pose.knee),way))
+    fore=chain(turn_at(mix_turn([0.0,0.0,0.0,1.0],roll,0.5),pose.knee,[0.0;3]),fore)
+    let done=chain(move_,hand)
+    let (to,face)=(unit3(turn_dir(done,h.way),way),unit3(turn_dir(done,h.palm),palm))
+    let bend_=cross3(to,face)
+    let digit:Vec<i32> = Vec.filled(m.joints,-1i32)
+    for i in 0u64..m.body.digits.len() { if m.body.digits[i].side==k { digit[m.body.digits[i].joint]=i.to_i32() } }
+    let moves:Vec<Option<[f64;12]>> = Vec.filled(m.joints,Option<[f64;12]>.None)
+    for j in m.body.order {
+        let up=m.parents[j]
+        if j==h.upper { moves[j]=.Some(arm); continue }
+        if j==h.fore { moves[j]=.Some(fore); continue }
+        if j==h.wrist { moves[j]=.Some(move_); continue }
+        if up<0 { continue }
+        let .Some(d)=moves[up.to_u64()] else { continue }
+        if digit[j]>=0 {
+            let f=m.body.digits[digit[j].to_u64()]
+            let angle=g.curl*g.hold*(if f.thumb { THUMBS } else { CURLS })[std.num.min(f.deep,3u64)]
+            let p=carry3(d,carry3(load_pose(rows,j*12),m.bind[j]))
+            let axis=if f.thumb { unit3(cross3(less(p,carry3(move_,mid)),face),bend_) } else { bend_ }
+            d=chain(turn_at(turn_from(plus([0.0;3],axis,angle)),p,[0.0;3]),d)
+        }
+        moves[j]=.Some(d)
+    }
+    for j in 0u64..m.joints { if moves[j] is .Some(d) { store_pose(mut rows,j*12,chain(d,load_pose(rows,j*12))) } }
+    pose.miss
+}
+
+/// Where the shoulder of hand k is once the body is bent like b.
+priv fn shoulder_at(m:Model,rows:[f32],b:Bend,k:u64) -> [f64;3] {
+    let d=chain(turn_at([0.0,0.0,0.0,1.0],[0.0;3],[0.0,b.sag[0],0.0]),body_pose(b))
+    let share=1.0/higher(1.0,m.body.spine.len().to_f64())
+    for j in m.body.spine {
+        let p=carry3(d,carry3(load_pose(rows,j*12),m.bind[j]))
+        d=chain(turn_at(posture((b.spine[2]+0.35*b.look[0])*share,(b.spine[0]+0.2*b.look[1])*share,b.spine[1]*share),p,[0.0;3]),d)
+    }
+    let u=m.hands[k].upper
+    carry3(d,carry3(load_pose(rows,u*12),m.bind[u]))
+}

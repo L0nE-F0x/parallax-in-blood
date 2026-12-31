@@ -23,6 +23,8 @@ const approach=(dt,rate)=>1-Math.exp(-dt*rate);
 const around=a=>a-Math.round(a/TAU)*TAU;
 const white=[1,1,1],gold=[1.6,1.15,.35],red=[1.7,.28,.22],danger=[2.1,.32,.2],smoke=[.75,.73,.7];
 const powers=[white,[1.6,.35,.5],[.35,.9,1.8],[1.7,1.3,.25],[1.2,.45,1.7],[1.8,.7,.2]];
+// On pose 7: somebody only fell and may get up again, see play/acting.blood.
+const FELL=32;
 const isActor={player:1,enemy:1,ally:1},floats={pickup:1,key:1,power:1};
 // These open where they stand in front of the player. What fights, hurts or can
 // be picked up stays whole, or it would be a trap.
@@ -127,17 +129,19 @@ export class View{
     return ()=>!gl?.isContextLost();
   }
   // `models` is the promise of load(), when it began before there was a canvas to draw on.
-  static async open(canvas,project,game,{load=fetch,models,cinematic=false,plain=false,tier=0,calm=false,keep=false,worlds=[],gpu=null,profile=false,spot=null,weather=null}={}){
+  static async open(canvas,project,game,{load=fetch,models,cinematic=false,plain=false,tier=0,calm=false,keep=false,worlds=[],gpu=null,profile=false,spot=null,weather=null,close=null}={}){
     const stages=project.levels??[project],slots=await(models??View.load(project,load));
-    try{return new View(canvas,stages,game,slots,{cinematic,plain,tier,calm,keep,worlds,gpu,profile,spot,weather,inspect:!!project.replay});}
+    try{return new View(canvas,stages,game,slots,{cinematic,plain,tier,calm,keep,worlds,gpu,profile,spot,weather,close,inspect:!!project.replay});}
     catch(error){for(const s of slots.values())s.dispose();throw error;}
   }
-  constructor(canvas,stages,game,slots,{cinematic=false,plain=false,tier,calm,keep,worlds=[],gpu=null,profile=false,inspect=false,spot=null,weather=null}){
+  constructor(canvas,stages,game,slots,{cinematic=false,plain=false,tier,calm,keep,worlds=[],gpu=null,profile=false,inspect=false,spot=null,weather=null,close=null}){
+    this.close=close;this.closeSeen=false;
     this.worlds=new Map(stages.map((s,i)=>[s,worlds[i]]).filter(([,w])=>w));this.layer=null;
     this.game=game;this.slots=slots;this.models=[...slots.values()];this.calm=calm;
     const most=LIMIT+Math.max(...stages.map(s=>s.placements.length)),rigged=[...slots].filter(([,s])=>s.rig);
     this.cast=rigged.length?new Cast(most+rigged.length):null;
     for(const [slot,{rig}] of rigged)this.cast.add(slot,rig);
+    this.inHand={};
     this.crowds=new Set(); // slots whose poses came from the figures
     game.cast?.(new Map(rigged.map(([slot,{rig}])=>[slot,rig])));
     this.profile=profile;
@@ -535,6 +539,15 @@ export class View{
     this.#write(style,x,y,z,(c*cr+s*sp*sr)*sx,(-c*sr+s*sp*cr)*sy,s*cp*sz,cp*sr*sx,cp*cr*sy,-sp*sz,
       (-s*cr+c*sp*sr)*sx,(s*sr+c*sp*cr)*sy,c*cp*sz,flash,dissolve,glow,floor,pose,id);
   }
+  // Where the drawn player looks: at its target while it strikes, and at the title camera until the game begins.
+  #heading(yaw,rig,menu){
+    if(!menu){
+      if(this.turn>.002)yaw+=around(this.facing-yaw)*this.turn;
+      if(this.swing>0&&!rig)yaw+=Math.sin(this.swing*TAU)*-.75;
+      if(this.blend>=1)return yaw;
+    }
+    return yaw+around(this.portrait+.03*this.sway-yaw)*(menu?1:1-ease(this.blend));
+  }
   // The same with the quaternion of a row that a system draws.
   #turned(style,o,scale,flash,glow,pose,id){
     const {qx:x,qy:y,qz:z,qw:w}=o,u=style.unit*o.size*scale;
@@ -569,6 +582,16 @@ export class View{
       d[k]=a*c-m*s;d[k+2]=a*s+m*c;
       d[k+3]=g-d[k]*style.cx-d[k+1]*style.my-d[k+2]*style.cz;
     }
+  }
+  #close(){
+    const ask=this.close,g=this.game,i=ask?g.find(ask[0]):-1,style=i>=0?this.styles.get(g.now.source[i]):null;
+    this.closeSeen=false;
+    if(!style||g.now.flags[i]&HIDDEN)return null;
+    const p=g.sample(i,{});
+    if(style.role==='player')p.yaw=this.#heading(p.yaw,style.model.rig,this.mode==='menu');
+    const row=g.close(ask[0],p,style.height*p.scale,ask.slice(1));
+    this.closeSeen=!!row;
+    return row;
   }
   #camera(aspect){
     const g=this.settings,h=this.hero.height,e=this.eye,o=this.target;
@@ -614,9 +637,12 @@ export class View{
       const s=this.effects.shake**2*.016*this.reach,t=this.time;
       ex+=Math.sin(t*71)*s;ey+=Math.sin(t*83+1)*s;tx+=Math.sin(t*67+2)*s*.6;
     }
+    // A picture for agents from close by. No part of the game, and the game's own while it is not there.
+    const near=this.#close();
+    if(near){[ex,ey,ez,,,tx,ty,tz]=near;fov=35;}
     e[0]=ex;e[1]=ey;e[2]=ez;o[0]=tx;o[1]=ty;o[2]=tz;
     const cover=g.camera===0?Math.max(g.bound_x,g.bound_z,60)/10*1.25:this.game.turns?this.reach*1.1:Math.hypot(up,far)*1.1;
-    this.stage.aim(e,o,fov,this.inside?.05:Math.max(.08,this.reach*.01),this.layer?2400:Math.max(320,this.reach*12),this.look.dir,clamp(this.mode==='menu'?14:cover,9,48));
+    this.stage.aim(e,o,fov,this.inside||near?.05:Math.max(.08,this.reach*.01),this.layer?2400:Math.max(320,this.reach*12),this.look.dir,clamp(this.mode==='menu'?14:cover,9,48));
   }
   // Refresh the sky, sun projection, ambient light, tone and air together
   // before any pass draws. A paused frame uses the last sampled tick.
@@ -650,7 +676,7 @@ export class View{
     this.#weather();
     const g=this.game,t=g.now,r=this.row,s=this.stage,l=this.look,menu=this.mode==='menu',time=this.time;
     this.aspect=aspect;this.#camera(aspect);
-    const {basis:b,projection:p}=s,tall=menu||this.inside?0:this.hero.height*ease(this.blend);
+    const {basis:b,projection:p}=s,tall=menu||this.inside||this.closeSeen&&this.close[0]!==this.hero.id?0:this.hero.height*ease(this.blend);
     g.shade([...this.eye,...b,1/p[0],1/p[5],this.px,this.py,this.pz,tall]);
     const wind=breeze(this.room,l.rows[59],l.rows[27]);
     s.gale=[time,wind];
@@ -667,8 +693,9 @@ export class View{
     s.frame.fill(0,80,80+LIGHTS*8);
     s.frame[35]=time;s.frame[76]=this.px;s.frame[77]=this.py;s.frame[78]=this.pz;s.frame[79]=clamp(this.hero.wide,.25,1.2);
     // The title picks its own clear view. Outside it things open around the player.
-    // Nothing opens around somebody who looks out of their own eyes.
-    const within=this.inside&&!menu&&this.blend>.5;
+    // Nothing opens around somebody who looks out of their own eyes, nor in a
+    // picture of somebody else, who might stand right between.
+    const within=this.inside&&!menu&&this.blend>.5&&!this.closeSeen;
     s.frame[75]=s.cinematic?l.rows[57]:0;s.frame[115]=l.rows[58];s.frame[119]=l.rows[47];
     s.frame[107]=tall;s.frame[111]=this.look.rows[56];
     // Sample impacts at the same fractional tick as the actors, even after a seek.
@@ -698,7 +725,12 @@ export class View{
       }
     };
     if(this.lantern>0&&!this.carried.has(this.hero.id))this.#lamp(this.px,this.py+this.hero.height*.9,this.pz,7.5,[1,.8,.55],.85*this.lantern);
-    const e=this.eye;
+    const e=this.eye,lead=g.draws?g.find(this.hero.id):-1;
+    // What the player holds is drawn with it, and may come before it in the list.
+    if(lead>=0&&!(t.flags[lead]&HIDDEN)){
+      const p=g.sample(lead,this.pose),born=r.born[lead],k=born<1?Math.max(.02,1-(1-born)**3*Math.cos(born*7)):1,own=this.styles.get(this.hero.id);
+      g.draws(t.id[lead],p.x,p.y,p.z,this.#heading(p.yaw,own.model.rig,menu),own.height*p.scale*k);
+    }else g.draws?.();
     for(let i=0;i<t.count;i++){
       const style=this.styles.get(t.source[i]);
       if(t.flags[i]&HIDDEN||!style||style.role==='zone'||style.template&&t.id[i]===style.id||within&&style.role==='player')continue;
@@ -707,6 +739,14 @@ export class View{
       bear(t.source[i],p,style.height,closed);
       // The margin keeps shadows of objects just outside the picture.
       if(!s.sees(p.x,p.y+h*.5,p.z,Math.hypot(h*.5,wide)+h*1.2)&&!proximity?.(p,h*2+wide*2))continue;
+      const hand=g.held?.(t.id[i]);
+      if(hand){
+        // In somebody's hands. Their figures say where that is.
+        const o=this.inHand;
+        o.x=hand[0];o.y=hand[1];o.z=hand[2];o.qx=hand[3];o.qy=hand[4];o.qz=hand[5];o.qw=hand[6];o.size=p.scale;
+        this.#turned(style,o,1,r.flash[i],0,style.model.rig?this.cast.rest(style.slot):-1,t.id[i]);
+        continue;
+      }
       const own=g.rows?.own(i)??-1;
       if(own>=0){
         // A loose body lies as it fell. Nothing bobs, leans or squashes it.
@@ -730,17 +770,10 @@ export class View{
         if(role==='player'&&!rig&&(this.mode==='won'||anim===4)){
           const hop=Math.abs(Math.sin(time*5.2));y+=hop*h*.2;tall*=.94+.1*hop;yaw+=Math.sin(time*2.6)*.5;
         }
-        if(role==='player'&&!menu){
-          if(this.turn>.002)yaw+=around(this.facing-yaw)*this.turn;
-          if(this.swing>0&&!rig)yaw+=Math.sin(this.swing*TAU)*-.75;
-        }
-        if(role==='player'&&(menu||this.blend<1)){
-          const facing=this.portrait+.03*this.sway;
-          yaw+=around(facing-yaw)*(menu?1:1-ease(this.blend));
-        }
+        if(role==='player')yaw=this.#heading(yaw,rig,menu);
         if(r.fall[i]>0){
           const k=ease(r.fall[i]);
-          if(role==='player'){roll+=k*1.45;y+=Math.sin(k*Math.PI)*h*.12;}else{dissolve=k*.7;glow+=k*.6;}
+          if(role==='player'||t.flags[i]&FELL){roll+=k*1.45;y+=Math.sin(k*Math.PI)*h*.12;}else{dissolve=k*.7;glow+=k*.6;}
         }
         tall=clamp(tall,.55,1.5);wy*=tall;wx/=Math.sqrt(tall);
         // Blinking while safe from another hit.
@@ -804,7 +837,7 @@ export class View{
       if(rig){
         // The clips carry every bob, lean and fall. The row only turns, and banks in curves.
         // A figure from the rules leans by itself, with its feet on the ground.
-        const pose=this.cast.row(t.id[i]),own=isActor[role]?g.figure?.(t.id[i],x,p.y,z,yaw,style.height*size)??null:null;
+        const pose=this.cast.row(t.id[i]),own=isActor[role]||role==='scenery'?g.figure?.(t.id[i],x,p.y,z,yaw,style.height*size)??null:null;
         this.cast.take(t.id[i],own);
         if(pose>=0)this.#put(style,x,isActor[role]?p.y:y,z,yaw,0,own?0:isActor[role]?r.roll[i]*.5:roll,size,size,size,r.flash[i],dissolve,glow,p.y,pose,t.id[i]);else this.paint=null;
       }else this.#put(style,x,y,z,yaw,pitch,roll,wx,wy,wx,r.flash[i],dissolve,glow,p.y,-1,t.id[i]);
@@ -853,6 +886,7 @@ export class View{
     s.pool=g.pool();
     const stats=s.render();
     if(stats)stats.portrait=menu?this.titlePlan:null;
+    if(stats&&this.close)stats.close_up=this.closeSeen;
     if(stats&&this.story)stats.story_light=this.game.storyLight(this.calm);
     if(stats&&this.weatherReport)stats.weather_transition=this.weatherReport;
     if(stats&&this.spot){

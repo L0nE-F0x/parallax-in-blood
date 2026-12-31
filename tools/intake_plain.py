@@ -5,7 +5,10 @@ import re
 import struct
 import sys
 
-from intake_mesh import CORNERS, dull, Found, Material, Part, ROUGH, STILL, Thing, check, linear, triangles
+if __package__:
+    from .intake_mesh import CORNERS, dull, Found, Material, Part, ROUGH, STILL, Thing, check, linear, triangles
+else:
+    from intake_mesh import CORNERS, dull, Found, Material, Part, ROUGH, STILL, Thing, check, linear, triangles
 
 MOST = 6000000   # corners before a model is refused as too large
 BIG = sys.byteorder == "big"

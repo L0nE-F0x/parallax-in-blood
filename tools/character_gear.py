@@ -3,10 +3,10 @@ from math import cos, pi, sin
 
 if __package__:
     from .character_mesh import GLOSS, GLOW, MATTE, METAL, TAU, add, between, mix, mul, quat, qmul, shade, smooth, turn, unit
-    from .character_rig import mirror
+    from .character_rig import mirror, pose
 else:
     from character_mesh import GLOSS, GLOW, MATTE, METAL, TAU, add, between, mix, mul, quat, qmul, shade, smooth, turn, unit
-    from character_rig import mirror
+    from character_rig import mirror, pose
 
 STEEL = (0.72, 0.75, 0.8)
 WOOD = (0.2, 0.085, 0.03)
@@ -305,6 +305,8 @@ def wings(fig):
 
 
 def grip(fig):
+    # Fingers close around what the right hand holds.
+    fig.base = pose(fig.base, {"fingersR.rz": 40, "fingers2R.rz": 46})
     return add(fig.wrist, mul(fig.way, 0.024))
 
 

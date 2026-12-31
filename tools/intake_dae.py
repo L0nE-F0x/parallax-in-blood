@@ -9,8 +9,12 @@ from urllib.parse import unquote
 import re
 import xml.etree.ElementTree as ET
 
-import join_moves
-from intake_mesh import Found, Material, Part, STILL, Thing, check, dull, linear, matrix, times, triangles
+if __package__:
+    from . import join_moves
+    from .intake_mesh import Found, Material, Part, STILL, Thing, check, dull, linear, matrix, times, triangles
+else:
+    import join_moves
+    from intake_mesh import Found, Material, Part, STILL, Thing, check, dull, linear, matrix, times, triangles
 
 again = "Export or download it again."
 ROOM = 40000000            # numbers of one file
@@ -350,7 +354,10 @@ class Reader:
                 if near.tag in ("bump", "normal") and near.find("texture") is not None:
                     wear("normal", near)
             if "normal" in own.maps:
-                import pictures
+                if __package__:
+                    from . import pictures
+                else:
+                    import pictures
                 said = pictures.role(own.names["normal"])
                 own.directx = said[2]
                 if said[1] != "normal":
@@ -759,7 +766,10 @@ class Reader:
             todo += [(kid, (*chain, kid)) for kid in reversed(list(row.iterfind("animation")))]
 
     def sample(self, rows, start, stop):
-        from intake_fbx import thin
+        if __package__:
+            from .intake_fbx import thin
+        else:
+            from intake_fbx import thin
         things, own = {}, []
         for _, spot, step, lane, track in rows:
             things.setdefault(spot, []).append((step, lane, track))

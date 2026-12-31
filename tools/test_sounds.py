@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import math
+import random
 import re
 import shutil
 import struct
@@ -112,6 +113,32 @@ class ImportTests(unittest.TestCase):
                 self.assertAlmostEqual(sounds.facts(raw, len(raw))["seconds"], .5, delta=.1)
                 self.assertRegex(done, "^(FLAC|AIFF|M4A) to 16 bit WAV with ffmpeg, 24000 Hz$")
 
+    def test_what_a_file_says_about_its_maker(self):
+        def frame(name, body):
+            return name + len(body).to_bytes(4, "big") + b"\0\0" + body
+
+        def words(*rows):
+            rows = [r.encode() for r in rows]
+            return b"\5\0\0\0maker" + len(rows).to_bytes(4, "little") + b"".join(len(r).to_bytes(4, "little") + r for r in rows)
+        want = "Bell. By Mira K\u00f6nig. (c) 2026 Mira. CC BY 4.0"
+        body = (frame(b"TIT2", b"\0Bell") + frame(b"TPE1", b"\1" + "Mira K\u00f6nig".encode("utf-16")) + frame(b"TCOP", b"\3(c) 2026 Mira\0") + frame(b"TXXX", b"\0LICENSE\0CC BY 4.0") + bytes(40))
+        rows = ("TITLE=Bell", "artist=Mira K\u00f6nig", "COPYRIGHT=(c) 2026 Mira.", "License=CC BY 4.0", "comment=secret")
+        info = b"INFO" + b"".join(k + (len(v)).to_bytes(4, "little") + v + bytes(len(v) & 1) for k, v in ((b"INAM", b"Bell\0"), (b"IART", "Mira K\u00f6nig".encode()), (b"ICOP", b"(c) 2026 Mira")))
+        files = {"mp3": b"ID3\3\0\0" + bytes([0, 0, len(body) >> 7, len(body) & 127]) + body, "ogg": b"OggS" + bytes(60) + b"\3vorbis" + words(*rows), "opus": b"OggS" + bytes(60) + b"OpusTags" + words(*rows),
+                 "flac": b"fLaC\0\0\0\42" + bytes(34) + b"\204" + len(words(*rows)).to_bytes(3, "big") + words(*rows)}
+        for name, raw in files.items():
+            self.assertEqual(sounds.words_of(raw), want, name)
+        plain = wav(tone(.1))
+        self.assertEqual(sounds.words_of(plain + b"LIST" + len(info).to_bytes(4, "little") + info), want.removesuffix(". CC BY 4.0"))
+        self.assertEqual((sounds.words_of(plain), sounds.words_of(b""), sounds.words_of(b"OggS" + bytes(60) + b"\3vorbis" + words("title=Only a title"))), ("", "", ""))
+        dice = random.Random(3)
+        for raw in files.values():
+            for _ in range(300):
+                torn = bytearray(raw[:dice.randrange(4, len(raw))])
+                for _ in range(3):
+                    torn[dice.randrange(3, len(torn))] = dice.randrange(256)
+                self.assertIsInstance(sounds.words_of(bytes(torn)), str)
+
     def test_ffmpeg_turns_the_rest_into_the_one_form(self):
         tool = shutil.which("ffmpeg")
         if not tool:
@@ -126,7 +153,8 @@ class ImportTests(unittest.TestCase):
         mp3 = make(source, "-metadata", "title=private", "-f", "mp3")
         raw, done = sounds.convert(mp3, "a.mp3", "effect")
         found = sounds.facts(raw, len(raw))
-        self.assertEqual((found["rate"], found["channels"], done), (44100, 2, "MP3 to 16 bit WAV with ffmpeg, 44100 Hz"))
+        self.assertEqual((found["rate"], found["channels"], done.partition(". ")[0]), (44100, 2, "MP3 to 16 bit WAV with ffmpeg, 44100 Hz"))
+        self.assertIn("This MP3 does not say how much silence", done)
         self.assertAlmostEqual(found["seconds"], 1, delta=0.06)
         self.assertGreater(max(array.array("h", raw[44:])), 12000)
         self.assertNotIn(b"private", raw)
@@ -139,6 +167,18 @@ class ImportTests(unittest.TestCase):
                 plain = sounds.without_tags(path.read_bytes())
                 self.assertNotIn(b"private", plain)
                 self.assertEqual(sounds.gapless(plain), "0" not in how, how)
+            # A click stays on its sample, and the end is where it was.
+            click = array.array("h", [0] * 44100)
+            click[13671:13771] = array.array("h", [24000 if k // 6 % 2 else -24000 for k in range(100)])
+            for ending, codec in (("mp3", "libmp3lame"), ("ogg", "libvorbis"), ("flac", "flac"), ("m4a", "aac")):
+                path = Path(folder, "click." + ending)
+                make(wav(click.tobytes(), rate=44100), "-c:a", codec, "-y", str(path))
+                raw, done = sounds.convert(path.read_bytes(), path.name, "effect")
+                heard = array.array("h", raw[44:])
+                # The last block of an OGG file from ffmpeg can lack 128 samples, 3 ms.
+                self.assertAlmostEqual(len(heard), 44100, delta=128 if ending == "ogg" else 0, msg=ending)
+                self.assertAlmostEqual(next(k for k, v in enumerate(heard) if abs(v) > 11000), 13671, delta=2, msg=ending)
+                self.assertNotIn("does not say", done)
         self.assertFalse(sounds.gapless(plain[:150]))
         self.assertFalse(sounds.gapless(b""))
         # A rate or a number of channels that the players do not take.

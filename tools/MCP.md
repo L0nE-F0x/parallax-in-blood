@@ -86,11 +86,13 @@ Put it under `imports/` of the project, with the files that belong to it beside 
 | OBJ with MTL, STL, PLY | Meshes, materials and their maps, colours of points. They name no unit, so 1 unit counts as 1 m. `"how":{"up":"y"}` changes which axis points up (OBJ `y`, STL and PLY `z`) |
 | GLB, glTF | As before, and also with TGA, DDS, EXR and other pictures |
 | BLEND, USD | Open a single file with Linux, bubblewrap and Blender's offline glTF exporter. Pack textures in the source first |
-| PNG, JPEG, WebP, TGA, PSD, HDR, EXR, DDS, KTX2, BMP | A texture and the other maps of the same material beside it, onto a model of the project. See below |
-| TTF, OTF, WOFF | The letters of the game: titles, buttons, display and messages, on desktop and in the browser. See below |
-| WAV, MP3, OGG, FLAC, AIFF, M4A | A sound of the game, as `project_sound` adds it. Everything but WAV needs ffmpeg. `"how":{"use":"music"}` says what it is for |
+| PNG, JPEG, WebP, TGA, PSD, HDR, EXR, DDS, KTX2, BMP, SVG | A texture and the other maps of the same material beside it, onto a model of the project. See below |
+| ASE, ASEPRITE, a sheet with its JSON, or a plain sheet with `"how":{"frames":"8x4"}` | A sprite: a flat board whose frames move, with a clip for each tag. See below |
+| TTF, OTF, WOFF, WOFF2 | The letters of the game: titles, buttons, display and messages, on desktop and in the browser. See below |
+| WAV, MP3, OGG, FLAC, AIFF, M4A | A sound of the game, as `project_sound` adds it. Everything but WAV needs ffmpeg. `"how":{"use":"music"}` says what it is for. See below |
 | TMX, TMJ (Tiled), LDtk | A level: tiles and objects become placements with the values that they have there. See below |
 | CSV, TSV, JSON | A list of things to place, or of values to change. See below |
+| PO, or a CSV with a column for each language | The second language of a level. See below |
 | ZIP | Unpack BLEND or USD first. For other formats choose the model or maps. `"how":{"inside":"tree_b.fbx"}` names one of several |
 
 To check the converter before importing, run `python3 -IB tools/intake.py --blender-check` from the kit. This opens an empty, offline Blender with file scripts disabled. It reports the version and any extra system library names it needed. The converter reads the import folder and reviewed system files in isolation. If a library is missing, repair the local installation or export GLB. Keep the original model and external media together. For BLEND and USD the saved source archive includes the primary file only. Preview with `dry_run` and supply its `source_hash` when applying. An import error leaves the previous asset in place.
@@ -116,9 +118,19 @@ To check the converter before importing, run `python3 -IB tools/intake.py --blen
 {"project":"summit","revision":"<revision>","asset":"project_file","file":"Bark_BaseColor.png","replace_model":"Oak_Far_2","how":{"material":"Trunk","repeat":2}}
 ```
 
-The other maps are found by their names: `BaseColor`, `Albedo`, `Diffuse`, `Normal`, `Roughness`, `Gloss`, `Metallic`, `AO`, `Emissive`, `Opacity`, `ORM`, `ARM`, `MaskMap` and their usual short forms. `opened.maps` says which file became what. Without `material` they go onto every material. A normal map with `DX` or `DirectX` in its name is turned to OpenGL, and `"normal":"directx"` does that for any other. A model without texture coordinates gets them from six sides, 1 m for one picture, and `repeat` makes the picture smaller. Without a model the picture becomes a flat board of 1 m height, for signs and paintings.
+The other maps are found by their names: `BaseColor`, `Albedo`, `Diffuse`, `Normal`, `Roughness`, `Gloss`, `Metallic`, `AO`, `Emissive`, `Opacity`, `ORM`, `ARM`, `MaskMap` and their usual short forms. `opened.maps` says which file became what. Without `material` they go onto every material. A normal map with `DX` or `DirectX` in its name is turned to OpenGL, and `"normal":"directx"` does that for any other. A model without texture coordinates gets them from six sides, 1 m for one picture, and `repeat` makes the picture smaller. Without a model the picture becomes a flat board of 1 m height, for signs and paintings. One with holes is mirrored from behind. A changed picture with other proportions reshapes its board.
 
-**Fonts.** `{"asset":"project_file","file":"Cinzel.ttf"}` gives every text of the game that font. `"how":{"use":"title"}` changes only titles, buttons and numbers, `"use":"text"` the rest, so a game can have two. Capitals keep their size, whatever the font. Characters that the font lacks come from the built-in one, and `left_out` names them. The licence notes in the font, and a file such as `OFL.txt` beside it, stay in `fonts/` and go into every export. `left_out` also says when a font forbids embedding. Take `font` out of `parallax.json` for the built-in one. WOFF2 is refused: use the TTF or OTF of the same font.
+**Drawings.** An SVG is painted 1024 pixels wide or high, with shapes, lines, gradients, clips, groups, symbols and simple styles. `left_out` names what is not painted: letters (turn them into paths), blur and other filters, masks, patterns and pictures inside.
+
+**Sprites.** Name the `.aseprite` file, or the JSON that Aseprite or TexturePacker writes beside a sheet. Layers, linked cels, tilemaps, blend modes and the time of each frame come in, and hidden layers stay out. Each tag becomes a clip, so tags called `idle`, `walk`, `run` and `jump` play by themselves. `project_animation` binds other names. A figure of a side view, with `camera` `side` and `control` `slide`, needs `"how":{"faces":"right"}`, or `left` if the drawing looks left. Then it is seen while it walks, and mirrored on the way back. Without `faces` a figure that walks across the picture turns its edge to the camera. A plain sheet needs its columns and rows:
+
+```json
+{"project":"summit","revision":"<revision>","asset":"project_file","file":"Coin.png","how":{"frames":"8x1","fps":12}}
+```
+
+Small drawings keep sharp pixels. A sprite takes 250 different frames. It does not turn to the camera by itself. After a change in Aseprite, import the file again with `replace_model`: places, rules and settings stay.
+
+**Fonts.** `{"asset":"project_file","file":"Cinzel.ttf"}` gives every text of the game that font. `"how":{"use":"title"}` changes only titles, buttons and numbers, `"use":"text"` the rest, so a game can have two. Capitals keep their size, whatever the font. Characters that the font lacks come from the built-in one, and `left_out` names them. The licence notes in the font, and a file such as `OFL.txt` beside it, stay in `fonts/` and go into every export. `left_out` also says when a font forbids embedding. Take `font` out of `parallax.json` for the built-in one. A WOFF2 is unpacked with the system library `libbrotlidec`, which Linux desktops have. Without it, use the TTF or OTF of the same font.
 
 **Maps.** Draw a level in Tiled or LDtk, save it in `imports/` with its tileset beside it, and say which word of the map stands for which model:
 
@@ -129,8 +141,30 @@ The other maps are found by their names: `BaseColor`, `Albedo`, `Diffuse`, `Norm
 - The word is the class of a tile or an object, or the name of an entity or an IntGrid value in LDtk. A word that a model has as its name needs no entry in `models`. `kinds` lists every word with its count and its model, and tiles without a model, such as painted grass, stay out.
 - Properties of a tile, an object or its layer become fields of the component: `role`, `value`, `speed`, `motion`, `flags` (`solid,once`) and the others of the operation `component`. `height` is in metres, and `link` can name another object of the map.
 - `tile` is the size of a tile in metres. The middle of the map goes to `x` and `z`, and down on the map is +Z. A clockwise turn in the map stays one.
+- Hexagonal maps of Tiled come in with all six neighbours one tile apart, and isometric ones lie straight. Give a hexagonal map `"large_world":true`, or a large `tile`, because its places are no whole metres.
 - Everything goes into a group with the name of the file. Import a new version of the same file, and only what changed there is moved, added or removed. The rest keeps its IDs, and so do the rules that name them.
 - Things that act stand on whole metres. `"large_world":true` keeps exact places for scenery and takes more than a scene holds. In a game with several levels, `level` says which one.
+
+**Sounds.** An MP3 loses exactly the silence that its encoder added, so a hit is on time and a loop has no gap, the same on the desktop and in the browser. An MP3 that does not say how much that is can start up to 0.05 s late, and `converted` tells you. OGG, FLAC, M4A and WAV keep their time. `rights` is what the tags of the file say about its maker, or a text beside it such as `Bell-LICENSE.txt`, or your own `"how":{"rights":"Bell by Mira, CC0"}`. The project keeps it in `<sound>.rights.json` beside the sound. Exports leave the tags out.
+
+**Translations.** A PO file, or a table with a column for each language, fills the second language of a level. The title and pause screens switch between both.
+
+```json
+{"project":"summit","revision":"<revision>","asset":"project_file","file":"words.csv","how":{"language":"Indonesian"},"dry_run":true}
+```
+
+```
+key,English,Indonesian
+goal,Bring six gems,Bawa enam permata
+message 8,Well done,Bagus
+menu start,Start,Mulai
+```
+
+- An entry finds its place by the original text, word for word. That also goes for the words of the menus, such as Start. Or it names the place, in the first column or in the context of a PO entry: `goal`, `win`, `item a`, `menu quit`, or the number of a [text](../PLAY.md#5-text). A table that names places writes the original as well.
+- A level holds one language beside the original. With more columns, `how.language` chooses. It also names the language of a PO file that does not say it. In a game with several levels, `level` says which one. The menus follow the first level.
+- The players draw plain Latin letters. So accents go (é becomes e, in German ü becomes ue), and a translation in other letters stays out. `left_out` counts both.
+- A translation that is too long, or lacks the `#` or the `[A>=1?..|..]` of its original, stays out and the original shows. `left_out` names it. Entries marked fuzzy wait until somebody has checked them.
+- Import the file again after a change. Only what changed there changes here, and an empty entry leaves your own word alone. Rules, saves and replays stay the same.
 
 **Tables.** The first line of a CSV names the columns, and JSON is a list of objects. `model`, `x`, `z`, `height`, `yaw`, `name` and the fields of a component add things. A row with the `id` or `name` of something that stands there, and without `model`, changes only what its cells say, so the balance of a whole game can live in one sheet:
 
@@ -140,7 +174,7 @@ Red gem,25,
 Guard,,40
 ```
 
-FBX older than 6, 3MF lattices made of beams, compressed DWA or PIZ pictures in EXR, and BC7 in DDS are refused with a sentence that says how to convert them.
+FBX older than 6, 3MF lattices made of beams, and compressed DWA or PIZ pictures in EXR are refused with a sentence that says how to convert them.
 
 ### Import a glTF model from a project
 
@@ -441,7 +475,7 @@ These calls make a new game from the starter. Replace `REV` with the revision fr
 * **A scene holds 128 placements and 24 models.** `counts` in every change and in `project_check` says how many are left. Merge scenery that never moves into fewer, larger models
 * **Own rules in code.** What rules and components cannot say, a game can do in Blood: files in the folder `game/` of its project, compiled into the desktop checks and the page. `project_code` reads, writes, checks, builds and restores them. A mistake comes back with its file and line, and `project_replay` names the line and the tick when the code stops a game. After `action=build`, replay, playtest and export run the code. They refuse while the code differs from the last build. The compiler gives the code no files, no network and no other programs. Still, ask the person before you build code that you did not write. It needs Blood and clang on this computer, and `lld` for the page. The same `Game` carries over through up to 12 levels. On retry the player gets the value from the previous win. Use `plan.levels` to check the full run. Before editing a packed type, read `save_format` with `action=read`. The same object is under `project_inspect.code`. It gives `version` (default 0), `layout`, an optional `previous_layout` for older version 0 saves and `migrate` (whether the project declares a conversion). Record the identifiers and use [SAVE_VERSION and migrate](../GAMECODE.md#keeping-earlier-saves-after-a-change) to convert older saves of the same playable levels. [GAMECODE.md](../GAMECODE.md) is the guide.
 * **Large worlds.** A scene that is not a game grows by itself, and a game when `project_patch` gets `large_world=true`. The 129th placement moves everything that only stands there into a large world beside the scene, in squares of 128 m, up to 8 by 8 km and 524,288 things. The same goes for a place beyond 1850 m or with decimals, and for `y`, `pitch`, `roll`, `solid`, `shadow`, `hidden` and models from slot 24 to 511. IDs stay, `project_patch` finds a thing wherever it stands, and up to 512 operations fit in one call. `project_query` with `x`, `z` and `radius` lists what is near, and `project_revert` takes scene and world back together. Export with `target=browser` and `format=folder`. A game moves into a large world only with `large_world=true` in `project_patch`, because browser exports then require a folder and own code does not run there. `project_playtest` and pilots play such games too. Things that act stand in the scene, or in the squares with `acts` as copies of a template that wake near the player. The format is in [WORLD.md](../WORLD.md).
-* **Water, loose things and crowds.** Seven optional systems are operations of `project_patch`, and any of them can be in one game. `water` gives a zone a basin with a level, and sources, drains, pipes, gates and floating things for it. `bodies` makes a placement fall, tip, roll and float, and `joints` ties such things with hinges, ropes and springs. `crowd` fills a place with up to 512 people who walk around walls and each other, and `routine` gives them a timetable by the phase of the game. `streaming` lets things in a large world act near the player. Characters with legs already step, lean and look around by themselves, and `figure` tunes that. Ask `project_inspect` with `operation=water` or another name for the fields, and read [SYSTEMS.md](../SYSTEMS.md) for examples and limits. `ground` there puts the creator's own pictures on grass, woods, paths and steep land.
+* **Water, loose things, crowds and scenes.** Eight optional systems are operations of `project_patch`, and any of them can be in one game. `water` gives a zone a basin with a level, and sources, drains, pipes, gates and floating things for it. `bodies` makes a placement fall, tip, roll and float, and `joints` ties such things with hinges, ropes and springs. `crowd` fills a place with up to 512 people who walk around walls and each other, and `routine` gives them a timetable by the phase of the game. `streaming` lets things in a large world act near the player. `acting` lets characters play a scene: they pick up, hand over and put down things, speak, fall and get up. Characters with legs already step, lean and look around by themselves, and `figure` tunes that. Ask `project_inspect` with `operation=water` or another name for the fields, and read [SYSTEMS.md](../SYSTEMS.md) for examples and limits. `ground` there puts the creator's own pictures on grass, woods, paths and steep land.
 * **Imported models.** `project_add_asset` takes a GLB from the project's import folder, as Blender, Tripo, Meshy or Mixamo tools write it. WebP pictures, Meshopt and Draco compression, small whole numbers, shape keys and moved texture coordinates are rewritten in the copy for the game, and `changed` says what was done or left out. The file in `imports` stays as it is. Draco needs Blender on this computer, WebP needs Blender or the Python package Pillow. `project_model_preview` with `slots` lists the clips, and `project_animation` chooses the clip for each state.
 * **Rain.** Preview a wet surface and moving rain with `{"op":"game","rain":40}` in `project_replay.operations` for a grid game. Use a whole percentage from 0 (Off) to 100. Compare identical seeds and moments. Reduced motion retains wetness. Save with `project_patch`, then use the returned snapshot to revert.
 * **Clear an area of a large world.** `{"op":"clear","x":300,"z":0,"radius":40}` in `project_patch.operations` takes away all scenery of the squares within 40 m that stood there before the call. Add `slot` for one model or `group` for one group with everything inside it, such as `Wood` with `Wood/Oak`. The scene itself stays. One `project_revert` brings everything back.

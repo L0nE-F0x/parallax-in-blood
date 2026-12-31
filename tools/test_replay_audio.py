@@ -307,6 +307,15 @@ class Preview(GameCase):
         silent, _ = self.hear(60)
         self.assertTrue(silent["silent"])
 
+    def test_a_spoken_line_is_heard_from_its_speaker(self):
+        self.sound(4, "voice", raw=tone(440))
+        self.stage(dict(op="acting", index=0, who=6, at=2, does="say", sound=4), dict(op="component", id=6, role="scenery"))
+        report, _ = self.hear()
+        said = report["events"][0]
+        self.assertEqual((said["event"], said["tick"], said["sound_name"]), ("play_at", 24, "Click 4"))
+        self.assertGreater(report["files"]["rms"], 0)
+        self.assertLess(said["gain_by_distance"], 1)
+
     def test_deferred_request_and_carried_voice(self):
         self.stage(steps=[dict(ticks=3), dict(ticks=1,dash=True), dict(ticks=120)])
         short, _ = self.hear(4, ticks=1)

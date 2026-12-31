@@ -56,6 +56,7 @@ class Glb:
     def __init__(self, raw):
         check(28 <= len(raw) <= LIMIT, "Expected a GLB file of at most 128 MiB.")
         magic, version, total, size, tag = struct.unpack_from("<4sIII4s", raw)
+        check(magic != b"glTF" or total <= len(raw), f"This file is cut off: {len(raw):,} of its {total:,} bytes are there. Download or export it again.")
         check((magic, version, tag) == (b"glTF", 2, b"JSON") and total == len(raw) and size % 4 == 0 and size <= total - 28,
               "Expected a GLB 2.0 file with a JSON chunk.")
         self.doc = json.loads(raw[20:20 + size].decode("utf-8"))

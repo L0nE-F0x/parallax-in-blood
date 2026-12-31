@@ -83,14 +83,14 @@ def findings(root, doc):
 
 
 def read_fonts(sources):
-    """(sheet, what is in the fonts) for {use: path}. The reader runs in a process of its own."""
+    """(sheet, what is in the fonts, the unpacked files of WOFF2) for {use: path}. The reader runs in a process of its own."""
     with tempfile.TemporaryDirectory(prefix="px-font-") as folder:
         home = Path(folder)
         for use, path in sources.items():
             shutil.copyfile(path, home / use)
         (home / "job.json").write_text(json.dumps({"files": {use: use for use in sources}}))
         said = intake.apart("intake_font.py", home)
-        return (home / "sheet.font").read_bytes(), said["fonts"]
+        return (home / "sheet.font").read_bytes(), said["fonts"], {use: (home / f"{use}.plain").read_bytes() for use in sources if (home / f"{use}.plain").is_file()}
 
 
 def licences(folder, name):
@@ -112,7 +112,8 @@ def add(pm, project, args, folder):
     check(args.get("sha256", digest) == digest and args.get("source_hash", digest) == digest, f"{args['file']} changed since its hash was taken.")
     before = dict(listing(project.doc))
     sources = {u: path if u in uses else project.root / before[u]["file"] for u in USES if u in uses or before.get(u)}
-    sheet, seen = read_fonts(sources)
+    sheet, seen, plain = read_fonts(sources)
+    raw = plain.get(uses[0], raw)        # Every browser and every tool here reads the unpacked font.
     own = seen[uses[0]]
     kind = {b"OTTO": "otf", b"wOFF": "woff"}.get(raw[:4], "ttf")
     check(raw[:4] != b"ttcf", "This is a collection of several fonts (TTC), and browsers do not open these. Take one TTF or OTF.")

@@ -29,7 +29,7 @@ priv fn touch_all(mut s:State,mut log:HitLog) {
     if s.magnet_until>s.tick { pull_pickups(mut s) }
     for i in 0u64..s.count.to_u64() {
         let role=s.role[i]
-        if i==me || role==SHOT || role==SCENERY || role==PLATFORM || role==CRATE || role==DOOR || !present(s,i) || (role==ZONE && gauges(s,i)) { continue }
+        if i==me || role==SHOT || role==SCENERY || role==PLATFORM || role==CRATE || role==DOOR || !present(s,i) || (role==ZONE && gauges(s,i)) || (is_held(s,i) && s.parts.acting.by[i]!=me.to_u32()+1) { continue }
         let r=s.reach[me]
         // A solid keeps the player out, so contact reaches a little further.
         // Other danger is a little smaller than it looks, reward is not.
@@ -61,7 +61,8 @@ priv fn touch_all(mut s:State,mut log:HitLog) {
                 }
             }
             5 => {
-                if !counter(mut s,i) && fresh && !dodging(s) {
+                // Who lies there hurts nobody and can still be hit.
+                if !counter(mut s,i) && !is_down(s,i) && fresh && !dodging(s) {
                     let p=s.objects[i]
                     hurt(mut s,1,p.source,p.x,p.z,HitDetail { kind:HIT_ENEMY,contact:p.id },mut log)
                 }
@@ -256,7 +257,7 @@ priv fn show(mut s:State,i:u64,on:bool) {
 priv fn pull_pickups(mut s:State) {
     let me=s.player.to_u64()
     for i in 0u64..s.count.to_u64() {
-        if s.role[i]!=PICKUP || !present(s,i) { continue }
+        if s.role[i]!=PICKUP || !present(s,i) || is_held(s,i) { continue }
         let dx=s.objects[me].x-s.objects[i].x
         let dy=s.objects[me].y+0.3-s.objects[i].y
         let dz=s.objects[me].z-s.objects[i].z

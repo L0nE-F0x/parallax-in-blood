@@ -65,6 +65,10 @@ priv struct Shape {
     hold:f64 = 0.0
     puts:[Put;4] = [Put {};4]
     live:[f64;4] = [0.0;4]      // breath, weight aside, both of them at all, lids
+    hands:[Reach;2] = [Reach {};2]
+    stoop:[f64;4] = [0.0;4]     // for hands that would not reach: bend of the back, metres down, turn, metres ahead
+    mouth:[f64;2] = [0.0;2]
+    nod:[f64;2] = [0.0;2]
 }
 
 priv struct Fig {
@@ -120,20 +124,44 @@ priv struct Fig {
     sway_was:Vec<[f64;3]> = []
     target:u32 = 0
     feet:[Foot;4] = [Foot {};4]
+    // What it does with somebody or something, see things.blood
+    hands:[Reach;2] = [Reach {};2]
+    stoop:[Ease;4] = [Ease {};4]
+    led:[f64;4] = [0.0;4]       // where that should have been the tick before
+    mouth:[f64;2] = [0.0;2]
+    nod:[f64;2] = [0.0;2]
+    stress:f64 = 0.0
+    talking:f64 = 0.0
+    beat:[f64;2] = [0.0;2]
+    talks:[bool;2] = [false;2]
+    leads:[u32;2] = [0;2]       // what each hand follows, see lead in things.blood
+    left:[Reach;2] = [Reach {};2]   // what it followed before, in model space
+    left_at:[f64;2] = [0.0;2]
+    newly:bool = false          // this is its first tick, so nothing has to begin slowly
+    up:f64 = -1.0               // of the way back onto its feet, see rise.blood
+    went_up:f64 = 0.0           // of it in the last tick
+    stood:i32 = 0
+    low:Fallen = Fallen {}
     was:Shape = Shape {}
     now:Shape = Shape {}
 }
 
 pub struct Stage {
     priv cast:Vec<play.Figure> = []
+    priv wide:Vec<(u32,[f64;2])> = [] // of the model of each placement, see size_of
     priv models:Vec<Option<Model>> = []
     priv figs:Vec<Fig> = []
     priv at:u32 = 0
-    priv turn:u32 = 0
+    priv turn:u32 = 1
+    priv things:Vec<Thing> = []
+    priv texts:Vec<str> = []
+    priv line_of:u32 = 4294967295   // the message whose sounds are in `line`
+    priv line:Vec<Sound> = []
+    priv player:Drawn = Drawn {}
 }
 
 pub fn open(payload:[u8]) -> Stage {
-    let s=Stage { cast:play.figures_of(payload) }
+    let s=Stage { cast:play.figures_of(payload),wide:play.widths_of(payload) }
     for _ in 0u64..play.MAX_SLOTS { s.models.push(.None) }
     s
 }
@@ -141,7 +169,9 @@ pub fn open(payload:[u8]) -> Stage {
 /// Another level: other placements, the same models.
 pub fn Stage.enter(mut st:Stage,payload:[u8]) {
     st.cast=play.figures_of(payload)
+    st.wide=play.widths_of(payload)
     st.figs=[]
+    st.things=[]
 }
 
 /// Returns how many legs the model has, 0 when it is no figure.
@@ -200,6 +230,7 @@ priv fn take_pose(m:Model,take:u64,cycle:f64,mut out:[f32]) {
 
 /// The clip of a figure with what is left of the one before.
 priv fn clip_pose(m:Model,f:Fig,mut out:[f32]) {
+    if f.up>=0.0 { rise_pose(m,f,f.up,mut out); return }
     take_pose(m,f.shown,cycle_of(m,f.shown,f.id,f.age,f.cycle),mut out)
     shift_pose(m,f.from.view_of(),f.fade_at.to_f64(),f.fade,mut out)
 }
@@ -210,7 +241,7 @@ priv fn carries(m:Model,f:Fig,i:u64) -> bool {
 }
 
 /// Direction from heel to tip on the ground, as a yaw.
-priv fn sole_way(l:Limb) -> f64 { play.atan2(l.tip[0]-l.heel[0],l.tip[2]-l.heel[2]) }
+priv fn sole_way(l:Limb) -> f64 { l.way }
 
 // ---- Which take ----------------------------------------------------------
 
@@ -245,14 +276,20 @@ priv fn show(mut f:Fig,m:Model,tune:play.Tune,take:u64,late:i32) {
         if gap.abs()>0.05*f.tall { first=if gap<0.0 { 0u64 } else { 1u64 } }
         f.cycle=passes(m,take,first)
     }
+    leave(mut f,m,old,was,SHIFTS[take]*tune.blend)
+}
+
+/// Go on in the take that it shows from a pose, given now and a tick ago.
+priv fn leave(mut f:Fig,m:Model,old:Vec<f32>,was:Vec<f32>,lasts:f64) {
+    let n=m.joints*12
     let now=Vec.filled(n,0.0f32)
     let next=Vec.filled(n,0.0f32)
-    let t=m.takes[take]
+    let t=m.takes[f.shown]
     let pace=if t.mode==STRIDE { f.speed/(t.stride*f.tall*f.step_long*120.0) } else { 0.0 }
-    take_pose(m,take,cycle_of(m,take,f.id,late,f.cycle),mut now.view_of_mut())
-    take_pose(m,take,cycle_of(m,take,f.id,late+1,part_of(f.cycle+(if f.back { -pace } else { pace }))),mut next.view_of_mut())
+    take_pose(m,f.shown,cycle_of(m,f.shown,f.id,f.age,f.cycle),mut now.view_of_mut())
+    take_pose(m,f.shown,cycle_of(m,f.shown,f.id,f.age+1,part_of(f.cycle+(if f.back { -pace } else { pace }))),mut next.view_of_mut())
     f.from=shift_between(m,old.view_of(),was.view_of(),now.view_of(),next.view_of())
-    f.fade=SHIFTS[take]*tune.blend
+    f.fade=lasts
     f.fade_at=1
     if f.fade<=1.0 { f.from=[] }
 }
@@ -326,7 +363,7 @@ pub fn Stage.tick(mut st:Stage,s:play.State,land:play.Land,extras:[f32],reset:bo
     if fresh { st.figs=[] }
     let moved=fresh || s.tick!=st.at
     st.at=s.tick
-    st.turn=if st.turn==4294967295 { 0u32 } else { st.turn+1 }
+    st.turn=if st.turn==4294967295 { 1u32 } else { st.turn+1 }
     let slabs=slabs_of(s,extras)
     for i in 0u64..s.count.to_u64() {
         let o=s.objects[i]
@@ -343,6 +380,7 @@ pub fn Stage.tick(mut st:Stage,s:play.State,land:play.Land,extras:[f32],reset:bo
     }
     let turn=st.turn
     st.figs.retain({ f => f.seen==turn })
+    things_tick(mut st,s,moved,fresh)
 }
 
 priv fn find_fig(figs:Vec<Fig>,id:u32,hint:u64) -> Option<u64> {
@@ -363,6 +401,8 @@ priv fn fig_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,land:play.Land,sla
     let leg=m.long*tall
     let clip=((o.flags/256)%16).to_u64()
     if clip>7 { clip=0 }
+    let (lies,part)=play.lying(s,i)
+    if lies==2 { clip=DIE }
     let here=[o.x,o.y,o.z]
     let far=length3(less(here,f.at))
     let first=!f.drawn || far>2.0
@@ -389,9 +429,11 @@ priv fn fig_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,land:play.Land,sla
     let speed=(v[0]*v[0]+v[2]*v[2]).sqrt()
     let (sin,cos)=turned(o.yaw)
     if first {
-        let clean=Fig { id:f.id,slot:f.slot,part:f.part,seen:f.seen,drawn:true,clip,shown:clip,cycle:unlike(f.id),hurt:(o.flags&4)!=0,grounded,support,space,yaw:o.yaw,tall,at:here,breath:unlike(f.id),alive:(unlike(f.id)*4000.0).to_i32() }
+        let clean=Fig { id:f.id,slot:f.slot,part:f.part,seen:f.seen,drawn:true,clip,shown:clip,cycle:unlike(f.id),hurt:(o.flags&4)!=0,grounded,support,space,yaw:o.yaw,tall,at:here,breath:unlike(f.id),alive:(unlike(f.id)*4000.0).to_i32(),newly:true }
         f=move clean
         if clip==MOVE { f.shown=IDLE }
+        // Whoever fell before anybody looked is as far with it as the rules are.
+        if lies==1 { f.age=lower(part,1000000.0).to_i32(); f.since=f.age }
     } else {
         // Knees and body take what the rules do at once.
         if f.grounded && grounded && v[1].abs()>1.2 { f.lift.at=bound(f.lift.at-v[1]/120.0,-0.9*leg,0.9*leg) }
@@ -424,7 +466,28 @@ priv fn fig_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,land:play.Land,sla
         }
         f.calm=0
     } else { f.way*=0.9; f.calm=std.num.min(f.calm+1,100000i32) }
-    if !first { choose(mut f,m,tune,clip) }
+    if f.up>=0.0 && lies!=2 {
+        // On its feet again in the standing pose, or stopped on the way there.
+        let (old,was)=end_rise(mut f,m)
+        landed=landed || lies==0
+        choose(mut f,m,tune,clip)
+        if f.shown==DIE { f.age=like_fall(m,old); f.since=f.age }
+        leave(mut f,m,old,was,(if f.shown==DIE { 20.0 } else { SHIFTS[f.shown] })*tune.blend)
+    } else if !first { choose(mut f,m,tune,clip) }
+    if lies==2 && m.body.legs.len()==2 {
+        if f.up<0.0 {
+            f.shown=DIE
+            if first { f.age=m.takes[DIE].ticks.to_i32() }
+            start_rise(mut f,m)
+            f.fade=84.0
+            // One that nobody saw begin is where it would be in a rise of the usual length.
+            f.fade_at=if first { (264.0*part).to_i32() } else { 0i32 }
+            f.up=part
+        }
+        f.went_up=part-f.up
+        f.up=part
+        f.stood+=1
+    }
     let pace=walk_on(mut f,m,tune)
 
     // Springs
@@ -462,7 +525,7 @@ priv fn fig_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,land:play.Land,sla
         sway_tick(mut f,m,own,wind,whirl,tune.springs,live[2])
     }
 
-    body_tick(mut f,m,tune,s,slabs,g,pace,first,landed,if f.shown==DIE || hovers { 0.0 } else { tune.feet },live)
+    body_tick(mut f,m,tune,s,slabs,g,pace,first,landed,if f.shown==DIE || hovers || f.up>=0.0 { 0.0 } else { tune.feet },live)
 }
 
 /// Feet and hips of this tick, and with them all that is drawn of it.
@@ -577,10 +640,21 @@ priv fn pick_target(f:Fig,c:play.Figure,s:play.State,i:u64,sin:f64,cos:f64) -> u
     best
 }
 
+/// Whom it looks at while it does something with somebody: the face, and the thing while hands are at it.
+priv fn regard(s:play.State,i:u64) -> i32 {
+    if !play.acts(s) { return -1 }
+    for k in 0u64..s.count.to_u64() { if play.hold_of(s,k) is .Some(h) {
+        if h.deed!=play.CARRIED && (h.by==i || h.next==i.to_i32()) && h.part>0.06 && h.part<0.66 { return k.to_i32() }
+    } }
+    play.watched(s,i)
+}
+
 priv fn look_tick(mut f:Fig,m:Model,c:play.Figure,s:play.State,i:u64,sin:f64,cos:f64) {
     let goal=[0.0f64;2]
     if m.body.head>=0 && c.tune.look>0.0 {
-        if c.tune.look_at!=0 { f.target=c.tune.look_at }
+        let watched=regard(s,i)
+        if watched>=0 { f.target=s.objects[watched.to_u64()].id }
+        else if c.tune.look_at!=0 { f.target=c.tune.look_at }
         else if (s.tick+f.id)%12==0 || f.target==0 && s.tick<2 { f.target=pick_target(f,c,s,i,sin,cos) }
         let busy=f.shown==DASH || f.shown==HURT || f.shown==CHEER || f.shown==ATTACK || f.shown==DIE || f.act_share>0.0
         if f.target!=0 && !busy {
@@ -963,6 +1037,11 @@ priv fn bend_of(m:Model,p:Shape,limbs:[Limb;4],at:[f64;3],yaw:f64,tall:f64,hips:
     b.spine=[0.6*p.hit[0]+0.7*crouch-0.35*p.lean[0],0.6*p.hit[1]-0.3*p.lean[1],0.0]
     b.nod=[0.5*p.hit[0]-0.45*crouch-0.4*p.lean[0],0.5*p.hit[1]-0.5*p.lean[1]]
     b.look=p.look
+    b.rise-=p.stoop[1]/tall
+    b.spine[0]+=p.stoop[0]
+    b.spine[2]=p.stoop[2]
+    b.ahead=p.stoop[3]/tall
+    b.nod=[b.nod[0]-0.35*p.stoop[0]+p.nod[0],b.nod[1]+p.nod[1]]
     breathe(m,mut b,p.live)
     for i in 0u64..m.body.legs.len() {
         let k=p.puts[i]
@@ -991,7 +1070,16 @@ priv fn mix2(a:[f64;2],b:[f64;2],k:f64) -> [f64;2] { [blend(a[0],b[0],k),blend(a
 priv fn mix_shape(a:Shape,b:Shape,k:f64) -> Shape {
     let o=Shape { lift:blend(a.lift,b.lift,k),press:blend(a.press,b.press,k),lean:mix2(a.lean,b.lean,k),hit:mix2(a.hit,b.hit,k),
         look:mix2(a.look,b.look,k),sag:mix2(a.sag,b.sag,k),yaw:a.yaw+around(b.yaw-a.yaw)*k,tall:blend(a.tall,b.tall,k),hold:blend(a.hold,b.hold,k) }
-    for i in 0u64..4 { o.live[i]=blend(a.live[i],b.live[i],k) }
+    for i in 0u64..4 { o.live[i]=blend(a.live[i],b.live[i],k); o.stoop[i]=blend(a.stoop[i],b.stoop[i],k) }
+    o.mouth=mix2(a.mouth,b.mouth,k)
+    o.nod=mix2(a.nod,b.nod,k)
+    for i in 0u64..2 {
+        let (p,q)=(a.hands[i],b.hands[i])
+        // A hand that did nothing a tick ago has no place to come from.
+        if p.hold<=0.0 { p=Reach { hold:0.0,..q } }
+        if q.hold<=0.0 { q=Reach { hold:0.0,..p } }
+        o.hands[i]=Reach { at:between3(p.at,q.at,k),out:between3(p.out,q.out,k),way:between3(p.way,q.way,k),hold:blend(p.hold,q.hold,k),curl:blend(p.curl,q.curl,k) }
+    }
     for i in 0u64..4 {
         let (p,q)=(a.puts[i],b.puts[i])
         o.puts[i]=Put { at:between3(p.at,q.at,k),weight:blend(p.weight,q.weight,k),way:p.way+around(q.way-p.way)*k,up:between3(p.up,q.up,k),
@@ -1030,6 +1118,14 @@ priv fn fig_pose(f:Fig,m:Model,hips:f64,at:[f64;3],yaw:f64,tall:f64,alpha:f64,mu
             if p.floor> -900.0 { p.floor=at[1]+(p.floor-at[1])*size }
             shape.puts[i]=p
         }
+        for i in 0u64..2 {
+            let p=shape.hands[i]
+            let d=less(p.at,at)
+            p.at=plus(at,[d[0]*c+d[2]*s,d[1],d[2]*c-d[0]*s],size)
+            p.out=[p.out[0]*c+p.out[2]*s,p.out[1],p.out[2]*c-p.out[0]*s]
+            p.way=[p.way[0]*c+p.way[2]*s,p.way[1],p.way[2]*c-p.way[0]*s]
+            shape.hands[i]=p
+        }
         shape.lift*=size
         shape.press*=size
         // The head follows somebody only from where the rules see the body.
@@ -1040,6 +1136,14 @@ priv fn fig_pose(f:Fig,m:Model,hips:f64,at:[f64;3],yaw:f64,tall:f64,alpha:f64,mu
     for i in 0u64..m.body.legs.len() { limbs[i]=limb_in(m,m.body.legs[i],out,0) }
     let b=bend_of(m,shape,limbs,at,yaw,tall,hips)
     bend(m,mut out,b,sway_of(m,f,bound(alpha,0.0,1.0)))
+    let (s,c)=turned(yaw)
+    for k in 0u64..m.hands.len() {
+        let p=shape.hands[k]
+        let d=less(p.at,at)
+        let _=arm_to(m,mut out,k,Reach { at:[(d[0]*c-d[2]*s)/tall,d[1]/tall,(d[2]*c+d[0]*s)/tall],out:[p.out[0]*c-p.out[2]*s,p.out[1],p.out[2]*c+p.out[0]*s],
+            way:[p.way[0]*c-p.way[2]*s,p.way[1],p.way[2]*c+p.way[0]*s],hold:p.hold,curl:p.curl })
+    }
+    speak(m,mut out,shape.mouth)
     blink(m,mut out,shape.live[3])
 }
 

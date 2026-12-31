@@ -1,4 +1,4 @@
-# Parallax Studio Beta 2
+# Parallax Studio Beta 3
 
 This Linux x86-64 build needs glibc 2.43+, SDL3, desktop OpenGL 4.1+ and Python 3.11+. Keep the extracted folder together. Open a terminal in the folder containing this guide and choose how to start.
 
@@ -12,9 +12,9 @@ If you used the website installer, use `~/.local/bin/parallax start` in place of
 
 The prebuilt tools handle data-only games and desktop export. Browser export needs Node.js 22.7+. Browser previews also need Chrome or Chromium and Playwright. Custom Blood code needs a separate Blood 0.0.26 toolchain. See [platform requirements](tools/PACK.md).
 
-## Coming from Beta 1
+## Coming from an earlier beta
 
-Close Studio and back up your games folder. Run the install command from the website with ` --switch` added at the end. Beta 1 stays on your computer, and its own command with ` --switch` takes you back. Then run `~/.local/bin/parallax start` once for each agent you use, with the same games folder, so that it connects to the new version. A game saved in Beta 2 may not open in Beta 1.
+Close Studio and back up your games folder. Run the install command from the website with ` --switch` added at the end. The earlier beta stays on your computer, and its own command with ` --switch` takes you back. Then run `~/.local/bin/parallax start` once for each agent you use, with the same games folder, so that it connects to the new version. A game saved in Beta 3 may not open in an earlier beta.
 
 ## One paste
 

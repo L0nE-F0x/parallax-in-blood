@@ -142,7 +142,7 @@ priv fn act(mut s:State,land:Land,i:u64,mut log:HitLog) {
         }
         14 => {
             s.phase=std.num.max(0,value).to_u32()
-            if has_phases(s) {
+            if has_phases(s) || uses(s,ACTING) {
                 s.phases=bump(s.phases)
                 s.phase_from=s.tick
             }
@@ -219,6 +219,7 @@ priv fn publish(mut s:State) {
 /// How everything looks now. Calling it twice changes nothing.
 priv fn pose_all(mut s:State) {
     let me=s.player.to_u64()
+    let acts=uses(s,ACTING)
     for i in 0u64..s.count.to_u64() {
         // Piles of huge models could lift or push things out of any range.
         s.objects[i].x=in_world(s.objects[i].x)
@@ -231,9 +232,10 @@ priv fn pose_all(mut s:State) {
         if s.flash[i]>s.tick { bits|=4 }
         let moving=squared(s.step_x[i],s.step_z[i])>0.000001
         if moving { bits|=8 }
-        let pose=if i==me { player_pose(s,moving) } else if is(s.live[i],DYING) { 7u32 } else if s.flash[i]>s.tick { 3u32 }
+        let pose=if i==me { player_pose(s,moving) } else if is(s.live[i],DYING) || (acts && s.parts.acting.down[i]==1) { 7u32 } else if s.flash[i]>s.tick { 3u32 }
             else if s.role[i]==TURRET && s.timer[i]<s.tick+24 { 5u32 } else if moving { 1u32 } else { 0u32 }
         if pose==5 || (i==me && pose==2) { bits|=16 }
+        if pose==7 && i!=me && !is(s.live[i],DYING) { bits|=32 } // only fell, and may get up
         s.objects[i].flags=bits+pose*256
         if i==me { s.animation=pose }
     }

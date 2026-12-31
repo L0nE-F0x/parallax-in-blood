@@ -424,6 +424,27 @@ test "a heel comes down before its ankle reaches the hip, and never with a jump"
     assert length3(less(carry3(heel_down(l,s,flat,[l.hip[0],0.2,0.0],0.3,0.42),l.ankle),carry3(flat,l.ankle)))<0.001
 }
 
+test "toes that point straight down and past that turn nothing about" {
+    let m=man_of(plain_names()) ?? { assert false; return }
+    let leg=m.body.legs[0]
+    let rows=[m.frames[i] for i in 0u64..m.joints*12]
+    let plain=limb_in(m,leg,rows.view_of(),0)
+    let last=[0.0f64;3]
+    for i in 0u64..=70 {
+        // The foot alone tips about its ankle, up to 140 degrees.
+        let tip=turn_at(posture(0.0,0.035*i.to_f64(),0.0),plain.ankle,[0.0;3])
+        let tilted=rows.clone()
+        store_pose(mut tilted.view_of_mut(),leg.ankle*12,chain(tip,load_pose(rows.view_of(),leg.ankle*12)))
+        let l=limb_in(m,leg,tilted.view_of(),0)
+        assert around(sole_way(l)-sole_way(plain)).abs()<0.01
+        // Down on the ground it comes in one sweep.
+        let s=Step { hold:1.0,at:[l.tip[0],0.0,l.tip[2]],weight:1.0,floor:0.0,plant:1.0,load:1.0 }
+        let ankle=carry3(heel_down(l,s,foot_pose(l,s),[l.hip[0],0.30,0.0],0.30,0.42),l.ankle)
+        if i>0 { assert length3(less(ankle,last))<0.05 }
+        last=ankle
+    }
+}
+
 test "short legs swing clear of the edge of a high step" {
     // A step of 0.3 m for somebody 1 m tall. While a sole swings, it neither cuts into a tread nor scrapes over it.
     let items:Vec<[i32;5]> = [[0,0,2,0,0]]

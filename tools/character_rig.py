@@ -79,6 +79,7 @@ class Figure:
         self.joints, self.index, self.legs, self.loose, self.base = [], {}, {}, [], {}
         # Extra soft shapes with their cell size, joints that hang straight down, and what a hat covers.
         self.layers, self.hang, self.lid, self.tilt, self.bib = [], [], None, 8, (0, -0.25, 1)
+        self.cloth = set()      # points of skirts, which carry nobody
         self.clay, self.shape = Clay(kin=self.kin, close=self.close), Shape()
         self.glow = self.color["accent"]
         self.joint("root", None, (0.0, 0.0, 0.0))
@@ -274,6 +275,34 @@ class Figure:
                 table["hips.y"] = table.get("hips.y", 0.0) - sum(wide[(i + k) % count] * w for k, w in ((-2, 0.1), (-1, 0.2), (0, 0.4), (1, 0.2), (2, 0.1)))
         return poses
 
+    def firm(self, *starts):
+        """Some points of the skin that carry a lying body, by joint: no hair, tails or skirts. starts picks joints by name."""
+        samples, soft = {}, {row[0] for row in self.loose}
+        for v in range(0, len(self.shape.points), 5):
+            weights = self.shape.weights[v]
+            joint = max(weights, key=weights.get)
+            if joint not in soft and v not in self.cloth and (not starts or joint.startswith(starts)):
+                samples.setdefault(self.index[joint], []).append(self.shape.points[v])
+        return samples
+
+    def lie(self, table):
+        """The same pose on its back with head, back, heels and hands all on the ground, however big the head is."""
+        back = self.firm("hips", "spine", "chest")
+        for key, a, b, part in (("root.rx", -20, 35, self.firm("head")), ("leg3*.z", -0.12, 0.12, self.firm("leg")), ("arm*.rx", 70, -70, self.firm("arm", "fore", "hand", "thumb", "finger"))):
+            if not part or not back:
+                continue
+
+            def over(v):
+                now = self.solve(pose(self.base, table, {key: v}))
+                return self.touch(now, part) - self.touch(now, back)
+
+            # b lifts the part and a presses it down.
+            for _ in range(12):
+                middle = (a + b) / 2
+                a, b = (middle, b) if over(middle) < 0 else (a, middle)
+            table = pose(table, {key: (a + b) / 2})
+        return table
+
     def touch(self, now, samples):
         """Height of the lowest sampled point of the skin."""
         low = 1e9
@@ -297,12 +326,7 @@ class Figure:
                 self.refresh(f, self.joints[i][1])
         self.follow(frames, seconds, loop, speed)
         if settle:
-            samples, soft = {}, {row[0] for row in self.loose}
-            for v in range(0, len(self.shape.points), 5):
-                weights = self.shape.weights[v]
-                joint = max(weights, key=weights.get)
-                if joint not in soft:
-                    samples.setdefault(self.index[joint], []).append(self.shape.points[v])
+            samples = self.firm()
             for i, f in enumerate(frames):
                 low = self.touch(f, samples)
                 lift = -low * smooth((i / count - 0.35) / 0.3) if low > 0 else -low

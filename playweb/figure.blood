@@ -55,3 +55,41 @@ pub fn figure_sheet(stage:u64,slot:u32,mut rows:[f32],mut strides:[f32]) -> u32 
     std.hot.box_put(stage,move st)
     n
 }
+
+/// Where a thing is drawn that somebody has in hand or has just let go: the
+/// middle of its base and its turn. 0 for one that lies where the rules have it.
+@export("px_figure_thing")
+pub fn figure_thing(stage:u64,id:u32,alpha:f64,mut out:[f64]) -> u32 {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    let held=st.thing(id,alpha,mut out)
+    std.hot.box_put(stage,move st)
+    if held { 1 } else { 0 }
+}
+
+/// How the player is drawn in this picture, so that what it holds is drawn along. ID 0 for nobody.
+@export("px_figure_draws")
+pub fn figure_draws(stage:u64,id:u32,x:f64,y:f64,z:f64,yaw:f64,tall:f64) {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    st.draws(id,x,y,z,yaw,tall)
+    std.hot.box_put(stage,move st)
+}
+
+/// Message `number` as it is shown, for the mouth of whoever says it.
+@export("px_figure_words")
+pub fn figure_words(stage:u64,number:u32,line:[u8]) {
+    let st=std.hot.box_take<figures.Stage>(stage)
+    st.words(number,std.text.from_utf8_slice(line) ?? "")
+    std.hot.box_put(stage,move st)
+}
+
+/// The eye, look and point of a picture that shows a part of somebody close up.
+@export("px_figure_close_up")
+pub fn figure_close_up(stage:u64,id:u32,x:f64,y:f64,z:f64,yaw:f64,tall:f64,alpha:f64,part:u32,turn:f64,lift:f64,far:f64,mut out:[f64]) -> u32 {
+    if out.len()<8 { return 0 }
+    // A game without characters has no stage.
+    let st=if stage==0 { figures.open([]) } else { std.hot.box_take<figures.Stage>(stage) }
+    let eye=st.close_up(id,[x,y,z],yaw,tall,alpha,part,turn,lift,far)
+    if stage!=0 { std.hot.box_put(stage,move st) }
+    for k in 0u64..8 { out[k]=eye[k] }
+    1
+}

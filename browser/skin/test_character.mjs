@@ -160,7 +160,8 @@ try{
       if(row.stride!==undefined)assert(Math.abs(own.stride-row.stride)<2e-5,name+' '+state+' stride '+own.stride+' '+row.stride);
     }
     assert.equal(budget.triangles,said.triangles);assert.equal(budget.primitives,said.materials);assert(budget.bounds.max[1]-budget.bounds.min[1]>.5);
-    delete said.states;delete mine.states;assert.deepEqual(mine,said);
+    // Only the tool says what it takes for legs and hands. figures.mjs compares the bones.
+    delete said.states;delete mine.states;delete said.body;assert.deepEqual(mine,said);
     execFileSync(join(bin,'character'),['pack',path,out],{stdio:'pipe'});
     const native=unpack(readFileSync(out)),web=readCharacter(bytes);
     assert.deepEqual([...native.takes],web.motions.flatMap(m=>[m.first,m.steps,m.ticks,m.mode]),name);

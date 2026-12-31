@@ -211,6 +211,9 @@ priv fn weather_json(h:PlayHost) -> str {
     "\"weather_transition\":{\"status\":\"$status\",\"tick\":${h.state.tick},\"share\":${h.weather_share},\"rain\":${h.weather_rain}},"
 }
 
+/// Whether the picture from close by found what it was to show.
+priv fn close_seen(mut h:PlayHost) -> Option<bool> { if h.close[0]==0 { .None } else { .Some(close_camera(mut h,1.0,1.0,0.0).is_some()) } }
+
 priv fn shoot(mut h:PlayHost,mut j:Journey,mut s:Surround,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,net:Network,mut m:Moment,folder:str) -> bool needs { Desktop,WorldView,std.sys.Clock,std.sys.Stdio,std.sys.Fs } {
     while !host_stand(mut h) { if !tool_read(mut h,s) { return false } }
     let file="${m.name}.png"
@@ -221,6 +224,7 @@ priv fn shoot(mut h:PlayHost,mut j:Journey,mut s:Surround,reads:std.sync.Channel
     let score=play.run_score(h.at,h.state)
     let level=if has_levels(h) { "\"level\":${h.at.level}," } else { "" }
     let spot=spot_json(h)
+    if close_seen(mut h) is .Some(seen) { spot.push("\"close_up\":$seen,") }
     let weather=weather_json(h)
     weather.push(story_json(h))
     m.line="{\"at\":\"${m.name}\",$level$spot$weather\"tick\":${h.state.tick},\"status\":\"${status_word(h.state.status)}\",\"score\":$score,\"digest\":\"${digest_word(h)}\",\"file\":\"$file\"}"
@@ -279,6 +283,7 @@ priv fn game_tool(o:Options,reads:std.sync.Channel<RegionJob>,builds:std.sync.Ch
     let h=game_stage(o,mut p,mut j,mut code) ?? return 3
     choose_spot(mut h,o.shadow_lamp)
     h.weather_transition=o.weather_transition
+    h.close=o.close_up
     h.story_calm=o.safe_fx
     if !own_restart(mut h,mut code,o.seed) { let _=code_end_tool(code,h); return 3 }
     let _=level_show(mut h,mut j)

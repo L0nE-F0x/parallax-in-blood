@@ -1,7 +1,8 @@
 // How convincingly characters move, in numbers and as film strips, without a graphics card.
-//   node browser/play/checks/gait.mjs [--engine DIR] [--model NAME=FILE:HEIGHT[:SPEED]]... [--only WORD] [--worst MM] [--trace FROM:TO] [--json OUT]
+//   node browser/play/checks/gait.mjs [--engine DIR] [--model NAME=FILE:HEIGHT[:SPEED]]... [--only WORD] [--worst MM] [--trace FROM:TO [--joints WORD]] [--json OUT]
 //   node browser/play/checks/gait.mjs --film OUT.png --model ... --scene walk|turn|stop|land|start|stand [--every 6] [--frames 12]
-// --worst also lists each step that slides further than that, and --trace every sole at every tick. DIR is another built engine with its own
+// --worst also lists each step that slides further than that, and --trace every sole at every tick,
+// with --joints also the joints whose name has that word, in mm. DIR is another built engine with its own
 // character maker, so the same command gives the numbers before and after a change. Needs bin/play and play-web. Distances are metres of the
 // world at the height given.
 //
@@ -150,9 +151,10 @@ class Measure{
     });
     if(!aloft&&walked>1e-5)R.floats.push(Math.max(0,lowest));
     const s=Math.sin(at.yaw),k=Math.cos(at.yaw),now=c.places.map((p,j)=>{const q=spot(rows,j*12,p);return [(q[0]*k+q[2]*s)*tall,q[1]*tall+at.y,(q[2]*k-q[0]*s)*tall];});
+    if(this.trace&&option('joints'))now.forEach((p,j)=>{if(c.skeleton.names[j].includes(option('joints')))this.trace('J',this.tick,label,c.skeleton.names[j].replace('\t','/'),p.map(v=>(v*1000).toFixed(0)).join(' '));});
     if(this.older)for(let j=0;j<now.length;j++){
       const d=Math.hypot(...[0,1,2].map(r=>now[j][r]-2*this.old[j][r]+this.older[j][r]));
-      if(d>R.kick){R.kick=d;R.where=c.skeleton.names[j];R.when=this.tick;}
+      if(d>R.kick){R.kick=d;R.where=c.skeleton.names[j].split('\t')[0];R.when=this.tick;}
     }
     if(!aloft&&c.shins.length)R.hips.push(c.shins.reduce((n,[a])=>n+now[a][1]-at.y,0)/c.shins.length);
     if(label==='rest'){R.box??=now.map(p=>[...p,...p]);now.forEach((p,j)=>{for(let r=0;r<3;r++){R.box[j][r]=Math.min(R.box[j][r],p[r]);R.box[j][r+3]=Math.max(R.box[j][r+3],p[r]);}});}

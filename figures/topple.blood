@@ -1,0 +1,115 @@
+namespace figures
+
+// A fall for a model that came without one: the knees give way, it sits down,
+// and the back follows. It ends on back, head and heels, as thick as the body
+// itself is there. What hangs on somebody, a pack, a cape or a second pair of
+// arms, carries nobody. Written once into samples, like the steps of teach.blood.
+priv const TOPPLE:u64 = 48
+
+/// How far trunk and head stand out behind the hips, without the few points that do so most.
+priv fn behind_hips(m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) -> [f64;2] {
+    let part:Vec<u8> = Vec.filled(m.joints,0u8)
+    for j in m.body.spine { part[j]=1 }
+    if m.body.hips>=0 { part[m.body.hips.to_u64()]=1 }
+    if m.body.head>=0 { part[m.body.head.to_u64()]=2 }
+    let hip=0.5*(at[m.body.legs[0].thigh][2]+at[m.body.legs[1].thigh][2])
+    let low=at[m.body.legs[0].thigh][1]-0.04
+    let bins=[[0u32;50];2]
+    let all=[0u32;2]
+    for v in 0u64..bones.len()/4 {
+        let top=0u64
+        for k in 1u64..4 { if weights[v*4+k]>weights[v*4+top] { top=k } }
+        let j=bones[v*4+top].to_u64()
+        if j>=m.joints || part[j]==0 { continue }
+        let q=carry3(load_pose(m.frames.view_of(),j*12),[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()])
+        if q[1]<low || q[2]>hip { continue }
+        let p=(part[j]-1).to_u64()
+        bins[p][bound((hip-q[2])*100.0,0.0,49.0).to_u64()]+=1
+        all[p]+=1
+    }
+    let out=[0.06f64,0.06]
+    for p in 0u64..2 {
+        if all[p]<8 { continue }
+        let sum=0u32
+        for k in 0u64..50 {
+            sum+=bins[p][k]
+            if sum*10>=all[p]*9 { out[p]=(k.to_f64()+1.0)*0.01; break }
+        }
+    }
+    [bound(out[0],0.03,0.2),bound(out[1],0.03,0.35)]
+}
+
+priv fn teach_fall(mut m:Model,thick:[f64;2]) {
+    if !m.takes[DIE].made || m.body.legs.len()!=2 { return }
+    let n=m.joints
+    let first=m.frames.len()/(n*12)
+    let rows:Vec<f32> = m.frames.view_of()[0..n*12].to_vec()
+    let legs=[limb_in(m,m.body.legs[0],rows.view_of(),0),limb_in(m,m.body.legs[1],rows.view_of(),0)]
+    let hips=between3(legs[0].hip,legs[1].hip,0.5)
+    let long=m.long
+    // A big head lifts the shoulders, a small one leans back until it lies as well.
+    let neck=if m.body.head>=0 { carry3(load_pose(rows.view_of(),m.body.head.to_u64()*12),m.bind[m.body.head.to_u64()])[1]-hips[1] } else { 0.3 }
+    let slope=bound((thick[1]-thick[0])/higher(0.1,neck+0.08),0.0,0.6)
+    let back=bound((thick[0]-thick[1])/0.15,0.0,0.35)
+    for f in 0u64..=TOPPLE {
+        let u=f.to_f64()/TOPPLE.to_f64()
+        let sit=bound(u/0.55,0.0,1.0)
+        let tip=bound((u-0.42)/0.40,0.0,1.0)
+        let jolt=bound((u-0.55)/0.20,0.0,1.0)
+        let flop=bound((u-0.82)/0.18,0.0,1.0)
+        let curl=soft(sit)*(1.0-soft((u-0.5)/0.32))
+        let pitch=(1.5707963-slope)*(0.24*soft(sit)+0.76*tip*tip)-0.05*4.0*flop*(1.0-flop)
+        let at=[hips[0],blend(hips[1],thick[0],sit*sit)+0.10*long*jolt*(1.0-jolt),hips[2]-0.50*long*soft(sit)]
+        let root=turn_at(posture(0.0,-pitch,0.0),hips,less(at,hips))
+        let slide=soft((u-0.45)/0.50)
+        let moves:Vec<[f64;12]> = Vec.filled(n,root)
+        let done=[engine.LegPose { hip:[0.0;3],knee:[0.0;3],ankle:[0.0;3],miss:0.0 };2]
+        let feet=[whole_pose();2]
+        for i in 0u64..2 {
+            let heel=legs[i].heel
+            let to=[hips[0]+(heel[0]-hips[0])*blend(1.0,1.35,slide),0.0,blend(heel[2],at[2]+0.95*long,slide)]
+            feet[i]=turn_at(posture(0.0,-1.05*slide,0.0),heel,less(to,heel))
+        }
+        for j in m.body.order {
+            let d=if m.parents[j]<0 { root } else { moves[m.parents[j].to_u64()] }
+            for i in 0u64..2 {
+                let (g,l)=(m.body.legs[i],legs[i])
+                if j==g.thigh {
+                    let (hip,knee,ankle)=(carry3(d,l.hip),carry3(d,l.knee),carry3(feet[i],l.ankle))
+                    let pole=plus(between3(hip,ankle,0.5),[0.12*(l.hip[0]-hips[0])/higher(0.01,(l.hip[0]-hips[0]).abs()),0.8,0.6],long)
+                    done[i]=engine.foot_leg(hip,pole,engine.SolePose { point:ankle },length3(less(l.knee,l.hip)),length3(less(l.ankle,l.knee)),0.0) catch { engine.FootingError { .. } => return }
+                    d=chain(turn_at(swing(less(knee,hip),less(done[i].knee,hip)),hip,[0.0;3]),d)
+                } else if j==g.shin {
+                    let (knee,ankle)=(done[i].knee,carry3(d,l.ankle))
+                    d=chain(turn_at(swing(less(ankle,knee),less(done[i].ankle,knee)),knee,[0.0;3]),d)
+                } else if j==g.ankle {
+                    d=feet[i]
+                    let gone=less(done[i].ankle,carry3(d,l.ankle))
+                    for r in 0u64..3 { d[r*4+3]+=gone[r] }
+                }
+            }
+            let spine=false
+            for v in m.body.spine { if v==j { spine=true } }
+            if spine || m.body.head==j.to_i32() {
+                let p=carry3(d,carry3(load_pose(rows.view_of(),j*12),m.bind[j]))
+                let q=if spine { 0.9*curl/m.body.spine.len().to_f64() } else { 0.35*curl-back*tip*tip }
+                d=chain(turn_at(posture(0.0,q,0.0),p,[0.0;3]),d)
+            }
+            for k in 0u64..m.body.arms.len() {
+                if j!=m.body.arms[k][0] { continue }
+                // Out to the side and then down beside the body.
+                let p=carry3(d,carry3(load_pose(rows.view_of(),j*12),m.bind[j]))
+                let side=if k==0 { 1.0f64 } else { -1.0f64 }
+                let wide=0.85*soft((u-0.05)/0.5)-0.15*soft((u-0.7)/0.3)
+                let out=turn_at(turn_from(plus([0.0;3],turn_dir(d,[0.0,0.0,1.0]),side*wide)),p,[0.0;3])
+                d=chain(turn_at(posture(0.0,0.20*tip-0.5*curl,0.0),p,[0.0;3]),chain(out,d))
+            }
+            moves[j]=d
+        }
+        for j in 0u64..n {
+            let now=chain(moves[j],load_pose(rows.view_of(),j*12))
+            for v in now { m.frames.push(v.to_f32()) }
+        }
+    }
+    m.takes[DIE]=Take { first,steps:TOPPLE,ticks:100,mode:m.takes[DIE].mode,stride:0.0,made:true }
+}

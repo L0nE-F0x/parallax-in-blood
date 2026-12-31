@@ -7,6 +7,9 @@ priv fn move_objects(mut s:State,mut near:Solids) {
     refresh_flow(mut s,near)
     let me=s.player.to_u64()
     let wet=uses(s,WATER)
+    let acts=uses(s,ACTING)
+    let partner=[0u32;128]
+    if acts { stage_acts(mut s,near); partner=partners(s) }
     for i in 0u64..s.count.to_u64() {
         let x=s.objects[i].x
         let y=s.objects[i].y
@@ -21,7 +24,7 @@ priv fn move_objects(mut s:State,mut near:Solids) {
             continue
         }
         if !present(s,i) { continue }
-        let jump=drive(mut s,near,i)
+        let jump=if partner[i]!=0 { perform(mut s,near,i,partner[i]); false } else if acts && s.parts.acting.by[i]!=0 { false } else if acts && is(s.parts.acting.off[i],STRAYED) { walk_back(mut s,near,i) } else { drive(mut s,near,i) }
         if near.land.hills { follow_land(mut s,near.land,i,x,z) }
         else if uses(s,BEDS) && faces(s,i) && s.motion[i]!=BOB && s.motion[i]!=FALL && s.home_y[i]<=0.0 { walk_bed(mut s,i) }
         if cycles(s,i) { cycle_hazard(mut s,i) }
@@ -35,6 +38,7 @@ priv fn move_objects(mut s:State,mut near:Solids) {
             s.step_z[i]=s.objects[i].z-z
         }
     }
+    if acts { carry_things(mut s) }
     spread(mut s,near.land)
     gather(s,mut near)
 }
@@ -60,6 +64,18 @@ priv fn set_heading(mut s:State,i:u64) {
     s.cos_yaw[i]=cos
 }
 
+/// Where a patrol, a loop or a circle has i at this moment of its way.
+priv fn path_point(s:State,i:u64) -> (f64,f64) {
+    let range=tenths(s.range[i])
+    if s.motion[i]==ORBIT {
+        let (sin,cos)=sin_cos(s.phase_of[i]+s.angle[i].to_f64()/360.0)
+        return (s.home_x[i]+sin*range,s.home_z[i]+cos*range)
+    }
+    let (sin,cos)=sin_cos(s.angle[i].to_f64()/360.0)
+    let d=if s.motion[i]==PATROL && s.phase_of[i]>range { range*2.0-s.phase_of[i] } else { s.phase_of[i] }
+    (s.home_x[i]+sin*d,s.home_z[i]+cos*d)
+}
+
 /// Moves one object. True when it jumped to another place.
 priv fn drive(mut s:State,near:Solids,i:u64) -> bool {
     if s.flash[i]>s.tick && s.role[i]==ENEMY && s.motion[i]!=STILL {
@@ -78,21 +94,20 @@ priv fn drive(mut s:State,near:Solids,i:u64) -> bool {
     let from_z=s.objects[i].z
     let jumped=false
     if motion==PATROL || motion==SCROLL {
-        let (sin,cos)=sin_cos(s.angle[i].to_f64()/360.0)
         s.phase_of[i]+=speed*DT
         let span=if motion==PATROL { range*2.0 } else { range }
         if s.phase_of[i]>=span {
             s.phase_of[i]=limit(s.phase_of[i]-span,0.0,span)
             jumped=motion==SCROLL
         }
-        let d=if motion==PATROL && s.phase_of[i]>range { span-s.phase_of[i] } else { s.phase_of[i] }
-        s.objects[i].x=s.home_x[i]+sin*d
-        s.objects[i].z=s.home_z[i]+cos*d
+        let (x,z)=path_point(s,i)
+        s.objects[i].x=x
+        s.objects[i].z=z
     } else if motion==ORBIT {
         s.phase_of[i]=wrap_turn(s.phase_of[i]+speed*DT/(TURN*larger(0.1,range)))
-        let (sin,cos)=sin_cos(s.phase_of[i]+s.angle[i].to_f64()/360.0)
-        s.objects[i].x=s.home_x[i]+sin*range
-        s.objects[i].z=s.home_z[i]+cos*range
+        let (x,z)=path_point(s,i)
+        s.objects[i].x=x
+        s.objects[i].z=z
         // The first tick jumps from the centre onto the circle.
         jumped=distance(s.objects[i].x-from_x,s.objects[i].z-from_z)>speed*DT*2.0+0.001
     } else if motion==SPIN {
@@ -103,7 +118,7 @@ priv fn drive(mut s:State,near:Solids,i:u64) -> bool {
         let rate=if s.speed[i]>0 { speed/larger(0.1,range*3.0) } else if is(s.live[i],STOPPED) { 0.0 } else { 0.4 }
         s.phase_of[i]=wrap_turn(s.phase_of[i]+rate*DT)
         let (_,cos)=sin_cos(s.phase_of[i])
-        s.objects[i].y=s.home_y[i]+range*0.5*(1.0-cos)
+        s.objects[i].y=bobs_at(s,i)+range*0.5*(1.0-cos)
     } else if motion==FALL {
         fall(mut s,near.land,i)
     } else if motion==TRACK {

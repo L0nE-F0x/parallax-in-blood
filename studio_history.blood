@@ -508,6 +508,14 @@ priv fn history_sounds(mut log:ChangeLog,b:SoundList,a:SoundList,scene:Layout) {
                 log.rows[at].related=[target,subject,0,0]
             }
         }
+        for t in scene.game.systems {
+            if t.kind!=play.ACTING { continue }
+            for k in 0u64..t.rows.len() {
+                let r=t.rows[k]
+                if r.len()<=9 || r[3]!=3 || r[9]!=id { continue }
+                binding_change(mut log,key,"uses_sound",if placement_exists(scene,r[0]) { r[0] } else { 0i32 },"$title   Acting $k",prior,saved)
+            }
+        }
     }
     for i in 0u64..CUE_NAMES.len() {
         if b.cues[i]!=a.cues[i] {

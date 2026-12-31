@@ -1,5 +1,7 @@
 # Parallax · Engine roadmap
 
+**Parallax Studio Beta 3, 31 December 2026.** Two people hand things over, talk, fall and get up. Characters made elsewhere get steady feet and hands. Replays look closely at a face or a hand, and sprites, drawings, fonts, maps and translations of other programs open.
+
 **Parallax Studio Beta 2, 31 December 2026.** Crowds with timetables, gated and flooding brooks, floors that carry, story lighting, effects for hits and blocks, editable menus and keys, and five more model formats join the first beta. The [new abilities](README.md) are listed in the readme.
 
 **Parallax Studio Beta 1, 30 December 2026.** [Ink and Proof](STUDIO.md) share a name-only blank project, construction grid, shape tray, optional landscape templates and local MCP setup. Welcome now opens the Hub. Ctrl+K finds commands and projects. Settings, About, signed local updates and two guided tours are in place. The [Workbench](STUDIO.md#arrange-the-workbench) now supports resizable panels, an expanded viewport, keyboard navigation, object search and exact numeric transforms. Named objects, nested groups and reversible multi-selection transforms now share stable IDs with MCP. The [agent rehearsal](tools/MCP.md#rehearse-an-agent-team) exercises the trusted lead and proposal-only workflow. The [browser SDK](BROWSER.md) now exports standalone games and static folders. Four games run on WebGL 2 and WebGPU. Three share a 120 Hz guest interface, including a skinned character on an authored GLB stage. Trusted writers can bootstrap games and require replay results before export. Studio can launch a standalone preview.
@@ -68,11 +70,11 @@ Decided by the creator on 29 December 2026, after the current version: nobody sh
 | --- | --- | --- |
 | 3D models | [GLB, glTF, VRM, FBX, COLLADA, OBJ, STL, PLY, 3MF and ZIP](STUDIO.md#models-from-other-programs). BLEND and USD through Blender | Faces and swinging parts of VRM |
 | Animation | Clips inside a GLB, FBX or COLLADA file, and files with clips only, BVH too, onto a character that is already in the project | |
-| Pictures and textures | [PNG, JPEG, WebP, TGA, BMP, PSD, EXR, HDR, KTX2 and DDS](tools/MCP.md#open-a-file-from-another-program), on a model or one of its materials, with the other maps of the set found by their names | SVG, BC7 in DDS |
+| Pictures and textures | [PNG, JPEG, WebP, TGA, BMP, PSD, EXR, HDR, KTX2, DDS and SVG](tools/MCP.md#open-a-file-from-another-program), on a model or one of its materials, with the other maps of the set found by their names | Letters inside an SVG |
 | Sound | WAV directly, MP3, OGG, FLAC, AIFF and M4A through ffmpeg | MP3 and OGG without ffmpeg |
-| Fonts | [TTF, OTF and WOFF](tools/MCP.md#open-a-file-from-another-program), one for titles and one for texts, on desktop and in the browser | WOFF2, letters beyond Western Europe |
-| 2D and level data | [Tiled and LDtk maps](tools/MCP.md#open-a-file-from-another-program) as placements with their values, again after each change | Sprite sheets and Aseprite files, hexagonal maps |
-| Text and tables | [CSV and JSON](tools/MCP.md#open-a-file-from-another-program) that place things or change their values | PO or CSV for translations, Ink or Yarn for dialogue |
+| Fonts | [TTF, OTF, WOFF and WOFF2](tools/MCP.md#open-a-file-from-another-program), one for titles and one for texts, on desktop and in the browser | Letters beyond Western Europe |
+| 2D and level data | [Tiled and LDtk maps](tools/MCP.md#open-a-file-from-another-program), square, isometric and hexagonal, as placements with their values, again after each change. [Aseprite files and sprite sheets](tools/MCP.md#open-a-file-from-another-program) as boards whose frames move | Sprites that turn to the camera |
+| Text and tables | [CSV and JSON](tools/MCP.md#open-a-file-from-another-program) that place things or change their values, PO and CSV as the [second language](tools/MCP.md#open-a-file-from-another-program) of a level | Ink or Yarn for dialogue, letters beyond plain Latin |
 | Video | None | MP4 and WebM for an intro or a screen in the world |
 
 How it should work:

@@ -1,0 +1,133 @@
+namespace figures
+
+// A mouth that says a line: each letter opens it as far as its sound does, and
+// words, commas and full stops close it. The rules know when somebody speaks,
+// a host lends the words as they are shown. Without them a mouth moves in even
+// syllables. Only looks, so another language never changes a game.
+priv const VOWELS:[(str,f64,f64);5] = [("aàáâãäåаяàαά",0.95,0.1),("eèéêëеёэεέη",0.60,0.45),("iyìíîïиыіιίj",0.32,0.65),("oòóôõöøоοόω",0.75,-0.55),("uùúûüуюυύw",0.34,-0.8)]
+priv const SHUT:str = "mbpмбпμβπ"
+priv const NARROW:str = "fvфвφ"
+priv const TICKS:f64 = 8.4          // a letter, some 14 of them in a second
+
+/// One sound: how far the mouth opens, how wide it is from -1 to 1, and for how many letters.
+@derive(Copy)
+priv struct Sound { open:f64 = 0.0, wide:f64 = 0.0, long:f64 = 1.0 }
+
+priv fn sounds_of(text:str) -> Vec<Sound> {
+    let out:Vec<Sound> = []
+    for c in text.chars() {
+        if out.len()>=600 { break }
+        let n:u32=c
+        if n>=65 && n<=90 { n+=32 }
+        // The other alphabets with capitals in one block before the small ones.
+        if n>=0x410 && n<=0x42f || n>=0x391 && n<=0x3a9 { n+=32 }
+        if n>=0xc0 && n<=0xde { n+=32 }
+        out.push(sound_of(n))
+    }
+    out
+}
+
+priv fn has_letter(list:str,n:u32) -> bool { for c in list.chars() { if c==n { return true } } ; false }
+
+priv fn sound_of(n:u32) -> Sound {
+    if n==32 || n==10 || n==39 || n==45 { return Sound { open:0.12,long:0.7 } }
+    if n==44 || n==58 || n==59 || n==0x3001 || n==0xff0c { return Sound { long:3.0 } }
+    if n==46 || n==33 || n==63 || n==0x3002 || n==0xff01 || n==0xff1f || n==0x2026 { return Sound { long:5.0 } }
+    for (list,open,wide) in VOWELS { if has_letter(list,n) { return Sound { open,wide } } }
+    if has_letter(SHUT,n) { return Sound {} }
+    if has_letter(NARROW,n) { return Sound { open:0.10,wide:0.2 } }
+    // One sign for a whole syllable. Which one it is hardly shows on a mouth.
+    if n>=0x2e80 { return Sound { open:0.25+0.65*unlike(n),wide:1.2*unlike(n+7)-0.6,long:2.2 } }
+    if n<48 { return Sound { open:0.1,long:0.5 } }
+    Sound { open:0.24,wide:0.15 }
+}
+
+/// The mouth at a tick of a line that has `lasts` ticks: how far open and how wide.
+priv fn mouth_at(line:Vec<Sound>,since:f64,lasts:f64,id:u32) -> [f64;2] {
+    if since<0.0 || since>=lasts { return [0.0;2] }
+    if line.is_empty() {
+        // Nobody lent the words.
+        let n=(since/21.0).to_u32()
+        if since>0.86*lasts || luck(id,n,11)<0.12 { return [0.0;2] }
+        let u=since/21.0-n.to_f64()
+        return [4.0*u*(1.0-u)*(0.3+0.6*luck(id,n,12)),1.2*luck(id,n,13)-0.6]
+    }
+    let all=0.0f64
+    for s in line { all+=s.long }
+    let rate=higher(1.0/TICKS,all/higher(1.0,0.96*lasts))
+    let at=since*rate
+    for s in line {
+        if at<s.long {
+            // A sound is reached after a part of it and held, long pauses are closed.
+            return [s.open,s.wide]
+        }
+        at-=s.long
+    }
+    [0.0;2]
+}
+
+priv const LIPS:f64 = 0.02          // model heights. A mouth that is higher than this has a face on it
+
+/// Only a flat patch of lips can open by its size. Skin of a face would be torn out of it, so such a
+/// joint moves like a jaw when its skin hangs below it, and else the head nods.
+priv fn read_mouth(mut m:Model,at:Vec<[f64;3]>,bind:[f32],bones:[u8],weights:[u16]) {
+    if m.body.mouth<0 { return }
+    let j=m.body.mouth.to_u64()
+    let stands=load_pose(m.frames.view_of(),j*12)
+    let up=unit3([stands[1],stands[5],stands[9]],[0.0,1.0,0.0])
+    // Lips are tilted onto the face. The joint of a mesh with other axes says nothing about that.
+    if up[1]<0.7 { up=[0.0,1.0,0.0] }
+    let back=undo(stands)
+    m.lip_up=turn_dir(back,up)
+    m.lip_side=turn_dir(back,beside([1.0,0.0,0.0],up,[1.0,0.0,0.0]))
+    let (low,high,sum,count)=(1e9f64,-1e9f64,0.0f64,0.0f64)
+    for v in 0u64..bones.len()/4 {
+        for i in 0u64..4 {
+            if bones[v*4+i].to_u64()!=j || weights[v*4+i]<6554 { continue }
+            let q=carry3(stands,[bind[v*8].to_f64(),bind[v*8+1].to_f64(),bind[v*8+2].to_f64()])
+            let h=dot3(less(q,at[j]),up)
+            low=lower(low,h)
+            high=higher(high,h)
+            sum+=h
+            count+=1.0
+        }
+    }
+    if count>0.0 && high-low<=LIPS { return }
+    if m.body.jaw<0 && count>0.0 && sum<0.0 { m.body.jaw=m.body.mouth }
+    m.body.mouth= -1
+}
+
+/// Open a mouth that has a joint, by its size or by the jaw.
+priv fn speak(m:Model,mut rows:[f32],mouth:[f64;2]) {
+    if mouth[0]<=0.002 { return }
+    let h=if m.body.head>=0 { m.body.head.to_u64() } else { return }
+    if m.body.mouth>=0 {
+        let j=m.body.mouth.to_u64()
+        let mine=load_pose(rows,j*12)
+        let p=carry3(mine,m.bind[j])
+        // Its own directions, so that one which is tilted onto a face opens along the skin.
+        let up=unit3(turn_dir(mine,m.lip_up),[0.0,1.0,0.0])
+        let side=unit3(turn_dir(mine,m.lip_side),[1.0,0.0,0.0])
+        // The lower lip falls, the upper one hardly rises.
+        let s=whole_pose()
+        let (a,b)=(7.0*mouth[0],bound(0.28*mouth[1]-0.10*mouth[0],-0.4,0.3))
+        for r in 0u64..3 {
+            for c in 0u64..3 { s[r*4+c]+=a*up[r]*up[c]+b*side[r]*side[c] }
+            s[r*4+3]=-(a*up[r]*dot3(up,p)+b*side[r]*dot3(side,p))
+        }
+        store_pose(mut rows,j*12,chain(s,mine))
+        return
+    }
+    if m.body.jaw<0 { return }
+    let j=m.body.jaw.to_u64()
+    let p=carry3(load_pose(rows,j*12),m.bind[j])
+    // The left of the model as the head carries it, whichever way its mesh was made.
+    let side=unit3(turn_dir(chain(load_pose(rows,h*12),undo(load_pose(m.frames.view_of(),h*12))),[1.0,0.0,0.0]),[1.0,0.0,0.0])
+    let d=turn_at(turn_from(plus([0.0;3],side,0.30*mouth[0])),p,[0.0;3])
+    let below:Vec<bool> = Vec.filled(m.joints,false)
+    for i in m.body.order {
+        let up=m.parents[i]
+        below[i]=i==j || (up>=0 && below[up.to_u64()])
+        if below[i] { store_pose(mut rows,i*12,chain(d,load_pose(rows,i*12))) }
+    }
+}

@@ -1,0 +1,174 @@
+namespace play
+
+// Two people, a gem and a table. 1 is the player far away, 2 and 3 are people
+// of 1.8 m and 1.3 m, 4 is the gem and 5 a solid table 80 cm high.
+priv fn stage_of_two(move rows:Vec<Vec<i32>>) -> Doc {
+    let d=Doc {}
+    d.settings[19]=0
+    let _=add(mut d,PLAYER,-20,0,1,2)
+    let _=add(mut d,ALLY,0,0,1,2)
+    let _=add(mut d,SCENERY,0,5,1,2)
+    let _=add(mut d,SCENERY,1,1,3,1)
+    let _=add(mut d,WALL,4,5,0,1)
+    put(mut d,2,12,90)
+    put(mut d,3,12,65)
+    put(mut d,4,12,20)
+    put(mut d,5,12,80)
+    for i in [2i32,3] { put(mut d,i,2,STILL); put(mut d,i,11,OPTIONAL) }
+    d.systems.push(Table { kind:ACTING,rows:move rows })
+    d
+}
+
+/// who, phase, at, does, thing, to, hand, long, text, sound
+priv fn deed(who:i32,at:i32,does:i32,thing:i32,to:i32) -> Vec<i32> { [who,0,at,does,thing,to,0,0,0,0] }
+
+priv fn acting_words(d:Doc) -> str {
+    let out=""
+    for i in check(d) { if i.code=="acting" { out.push(i.message); out.push("|") } }
+    out
+}
+
+priv fn gem_of(s:State) -> (u32,i32) { (s.parts.acting.by[3],(s.parts.acting.deed[3]%8).to_i32()) }
+
+test "somebody walks up to the other one, both turn, and a thing goes from hand to hand onto a table" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,10,TO_GIVE,4,3),deed(3,10,TO_PUT,4,5)])
+    let s=begin(d)
+    assert gem_of(s)==(2u32,CARRIED) && !is_solid(s,3)
+    let seen=[false;4]
+    let apart_=0.0f64
+    for k in 0i32..2400 {
+        let was=s.objects[3]
+        assert step(mut s,0,0,0)
+        let (by,what)=gem_of(s)
+        if by!=0 { seen[what.to_u64()]=true }
+        // Never a jump, in anybody's hands.
+        assert distance(s.objects[3].x-was.x,s.objects[3].z-was.z)<0.05 && (s.objects[3].y-was.y).abs()<0.05
+        if by==3 && apart_==0.0 {
+            apart_=gap_of(s,1,2)
+            // Face to face.
+            let toward=atan2(s.objects[2].x-s.objects[1].x,s.objects[2].z-s.objects[1].z)
+            assert turned_by(s.objects[1].yaw,-toward).abs()<0.1 && turned_by(turned_by(s.objects[2].yaw,TURN/2.0),-toward).abs()<0.1
+        }
+    }
+    assert seen[1]==false && seen[2] && seen[3]
+    std.r#test.assert_eq("$apart_ m apart instead of ${arm_apart(s,1,2)}",near_to(apart_,arm_apart(s,1,2),0.06),true)
+    assert gem_of(s)==(0u32,CARRIED) && near_to(s.objects[3].y,0.8,0.001)
+    let b=block_of(s,4)
+    assert stands_in(b,s.objects[3].x,s.objects[3].z,0.0)
+    assert s.parts.acting.doing==[0u32;128]
+}
+
+test "it makes no difference who of two people comes first in the file" {
+    let d=stage_of_two([deed(3,0,TO_HOLD,4,0),deed(3,10,TO_GIVE,4,2),deed(2,10,TO_PUT,4,5)])
+    let s=begin(d)
+    let faced=false
+    for _ in 0i32..2400 {
+        assert step(mut s,0,0,0)
+        if gem_of(s)==(3u32,GIVEN) && s.tick-s.parts.acting.from[3]>140 {
+            faced=true
+            let toward=atan2(s.objects[2].x-s.objects[1].x,s.objects[2].z-s.objects[1].z)
+            assert turned_by(s.objects[1].yaw,-toward).abs()<0.1
+        }
+    }
+    assert faced && gem_of(s)==(0u32,CARRIED) && near_to(s.objects[3].y,0.8,0.001)
+}
+
+test "a thing on the floor is picked up first, by whom it takes" {
+    let d=stage_of_two([deed(2,0,TO_GIVE,4,3)])
+    let s=begin(d)
+    let taken=0i32
+    for k in 0i32..1800 {
+        assert step(mut s,0,0,0)
+        if gem_of(s)==(2u32,TAKEN) { taken+=1; if taken<20 { assert s.objects[3].y==0.0 } }
+    }
+    assert taken>=100 && gem_of(s)==(3u32,CARRIED)
+}
+
+test "who falls lets go, lies still and gets up again" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,10,TO_FALL,0,0),deed(2,11,TO_GO,0,3),deed(2,40,TO_RISE,0,0)])
+    let s=begin(d)
+    let _=hold(mut s,122,0,0,0)
+    assert gem_of(s).0==0 && s.objects[3].y==0.0 && lying(s,1).0==1 && s.objects[1].flags/256==7 && (s.objects[1].flags&32)!=0
+    let at=s.objects[1]
+    let _=hold(mut s,350,0,0,0)
+    assert s.objects[1].x==at.x && s.objects[1].z==at.z && lying(s,1).0==1
+    let _=hold(mut s,140,0,0,0)
+    assert lying(s,1).0==2 && near_to(lying(s,1).1,0.5,0.1) && s.objects[1].x==at.x
+    let _=hold(mut s,1200,0,0,0)
+    // Then it goes where it was asked to go while it lay there.
+    assert lying(s,1)==(0,0.0) && near_to(gap_of(s,1,2),arm_apart(s,1,2),0.06)
+}
+
+test "the player takes a thing only when they are there, and a line has a speaker and a listener" {
+    let line=deed(2,0,TO_SAY,0,3)
+    line[A_TEXT]=7
+    line[A_LONG]=20
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),line,deed(2,30,TO_GIVE,4,1)])
+    d.items[0].x=0
+    d.items[0].z=-3
+    put(mut d,2,5,1)
+    let s=begin(d)
+    let events=hold(mut s,2,0,0,0)
+    assert s.message==7 && count_of(events,E_MESSAGE)==1
+    let v=voice_of(s) ?? { assert false; Voice {} }
+    assert v.by==1 && v.to==2 && v.text==7 && v.lasts==240 && speaker(s)==.Some(1u64) && watched(s,1)==2 && watched(s,2)==1
+    let _=hold(mut s,260,0,0,0)
+    assert voice_of(s).is_none() && speaker(s)==.Some(1u64)==false
+    let _=hold(mut s,1300,0,0,0)
+    assert gem_of(s).0==1
+    // It stays in the player's hand, wherever they go.
+    let _=hold(mut s,120,100,0,0)
+    assert distance(s.objects[3].x-s.objects[0].x,s.objects[3].z-s.objects[0].z)<1.0
+}
+
+test "an acting table survives a payload and a save at any tick, and damage is refused" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,5,TO_GIVE,4,3),deed(3,5,TO_PUT,4,0),deed(3,80,TO_FALL,0,0),deed(3,100,TO_RISE,0,0)])
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let (again,_)=unpack(bytes) ?? { assert false; return }
+    assert again.systems[0].rows==d.systems[0].rows
+    let s=begin(d)
+    let side=State {}
+    for k in 0i32..1600 {
+        assert step(mut s,0,0,0)
+        if k%37==0 {
+            assert load(mut side,dump(s),bytes)
+            for _ in 0i32..3 { assert step(mut side,0,0,0) }
+        }
+    }
+    // The last copy goes on exactly like the original.
+    let copy=State {}
+    assert load(mut copy,dump(s),bytes)
+    let _=hold(mut copy,200,20,0,0)
+    let _=hold(mut s,200,20,0,0)
+    assert digest(copy)==digest(s)
+    for n in 0i32..9 {
+        let t=begin(d)
+        let _=hold(mut t,300,0,0,0)
+        let good=State {}
+        assert load(mut good,dump(t),bytes)
+        match n {
+            0 => { t.parts.acting.by[3]=200 }
+            1 => { t.parts.acting.by[1]=3 }
+            2 => { t.parts.acting.down[0]=1 }
+            3 => { t.parts.acting.rows[3]=1 }
+            4 => { t.parts.acting.done[3]=1 }
+            5 => { t.parts.acting.lasts[5]=9 }
+            6 => { t.parts.acting.voice_at=t.tick+1 }
+            7 => { t.parts.acting.doing[2]=1 }
+            _ => { t.parts.acting.turn[3]=9.0 }
+        }
+        std.r#test.assert_eq("damage $n is taken",load(mut good,dump(t),bytes),false)
+    }
+}
+
+test "the check says what cannot be acted" {
+    assert acting_words(stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,10,TO_GIVE,4,3)]))==""
+    assert acting_words(stage_of_two([deed(5,0,TO_HOLD,4,0)])).contains("which is a wall")
+    assert acting_words(stage_of_two([deed(2,0,TO_HOLD,3,0)]))==""
+    assert acting_words(stage_of_two([deed(2,0,TO_HOLD,0,0)])).contains("needs a thing")
+    assert acting_words(stage_of_two([deed(2,0,TO_HOLD,5,0)])).contains("by hand")
+    assert acting_words(stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,1,TO_GIVE,4,5)])).contains("no hands")
+    assert acting_words(stage_of_two([deed(1,0,TO_FALL,0,0)])).contains("moves the player")
+    assert acting_words(stage_of_two([deed(2,0,TO_SAY,0,0)])).contains("says nothing")
+    assert acting_words(stage_of_two([deed(9,0,TO_LOOK,0,2)])).contains("no placement")
+}

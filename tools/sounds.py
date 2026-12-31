@@ -214,6 +214,9 @@ def samples(raw):
 
 def by_ffmpeg(tool, raw, form, seconds, *more):
     """The file as WAV. ffmpeg sees only the bytes, opens nothing and writes no more than `seconds`."""
+    cut = silence(without_tags(raw) or b"") if form == "mp3" else None
+    if cut:         # From a pipe ffmpeg leaves the silence at the end, and below 32000 Hz some at the start.
+        more = ("-af", f"atrim=start_sample={cut[0]}" + (f":end_sample={cut[1]}" if cut[1] else "") + ",asetpts=PTS-STARTPTS", *more)
     with tempfile.TemporaryDirectory(prefix="px-sound-") if form == "m4a" else contextlib.nullcontext() as folder:
         source = "pipe:0"
         if folder:      # Its table of contents is often at the end, so ffmpeg has to jump about in it.
@@ -221,7 +224,7 @@ def by_ffmpeg(tool, raw, form, seconds, *more):
             with open(source, "xb") as f:
                 f.write(raw)
         run = subprocess.run([tool, "-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "pipe,file" if folder else "pipe", "-f", "mov" if folder else form,
-                              *(["-enable_drefs", "0", "-use_absolute_path", "0"] if folder else []), "-i", source,
+                              *(["-enable_drefs", "0", "-use_absolute_path", "0"] if folder else []), *(["-flags2", "+skip_manual"] if cut else []), "-i", source,
                               "-map", "0:a:0", "-t", str(seconds), *more, "-c:a", "pcm_s16le", "-bitexact", "-f", "wav", "pipe:1"],
                              input=b"" if folder else raw, capture_output=True, timeout=300)
     if run.returncode or not run.stdout:
@@ -263,6 +266,8 @@ def convert(raw, file, kind):
             raise ValueError(f"ffmpeg did not finish with {file}.") from None
         check(found, f"ffmpeg gave no usable WAV for {file}.")
         done = f"{form.upper()} to 16 bit WAV with ffmpeg, {found[0]} Hz"
+        if form == "mp3" and not silence(without_tags(raw) or b""):
+            done += ". This MP3 does not say how much silence its encoder added, so it can start up to 0.05 s late and leave a gap in a loop. OGG and WAV keep their time"
     rate, channels, pcm, _ = found
     check(pcm, f"{file} contains no sound.")
     in_time(file, kind, len(pcm) / (2 * channels * rate))
@@ -285,22 +290,90 @@ def without_tags(raw):
             return raw if known(raw) == "mp3" and raw[:3] != b"ID3" else None
 
 
-def gapless(raw):
-    """Does the first frame of an MP3 without tags say how much silence its encoder added? Without that a loop has a gap."""
+def words_of(raw):
+    """What a sound file says about its title, its maker and its rights, as one line. A damaged one says nothing."""
+    found, form = {}, known(raw)
+
+    def tell(key, text):
+        text = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", text).split())[:400].rstrip(".")
+        if text and key:
+            found.setdefault(key, text)
+
+    def comments(at):       # Of Vorbis, Opus and FLAC.
+        at += 4 + int.from_bytes(raw[at:at + 4], "little")
+        for _ in range(min(int.from_bytes(raw[at:at + 4], "little"), 200)):
+            size = int.from_bytes(raw[at + 4:at + 8], "little")
+            key, _, text = raw[at + 8:at + 8 + min(size, 2000)].decode("utf-8", "replace").partition("=")
+            tell({"title": "title", "artist": "by", "copyright": "rights", "license": "licence", "licence": "licence"}.get(key.lower()), text)
+            at += 4 + size
+    if raw[:3] == b"ID3" and len(raw) > 10:
+        size = lambda b, bits: sum(v << bits * (3 - i) for i, v in enumerate(b))    # noqa: E731
+        at, end, newest = 10, min(10 + size(raw[6:10], 7), len(raw)), raw[3] == 4
+        while raw[3] in (3, 4) and at + 10 < end and raw[at:at + 4].isalnum():
+            name, long = raw[at:at + 4], size(raw[at + 4:at + 8], 7 if newest else 8)
+            body = raw[at + 10:at + 10 + min(long, 4000)]
+            at += 10 + long
+            if name[:1] == b"T" and body:
+                text = body[1:].decode({1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(body[0], "latin-1"), "replace")
+                key = {b"TIT2": "title", b"TPE1": "by", b"TCOP": "rights"}.get(name)
+                if name == b"TXXX":
+                    own, _, text = text.partition("\0")
+                    key = "licence" if own.lower().strip("\ufeff") in ("license", "licence") else None
+                tell(key, text.strip("\ufeff\0"))
+            elif name == b"WCOP":
+                tell("licence", body.decode("latin-1"))
+    elif form == "ogg":
+        for mark in (b"\x03vorbis", b"OpusTags"):
+            if 0 < (at := raw.find(mark, 0, 4096)):
+                comments(at + len(mark))
+                break
+    elif form == "flac":
+        at = 4
+        while at + 4 < len(raw):
+            size = int.from_bytes(raw[at + 1:at + 4], "big")
+            if raw[at] & 127 == 4:
+                comments(at + 4)
+            if raw[at] & 128:
+                break
+            at += 4 + size
+    elif form == "wav" and 0 < (at := raw.find(b"INFO")) and raw[at - 8:at - 4] == b"LIST":
+        end = min(at - 4 + int.from_bytes(raw[at - 4:at], "little"), len(raw))
+        at += 4
+        while at + 8 < end:
+            size = int.from_bytes(raw[at + 4:at + 8], "little")
+            tell({b"INAM": "title", b"IART": "by", b"ICOP": "rights"}.get(raw[at:at + 4]), raw[at + 8:at + 8 + min(size, 2000)].decode("utf-8", "replace"))
+            at += 8 + size + (size & 1)
+    told = [found.get("title"), "By " + found["by"] if "by" in found else None, found.get("rights"), found.get("licence")]
+    return ". ".join(t for t in told if t) if found.keys() - {"title"} else ""
+
+
+def silence(raw):
+    """What the first frame of an MP3 without tags says about the silence that its encoder added: (the first sample of the sound,
+    the one after its last or 0 if the file does not say it), or None. Without that a loop has a gap."""
     if len(raw) < 200 or known(raw) != "mp3":
-        return False
+        return None
     newest, mono = raw[1] >> 3 & 3 == 3, raw[3] >> 6 == 3
     at = 4 + (2 if not raw[1] & 1 else 0) + ((17 if mono else 32) if newest else (9 if mono else 17))
     if raw[at:at + 4] not in (b"Xing", b"Info"):
-        return False
+        return None
     flags = int.from_bytes(raw[at + 4:at + 8], "big")
+    frames = int.from_bytes(raw[at + 8:at + 12], "big") if flags & 1 else 0
     at += 8 + 4 * (flags & 1) + 4 * (flags >> 1 & 1) + 100 * (flags >> 2 & 1) + 4 * (flags >> 3 & 1)
     # 9 bytes name the encoder, and the delay is 12 bits at 21.
-    return raw[at:at + 1].isalpha() and int.from_bytes(raw[at + 21:at + 23], "big") >> 4 > 0
+    both = int.from_bytes(raw[at + 21:at + 24], "big")
+    if not raw[at:at + 1].isalpha() or not both >> 12:
+        return None
+    # A decoder adds 529 samples of its own at the start.
+    begin, end = (both >> 12) + 529, frames * (1152 if newest else 576) - (both & 4095) + 529
+    return begin, end if end > begin else 0
+
+
+def gapless(raw):
+    return silence(raw) is not None
 
 
 def references(raw):
-    """(sound, rule index or None for soundtrack, action) for each scene reference."""
+    """(sound, index, action) for each scene reference. The index is that of a rule, for "say" that of an acting row, and None for the soundtrack."""
     lines = raw.decode("ascii").splitlines()
     if not lines or lines[0] != "PARALLAX 6":
         return
@@ -312,12 +385,19 @@ def references(raw):
         action = ACTIONS.get(row[3])
         if action and row[5] > 0:
             yield row[5], i, action
+    # What somebody says. The section stands behind everything that is counted in line 2, so no text is taken for it.
+    for at in range(4 + sum(map(int, lines[2].split()[:5])), len(lines)):
+        if head := re.fullmatch("@acting ([1-9][0-9]{0,3})", lines[at]):
+            for i, line in enumerate(lines[at + 1:][:int(head[1])]):
+                row = line.split()
+                if len(row) > 9 and row[3] == "3" and int(row[9]) > 0:
+                    yield int(row[9]), i, "say"
 
 
 def named(raw):
     """(sound, what names it, action) for every sound used by a scene."""
     for ident, index, action in references(raw):
-        yield ident, "the setting soundtrack" if index is None else f"rule {index}", action
+        yield ident, "the setting soundtrack" if index is None else f"{'acting' if action == 'say' else 'rule'} {index}", action
 
 
 def shipped(doc, scenes):

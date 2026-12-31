@@ -239,6 +239,12 @@ pub fn sound_words(path:str) -> str {
     let name=parts[parts.len()-1].clone()
     let end=name.len()
     for i in 0u64..name.len() { if name.byte(i)==46 { end=i } }
+    // An imported file ends in _ and 16 digits of its content, which nobody wants to read.
+    if end>17 && name.byte(end-17)==95 {
+        let digits=true
+        for i in end-16..end { let c=name.byte(i); if !(c>=48 && c<=57 || c>=97 && c<=102) { digits=false } }
+        if digits { end-=17 }
+    }
     let out=name[0..end].clone().replace("_"," ").replace("-"," ")
     out.trim().clone()
 }

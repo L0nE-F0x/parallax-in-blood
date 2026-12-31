@@ -1,0 +1,144 @@
+namespace figures
+
+// Getting up again. No clip shows it and no two models lie the same way, so it
+// is made: from where the fall ended to sitting, or onto hands and knees for
+// somebody who lies on the face, then up over both feet with a hand on the
+// ground, and into the standing pose. Feet are put down and stay.
+@derive(Copy)
+priv struct Fallen {
+    hips:[f64;3] = [0.0;3]
+    feet:[[f64;3];2] = [[0.0;3];2]
+    prone:bool = false
+}
+
+priv fn read_fallen(m:Model,rows:[f32]) -> Fallen {
+    let o=Fallen {}
+    for i in 0u64..2 {
+        let l=limb_in(m,m.body.legs[i],rows,0)
+        o.hips=plus(o.hips,l.hip,0.5)
+        let p=sole_at(l,0.5)
+        o.feet[i]=[p[0],0.0,p[2]]
+    }
+    let j=if m.body.spine.is_empty() { m.body.legs[0].thigh } else { m.body.spine[m.body.spine.len()-1] }
+    let turn_=chain(load_pose(rows,j*12),undo(load_pose(m.frames.view_of(),j*12)))
+    o.prone=turn_dir(turn_,[0.0,0.0,1.0])[1]<0.0
+    o
+}
+
+/// The body on the way up, `u` from 0 to 1: a bend of the standing pose, and its
+/// hands. Feet are set down in front of the hips, the body goes up over them, and
+/// two steps bring it back to where the rules have it.
+priv fn rise_bend(m:Model,f:Fig,limbs:[Limb;4],u:f64) -> (Bend,[Reach;2]) {
+    let low=f.low
+    let stand=between3(limbs[0].hip,limbs[1].hip,0.5)
+    let home=between3(sole_at(limbs[0],0.5),sole_at(limbs[1],0.5),0.5)
+    let long=m.long
+    let (w1,w2,w3)=(glide((u-0.32)/0.28),glide((u-0.52)/0.30),glide((u-0.70)/0.28))
+    // Height and place of the hips, bend of the back. First it sits, or is on hands and knees.
+    let knees=0.5*(low.feet[0][2]+low.feet[1][2])+0.50*long
+    let first=if low.prone { [0.52*stand[1],knees,1.25] } else { [bound(low.hips[1],0.05,0.16),low.hips[2],-0.10+0.50*soft((u-0.10)/0.20)] }
+    let set=first[1]+(if low.prone { 0.10 } else { 0.50 })*long
+    let crouch=[0.42*stand[1],set-0.16*long,1.0]
+    let over=[stand[1],set+stand[2]-home[2],0.0]
+    let q=between3(between3(first,crouch,w1),over,w2)
+    let b=Bend { drop:0.14*long*w1,rise:q[0]-stand[1],ahead:blend(q[1],stand[2],w3)-stand[2] }
+    b.spine[0]=q[2]
+    b.nod[0]= -0.35*q[2]
+    b.side=blend(low.hips[0]-stand[0],0.0,w1)
+    for i in 0u64..2 {
+        // One foot after the other, and the same again on the way back.
+        let to=sole_at(limbs[i],0.5)
+        let late=0.10*i.to_f64()
+        let (k,j)=(glide((u-0.14-late)/0.18),glide((u-0.70-1.4*late)/0.15))
+        let there=[to[0],0.0,set]
+        let at=between3(between3(low.feet[i],there,k),[to[0],0.0,to[2]],j)
+        let (one,two)=(length3(less(there,low.feet[i])),(to[2]-set).abs())
+        at[1]=4.0*(lower(0.10*long,0.5*one)*k*(1.0-k)+lower(0.12*long,0.5*two)*j*(1.0-j))
+        // While it sits a leg never comes out of a straight line, that would throw the knee up.
+        let (hip,ankle)=(limbs[i].hip,limbs[i].ankle)
+        let (dy,dz)=(at[1]+ankle[1]-to[1]-hip[1]-b.rise,at[2]+ankle[2]-to[2]-hip[2]-b.ahead)
+        let d=(dy*dy+dz*dz).sqrt()
+        let near=0.88*long
+        if d>near {
+            let less_=near+(d-near)/(1.0+(d-near)/(0.10*long))
+            at[2]-=(1.0-w1)*(if dz<0.0 { -1.0 } else { 1.0 })*(dz.abs()-higher(0.0,less_*less_-dy*dy).sqrt())
+        }
+        let moves=(k>0.0 && k<1.0) || (j>0.0 && j<1.0)
+        b.feet[i]=Step { hold:1.0,at,weight:0.5,floor:if moves { -1000.0 } else { 0.0 },plant:if moves { 0.0 } else { 1.0 } }
+    }
+    let hands=[Reach {};2]
+    if m.hands.len()==2 {
+        for h in 0u64..2 {
+            let side=m.hands[h].side
+            // Behind it when it sits up, in front of it otherwise. They stay there until they let go.
+            let x=side*((side*shoulder_x(m,h)).abs()+0.05)
+            let z=if low.prone { first[1]+0.62*long } else { first[1]-0.20 }
+            // On the ground from the first tick on. The way there is part of what is left of the fall.
+            let on=1.0-soft((u-(if low.prone { 0.46 } else { 0.34 })-0.08*h.to_f64())/0.16)
+            hands[h]=Reach { at:[x,0.012,z],out:[0.0,-1.0,0.0],way:[0.45*side,0.0,if low.prone { 1.0 } else { -0.6 }],hold:on }
+        }
+    }
+    (b,hands)
+}
+
+priv fn shoulder_x(m:Model,h:u64) -> f64 { carry3(load_pose(m.frames.view_of(),m.hands[h].upper*12),m.bind[m.hands[h].upper])[0] }
+
+/// The pose of somebody who gets up, in place of a clip.
+priv fn rise_pose(m:Model,f:Fig,u:f64,mut out:[f32]) {
+    made_pose(m,f,u,mut out)
+    // What is left of lying there is gone before it stands, however short the rise is.
+    shift_pose(m,f.from.view_of(),higher(f.fade_at.to_f64(),f.fade*u/0.5),f.fade,mut out)
+}
+
+priv fn made_pose(m:Model,f:Fig,u:f64,mut out:[f32]) {
+    take_pose(m,IDLE,cycle_of(m,IDLE,f.id,f.stood,0.0),mut out)
+    let limbs=[Limb {};4]
+    for i in 0u64..2 { limbs[i]=limb_in(m,m.body.legs[i],out,0) }
+    let (b,hands)=rise_bend(m,f,limbs,u)
+    bend(m,mut out,b,[])
+    if m.hands.len()==2 { for h in 0u64..2 { let _=arm_to(m,mut out,h,hands[h]) } }
+}
+
+/// The last tick: how it was drawn then and a tick earlier. It stands from here on.
+priv fn end_rise(mut f:Fig,m:Model) -> (Vec<f32>,Vec<f32>) {
+    let old=Vec.filled(m.joints*12,0.0f32)
+    let was=Vec.filled(m.joints*12,0.0f32)
+    rise_pose(m,f,f.up,mut old.view_of_mut())
+    f.stood-=1
+    f.fade_at-=1
+    rise_pose(m,f,higher(0.0,f.up-f.went_up),mut was.view_of_mut())
+    f.stood+=1
+    f.up= -1.0
+    f.shown=IDLE
+    f.clip=IDLE
+    f.age=f.stood
+    f.from=[]
+    (move old,move was)
+}
+
+/// Where in its fall somebody is about as high in all joints as in this pose, in ticks.
+priv fn like_fall(m:Model,rows:Vec<f32>) -> i32 {
+    let t=m.takes[DIE]
+    let (best,least)=(0u64,1e9f64)
+    for k in 0u64..=t.steps {
+        let sum=0.0f64
+        for j in 0u64..m.joints {
+            let d=carry3(load_pose(rows.view_of(),j*12),m.bind[j])[1]-carry3(load_pose(m.frames.view_of(),((t.first+k)*m.joints+j)*12),m.bind[j])[1]
+            sum+=d*d
+        }
+        if sum<least-1e-9 { least=sum; best=k }
+    }
+    (best*t.ticks/t.steps).to_i32()
+}
+
+/// The first tick: what lies or still falls there, and what it lacks of the made pose.
+priv fn start_rise(mut f:Fig,m:Model) {
+    let n=m.joints*12
+    let old=Vec.filled(n,0.0f32)
+    clip_pose(m,f,mut old.view_of_mut())
+    f.low=read_fallen(m,old.view_of())
+    f.stood=0
+    let now=Vec.filled(n,0.0f32)
+    made_pose(m,f,0.0,mut now.view_of_mut())
+    f.from=shift_between(m,old.view_of(),old.view_of(),now.view_of(),now.view_of())
+}

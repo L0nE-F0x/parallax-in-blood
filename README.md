@@ -1,8 +1,10 @@
-# Parallax Studio Beta 2
+# Parallax Studio Beta 3
 
 **Linux x86-64** · [Run the prebuilt Studio](tools/PACK.md#run-the-prebuilt-linux-studio) · [Watch saved changes](STUDIO.md#watch-an-agent-from-studio) · [Work from a harness](tools/MCP.md#work-in-the-background-or-alongside-a-creator)
 
 **Make a game with your coding agent.** Copy the prompt from `./start --message` into your usual agent along with your idea. Or run `./start` in a terminal. [Choose access and check the connection](ONBOARDING.md)
+
+**New in Beta 3.** People can [act a scene together](SYSTEMS.md#acting): they walk up to each other, hand something over, talk with a moving mouth, fall and get up again. Characters made elsewhere, also robots of stiff parts, get steady feet and hands that grasp. An agent can look closely at a face or a hand in a replay. The [importer](tools/MCP.md) opens Aseprite sprites, sprite sheets, SVG drawings, WOFF2 fonts, hexagonal maps and translations from PO files and tables.
 
 **New in Beta 2.** Townspeople follow a [timetable and make way for carts](tools/MCP.md). [Shops, trades and a bag](PLAY.md#offers-and-choices) are part of any game, and [linked copies](PREFABS.md) of a design are updated together. Brooks run through gates and floods, and moving floors carry what stands on them. Scenes [fade, flash and thunder](PLAY.md#light-that-follows-the-story). A [hit, a block and a miss](PLAY.md#blocked-struck-and-missed) can each look different. Players [choose their keys, read captions](PLAY.md#keys-buttons-and-captions) and play menus in two languages. Studio also [opens](STUDIO.md) FBX 6, COLLADA, VRM, 3MF and BVH.
 

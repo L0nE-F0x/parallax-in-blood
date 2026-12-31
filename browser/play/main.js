@@ -513,7 +513,7 @@ function previews(open,payload,worlds){
     await shown();
     fresh=!ends&&at!=='title';
     return {at,...(run.several?{level:run.at.level}:{}),...(stats.shadow_lamp?{shadow_lamp:stats.shadow_lamp}:{}),
-      ...(stats.story_light?{story_light:stats.story_light}:{}),
+      ...(stats.story_light?{story_light:stats.story_light}:{}),...(project.close_up?{close_up:stats.close_up}:{}),
       ...(stats.weather_transition?{weather_transition:stats.weather_transition}:{}),
       tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest()};
   }
@@ -660,7 +660,7 @@ async function start(){
   ui.sound(!store.profile.muted);
   const profile=params.get('profile')==='1';
   const spot=lampChoice(params);
-  const options={cinematic:project.look==='cinematic',plain:touch&&!still,tier:replayTier??pace.tier,calm,keep:still,worlds,profile,spot,weather:weatherChoice(params)};
+  const options={cinematic:project.look==='cinematic',plain:touch&&!still,tier:replayTier??pace.tier,calm,keep:still,worlds,profile,spot,close:project.close_up??null,weather:weatherChoice(params)};
   function controls(){
     input=new Input(game.settings,{binding,asks:code=>mode==='controls'&&ui.controls.key(code),asksPad:i=>mode==='controls'&&ui.controls.pad(i),mode:()=>mode,keyboard:()=>{if(!document.body.dataset.keyboard){document.body.dataset.keyboard='1';ui.guidance();}view.blend=1;},pause,restart,mute,accept,back,away,bag,move:(d,side)=>ui.move(d,side),surface:canvas,
       zone:$('zone'),stick:$('stick'),buttons:{jump:$('jump'),dash:$('dash'),action:$('act')}});

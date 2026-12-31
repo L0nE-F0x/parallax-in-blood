@@ -1,0 +1,202 @@
+namespace play
+
+// What goes wrong between people: somebody leaves, comes late, stands too high,
+// is on a path of their own, or is hit while they lie there.
+
+priv fn settle_phase(mut s:State,phase:u32) { s.phase=phase; s.phases+=1; s.phase_from=s.tick }
+
+test "whoever walks away from an offer is followed, and nobody holds out an arm for ever" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,1,TO_GIVE,4,1),deed(2,2,TO_LOOK,0,3)])
+    d.items[0].x=0
+    d.items[0].z=-3
+    let s=begin(d)
+    // The player leaves in the moment in which the arm goes out.
+    let begun=false
+    for _ in 0i32..900 { assert step(mut s,0,0,0); if gem_of(s).1==GIVEN { begun=true; break } }
+    assert begun
+    let _=hold(mut s,130,0,-100,0)
+    assert gem_of(s)==(2u32,CARRIED)
+    // 2 comes after them and gives it as soon as they stand.
+    let z=s.objects[1].z
+    let _=hold(mut s,900,0,0,0)
+    assert s.objects[1].z<z-1.0 && gem_of(s).0==1
+    // Out of reach for good, 2 gives up and goes on with the next row.
+    let far=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,1,TO_GIVE,4,3),deed(2,2,TO_GO,0,1)])
+    put(mut far,3,13,30)
+    let t=begin(far)
+    let _=hold(mut t,2200,0,0,0)
+    assert gem_of(t)==(2u32,CARRIED) && t.parts.acting.doing[1]==2
+    let _=hold(mut t,1500,0,0,0)
+    assert t.parts.acting.doing[1]==3 && t.objects[1].x< -2.0
+}
+
+test "something solid and wide gets it from where one can stand" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,1,TO_GIVE,4,3)])
+    d.items[2].slot=0
+    put(mut d,3,11,OPTIONAL|SOLID)
+    let s=begin(d)
+    let _=hold(mut s,1500,0,0,0)
+    assert gem_of(s).0==3
+}
+
+test "the player and whoever waits for something have all the time, until the phase is over" {
+    let d=stage_of_two([deed(1,1,TO_HOLD,4,0),deed(3,0,TO_PUT,4,5)])
+    let s=begin(d)
+    let _=hold(mut s,3600,0,0,0)
+    assert gem_of(s).0==0 && s.parts.acting.doing[0]==1 && s.parts.acting.doing[2]==2
+    s.objects[0].x=1.0
+    s.objects[0].z=0.6
+    let _=hold(mut s,200,0,0,0)
+    assert gem_of(s)==(1u32,CARRIED) && s.parts.acting.doing[0]==0
+    // The put of person 3 goes with its phase, so the next one can begin.
+    settle_phase(mut s,1)
+    let _=hold(mut s,1,0,0,0)
+    assert s.parts.acting.doing[2]==0
+    let late=begin(d)
+    settle_phase(mut late,1)
+    late.objects[0].x=1.0
+    late.objects[0].z=0.6
+    let _=hold(mut late,300,0,0,0)
+    assert gem_of(late).0==0
+}
+
+test "a long way is no reason to give up" {
+    let d=stage_of_two([deed(2,0,TO_GO,0,3)])
+    d.items[1].z=-18
+    d.items[2].z=18
+    let s=begin(d)
+    // More than the 20 seconds in which somebody may get no nearer.
+    let _=hold(mut s,2700,0,0,0)
+    assert s.parts.acting.doing[1]==1
+    let _=hold(mut s,900,0,0,0)
+    assert s.parts.acting.doing[1]==0 && near_to(gap_of(s,1,2),arm_apart(s,1,2),0.06)
+}
+
+test "somebody on a patrol, a loop or a circle walks back to it and is never dragged there" {
+    for motion in [PATROL,SCROLL,ORBIT] {
+        let d=stage_of_two([deed(2,10,TO_GO,0,3)])
+        put(mut d,2,2,motion)
+        put(mut d,2,5,10)
+        put(mut d,2,6,30)
+        put(mut d,2,7,270)
+        d.items[2].x=5
+        let s=begin(d)
+        let _=hold(mut s,130,0,0,0)
+        let (gone,back)=(false,false)
+        for _ in 0i32..2400 {
+            let was=s.objects[1]
+            assert step(mut s,0,0,0)
+            let wraps=motion==SCROLL && s.phase_of[1]<0.02
+            assert wraps || distance(s.objects[1].x-was.x,s.objects[1].z-was.z)<=3.0*DT+0.0001
+            if is(s.parts.acting.off[1],STRAYED) { gone=true } else if gone { back=true }
+        }
+        let (x,z)=path_point(s,1)
+        assert gone && back && near_to(s.objects[1].x,x,0.0001) && near_to(s.objects[1].z,z,0.0001)
+    }
+}
+
+test "something that bobs does so over the place where it was put or fell" {
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0),deed(2,1,TO_PUT,4,5)])
+    put(mut d,4,2,BOB)
+    put(mut d,4,13,3)
+    let s=begin(d)
+    let _=hold(mut s,1500,0,0,0)
+    assert gem_of(s).0==0
+    let (low,high)=(9.0f64,0.0f64)
+    for _ in 0i32..600 {
+        let was=s.objects[3].y
+        assert step(mut s,0,0,0)
+        assert (s.objects[3].y-was).abs()<0.02
+        low=smaller(low,s.objects[3].y)
+        high=larger(high,s.objects[3].y)
+    }
+    assert near_to(low,0.8,0.005) && high>0.85 && high<1.2
+    // In the game again it is at its own place.
+    show(mut s,3,false)
+    show(mut s,3,true)
+    let _=hold(mut s,1,0,0,0)
+    assert near_to(s.objects[3].y,0.3,0.05)
+}
+
+test "the player puts it down where they look now" {
+    let d=stage_of_two([deed(1,0,TO_HOLD,4,0),deed(1,20,TO_PUT,4,0)])
+    d.items[0].x=0
+    d.items[0].z=-9
+    let s=begin(d)
+    let _=hold(mut s,60,0,-100,0)
+    let _=hold(mut s,400,0,0,0)
+    assert gem_of(s).0==0 && s.objects[3].z<s.objects[0].z-0.3 && near_to(s.objects[3].x,s.objects[0].x,0.1)
+}
+
+test "a line to a loose body does not turn it, and its game can be saved" {
+    let line=deed(2,30,TO_SAY,0,4)
+    line[A_TEXT]=7
+    let d=stage_of_two([line])
+    d.systems=[Table { kind:BODIES,rows:[body_row(4,30,0)] },d.systems[0].clone()]
+    let s=begin(d)
+    let bytes=encode(d,SHAPES) ?? { assert false; return }
+    let _=hold(mut s,300,0,0,0)
+    let yaw=s.objects[3].yaw
+    let _=hold(mut s,200,0,0,0)
+    assert voice_of(s).is_some() && s.objects[3].yaw==yaw
+    let copy=State {}
+    assert load(mut copy,dump(s),bytes)
+    d.systems[1].rows=[deed(4,0,TO_GO,0,3)]
+    assert acting_words(d).contains("is a body")
+    d.systems[1].rows=[deed(2,0,TO_HOLD,5,0),deed(2,1,TO_GIVE,5,4)]
+    assert acting_words(d).contains("is a body")
+}
+
+test "somebody who comes later has it in the hand when they come" {
+    for hidden in [2i32,4,6] {
+        // 2 hides the person, 4 the gem, 6 both.
+        let d=stage_of_two([deed(2,0,TO_HOLD,4,0)])
+        if hidden!=4 { put(mut d,2,11,OPTIONAL|INACTIVE) }
+        if hidden!=2 { put(mut d,4,11,INACTIVE) }
+        let s=begin(d)
+        let bytes=encode(d,SHAPES) ?? { assert false; return }
+        let _=hold(mut s,300,0,0,0)
+        assert !present(s,3) && gem_of(s).0==2
+        let copy=State {}
+        assert load(mut copy,dump(s),bytes)
+        if hidden!=4 { show(mut s,1,true) }
+        if hidden!=2 { show(mut s,3,true) }
+        let _=hold(mut s,2,0,0,0)
+        assert present(s,3) && gem_of(s)==(2u32,CARRIED) && s.parts.acting.off[3]==0
+        assert distance(s.objects[3].x-s.objects[1].x,s.objects[3].z-s.objects[1].z)<0.6
+        // From now on it falls when they go.
+        show(mut s,1,false)
+        let _=hold(mut s,2,0,0,0)
+        assert present(s,3) && gem_of(s).0==0
+    }
+    // Shown alone it lies at its own place.
+    let d=stage_of_two([deed(2,0,TO_HOLD,4,0)])
+    put(mut d,2,11,OPTIONAL|INACTIVE)
+    let s=begin(d)
+    let _=hold(mut s,10,0,0,0)
+    show(mut s,3,true)
+    let _=hold(mut s,2,0,0,0)
+    assert present(s,3) && gem_of(s).0==0 && s.objects[3].x==1.0 && s.objects[3].z==1.0
+}
+
+test "who lies there can be hit in every way, and stands when they come back" {
+    let d=armed(BY_DASH)
+    let foe=add(mut d,ENEMY,3,0,1,2)
+    put(mut d,foe,11,RESPAWNS)
+    put(mut d,foe,8,10)
+    d.systems.push(Table { kind:ACTING,rows:[[foe,0,0,TO_FALL,0,0,0,0,0,0]] })
+    let s=begin(d)
+    let _=hold(mut s,2,100,0,0)
+    assert is_down(s,1)
+    let events=hold(mut s,40,0,0,ACTION)
+    assert first_id(events,E_DEFEAT)==foe.to_i64() && s.health==3
+    show(mut s,1,true)
+    assert present(s,1) && !is_down(s,1)
+}
+
+test "of two rows that waited the earlier one begins, wherever it is in the table" {
+    let d=stage_of_two([deed(2,0,TO_GO,0,3),deed(2,6,TO_PUT,4,5),deed(2,4,TO_HOLD,4,0)])
+    let s=begin(d)
+    let _=hold(mut s,2400,0,0,0)
+    assert gem_of(s).0==0 && near_to(s.objects[3].y,0.8,0.001)
+}

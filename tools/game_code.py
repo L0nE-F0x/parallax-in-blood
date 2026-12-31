@@ -632,7 +632,7 @@ def make(shop, sdk, files, home):
     note = ""
     if find_linker():
         shop.stage(sdk, files, "wasm")
-        program(shop, "build", "codeweb", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "-o", "../out/linked.wasm")
+        program(shop, "build", "codeweb", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "--opt", "2", "--lto", "full", "-o", "../out/linked.wasm")
         # Use the matching Blood reader from this build. Never put an
         # unmetered linked module under a name that an export could select.
         try:

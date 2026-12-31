@@ -1,11 +1,11 @@
 // Parallax Play host. Loads the shared Blood rules, steps them at a fixed
 // 120 Hz and copies State into flat arrays the view can interpolate.
 // PLAY.md sections 7 to 9 describe every offset used here.
-import {Figures} from './figures.js';
+import {Figures,closeUp} from './figures.js';
 import {EXTRA as ROW_FLOATS,EXTRAS,Rows} from './rows.js';
 const VERSION=2,OBJECT=56,EVENT=32,OBJECTS=72,EVENTS=7240,EXTRA=8264;
 // A project's own code keeps up to 64 KiB behind the State of the rules.
-export const MAX_STATE=262144;
+export const MAX_STATE=327680;
 export const GAME_DUMP=65536+16;
 const MIN_STATE=EXTRA+64,LIMIT=128,CAPACITY=32,QUEUE=128;
 export const RATE=120;
@@ -151,10 +151,17 @@ export class Game{
     this.restart(seed);
   }
   #airOf=null;#airWords=null;
-  #guide=0;#weather=0;#rigs=null;#figures=null;
+  #guide=0;#weather=0;#rigs=null;#figures=null;#lines=[];
   // The characters of the page, slot by slot. Their feet follow every tick from now on.
   cast(rigs){this.#rigs=rigs;if(this.#api){this.#dress();this.#pace(true);}}
-  #dress(){this.#figures=Figures.open(this.#api,this.#input,this.#payload.length,this.#rigs);}
+  #dress(){this.#figures=Figures.open(this.#api,this.#input,this.#payload.length,this.#rigs);this.#figures?.words(this.#lines);}
+  // The messages of this level in the language of the page.
+  lines(list){this.#lines=list;this.#figures?.words(list);}
+  // How the player is drawn in this picture, before anybody asks for what it holds.
+  draws(id=0,x=0,y=0,z=0,yaw=0,tall=0){if(this.#api)this.#figures?.draws(id,x,y,z,yaw,tall);}
+  // Where a thing is that somebody has in hand, null for any other.
+  held(id,part=this.part){return this.#api?this.#figures?.thing(id,part)??null:null;}
+  close(id,place,tall,ask){return this.#api?closeUp(this.#api,this.#figures?.stage,id,place,tall,this.part,ask):null;}
   #pace(reset){this.#figures?.tick(this.#state,this.#land?.handle??0n,reset);}
   // Behind a menu nothing happens, but who stands there still breathes.
   rest(ticks){if(this.#api)for(let i=Math.min(ticks,12);i>0;i--)this.#pace(false);}

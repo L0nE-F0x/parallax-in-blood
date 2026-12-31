@@ -1,5 +1,6 @@
 """Files of other programs through the public tools: add, replace by name, undo, and movements for a character."""
 import hashlib
+import json
 import shutil
 import sys
 import unittest
@@ -149,6 +150,17 @@ class FileTests(GameCase):
         self.assertEqual(long["sound"]["kind"], "music")
         self.assertIn("takes no slot", self.refuse("add_asset", asset="project_file", file="Long.wav", revision=long["revision"], slot=0))
         self.assertIn("for fonts, sounds and pictures of the ground", self.refuse("add_asset", asset="project_file", file=self.box(), revision=long["revision"], how={"use": "music"}))
+        # Who made it: from a text beside the file, or from the author. The project keeps the words beside the sound.
+        self.assertNotIn("rights", long["sound"])
+        self.put("Bell.wav", wav(tone(.4)))
+        self.put("Bell-LICENSE.txt", b"Bell by Mira, CC0")
+        bell = self.add("Bell.wav", long["revision"])
+        self.assertEqual(bell["sound"]["rights"], "Bell by Mira, CC0")
+        kept = json.loads((self.root / (bell["sound"]["file"] + ".rights.json")).read_text())
+        self.assertEqual((kept["rights"], kept["said_by"], kept["file"]), ("Bell by Mira, CC0", "Bell-LICENSE.txt", "Bell.wav"))
+        self.assertIn("keeps other rights", self.refuse("add_asset", asset="project_file", file="Bell.wav", revision=bell["revision"], how={"rights": "Bell by Sari"}))
+        self.put("Horn.wav", wav(tone(.6)))
+        self.assertEqual(self.add("Horn.wav", bell["revision"], how={"rights": "Horn by Sari, CC BY 4.0"})["sound"]["rights"], "Horn by Sari, CC BY 4.0")
 
     def box(self):
         self.put("Box.stl", samples.stl())

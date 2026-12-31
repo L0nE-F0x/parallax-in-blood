@@ -48,7 +48,7 @@ function sample(track,t,out){
     for(let k=0;k<4;k++)out[3+k]=r[k];
   }else for(let k=0;k<3;k++)out[at+k]=q[a+k]+(q[b+k]-q[a+k])*u;
 }
-function trsMatrix([tx,ty,tz,x,y,z,w,sx,sy,sz]){
+export function trsMatrix([tx,ty,tz,x,y,z,w,sx,sy,sz]){
   const k=2/(x*x+y*y+z*z+w*w);
   return [sx*(1-k*(y*y+z*z)),sx*k*(x*y+w*z),sx*k*(x*z-w*y),0,sy*k*(x*y-w*z),sy*(1-k*(x*x+z*z)),sy*k*(y*z+w*x),0,
     sz*k*(x*z+w*y),sz*k*(y*z-w*x),sz*(1-k*(x*x+y*y)),0,tx,ty,tz,1];

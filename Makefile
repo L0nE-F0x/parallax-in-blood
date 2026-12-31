@@ -140,7 +140,7 @@ bin/character: $(INPUTS) Makefile | prepare
 # The browser runs the same rules as the desktop player.
 .PHONY: play-web
 play-web: prepare
-	"$(BLOOD)" build playweb --target wasm32-unknown-unknown --emit cdylib --release -o browser/play/play.wasm
+	"$(BLOOD)" build playweb --target wasm32-unknown-unknown --emit cdylib --release --opt 2 --lto full -o browser/play/play.wasm
 # The game player with no C of ours: host/ and player/ in place of every C file.
 bin/player: $(INPUTS) tools/build_player.py Makefile | prepare
 	BLOOD="$(BLOOD)" python3 -B tools/build_player.py $@
@@ -211,6 +211,7 @@ web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/soun
 	python3 -B tools/test_adopt_glb.py
 	python3 -B tools/test_intake.py
 	python3 -B tools/test_intake_more.py
+	python3 -B tools/test_drawn_import.py
 	python3 -B tools/test_intake_tools.py
 	python3 -B tools/test_origins.py
 	node browser/skin/test_character.mjs

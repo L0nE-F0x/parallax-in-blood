@@ -83,6 +83,8 @@ pub struct PlayHost {
     points:bool = false         // anything in the whole game gives points, or winning needs them
     state:play.State = play.State {}
     figs:figures.Stage = figures.open([])
+    rigs:u32 = 0                // a bit for each model with joints
+    lines:i32 = -1              // the level and language whose messages the figures know
     // A project with own code: play_code.blood puts the next State here.
     own:bool = false
     stood:bool = false                  // the land around a game with own code is here
@@ -129,6 +131,9 @@ pub struct PlayHost {
     parts:i32 = 0               // which of them the pause menu shows, see play_volumes.blood
     // One optional cone light for this player session. Never part of saves.
     shadow_lamp:i32 = 0
+    // A picture for agents from close by: placement, part, turn, lift and centimetres. No part of the game.
+    near:i32 = 0            // the placement that this picture shows from close by, 0 for the game's own view
+    close:[i32;5] = [0;5]
     spot_problem:str = ""
     spot_size:i32 = 0
     spot_active:bool = false
@@ -292,7 +297,7 @@ pub fn host_open_in(j:Journey,name:str,studio:bool,world:str,hash:[u8;32]) -> Op
     let looks=play_looks(doc.settings,j.settings,play.air_of(doc.systems))
     let half:Vec<f64> = []
     for i in 0u64..j.editor.slots.to_u64() { half.push(std.num.max(j.editor.half_x[i],j.editor.half_z[i])) }
-    let h=PlayHost { doc:move doc,points:play.has_points(payload),payload:move payload,studio,name:name.clone(),world:world.clone(),looks,half:move half,figs:host_figures(j.editor) }
+    let h=PlayHost { doc:move doc,points:play.has_points(payload),payload:move payload,studio,name:name.clone(),world:world.clone(),looks,half:move half,figs:host_figures(j.editor),rigs:j.editor.rigs }
     if !host_restart(mut h,1) { return .None }
     .Some(move h)
 }
@@ -624,7 +629,7 @@ priv fn host_camera(h:PlayHost,alpha:f64,title:[f64;6]) -> [f64;8] {
 priv fn first_person(h:PlayHost) -> bool { h.doc.settings[26]==play.FIRST_PERSON }
 
 /// Inside the head of the player nobody sees them.
-priv fn in_head(h:PlayHost) -> bool { first_person(h) && h.blend>0.5 }
+priv fn in_head(h:PlayHost) -> bool { first_person(h) && h.blend>0.5 && h.near==0 }
 
 /// The row of the scene with the model that is held in view, if any.
 priv fn held_item(h:PlayHost) -> Option<u64> {
@@ -1334,9 +1339,10 @@ priv fn host_stage(h:PlayHost,seconds:f64,alpha:f64,camera:[f64;8],lens:f64) -> 
         if i<lamps.len() { push3(mut out,[lamps[i].x,lamps[i].y,lamps[i].z],lamps[i].reach) } else { push3(mut out,[0.0;3],0.0) }
     }
     // The title keeps its picture whole. After it, things open around a player
-    // of this height, but not around one who looks out of their own eyes.
+    // of this height, but not around one who looks out of their own eyes, nor
+    // in a picture of somebody else, who might stand right there.
     let b=mix(h.blend_was,h.blend,alpha)
-    let tall=if h.menu==MENU_TITLE || first_person(h) { 0.0 } else { h.doc.items[p.place.to_u64()].height.to_f64()*p.scale*b*b*(3.0-2.0*b) }
+    let tall=if h.menu==MENU_TITLE || first_person(h) || (h.near!=0 && h.near!=p.id.to_i32()) { 0.0 } else { h.doc.items[p.place.to_u64()].height.to_f64()*p.scale*b*b*(3.0-2.0*b) }
     // Impacts share the actor clock. A whole frame samples the current
     // tick, a fractional frame interpolates from the preceding one.
     let rain=h.looks.rows[59].to_f64()
@@ -1415,7 +1421,9 @@ priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
         } else if role==play.CHECKPOINT {
             put_spark(mut out,s.x,base,s.z,0.95,if active { accent } else { [0.55f64,0.58,0.64] },if active { 0.7 } else { 0.22 },2,0.0,1.0)
         } else if role==play.PICKUP || role==play.KEY || role==play.POWER {
-            if glows<56 {
+            // None for one in somebody's hands, which nobody else can take.
+            let hold=[0.0f64;7]
+            if glows<56 && !h.figs.thing(s.id,alpha,mut hold) {
                 glows+=1
                 put_spark(mut out,s.x,floor,s.z,0.55+0.42*size,ink_of(h,s.id),0.34+0.10*pulse,3,0.0,1.0)
             }
@@ -1697,14 +1705,21 @@ priv fn host_shade(mut h:PlayHost,e:Editor,rows:[f32],camera:[f64;8],aspect:f64,
     !changed || Desktop.tints(h.tints.view_of())==0
 }
 
-// The look of an attack over the direction of walking.
-priv fn held_yaw(h:PlayHost,yaw:f64,alpha:f64) -> f64 {
+// The look of an attack over the direction of walking. A model with joints swings in its clip.
+priv fn held_yaw(h:PlayHost,yaw:f64,alpha:f64,rig:bool) -> f64 {
     let was=h.aim_was
     let turn=mix(was.turn,h.aim.turn,alpha)
     let swing=h.aim.swing-alpha*4.5/120.0
     let facing=was.facing+around(h.aim.facing-was.facing)*alpha
     let out=if turn>0.002 { yaw+around(facing-yaw)*turn } else { yaw }
-    if swing>0.0 { out-(swing*2.0*std.f64.PI).sin()*0.75 } else { out }
+    if swing>0.0 && !rig { out-(swing*2.0*std.f64.PI).sin()*0.75 } else { out }
+}
+
+/// Where the drawn player looks: at its target while it strikes, and at the title camera until the game begins.
+priv fn lead_yaw(h:PlayHost,s:Seen,alpha:f64,b:f64,sway:f64) -> f64 {
+    let rig=s.place>=0 && (h.rigs>>h.doc.items[s.place.to_u64()].slot.to_u32())&1==1
+    let out=if h.menu!=MENU_TITLE { held_yaw(h,s.yaw,alpha,rig) } else { s.yaw }
+    if b<1.0 { turn_to(out,h.portrait.yaw+sway*0.03,1.0-b) } else { out }
 }
 
 // Four vertices each for a dark outline and the game's accent. The page is
@@ -1764,6 +1779,23 @@ priv fn host_guide(h:PlayHost,camera:[f64;8],lens:f64,aspect:f64,alpha:f64,mut n
     for k in 0u64..16 { numbers[46+k]=marker[k] }
 }
 
+priv const CLOSE_LENS:f64 = 0.3153  // half of 35 degrees, as a tangent
+
+/// The eye for a picture from close by. None without one, and while what it shows is not there.
+priv fn close_camera(mut h:PlayHost,alpha:f64,b:f64,sway:f64) -> Option<[f64;8]> {
+    if h.close[0]==0 { return .None }
+    for i in 0u64..h.now.len() {
+        let s=between(h,i,alpha)
+        if s.id.to_i32()!=h.close[0] || (s.flags&1)!=0 || s.place<0 { continue }
+        if role_of(h,s)==play.PLAYER { s.yaw=lead_yaw(h,s,alpha,b,sway) }
+        let tall=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+        let c=h.figs.close_up(s.id,[s.x,s.y,s.z],s.yaw,tall,alpha,h.close[1].to_u32(),h.close[2].to_f64(),h.close[3].to_f64(),h.close[4].to_f64()*0.01)
+        c[1]+=surface.GRID_Y
+        return .Some(c)
+    }
+    .None
+}
+
 /// Everything one picture needs, `alpha` of the way through the last tick.
 priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool needs { Desktop,WorldView } {
     if h.has_story && Desktop.reduced_motion()!=0 { h.story_calm=true }
@@ -1777,6 +1809,8 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
     let title=play.title_camera(h.portrait,aspect,sway)
     let lens=host_lens(h,b,title)
     let camera=host_camera(h,alpha,title)
+    h.near=0
+    if close_camera(mut h,alpha,b,sway) is .Some(c) { camera=c; lens=CLOSE_LENS; h.near=h.close[0] }
     j.pilot.x=camera[0]
     j.pilot.y=camera[1]
     j.pilot.z=camera[2]
@@ -1785,15 +1819,24 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
     let models:Vec<f32> = Vec.with_capacity((h.order.len()+1)*16)
     host_shadow(mut models,h,camera[5],surface.GRID_Y,camera[7],lens)
     let figs=FigureRows {}
+    // What the player holds is drawn with it, and may come before it in the list.
+    h.figs.draws(0,0.0,0.0,0.0,0.0,0.0)
     for i in h.order {
         let s=between(h,i.to_u64(),alpha)
-        if role_of(h,s)==play.PLAYER {
-            if h.menu!=MENU_TITLE { s.yaw=held_yaw(h,s.yaw,alpha) }
-            if b<1.0 { s.yaw=turn_to(s.yaw,h.portrait.yaw+sway*0.03,1.0-b) }
-        }
+        if role_of(h,s)==play.PLAYER { h.figs.draws(s.id,s.x,s.y,s.z,lead_yaw(h,s,alpha,b,sway),h.doc.items[s.place.to_u64()].height.to_f64()*s.scale) }
+    }
+    for i in h.order {
+        let s=between(h,i.to_u64(),alpha)
+        if role_of(h,s)==play.PLAYER { s.yaw=lead_yaw(h,s,alpha,b,sway) }
         let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
         // Whoever is seen from inside is put far below the ground.
         let y=if role_of(h,s)==play.PLAYER && in_head(h) { -900.0 } else { s.y+surface.GRID_Y }
+        // A thing in somebody's hands is where the hands are.
+        let hold=[0.0f64;7]
+        if h.figs.thing(s.id,alpha,mut hold) {
+            for v in turned([hold[0],hold[1],hold[2],hold[3],hold[4],hold[5],hold[6],0.0],surface.GRID_Y,size) { models.push(v) }
+            continue
+        }
         if own_matrix(h.extras,i.to_u64(),h.doc.items[s.place.to_u64()].height.to_f64(),alpha) is .Some(m) { for v in m { models.push(v) }; continue }
         for v in engine.trs_y(s.x.to_f32(),y.to_f32(),s.z.to_f32(),s.yaw,size.to_f32()) { models.push(v) }
         if y> -800.0 { figure_row(mut h,mut figs,s,s.x,s.y,s.z,s.yaw,size,alpha) }
@@ -1941,13 +1984,24 @@ priv fn host_live(mut h:PlayHost,mut c:Code,scene:Layout,mut s:Surround,reads:st
 /// The numbers of the sound files that the scenes of this game name.
 pub fn named_sounds(h:PlayHost) -> Vec<i32> {
     let out=[]
-    scene_sounds(h.doc.settings,h.doc.rules,mut out)
-    for l in h.levels { scene_sounds(l.scene.game.settings,l.scene.game.rules,mut out) }
+    scene_sounds(h.doc.settings,h.doc.rules,h.doc.systems,mut out)
+    for l in h.levels { scene_sounds(l.scene.game.settings,l.scene.game.rules,l.scene.game.systems,mut out) }
     out
 }
-priv fn scene_sounds(settings:[i32;48],rules:Vec<[i32;7]>,mut out:Vec<i32>) {
+priv fn scene_sounds(settings:[i32;48],rules:Vec<[i32;7]>,systems:Vec<play.Table>,mut out:Vec<i32>) {
     out.push(settings[42])
     for r in rules { if r[3]>=play.PLAY_SOUND && r[3]<=play.SET_MUSIC { out.push(r[5]) } }
+    for id in spoken_sounds(systems) { out.push(id) }
+}
+
+/// The files that somebody speaks, see the columns in play/acting.blood.
+priv fn spoken_sounds(systems:Vec<play.Table>) -> Vec<i32> {
+    let out:Vec<i32> = []
+    for t in systems {
+        if t.kind!=play.ACTING { continue }
+        for r in t.rows { if r.len()>9 && r[3]==3 && r[9]>0 { out.push(r[9]) } }
+    }
+    out
 }
 
 // What the rules want to be heard now. A loaded game has no events, so music

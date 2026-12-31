@@ -65,6 +65,18 @@ pub fn walks(role:i32) -> bool {
         role==SWITCH || role==CHECKPOINT
 }
 
+/// Half as wide and half as deep as the model of every placement is, for one metre of its height.
+/// The rules keep the reach of what somebody can pick up, which is wider than the thing.
+pub fn widths_of(payload:[u8]) -> Vec<(u32,[f64;2])> {
+    let out:Vec<(u32,[f64;2])> = []
+    let (doc,extents)=unpack(payload) ?? return out
+    for p in doc.items {
+        let k=p.slot.to_u64()*2
+        if k+1<extents.len() { out.push((p.id.to_u32(),[extents[k].to_f64()/10000.0,extents[k+1].to_f64()/10000.0])) }
+    }
+    out
+}
+
 /// Every placement that can be a figure, in the order of the scene.
 pub fn figures_of(payload:[u8]) -> Vec<Figure> {
     let out:Vec<Figure> = []
@@ -144,10 +156,12 @@ pub fn role_at(s:State,i:u64) -> i32 { s.role[i] }
 
 /// Who says the message on screen: the thing that a rule waited for.
 pub fn speaker(s:State) -> Option<u64> {
+    if voice_of(s) is .Some(v) { return .Some(v.by) }
     if s.message==0 || s.tick-s.message_tick>360 { return .None }
     for i in 0u64..s.rule_count.to_u64() {
         let k=rule(s,i,1)
-        if rule(s,i,6)!=s.message.to_i32() || k<1 || k.to_u64()>s.count.to_u64() { continue }
+        // A rule about a phase or a surface names no thing of the table that could speak.
+        if rule(s,i,3)!=5 || rule(s,i,0)==ON_PHASE || surface_event(rule(s,i,0)) || rule(s,i,6)!=s.message.to_i32() || k<1 || k.to_u64()>s.count.to_u64() { continue }
         let at=(k-1).to_u64()
         if at!=s.player.to_u64() && present(s,at) && (s.role[at]==ALLY || s.role[at]==SCENERY || s.role[at]==ENEMY || s.role[at]==GOAL) { return .Some(at) }
     }

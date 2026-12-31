@@ -116,6 +116,8 @@ figures/model.blood figures/teach.blood figures/ground.blood figures/solve.blood
 codeweb/figure.blood codeweb/land.blood tools/test_code_worlds.py playtest/figures.blood host_figures.blood assets/skeleton.blood browser/play/figures.js browser/play/checks/figures.mjs tools/test_figures.py
 browser/play/rows.js browser/play/checks/rows.mjs figures/gait.blood figures/shift.blood figures/life.blood browser/play/checks/gait.mjs tools/test_atmosphere.py tools/test_ground.py
 figures/sheet.blood play/shades.blood play/shades_tests.blood
+play/acting.blood play/acting_tests.blood play/acting_more_tests.blood figures/hands.blood figures/things.blood figures/things_tests.blood figures/rise.blood figures/voice.blood figures/topple.blood figures/close.blood
+tools/test_acting.py tools/test_close_up.py
 play_code_tests.blood GAMECODE.md tools/test_code_desktop.py tools/test_game_guide.py
 browser/skin/keeper.glb browser/skin/test_parts.mjs browser/host/levels.js
 tools/web_campaign.py tools/test_web_campaign.py browser/levels/README.md browser/levels/test.mjs browser/levels/check.cjs
@@ -238,8 +240,8 @@ tools/prefab_tools.py tools/test_prefab_tools.py
 studio_links.blood
 tools/prepare_glb.py tools/adopt_glb.py tools/studio_world.py tools/gltf_source.py tools/join_moves.py tools/meshopt.py tools/test_adopt_glb.py tools/px.py tools/grid_primitives.py tools/refine_blender.py tools/setup_local.sh tools/test_layout.py tools/test_mcp.py tools/test_px.py
 tools/world_tools.py tools/test_world_tools.py tools/pictures.py tools/intake.py tools/intake_files.py tools/intake_mesh.py tools/intake_plain.py tools/intake_fbx.py
-tools/intake_fbx6.py tools/intake_dae.py tools/intake_3mf.py tools/intake_bvh.py tools/intake_vrm.py tools/test_intake_more.py
-tools/intake_maps.py tools/intake_tools.py tools/origins.py tools/test_origins.py tools/intake_font.py tools/font_tools.py tools/test_fonts.py tools/intake_level.py tools/map_tools.py
+tools/intake_fbx6.py tools/intake_dae.py tools/intake_3mf.py tools/intake_bvh.py tools/intake_vrm.py tools/test_intake_more.py tools/intake_sprite.py tools/intake_svg.py tools/intake_bc7.py tools/test_drawn_import.py
+tools/intake_maps.py tools/intake_tools.py tools/origins.py tools/test_origins.py tools/intake_font.py tools/font_tools.py tools/test_fonts.py tools/intake_words.py tools/word_tools.py tools/test_words_import.py tools/intake_level.py tools/map_tools.py
 tools/test_levels_import.py tools/intake_samples.py tools/test_intake.py tools/test_intake_tools.py tools/land.py tools/test_land.py tools/test_wind.py tools/ground_map.py
 tools/test_ground_map.py tools/hill_game.py tools/greenery.py tools/valley_world.py
 """.split()

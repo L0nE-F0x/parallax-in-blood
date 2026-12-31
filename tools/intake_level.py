@@ -216,6 +216,65 @@ def beside(files, at, name):
     return found
 
 
+class Rows:
+    """Where the tiles of a map lie whose rows or columns are shifted by half a tile: hexagons, and the diamonds of a staggered map."""
+
+    def __init__(self, head, view, wide, tall):
+        self.wide, self.tall, self.hexes = wide, tall, view == "hexagonal"
+        self.columns = (head.get("staggeraxis") or "y") == "x"
+        self.even = (head.get("staggerindex") or "odd") == "even"
+        side = number(head.get("hexsidelength"), "The side of a hexagon", 0) if self.hexes else 0
+        check(0 <= side < (wide if self.columns else tall), "The side of a hexagon is longer than its tile. Check the settings of the map in Tiled.")
+        self.across, self.down = (wide + side) / 2 if self.columns else wide, tall if self.columns else (tall + side) / 2
+        # Hexagons are often drawn squashed. On the ground all six neighbours are one tile away.
+        self.flat = (1 / wide, .75 ** .5 / self.down) if not self.columns else (.75 ** .5 / self.across, 1 / tall)
+        endless = str(head.get("infinite")) in ("1", "True", "true")
+        self.count = [0, 0] if endless else [whole(head.get(k), "The size of the map", 0, 1 << 20) for k in ("width", "height")]
+
+    def shifted(self, n):
+        return (n % 2 == 1) != self.even
+
+    def tile(self, column, row, dx, dy):
+        """The middle of a tile. dx and dy are the offset of its layer in pixels."""
+        x, y = column * self.across + self.wide / 2, row * self.down + self.tall / 2
+        if self.columns:
+            y += self.tall / 2 if self.shifted(column) else 0
+        else:
+            x += self.wide / 2 if self.shifted(row) else 0
+        return self.spot(x + dx, y + dy)
+
+    def spot(self, x, y):
+        """A place in pixels as one on the ground, in tiles. The middle of the first tile is at a half, as on a square map.
+
+        Two hexagons beside each other are one tile apart. A staggered map shows squares from a corner: here they lie straight again.
+        """
+        if self.hexes:
+            return (x - self.wide / 2) * self.flat[0] + .5, (y - self.tall / 2) * self.flat[1] + .5
+        half, columns = .5 if self.even else 0, self.count[0]
+        x, y = x / self.wide, y / self.tall
+        if self.columns:
+            return x + y - .5 - half, y - x + .5 - half + columns // 2
+        return x + y - .5 - half, y - x + .5 + half + max(columns - 1, 0)
+
+    def size(self, w, h):
+        return (w * self.flat[0], h * self.flat[1]) if self.hexes else (w / self.tall, h / self.tall)
+
+    def turned(self, gid):
+        """Hexagons turn by 60 and by 120 degrees, each with a mark of its own. Both flips together are half a turn."""
+        return (60 * (gid >> 29 & 1) + 120 * (gid >> 28 & 1) + 180 * (gid >> 30 == 3)) % 360
+
+    def whole(self):
+        """The size of the map in tiles."""
+        columns, rows = self.count
+        if not columns or not rows:
+            return [0, 0]
+        if not self.hexes:
+            return [rows + columns // 2, rows + columns // 2] if self.columns else [columns + rows // 2, columns + (rows - 1) // 2]
+        if self.columns:
+            return [(columns - 1) * self.across * self.flat[0] + 1, rows + (.5 if columns > 1 else 0)]
+        return [columns + (.5 if rows > 1 else 0), (rows - 1) * self.down * self.flat[1] + 1]
+
+
 def tiled(raw, form, files, at, found):
     if form == "tmx":
         root = tree(raw, "The map")
@@ -228,10 +287,11 @@ def tiled(raw, form, files, at, found):
         head, layers = root, [layer_json(n) for n in root["layers"]]
         sets = [(whole(n.get("firstgid"), "firstgid", 1, 1 << 29), n.get("source"), n) for n in root.get("tilesets") or () if isinstance(n, dict)]
     view = head.get("orientation") or "orthogonal"
-    check(view in ("orthogonal", "isometric"), f"This is a {view} map. Parallax reads orthogonal and isometric maps.")
+    check(view in ("orthogonal", "isometric", "staggered", "hexagonal"), f"This is a {str(view)[:20]} map. Parallax reads orthogonal, isometric, staggered and hexagonal maps.")
     wide, tall = (max(number(head.get(k), "The size of a tile"), 1) for k in ("tilewidth", "tileheight"))
     # On an isometric map objects count both ways in tile heights.
     unit = (tall, tall) if view == "isometric" else (wide, tall)
+    ground = Rows(head, view, wide, tall) if view in ("staggered", "hexagonal") else None
     tilesets = []
     for first, source, node in sets:
         if source:
@@ -270,13 +330,15 @@ def tiled(raw, form, files, at, found):
                         if layer["kind"] and not own.get("model"):
                             kind = layer["kind"]
                         # A tile turned by Tiled has two of its three marks set.
-                        kinds[gid] = (kind, {**common, **own}, {0: 0, 5: 90, 6: 180, 3: 270}.get(turned, 0)) if found.want(kind, count) else None
+                        turn = ground.turned(gid) if view == "hexagonal" else {0: 0, 5: 90, 6: 180, 3: 270}.get(turned, 0)
+                        kinds[gid] = (kind, {**common, **own}, turn) if found.want(kind, count) else None
                         check(sum(counts[g] for g, k in kinds.items() if k) <= THINGS, f"The map places more than {THINGS} things. Split it, or leave the ground out of how.models.")
                     for n, gid in enumerate(grid) if any(kinds.values()) else ():
                         if kinds.get(gid):
                             kind, own, turn = kinds[gid]
                             column, row = px + n % columns, py + n // columns
-                            found.things.append({"kind": key_of(kind), "key": f"{layer['name'] or 'Tiles'} {column}-{row}", "x": column + .5 + x0 / wide, "y": row + .5 + y0 / tall, "turn": turn,
+                            x, y = ground.tile(column, row, x0, y0) if ground else (column + .5 + x0 / wide, row + .5 + y0 / tall)
+                            found.things.append({"kind": key_of(kind), "key": f"{layer['name'] or 'Tiles'} {column}-{row}", "x": x, "y": y, "turn": turn,
                                                  "size": [1, 1], **({"props": own} if own else {})})
                     check(len(found.things) <= THINGS, f"The map places more than {THINGS} things. Split it.")
             elif "objects" in layer:
@@ -300,15 +362,17 @@ def tiled(raw, form, files, at, found):
                     a, b = w / 2, up * h / 2
                     place = x + a * math.cos(angle) - b * math.sin(angle) + x0, y + a * math.sin(angle) + b * math.cos(angle) + y0
                     own = {**common, **own, **o["props"]}
-                    found.add(own.get("model") or kind or o["name"] or layer["name"] or "object", o["id"], place[0] / unit[0], place[1] / unit[1], turn,
-                              [w / unit[0], h / unit[1]] if w and h else None, name=str(o["name"] or "")[:80], props=own)
+                    where = ground.spot(*place) if ground else (place[0] / unit[0], place[1] / unit[1])
+                    size = ground.size(w, h) if ground else (w / unit[0], h / unit[1])
+                    found.add(own.get("model") or kind or o["name"] or layer["name"] or "object", o["id"], *where, turn, list(size) if w and h else None, name=str(o["name"] or "")[:80], props=own)
             else:
                 found.lose("picture layers")
 
     walk(layers, 0.0, 0.0, {})
     if str(head.get("infinite")) in ("1", "True", "true"):
         return None
-    return [whole(head.get(k), "The size of the map", 0, 1 << 20) for k in ("width", "height")]
+    size = [whole(head.get(k), "The size of the map", 0, 1 << 20) for k in ("width", "height")]
+    return ground.whole() if ground else size
 
 
 # ---- LDtk ----------------------------------------------------------------------

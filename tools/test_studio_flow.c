@@ -277,7 +277,7 @@ static bool welcome_flow(SDL_Window *w,const char *phase) {
             require_flow(SDL_SetClipboardText(""),"clear offscreen clipboard");
             activate_button(FLOW_VERSION,"copy version"); break;
         case 8:
-            check_clipboard("Parallax Studio 0.1.0-beta.2 / Blood 0.0.26");
+            check_clipboard("Parallax Studio 0.1.0-beta.3 / Blood 0.0.26");
             activate_button(FLOW_UPDATES,"Updates tab"); break;
         case 9:
             grid_snapshot("updates");

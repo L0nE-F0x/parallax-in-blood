@@ -14,17 +14,18 @@ import subprocess
 import zipfile
 
 if __package__:
-    from . import adopt_glb, intake, pictures
+    from . import adopt_glb, intake, pictures, sounds
 else:
     import adopt_glb
     import intake
     import pictures
+    import sounds
 
 NAME = "parallax-import.json"
 TEXT = 4000                 # characters of a licence that the record keeps. The whole file is in the archive
 ROOM = 256 << 10
 LICENCE = re.compile(r"(?i)(?:^|[-_ .])(?:ofl|licen[cs]e|copying|copyright|credits?|attribution|eula|rights)(?:[-_ .]|$)")
-SETTINGS = ("up", "inside", "material", "normal", "repeat")
+SETTINGS = ("up", "inside", "material", "normal", "repeat", "frames", "fps", "faces")
 
 
 # ---- Rights ----------------------------------------------------------------
@@ -45,7 +46,10 @@ def said_by(doc):
     asset = asset if isinstance(asset, dict) else {}
     extras = asset.get("extras") if isinstance(asset.get("extras"), dict) else {}
     parts = [asset.get("copyright")] + [extras.get(k) for k in ("title", "author", "license", "licence", "copyright", "source")]
-    import intake_vrm
+    if __package__:
+        from . import intake_vrm
+    else:
+        import intake_vrm
     person = line(intake_vrm.rights(doc))
     return person or ". ".join(dict.fromkeys(line(p, 400).rstrip(".") for p in parts if isinstance(p, str) and line(p, 400)))
 
@@ -56,8 +60,19 @@ def of_file(name, data):
     elif data[:4] == b"glTF" and len(data) > 28:
         raw = data[20:20 + int.from_bytes(data[12:16], "little")]
     elif name.lower().endswith(".3mf") and data[:2] == b"PK":
-        import intake_3mf
+        if __package__:
+            from . import intake_3mf
+        else:
+            import intake_3mf
         return line(intake_3mf.words_of(data))
+    elif name.lower().endswith(".svg"):
+        if __package__:
+            from . import intake_svg
+        else:
+            import intake_svg
+        return line(intake_svg.words_of(data))
+    elif sounds.known(data):
+        return line(sounds.words_of(data))
     else:
         return ""
     try:
@@ -180,7 +195,7 @@ def read(model):
 def again(how, before, name, head, size=0):
     """The settings of the last import, when the same file or another version of it comes in: a model that had to be turned needs that again."""
     kind, form = intake.sniff(head, name, size)
-    own = {"picture": ("material", "normal", "repeat"), "archive": ("inside", "up")}.get(kind, ("up",) if form in ("obj", "ply", "stl", "bvh") else ())
+    own = {"picture": ("material", "normal", "repeat", "frames", "fps", "faces"), "archive": ("inside", "up")}.get(kind, ("up",) if form in ("obj", "ply", "stl", "bvh") else ())
     if not before or set(how) - {"rights"}:
         return how, []
     for source in reversed(before["sources"]):

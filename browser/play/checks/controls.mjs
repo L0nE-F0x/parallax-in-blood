@@ -52,5 +52,6 @@ for(const text of ['','1','x','1 KeyW KeyA KeyS KeyD Space ShiftLeft KeyE KeyE 0
   c.draw(5);assert.equal(lines(),'','an earlier tick is another run');
   assert.equal(cueWord(3,false),'');assert.equal(cueWord(3,true),'heard_hit');assert.equal(cueWord(8,true),'');assert.equal(cueWord(25,false),'heard_thunder');assert.equal(cueWord(20,false),'');
   assert.equal(soundWords('sounds/Old_bell-2.wav'),'Old bell 2');assert.equal(soundWords(undefined),'');
+  assert.equal(soundWords('sounds/old_door_0123456789abcdef.wav'),'old door');assert.equal(soundWords('sounds/facade_deed.wav'),'facade deed');
 }
 console.log('PASS chosen keys, menu words and captions');

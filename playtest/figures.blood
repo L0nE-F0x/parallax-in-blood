@@ -17,14 +17,19 @@ priv fn read_figures(paths:[str],mut st:figures.Stage) -> Option<Vec<str>> needs
     .Some(move legs)
 }
 
-/// All figures of a tick at the place that the rules give, half way and at its end.
+/// All figures of a tick at the place that the rules give, half way and at its end, and what they hold.
+/// The player is drawn turned and smaller for that, as before a game begins, so the things go along.
 priv fn figure_digest(mut st:figures.Stage,s:play.State,mut room:Vec<f32>) -> str {
     let all=std.bytes.Bytes.new()
+    let hold=[0.0f64;7]
+    let me=s.objects[0]
+    st.draws(me.id,me.x,me.y,me.z,me.yaw+0.75,0.875*s.tall[0])
     for i in 0u64..s.count.to_u64() {
         let o=s.objects[i]
         for part in [0.5f64,1.0] {
             let n=st.pose(o.id,o.x,o.y,o.z,o.yaw,s.tall[i],part,mut room.view_of_mut()).to_u64()
             for k in 0u64..n*12 { all.push_u32_le(room[k].to_bits()) }
+            if st.thing(o.id,part,mut hold) { for v in hold { all.push_u32_le(v.to_f32().to_bits()) } }
         }
     }
     std.enc.hex_32(std.crypto.sha256(all.view_of()))[0..16].clone()

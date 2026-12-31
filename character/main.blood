@@ -51,8 +51,19 @@ pub fn report(model: assets.Model) -> str {
         if m.mode==assets.STRIDE { out.push(",\"stride\":${m.stride}") }
         out.push("}")
     }
-    out.push("}}")
+    out.push("},\"body\":${body_report(skin)}}")
     out
+}
+
+/// What the players take for legs, hands and a face, so nobody has to guess why a character does not grasp.
+priv fn body_report(skin:assets.Skin) -> str {
+    if skin.joints==0 { return "null" }
+    let (bones,weights)=assets.influences(skin)
+    let (takes,strides)=assets.motion_table(skin)
+    let s=skin.skeleton
+    let m=figures.read_model(figures.Bones { names:s.names.clone(),parents:s.parents.clone(),inverse:s.inverse.clone() },skin.bind.view_of(),
+        bones.view_of(),weights.view_of(),skin.frames.view_of(),takes.view_of(),strides.view_of(),assets.unclipped(skin)) ?? return "null"
+    m.found()
 }
 
 priv fn push_floats(mut out: Vec<u8>, v: [f32]) { for f in v { out.push_u32_le(f.to_bits()) } }

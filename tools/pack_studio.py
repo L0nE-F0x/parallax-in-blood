@@ -20,7 +20,7 @@ import px_release as release
 import verify_native
 
 PLATFORM = "linux-x86_64"
-STUDIO_VERSION = "0.1.0-beta.2"
+STUDIO_VERSION = "0.1.0-beta.3"
 PROGRAMS = ("parallax", "forge", "survey", "play", "character", "sound", "picture", "player")
 # The runtime is linked into both editions. Keep Blood's notices even when
 # omitting the compiler. These bytes come from the pinned Linux 0.0.26 archive.

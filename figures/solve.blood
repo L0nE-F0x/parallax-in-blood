@@ -24,6 +24,7 @@ priv struct Bend {
     drop:f64 = 0.0          // most that the hips may sink
     lean:[f64;2] = [0.0;2]  // pitch and roll about the ground
     side:f64 = 0.0          // the hips aside, over one foot
+    ahead:f64 = 0.0         // and forward
     spine:[f64;3] = [0.0;3] // pitch, roll and yaw, spread over the spine
     nod:[f64;2] = [0.0;2]   // pitch and roll of the head
     look:[f64;2] = [0.0;2]  // yaw and pitch
@@ -49,7 +50,7 @@ priv fn foot_pose(l:Limb,s:Step) -> [f64;12] {
     f
 }
 
-priv fn body_pose(b:Bend) -> [f64;12] { turn_at(posture(0.0,b.lean[0],b.lean[1]),[0.0;3],[b.side,b.rise,0.0]) }
+priv fn body_pose(b:Bend) -> [f64;12] { turn_at(posture(0.0,b.lean[0],b.lean[1]),[0.0;3],[b.side,b.rise,b.ahead]) }
 
 /// Two directions across a line that hangs down: to the side and forward.
 priv fn across(line:[f64;3]) -> ([f64;3],[f64;3]) {
@@ -71,7 +72,10 @@ priv fn knee_off(hip:[f64;3],knee:[f64;3],ankle:[f64;3]) -> [f64;2] {
 /// further than flat, until the ankle is about as deep under the hip as in the clip.
 priv fn heel_down(l:Limb,s:Step,pose:[f64;12],hip:[f64;3],deep:f64,whole:f64) -> [f64;12] {
     let line=less(carry3(pose,l.heel),carry3(pose,l.tip))
-    let steep=play.atan2(line[1],(line[0]*line[0]+line[2]*line[2]).sqrt())
+    // Along the way it tilts, so that toes may point straight down and further without a jump.
+    let (sin,cos)=turned(s.turn)
+    let back=[-sin,0.0,-cos]
+    let steep=play.atan2(line[1],dot3(line,back))
     if steep<=0.0 { return pose }
     let miss=deep-hip[1]+carry3(pose,l.ankle)[1]
     let near=hip[1]-deep+0.3*deep*miss/(miss+0.3*deep)
@@ -82,17 +86,17 @@ priv fn heel_down(l:Limb,s:Step,pose:[f64;12],hip:[f64;3],deep:f64,whole:f64) ->
         let k=(low+high)*0.5
         let f=foot_pose(l,Step { tilt:s.tilt-steep*k,..s })
         let to=less(carry3(f,l.ankle),hip)
-        if behind(l,f,line)<0.0 || to[1]+hip[1]>near && length3(to)<reach { low=k } else { high=k }
+        if behind(l,f,back)<0.0 || to[1]+hip[1]>near && length3(to)<reach { low=k } else { high=k }
     }
     // An ankle beyond its toes has to rise first. That takes a while, so nothing jumps.
-    let part=blend(1.0,soft(miss/(0.2*deep)),soft(-6.0*behind(l,pose,line)))
+    let part=blend(1.0,soft(miss/(0.2*deep)),soft(-6.0*behind(l,pose,back)))
     foot_pose(l,Step { tilt:s.tilt-steep*(low+high)*0.5*part,..s })
 }
 
 /// How far the ankle is behind the toes, from 1 to -1.
-priv fn behind(l:Limb,pose:[f64;12],line:[f64;3]) -> f64 {
+priv fn behind(l:Limb,pose:[f64;12],back:[f64;3]) -> f64 {
     let over=less(carry3(pose,l.ankle),carry3(pose,l.tip))
-    (over[0]*line[0]+over[2]*line[2])/higher(1e-9,(line[0]*line[0]+line[2]*line[2]).sqrt()*length3(over))
+    dot3(over,back)/higher(1e-9,length3(over))
 }
 
 /// Which way a knee bends when its ankle goes to `goal`: as in the clip, seen

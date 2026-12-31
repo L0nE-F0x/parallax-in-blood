@@ -3,9 +3,14 @@ from array import array
 import json
 import struct
 
-import adopt_glb
-from intake_mesh import box_order, moved, Part, write_mesh
-import pictures
+if __package__:
+    from . import adopt_glb
+    from .intake_mesh import box_order, moved, Part
+    from . import pictures
+else:
+    import adopt_glb
+    from intake_mesh import box_order, moved, Part
+    import pictures
 
 check = adopt_glb.check
 
@@ -35,18 +40,42 @@ def lead_of(names):
     return None
 
 
-def panel(wide, high):
-    """A flat board of one metre height that shows the picture on both sides, never mirrored."""
+def board_of(glb, wide, high, clear):
+    """The attributes and corners of a flat board of one metre height.
+
+    A whole picture shows on both sides and is never mirrored. Through holes one would see the other side, so a picture
+    with holes hangs on one surface. From behind it is mirrored, like a stencil."""
+    x, z = wide / high / 2, 0 if clear else .004
+    points, uv = [-x, 0, z, x, 0, z, x, 1, z, -x, 1, z], [0, 1, 1, 1, 1, 0, 0, 0]
+    corners, normals = [0, 1, 2, 0, 2, 3], [0, 0, 1] * 4
+    if not clear:
+        points, uv = points + [x, 0, -z, -x, 0, -z, -x, 1, -z, x, 1, -z], uv * 2
+        corners, normals = corners + [4, 5, 6, 4, 6, 7], normals + [0, 0, -1] * 4
+    return {"POSITION": glb.add_accessor(array("f", points), "VEC3"), "NORMAL": glb.add_accessor(array("f", normals), "VEC3"),
+            "TEXCOORD_0": glb.add_accessor(array("f", uv), "VEC2")}, glb.add_accessor(array("I", corners), "SCALAR")
+
+
+def panel(wide, high, clear):
+    """A flat board as a model."""
     head = json.dumps({"asset": {"version": "2.0", "generator": "Parallax"}, "buffers": [{"byteLength": 4}], "materials": [], "meshes": [],
                                         "nodes": [{"name": "Picture", "mesh": 0}], "scenes": [{"nodes": [0]}], "scene": 0}).encode()
     head += b" " * (-len(head) % 4)
     glb = adopt_glb.Glb(struct.pack("<4sIII4s", b"glTF", 2, 32 + len(head), len(head), b"JSON") + head + struct.pack("<I4sI", 4, b"BIN\0", 0))
-    x, z = wide / high / 2, .004
-    part = Part(array("f", [-x, 0, z, x, 0, z, x, 1, z, -x, 1, z, x, 0, -z, -x, 0, -z, -x, 1, -z, x, 1, -z]), array("I", [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]),
-                array("f", [0, 0, 1] * 4 + [0, 0, -1] * 4), array("f", [0, 1, 1, 1, 1, 0, 0, 0] * 2), None, 0)
     glb.doc["materials"].append({"name": "Picture", "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": .8}})
-    write_mesh(glb, [part], "Picture")
+    row, corners = board_of(glb, wide, high, clear)
+    glb.doc["meshes"].append({"name": "Picture", "primitives": [{"attributes": row, "indices": corners, "material": 0}]})
     return glb
+
+
+def is_panel(glb):
+    """Is this the flat board of a picture that came in before?"""
+    meshes = glb.list("meshes")
+    return (glb.doc.get("asset", {}).get("generator") == "Parallax" and len(meshes) == 1 and meshes[0].get("name") == "Picture" and len(meshes[0]["primitives"]) == 1
+            and glb.list("accessors")[meshes[0]["primitives"][0]["attributes"]["POSITION"]]["count"] in (4, 8) and not glb.list("skins"))
+
+
+def holes(shop, data, mime):
+    return mime == "image/png" and shop.put(data)[1]["alpha"]
 
 
 def drawn_parts(glb):
@@ -92,6 +121,9 @@ def dress(glb, shop, maps, called, directx, wanted=None, repeat=None):
         if "base" in slots:
             surface["baseColorTexture"] = {"index": index["base"]}
             surface["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0]
+            # Through a hole one sees the other sides from behind. Without this only the desktop player draws them.
+            if holes(shop, *slots["base"]):
+                own["doubleSided"] = True
         if "orm" in slots:
             surface["metallicRoughnessTexture"] = {"index": index["orm"]}
             if have["rough"]:
@@ -120,14 +152,19 @@ def spread(glb, parts, chosen, repeat, notes):
     place, size, made, done = adopt_glb.standing(glb), adopt_glb.bounds(glb), 0, set()
     largest = max(b - a for a, b in zip(*size[:2])) if size else 1.0
     metre = (min(1.0, largest) if largest > 0 else 1.0) / (repeat or 1)
+    materials = glb.list("materials")
     for node, part in parts:
         row = part["attributes"]
         if part.get("material") not in chosen or id(part) in done:
             continue
         done.add(id(part))
         if "TEXCOORD_0" in row:
-            if repeat:
-                row["TEXCOORD_0"] = glb.add_accessor(array("f", [v * repeat for v in glb.values(row["TEXCOORD_0"])[0]]), "VEC2")
+            # The same setting again is no reason to make them smaller again.
+            extras = materials[part["material"]].get("extras")
+            before = extras.get("parallax_repeat") if isinstance(extras, dict) else None
+            before = before if isinstance(before, (int, float)) and .001 < before < 1000 else 1
+            if repeat and repeat != before:
+                row["TEXCOORD_0"] = glb.add_accessor(array("f", [v * repeat / before for v in glb.values(row["TEXCOORD_0"])[0]]), "VEC2")
             continue
         check(glb.doc.get("asset", {}).get("generator") != "Parallax Pose 1", "This posed model has no texture coordinates. Put the pictures on the model that it came from.")
         points, corners = glb.values(row["POSITION"])[0], array("I", glb.values(part["indices"])[0])
@@ -135,10 +172,16 @@ def spread(glb, parts, chosen, repeat, notes):
         order, uv, corners = box_order(stands.p, corners, metre)
         for name, at in list(row.items()):
             values, lanes = glb.values(at)
-            shape = glb.list("accessors")[at]["type"]
-            row[name] = glb.add_accessor(array(values.typecode, [x for v in order for x in values[v * lanes:v * lanes + lanes]]), shape)
+            old = glb.list("accessors")[at]
+            row[name] = glb.add_accessor(array(values.typecode, [x for v in order for x in values[v * lanes:v * lanes + lanes]]), old["type"])
+            if old.get("normalized"):       # Colours and weights as whole numbers.
+                glb.list("accessors")[row[name]]["normalized"] = True
         row["TEXCOORD_0"], part["indices"] = glb.add_accessor(uv, "VEC2"), glb.add_accessor(corners, "SCALAR")
         made += 1
+    for m in chosen if repeat else ():
+        if not isinstance(materials[m].get("extras"), dict):
+            materials[m]["extras"] = {}
+        materials[m]["extras"]["parallax_repeat"] = repeat
     if made:
         notes.append(f"The model had no texture coordinates. The pictures lie on it from six sides, {metre:.3g} m for one picture. repeat makes them smaller.")
 
@@ -157,14 +200,25 @@ def work(home, beside, lead, onto, shop, options):
             maps, called, role, directx = {"base": maps[kind]}, {"base": called[kind]}, "base", False
         check(role == "base", f"{called[role]} holds {pictures.CALLED[role]}. Name the model that it belongs to with replace_model or slot.")
         facts = shop.put(maps["base"], called["base"])[1]
-        glb = panel(facts["width"], facts["height"])
-        notes.append("Without a model to put it on, the picture is a flat board of 1 m height, seen from both sides. To put it on a model, give replace_model or slot.")
+        clear = holes(shop, *shop.ready(maps["base"], called["base"])[:2])
+        glb = panel(facts["width"], facts["height"], clear)
+        notes.append(f"Without a model to put it on, the picture is a flat board of 1 m height, seen from both sides{', mirrored from behind' if clear else ''}. To put it on a model, give replace_model or slot.")
     else:
         glb = adopt_glb.Glb(onto)
+        if "base" in maps and is_panel(glb):
+            facts = shop.put(maps["base"], called["base"])[1]
+            part, own = glb.list("meshes")[0]["primitives"][0], glb.list("materials")[0]
+            before = max(glb.values(part["attributes"]["POSITION"])[0][0::3]) * 2
+            clear = holes(shop, *shop.ready(maps["base"], called["base"])[:2])
+            part["attributes"], part["indices"] = board_of(glb, facts["width"], facts["height"], clear)
+            for key in ("doubleSided", "extras"):
+                own.pop(key, None)
+            if abs(before - facts["width"] / facts["height"]) > 1e-4:
+                notes.append(f"The board has the shape of the new picture now, {facts['width'] / facts['height']:.4g} x 1 m.")
     chosen, roles, more = dress(glb, shop, maps, called, directx, options.get("material"), options.get("repeat"))
     if "normal" in maps:
         notes.append("The normal map was made for DirectX. Its green channel is turned now." if directx else
                      "The normal map counts as OpenGL. If bumps look like dents, import again with normal=directx.")
     kinds = pictures.known(maps.get("base") or next(iter(maps.values())))
     size = {"size_m": [round(facts["width"] / facts["height"], 4), 1.0, 0.0]} if onto is None else {}
-    return glb.pack(), {"format": str(kinds).upper(), **size, "materials": chosen[:16], "maps": {pictures.CALLED[r]: called[r] for r in roles}}, notes + more, lost
+    return glb.pack(), {"format": str(kinds).upper(), **size, "materials": chosen[:16], "maps": {pictures.CALLED[r]: called[r] for r in roles}}, notes + more, lost + shop.lost

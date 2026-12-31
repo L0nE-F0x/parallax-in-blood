@@ -196,6 +196,7 @@ export class UI{
     this.offers=[...game.info.components.values()].some(c=>c.role===15);this.called=(stage.name??'').trim();
     this.after=(this.stages[number]?.name??'').trim();
     this.words={title:this.name,goal:t(1)||goals(s),hint:t(2),touchHint:t(34),cheer:t(3),win:t(3)||'You win',lose:t(4)||'Game over',how:t(5),starterControls:stage.starterControls===true,open:t(33),say:Array.from({length:50},(_,i)=>t(i))};
+    game.lines?.(this.words.say);
     if(number===1)$('tagline').textContent=game.guidance(this.words.goal)||'Ready when you are.';
     theme(s);
     // A game that never gives points has no score to show.

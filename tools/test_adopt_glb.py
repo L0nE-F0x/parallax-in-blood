@@ -874,6 +874,8 @@ class Files(unittest.TestCase):
         for raw in cases:
             with self.assertRaises(ValueError):
                 adopt_glb.adopt(raw)
+        with self.assertRaisesRegex(ValueError, "cut off"):
+            adopt_glb.adopt(good[:-4])
 
     def test_views_that_share_bytes_cannot_make_a_huge_file(self):
         doc = {"asset": {"version": "2.0"}, "bufferViews": [{"buffer": 0, "byteLength": 1 << 20}] * 200,

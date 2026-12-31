@@ -91,7 +91,7 @@ priv fn sounds_write(mut p:Project,l:SoundList) -> str needs { std.sys.Fs } {
 priv fn scene_names_sound(scene:Layout,id:i32) -> bool {
     if scene.game.settings[42]==id { return true }
     for r in scene.game.rules { if r[3]>=play.PLAY_SOUND && r[3]<=play.SET_MUSIC && r[5]==id { return true } }
-    false
+    spoken_sounds(scene.game.systems).contains(id)
 }
 
 /// What still names a sound, or nothing. Unsaved edits count, and every level.
@@ -99,7 +99,7 @@ priv fn sound_used(p:Project,j:Journey,l:SoundList,id:i32) -> str needs { std.sy
     // Removal edits the manifest immediately, even when the open scene is a draft.
     if !p.levels_problem.is_empty() || !project_current(p) { return "Could not verify every saved level. Reopen the project and try again." }
     for i in 0u64..CUE_NAMES.len() { if !CUE_NAMES[i].is_empty() && l.cues[i]==id { return "It is still used by \"${CUE_LABELS[i]}\" under \"When something happens\"." } }
-    if scene_names_sound(j.editor.scene,id) { return "Check the open level, in its rules or as its music." }
+    if scene_names_sound(j.editor.scene,id) { return "Check the open level, in its rules, in what people say or as its music." }
     if scene_names_sound(p.saved.scene,id) { return "The saved level still uses it. Save your edits first." }
     for i in 0u64..p.levels.len() {
         if i==p.at { continue }

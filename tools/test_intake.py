@@ -1,4 +1,5 @@
 """Files of other programs: what comes in, what is said about the rest, and that damaged files end in a sentence."""
+import ast
 import hashlib
 import io
 import json
@@ -215,6 +216,29 @@ class Fbx(Case):
         self.assertIn("512 MiB", self.refuse("bomb.fbx", bomb))
 
 
+class Imports(unittest.TestCase):
+    """The servers import these modules as a part of tools, and the workers and Studio run them by themselves."""
+
+    def test_every_module_loads_both_ways(self):
+        names = sorted(p.stem for p in (ROOT / "tools").glob("*.py") if not p.stem.startswith("test_") and "import bpy" not in p.read_text())
+        for path, before in ((ROOT, "tools."), (ROOT / "tools", "")):
+            code = "import importlib, sys\nsys.path.insert(0, sys.argv[1])\nfor name in sys.argv[2:]:\n    try:\n        importlib.import_module(name)\n    except ImportError as error:\n        print(name, error)"
+            run = subprocess.run([sys.executable, "-IB", "-c", code, path, *(before + name for name in names)], capture_output=True, text=True, timeout=60)
+            self.assertEqual((run.stdout, run.returncode), ("", 0), run.stderr[-500:])
+
+    def test_imports_inside_functions_have_both_forms(self):
+        own = {p.stem for p in (ROOT / "tools").glob("*.py")}
+
+        def loose(node, safe=False):
+            for child in ast.iter_child_nodes(node):
+                named = [a.name for a in child.names] if isinstance(child, ast.Import) else [child.module] if isinstance(child, ast.ImportFrom) and not child.level else []
+                if not safe and own & set(named):
+                    yield child.lineno
+                yield from loose(child, safe or isinstance(child, ast.If) and "__package__" in ast.unparse(child.test))
+        for path in (*sorted((ROOT / "tools").glob("intake*.py")), *(ROOT / "tools" / f"{name}.py" for name in ("adopt_glb", "origins", "pictures", "sounds", "sound_tools", "font_tools", "map_tools", "word_tools"))):
+            self.assertEqual(list(loose(ast.parse(path.read_text()))), [], path.name)
+
+
 class Pictures(Case):
     def test_every_kind_of_picture_gives_the_same_pixels(self):
         want = samples.pixels()
@@ -269,7 +293,7 @@ class Pictures(Case):
     def test_damaged_pictures_say_so(self):
         shop = pictures.Shop(self.home, ROOT / "bin/picture")
         for name, data in {"png": samples.png()[:-20], "jpg": samples.JPEG[:-40], "tga": samples.tga()[:60], "dds": samples.dds()[:200], "exr": samples.exr()[:-20], "ktx2": samples.ktx2()[:200],
-                           "psd": samples.psd()[:30], "webp": samples.WEBP[:-10], "bmp": samples.bmp()[:-9], "bc7": samples.dds(form="ATI2")[:84] + b"DX10" + samples.dds()[88:128] + struct.pack("<5I", 98, 3, 0, 1, 0) + b"\0" * 64,
+                           "psd": samples.psd()[:30], "webp": samples.WEBP[:-10], "bmp": samples.bmp()[:-9], "bc6h": samples.dds(form="ATI2")[:84] + b"DX10" + samples.dds()[88:128] + struct.pack("<5I", 95, 3, 0, 1, 0) + b"\0" * 64,
                            "wide": samples.ktx2()[:20] + struct.pack("<II", 70000, 70000) + samples.ktx2()[28:], "text": b"<html>not a picture at all</html>"}.items():
             with self.subTest(name), self.assertRaises(ValueError) as caught:
                 shop.put(data, name)
@@ -313,7 +337,7 @@ class Other(Case):
         self.open("model.dat", samples.fbx())
         self.assertBox()
         for name, data, word in (("a.fbx", b"<!DOCTYPE html><html>Sign in</html>", "web page"), ("a.glb", b"version https://git-lfs.github.com/spec/v1\noid sha256:1\n", "Git LFS"),
-                                 ("a.max", b"\xd0\xcf\x11\xe0" + b"\0" * 80, "MAX"), ("a.xyz", b"\1\2\3\4" * 9, "does not know"), ("a.svg", b"<svg></svg>", "SVG"), ("a.mtl", samples.MTL, "OBJ")):
+                                 ("a.max", b"\xd0\xcf\x11\xe0" + b"\0" * 80, "MAX"), ("a.xyz", b"\1\2\3\4" * 9, "does not know"), ("A.svg", b"<svg></svg>", "SVG"), ("a.mtl", samples.MTL, "OBJ")):
             self.assertIn(word, self.refuse(name, data))
 
     def test_archives(self):

@@ -100,8 +100,8 @@ function hash(bytes) {
 
 const abi = guest().api.px_abi;
 assert.deepEqual([0,2,3,4,9].map(n=>abi(n)),[2,56,32,8,0]);
-// host.js refuses more than 262144, and a project with own code adds 65560.
-assert.ok(abi(1)<=262144-65560 && abi(1)%8===0,`State is ${abi(1)} bytes`);
+// host.js refuses more than 327680, and a project with own code adds 65560.
+assert.ok(abi(1)<=327680-65560 && abi(1)%8===0,`State is ${abi(1)} bytes`);
 
 const folder = mkdtempSync(join(tmpdir(),'px-play-'));
 const samples = ['minimal','rich','runner','climb','waves','slide'], full = process.argv.includes('--all');

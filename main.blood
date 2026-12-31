@@ -108,6 +108,7 @@ Parallax   /   Tidal to Cape Aster
                                    Inspect a replay in Studio, starting at damaging hit 1..64
   --play-project DIR               Play the saved scene without editor panels
   --tempest-replay DIR             Restore the coastal beacon. --film or --ambience
+  --close-up ID,PART,TURN,LIFT,CM  Show a placement from close by in --game-replay. PART 0 body, 1 face, 2 hands, 3 feet
   --shadow-lamp ID                 Cast shadows from one cone light in a grid game (0 disables)
   --weather-transition ROW         Grid game start,duration,light,rain,fog,dark,cover or off
                                    e.g. 120,240,2,75,45,35,8 (120 ticks/s, light 0..3)
@@ -188,6 +189,7 @@ pub struct Options {
     salvage_test: bool = false
     tempest_test: bool = false
     shadow_lamp:i32 = 0
+    close_up:[i32;5] = [0;5]
     weather_transition:[i32;7] = [0i32;7]
     weather:i32 = -1
     safe_fx:bool = false
@@ -346,6 +348,17 @@ priv fn parse_options(args:Vec<str>,move o:Options) -> Option<Options> {
             }
             continue
         }
+        if key=="--close-up" {
+            let fields=value.split(",")
+            if fields.len()!=5 { return .None }
+            for i in 0u64..5 {
+                let n=std.num.parse_i32(fields[i]) ?? return .None
+                // Without a distance, 0, the size of what is drawn decides.
+                if n<[1i32,0,-180,-80,if n==0 { 0i32 } else { 5 }][i] || n>[2147483646i32,3,180,80,5000][i] { return .None }
+                o.close_up[i]=n
+            }
+            continue
+        }
         if key=="--shot" {
             if value=="hero" { o.shot=1 }
             else if value=="wide" { o.shot=2 }
@@ -429,6 +442,7 @@ priv fn parse_options(args:Vec<str>,move o:Options) -> Option<Options> {
     }
     if o.present && (!(o.mode is .Replay) || o.studio!=0) { return .None }
     if (o.shadow_lamp>0 || o.weather_transition[1]!=0) && o.studio!=3 { return .None }
+    if o.close_up[0]!=0 && !(o.mode is .GameReplay) { return .None }
     if o.follow && (o.studio!=2 || o.project.is_empty() || !(o.mode is .Interactive)) { return .None }
     let review= !o.plan.is_empty() && o.studio==2 && !o.project.is_empty()
     if o.area[2]!=0 && (o.studio!=2 || o.project.is_empty() || review || o.shot!=0 || o.focus_id!=0 ||

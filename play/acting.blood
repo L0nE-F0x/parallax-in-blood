@@ -1,0 +1,815 @@
+namespace play
+
+// People who act: who holds what, gives it to whom, speaks, falls and gets up
+// again, by the phase of the game. The rules keep only what a save needs. They
+// let people walk up to each other, face each other and wait, and say whose
+// hand a thing is in. Hands, faces and the way of a thing are drawn by figures/.
+//
+// Somebody does one thing after the other: what is due waits until the hands
+// are free. Only a line and a fall come at once.
+pub const ACTING:i32 = 14
+priv const ACTS:u64 = 128
+priv const ACT_ROW:u64 = 10
+priv const DEEDS:[str;8] = ["hold","give","put","say","look","go","fall","rise"]
+priv const TO_HOLD:i32 = 0
+priv const TO_GIVE:i32 = 1
+priv const TO_PUT:i32 = 2
+priv const TO_SAY:i32 = 3
+priv const TO_LOOK:i32 = 4
+priv const TO_GO:i32 = 5
+priv const TO_FALL:i32 = 6
+priv const TO_RISE:i32 = 7
+priv const HANDS:[str;3] = ["right","left","both"]
+
+// Columns of a row.
+priv const A_WHO:u64 = 0
+priv const A_PHASE:u64 = 1
+priv const A_AT:u64 = 2
+priv const A_DOES:u64 = 3
+priv const A_THING:u64 = 4
+priv const A_TO:u64 = 5
+priv const A_HAND:u64 = 6
+priv const A_LONG:u64 = 7
+priv const A_TEXT:u64 = 8
+priv const A_SOUND:u64 = 9
+
+// What happens to a thing in somebody's hands.
+pub const CARRIED:i32 = 0
+pub const TAKEN:i32 = 1
+pub const GIVEN:i32 = 2
+pub const PUT_DOWN:i32 = 3
+
+// Parts of the time that such a deed takes. Pictures use the same.
+pub const GRASP:f64 = 0.42          // the hand has closed around what is taken
+pub const OFFER:f64 = 0.38          // the thing is held out, and waits there
+pub const PASS:f64 = 0.52           // it changes hands
+pub const LEAVE:f64 = 0.50          // it lies where it was put
+
+priv const GIVES_UP:u32 = 2400      // ticks in which somebody gets no nearer
+priv const TURNS:f64 = 0.045        // radians a tick, about 310 degrees a second
+
+priv fn acting_system() -> System {
+    System { name:"acting",key:"index",most:ACTS,
+        note:"What people do in a phase. They walk up, face each other and wait their turn",
+        fields:[an_id("who",1,"Ally, enemy, scenery or player"),
+                whole("phase",0,9999,0,"",""),
+                whole("at",0,36000,0,"0.1 s","After the phase began"),
+                pick("does",DEEDS,0,"hold picks up. fall stays down until rise"),
+                an_id("thing",0,"To hold, give or put"),
+                an_id("to",0,"Who gets it, hears it or is met. put: on top of it, 0 floor"),
+                pick("hand",HANDS,0,""),
+                whole("long",0,600,0,"0.1 s","0 usual"),
+                whole("text",0,31,0,"","To say, 6 to 31"),
+                whole("sound",0,64,0,"","Of the line")] }
+}
+
+@repr(C)
+pub struct Acting {
+    // Of a thing, by its place in the table of objects
+    pub turn:[f64;128] = [0.0;128]      // its yaw against the one who has it
+    pub spot_x:[f64;128] = [0.0;128]    // where it was taken from or will lie
+    pub spot_y:[f64;128] = [0.0;128]
+    pub spot_z:[f64;128] = [0.0;128]
+    pub by:[u32;128] = [0;128]          // who has it, as a place in the table plus 1
+    pub next:[u32;128] = [0;128]        // who gets it
+    pub deed:[u32;128] = [0;128]        // CARRIED and so on, plus 8 times the hand, plus 64 times that of `next`
+    pub from:[u32;128] = [0;128]        // when that began, and how long it takes
+    pub lasts:[u32;128] = [0;128]
+    // Of a person
+    pub doing:[u32;128] = [0;128]       // the row, plus 1, and since when
+    pub since:[u32;128] = [0;128]
+    pub down:[u32;128] = [0;128]        // 1 on the ground, 2 getting up
+    pub down_at:[u32;128] = [0;128]
+    pub down_long:[u32;128] = [0;128]
+    pub off:[u32;128] = [0;128]         // the bits below
+    pub done:[u32;4] = [0;4]            // a bit for each row that began in this phase
+    pub at_phase:u32 = 0                // which one that is, see State.phases
+    pub voice:u32 = 0                   // the row of the last line, plus 1, and when it began
+    pub voice_at:u32 = 0
+    pub count:u32 = 0
+    pub rows:[i32;1280] = [0;1280]      // as in the scene, with places in the table for IDs
+}
+
+// Bits of `off`. The first one is for people, the others are for things.
+priv const STRAYED:u32 = 1     // off its path, and walks back to it when it is free
+priv const MOVED:u32 = 2    // somebody put it down, so spot_y is the height that it bobs at
+priv const WAITS:u32 = 4    // had from the first moment, by or as something that is not in the game yet
+priv const UNSEEN:u32 = 8   // out of sight until the one who has it comes
+
+priv fn visit_acting(mut t:Tape,mut a:Acting) {
+    t.reals(mut a.turn)
+    t.reals(mut a.spot_x)
+    t.reals(mut a.spot_y)
+    t.reals(mut a.spot_z)
+    t.words(mut a.by)
+    t.words(mut a.next)
+    t.words(mut a.deed)
+    t.words(mut a.from)
+    t.words(mut a.lasts)
+    t.words(mut a.doing)
+    t.words(mut a.since)
+    t.words(mut a.down)
+    t.words(mut a.down_at)
+    t.words(mut a.down_long)
+    t.words(mut a.off)
+    t.words(mut a.done)
+    t.word(mut a.at_phase)
+    t.word(mut a.voice)
+    t.word(mut a.voice_at)
+    t.word(mut a.count)
+    t.numbers(mut a.rows)
+}
+
+priv fn start_acting(mut s:State,doc:Doc,rows:Vec<Vec<i32>>) {
+    let index:Map<i32,i32> = Map.new<i32,i32>()
+    for i in 0u64..doc.items.len() { index.insert(doc.items[i].id,i.to_i32()+1) }
+    s.parts.acting.count=rows.len().to_u32()
+    for n in 0u64..rows.len() { for k in 0u64..ACT_ROW {
+        let v=rows[n][k]
+        s.parts.acting.rows[n*ACT_ROW+k]=if k==A_WHO || k==A_THING || k==A_TO { index.get_cloned(v) ?? 0 } else { v }
+    } }
+    // What somebody has from the first moment is not picked up.
+    for n in 0u64..rows.len() {
+        let (who,thing)=(act_no(s,n,A_WHO),act_no(s,n,A_THING))
+        if act_no(s,n,A_PHASE)!=0 || act_no(s,n,A_AT)!=0 || act_no(s,n,A_DOES)!=TO_HOLD || who==0 || thing==0 { continue }
+        let (i,k)=((who-1).to_u64(),(thing-1).to_u64())
+        if s.parts.acting.by[k]!=0 || i==k { continue }
+        s.parts.acting.by[k]=who.to_u32()
+        s.parts.acting.deed[k]=(act_no(s,n,A_HAND)*8).to_u32()
+        let own=turned_by(s.objects[k].yaw,-s.objects[i].yaw)
+        s.parts.acting.turn[k]=own
+        if !present(s,i) || !present(s,k) { s.parts.acting.off[k]=WAITS }
+        if !present(s,i) && present(s,k) { mark(mut s,k,PRESENT,false); s.parts.acting.off[k]=WAITS|UNSEEN }
+        s.parts.acting.done[n/32]|=1u32<<(n%32).to_u32()
+    }
+    carry_things(mut s)
+}
+
+@inline priv fn act_no(s:State,row:u64,column:u64) -> i32 { s.parts.acting.rows[row*ACT_ROW+column] }
+
+/// Is what a save says possible in this game?
+priv fn sound_acting(s:State,o:State) -> bool {
+    let (a,b)=(s.parts.acting.clone(),o.parts.acting.clone())
+    if a.count!=b.count || a.rows!=b.rows || a.at_phase>s.phases || a.voice>a.count || a.voice_at>s.tick { return false }
+    for n in 0u64..4 {
+        let known=if a.count.to_u64()>=(n+1)*32 { 4294967295u32 } else if a.count.to_u64()<=n*32 { 0u32 } else { (1u32<<(a.count.to_u64()-n*32).to_u32())-1 }
+        if (a.done[n]&known)!=a.done[n] { return false }
+    }
+    for k in 0u64..128 {
+        let deed=(a.deed[k]%8).to_i32()
+        if a.by[k]>s.count || a.next[k]>s.count || a.by[k]==k.to_u32()+1 || a.next[k]==k.to_u32()+1 || deed>PUT_DOWN || (a.deed[k]/8)%8>2 || a.deed[k]/64>2 { return false }
+        if a.by[k]!=0 && !props(s,k) || a.by[k]==0 && (a.next[k]!=0 || a.lasts[k]!=0) || a.lasts[k]!=0 && deed==CARRIED || a.lasts[k]==0 && deed!=CARRIED || (deed==GIVEN)!=(a.next[k]!=0) { return false }
+        if a.from[k]>s.tick || a.lasts[k]>LONGEST_DEED || !bounded(a.turn[k],3.1416) || !bounded(a.spot_x[k],WORLD) || !bounded(a.spot_y[k],WORLD) || !bounded(a.spot_z[k],WORLD) { return false }
+        if a.off[k]>=UNSEEN*2 || is(a.off[k],UNSEEN) && !is(a.off[k],WAITS) || is(a.off[k],WAITS) && a.by[k]==0 || is(a.off[k],STRAYED) && !on_path(s,k) || a.off[k]>STRAYED && !props(s,k) { return false }
+        if a.doing[k]>a.count || a.since[k]>s.tick || a.down[k]>ON_SIDE || a.down[k]==ON_SIDE && !props(s,k) || a.down_at[k]>s.tick || a.down_long[k]>LONGEST_DEED { return false }
+        if a.doing[k]!=0 && act_no(s,(a.doing[k]-1).to_u64(),A_WHO)!=k.to_i32()+1 { return false }
+    }
+    s.player.to_u64()>=128 || a.down[s.player.to_u64()]==0
+}
+priv const LONGEST_DEED:u32 = 7200
+
+/// What a hand can take: things that nothing else moves.
+priv fn prop_role(role:i32) -> bool { role==SCENERY || role==PICKUP || role==KEY || role==POWER }
+priv fn props(s:State,k:u64) -> bool { prop_role(s.role[k]) && !is_loose(s,k) }
+
+@inline priv fn is_held(s:State,k:u64) -> bool { uses(s,ACTING) && s.parts.acting.by[k]!=0 }
+@inline priv fn is_down(s:State,i:u64) -> bool { uses(s,ACTING) && s.parts.acting.down[i]!=0 && s.parts.acting.down[i]!=ON_SIDE }
+
+/// In `down`: 1 is somebody who fell, 2 somebody who gets up, and this is a thing that does not stand by itself.
+priv const ON_SIDE:u32 = 3
+/// Is a thing so many times as high as it is wide?
+priv fn long_as(s:State,k:u64,times:f64) -> bool { s.tall[k]>2.0*times*larger(s.half_x[k],s.half_z[k]) }
+/// A bottle stands where somebody puts it. A stick does not.
+priv const STANDS:f64 = 6.0
+/// What falls out of a hand hardly ever comes to stand.
+priv const TUMBLES:f64 = 1.6
+
+// ---- The time that things take ----------------------------------------------
+
+priv fn deed_long(s:State,row:u64) -> u32 {
+    let own=act_no(s,row,A_LONG)
+    if own>0 { return std.num.max(own,3).to_u32()*12 }
+    match act_no(s,row,A_DOES) { TO_HOLD => 132, TO_GIVE => 228, TO_PUT => 144, TO_SAY => 360, TO_RISE => 264, _ => 240 }
+}
+
+/// The more somebody has to bend for a thing that stands at y, the longer it takes: up to half a second.
+priv fn bending(s:State,i:u64,k:u64,y:f64) -> u32 {
+    let high=y-s.objects[i].y+(if on_side(s,k) || long_as(s,k,STANDS) { 0.0 } else { 0.5*s.tall[k] })
+    (60.0*limit((0.45*s.tall[i]-high)/(0.35*s.tall[i]),0.0,1.0)).to_u32()
+}
+
+/// How far somebody's trunk goes. A model with its arms out is no wider than one that lets them hang.
+priv fn trunk(s:State,i:u64) -> f64 { smaller(s.reach[i],0.18*s.tall[i]) }
+
+/// How far apart two people stand who give each other something or talk.
+priv fn arm_apart(s:State,i:u64,k:u64) -> f64 { larger(0.23*(s.tall[i]+s.tall[k]),trunk(s,i)+trunk(s,k)+0.06) }
+
+priv fn gap_of(s:State,i:u64,k:u64) -> f64 { distance(s.objects[i].x-s.objects[k].x,s.objects[i].z-s.objects[k].z) }
+
+/// How far from the middle of k person i stops.
+priv fn stops_at(s:State,i:u64,k:u64) -> f64 { if walks(s.role[k]) && !is_solid(s,k) { arm_apart(s,i,k) } else { trunk(s,i)+s.reach[k]+0.15 } }
+
+/// Near enough to take it from the hand of the other.
+priv fn in_reach(s:State,i:u64,k:u64) -> bool {
+    gap_of(s,i,k)<=1.25*stops_at(s,i,k) && (s.objects[i].y-s.objects[k].y).abs()<0.2*(s.tall[i]+s.tall[k])
+}
+
+// ---- One tick ----------------------------------------------------------------
+
+/// What begins in this tick and what is over, before anybody moves.
+priv fn stage_acts(mut s:State,near:Solids) {
+    if s.parts.acting.at_phase!=s.phases {
+        s.parts.acting.at_phase=s.phases
+        s.parts.acting.done=[0;4]
+        for i in 0u64..s.count.to_u64() { if only_waits(s,i) { free(mut s,i) } }
+    }
+    // The heading of the player follows the stick only in the table of objects.
+    set_heading(mut s,s.player.to_u64())
+    let since=s.tick-s.phase_from
+    for n in 0u64..s.parts.acting.count.to_u64() {
+        let bit_=1u32<<(n%32).to_u32()
+        if is(s.parts.acting.done[n/32],bit_) || act_no(s,n,A_PHASE).to_u32()!=s.phase || since<act_no(s,n,A_AT).to_u32()*12 || is_early(s,n,since) { continue }
+        if begin_deed(mut s,near,n) { s.parts.acting.done[n/32]|=bit_ }
+    }
+    for k in 0u64..s.count.to_u64() { if s.parts.acting.by[k]!=0 { go_on(mut s,near,k) } }
+    for i in 0u64..s.count.to_u64() {
+        if s.parts.acting.down[i]==2 && s.tick-s.parts.acting.down_at[i]>=s.parts.acting.down_long[i] { s.parts.acting.down[i]=0 }
+        if s.parts.acting.doing[i]!=0 { check_deed(mut s,near,i) }
+    }
+}
+
+/// Does a deed that nobody began wait for something that this phase will not bring?
+priv fn only_waits(s:State,i:u64) -> bool {
+    if s.parts.acting.doing[i]==0 { return false }
+    let n=(s.parts.acting.doing[i]-1).to_u64()
+    let thing=act_no(s,n,A_THING)
+    if thing>0 && s.parts.acting.lasts[(thing-1).to_u64()]!=0 { return false }
+    if i==s.player.to_u64() { return true }
+    if !waits(s,i) { return false }
+    // Unless somebody is on the way with it.
+    for k in 0u64..s.count.to_u64() {
+        if k==i || s.parts.acting.doing[k]==0 { continue }
+        let m=(s.parts.acting.doing[k]-1).to_u64()
+        if act_no(s,m,A_DOES)==TO_GIVE && act_no(s,m,A_THING)==thing && act_no(s,m,A_TO)==i.to_i32()+1 { return false }
+    }
+    true
+}
+
+priv fn takes_hands(does:i32) -> bool { does!=TO_SAY && does!=TO_FALL && does!=TO_RISE }
+
+/// Two rows of somebody who was busy are due. The one with the smaller `at` comes first, wherever it is in the table.
+priv fn is_early(s:State,n:u64,since:u32) -> bool {
+    if !takes_hands(act_no(s,n,A_DOES)) { return false }
+    for q in 0u64..s.parts.acting.count.to_u64() {
+        if act_no(s,q,A_WHO)==act_no(s,n,A_WHO) && act_no(s,q,A_AT)<act_no(s,n,A_AT) && act_no(s,q,A_PHASE)==act_no(s,n,A_PHASE) && takes_hands(act_no(s,q,A_DOES)) &&
+            since>=act_no(s,q,A_AT).to_u32()*12 && !is(s.parts.acting.done[q/32],1u32<<(q%32).to_u32()) { return true }
+    }
+    false
+}
+
+/// Person i is done with its row.
+priv fn free(mut s:State,i:u64) {
+    s.parts.acting.doing[i]=0
+    s.parts.acting.since[i]=s.tick
+}
+
+/// A tick in which it got nearer does not count.
+priv fn nearer(mut s:State,i:u64) { if s.parts.acting.since[i]<s.tick { s.parts.acting.since[i]+=1 } }
+
+/// Row n is due. False while it has to wait.
+priv fn begin_deed(mut s:State,near:Solids,n:u64) -> bool {
+    let who=act_no(s,n,A_WHO)
+    if who==0 { return true }
+    let i=(who-1).to_u64()
+    let me=s.player.to_u64()
+    if !present(s,i) { return false }
+    match act_no(s,n,A_DOES) {
+        TO_SAY => {
+            s.parts.acting.voice=n.to_u32()+1
+            s.parts.acting.voice_at=s.tick
+            let text=act_no(s,n,A_TEXT).to_u32()
+            if text>0 {
+                s.message=text
+                s.message_tick=s.tick
+                emit(mut s,E_MESSAGE,text,s.objects[me].x,s.objects[me].y,s.objects[me].z)
+            }
+            if act_no(s,n,A_SOUND)>0 { start_sound(mut s,act_no(s,n,A_SOUND),.Some(i)) }
+            true
+        }
+        TO_FALL => {
+            if i==me || s.parts.acting.down[i]==1 { return true }
+            for k in 0u64..s.count.to_u64() { if s.parts.acting.by[k]==who.to_u32() { drop_thing(mut s,near,k) } }
+            free(mut s,i)
+            s.parts.acting.down[i]=1
+            s.parts.acting.down_at[i]=s.tick
+            true
+        }
+        TO_RISE => {
+            if s.parts.acting.down[i]!=1 { return true }
+            s.parts.acting.down[i]=2
+            s.parts.acting.down_at[i]=s.tick
+            s.parts.acting.down_long[i]=deed_long(s,n)
+            true
+        }
+        _ => {
+            if s.parts.acting.doing[i]!=0 || s.parts.acting.down[i]!=0 { return false }
+            s.parts.acting.doing[i]=n.to_u32()+1
+            s.parts.acting.since[i]=s.tick
+            true
+        }
+    }
+}
+
+priv fn let_go(mut s:State,k:u64) {
+    s.parts.acting.by[k]=0
+    s.parts.acting.next[k]=0
+    s.parts.acting.deed[k]=0
+    s.parts.acting.lasts[k]=0
+}
+
+/// It falls beside whoever had it.
+priv fn drop_thing(mut s:State,near:Solids,k:u64) {
+    let h=(s.parts.acting.by[k]-1).to_u64()
+    let (sin,cos)=(s.sin_yaw[h],s.cos_yaw[h])
+    let far=smaller(0.6,trunk(s,h)+s.reach[k]+0.1*s.tall[h])
+    let side=if (s.parts.acting.deed[k]/8)%8==1 { 1.0f64 } else { -1.0f64 }
+    let (x,z)=(s.objects[h].x+side*far*cos+0.4*far*sin,s.objects[h].z-side*far*sin+0.4*far*cos)
+    s.objects[k].x=in_world(x)
+    s.objects[k].z=in_world(z)
+    s.objects[k].y=rest_at(s,near,s.objects[k].x,s.objects[k].z,h,k)
+    let_go(mut s,k)
+    settle_down(mut s,k)
+    s.parts.acting.down[k]=if long_as(s,k,TUMBLES) { ON_SIDE } else { 0 }
+}
+
+/// From here on it bobs, if it does, over the place where somebody left it.
+priv fn settle_down(mut s:State,k:u64) {
+    s.parts.acting.spot_y[k]=s.objects[k].y
+    s.parts.acting.off[k]=MOVED
+    if s.motion[k]==BOB { s.phase_of[k]=0.0 }
+}
+
+/// The height that a thing bobs over.
+priv fn bobs_at(s:State,k:u64) -> f64 { if uses(s,ACTING) && is(s.parts.acting.off[k],MOVED) { s.parts.acting.spot_y[k] } else { s.home_y[k] } }
+
+/// Back at its first place, or in the game again: on its feet, and with nothing left to do.
+priv fn restore_actor(mut s:State,i:u64) {
+    free(mut s,i)
+    s.parts.acting.down[i]=0
+    s.parts.acting.off[i]&=WAITS|UNSEEN
+}
+
+/// Height of what a thing comes to lie on, near the feet of person h.
+priv fn rest_at(s:State,near:Solids,x:f64,z:f64,h:u64,k:u64) -> f64 {
+    let (top,_)=floor_under(s,near,x,z,smaller(0.1,s.reach[k]),s.objects[h].y+0.1,k)
+    if top< -900.0 { s.objects[h].y } else { top }
+}
+
+/// Where a thing will lie that person h puts on `to`, or on the floor.
+priv fn lies_at(s:State,near:Solids,h:u64,k:u64,to:i32) -> (f64,f64,f64) {
+    if to<=0 {
+        let far=trunk(s,h)+0.05*s.tall[h]+smaller(0.5,s.reach[k])
+        let (x,z)=(in_world(s.objects[h].x+s.sin_yaw[h]*far),in_world(s.objects[h].z+s.cos_yaw[h]*far))
+        return (x,rest_at(s,near,x,z,h,k),z)
+    }
+    // As near as its edge allows, but whole on top of it.
+    let t=(to-1).to_u64()
+    let b=block_of(s,t)
+    // What lies on its side is as long as it was high.
+    let r=if long_as(s,k,STANDS) { 0.5*s.tall[k] } else { s.reach[k] }
+    let (lx,lz)=local(b,s.objects[h].x-b.x,s.objects[h].z-b.z)
+    if b.round {
+        let most=larger(0.0,b.reach-r)
+        let d=larger(0.0001,distance(lx,lz))
+        let part=smaller(1.0,most/d)
+        lx*=part
+        lz*=part
+    } else {
+        let (w,d)=(larger(0.0,b.half_x-r),larger(0.0,b.half_z-r))
+        lx=limit(lx,-w,w)
+        lz=limit(lz,-d,d)
+    }
+    let (wx,wz)=world(b,lx,lz)
+    (b.x+wx,b.y+b.tall,b.z+wz)
+}
+
+/// The deed that a thing is part of.
+priv fn go_on(mut s:State,near:Solids,k:u64) {
+    let h=(s.parts.acting.by[k]-1).to_u64()
+    if is(s.parts.acting.off[k],WAITS) {
+        // It comes into the game in the hand of the one who has it.
+        if present(s,h) && is(s.parts.acting.off[k],UNSEEN) { mark(mut s,k,PRESENT,true) }
+        if present(s,k) {
+            s.parts.acting.off[k]=0
+            // A rule showed it alone, at its own place.
+            if !present(s,h) { let_go(mut s,k) }
+        }
+        return
+    }
+    if !present(s,k) { let_go(mut s,k); return }
+    if !present(s,h) { drop_thing(mut s,near,k); return }
+    let lasts=s.parts.acting.lasts[k]
+    if lasts==0 { return }
+    let deed=(s.parts.acting.deed[k]%8).to_i32()
+    let gone=s.tick-s.parts.acting.from[k]
+    if deed==GIVEN {
+        let t=(s.parts.acting.next[k]-1).to_u64()
+        // Held out, and the other one is gone. So back with it, and after them.
+        let left=gone==(OFFER*lasts.to_f64()).to_u32()+1 && !in_reach(s,h,t)
+        if left || !present(s,t) || s.parts.acting.down[t]!=0 {
+            s.parts.acting.next[k]=0
+            s.parts.acting.lasts[k]=0
+            s.parts.acting.deed[k]-=GIVEN.to_u32()
+            return
+        }
+        if gone==(PASS*lasts.to_f64()).to_u32() { s.parts.acting.turn[k]=turned_by(s.objects[k].yaw,-s.objects[h].yaw) }
+    }
+    if gone<lasts { return }
+    s.parts.acting.lasts[k]=0
+    if deed==PUT_DOWN {
+        let_go(mut s,k)
+        s.objects[k].x=s.parts.acting.spot_x[k]
+        s.objects[k].y=s.parts.acting.spot_y[k]
+        s.objects[k].z=s.parts.acting.spot_z[k]
+        settle_down(mut s,k)
+        s.parts.acting.down[k]=if long_as(s,k,STANDS) { ON_SIDE } else { 0 }
+        let n=s.parts.acting.doing[h].to_u64()
+        if n!=0 && act_no(s,n-1,A_DOES)==TO_PUT && act_no(s,n-1,A_THING)==k.to_i32()+1 { free(mut s,h) }
+        return
+    }
+    if deed==GIVEN {
+        let t=(s.parts.acting.next[k]-1).to_u64()
+        s.parts.acting.by[k]=s.parts.acting.next[k]
+        s.parts.acting.next[k]=0
+        s.parts.acting.deed[k]=(s.parts.acting.deed[k]/64)*8
+        s.parts.acting.turn[k]=turned_by(s.objects[k].yaw,-s.objects[t].yaw)
+    } else {
+        s.parts.acting.deed[k]-=deed.to_u32()
+        s.parts.acting.down[k]=0
+    }
+}
+
+/// Is the row that person i follows over, or can it begin where they stand?
+priv fn check_deed(mut s:State,near:Solids,i:u64) {
+    let n=(s.parts.acting.doing[i]-1).to_u64()
+    let late=s.tick-s.parts.acting.since[i]
+    let (thing,to)=(act_no(s,n,A_THING),act_no(s,n,A_TO))
+    let over=match act_no(s,n,A_DOES) {
+        TO_HOLD => thing==0 || has_it(s,i,thing) && s.parts.acting.lasts[(thing-1).to_u64()]==0
+        TO_GIVE => thing==0 || to==0 || to==i.to_i32()+1 || s.parts.acting.by[(thing-1).to_u64()]==to.to_u32()
+        // Whoever does not have it yet waits for somebody to bring it.
+        TO_PUT => thing==0
+        TO_LOOK => late>=deed_long(s,n)
+        TO_GO => to==0 || i==s.player.to_u64() || !present(s,(to-1).to_u64())
+        _ => true
+    }
+    // The player comes when they like, and whoever waits for a thing has no way to go.
+    let tired=late>GIVES_UP && act_no(s,n,A_DOES)!=TO_LOOK && i!=s.player.to_u64() && !waits(s,i) && (thing==0 || s.parts.acting.lasts[(thing-1).to_u64()]==0)
+    if over || tired || thing>0 && !present(s,(thing-1).to_u64()) { free(mut s,i); return }
+    // Nobody moves the player, so it begins when they happen to be near enough.
+    if i==s.player.to_u64() {
+        let (x,_,z,far)=goal_of(s,near,i,n) ?? return
+        if distance(x-s.objects[i].x,z-s.objects[i].z)<=1.4*far { use_hands(mut s,near,i,n) }
+    }
+}
+
+priv fn has_it(s:State,i:u64,thing:i32) -> bool { thing>0 && s.parts.acting.by[(thing-1).to_u64()]==i.to_u32()+1 }
+
+/// Does person i wait for a thing that it is going to put somewhere?
+priv fn waits(s:State,i:u64) -> bool {
+    let n=s.parts.acting.doing[i].to_u64()
+    n!=0 && act_no(s,n-1,A_DOES)==TO_PUT && !has_it(s,i,act_no(s,n-1,A_THING))
+}
+
+/// Where person i has to go for row n, and how near is near enough.
+priv fn goal_of(s:State,near:Solids,i:u64,n:u64) -> Option<(f64,f64,f64,f64)> {
+    let (thing,to)=(act_no(s,n,A_THING),act_no(s,n,A_TO))
+    let does=act_no(s,n,A_DOES)
+    if (does==TO_HOLD || does==TO_GIVE) && !has_it(s,i,thing) {
+        // First it has to be picked up.
+        if thing==0 { return .None }
+        let k=(thing-1).to_u64()
+        let o=s.objects[k]
+        return .Some((o.x,o.y,o.z,larger(trunk(s,i)+0.04,0.17*s.tall[i])+smaller(0.4,s.reach[k])))
+    }
+    if does==TO_PUT {
+        if !has_it(s,i,thing) { return .None }
+        if to==0 { return .Some((s.objects[i].x+s.sin_yaw[i]*0.1,s.objects[i].y,s.objects[i].z+s.cos_yaw[i]*0.1,1.0)) }
+        let (x,y,z)=lies_at(s,near,i,(thing-1).to_u64(),to)
+        return .Some((x,y,z,larger(trunk(s,i)+0.04,0.17*s.tall[i])+smaller(0.4,s.reach[(thing-1).to_u64()])))
+    }
+    if to==0 { return .None }
+    let k=(to-1).to_u64()
+    let o=s.objects[k]
+    .Some((o.x,o.y,o.z,stops_at(s,i,k)))
+}
+
+/// They stand where they have to. Now the hands.
+priv fn use_hands(mut s:State,near:Solids,i:u64,n:u64) {
+    let (thing,to)=(act_no(s,n,A_THING),act_no(s,n,A_TO))
+    let does=act_no(s,n,A_DOES)
+    if does==TO_GO { free(mut s,i); return }
+    if does==TO_LOOK || thing==0 { return }
+    let k=(thing-1).to_u64()
+    if s.parts.acting.lasts[k]!=0 || !present(s,k) || !props(s,k) || k==i { return }
+    let hand=act_no(s,n,A_HAND).to_u32()
+    if s.parts.acting.by[k]==0 {
+        if does==TO_PUT { return }
+        s.parts.acting.by[k]=i.to_u32()+1
+        s.parts.acting.deed[k]=TAKEN.to_u32()+hand*8
+        s.parts.acting.lasts[k]=(if does==TO_HOLD { deed_long(s,n) } else { 132 })+if act_no(s,n,A_LONG)>0 && does==TO_HOLD { 0 } else { bending(s,i,k,s.objects[k].y) }
+        s.parts.acting.spot_x[k]=s.objects[k].x
+        s.parts.acting.spot_y[k]=s.objects[k].y
+        s.parts.acting.spot_z[k]=s.objects[k].z
+        s.parts.acting.turn[k]=turned_by(s.objects[k].yaw,-s.objects[i].yaw)
+    } else if s.parts.acting.by[k]==i.to_u32()+1 && does==TO_GIVE {
+        let t=(to-1).to_u64()
+        if !present(s,t) || s.parts.acting.down[t]!=0 || !in_reach(s,i,t) { return }
+        let own=(s.parts.acting.deed[k]/8)%8
+        s.parts.acting.next[k]=to.to_u32()
+        s.parts.acting.deed[k]=GIVEN.to_u32()+own*8+own*64
+        s.parts.acting.lasts[k]=deed_long(s,n)
+    } else if s.parts.acting.by[k]==i.to_u32()+1 && does==TO_PUT {
+        let (x,y,z)=lies_at(s,near,i,k,to)
+        s.parts.acting.deed[k]=PUT_DOWN.to_u32()+((s.parts.acting.deed[k]/8)%8)*8
+        s.parts.acting.lasts[k]=deed_long(s,n)+if act_no(s,n,A_LONG)>0 { 0 } else { bending(s,i,k,y) }
+        s.parts.acting.spot_x[k]=in_world(x)
+        s.parts.acting.spot_y[k]=in_world(y)
+        s.parts.acting.spot_z[k]=in_world(z)
+    } else { return }
+    s.parts.acting.from[k]=s.tick
+}
+
+/// For each person: 0 is free to go its own way, ALONE stands or lies, everything
+/// else is the one, plus 1, that they turn to.
+priv const ALONE:u32 = 1000
+priv fn partners(s:State) -> [u32;128] {
+    let out=[0u32;128]
+    let a=s.parts.acting
+    if voice_of(s) is .Some(v) {
+        if v.to>=0 {
+            let t=v.to.to_u64()
+            out[v.by]=t.to_u32()+1
+            // Somebody on the way somewhere does not stop to listen.
+            // Nor does a body that lies there loose turn its head.
+            if s.motion[t]==STILL && walks(s.role[t]) && present(s,t) && !is_loose(s,t) { out[t]=v.by.to_u32()+1 }
+        }
+    }
+    for i in 0u64..s.count.to_u64() {
+        if a.doing[i]==0 { continue }
+        let n=(a.doing[i]-1).to_u64()
+        // Whoever waits for a thing turns to the one who brings it, wherever the two stand in the table.
+        if out[i]==0 || !waits(s,i) { out[i]=ALONE }
+        if act_no(s,n,A_DOES)==TO_GIVE && has_it(s,i,act_no(s,n,A_THING)) && act_no(s,n,A_TO)>0 { out[(act_no(s,n,A_TO)-1).to_u64()]=i.to_u32()+1 }
+    }
+    for i in 0u64..s.count.to_u64() { if a.doing[i]!=0 && !waits(s,i) || a.down[i]!=0 { out[i]=ALONE } }
+    out
+}
+
+/// Person i moves for the row that it follows, or turns to its partner.
+priv fn perform(mut s:State,near:Solids,i:u64,partner:u32) {
+    if s.parts.acting.down[i]!=0 || is_loose(s,i) { return }
+    if s.parts.acting.doing[i]==0 || waits(s,i) {
+        if partner>0 && partner!=ALONE { let _=turn_to(mut s,i,s.objects[(partner-1).to_u64()].x,s.objects[(partner-1).to_u64()].z) }
+        return
+    }
+    let n=(s.parts.acting.doing[i]-1).to_u64()
+    let (x,_,z,far)=goal_of(s,near,i,n) ?? return
+    let thing=act_no(s,n,A_THING)
+    let busy=thing>0 && s.parts.acting.lasts[(thing-1).to_u64()]!=0
+    let d=distance(x-s.objects[i].x,z-s.objects[i].z)
+    let stays=act_no(s,n,A_DOES)==TO_LOOK || busy
+    let there=stays || d<=far+0.03
+    if !there {
+        let own=tenths(s.speed[i])
+        let pace=if own>0.0 && s.motion[i]!=STILL && s.motion[i]!=SPIN && s.motion[i]!=BOB { smaller(own,3.0) } else { limit(0.8*s.tall[i],0.6,2.0) }
+        // The last steps are slower.
+        pace*=limit((d-far)/0.5,0.35,1.0)
+        let (ax,az)=(s.objects[i].x,s.objects[i].z)
+        walk(mut s,near,i,x,z,smaller(pace,(d-far)/DT))
+        let went=distance(s.objects[i].x-ax,s.objects[i].z-az)
+        look(mut s,i,x-ax,z-az,TURNS)
+        if went>0.0 && on_path(s,i) { s.parts.acting.off[i]|=STRAYED }
+        // Who follows somebody else for a thing does not do so for ever.
+        let fair=thing<=0 || s.parts.acting.by[(thing-1).to_u64()]==0 || has_it(s,i,thing)
+        if fair && d-distance(x-s.objects[i].x,z-s.objects[i].z)>0.3*pace*DT { nearer(mut s,i) }
+        // Something is in the way, a table for instance. An arm may be long enough.
+        if went<0.3*pace*DT && d<=0.40*s.tall[i]+smaller(0.4,if thing>0 { s.reach[(thing-1).to_u64()] } else { 0.0 }) { there=true }
+    }
+    if there && turn_to(mut s,i,x,z) && !busy { use_hands(mut s,near,i,n) }
+}
+
+/// Does the place of i come from a path and the time, and not from where it was?
+priv fn on_path(s:State,i:u64) -> bool { s.motion[i]==PATROL || s.motion[i]==SCROLL || s.motion[i]==ORBIT }
+
+/// Back to the point of its path where it left it. True when it had to jump there.
+priv fn walk_back(mut s:State,near:Solids,i:u64) -> bool {
+    let (x,z)=path_point(s,i)
+    let pace=limit(tenths(s.speed[i]),0.6,3.0)
+    let (ax,az)=(s.objects[i].x,s.objects[i].z)
+    let d=distance(x-ax,z-az)
+    let stuck=s.tick-s.parts.acting.since[i]>GIVES_UP
+    if d<=pace*DT || stuck {
+        s.objects[i].x=x
+        s.objects[i].z=z
+        s.parts.acting.off[i]&=4294967295^STRAYED
+        return stuck
+    }
+    walk(mut s,near,i,x,z,pace)
+    look(mut s,i,x-ax,z-az,TURNS)
+    if d-distance(x-s.objects[i].x,z-s.objects[i].z)>0.3*pace*DT { nearer(mut s,i) }
+    false
+}
+
+/// True when it looks that way.
+priv fn turn_to(mut s:State,i:u64,x:f64,z:f64) -> bool {
+    let (dx,dz)=(x-s.objects[i].x,z-s.objects[i].z)
+    if squared(dx,dz)<0.0004 { return true }
+    let gap=turned_by(atan2(dx,dz),-s.objects[i].yaw).abs()
+    // Slower towards the end, so nobody snaps into place.
+    look(mut s,i,dx,dz,smaller(TURNS,0.004+0.10*gap))
+    gap<0.35
+}
+
+/// Things go where their people are. What pictures show between two hands is their own, see figures/.
+priv fn carry_things(mut s:State) {
+    for k in 0u64..s.count.to_u64() {
+        if s.parts.acting.by[k]==0 { continue }
+        let h=(s.parts.acting.by[k]-1).to_u64()
+        let deed=(s.parts.acting.deed[k]%8).to_i32()
+        let (x,y,z)=held_at_place(s,h,k,((s.parts.acting.deed[k]/8)%8).to_i32())
+        // What still lies there does not turn with the one who bends down for it.
+        if deed==TAKEN && (s.tick-s.parts.acting.from[k]).to_f64()<GRASP*s.parts.acting.lasts[k].to_f64() {
+            s.parts.acting.turn[k]=turned_by(s.objects[k].yaw,-s.objects[h].yaw)
+            continue
+        }
+        let yaw=turned_by(s.objects[h].yaw,s.parts.acting.turn[k])
+        let part=if deed==CARRIED { 1.0 } else { (s.tick-s.parts.acting.from[k]).to_f64()/s.parts.acting.lasts[k].to_f64() }
+        let spot=(s.parts.acting.spot_x[k],s.parts.acting.spot_y[k],s.parts.acting.spot_z[k])
+        let (to,share)=match deed {
+            TAKEN => (spot,1.0-limit((part-GRASP)/(1.0-GRASP),0.0,1.0))
+            PUT_DOWN => (spot,limit(part/LEAVE,0.0,1.0))
+            GIVEN => (held_at_place(s,(s.parts.acting.next[k]-1).to_u64(),k,(s.parts.acting.deed[k]/64).to_i32()),limit((part-0.2)/0.6,0.0,1.0))
+            _ => (spot,0.0f64)
+        }
+        s.objects[k].x=in_world(x+(to.0-x)*share)
+        s.objects[k].y=in_world(y+(to.1-y)*share)
+        s.objects[k].z=in_world(z+(to.2-z)*share)
+        s.objects[k].yaw=yaw
+        set_heading(mut s,k)
+    }
+}
+
+/// About where person h has thing k in the hand.
+priv fn held_at_place(s:State,h:u64,k:u64,hand:i32) -> (f64,f64,f64) {
+    let side=if hand==0 { -0.08 } else if hand==1 { 0.08 } else { 0.0 }
+    let (a,b)=(side*s.tall[h],0.20*s.tall[h])
+    let o=s.objects[h]
+    (o.x+a*s.cos_yaw[h]+b*s.sin_yaw[h],o.y+larger(0.02,0.5*s.tall[h]-0.5*s.tall[k]),o.z+b*s.cos_yaw[h]-a*s.sin_yaw[h])
+}
+
+// ---- For pictures ------------------------------------------------------------
+
+@derive(Copy)
+pub struct Hold {
+    pub by:u64 = 0
+    pub next:i32 = -1           // who gets it
+    pub deed:i32 = 0
+    pub part:f64 = 0.0          // of the time that the deed takes
+    pub hand:i32 = 0            // 0 right, 1 left, 2 both
+    pub other:i32 = 0           // that of `next`
+    pub turn:f64 = 0.0
+    pub spot:[f64;3] = [0.0;3]
+    pub side:bool = false       // it lies there on its side, or will
+}
+
+/// In whose hands thing k is.
+pub fn hold_of(s:State,k:u64) -> Option<Hold> {
+    if !is_held(s,k) || !present(s,k) { return .None }
+    let a=s.parts.acting
+    .Some(Hold { by:(a.by[k]-1).to_u64(),next:a.next[k].to_i32()-1,deed:(a.deed[k]%8).to_i32(),
+        part:if a.lasts[k]==0 { 0.0 } else { smaller(1.0,(s.tick-a.from[k]).to_f64()/a.lasts[k].to_f64()) },
+        hand:((a.deed[k]/8)%8).to_i32(),other:(a.deed[k]/64).to_i32(),turn:a.turn[k],spot:[a.spot_x[k],a.spot_y[k],a.spot_z[k]],
+        side:a.down[k]==ON_SIDE || (a.deed[k]%8).to_i32()==PUT_DOWN && long_as(s,k,STANDS) })
+}
+
+/// Does thing k lie on its side? Its middle is above the place that the rules have for it.
+pub fn on_side(s:State,k:u64) -> bool { uses(s,ACTING) && s.parts.acting.down[k]==ON_SIDE }
+
+/// Half as wide, half as deep and as high as thing k is, in metres.
+pub fn size_of_thing(s:State,k:u64) -> [f64;3] { [s.half_x[k],s.half_z[k],s.tall[k]] }
+
+/// 0 stands, 1 fell, 2 gets up. Then the ticks since the fall began, or the part of getting up that is over.
+pub fn lying(s:State,i:u64) -> (i32,f64) {
+    if !is_down(s,i) { return (0,0.0) }
+    let a=s.parts.acting
+    (a.down[i].to_i32(),if a.down[i]==2 { smaller(1.0,(s.tick-a.down_at[i]).to_f64()/larger(1.0,a.down_long[i].to_f64())) } else { (s.tick-a.down_at[i]).to_f64() })
+}
+
+@derive(Copy)
+pub struct Voice { pub by:u64 = 0, pub to:i32 = -1, pub text:u32 = 0, pub since:u32 = 0, pub lasts:u32 = 0 }
+
+/// The line that somebody of the table speaks now.
+pub fn voice_of(s:State) -> Option<Voice> {
+    if !uses(s,ACTING) || s.parts.acting.voice==0 { return .None }
+    let n=(s.parts.acting.voice-1).to_u64()
+    let who=act_no(s,n,A_WHO)
+    let (since,lasts)=(s.tick-s.parts.acting.voice_at,deed_long(s,n))
+    if who==0 || since>=lasts || !present(s,(who-1).to_u64()) || is_down(s,(who-1).to_u64()) { return .None }
+    .Some(Voice { by:(who-1).to_u64(),to:act_no(s,n,A_TO)-1,text:act_no(s,n,A_TEXT).to_u32(),since,lasts })
+}
+
+/// Whom or what person i looks at because of what it does, or -1.
+pub fn watched(s:State,i:u64) -> i32 {
+    if !uses(s,ACTING) { return -1 }
+    let a=s.parts.acting
+    if a.doing[i]!=0 {
+        let n=(a.doing[i]-1).to_u64()
+        let (thing,to)=(act_no(s,n,A_THING),act_no(s,n,A_TO))
+        return if thing>0 && !has_it(s,i,thing) { thing-1 } else { to-1 }
+    }
+    for k in 0u64..s.count.to_u64() { if a.next[k]==i.to_u32()+1 { return a.by[k].to_i32()-1 } }
+    if voice_of(s) is .Some(v) {
+        if v.by==i { return v.to }
+        if v.to==i.to_i32() { return v.by.to_i32() }
+    }
+    -1
+}
+
+// ---- For authors -------------------------------------------------------------
+
+priv fn acting_rows(doc:Doc) -> Vec<Vec<i32>> { if doc.table(ACTING) is .Some(i) { doc.systems[i].rows.clone() } else { [] } }
+
+priv fn acting_faults(doc:Doc,mut out:Vec<Issue>) {
+    let rows=acting_rows(doc)
+    for n in 0u64..rows.len() {
+        let r=rows[n]
+        let does=r[A_DOES]
+        let name=DEEDS[does.to_u64()]
+        let who=r[A_WHO]
+        if !stands_in_scene(doc,who) { report(mut out,"acting",who,"Acting $n is for $who, which is no placement in the scene. Name one that is there from the start, no template."); continue }
+        let role=std.num.max(0,role_of(doc,who))
+        if !(role==SCENERY || role==PLAYER || role==ENEMY || role==ALLY) { report(mut out,"acting",who,"Acting $n lets $who act, which is a ${ROLES[role.to_u64()]}. Use an ally, an enemy, the player or plain scenery."); continue }
+        if is_body(doc,who) && does!=TO_SAY { report(mut out,"acting",who,"Acting $n makes $who $name, which is a body that anything can push over. It can only say something. Take it out of bodies."); continue }
+        if role==PLAYER && (does==TO_FALL || does==TO_RISE || does==TO_GO || does==TO_LOOK) { report(mut out,"acting",who,"Acting $n makes the player $name. Only the one who plays moves the player. It can hold, give, put and say.") }
+        if does<=TO_PUT {
+            let thing=r[A_THING]
+            if !stands_in_scene(doc,thing) || thing==who { report(mut out,"acting",who,"Acting $n needs a thing to $name. Set thing to a placement."); continue }
+            if !prop_role(std.num.max(0,role_of(doc,thing))) || is_body(doc,thing) || moves_itself(doc,thing) {
+                report(mut out,"acting",thing,"Acting $n moves $thing by hand. Use plain scenery, a pickup, a key or a power that stands still and is no body.")
+            }
+        }
+        if does==TO_GIVE || does==TO_GO || does==TO_LOOK {
+            if !stands_in_scene(doc,r[A_TO]) || r[A_TO]==who { report(mut out,"acting",who,"Acting $n needs to: whom $who ${if does==TO_GIVE { "gives it to" } else if does==TO_GO { "goes to" } else { "looks at" }}.") }
+        } else if r[A_TO]!=0 && (!stands_in_scene(doc,r[A_TO]) || r[A_TO]==who || r[A_TO]==r[A_THING]) { report(mut out,"acting",who,"Acting $n names ${r[A_TO]} in to, which cannot be. Use another placement or 0.") }
+        if does==TO_GIVE && stands_in_scene(doc,r[A_TO]) {
+            let other=std.num.max(0,role_of(doc,r[A_TO]))
+            if !(other==SCENERY || other==PLAYER || other==ENEMY || other==ALLY) { report(mut out,"acting",who,"Acting $n gives something to ${r[A_TO]}, which has no hands. Use put for a table or a shelf.") }
+            else if is_body(doc,r[A_TO]) { report(mut out,"acting",who,"Acting $n gives something to ${r[A_TO]}, which is a body that anything can push over. Take it out of bodies, or use put.") }
+        }
+        if does==TO_SAY && r[A_TEXT]==0 && r[A_SOUND]==0 { report(mut out,"acting",who,"Acting $n says nothing. Set text to a message from 6 to 31, sound to a file, or both.") }
+        if r[A_TEXT]>0 && r[A_TEXT]<6 { report(mut out,"acting",who,"Acting $n says text ${r[A_TEXT]}, which belongs to the menus. Use one from 6 to 31.") }
+    }
+}
+
+priv fn stands_in_scene(doc:Doc,id:i32) -> bool {
+    if id<=0 || place(doc,id).is_none() { return false }
+    if doc.find(id) is .Some(i) { !is_template(doc.components[i]) } else { true }
+}
+
+priv fn is_body(doc:Doc,id:i32) -> bool {
+    let t=doc.table(BODIES) ?? return false
+    for r in doc.systems[t].rows { if r[0]==id { return true } }
+    false
+}
+
+priv fn moves_itself(doc:Doc,id:i32) -> bool { if doc.find(id) is .Some(i) { doc.components[i][2]!=STILL && doc.components[i][2]!=SPIN && doc.components[i][2]!=BOB } else { false } }
+
+priv fn acting_notes(doc:Doc,f:Facts,mut out:Notes) {
+    let rows=acting_rows(doc)
+    for n in 0u64..rows.len() {
+        let r=rows[n]
+        if r[A_PHASE]>0 && !f.phases.contains(r[A_PHASE]) {
+            note(mut out,false,"acting",r[A_WHO],"Acting $n waits for phase ${r[A_PHASE]}, and no rule sets it. Add a rule with action phase and value ${r[A_PHASE]}.")
+        }
+        if r[A_DOES]==TO_PUT && !gets(rows,r[A_WHO],r[A_THING]) {
+            note(mut out,true,"acting",r[A_WHO],"Acting $n puts ${r[A_THING]} down, but ${r[A_WHO]} never gets it. Add a row before it with does hold, or let somebody give it.")
+        }
+        if r[A_DOES]==TO_RISE {
+            let fell=false
+            for q in rows { if q[A_WHO]==r[A_WHO] && q[A_DOES]==TO_FALL { fell=true } }
+            if !fell { note(mut out,true,"acting",r[A_WHO],"Acting $n lets ${r[A_WHO]} rise, who never falls. Add a row before it with does fall, or remove this one.") }
+        }
+        if r[A_DOES]==TO_SAY && r[A_TEXT]>=6 && doc.text(r[A_TEXT].to_u64()).is_empty() {
+            note(mut out,true,"acting",r[A_WHO],"Acting $n says text ${r[A_TEXT]}, which is empty. Set that text or remove the row.")
+        }
+    }
+}
+
+priv fn gets(rows:Vec<Vec<i32>>,who:i32,thing:i32) -> bool {
+    for r in rows { if r[A_THING]==thing && (r[A_DOES]==TO_HOLD && r[A_WHO]==who || r[A_DOES]==TO_GIVE && (r[A_TO]==who || r[A_WHO]==who)) { return true } }
+    false
+}
+
+/// Does anybody act in this game?
+pub fn acts(s:State) -> bool { uses(s,ACTING) }

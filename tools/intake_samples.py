@@ -5,7 +5,10 @@ import struct
 import subprocess
 import zlib
 
-import pictures
+if __package__:
+    from . import pictures
+else:
+    import pictures
 
 # A box of one metre with its corner at the origin: x to the right, y up, z to the viewer.
 POINTS = [(x, y, z) for z in (0, 1) for y in (0, 1) for x in (0, 1)]
@@ -412,7 +415,10 @@ def printed(ident=1, faces="", more="", turn=z_up, size=100):
 
 def vrm(raw, version="1.0"):
     """A GLB with the joints Hips and Spine as a person of VRM 1 or 0."""
-    import adopt_glb
+    if __package__:
+        from . import adopt_glb
+    else:
+        import adopt_glb
     glb = adopt_glb.Glb(raw)
     nodes = glb.list("nodes")
     at = {n["name"]: k for k, n in enumerate(nodes) if n.get("name") in ("Hips", "Spine")}
@@ -511,6 +517,73 @@ def font(otf=False, names=None, characters=CHARACTERS, embed=0, woff=False, wide
     return flavour + struct.pack(">HHHH", len(tables), 0, 0, 0) + rows + blob
 
 
+def unpacked_brotli(data):
+    """Brotli that stores its bytes as they are."""
+    out = b""
+    for at in range(0, len(data), 65536):
+        part = data[at:at + 65536]
+        bits = (len(part) - 1) << 3 | 1 << 19       # Not the last, four digits for the size, stored.
+        out += (bits << 1 if not at else bits).to_bytes(3, "little") + part
+    return out + b"\3"
+
+
+def woff2(raw, short=True):
+    """The TTF or OTF as WOFF2. `short` writes the outlines and the widths in the way that this format has for them."""
+    if __package__:
+        from . import intake_font
+    else:
+        import intake_font
+    font, tags = intake_font.Font(raw), intake_font.TAGS
+    tables = {tag: bytes(data) for tag, data in font.tables.items()}
+
+    def number(v):
+        out = bytes([v & 127])
+        while v := v >> 7:
+            out = bytes([v & 127 | 128]) + out
+        return out
+
+    def little(v):
+        return b"\xfd" + struct.pack(">H", v)
+    brief = {}
+    if short and "glyf" in tables:
+        ends = struct.unpack(f">{len(tables['loca']) // 4}I", tables["loca"])
+        counts, points, flags, shapes, parts, boxes, chosen = b"", b"", b"", b"", b"", b"", bytearray((len(ends) + 30 >> 5) << 2)
+        for k, (a, b) in enumerate(zip(ends, ends[1:])):
+            one = tables["glyf"][a:b]
+            rings = struct.unpack_from(">h", one)[0] if one else 0
+            counts += struct.pack(">h", rings)
+            if rings < 0:
+                parts += one[10:]
+            if rings < 0 or k % 5 == 1:         # The others leave their box to the reader.
+                if one:
+                    chosen[k >> 3] |= 128 >> (k & 7)
+                    boxes += one[2:10]
+            if rings > 0:
+                last = struct.unpack_from(f">{rings}H", one, 10)
+                points += b"".join(little(e - d) for d, e in zip((-1, *last), last))
+                at, many = 12 + 2 * rings, last[-1] + 1
+                steps = struct.unpack_from(f">{2 * many}h", one, at + many)
+                for n in range(many):
+                    dx, dy = steps[n], steps[many + n]
+                    flags += bytes([(0 if one[at + n] & 1 else 128) | 124 + (dx > 0) + 2 * (dy > 0)])
+                    shapes += struct.pack(">HH", abs(dx), abs(dy))
+                shapes += little(0)
+        streams = [counts, points, flags, shapes, parts, bytes(chosen) + boxes, b""]
+        brief["glyf"] = struct.pack(">HHHH7I", 0, 0, len(ends) - 1, 1, *map(len, streams)) + b"".join(streams)
+        brief["loca"] = b""
+        many = struct.unpack_from(">H", tables["hhea"], 34)[0]
+        brief["hmtx"] = b"\3" + b"".join(tables["hmtx"][4 * k:4 * k + 2] for k in range(many))
+    rows = body = b""
+    for tag in sorted(tables, key=lambda t: (t == "loca", t)) if not brief else [*sorted(tables.keys() - {"glyf", "loca"}), "glyf", "loca"]:
+        way = 0 if tag in brief or tag not in ("glyf", "loca") else 3
+        way = 1 if tag == "hmtx" and tag in brief else way
+        data = brief.get(tag, tables[tag])
+        rows += bytes([way << 6 | (tags.index(tag) if tag in tags else 63)]) + (b"" if tag in tags else tag.encode()) + number(len(tables[tag])) + (number(len(data)) if tag in brief else b"")
+        body += data
+    packed = unpacked_brotli(body)
+    return struct.pack(">4s4sIHHIIHHIIIII", b"wOF2", raw[:4], 48 + len(rows) + len(packed), len(tables), 0, len(raw), len(packed), 1, 0, 0, 0, 0, 0, 0) + rows + packed
+
+
 TILESET = b"""<?xml version="1.0" encoding="UTF-8"?>
 <tileset version="1.10" name="Town" tilewidth="16" tileheight="16" tilecount="4" columns="2">
  <image source="town.png" width="32" height="32"/>
@@ -605,3 +678,55 @@ bpy.ops.wm.save_as_mainfile(filepath=str(folder / "swing.blend"), compress=True)
 """
     subprocess.run(["blender", "-b", "--factory-startup", "--disable-autoexec", "--offline-mode", "-t", "2",
                     "--python-exit-code", "1", "--python-expr", code, "--", folder], check=True, capture_output=True, timeout=60)
+
+
+def ase(depth=32, frames=3, wide=12, high=10, hidden=True, tags=(("idle", 0, 0, 0), ("walk", 1, 2, 2)), extra=()):
+    """An Aseprite file: a ground layer, a dot that moves two pixels in each frame at half strength, a hidden layer and tags.
+
+    The outermost pixels are empty in all frames. `extra` has (layer chunk, cel chunk) as bytes for frame 0.
+    """
+    import struct
+    import zlib
+    colours = [(0, 0, 0, 0), (200, 40, 40, 255), (40, 200, 40, 255), (40, 40, 200, 255)]
+
+    def packed(indices):
+        if depth == 8:
+            raw = bytes(indices)
+        elif depth == 16:
+            raw = b"".join(bytes((colours[i][0], colours[i][3])) for i in indices)
+        else:
+            raw = b"".join(bytes(colours[i]) for i in indices)
+        return zlib.compress(raw)
+
+    def text(value):
+        return struct.pack("<H", len(value.encode())) + value.encode()
+
+    def chunk(kind, body):
+        return struct.pack("<IH", len(body) + 6, kind) + body
+
+    def layer(name, seen=1, strength=255, mode=0, sort=0, level=0):
+        return chunk(0x2004, struct.pack("<HHHHHHB3x", seen, sort, level, 0, 0, mode, strength) + text(name))
+
+    def cel(index, x, y, w, h, indices, strength=255):
+        return chunk(0x2005, struct.pack("<HhhBHh5xHH", index, x, y, strength, 2, 0, w, h) + packed(indices))
+    parts = []
+    for n in range(frames):
+        rows = []
+        if n == 0:
+            rows.append(chunk(0x2019, struct.pack("<III8x", 4, 0, 3) + b"".join(struct.pack("<H4B", 0, *c) for c in colours)))
+            rows += [layer("Ground"), layer("Dot", strength=128), layer("Notes", seen=0)]
+            rows += [first for first, _ in extra]
+            rows.append(cel(0, 1, 6, 10, 3, [1] * 30))
+            if hidden:
+                rows.append(cel(2, 0, 0, wide, high, [3] * (wide * high)))
+            rows += [second for _, second in extra]
+            if tags:
+                rows.append(chunk(0x2018, struct.pack("<H8x", len(tags)) + b"".join(struct.pack("<HHBH6x4x", a, b, way, 0) + text(name) for name, a, b, way in tags)))
+        else:
+            rows.append(chunk(0x2005, struct.pack("<HhhBHh5xH", 0, 1, 6, 255, 1, 0, 0)))      # the same ground
+        rows.append(cel(1, 2 + 2 * n, 1, 2, 7, [2] * 14))
+        body = b"".join(rows)
+        parts.append(struct.pack("<IHHH2xI", len(body) + 16, 0xF1FA, len(rows), 100 + 50 * n, len(rows)) + body)
+    body = b"".join(parts)
+    head = struct.pack("<IHHHHHIHIIB3xHBB", 128 + len(body), 0xA5E0, frames, wide, high, depth, 1, 100, 0, 0, 0, 4, 1, 1)
+    return head + bytes(128 - len(head)) + body

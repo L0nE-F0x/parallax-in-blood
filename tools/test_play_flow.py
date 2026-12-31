@@ -247,6 +247,21 @@ class PlayFlow(unittest.TestCase):
                   "key Down\nwait 2\nkey Return\nwait 20\nexpect menu 0\nexpect captions 0\nuntil captions 1\n" + f"line {row-3} =Kena\nshot words-heard\nkey Escape\nwait 30\nexpect captions 0\nexpect menu 2\nshot words-pause\nkey Return\nwait 3\n"
                   "down W\nuntil got 1\nup W\nuntil menu 3\nwait 40\nshot words-won\nkey Escape\nwait 3\n")
 
+    def test_words_of_a_po_file_are_on_the_title_and_in_the_menus(self):
+        import test_web_shop
+        case = test_web_shop.games.DesktopTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        base = case.call("patch", revision=case.base["revision"], operations=[{"op": "text", "index": 1, "value": "Find the fruit"}, {"op": "text", "index": 49, "value": "English"}])
+        self.project = case.library / "test"
+        (self.project / "imports").mkdir(exist_ok=True)
+        (self.project / "imports/id.po").write_text('msgid ""\nmsgstr "Language: id\\n"\n\n' + "\n".join(
+            f'msgid "{old}"\nmsgstr "{new}"\n' for old, new in (("Find the fruit", "Cari buah"), ("Start", "Mulai"), ("Paused", "Jeda"), ("Resume", "Lanjut"))))
+        self.assertEqual(case.call("add_asset", asset="project_file", file="id.po", revision=base["revision"])["words"]["written"], 4)
+        self.env = dict(self.env, PARALLAX_PROJECTS=str(self.project.parent))
+        self.play("--play-project", "wait 3\nline 0 Start\nline 5 Paused\nshot po-title\nkey Up\nwait 2\nkey Up\nwait 2\nexpect choice 2\nkey Return\nwait 3\n"
+                  "line 0 Mulai\nline 5 Jeda\nline 6 Lanjut\nshot po-other\nquit\nwait 3\n")
+
     def test_choosing_a_route_leaves_the_menu_at_each_frame_limit(self):
         import test_web_shop
         self.project = test_web_shop.make_project(self, test_web_shop.ROUTES)
@@ -996,6 +1011,18 @@ class PlayFlow(unittest.TestCase):
         now = self.manifest()
         made, = [self.project / now[key] for key in now if now[key] != before.get(key)]
         self.assertEqual(test_adopt_glb.inspect(made.read_bytes())["clips"], ["Stand", "Dance"])
+
+    def test_a_dropped_sprite_and_a_drawing_arrive(self):
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
+        drawing = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 20"><rect width="40" height="20" fill="red"/></svg>'
+        for name, data, clips in (("Runner.aseprite", intake_samples.ase(), ["idle", "walk"]), ("Sign.svg", drawing, [])):
+            (self.scratch / name).write_bytes(data)
+            self.assertIn("in the tray now", self.play("--project", f"wait 5\ndrop {self.scratch / name}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n"))
+            made, = [self.project / path for path in self.manifest().values() if Path(name).stem in str(path)]
+            self.assertEqual(test_adopt_glb.inspect(made.read_bytes())["clips"], clips)
+        # A sprite takes the place of the hero.
+        self.assertIn("has a new model.", self.play("--project", f"wait 5\nclick 301\nwait 2\ndrop {self.scratch / 'Runner.aseprite'}\nwait 5\nclick 3342\nwait 20\nquit\nwait 3\n"))
 
     @unittest.skipUnless(test_adopt_glb.PILLOW, "Needs Pillow with WebP to make the picture")
     def test_a_dropped_model_with_webp_pictures_arrives(self):

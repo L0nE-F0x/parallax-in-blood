@@ -32,6 +32,8 @@ priv struct Leg {
     wide:f64 = 0.0              // half of it across
     long:f64 = 0.0              // thigh and shin
     flat:f64 = 0.0              // heel over tip when it stands
+    way:f64 = 0.0               // where the foot points then
+    flat_foot:[f64;12] = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]   // undoes the pose of the ankle then
 }
 
 priv struct Body {
@@ -43,6 +45,10 @@ priv struct Body {
     order:Vec<u64> = []         // parents before children
     loose:Vec<Loose> = []       // see life.blood
     eyes:i32 = -1               // one joint that holds nothing but the eyes
+    mouth:i32 = -1              // one that holds a closed mouth and nothing else, see voice.blood
+    jaw:i32 = -1
+    wrists:[i32;2] = [-1;2]     // left and right, of somebody on two legs
+    digits:Vec<Digit> = []      // joints of the fingers, see hands.blood
 }
 
 priv struct Label { side:i32 = 0, end:i32 = 0, number:i32 = -1, key:str = "" }
@@ -67,7 +73,17 @@ priv fn words_of(name:str) -> Vec<str> {
     out
 }
 
+/// What a joint is called. A stiff part that hangs on a bone has both names, the bone first and then, after a tab, its own.
 priv fn label_of(name:str) -> Label {
+    let names=name.split("\t")
+    if names.len()<2 { return label_in(name) }
+    let bone=label_in(names[0])
+    if !same_part(part_named(bone),.Other) || digit_kind(bone.key)>0 { return bone }
+    let own=label_in(names[1])
+    if same_part(part_named(own),.Other) && !hangs(own.key) && own.key!="eyes" && own.key!="mouth" { bone } else { own }
+}
+
+priv fn label_in(name:str) -> Label {
     let l=Label {}
     for word in words_of(name) {
         let w=word.clone()
@@ -76,7 +92,7 @@ priv fn label_of(name:str) -> Label {
             if w.starts_with(long) { l.side=side; w=w[long.len()..w.len()].clone() }
         }
         match w {
-            "" | "def" | "org" | "bip" | "biped" | "valve" | "j" | "cc" | "base" | "rig" | "bone" | "jnt" | "joint" | "sk" | "mixamorig" | "armature" | "character" | "c" | "b" => {}
+            "" | "def" | "org" | "bip" | "biped" | "valve" | "j" | "cc" | "base" | "rig" | "bone" | "jnt" | "joint" | "sk" | "mixamorig" | "armature" | "skeleton" | "character" | "c" | "b" => {}
             "l" => { l.side=1 }
             "r" => { l.side=2 }
             "front" => { l.end=1 }
@@ -102,7 +118,7 @@ priv fn part_named(l:Label) -> Part {
         "" => if l.side!=0 && l.end!=0 { Part.Leg } else { Part.Other }
         "arm" | "upperarm" | "uparm" | "armupper" => .Arm
         "forearm" | "lowerarm" | "armlower" | "fore" | "elbow" => .Fore
-        "hand" | "wrist" => .Hand
+        "hand" | "wrist" | "palm" => .Hand
         "hips" | "pelvis" => .Hips
         "hip" => if l.side!=0 { Part.Thigh } else { Part.Hips }
         "head" => .Head
@@ -153,6 +169,13 @@ priv fn named_leg(labels:Vec<Label>,parts:Vec<Part>,order:Vec<u64>,parents:Vec<i
     .Some([a,b,find_part(labels,parts,order,parents,.Ankle,side,end,-1,b.to_i32()) ?? return .None])
 }
 
+/// The bone below an upper arm. Some rigs only number the bones of an arm, so the next one is as good as a name.
+priv fn next_arm(labels:Vec<Label>,parts:Vec<Part>,order:Vec<u64>,parents:Vec<i32>,part:Part,side:i32,above:u64) -> Option<u64> {
+    if find_part(labels,parts,order,parents,part,side,0,-1,above.to_i32()) is .Some(j) { return .Some(j) }
+    for j in order { if parents[j]==above.to_i32() && same_part(parts[j],.Arm) && labels[j].side==side { return .Some(j) } }
+    .None
+}
+
 /// Does this stand like a leg? Down to the ground, and no part of it a stub.
 priv fn stands(at:Vec<[f64;3]>,leg:[u64;3]) -> bool {
     let (a,b,c)=(at[leg[0]],at[leg[1]],at[leg[2]])
@@ -164,8 +187,8 @@ priv fn stands(at:Vec<[f64;3]>,leg:[u64;3]) -> bool {
 priv fn mirrored(at:Vec<[f64;3]>,l:[u64;3],r:[u64;3]) -> bool {
     for i in 0u64..3 {
         let (a,b)=(at[l[i]],at[r[i]])
-        // A stance may put one foot forward, so only the hips are strict.
-        let slack=if i==0 { 0.05 } else { 0.16 }
+        // A stance may put one foot forward, and some models stand in the middle of a step, so only the hips are strict.
+        let slack=if i==0 { 0.05 } else { 0.24 }
         if (a[1]-b[1]).abs()>slack || (a[2]-b[2]).abs()>slack*2.0 { return false }
     }
     let (a,b)=(length3(less(at[l[1]],at[l[0]])),length3(less(at[r[1]],at[r[0]])))
@@ -255,6 +278,40 @@ priv fn common(parents:Vec<i32>,a:u64,b:u64) -> i32 {
     -1
 }
 
+/// Poses are whole, not steps from joint to joint. So a foot that a rig for inverse kinematics hangs beside
+/// its leg, and the second and third bone of a palm, can belong where a body has them.
+priv fn adopted(bones:Bones,at:Vec<[f64;3]>) -> Bones {
+    let n=bones.parents.len()
+    let out=Bones { names:bones.names.clone(),parents:bones.parents.clone() }
+    let order:Vec<u64> = []
+    let deep:Vec<u64> = Vec.filled(n,0u64)
+    for j in 0u64..n {
+        let up=bones.parents[j]
+        while up>=0 && deep[j]<=n { deep[j]+=1; if up.to_u64()>=n { return out }; up=bones.parents[up.to_u64()] }
+        if deep[j]>n { return out }
+    }
+    for d in 0u64..n { for j in 0u64..n { if deep[j]==d { order.push(j) } } }
+    let labels:Vec<Label> = [label_of(name) for name in bones.names]
+    let parts:Vec<Part> = [part_named(l) for l in labels]
+    for side in [1i32,2] {
+        for end in [0i32,2,1] {
+            let thigh=find_part(labels,parts,order,out.parents,.Thigh,side,end,-1,-1) ?? continue
+            let shin=find_part(labels,parts,order,out.parents,.Shin,side,end,-1,thigh.to_i32()) ?? continue
+            if find_part(labels,parts,order,out.parents,.Ankle,side,end,-1,shin.to_i32()).is_some() { continue }
+            let foot=find_part(labels,parts,order,out.parents,.Ankle,side,end,-1,-1) ?? continue
+            if at[foot][1]<at[shin][1] && !is_below(out.parents,shin,foot) { out.parents[foot]=shin.to_i32() }
+        }
+        let upper=find_part(labels,parts,order,out.parents,.Arm,side,0,-1,-1) ?? continue
+        let fore=next_arm(labels,parts,order,out.parents,.Fore,side,upper) ?? continue
+        let hand=next_arm(labels,parts,order,out.parents,.Hand,side,fore) ?? continue
+        if out.parents[hand]!=fore.to_i32() { continue }
+        for j in 0u64..n {
+            if j!=hand && out.parents[j]==fore.to_i32() && (same_part(parts[j],.Hand) || digit_kind(labels[j].key)>0) { out.parents[j]=hand.to_i32() }
+        }
+    }
+    out
+}
+
 /// `at` is where the joints are in the standing pose. No legs mean no figure.
 priv fn read_body(bones:Bones,at:Vec<[f64;3]>) -> Body {
     let n=bones.parents.len()
@@ -287,9 +344,9 @@ priv fn read_body(bones:Bones,at:Vec<[f64;3]>) -> Body {
     let arms:Vec<[u64;3]> = []
     for side in [1i32,2] {
         let upper=find_part(labels,parts,b.order,bones.parents,.Arm,side,0,-1,-1) ?? continue
-        let fore=find_part(labels,parts,b.order,bones.parents,.Fore,side,0,-1,upper.to_i32()) ?? continue
+        let fore=next_arm(labels,parts,b.order,bones.parents,.Fore,side,upper) ?? continue
         b.arms.push([upper,fore])
-        arms.push([upper,fore,find_part(labels,parts,b.order,bones.parents,.Hand,side,0,-1,fore.to_i32()) ?? continue])
+        arms.push([upper,fore,next_arm(labels,parts,b.order,bones.parents,.Hand,side,fore) ?? continue])
     }
     if b.arms.len()!=2 { b.arms=[] }
     // An animal on a rig for people walks on its hands.
@@ -318,7 +375,18 @@ priv fn read_body(bones:Bones,at:Vec<[f64;3]>) -> Body {
             b.spine=move path
         }
     }
-    for j in b.order { if labels[j].key=="eyes" && children[j].is_empty() { b.eyes=j.to_i32() } }
+    for j in b.order {
+        if labels[j].key=="eyes" && children[j].is_empty() { b.eyes=j.to_i32() }
+        if b.head<0 || !is_below(bones.parents,j,b.head.to_u64()) { continue }
+        if labels[j].key=="mouth" && labels[j].side==0 && children[j].is_empty() { b.mouth=j.to_i32() }
+        if b.jaw<0 && (labels[j].key=="jaw" || labels[j].key=="jawroot" || labels[j].key=="lowerjaw") { b.jaw=j.to_i32() }
+    }
+    if legs.len()==2 && b.arms.len()==2 && arms.len()==2 {
+        // Left is +X, whatever a rig that faces the other way calls it.
+        if at[b.arms[0][0]][0]<at[b.arms[1][0]][0] { b.arms=[b.arms[1],b.arms[0]]; arms=[arms[1],arms[0]] }
+        b.wrists=[arms[0][2].to_i32(),arms[1][2].to_i32()]
+        read_digits(mut b,labels,bones.parents)
+    }
     b.loose=find_loose(b,labels,bones.parents,at,children)
     b
 }

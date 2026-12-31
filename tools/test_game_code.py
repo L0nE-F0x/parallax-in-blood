@@ -298,6 +298,8 @@ pub fn tick(mut w:play.World,mut g:Game,keys:play.Keys) {
         # beds of sound, and 5,000 are ground pictures and wind. The shop and the bag added 8,000, arrows to the objective and
         # picking 22,000, light and thunder of a story 8,000, and firm walls, ropes and what a world remembers 6,000.
         # Effects of an author's own, with a hit, a shield and a miss told apart, added 27,600: 1,171,300 on 31 December 2026.
+        # Two people who act, with hands, mouths and a way back onto their feet, added 115,000. That was the time to build with
+        # --opt 2 instead of 3: 168,000 less, the same digests and poses, and the same speed but for 4 µs in a crowd of 300.
         # A server sends about 40 % of it, zipped. Look for a cause before this number goes up again.
         self.assertLess(report["module"], 1_200_000)
 

@@ -25,6 +25,7 @@ else:
     import sounds
 
 check = pm.check
+RIGHTS = ".rights.json"      # beside the sound that it speaks of
 USUAL = 60
 
 
@@ -99,7 +100,7 @@ def change(sdk, root, staged, args):
     rows, cues = sounds.listing(staged.doc)
     rows, cues = {row["id"]: dict(row) for row in rows}, dict(cues)
     needs = {"make": {"preset"}, "add": {"file", "kind"}, "change": {"id"}, "remove": {"id"}}.get(action, set())
-    takes = needs | {"make": {"id", "name", "volume", "near", "far", "pitch", "ms", "seed"}, "add": {"id", "name", "volume", "near", "far", "sha256"}, "change": {"name", "volume", "kind", "near", "far"}}.get(action, set())
+    takes = needs | {"make": {"id", "name", "volume", "near", "far", "pitch", "ms", "seed"}, "add": {"id", "name", "volume", "near", "far", "sha256", "rights"}, "change": {"name", "volume", "kind", "near", "far"}}.get(action, set())
     for item in given:
         check(needs <= item.keys() <= takes, f"{action} needs {' and '.join(sorted(needs))} for each sound"
               + (f" and can take {', '.join(sorted(takes - needs))}" if takes - needs else "") + "."
@@ -176,10 +177,21 @@ def add(sdk, root, staged, rows, item, taken, ready=None):
     row["volume"] = item.get("volume", old.get("volume", seen.get("volume", USUAL)))
     if done:
         row["original"] = put(root, staged, stem, raw, sounds.known(raw))
+    # Studio takes a file from anywhere. Then only the file itself speaks, and no text beside it.
+    words, by = pm.intake_module().origins.rights(file, {file: raw}, None if ready else root / "imports", item.get("rights"))
+    if words:       # Beside the sound, because an older kit takes no other word in the list.
+        path = row["file"] + RIGHTS
+        if not os.path.lexists(root / path):
+            (staged.root / path).parent.mkdir(exist_ok=True)
+            (staged.root / path).write_bytes(json.dumps({"file": file, "sha256": hashlib.sha256(raw).hexdigest(), "rights": words, "said_by": by}, indent=1).encode())
+        else:
+            kept = json.loads(pm.read(pm.resource(root, path, ".json"), 64 << 10))["rights"]
+            check(kept == words or not item.get("rights"), f"The project keeps other rights for this sound: {' '.join(kept.split())[:200]}. They are in {path}. Remove that file by hand first.")
+            words = kept
     row.update({k: v for source in (old, item) for k, v in source.items() if k in ("near", "far")})
     reach(row)
     rows[ident] = row
-    found = {**seen, **sounds.facts(data, len(data)), **({"converted": done} if done else {}), **row}
+    found = {**seen, **sounds.facts(data, len(data)), **({"converted": done} if done else {}), **row, **({"rights": " ".join(words.split())[:400]} if words else {})}
     return {**found, **({"advice": told} if (told := advice(kind, seen)) else {})}
 
 
@@ -219,7 +231,7 @@ def write_list(staged, rows, cues):
 def new_files(original, candidate):
     """Files that commit has to bring into the project before the list names them."""
     for row in sounds.listing(candidate.doc)[0]:
-        for file in (row["file"], row.get("original")):
+        for file in (row["file"], row.get("original"), row["file"] + RIGHTS):
             if file and not os.path.lexists(original.root / file) and os.path.lexists(candidate.root / file):
                 yield file
 

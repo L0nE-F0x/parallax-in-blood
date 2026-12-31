@@ -11,9 +11,14 @@ import struct
 import sys
 import zlib
 
-import intake_fbx6
-import join_moves
-from intake_mesh import dull, Found, Material, Part, ROUGH, STILL, Thing, check, inverse, linear, times, triangles
+if __package__:
+    from . import intake_fbx6
+    from . import join_moves
+    from .intake_mesh import dull, Found, Material, Part, ROUGH, STILL, Thing, check, inverse, linear, times, triangles
+else:
+    import intake_fbx6
+    import join_moves
+    from intake_mesh import dull, Found, Material, Part, ROUGH, STILL, Thing, check, inverse, linear, times, triangles
 
 MAGIC = b"Kaydara FBX Binary  \0"
 ROOM = 512 << 20           # all arrays together
@@ -577,7 +582,10 @@ class Reader:
     @staticmethod
     def settle(own):
         """One picture may stand in several slots: colour with transparency, or roughness and metal together."""
-        import pictures
+        if __package__:
+            from . import pictures
+        else:
+            import pictures
         if own.maps.get("opacity") is not None and own.maps.get("opacity") == own.maps.get("base"):
             del own.maps["opacity"]
         for slot in ("rough", "metal", "ao", "gloss"):
@@ -673,7 +681,10 @@ class Reader:
                         part.j = array("H", [x for v in source for x in skin[0][v * 4:v * 4 + 4]])
                         part.w = array("f", [x for v in source for x in skin[1][v * 4:v * 4 + 4]])
                 if not skin and extra != STILL:
-                    from intake_mesh import moved
+                    if __package__:
+                        from .intake_mesh import moved
+                    else:
+                        from intake_mesh import moved
                     parts = [(moved(part, extra), source) for part, source in parts]
                 shapes += [s.name for d in geometry.linked("Deformer", "BlendShape") for s in d.linked("Deformer", "BlendShapeChannel")]
                 if parts and skin:
@@ -737,7 +748,10 @@ class Reader:
                     thing.t, thing.q, thing.s = t, q, tuple(round(v, 6) for v in s)
                     whole[i] = own
             if own is None or i not in whole:
-                from intake_mesh import matrix
+                if __package__:
+                    from .intake_mesh import matrix
+                else:
+                    from intake_mesh import matrix
                 whole[i] = times(above, matrix(thing.t, thing.q, thing.s))
 
     def clips(self):
@@ -854,7 +868,10 @@ class Reader:
 
 
 def join_and(t, q, s):
-    from intake_mesh import matrix
+    if __package__:
+        from .intake_mesh import matrix
+    else:
+        from intake_mesh import matrix
     m = matrix(t, q, s)
     return STILL if max(abs(a - b) for a, b in zip(m, STILL)) < 1e-9 else m
 

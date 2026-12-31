@@ -1,0 +1,618 @@
+namespace figures
+
+// Things in people's hands. The rules say who has one and what happens to it.
+// Here it gets a way through the air, and the hands follow it: a thing leads
+// and the arms are solved to it, so two hands of two people can hold the same
+// thing and neither ever slips. Bodies bend and turn as far as arms are short.
+priv const LEAD:f64 = 0.04          // of a deed: a hand lets go a little after the next one holds
+
+@derive(Copy)
+priv struct Place { at:[f64;3] = [0.0;3], turn:[f64;4] = [0.0,0.0,0.0,1.0] }
+
+/// A thing that somebody has or has just let go. `at` is the middle of its base.
+priv struct Thing {
+    id:u32
+    seen:u32 = 0
+    was:Place = Place {}
+    now:Place = Place {}
+    key:u32 = 0                 // who has it and what happens, to see a change that nobody planned
+    gap:Place = Place {}        // what is left of the old place after such a change
+    gap_at:f64 = 1000.0
+    falls:f64 = 0.0             // ticks that it takes to fall, for one that was dropped
+    start:Place = Place {}
+    // Whose body it goes along with and how far, now and a tick ago. A host may draw that body turned.
+    who:u32 = 0
+    tied:[f64;2] = [0.0;2]
+    yaw:[f64;2] = [0.0;2]
+    tall:[f64;2] = [1.0;2]
+}
+
+/// The player as a host draws it, see Stage.draws.
+@derive(Copy)
+priv struct Drawn { id:u32 = 0, at:[f64;3] = [0.0;3], yaw:f64 = 0.0, tall:f64 = 0.0 }
+
+/// What a figure is about to do with its hands in this tick.
+@derive(Copy)
+priv struct Job {
+    fig:u64 = 0
+    hand:u64 = 0
+    reach:Reach = Reach {}
+    thing:u32 = 0
+    tied:f64 = 0.0              // how far the thing follows a hand that cannot get where it should be
+}
+
+priv fn mix_place(a:Place,b:Place,k:f64) -> Place { Place { at:between3(a.at,b.at,k),turn:mix_turn(a.turn,b.turn,k) } }
+priv fn upright(yaw:f64) -> [f64;4] { posture(yaw,0.0,0.0) }
+
+/// Where things go in this tick, and with them hands, backs and knees.
+priv fn things_tick(mut st:Stage,s:play.State,moved:bool,fresh:bool) {
+    let jobs:Vec<Job> = []
+    if fresh { st.things=[] }
+    for k in 0u64..s.count.to_u64() {
+        let o=s.objects[k]
+        let hold=play.hold_of(s,k)
+        let old=find_thing(st.things,o.id)
+        let side=play.on_side(s,k)
+        if hold is .None && old is .None && !side { continue }
+        let i=old ?? { st.things.push(Thing { id:o.id }); st.things.len()-1 }
+        let turn=st.turn
+        st.things[i].seen=turn
+        let before=st.things[i].now
+        let key=if hold is .Some(h) { (h.by*4+h.deed.to_u64()+1).to_u32() } else { 0u32 }
+        let first=jobs.len()
+        let goal:Option<Place> = if hold is .Some(h) { way_of(st,s,k,h,mut jobs) } else { .None }
+        if hold is .Some(h) { for j in first..jobs.len() { jobs[j].thing=o.id; jobs[j].tied=tie_of(h) } }
+        if goal is .None {
+            // It lies somewhere, or its holder is no figure. A thing let go in the air falls there.
+            let rest=lies([o.x,o.y,o.z],o.yaw,size_of(st,s,k),side)
+            if hold.is_some() || !side && old.is_none() || (o.flags&1)!=0 { st.things[i].seen=turn-1; continue }
+            let t=st.things[i].clone()
+            if old.is_none() { t.start=rest; t.was=rest; t.now=rest; t.gap_at=LYING }
+            else if t.key!=0 && length3(less(before.at,rest.at))<0.02 {
+                if !side { st.things[i].seen=turn-1; continue }
+                t.start=rest
+                t.gap_at=LYING
+            } else if t.key!=0 {
+                t.start=before
+                t.gap_at=0.0
+                // As long as it is, it takes a while to tip over.
+                t.falls=higher(if side { 60.0*higher(0.3,play.size_of_thing(s,k)[2]).sqrt() } else { 6.0 },(2.0*higher(0.0,before.at[1]-rest.at[1])/9.8).sqrt()*120.0)
+            }
+            if moved { t.gap_at=lower(LYING,t.gap_at+1.0) }
+            t.key=0
+            if old.is_some() { t.was=before }
+            t.now=dropped(t,rest)
+            t.tied=[t.tied[1],higher(0.0,t.tied[1]-0.1)]
+            t.yaw[0]=t.yaw[1]
+            t.tall[0]=t.tall[1]
+            if t.gap_at>2.0*t.falls+4.0 && !side { t.seen=turn-1 }
+            st.things[i]=t
+            continue
+        }
+        let to=goal ?? continue
+        let t=st.things[i].clone()
+        if hold is .Some(h) { goes_with(mut t,s,h) }
+        if old.is_none() { t.was=to; t.now=to; t.key=key; st.things[i]=t; continue }
+        if key!=t.key {
+            // Nobody planned this, a loaded game or a thing taken away. It gets there without a jump.
+            t.gap=Place { at:less(before.at,to.at),turn:after(before.turn,back_turn(to.turn)) }
+            t.gap_at=0.0
+            t.key=key
+        } else if moved { t.gap_at+=1.0 }
+        let left=1.0-glide((t.gap_at+1.0)/30.0)
+        t.was=before
+        t.now=if left>0.0 { Place { at:plus(to.at,t.gap.at,left),turn:unit_turn(after(mix_turn([0.0,0.0,0.0,1.0],t.gap.turn,left),to.turn)) } } else { to }
+        st.things[i]=t
+    }
+    let turn=st.turn
+    st.things.retain({ t => t.seen==turn })
+    hands_tick(mut st,s,jobs)
+}
+
+priv fn goes_with(mut t:Thing,s:play.State,h:play.Hold) {
+    let p=h.part
+    let (who,share)=match h.deed {
+        play.TAKEN => (h.by,soft((p-play.GRASP)/0.15)),
+        play.PUT_DOWN => (h.by,1.0-soft((p-play.LEAVE+0.15)/0.15)),
+        play.GIVEN => if h.next<0 { (h.by,1.0f64) } else if p<play.PASS { (h.by,1.0-soft(2.0*p/play.OFFER-1.0)) } else { (h.next.to_u64(),soft((p-play.PASS-LEAD)/(1.0-play.PASS-LEAD))) }
+        _ => (h.by,1.0f64)
+    }
+    let o=s.objects[who]
+    let tall=play.size_of_thing(s,who)[2]
+    let fresh=t.who!=o.id
+    t.who=o.id
+    t.tied=[if fresh { share } else { t.tied[1] },share]
+    t.yaw=[if fresh { o.yaw } else { t.yaw[1] },o.yaw]
+    t.tall=[if fresh { tall } else { t.tall[1] },tall]
+}
+
+priv fn find_thing(things:Vec<Thing>,id:u32) -> Option<u64> {
+    for i in 0u64..things.len() { if things[i].id==id { return .Some(i) } }
+    .None
+}
+
+/// A thing in the hand goes where the hand gets to. Where it is taken from or laid down, the hand has to go to it.
+priv fn tie_of(h:play.Hold) -> f64 {
+    match h.deed {
+        play.TAKEN => soft((h.part-play.GRASP)/(1.0-play.GRASP)/0.3)
+        play.PUT_DOWN => soft((1.0-h.part/play.LEAVE)/0.3)
+        play.GIVEN => 0.0
+        _ => 1.0
+    }
+}
+
+/// Ticks after which nothing that fell moves any more.
+priv const LYING:f64 = 1000.0
+
+/// Where a thing rests: upright on its base, or on its side with its middle above that place and its top ahead.
+priv fn lies(at:[f64;3],yaw:f64,size:[f64;3],side:bool) -> Place {
+    if !side { return Place { at,turn:upright(yaw) } }
+    let (s,c)=turned(yaw)
+    Place { at:[at[0]-0.5*size[2]*s,at[1]+size[1],at[2]-0.5*size[2]*c],turn:posture(yaw,1.5707963267948966,0.0) }
+}
+
+/// It falls, jumps up once and lies.
+priv fn dropped(t:Thing,rest:Place) -> Place {
+    let u=lower(1.0,t.gap_at/t.falls)
+    let high=t.start.at[1]-rest.at[1]
+    let at=between3(t.start.at,rest.at,u)
+    at[1]=rest.at[1]+higher(0.0,high)*(1.0-u*u)
+    let more=(t.gap_at-t.falls)/(0.8*t.falls)
+    if more>0.0 && more<1.0 { at[1]+=0.10*higher(0.0,high)*4.0*more*(1.0-more) }
+    let way=unit3([rest.at[0]-t.start.at[0],0.0,rest.at[2]-t.start.at[2]],[1.0,0.0,0.0])
+    let tip=(if length3(less(turn_dir(turn_at(t.start.turn,[0.0;3],[0.0;3]),[0.0,1.0,0.0]),turn_dir(turn_at(rest.turn,[0.0;3],[0.0;3]),[0.0,1.0,0.0])))>0.7 { 0.0 } else { 1.0 })*0.9*(1.0-u)*soft(4.0*u)+(if more>0.0 && more<1.0 { 0.12*4.0*more*(1.0-more) } else { 0.0 })
+    Place { at,turn:after(turn_from([way[2]*tip,0.0,-way[0]*tip]),mix_turn(t.start.turn,rest.turn,soft(u))) }
+}
+
+// ---- One thing ---------------------------------------------------------------
+
+/// Whoever holds something, in the state of this tick.
+priv struct Holder {
+    fig:u64 = 0
+    hands:bool = false          // or it has none, and the thing goes along where hands would be
+    at:[f64;3] = [0.0;3]
+    yaw:f64 = 0.0
+    tall:f64 = 1.0
+    sin:f64 = 0.0
+    cos:f64 = 1.0
+    shoulder:[[f64;3];2] = [[0.10,0.72,0.0],[-0.10,0.72,0.0]]   // in model space, as the body stands now
+    long:f64 = 0.30
+    front:f64 = 0.10
+    chin:f64 = 0.80
+    mouth:Option<[f64;3]> = .None   // four legs carry with it
+}
+
+priv fn holder_of(st:Stage,s:play.State,i:u64) -> Holder {
+    let o=s.objects[i]
+    let (sin,cos)=turned(o.yaw)
+    let h=Holder { at:[o.x,o.y,o.z],yaw:o.yaw,tall:play.size_of_thing(s,i)[2],sin,cos }
+    let n=find_fig(st.figs,o.id,i) ?? return h
+    if !st.figs[n].drawn { return h }
+    let .Some(m)=st.models[st.figs[n].slot] else { return h }
+    let f=st.figs[n]
+    let (sy,cy)=turned(f.yaw)
+    h=Holder { fig:n,at:f.at,yaw:f.yaw,tall:f.tall,sin:sy,cos:cy,front:m.front,chin:m.chin }
+    let rows=Vec.filled(m.joints*12,0.0f32)
+    clip_pose(m,f,mut rows.view_of_mut())
+    if m.hands.len()!=2 {
+        if m.body.legs.len()==4 && m.body.head>=0 {
+            // The face as it stands, moved along with the head of the clip.
+            let j=m.body.head.to_u64()*12
+            h.mouth=.Some(carry3(chain(load_pose(rows.view_of(),j),undo(load_pose(m.frames.view_of(),j))),m.snout))
+        }
+        return h
+    }
+    // Without its own reach, or the thing would lean away from whoever leans after it.
+    let p=f.now
+    p.stoop=[0.0;4]
+    p.look=[0.0;2]
+    let b=bend_of(m,p,[Limb {};4],f.at,f.yaw,f.tall,0.0)
+    h.hands=true
+    h.shoulder=[shoulder_at(m,rows.view_of(),b,0),shoulder_at(m,rows.view_of(),b,1)]
+    h.long=0.5*(m.hands[0].long+m.hands[1].long)
+    h
+}
+
+priv fn Holder.world(h:Holder,p:[f64;3]) -> [f64;3] {
+    [h.at[0]+(p[0]*h.cos+p[2]*h.sin)*h.tall,h.at[1]+p[1]*h.tall,h.at[2]+(p[2]*h.cos-p[0]*h.sin)*h.tall]
+}
+priv fn Holder.dir(h:Holder,p:[f64;3]) -> [f64;3] { [p[0]*h.cos+p[2]*h.sin,p[1],p[2]*h.cos-p[0]*h.sin] }
+
+/// Half as wide and half as deep as a thing is for somebody who looks that way.
+priv fn seen_size(size:[f64;3],yaw:f64) -> (f64,f64) {
+    let (s,c)=turned(yaw)
+    (size[0]*c.abs()+size[1]*s.abs(),size[0]*s.abs()+size[1]*c.abs())
+}
+
+/// The comfortable place for a thing that h carries: the middle of its base.
+priv fn carry_at(h:Holder,size:[f64;3],own:f64,hand:i32) -> [f64;3] {
+    let (wide,deep)=seen_size(size,own)
+    let (w,d,high)=(wide/h.tall,deep/h.tall,size[2]/h.tall)
+    if h.mouth is .Some(p) { return h.world([p[0],higher(0.02,p[1]-0.5*high),p[2]+0.5*d]) }
+    let k=if hand==1 { 0u64 } else { 1u64 }     // hand 0 is the right one, which is -X
+    let shoulder=if hand==2 { between3(h.shoulder[0],h.shoulder[1],0.5) } else { h.shoulder[k] }
+    let side=if hand==2 { 0.0 } else if k==0 { 1.0 } else { -1.0 }
+    let x=if hand==2 { shoulder[0] } else { side*higher(0.4*w,(side*shoulder[0]).abs()-w) }
+    let z=higher(shoulder[2]+0.58*h.long,h.front+d+0.02)
+    let y=shoulder[1]-0.56*h.long
+    // What is taller than that is held in the middle or higher, never through the floor.
+    h.world([x,higher(0.02,y-0.5*high),z])
+}
+
+/// Where a hand of h holds a thing that stands at p. `twin` is for two people with both hands on it.
+priv fn grip_of(h:Holder,p:Place,size:[f64;3],hand:u64,twin:bool,shift:f64) -> Reach {
+    let side=if hand==0 { 1.0f64 } else { -1.0f64 }
+    let (sy,cy)=(2.0*(p.turn[3]*p.turn[1]),1.0-2.0*p.turn[1]*p.turn[1])
+    let (wide,deep)=seen_size(size,play.atan2(sy,cy)-h.yaw)
+    // High on something tall that is carried, in the middle of anything else.
+    let y=bound(h.at[1]+(h.shoulder[hand][1]-0.56*h.long)*h.tall-p.at[1],0.5*size[2],0.85*size[2])
+    if size[2]<0.6*h.long*h.tall { y=0.5*size[2] }
+    let near=if twin { 0.35*deep+0.02*h.tall } else { 0.0 }
+    let at=plus(plus(p.at,h.dir([side,0.0,0.0]),wide),h.dir([0.0,0.0,1.0]),-near-shift)
+    at[1]+=y
+    let out=h.dir([-side,0.0,0.0])
+    let line=unit3(less(at,h.world(h.shoulder[hand])),h.dir([0.0,0.0,1.0]))
+    Reach { at,out,way:beside(plus(h.dir([0.0,0.12,0.9]),line,1.0),out,h.dir([0.0,0.0,1.0])),hold:1.0,curl:0.0 }
+}
+
+/// From above, on something long that lies: the fingers go across it.
+priv fn grip_lying(h:Holder,p:Place,size:[f64;3],hand:u64,both:bool) -> Reach {
+    let side=if hand==0 { 1.0f64 } else { -1.0f64 }
+    let along=turn_dir(turn_at(p.turn,[0.0;3],[0.0;3]),[0.0,1.0,0.0])
+    let mine=h.dir([side,0.0,0.0])
+    let at=plus(p.at,along,size[2]*(0.5+(if !both { 0.0 } else if dot3(along,mine)>0.0 { 0.22 } else { -0.22 })))
+    at[1]+=size[1]
+    let way=cross3(along,[0.0,1.0,0.0])
+    if dot3(way,plus(h.dir([0.0,0.0,1.0]),mine,-0.3))<0.0 { way=plus([0.0;3],way,-1.0) }
+    Reach { at,out:[0.0,-1.0,0.0],way:unit3(way,h.dir([0.0,0.0,1.0])),hold:1.0,curl:0.0 }
+}
+
+/// Hands that lift something from its side or lay it down. In between they roll around it and never leave it.
+priv fn roll(st:Stage,h:Holder,spot:Place,carried:Place,now:Place,u:f64,size:[f64;3],hand:i32,there:f64,shut:f64,off:f64,mut jobs:Vec<Job>) {
+    if !h.hands { return }
+    let .Some(m)=st.models[st.figs[h.fig].slot] else { return }
+    let which=hands_of(hand)
+    for k in 0u64..2 {
+        if !(if k==0 { which[0] } else { which[1] }) { continue }
+        let (a,b)=(grip_lying(h,spot,size,k,hand==2),grip_of(h,carried,size,k,false,0.0))
+        let (from,to)=(back_turn(spot.turn),back_turn(carried.turn))
+        let (pa,pb)=(turn_dir(turn_at(from,[0.0;3],[0.0;3]),less(a.at,spot.at)),turn_dir(turn_at(to,[0.0;3],[0.0;3]),less(b.at,carried.at)))
+        let whole=turn_at(now.turn,[0.0;3],[0.0;3])
+        let hold=turn_at(after(now.turn,mix_turn(after(from,frame_of(a.way,a.out)),after(to,frame_of(b.way,b.out)),u)),[0.0;3],[0.0;3])
+        let g=Reach { at:plus(now.at,turn_dir(whole,between3(pa,pb,u)),1.0),out:turn_dir(hold,[0.0,1.0,0.0]),way:turn_dir(hold,[1.0,0.0,0.0]),hold:there }
+        g.at=plus(g.at,g.out,-off*h.tall)
+        g.curl=shut*curl_of(h,m.hands[k].fingers,size,0.0)
+        jobs.push(Job { fig:h.fig,hand:k,reach:g })
+    }
+}
+
+/// How far fingers close around a thing: hardly on a box, all the way round a stick.
+priv fn curl_of(h:Holder,fingers:f64,size:[f64;3],own:f64) -> f64 {
+    let (_,deep)=seen_size(size,own)
+    bound(0.10+0.95*(1.0-deep/higher(0.001,fingers*h.tall)),0.10,1.0)
+}
+
+priv fn hands_of(hand:i32) -> [bool;2] { [hand!=0,hand!=1] }
+
+/// Half as wide, half as deep and as high as thing k is drawn. What can be picked up is wider in the rules.
+priv fn size_of(st:Stage,s:play.State,k:u64) -> [f64;3] {
+    let out=play.size_of_thing(s,k)
+    for (id,wide) in st.wide { if id==s.objects[k].source { return [higher(0.03,wide[0]*out[2]),higher(0.03,wide[1]*out[2]),out[2]] } }
+    out
+}
+
+/// The way of thing k in the hands that have it, and the jobs of those hands.
+priv fn way_of(st:Stage,s:play.State,k:u64,hold:play.Hold,mut jobs:Vec<Job>) -> Option<Place> {
+    let a=holder_of(st,s,hold.by)
+    let size=size_of(st,s,k)
+    let yaw=a.yaw+hold.turn
+    let mine=carry_at(a,size,hold.turn,hold.hand)
+    let p=hold.part
+    let spot=lies(hold.spot,s.objects[k].yaw,size,hold.side)
+    let carried=Place { at:mine,turn:upright(yaw) }
+    match hold.deed {
+        play.TAKEN => {
+            let u=glide((p-play.GRASP)/(1.0-play.GRASP))
+            let now=mix_place(spot,carried,u)
+            now.at[1]+=0.04*a.tall*4.0*u*(1.0-u)
+            let there=soft(p/play.GRASP)
+            let shut=soft((p-play.GRASP+0.08)/0.12)
+            if hold.side { roll(st,a,spot,carried,now,u,size,hold.hand,there,shut,0.0,mut jobs); return .Some(now) }
+            work(st,a,if p<play.GRASP { spot } else { now },size,hold.hand,there,shut,0.0,false,false,mut jobs)
+            .Some(now)
+        }
+        play.PUT_DOWN => {
+            let u=glide(p/play.LEAVE)
+            let now=mix_place(carried,spot,u)
+            now.at[1]+=0.05*a.tall*4.0*u*(1.0-u)
+            let gone=soft((p-play.LEAVE-LEAD)/(0.92-play.LEAVE))
+            if hold.side { roll(st,a,spot,carried,now,1.0-u,size,hold.hand,1.0-gone,1.0-soft((p-play.LEAVE)/0.10),0.035*gone,mut jobs); return .Some(now) }
+            work(st,a,now,size,hold.hand,1.0-gone,1.0-soft((p-play.LEAVE)/0.10),0.035*gone,false,false,mut jobs)
+            .Some(now)
+        }
+        play.GIVEN => {
+            if hold.next<0 {
+                work(st,a,carried,size,hold.hand,1.0,1.0,0.0,false,false,mut jobs)
+                return .Some(carried)
+            }
+            let o=holder_of(st,s,hold.next.to_u64())
+            let its=carry_at(o,size,yaw-o.yaw,hold.other)
+            let middle=Place { at:between_two(a,o,mine,its,size),turn:upright(yaw) }
+            let now=mix_place(carried,middle,glide(p/play.OFFER))
+            let last=mix_place(now,Place { at:its,turn:upright(yaw) },glide((p-play.PASS-LEAD)/(1.0-play.PASS-LEAD)))
+            let twin=hold.hand==2 || hold.other==2
+            // The one who gives stays where the hands met and opens.
+            let leaves=soft((p-play.PASS-LEAD)/0.30)
+            work(st,a,if p<play.PASS+LEAD { now } else { middle },size,hold.hand,1.0-leaves,1.0-soft((p-play.PASS)/0.08),0.05*leaves,twin,true,mut jobs)
+            let comes=soft((p-0.14)/(play.OFFER+0.02-0.14))
+            work(st,o,if p<play.PASS+LEAD { middle } else { last },size,hold.other,comes,soft((p-play.OFFER)/0.08),0.0,twin,true,mut jobs)
+            .Some(last)
+        }
+        _ => { work(st,a,carried,size,hold.hand,1.0,1.0,0.0,false,false,mut jobs); .Some(carried) }
+    }
+}
+
+/// Between two people, nearer to the one with the shorter arms. The height suits the lower one, because knees
+/// bend and arms do not grow, and the thing stays under both chins.
+priv fn between_two(a:Holder,b:Holder,mine:[f64;3],its:[f64;3],size:[f64;3]) -> [f64;3] {
+    let (ra,rb)=((a.front+0.8*a.long)*a.tall,(b.front+0.8*b.long)*b.tall)
+    let k=ra/(ra+rb)
+    let m=between3(a.at,b.at,k)
+    let y=lower(mine[1],its[1])+0.25*(mine[1]-its[1]).abs()
+    let under=lower(a.at[1]+a.chin*a.tall,b.at[1]+b.chin*b.tall)-0.04*lower(a.tall,b.tall)-size[2]
+    // Something as long as a stick goes past the faces, not under them.
+    m[1]=if size[2]<0.35*lower(a.tall,b.tall) { lower(y,higher(under,lower(a.at[1],b.at[1])+0.02)) } else { y }
+    m
+}
+
+/// `there` is how much of the way each hand has gone to the thing at p, `shut` how
+/// closed it is of what this thing needs, and `off` metres that it moves aside again.
+priv fn work(st:Stage,h:Holder,p:Place,size:[f64;3],hand:i32,there:f64,shut:f64,off:f64,twin:bool,meets:bool,mut jobs:Vec<Job>) {
+    if !h.hands { return }
+    let .Some(m)=st.models[st.figs[h.fig].slot] else { return }
+    let which=hands_of(hand)
+    for k in 0u64..2 {
+        // Index 0 is the left hand.
+        if !(if k==0 { which[0] } else { which[1] }) { continue }
+        let g=grip_of(h,p,size,k,twin,0.0)
+        g.at=plus(g.at,g.out,-off*h.tall)
+        g.hold=there
+        g.knees=if meets { 1.0 } else { 0.0 }
+        let (sy,cy)=(2.0*(p.turn[3]*p.turn[1]),1.0-2.0*p.turn[1]*p.turn[1])
+        g.curl=shut*curl_of(h,m.hands[k].fingers,size,play.atan2(sy,cy)-h.yaw)
+        jobs.push(Job { fig:h.fig,hand:k,reach:g })
+    }
+}
+
+// ---- Arms and backs ----------------------------------------------------------
+
+/// Give every figure the hands of its jobs, let go of what is over, and bend whoever cannot reach.
+priv fn hands_tick(mut st:Stage,s:play.State,jobs:Vec<Job>) {
+    let said=speaker_now(mut st,s)
+    for n in 0u64..st.figs.len() {
+        let slot=st.figs[n].slot
+        let .Some(m)=st.models[slot] else { continue }
+        if m.hands.len()!=2 && m.body.mouth<0 && m.body.jaw<0 && m.body.head<0 { continue }
+        let f=std.mem.replace(mut st.figs[n],Fig { id:0,slot,part:0 })
+        let busy=[false;2]
+        for j in jobs { if j.fig==n {
+            lead(mut f,j.hand,j.thing,j.reach)
+            busy[j.hand]=true
+        } }
+        let line:Option<(u32,f64,f64)> = .None
+        if said is .Some(v) { if v.0==f.id { line=said } }
+        talk_tick(mut f,m,st.line,line,busy)
+        if m.hands.len()==2 {
+            for k in 0u64..2 { if !busy[k] && !f.talks[k] {
+                f.leads[k]=0
+                let left=f.hands[k].hold-0.035
+                f.hands[k].hold=higher(0.0,left)
+                f.hands[k].curl*=0.94
+            } }
+            stoop_tick(mut f,m)
+            let by=[0.0f64;3]
+            for j in jobs { if j.fig==n && j.tied>0.0 && j.reach.hold>=1.0 {
+                let d=missing(f,m,j.hand)
+                if length3(d)*j.tied>length3(by) { by=plus([0.0;3],d,j.tied) }
+            } }
+            if length3(by)>0.0 {
+                for j in jobs { if j.fig==n && j.tied>0.0 {
+                    f.hands[j.hand].at=plus(f.hands[j.hand].at,by,1.0)
+                    if find_thing(st.things,j.thing) is .Some(q) { if j.hand==0 || !busy[0] { st.things[q].now.at=plus(st.things[q].now.at,by,1.0) } }
+                } }
+            }
+        }
+        f.now.hands=f.hands
+        f.now.mouth=f.mouth
+        f.now.nod=f.nod
+        if f.newly { f.was.hands=f.hands; f.was.stoop=f.now.stoop; f.newly=false }
+        st.figs[n]=move f
+    }
+}
+
+priv const WORDS:u32 = 4294967295  // what a hand follows that gestures. Everything else is the ID of a thing
+priv const CHANGE:f64 = 24.0        // ticks until it has let go of what it followed before
+
+/// A hand follows this now. What it did before lets go little by little, so it never
+/// goes from one place to another in no time.
+priv fn lead(mut f:Fig,k:u64,key:u32,move to:Reach) {
+    let old=f.hands[k]
+    if key!=f.leads[k] {
+        f.leads[k]=key
+        f.left[k]=if f.newly { Reach {} } else { Reach { at:to_model(f,old.at),out:dir_to_model(f,old.out),way:dir_to_model(f,old.way),hold:old.hold,curl:old.curl } }
+        f.left_at[k]=0.0
+    }
+    f.left_at[k]+=1.0
+    let was=f.left[k]
+    let share=was.hold*(1.0-glide(f.left_at[k]/CHANGE))*(1.0-to.hold)
+    if share>1e-6 {
+        // As if the arm went to the old place first and from there to the new one.
+        let u=to.hold/(share+to.hold)
+        let (sin,cos)=turned(f.yaw)
+        let h=Holder { at:f.at,tall:f.tall,sin,cos }
+        let (a,b)=(unit3(h.dir(was.out),[1.0,0.0,0.0]),unit3(to.out,[1.0,0.0,0.0]))
+        let whole=turn_at(mix_turn(frame_of(beside(h.dir(was.way),a,[0.0,1.0,0.0]),a),frame_of(beside(to.way,b,[0.0,1.0,0.0]),b),u),[0.0;3],[0.0;3])
+        to=Reach { at:between3(h.world(was.at),to.at,u),out:turn_dir(whole,[0.0,1.0,0.0]),way:turn_dir(whole,[1.0,0.0,0.0]),hold:share+to.hold,curl:blend(was.curl,to.curl,u),knees:to.knees }
+    }
+    if !f.newly { to.hold=bound(to.hold,old.hold-0.06,old.hold+0.06) }
+    f.hands[k]=to
+}
+
+/// Bend back and knees until both hands reach. Low things take the knees as well.
+priv fn stoop_tick(mut f:Fig,m:Model) {
+    let goal=[0.0f64;4]
+    if f.hands[0].hold>0.0 || f.hands[1].hold>0.0 {
+        let rows=Vec.filled(m.joints*12,0.0f32)
+        clip_pose(m,f,mut rows.view_of_mut())
+        let p=f.now
+        p.look=[0.0;2]
+        for k in 0u64..2 {
+            let r=f.hands[k]
+            if r.hold<=0.0 { continue }
+            let h=m.hands[k]
+            let palm=to_model(f,r.at)
+            let wrist=plus(palm,dir_to_model(f,r.way),-h.grip)
+            // From here on it takes the knees too, and the hips go back.
+            let low=[bound((0.62*m.long+0.06-wrist[1])/(0.55*m.long),0.0,1.0),r.knees]
+            let (a,b)=(0.0f64,1.0f64)
+            for n in 0u64..8 {
+                let t=if n==0 { 0.0 } else { (a+b)*0.5 }
+                p.stoop=stooped(m,f.tall,h.side,low,t)
+                let to=shoulder_at(m,rows.view_of(),bend_of(m,p,[Limb {};4],f.at,f.yaw,f.tall,0.0),k)
+                let short=length3(less(wrist,to))>0.93*h.long
+                if n==0 && !short { b=0.0; break }
+                if short { a=t } else { b=t }
+            }
+            if b<=0.0 { continue }
+            let share=soft(lower(1.0,1.2*r.hold))
+            let q=stooped(m,f.tall,h.side,low,b)
+            for i in 0u64..4 { if (q[i]*share).abs()>goal[i].abs() { goal[i]=q[i]*share } }
+        }
+        // Both arms at once do not turn the chest.
+        if f.hands[0].hold>0.5 && f.hands[1].hold>0.5 { goal[2]=0.0 }
+    }
+    // A back that follows what the hands hold keeps up with it, or arms would grow. Everything else begins softly.
+    let firm=higher(f.hands[0].hold,f.hands[1].hold)
+    firm=firm*firm*firm
+    let rate=17.0+15.0*firm
+    for i in 0u64..4 {
+        let ahead=firm*bound((goal[i]-f.led[i])*240.0/rate,-0.4,0.4)
+        f.stoop[i]=if f.newly { Ease { at:goal[i] } } else { settle(f.stoop[i],goal[i]+ahead,rate,1.0) }
+        f.led[i]=goal[i]
+    }
+    f.now.stoop=[f.stoop[0].at,f.stoop[1].at,f.stoop[2].at,f.stoop[3].at]
+}
+
+/// From where hand k should be to where the arm gets as the body stands now, in the world.
+priv fn missing(f:Fig,m:Model,k:u64) -> [f64;3] {
+    let rows=Vec.filled(m.joints*12,0.0f32)
+    clip_pose(m,f,mut rows.view_of_mut())
+    let p=f.now
+    p.look=[0.0;2]
+    p.stoop=[f.stoop[0].at,f.stoop[1].at,f.stoop[2].at,f.stoop[3].at]
+    let (h,r)=(m.hands[k],f.hands[k])
+    let wrist=plus(to_model(f,r.at),dir_to_model(f,r.way),-h.grip)
+    let d=less(wrist,shoulder_at(m,rows.view_of(),bend_of(m,p,[Limb {};4],f.at,f.yaw,f.tall,0.0),k))
+    let far=length3(d)
+    if far<=0.985*h.long { return [0.0;3] }
+    let v=plus([0.0;3],d,(0.985*h.long/far-1.0)*f.tall)
+    let (s,c)=turned(f.yaw)
+    [v[0]*c+v[2]*s,v[1],v[2]*c-v[0]*s]
+}
+
+/// `t` of the way down to something: the back bends, the chest turns, and for low things the knees give and the hips go back.
+priv fn stooped(m:Model,tall:f64,side:f64,low:[f64;2],t:f64) -> [f64;4] {
+    let (deep,knees)=(low[0],low[1]*(1.0-low[0]))
+    [t*blend(0.85,1.25,deep)*(1.0-0.55*knees),t*higher((0.50+0.31*deep)*deep,0.50*low[1])*m.long*tall,-side*0.40*t*(1.0-0.6*deep),-t*(0.6*deep+0.35*knees)*0.20*m.long*tall]
+}
+
+priv fn to_model(f:Fig,p:[f64;3]) -> [f64;3] {
+    let (s,c)=turned(f.yaw)
+    let d=less(p,f.at)
+    [(d[0]*c-d[2]*s)/f.tall,d[1]/f.tall,(d[2]*c+d[0]*s)/f.tall]
+}
+priv fn dir_to_model(f:Fig,d:[f64;3]) -> [f64;3] { let (s,c)=turned(f.yaw); [d[0]*c-d[2]*s,d[1],d[2]*c+d[0]*s] }
+
+// ---- Talking -----------------------------------------------------------------
+
+/// Who speaks: the ID, ticks since it began, and how many it takes.
+priv fn speaker_now(mut st:Stage,s:play.State) -> Option<(u32,f64,f64)> {
+    let v=play.voice_of(s)
+    let (text,since,lasts)=if v is .Some(k) { (k.text,k.since,k.lasts) } else { (s.message,s.tick-s.message_tick,360u32) }
+    let by=if v is .Some(k) { k.by } else { play.speaker(s) ?? return .None }
+    if text!=st.line_of {
+        st.line_of=text
+        st.line=if text.to_u64()<st.texts.len() { sounds_of(st.texts[text.to_u64()]) } else { [] }
+    }
+    .Some((s.objects[by].id,since.to_f64(),lasts.to_f64()))
+}
+
+/// Mouth, head and free hands of somebody who speaks or has just stopped.
+priv fn talk_tick(mut f:Fig,m:Model,line:Vec<Sound>,said:Option<(u32,f64,f64)>,busy:[bool;2]) {
+    let goal=[0.0f64;2]
+    let on=false
+    if said is .Some(v) { goal=mouth_at(line,v.1,v.2,f.id); on=v.1<0.85*v.2 }
+    if f.shown==DIE { goal=[0.0;2]; on=false }
+    for k in 0u64..2 { f.mouth[k]+=(goal[k]-f.mouth[k])*(if k==0 { 0.34 } else { 0.22 }) }
+    f.talking=bound(f.talking+(if on { 0.02 } else { -0.02 }),0.0,1.0)
+    let k=soft(f.talking)
+    // The head goes along with the stress of the words.
+    f.stress+=(goal[0]-f.stress)*0.06
+    f.nod=[k*(0.10*(f.stress-0.35)+0.03*wave(f,1.7,0.2)),k*0.035*wave(f,2.6,0.5)]
+    f.talks=[false;2]
+    if m.hands.len()!=2 || f.shown!=IDLE && f.shown!=MOVE { return }
+    // One hand or the other says something too, for a while.
+    let slot=(f.alive/170).to_u32()
+    for h in 0u64..2 {
+        let own=f.beat[h]
+        let up=on && !busy[h] && luck(f.id,slot,21+h.to_u32())<(if h==1 { 0.62 } else { 0.40 })
+        f.beat[h]=bound(own+(if up { 0.018 } else { -0.022 }),0.0,1.0)
+        if f.beat[h]<=0.0 || busy[h] { continue }
+        let side=m.hands[h].side
+        let (sy,cy)=turned(f.yaw)
+        let a=m.hands[h]
+        // Beside the belly, moved by the stress. Seen from the shoulder in the standing pose.
+        let base=carry3(load_pose(m.frames.view_of(),a.upper*12),m.bind[a.upper])
+        let swing_=wave(f,1.3,0.3*h.to_f64())
+        let p=[base[0]+side*a.long*(0.16+0.10*wave(f,2.3,0.6)),base[1]+f.now.lift/f.tall-a.long*(0.62-0.34*f.stress-0.06*swing_),base[2]+a.long*(0.66+0.10*swing_)]
+        let at=[f.at[0]+(p[0]*cy+p[2]*sy)*f.tall,f.at[1]+p[1]*f.tall,f.at[2]+(p[2]*cy-p[0]*sy)*f.tall]
+        let (o,w)=([-0.55*side,0.75,0.10],[-0.15*side,0.35,1.0])
+        lead(mut f,h,WORDS,Reach { at,out:[o[0]*cy+o[2]*sy,o[1],o[2]*cy-o[0]*sy],way:[w[0]*cy+w[2]*sy,w[1],w[2]*cy-w[0]*sy],hold:0.85*soft(f.beat[h]),curl:0.18 })
+        f.talks[h]=true
+    }
+}
+
+/// Where a thing is drawn that somebody has or has just let go: the middle of its
+/// base and its turn. False for one that lies where the rules have it.
+pub fn Stage.thing(st:Stage,id:u32,alpha:f64,mut out:[f64]) -> bool {
+    let i=find_thing(st.things,id) ?? return false
+    if out.len()<7 { return false }
+    let k=bound(alpha,0.0,1.0)
+    let t=st.things[i].clone()
+    let p=mix_place(t.was,t.now,k)
+    let (share,d)=(blend(t.tied[0],t.tied[1],k),st.player)
+    if share>0.0 && d.id==t.who && d.tall>0.0 {
+        let over=around(d.yaw-t.yaw[0]-around(t.yaw[1]-t.yaw[0])*k)*share
+        let size=blend(1.0,d.tall/higher(0.001,blend(t.tall[0],t.tall[1],k)),share)
+        if over.abs()>1e-6 || (size-1.0).abs()>1e-6 {
+            // As fig_pose does with the hands.
+            let whole=turn_at(upright(over),[0.0;3],[0.0;3])
+            p=Place { at:plus(d.at,turn_dir(whole,less(p.at,d.at)),size),turn:after(upright(over),p.turn) }
+        }
+    }
+    for k in 0u64..3 { out[k]=p.at[k] }
+    for k in 0u64..4 { out[3+k]=p.turn[k] }
+    true
+}
+
+/// Where and how a host draws the player in this picture, when it turns it to the title camera, to a target
+/// or lets it grow into view. What the player holds goes along. ID 0 for nobody.
+pub fn Stage.draws(mut st:Stage,id:u32,x:f64,y:f64,z:f64,yaw:f64,tall:f64) { st.player=Drawn { id,at:[x,y,z],yaw,tall } }
+
+/// The words of message `number` as they are shown, for the mouths of who says them.
+pub fn Stage.words(mut st:Stage,number:u32,text:str) {
+    if number>=64 { return }
+    while st.texts.len()<=number.to_u64() { st.texts.push("") }
+    st.texts[number.to_u64()]=text.clone()
+    st.line_of=4294967295
+}

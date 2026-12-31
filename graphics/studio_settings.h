@@ -198,7 +198,7 @@ static int settings_action(int a) {
         options_ui.message=theme.override?"Temporary theme override is active.":
                            store_theme()?"Theme saved.":"Theme changed for this session only.";
     } else if(a==COPY_LIBRARY || a==COPY_VERSION) {
-        const char *text=a==COPY_LIBRARY?s.directory:"Parallax Studio 0.1.0-beta.2 / Blood 0.0.26";
+        const char *text=a==COPY_LIBRARY?s.directory:"Parallax Studio 0.1.0-beta.3 / Blood 0.0.26";
         options_ui.message=SDL_SetClipboardText(text)?
             (a==COPY_LIBRARY?"Library path copied.":"Version copied."):"Clipboard unavailable.";
     } else if(s.settings==UPDATES && (a==CHECK_SETUP || a==PICK_FEED)) {
@@ -301,12 +301,12 @@ static void about_page(float x,float y) {
     ui_rect(x,y+91,598,153,6,charcoal.canvas);
     palette_ui=&charcoal;
     lockup(x+30,y+129,220);
-    mono(x+76,y+177,12,charcoal.muted,"STUDIO    BETA 2");
+    mono(x+76,y+177,12,charcoal.muted,"STUDIO    BETA 3");
     ui_rect(x+282,y+123,1,87,0,charcoal.line);
     mono(x+324,y+112,11,charcoal.muted,"BUILT IN");
     blood(x+320,y+135,217);
     palette_ui=p;
-    bold(x,y+282,18,p->text,"Parallax in Blood  /  Beta 2");
+    bold(x,y+282,18,p->text,"Parallax in Blood  /  Beta 3");
     label(x,y+317,15,p->muted,"A 3D game engine and scene editor for Blood projects.");
     ui_rect(x,y+371,598,1,0,p->line);
     mono(x,y+397,12,p->accent,"TOOLCHAIN");
@@ -318,7 +318,7 @@ static void updates_page(float x,float y) {
     const StudioPalette *p=palette_ui;
     bool ready=options_ui.update==UPDATE_READY;
     mono(x,y+94,12,p->accent,"RUNNING ENGINE");
-    bold(x,y+120,20,p->text,"Parallax Studio 0.1.0-beta.2");
+    bold(x,y+120,20,p->text,"Parallax Studio 0.1.0-beta.3");
     const char *base=SDL_GetBasePath();
     // Keep the slot name visible even with a long installation prefix.
     if(base && ui_width(14,base)>598) {

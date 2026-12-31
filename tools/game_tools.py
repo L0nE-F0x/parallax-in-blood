@@ -1004,6 +1004,18 @@ def validate_contacts(project, effects, contacts):
         check(not pm.world_module().in_game(project), "Use gpu_contacts on flat grid games. Streamed worlds have no wall contacts.")
 
 
+CLOSE_PARTS = ("body", "face", "hands", "feet")
+
+
+def close_row(project, wanted):
+    """The five numbers that both players take for a picture from close by: placement, part, turn, lift and centimetres."""
+    ident, part = wanted["id"], wanted.get("part", "body")
+    check(any(p["id"] == ident for _, _, scene in project.levels for p in scene.instances),
+          f"close_up: placement {ident} is not in this game. project_inspect lists the IDs.")
+    # Every level has an ID of its own like this one. So only a player knows how large what it shows is: figures/close.blood.
+    return [ident, CLOSE_PARTS.index(part), wanted.get("turn", 25), wanted.get("lift", 8), wanted.get("distance_cm", 0)]
+
+
 def validate_shadow_lamp(project, ident):
     """A stable, authored placement must own exactly the cone we can follow."""
     check(type(ident) is int and 1 <= ident <= 2147483646, "Give the ID of a placement with a cone lamp.")
@@ -1078,6 +1090,9 @@ def replay(sdk, project, args, folder, *, sound_root=None):
     check(not calm or images, "Use include_image=true for reduced_motion.")
     if calm:
         extra["reduced_motion"] = True
+    if "close_up" in args:
+        check(images, "Use include_image=true for close_up.")
+        close_row(project, args["close_up"])
     if "shadow_lamp" in args:
         check(images, "Use include_image=true for shadow_lamp.")
         validate_shadow_lamp(project, args["shadow_lamp"])
@@ -1192,6 +1207,8 @@ def replay(sdk, project, args, folder, *, sound_root=None):
             options = {**options, "weather_transition": args["weather_transition"]}
         if calm:
             options = {**options, "calm": True}
+        if "close_up" in args:
+            options = {**options, "close_up": args["close_up"]}
         if host == "browser":
             options = {**options, **{key: args[key] for key in ("backend", "motion", "gpu_effects", "gpu_contacts", "gpu_cull", "gpu_light", "visibility", "pick", "sun", "shadow_lamp") if key in args}}
         elif "shadow_lamp" in args:
@@ -1207,7 +1224,7 @@ def replay(sdk, project, args, folder, *, sound_root=None):
     extra.update(judge(shots, known))
     # One row per moment when both hosts are shown, so that a pair sits side by side.
     order = [shot for pair in zip(*shots) for shot in pair]
-    extra["frames"] = [{"host": host, **{k: frame[k] for k in ("at", "level", "tick", "status", "score", "digest", "renderer", "motion", "visibility", "pick", "shadow_lamp", "weather_transition", "story_light") if k in frame}}
+    extra["frames"] = [{"host": host, **{k: frame[k] for k in ("at", "level", "tick", "status", "score", "digest", "renderer", "motion", "visibility", "pick", "shadow_lamp", "weather_transition", "story_light", "close_up") if k in frame}}
                        for host, frame, _ in order]
     if len(order) == 1:
         png = order[0][2]
@@ -1443,7 +1460,7 @@ def replay_player(sdk, requested=None):
     return requested
 
 
-def native_frames(sdk, project, payload, plan, seed, moments, size, folder, *, player=None, shadow_lamp=None, weather_transition=None, quality=None, calm=False):
+def native_frames(sdk, project, payload, plan, seed, moments, size, folder, *, player=None, shadow_lamp=None, weather_transition=None, quality=None, calm=False, close_up=None):
     selected = replay_player(sdk, player)
     name = {"c": "parallax", "blood": "player"}[selected] + pm.EXT
     program = sdk / "bin" / name
@@ -1455,6 +1472,8 @@ def native_frames(sdk, project, payload, plan, seed, moments, size, folder, *, p
     command = [program, "--game-replay", project.root]
     if quality:
         command.extend(["--quality", quality])
+    if close_up is not None:
+        command.extend(["--close-up", ",".join(map(str, close_row(project, close_up)))])
     if shadow_lamp is not None:
         command.extend(["--shadow-lamp", str(shadow_lamp)])
     if weather_transition is not None:
@@ -1639,7 +1658,7 @@ def check_visibility(row, identifier, game=None):
                 detail["rule_id"] = game.rule_ids[index]
 
 
-def browser_frames(sdk, project, payload, plan, seed, moments, size, folder, *, checkpoint=None, comparison=None, truth=None, backend="webgl2", motion=None, gpu_effects=False, gpu_contacts=False, gpu_cull=False, gpu_light=True, visibility=None, pick=None, sun=None, shadow_lamp=None, weather_transition=None, calm=False):
+def browser_frames(sdk, project, payload, plan, seed, moments, size, folder, *, checkpoint=None, comparison=None, truth=None, backend="webgl2", motion=None, gpu_effects=False, gpu_contacts=False, gpu_cull=False, gpu_light=True, visibility=None, pick=None, sun=None, shadow_lamp=None, weather_transition=None, calm=False, close_up=None):
     if __package__:
         from . import web_export, web_inspect
     else:
@@ -1649,7 +1668,7 @@ def browser_frames(sdk, project, payload, plan, seed, moments, size, folder, *, 
     built.mkdir()
     web_export.build_game(sdk, project, payload, built / "index.html", "folder", {"seed": seed, **json.loads(plan.read_bytes())},
                           backend=backend, gpu_effects=gpu_effects, gpu_contacts=gpu_contacts, gpu_cull=gpu_cull, gpu_light=gpu_light, shadow_lamp=shadow_lamp,
-                          weather_transition=weather_transition)
+                          weather_transition=weather_transition, close_up=close_up)
     options = {"backend": backend}
     if calm:
         options["calm"] = True
@@ -1844,7 +1863,9 @@ def asset_use(project, sizes, audio):
             if action == "stop":
                 continue
             who = dict(level=n, action=action)
-            if index is not None:
+            if action == "say":
+                who["acting"] = index
+            elif index is not None:
                 ids = scene.game.rule_ids
                 who["rule_id"] = ids[index] if ids else index + 1
                 if links := linked.get((file, "rules", who["rule_id"])):

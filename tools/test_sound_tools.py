@@ -458,6 +458,26 @@ class SoundTests(unittest.TestCase):
         self.sound("add", sounds=[{"id": 1, "file": "a.wav", "kind": "effect", "name": "Back"}])
         self.assertTrue(self.answer("check")["ok"])
 
+    def test_what_somebody_says_is_a_use_of_its_sound(self):
+        self.put("line.wav")
+        self.put("tune.wav", 2)
+        self.sound("add", sounds=[{"file": "line.wav", "kind": "voice"}, {"file": "tune.wav", "kind": "music"}])
+        at = next(ident for ident, c in project.Project(self.root).scene.game.components.items() if c["role"] == "player")
+        says = lambda index, ident: dict(op="acting", index=index, who=at, does="say", sound=ident)
+        self.answer("patch", revision=self.now()["revision"], operations=[
+            dict(op="text", index=6, value="@acting 2"), says(0, 1), says(1, 2), says(2, 9)])
+        raw = (self.root / "scene.pxs").read_bytes()
+        self.assertEqual(list(sounds.named(raw)), [(1, "acting 0", "say"), (2, "acting 1", "say"), (9, "acting 2", "say")])
+        self.assertEqual([row["id"] for row in sounds.shipped(json.loads((self.root / "parallax.json").read_text()), [raw])[0]], [1, 2])
+        found = [w for w in self.answer("check")["warnings"] if w["code"] != "music_mono"]
+        self.assertEqual([(w["code"], w["message"].split(" needs")[0].split(" names")[0]) for w in found], [("sound_kind", "Acting 1"), ("no_sound", "Acting 2")])
+        self.assertIn("still named by acting 0", self.no_sound("remove", sounds=[{"id": 1}]))
+        # A line counts in the cost of an export, and nobody takes its row for a rule.
+        current = project.Project(self.root)
+        payload, _ = project.game_module().pack(SDK, current, self.library)
+        report = web_export.build_game(SDK, current, payload, self.library / "index.html", "html")
+        self.assertIn([dict(action="say", level=1, acting=0)], [row["examples"] for row in report["largest_sounds"]])
+
     @HAS_SOUND
     def test_check_warns_about_what_a_player_would_hear_as_wrong(self):
         self.put("tune.wav", 2, channels=2)

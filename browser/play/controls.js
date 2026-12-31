@@ -80,7 +80,8 @@ export function cueWord(code,own){
   return HEARD[code]?'heard_'+HEARD[code]:'';
 }
 // "sounds/Old_bell.wav" is "Old bell".
-export const soundWords=path=>(path??'').split('/').pop().replace(/\.[^.]*$/,'').replace(/[_-]/g,' ').trim();
+// An imported file ends in _ and 16 digits of its content, which nobody wants to read.
+export const soundWords=path=>(path??'').split('/').pop().replace(/\.[^.]*$/,'').replace(/_[0-9a-f]{16}$/,'').replace(/[_-]/g,' ').trim();
 
 export class Captions{
   constructor(node){this.node=node;this.lines=[];this.shown='';}

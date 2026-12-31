@@ -1,5 +1,5 @@
 """Body plans and clips for tools/character.py: humanoid, quadruped, bird, blob."""
-from math import cos, pi, sin
+from math import atan2, cos, pi, sin
 
 if __package__:
     from .character_gear import dress
@@ -56,6 +56,7 @@ def face(fig, center, size, yaw=25, pitch=-6, eye=(0.03, 0.043), blush=(38, -24)
 
 def smile(fig, center, size, pitch=-28, width=15, color=(0.12, 0.02, 0.025)):
     mood = fig.spec["mood"]
+    lips(fig, *on(fig, center, 0, pitch), size)
     bend = {"cheerful": 7, "calm": 4, "fierce": -4, "sleepy": 2, "shy": 3}[mood]
     path = []
     for k in range(9):
@@ -82,6 +83,16 @@ def smile(fig, center, size, pitch=-28, width=15, color=(0.12, 0.02, 0.025)):
         fig.shape.tube(path, [0.004 * size] + [0.006 * size] * 7 + [0.004 * size], color, "head", segments=8)
 
 
+def lips(fig, at, normal, size):
+    """A shut mouth for whoever speaks: flat behind the drawn line until its joint
+    is stretched. It is modelled upright and tilted onto the face by the pose, so
+    that it opens along the skin."""
+    fig.joint("mouth", "head", add(at, (0, 0.003 * size, 0)))
+    fig.shape.ball(at, (0.03 * size, 0.0042 * size, 0.003 * size), (0.12, 0.02, 0.025), "mouth", segments=14, rings=8)
+    fig.shape.ball(add(at, (0, -0.0018 * size, 0.0017 * size)), (0.017 * size, 0.0016 * size, 0.0019 * size), (0.75, 0.12, 0.13), "mouth", segments=10, rings=6)
+    fig.base["mouth.rx"] = atan2(-normal[1], normal[2]) * 180 / pi
+
+
 def snout(fig, tip, radii, size, color):
     """A muzzle with a wet nose and a mouth. Call before `face`."""
     fig.clay.ball(tip, radii, "head", color)
@@ -97,6 +108,8 @@ def snout(fig, tip, radii, size, color):
             y = tip[1] - radii[1] * (0.36 + 0.34 * sin(pi * t * 0.75) - 0.28 * lift * t)
             path.append(add(fig.clay.reach((0, tip[1], tip[2] - radii[2] * 0.3), unit((x, y - tip[1], radii[2] * 1.1))), (0, 0, 0.001)))
         fig.shape.tube(path, [0.0042 * size] * 5 + [0.003 * size], ink, "head", segments=6)
+    under = fig.clay.reach((0, tip[1], tip[2] - radii[2] * 0.3), unit((0, -radii[1] * 0.5, radii[2] * 1.1)))
+    lips(fig, under, fig.clay.normal(under), size)
 
 
 def ears(fig, style, center, radii, size, colors):
@@ -230,6 +243,9 @@ def humanoid(spec):
     fig.pair("arm", "chest", shoulder)
     fig.pair("fore", "arm*", elbow)
     fig.pair("hand", "fore*", wrist)
+    fig.pair("fingers", "hand*", add(wrist, mul(way, 0.034)))
+    fig.pair("fingers2", "fingers*", add(wrist, mul(way, 0.056)))
+    fig.pair("thumb", "hand*", add(wrist, add(mul(way, 0.004), (0, 0.004, 0.026))))
     for s in "LR":
         fig.leg("leg" + s, (0.12 if s == "L" else -0.12, 0, 1))
     outfit, skin = has["outfit"], c["main"]
@@ -246,8 +262,11 @@ def humanoid(spec):
         side, flip = ("L", lambda p: p) if s == 1 else ("R", mirror)
         clay.limb(flip(shoulder), flip(elbow), 0.034, 0.03, "arm" + side, shirt)
         clay.limb(flip(elbow), flip(wrist), 0.031, 0.029, "fore" + side, shirt if outfit != "armor" else c["outfit"])
-        clay.ball(flip(add(wrist, mul(way, 0.02))), (0.038, 0.04, 0.042), "hand" + side, skin)
-        clay.ball(flip(add(wrist, add(mul(way, 0.008), (0, 0.012, 0.036)))), 0.017, "hand" + side, skin)
+        # A mitten: a palm, four fingers in one that bend twice, and a thumb.
+        clay.ball(flip(add(wrist, mul(way, 0.016))), (0.035, 0.036, 0.04), "hand" + side, skin)
+        clay.limb(flip(add(wrist, mul(way, 0.036))), flip(add(wrist, mul(way, 0.056))), 0.029, 0.026, "fingers" + side, skin)
+        clay.limb(flip(add(wrist, mul(way, 0.058))), flip(add(wrist, mul(way, 0.07))), 0.025, 0.02, "fingers2" + side, skin)
+        clay.limb(flip(add(wrist, add(mul(way, 0.006), (0, 0.006, 0.03)))), flip(add(wrist, add(mul(way, 0.026), (0, 0.004, 0.05)))), 0.016, 0.014, "thumb" + side, skin)
         knee, foot = fig.at("leg2" + side), fig.at("leg3" + side)
         # A thigh stays inside its skirt, and a boot goes over the trouser leg.
         skirted = boot = outfit != "overalls"
@@ -289,9 +308,11 @@ def humanoid(spec):
     def region(name):
         base = name[:-1] if name[-1] in "LR" else name
         return ("shoes" + name[-1] if base in shoes else "trousers" if base in ("hips", "leg", "leg2") else "shirt" if base in ("spine", "chest", "arm", "fore")
-                else "hand" + name[-1] if base == "hand" else "tail" if base.startswith("tail") else "head")
+                else "hand" + name[-1] if base in ("hand", "fingers", "fingers2", "thumb") else "tail" if base.startswith("tail") else "head")
 
     fig.regions = region
+    # Hands hang half closed.
+    fig.base.update(pose(fig.base, {"fingers*.rz": -16, "fingers2*.rz": -20}))
     fig.base.update(pose(fig.base, {"arm*.rz": -36, "arm*.rx": 4, "fore*.rx": -16, "leg3*.x": 0.006, "hips.y": -0.006}))
     mood = spec["mood"]
     fig.base = pose(fig.base, {
@@ -359,6 +380,7 @@ def skirt(fig, top, hem, r0, r1, deep, color, trim, low=False):
             out["leg2" + side] = t * share * shin
         return {k: v for k, v in out.items() if v > 0.001}
 
+    first = len(fig.shape.points)
     rows = 7 if low else 4
     out = [(r0 + (r1 - r0) * (i / rows) ** 0.8, top + (hem - top) * i / rows) for i in range(rows + 1)]
     band = 0.022
@@ -368,6 +390,7 @@ def skirt(fig, top, hem, r0, r1, deep, color, trim, low=False):
     fig.shape.lathe(edge, (0, 0, 0), trim, follow, squash=(1, deep), segments=28)
     inner = [(p[0] - 0.012, p[1]) for p in out]
     fig.shape.lathe(inner, (0, 0, 0), shade(color, -0.45), follow, squash=(1, deep), segments=28, crease=60)
+    fig.cloth.update(range(first, len(fig.shape.points)))
 
 
 def belt(fig, y, color, joint, buckle=None, thick=0.011):
@@ -553,10 +576,11 @@ def two_legs(fig):
         tuck = {**air, "hips.y": 0.012, "leg3L.y": 0.085, "leg3L.z": 0.05, "leg3L.rx": 10, "leg3R.y": 0.035, "leg3R.z": -0.05, "leg3R.rx": 40, "arm*.rz": 74, "arm*.rx": -10, "fore*.rx": -8, "head.rx": -4}
         return keyed(u, (0, scaled(squat, 0.7)), (0.1, squat), (0.3, pose(push)), (0.75, tuck), (1, pose(tuck, {"arm*.rz": 8, "leg3L.y": -0.02})))
 
+    flat = fig.lie({"root.rx": -90, "arm*.rz": 52, "head.rz": 14, "leg3*.free": 1, "leg3*.x": 0.035, "leg3*.rx": 24, "leg3*.ry": 22, **SHUT})
+
     def die(u):
         reel = {"hips.rx": -12, "chest.rx": -12, "head.rx": -16, "arm*.rz": 60, "arm*.rx": -20, "hips.y": -0.02, "leg3L.z": 0.05}
         knees = {"root.rx": -24, "hips.rx": -4, "hips.y": -0.03, "arm*.rz": 80, "arm*.rx": -40, "head.rx": 10, "leg3*.free": 0.3, "eyes.sy": -0.4}
-        flat = {"root.rx": -101, "arm*.rz": 52, "arm*.rx": 14, "fore*.rx": 10, "head.rx": 12, "head.rz": 14, "leg3*.free": 1, "leg3*.x": 0.035, "leg3L.y": 0.01, "leg3*.z": 0.012, "leg3*.rx": 24, "leg3*.ry": 22, **SHUT}
         bounce = pose(flat, {"root.rx": 9, "leg3*.z": 0.05, "leg3*.y": 0.03, "arm*.rx": -26, "head.rx": 8})
         return keyed(u, (0, {}), (0.16, reel), (0.36, knees), (0.6, flat), (0.72, bounce), (0.86, flat), (1, flat))
 
@@ -893,10 +917,11 @@ def two_wings(fig):
         tuck = pose(air, {"hips.rx": 2, "arm*.rz": 80, "leg3*.rx": 34, "leg3*.y": 0.035, "leg3*.z": -0.014})
         return pose(keyed(u, (0, scaled(squat, 0.7)), (0.1, squat), (0.3, push), (0.7, tuck), (1, tuck)), flap(u * 3 + 0.25, smooth((u - 0.1) * 4) * (1 - 0.8 * smooth((u - 0.8) * 5))))
 
+    flat = fig.lie({"root.rx": -92, "arm*.rz": 70, "arm*.ry": -10, "head.rx": 4, "head.rz": 16, "leg3*.free": 1, "leg3*.y": 0.012, "leg3*.rx": -8, "leg3*.x": 0.014, **SHUT})
+
     def die(u):
         reel = {"hips.rx": -14, "head.rx": -14, "arm*.rz": 90, "hips.y": -0.008, "leg3L.z": 0.03}
         fall = {"root.rx": -40, "arm*.rz": 96, "leg3*.free": 0.6, "eyes.sy": -0.5}
-        flat = pose({"root.rx": -92, "arm*.rz": 70, "arm*.ry": -10, "head.rx": 4, "head.rz": 16, "leg3*.free": 1, "leg3*.y": 0.012, "leg3*.z": 0.02, "leg3*.rx": -8, "leg3*.x": 0.014}, SHUT)
         bounce = pose(flat, {"root.rx": 10, "arm*.rz": 22, "leg3L.y": 0.02, "leg3R.z": 0.03})
         return keyed(u, (0, {}), (0.16, reel), (0.36, fall), (0.58, flat), (0.7, bounce), (0.84, flat), (1, flat))
 

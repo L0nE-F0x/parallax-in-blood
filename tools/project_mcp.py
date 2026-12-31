@@ -259,6 +259,9 @@ EXPORT_REPLAY = obj({**WEB_REPLAY["properties"], "steps": EXPORT_STEPS,
 SEED = integer(0, 2147483647)
 WEATHER_FIELDS = {"start": integer(0, 1000000), "duration": integer(1, 120000), "light": integer(0, 3),
                   "rain": integer(0, 100), "fog": integer(0, 100), "dark": integer(0, 100), "cover": integer(0, 10)}
+CLOSE_UP = {**obj({"id": IDENTIFIER, "part": choice("body", "face", "hands", "feet"), "turn": integer(-180, 180), "lift": integer(-80, 80),
+                   "distance_cm": integer(5, 5000)}, "id"),
+            "description": "From close by. Follows the part. turn 0 is its front"}
 WEATHER_TRANSITION = obj(WEATHER_FIELDS, *WEATHER_FIELDS)
 HISTORY_INPUT = obj({k: PLAN["properties"][k] for k in ("steps", "levels")})
 COMPARE_INPUT = obj({"steps": PLAN["properties"]["steps"]}, "steps")
@@ -349,13 +352,13 @@ TOOLS = {
         "motion 2 ticks/frame to tick. WebGPU gpu_effects needs motion, gpu_contacts adds grid walls, gpu_cull needs streams, gpu_light=false drops bounce, glow, lamp shadows. visibility=0 or ID. Browser pick=[x,y,ID?] top-left px, 1–4 moments. Returns solid hit and panel bounds. shadow_lamp=cone ID, weather_transition in ticks, reduced_motion shows the calm view. "
         "Inspect inputs/goals/hits/gates/loss/cues. Streams need plan. compare finds first changed field (browser checks 4096 ticks), resume_at save. levels use inspect.card_after=N. audio: native WAV of the final mix + level per part (0,120 ticks).",
                        obj({**LEVEL, **WRITE, "operations": OPERATIONS, "plan": PLAN, "pilot": STYLE, "seed": SEED, "stick": BOOL, "inspect": INSPECT, "audio": AUDIO,
-                            "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "gpu_light": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "reduced_motion": BOOL, "visibility": integer(0, 2147483646), "pick": array(integer(0, 2147483646), 2, 3), "sun": choice("high", "medium", "low"), "motion": integer(1, 240), "moments": array(pattern("(?:title|end|(?:[0-9]{1,2}-)?[0-9]{1,5}|[0-9]{1,2}-card)"), 1, 12,
+                            "gpu_effects": BOOL, "gpu_contacts": BOOL, "gpu_cull": BOOL, "gpu_light": BOOL, "shadow_lamp": IDENTIFIER, "weather_transition": WEATHER_TRANSITION, "close_up": CLOSE_UP, "reduced_motion": BOOL, "visibility": integer(0, 2147483646), "pick": array(integer(0, 2147483646), 2, 3), "sun": choice("high", "medium", "low"), "motion": integer(1, 240), "moments": array(pattern("(?:title|end|(?:[0-9]{1,2}-)?[0-9]{1,5}|[0-9]{1,2}-card)"), 1, 12,
                                              description="Default title, 3 ticks, end"),
                             "host": choice("native", "browser", "both"), "native_player": choice("blood", "c"), "backend": choice("webgl2", "webgpu"), "viewport": choice("desktop", "phone"),
                             "size": {**pattern(r"[0-9]{3,4}x[0-9]{3,4}"), "description": "Even 800x450 to 2560x1440. Browser alone from 640x360. With audio set include_image=true."}, "quality": choice("low", "balanced", "high"),
                             "seconds": integer(5, 600), "include_plan": {**BOOL, "description": "Return editable steps"},
                             "include_image": BOOL}, "project")),
-    "project_add_asset": ("project_file opens any file of imports/: GLB, FBX, DAE, OBJ, 3MF, VRM, BVH, BLEND, ZIP, textures, fonts, sounds, Tiled, LDtk, CSV. Append, or replace by slot or name. "
+    "project_add_asset": ("project_file opens any file of imports/: GLB, FBX, DAE, OBJ, 3MF, VRM, BVH, BLEND, ZIP, textures, fonts, sounds, Tiled, LDtk, CSV, PO. Append, or replace by slot or name. "
                           "project_glb and _gltf need sha256. Pin source_hash from dry_run.",
                           obj({**WRITE, **LEVEL, "asset": ASSET, "file": NAMED, **IMPORT_FIELDS,
                                "slot": MODEL_SLOT, "source_hash": WRITE["revision"], "sha256": WRITE["revision"], "seed": integer(0, 2147483647),
@@ -527,10 +530,11 @@ def in_words(name, rule):
     elif kind == "array" and (item := in_words("", rule["items"])):
         takes = f"[{item}] x{rule.get('minItems', 0)}..{rule.get('maxItems', '')}"
     elif kind == "string":
-        takes = "text"
+        takes = "#rrggbb" if "#[0-9a-fA-F]{6}" in rule.get("pattern", "") else "text"
     else:
         return None
     about = "" if about.startswith("ID. -1") else about.removeprefix("In ")   # A unit says so by itself.
+    about = re.sub("^percent", "%", about)
     return f"{name} {takes}{f' ({about})' if about else ''}".strip()
 
 
@@ -556,7 +560,7 @@ def listing(tools):
     Validation always uses the full rules.
     """
     homes = {id(rule): next((n for n in names if n in tools), None) for rule, names in SHARED}
-    systems = [name for name in (*game_scene.system_names(), "meadow", "land", "paint", "settle") if name in OPS]
+    systems = [name for name in (*game_scene.system_names(), "lamp", "stream", "meadow", "land", "paint", "settle", "clear") if name in OPS]
     told = []
 
     def brief(rule, tool, key=""):

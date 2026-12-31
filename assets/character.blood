@@ -780,7 +780,12 @@ priv fn read_character(doc: std.json.Cursor, bytes: [u8], mut source: RigSource)
     }
     skin.bind=move flesh.bind
     skin.binding=move flesh.binding
-    skin.skeleton=skeleton_of(doc,book,flesh.joints)?
+    let moves:Vec<bool> = Vec.filled(book.limbs.len(),false)
+    for bones in skins { for b in bones { moves[b.limb]=true } }
+    for clip in clips { for track in clip.tracks { moves[track.limb]=true } }
+    let points:Vec<u64> = Vec.filled(flesh.joints.len(),0u64)
+    for v in 0u64..skin.binding.len()/BINDING { if std.bytes.load_u16_le(skin.binding.view_of(),v*BINDING+4)==65535 { points[skin.binding[v*BINDING].to_u64()]+=1 } }
+    skin.skeleton=skeleton_of(doc,book,flesh.joints,moves,points)?
     if source.requested {
         source.book=move book
         source.joints=move flesh.joints

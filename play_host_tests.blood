@@ -194,10 +194,13 @@ test "the drawn hero turns to each shot, holds that look and returns to walking"
         for _ in 0i32..12i32 { assert host_tick(mut h,100,0,0) }
         let p=h.now[player_row(h)]
         // A tenth of a second later the picture still shows the attack.
-        assert around(held_yaw(h,p.yaw,1.0)-h.aim.to).abs()<0.15
+        assert around(held_yaw(h,p.yaw,1.0,false)-h.aim.to).abs()<0.15
         for _ in 0i32..150i32 { assert host_tick(mut h,100,0,0) }
         let q=h.now[player_row(h)]
-        assert around(held_yaw(h,q.yaw,1.0)-q.yaw).abs()<0.01
+        assert around(held_yaw(h,q.yaw,1.0,false)-q.yaw).abs()<0.01
+        // A blow turns a stiff model. One with joints swings in its clip.
+        h.aim.swing=0.75
+        assert (held_yaw(h,1.0,1.0,false)-1.0).abs()>0.5 && held_yaw(h,1.0,1.0,true)==1.0
     }
 }
 

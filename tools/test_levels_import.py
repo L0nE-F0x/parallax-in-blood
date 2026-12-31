@@ -64,9 +64,34 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no valid JSON at line 2"):
             self.read(b'[{"model": "oak",\n "x" 4}]', "a.json")
 
+    def grid(self, view, marks="", rows=None):
+        raw = samples.tmx(tiles=rows or [2] * 24).replace(b'orientation="orthogonal"', f'orientation="{view}" {marks}'.encode())
+        said = self.read(raw, "a.tmx", wanted=("wall",))
+        return [(t["x"], t["y"], t["turn"]) for t in said["things"] if t["kind"] == "wall"]
+
+    def test_neighbours_on_hexagons_and_diamonds_are_one_tile_apart(self):
+        for view, marks, inner in (("hexagonal", 'staggeraxis="y" staggerindex="odd" hexsidelength="8"', 6), ("hexagonal", 'staggeraxis="x" staggerindex="even" hexsidelength="6"', 6),
+                                   ("hexagonal", 'staggeraxis="x" staggerindex="odd" hexsidelength="0"', 6), ("staggered", 'staggeraxis="y" staggerindex="odd"', 4),
+                                   ("staggered", 'staggeraxis="x" staggerindex="even"', 4)):
+            with self.subTest(marks, view=view):
+                spots = [(x, z) for x, z, _ in self.grid(view, marks)]
+                self.assertEqual((len(spots), len(set(spots))), (24, 24))
+                near = [sum(abs(((a - x) ** 2 + (b - z) ** 2) ** .5 - 1) < .01 for a, b in spots) for x, z in spots]
+                self.assertEqual(max(near), inner, "A tile in the middle touches all its neighbours")
+                self.assertGreater(min(((a - x) ** 2 + (b - z) ** 2) ** .5 for a, b in spots for x, z in spots if (a, b) != (x, z)), .99)
+                if view == "staggered":
+                    self.assertEqual({v % 1 for spot in spots for v in spot}, {.5}, "Squares lie straight, their middles as on a square map")
+
+    def test_hexagons_turn_in_steps_of_sixty_degrees(self):
+        rows = [2 | flags << 28 for flags in (0, 2, 1, 12, 14, 13)] + [0] * 18
+        turns = [turn % 360 for _, _, turn in self.grid("hexagonal", 'staggeraxis="y" staggerindex="odd" hexsidelength="8"', rows)]
+        self.assertEqual(sorted(turns), [0, 60, 120, 180, 240, 300])
+        with self.assertRaisesRegex(ValueError, "side of a hexagon is longer"):
+            self.grid("hexagonal", 'staggeraxis="y" hexsidelength="16"')
+
     def test_messages(self):
         for raw, words in ((samples.tmx()[:700], "cut off or damaged"), (samples.tmx().replace(b"Town.tsx", b"../../Secret.tsx"), "outside the imports folder"),
-                           (samples.tmx().replace(b"Town.tsx", b"Gone.tsx"), "needs Gone.tsx, and it is not there"), (samples.tmx().replace(b"orthogonal", b"hexagonal"), "hexagonal map"),
+                           (samples.tmx().replace(b"Town.tsx", b"Gone.tsx"), "needs Gone.tsx, and it is not there"), (samples.tmx().replace(b"orthogonal", b"oblique"), "oblique map"),
                            (samples.tmx().replace(b"<map", b'<!DOCTYPE m [<!ENTITY a "b">]><map'), "entities"), (samples.tmx().replace(b"1,1,1,1,1,1,1", b"1,1,1"), "as many tiles"),
                            (samples.tmx().replace(b'width="6" height="4">', b'width="60000" height="60000">'), "larger than"), (samples.tmx("zlib").replace(b"compression=\"zlib\"", b'compression="lzma"'), "packed with lzma")):
             with self.assertRaisesRegex(ValueError, words):

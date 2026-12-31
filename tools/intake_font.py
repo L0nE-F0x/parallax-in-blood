@@ -33,7 +33,8 @@ class Font:
         check(12 < len(raw) <= LIMIT, "Expected a font file of at most 32 MiB.")
         if raw[:4] == b"wOFF":
             raw = unwoff(raw)
-        check(raw[:4] != b"wOF2", "This is a WOFF2 font. Its Brotli packing cannot be opened here. Take the TTF or OTF of the same font. Every foundry and Google Fonts offer it beside the WOFF2.")
+        if raw[:4] == b"wOF2":
+            raw = unwoff2(raw)
         start = struct.unpack_from(">I", raw, 12)[0] if raw[:4] == b"ttcf" else 0
         check(start + 12 <= len(raw) and raw[start:start + 4] in (b"\0\1\0\0", b"OTTO", b"true"), "This is not a TrueType or OpenType font.")
         self.raw, self.tables = raw, {}
@@ -218,6 +219,188 @@ def unwoff(raw):
         parts.append(data + b"\0" * (-size % 4))
         at += len(parts[-1])
     return struct.pack(">4sHHHH", flavour, count, 0, 0, 0) + b"".join(rows + parts)
+
+
+# The tables that WOFF2 names by a number.
+TAGS = ("cmap head hhea hmtx maxp name OS/2 post cvt  fpgm glyf loca prep CFF  VORG EBDT EBLC gasp hdmx kern LTSH PCLT VDMX vhea vmtx BASE GDEF GPOS GSUB EBSC JSTF MATH CBDT CBLC COLR CPAL "
+        "SVG  sbix acnt avar bdat bloc bsln cvar fdsc feat fmtx fvar gvar hsty just lcar mort morx opbd prop trak Zapf Silf Glat Gloc Feat Sill")
+TAGS = [TAGS[k:k + 4] for k in range(0, len(TAGS), 5)]
+
+
+def by_brotli(data, size):
+    """Brotli comes from the library that browsers and desktops bring. Python has none of its own."""
+    import ctypes
+    for name in ("libbrotlidec.so.1", "libbrotlidec.1.dylib", "/opt/homebrew/lib/libbrotlidec.1.dylib", "/usr/local/lib/libbrotlidec.1.dylib", "brotlidec.dll", "libbrotlidec.dll"):
+        try:
+            unpack = ctypes.CDLL(name).BrotliDecoderDecompress
+            break
+        except (OSError, AttributeError):
+            continue
+    else:
+        raise ValueError("Opening a WOFF2 font needs the library libbrotlidec on this computer. Install the package brotli, or take the TTF or OTF of the same font.")
+    unpack.argtypes, unpack.restype = [ctypes.c_size_t, ctypes.c_char_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_char_p], ctypes.c_int
+    out, made = ctypes.create_string_buffer(size), ctypes.c_size_t(size)
+    check(unpack(len(data), data, made, out) == 1 and made.value == size, "This WOFF2 font is damaged. Download it again.")
+    return out.raw
+
+
+class Stream:
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, form):
+        out = struct.unpack_from(">" + form, self.data, self.at)
+        self.at += struct.calcsize(">" + form)
+        return out[0]
+
+    def raw(self, size):
+        check(self.at + size <= len(self.data), "This WOFF2 font is damaged. Download it again.")
+        self.at += size
+        return self.data[self.at - size:self.at]
+
+    def number(self):
+        """Seven bits in each byte, as many as it takes."""
+        out = 0
+        for _ in range(5):
+            byte = self.take("B")
+            out = out << 7 | byte & 127
+            if byte < 128:
+                return out
+        raise ValueError("This WOFF2 font is damaged. Download it again.")
+
+    def short(self):
+        first = self.take("B")
+        return self.take("H") if first == 253 else self.take("B") + 253 if first == 255 else self.take("B") + 506 if first == 254 else first
+
+
+def unwoff2(raw):
+    """WOFF2 is a font whose tables are packed together with Brotli, and whose outlines are written in a shorter way."""
+    flavour, _, count, _, _, packed = struct.unpack_from(">4sIHHII", raw, 4)
+    check(0 < count <= 200, "This WOFF2 font is damaged. Download it again.")
+    check(flavour != b"ttcf", "This is a collection of several fonts, and browsers do not open these. Take one TTF or OTF.")
+    head, rows, total = Stream(raw), [], 0
+    head.at = 48
+    for _ in range(count):
+        mark = head.take("B")
+        tag = head.raw(4).decode("latin-1") if mark & 63 == 63 else TAGS[mark & 63]
+        size, way = head.number(), mark >> 6
+        short = way != 3 if tag in ("glyf", "loca") else way != 0
+        stored = head.number() if short else size
+        check(size <= LIMIT and stored <= LIMIT and total <= 2 * LIMIT, "This WOFF2 font is damaged. Download it again.")
+        rows.append((tag, size, stored, short))
+        total += stored
+    check(head.at + packed <= len(raw), "This WOFF2 font is cut off. Download it again.")
+    data, at, tables, brief = by_brotli(raw[head.at:head.at + packed], total), 0, {}, {}
+    for tag, size, stored, short in rows:
+        (brief if short else tables)[tag] = data[at:at + stored]
+        at += stored
+    lefts = None
+    if "glyf" in brief:
+        tables["glyf"], tables["loca"], lefts = outlines(brief["glyf"])
+        tables["head"] = tables["head"][:50] + b"\0\1" + tables["head"][52:]
+    if "hmtx" in brief:
+        own, wide, glyphs = Stream(brief["hmtx"]), struct.unpack_from(">H", tables["hhea"], 34)[0], struct.unpack_from(">H", tables["maxp"], 4)[0]
+        marks = own.take("B")
+        check(lefts is not None and 0 < wide <= glyphs <= len(lefts), "This WOFF2 font is damaged. Download it again.")
+        widths = [own.take("H") for _ in range(wide)]
+        first = lefts[:wide] if marks & 1 else [own.take("h") for _ in range(wide)]
+        rest = lefts[wide:glyphs] if marks & 2 else [own.take("h") for _ in range(glyphs - wide)]
+        tables["hmtx"] = b"".join(struct.pack(">Hh", w, x) for w, x in zip(widths, first)) + struct.pack(f">{len(rest)}h", *rest)
+    tables.pop("DSIG", None)       # A signature of the packed file. It does not fit any more.
+    return sfnt(flavour, tables)
+
+
+def sfnt(flavour, tables):
+    """A font file from its tables, with the sums that programs check."""
+    def total(data):
+        data += b"\0" * (-len(data) % 4)
+        return sum(struct.unpack(f">{len(data) // 4}I", data)) & 0xffffffff
+    tables = {**tables, "head": tables["head"][:8] + bytes(4) + tables["head"][12:]}
+    near = 1
+    while near * 2 <= len(tables):
+        near *= 2
+    out, at, parts = struct.pack(">4sHHHH", flavour, len(tables), near * 16, near.bit_length() - 1, len(tables) * 16 - near * 16), 12 + 16 * len(tables), []
+    for tag, data in sorted(tables.items()):
+        out += struct.pack(">4sIII", tag.encode("latin-1"), total(data), at, len(data))
+        parts.append(data + b"\0" * (-len(data) % 4))
+        at += len(parts[-1])
+    out += b"".join(parts)
+    spot = next(struct.unpack_from(">I", out, 12 + 16 * k + 8)[0] for k in range(len(tables)) if out[12 + 16 * k:16 + 16 * k] == b"head")
+    return out[:spot + 8] + struct.pack(">I", 0xb1b0afba - total(out) & 0xffffffff) + out[spot + 12:]
+
+
+def outlines(data):
+    """(glyf, loca, left edge of each letter) from the short form of WOFF2."""
+    head = Stream(data)
+    _, marks, count, _ = (head.take("H") for _ in range(4))
+    streams = [head.take("I") for _ in range(7)]
+    counts, points, flags, shapes, parts, boxes, code = (Stream(head.raw(size)) for size in streams)
+    smooth = head.raw((count + 7) // 8) if marks & 1 else b""
+    chosen = boxes.raw((count + 31 >> 5) << 2)
+    out, loca, lefts = bytearray(), [0], []
+    for glyph in range(count):
+        rings, boxed = counts.take("h"), chosen[glyph >> 3] >> 7 - (glyph & 7) & 1
+        if rings == 0:
+            check(not boxed, "This WOFF2 font is damaged. Download it again.")
+            lefts.append(0)
+        elif rings < 0:
+            check(boxed, "This WOFF2 font is damaged. Download it again.")
+            box, start, more, says = boxes.raw(8), parts.at, True, False
+            while more:
+                how = parts.take("H")
+                parts.raw(2 + (4 if how & 1 else 2) + (2 if how & 8 else 4 if how & 64 else 8 if how & 128 else 0))
+                more, says = how & 32, says or how & 256
+            out += struct.pack(">h", -1) + box + parts.data[start:parts.at]
+            if says:
+                size = shapes.short()
+                out += struct.pack(">H", size) + code.raw(size)
+            lefts.append(struct.unpack(">h", box[:2])[0])
+        else:
+            ends, last, x, y, rows = [], -1, 0, 0, []
+            for _ in range(rings):
+                last += points.short()
+                ends.append(last)
+            check(last < 65536, "This WOFF2 font is damaged. Download it again.")
+            for _ in range(last + 1):
+                flag = flags.take("B")
+                dx, dy = step(flag & 127, shapes)
+                x, y = x + dx, y + dy
+                rows.append((dx, dy, flag < 128, x, y))
+            size = shapes.short()
+            if boxed:
+                box = boxes.raw(8)
+            else:
+                xs, ys = [r[3] for r in rows] or [0], [r[4] for r in rows] or [0]
+                box = struct.pack(">4h", min(xs), min(ys), max(xs), max(ys))
+            out += struct.pack(">h", rings) + box + struct.pack(f">{rings}H", *ends) + struct.pack(">H", size) + code.raw(size)
+            over = 64 if smooth and smooth[glyph >> 3] >> 7 - (glyph & 7) & 1 else 0
+            out += bytes((1 if on else 0) | (over if k == 0 else 0) | (16 if dx == 0 else 0) | (32 if dy == 0 else 0) for k, (dx, dy, on, _, _) in enumerate(rows))
+            out += b"".join(struct.pack(">h", r[0]) for r in rows if r[0]) + b"".join(struct.pack(">h", r[1]) for r in rows if r[1])
+            lefts.append(struct.unpack(">h", box[:2])[0])
+        out += b"\0" * (-len(out) % 4)
+        loca.append(len(out))
+        check(len(out) <= LIMIT, "This WOFF2 font is damaged. Download it again.")
+    return bytes(out), struct.pack(f">{count + 1}I", *loca), lefts
+
+
+def step(flag, shapes):
+    """The way from one point to the next. Its length decides how many bytes it takes."""
+    def signed(bit, value):
+        return value if bit & 1 else -value
+    if flag < 10:
+        return 0, signed(flag, ((flag & 14) << 7) + shapes.take("B"))
+    if flag < 20:
+        return signed(flag, ((flag - 10 & 14) << 7) + shapes.take("B")), 0
+    if flag < 84:
+        n, byte = flag - 20, shapes.take("B")
+        return signed(flag, 1 + (n & 48) + (byte >> 4)), signed(flag >> 1, 1 + ((n & 12) << 2) + (byte & 15))
+    if flag < 120:
+        n = flag - 84
+        return signed(flag, 1 + (n // 12 << 8) + shapes.take("B")), signed(flag >> 1, 1 + (n % 12 >> 2 << 8) + shapes.take("B"))
+    if flag < 124:
+        a, b, c = (shapes.take("B") for _ in range(3))
+        return signed(flag, (a << 4) + (b >> 4)), signed(flag >> 1, ((b & 15) << 8) + c)
+    return signed(flag, shapes.take("H")), signed(flag >> 1, shapes.take("H"))
 
 
 def quadratic(ring):
@@ -587,6 +770,8 @@ def work(home, sdk, options):
         name = options["files"].get(use)
         try:
             font = Font(Path(home, name).read_bytes()) if name else None
+            if font and Path(home, name).read_bytes()[:4] == b"wOF2":
+                Path(home, name + ".plain").write_bytes(font.raw)
             made, lent = letters(font, face, rows, sheet)
             faces.append(made)
             if font:

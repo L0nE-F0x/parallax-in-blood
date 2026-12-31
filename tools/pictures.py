@@ -12,10 +12,15 @@ import struct
 import subprocess
 import zlib
 
+if __package__:
+    from .intake_bc7 import flat as by_bc7, is_bc7
+else:
+    from intake_bc7 import flat as by_bc7, is_bc7
+
 SIDE = 4096            # the widest picture that both players and the browser take without trouble
 BYTES = 30 << 20       # of one packed picture. The readers take 32 MiB.
 PHOTO = 4 << 20       # A larger PNG without transparency becomes a JPEG of quality 95 with full colour.
-SUFFIXES = ("png", "jpg", "jpeg", "webp", "tga", "bmp", "psd", "gif", "hdr", "exr", "dds", "ktx2", "avif", "ppm", "tif", "tiff", "jfif")
+SUFFIXES = ("png", "jpg", "jpeg", "webp", "tga", "bmp", "psd", "gif", "hdr", "exr", "dds", "ktx2", "avif", "ppm", "tif", "tiff", "jfif", "ase", "aseprite", "svg")
 PIXELS = 1 << 26
 
 
@@ -38,10 +43,18 @@ def known(data):
         return "avif"
     if head[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1"):
         return "heic"
+    if head[4:6] == b"\xe0\xa5" and len(data) >= 32 and head[12:14] in (b"\x08\0", b"\x10\0", b"\x20\0"):
+        return "ase"
     if head[:2] == b"BM" and len(data) > 54 and struct.unpack_from("<I", head, 14)[0] in (12, 40, 52, 56, 108, 124):
         return "bmp"
     if len(data) > 18 and head[1] < 2 and head[2] in (1, 2, 3, 9, 10, 11) and head[16] in (8, 15, 16, 24, 32) and head[12:14] != b"\0\0" and head[14:16] != b"\0\0":
         return "tga"
+    if head.removeprefix(b"\xef\xbb\xbf").lstrip()[:1] == b"<":
+        if __package__:
+            from .intake_svg import is_svg
+        else:
+            from intake_svg import is_svg
+        return "svg" if is_svg(data) else None
     return None
 
 
@@ -55,6 +68,28 @@ def png(wide, high, lanes, rows, level=6):
     kind = {1: 0, 3: 2, 4: 6}[lanes]
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, kind, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(rows, level)) + chunk(b"IEND", b""))
+
+
+def unfiltered(kind, row, above, step):
+    """One row of a PNG without its filter."""
+    if kind == 0:
+        return bytes(row)
+    if kind == 2:
+        return bytes((a + b) & 255 for a, b in zip(row, above))
+    out = bytearray(step) + row
+    up = bytes(step) + above
+    for k in range(step, len(out)):
+        left, over = out[k - step], up[k]
+        if kind == 1:
+            guess = left
+        elif kind == 3:
+            guess = (left + over) // 2
+        else:
+            corner = up[k - step]
+            a, b, c = abs(over - corner), abs(left - corner), abs(left + over - 2 * corner)
+            guess = left if a <= b and a <= c else over if b <= c else corner
+        out[k] = (out[k] + guess) & 255
+    return bytes(out[step:])
 
 
 def by_webp(data):
@@ -105,7 +140,7 @@ class Shop:
     """Holds the pictures of one import as files in a private folder."""
 
     def __init__(self, folder, tool):
-        self.folder, self.tool, self.count, self.seen, self.notes = Path(folder), Path(tool), 0, {}, []
+        self.folder, self.tool, self.count, self.seen, self.notes, self.lost = Path(folder), Path(tool), 0, {}, [], []
 
     def run(self, *args):
         if not self.tool.is_file():
@@ -130,7 +165,29 @@ class Shop:
         path = self.folder / f"p{self.count}.{kind}"
         path.write_bytes(data)
         try:
-            if kind in ("webp", "avif", "heic", "tif", "ktx"):
+            if kind in ("ase", "svg"):
+                if kind == "ase":
+                    if __package__:
+                        from .intake_sprite import flat
+                    else:
+                        from intake_sprite import flat
+                    wide, high, pixels = flat(data)
+                else:
+                    if __package__:
+                        from .intake_svg import flat
+                    else:
+                        from intake_svg import flat
+                    wide, high, pixels, lost = flat(data)
+                    self.lost += [f"{name}: {row[0].lower()}{row[1:]}" for row in lost]
+                path = path.with_suffix(".plain")
+                path.write_bytes(struct.pack("<4sIII", b"PXI1", wide, high, 0) + pixels)
+            elif kind == "dds" and is_bc7(data):
+                wide, high, pixels, smaller = by_bc7(data)
+                if smaller:
+                    self.note(f"{name}: {smaller}")
+                path = path.with_suffix(".plain")
+                path.write_bytes(struct.pack("<4sIII", b"PXI1", wide, high, 0) + pixels)
+            elif kind in ("webp", "avif", "heic", "tif", "ktx"):
                 plain = (by_webp(bytes(data)) if kind == "webp" else None) or by_ffmpeg(path, kind)
                 check(plain, f"{kind.upper()} pictures need {'libwebp or ' if kind == 'webp' else ''}ffmpeg on this computer. Install it, or save the picture as PNG or JPEG.")
                 wide, high, pixels = plain
@@ -153,6 +210,28 @@ class Shop:
         lanes = [f"{path}:{i}:+" for i in range(4 if clear else 3)]
         out = self.bake(lanes, colour)
         return out, mime(out), facts
+
+    def pixels(self, data, name="The picture"):
+        """(width, height, RGBA bytes) of a picture of any kind."""
+        path, facts = self.put(data, name)
+        check(max(facts["width"], facts["height"]) <= SIDE, f"{name} is larger than {SIDE} pixels.")
+        self.count += 1
+        rows = self.folder / f"r{self.count}.rows"
+        made = self.run("bake", rows, "colour", SIDE, *(f"{path}:{i}:+" for i in range(4)))
+        raw, line, out = rows.read_bytes(), made["width"] * made["channels"], bytearray()
+        rows.unlink()
+        Path(f"{rows}.jpg").unlink(missing_ok=True)
+        before = bytes(line)
+        for y in range(made["height"]):
+            row = unfiltered(raw[y * (line + 1)], raw[y * (line + 1) + 1:(y + 1) * (line + 1)], before, made["channels"])
+            out += row
+            before = row
+        if made["channels"] != 4:
+            wide = bytearray(b"\xff" * (made["width"] * made["height"] * 4))
+            for k in range(3):
+                wide[k::4] = out[k % made["channels"]::made["channels"]]
+            out = wide
+        return made["width"], made["height"], bytes(out)
 
     def note(self, text):
         if text not in self.notes:

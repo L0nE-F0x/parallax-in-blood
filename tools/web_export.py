@@ -411,7 +411,7 @@ def world_files(sdk, land, count, models, resource, split, shown, scene):
     return dict(land=out)
 
 
-def build_game(sdk, project, payload, destination, output_format='html', replay=None, *, backend='webgl2', gpu_effects=False, gpu_contacts=False, gpu_cull=False, gpu_light=True, shadow_lamp=None, weather_transition=None, model_mb=None):
+def build_game(sdk, project, payload, destination, output_format='html', replay=None, *, backend='webgl2', gpu_effects=False, gpu_contacts=False, gpu_cull=False, gpu_light=True, shadow_lamp=None, weather_transition=None, close_up=None, model_mb=None):
     """Write the project object that browser/play/README.md describes, and the page that reads it."""
     if gpu_cull:
         check(backend == "webgpu" and pm.world_module().in_game(project),
@@ -495,6 +495,8 @@ def build_game(sdk, project, payload, destination, output_format='html', replay=
     if shadow_lamp is not None:
         game_tools.validate_shadow_lamp(project, shadow_lamp)
         data['shadow_lamp'] = shadow_lamp
+    if close_up is not None:
+        data['close_up'] = game_tools.close_row(project, close_up)
     if weather_transition is not None:
         game_tools.weather_row(project, weather_transition)
         data['weather_transition'] = weather_transition

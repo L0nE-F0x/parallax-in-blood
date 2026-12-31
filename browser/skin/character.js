@@ -4,7 +4,7 @@
 import {Mesh} from '../engine/scene.js';
 import {bindMap,decodeImages,snapshotImages} from '../crew/glb.js';
 import {matchClips,states} from './names.js';
-import {bakeSkin,identity} from './motion.js';
+import {bakeSkin,identity,product,trsMatrix} from './motion.js';
 
 const JOINTS=256,LIMBS=1024,CLIPS=128,VERTICES=262144,CORNERS=1572864;
 const fail=why=>{throw new Error(why);};
@@ -293,12 +293,28 @@ const join=(Type,pieces,key)=>{
 };
 // Names and parents for figures/skeleton.blood. A parent is the nearest joint
 // above, and for a second skin on the same node the joint of the first one.
-function skeleton(book,joints){
+// A stiff part that hangs on a bone and never moves by itself is that bone,
+// with its pivot and both names. A bone that no clip moves has a place of its
+// own and nothing to draw. Of several parts on a bone only the largest is it.
+function skeleton(book,parts,moves,points){
+  const pivot=l=>!has(l.mesh)&&(l.matrix?l.matrix.slice(12,15):l.trs.slice(0,3)).reduce((n,v)=>n+v*v,0)>1e-12;
+  const seat=j=>{
+    let {limb,inverse}=j;
+    while(!moves.has(limb)&&(limb===j.limb||!pivot(book.limbs[limb]))){
+      const l=book.limbs[limb];
+      if(!(l.parent>=0))return j;
+      inverse=product(l.matrix??trsMatrix(l.trs),inverse);limb=l.parent;
+      if(!inverse.every(Number.isFinite))return j;
+    }
+    return {limb,inverse};
+  };
+  const seats=parts.map(seat),loose=parts.map(p=>!moves.has(p.limb));
+  const joints=seats.map((s,i)=>loose[i]&&seats.some((o,k)=>loose[k]&&o.limb===s.limb&&(points[k]>points[i]||points[k]===points[i]&&k<i))?parts[i]:s);
+  const called=limb=>{const n=book.doc.nodes[limb].name;return typeof n==='string'?n.replace(/[\n\t]/g,' '):'';};
   const at=new Map(),names=[],parents=new Int32Array(joints.length),inverse=new Float32Array(joints.length*16);
   joints.forEach((j,i)=>{if(!at.has(j.limb))at.set(j.limb,i);});
   joints.forEach((j,i)=>{
-    const name=book.doc.nodes[j.limb].name;
-    names.push(typeof name==='string'?name.replaceAll('\n',' '):'');
+    names.push(called(j.limb)+(parts[i].limb!==j.limb?'\t'+called(parts[i].limb):''));
     let up=at.get(j.limb)===i?book.limbs[j.limb].parent:j.limb;
     while(up>=0&&!at.has(up))up=book.limbs[up].parent;
     parents[i]=up>=0?at.get(up):-1;
@@ -358,10 +374,12 @@ export function readCharacter(bytes){
     indices.set(flesh.corners[i],first);
     parts.push({first,count:flesh.corners[i].length,paint});first+=flesh.corners[i].length;
   });
+  const moves=new Set([...skins.flat().map(j=>j.limb),...clips.flatMap(c=>c?c.tracks.map(t=>t.limb):[])]),points=joints.map(()=>0);
+  for(let v=0;v<weights.length;v+=4)if(weights[v]===65535)points[bones[v]]++;
   const min=[1e9,1e9,1e9],max=[-1e9,-1e9,-1e9];
   for(let i=0;i<vertices.length;i+=8)for(let k=0;k<3;k++){min[k]=Math.min(min[k],vertices[i+k]);max[k]=Math.max(max[k],vertices[i+k]);}
   const bounds={min,max,center:min.map((v,k)=>(v+max[k])/2),width:max[0]-min[0],radius};
-  return {file:{doc,bin:new DataView(bin.buffer,bin.byteOffset,book.limit)},vertices,indices,radius,bounds,bind,bones,weights,ink,frames,motions,parts,joints:joints.length,clips:names,skeleton:skeleton(book,joints)};
+  return {file:{doc,bin:new DataView(bin.buffer,bin.byteOffset,book.limit)},vertices,indices,radius,bounds,bind,bones,weights,ink,frames,motions,parts,joints:joints.length,clips:names,skeleton:skeleton(book,joints,moves,points)};
 }
 
 const plays=['loop','hold','once','stride'];

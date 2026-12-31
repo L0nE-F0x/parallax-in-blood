@@ -6,10 +6,16 @@ from array import array
 from math import cos, isfinite, pi, sin
 import re
 
-import join_moves
-from intake_fbx import thin
-from intake_mesh import Found, Thing, check, matrix, worlds
-from intake_plain import number
+if __package__:
+    from . import join_moves
+    from .intake_fbx import thin
+    from .intake_mesh import Found, Thing, check, matrix, worlds
+    from .intake_plain import number
+else:
+    import join_moves
+    from intake_fbx import thin
+    from intake_mesh import Found, Thing, check, matrix, worlds
+    from intake_plain import number
 
 again = "Export or download it again."
 FASTEST = 60

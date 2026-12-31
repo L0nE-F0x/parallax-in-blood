@@ -16,6 +16,8 @@ priv fn figure_model(skin:assets.Skin) -> Option<figures.Model> {
 priv fn keep_figure(mut e:Editor,slot:u64,skin:assets.Skin) {
     while e.figures.len()<=slot { e.figures.push(.None) }
     e.figures[slot]=figure_model(skin)
+    let bit=1u32<<slot.to_u32()
+    e.rigs=(e.rigs|bit)-(if skin.joints==0 { bit } else { 0u32 })
 }
 
 /// A game starts with the models that the editor holds.
@@ -27,6 +29,12 @@ priv fn host_figures(e:Editor) -> figures.Stage {
 
 priv fn figures_tick(mut h:PlayHost,reset:bool) {
     if h.figs.is_empty() { return }
+    // Who says a message moves the mouth to the words as they are shown.
+    let lines=h.at.level.to_i32()*2+(if h.alternate { 1i32 } else { 0i32 })
+    if h.lines!=lines {
+        for k in 6u64..play.TEXT_SET { h.figs.words(k.to_u32(),h.doc.line(k,h.alternate)) }
+        h.lines=lines
+    }
     let extras=play.extras_on(h.state,h.land)
     h.figs.tick(h.state,h.land,extras.view_of(),reset)
 }
@@ -36,7 +44,7 @@ priv fn figures_tick(mut h:PlayHost,reset:bool) {
 priv struct FigureRows { ids:Vec<i32> = [], rows:Vec<f32> = [] }
 
 priv fn figure_row(mut h:PlayHost,mut out:FigureRows,s:Seen,x:f64,y:f64,z:f64,yaw:f64,size:f64,alpha:f64) {
-    if h.figs.is_empty() || s.part<0 || size<=0.001 { return }
+    if h.figs.is_empty() || size<=0.001 { return }
     let at=out.rows.len()
     for _ in 0u64..figures.MOST_JOINTS*12 { out.rows.push(0.0) }
     let n=h.figs.pose(s.id,x,y,z,yaw,size,alpha,mut out.rows.slice_mut(at,out.rows.len()))

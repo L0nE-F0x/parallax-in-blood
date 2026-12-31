@@ -4,10 +4,16 @@ from math import isfinite
 import io
 import re
 
-import join_moves
-from intake_dae import tree_of
-from intake_files import Archive
-from intake_mesh import Found, Material, Part, Thing, check, dull, inverse, linear, matrix, moved, times
+if __package__:
+    from . import join_moves
+    from .intake_dae import tree_of
+    from .intake_files import Archive
+    from .intake_mesh import Found, Material, Part, Thing, check, dull, inverse, linear, matrix, moved, times
+else:
+    import join_moves
+    from intake_dae import tree_of
+    from intake_files import Archive
+    from intake_mesh import Found, Material, Part, Thing, check, dull, inverse, linear, matrix, moved, times
 
 again = "Export or download it again."
 UNITS = {"micron": 1e-6, "millimeter": 1e-3, "centimeter": 1e-2, "inch": .0254, "foot": .3048, "meter": 1.0}

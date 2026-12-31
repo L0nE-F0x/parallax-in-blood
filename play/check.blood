@@ -112,6 +112,7 @@ priv fn faults(doc:Doc) -> Vec<Issue> {
     loose_faults(doc,mut out)
     crowd_faults(doc,mut out)
     routine_faults(doc,mut out)
+    acting_faults(doc,mut out)
     if out.is_empty() { effect_faults(doc,mut out) }
     if !out.is_empty() { return out }
     let players=0i32
@@ -419,6 +420,7 @@ priv fn facts_of(doc:Doc) -> Facts {
     }
     for row in crowd_rows(doc) { if row[G_PHASE]>0 { f.awaited.insert(row[G_PHASE]) } }
     for row in routine_rows(doc) { f.awaited.insert(row[R_PHASE]) }
+    for row in acting_rows(doc) { f.awaited.insert(row[A_PHASE]) }
     f
 }
 

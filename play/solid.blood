@@ -15,7 +15,7 @@ priv struct Solids {
 }
 
 priv fn is_solid(s:State,i:u64) -> bool {
-    if !present(s,i) { return false }
+    if !present(s,i) || is_held(s,i) { return false }
     let role=s.role[i]
     if role==DOOR { return extra(s,i)<0.5 }
     role==WALL || role==CRATE || role==PLATFORM || is_loose(s,i) || (has(s.flags[i],SOLID) && role!=PLAYER && role!=SHOT)

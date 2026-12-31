@@ -1,4 +1,5 @@
 """Fonts of a game: the reader, the sheet for the desktop players, and the way through the public tools into both exports."""
+import ctypes.util
 import json
 from pathlib import Path
 import random
@@ -57,12 +58,38 @@ class ReaderTests(unittest.TestCase):
             self.assertEqual([r[2:] for r in rows[225:]], [tuple(r[2:]) for r in built[225:450]])
             self.assertIn("…", said["missing"])
 
+    @unittest.skipUnless(ctypes.util.find_library("brotlidec"), "Needs libbrotlidec")
+    def test_woff2_gives_the_same_letters(self):
+        for otf in (False, True):
+            plain = samples.font(otf=otf)
+            want = self.read(plain)
+            for short in (True, False):
+                with self.subTest(otf=otf, short=short):
+                    packed = samples.woff2(plain, short)
+                    self.assertEqual(self.read(packed), want)
+                    opened = (self.home / "text.plain").read_bytes()
+                    self.assertEqual(self.read(opened), want, "The file that goes into the game")
+                    whole = opened + b"\0" * (-len(opened) % 4)
+                    self.assertEqual(sum(struct.unpack(f">{len(whole) // 4}I", whole)) & 0xffffffff, 0xb1b0afba)
+        with self.assertRaisesRegex(ValueError, "cut off"):
+            self.read(packed[:-900])
+        random.seed(57)
+        good = samples.woff2(samples.font(characters=[65, 0xc4]))
+        for _ in range(150):
+            raw = bytearray(good)
+            for _ in range(random.randint(1, 5)):
+                raw[random.randrange(len(raw))] = random.randrange(256)
+            try:
+                self.read(bytes(raw))
+            except ValueError as error:
+                self.assertRegex(str(error), "[.]$")
+
     def test_a_letter_made_of_another_one(self):
         rows = rows_of(self.read(samples.font())[1])
         self.assertEqual(rows[95 + 0xc4 - 160][3], 18)      # Half of 35, moved by 2 pixels.
 
     def test_messages(self):
-        for raw, words in ((b"wOF2" + bytes(60), "WOFF2.*TTF or OTF"), (samples.font()[:900], "cut off"), (samples.font(characters=[*range(65, 91)]), "only .* of the 225"),
+        for raw, words in ((b"wOF2" + bytes(60), "WOFF2 font is damaged"), (samples.font()[:900], "cut off"), (samples.font(characters=[*range(65, 91)]), "only .* of the 225"),
                            (b"\0\1\0\0" + bytes(40), "no cmap table")):
             with self.assertRaisesRegex(ValueError, words):
                 self.read(raw)

@@ -18,6 +18,7 @@ pub struct Parts {
     pub water:Water = Water {}
     pub beds:Beds = Beds {}
     pub routine:Routine = Routine {}
+    pub acting:Acting = Acting {}
 }
 
 /// Bytes of a State without any system, and where `parts` begins.
@@ -34,6 +35,7 @@ priv fn visit_parts(mut t:Tape,mut s:State) {
     if uses(s,WATER) { visit_water(mut t,mut s.parts.water) }
     if uses(s,BEDS) { visit_beds(mut t,mut s.parts.beds) }
     if uses(s,ROUTINE) { visit_routine(mut t,mut s.parts.routine) }
+    if uses(s,ACTING) { visit_acting(mut t,mut s.parts.acting) }
 }
 
 /// Bytes that `visit_parts` takes for these systems.
@@ -47,6 +49,7 @@ priv fn parts_size(used:u32) -> u64 {
     if is(used,1u32<<WATER.to_u32()) { n+=std.mem.size_of<Water>() }
     if is(used,1u32<<BEDS.to_u32()) { n+=std.mem.size_of<Beds>() }
     if is(used,1u32<<ROUTINE.to_u32()) { n+=std.mem.size_of<Routine>() }
+    if is(used,1u32<<ACTING.to_u32()) { n+=std.mem.size_of<Acting>() }
     n
 }
 
@@ -71,6 +74,7 @@ priv fn start_parts(mut s:State,doc:Doc,hash:[u8;32]) {
     if doc.table(ROUTINE) is .Some(i) { start_routine(mut s,doc.systems[i].rows) }
     if doc.table(CROWD) is .Some(i) { start_crowd(mut s,doc,doc.systems[i].rows) }
     if doc.table(WATER) is .Some(i) { start_water(mut s,doc.systems[i].rows) }
+    if doc.table(ACTING) is .Some(i) { start_acting(mut s,doc,doc.systems[i].rows) }
 }
 
 /// Is what a save says about the systems possible in this game? `o` is its tick 0.
@@ -78,5 +82,5 @@ priv fn sound_parts(s:State,o:State) -> bool {
     s.parts.used==o.parts.used && (!uses(s,STREAMING) || sound_roam(s,o)) &&
         (!uses(s,BODIES) || sound_loose(s,o)) && (!uses(s,JOINTS) || sound_ties(s,o)) &&
         (!uses(s,CROWD) || sound_crowd(s,o)) && (!uses(s,WATER) || sound_water(s,o)) && (!uses(s,BEDS) || sound_beds(s,o)) &&
-        (!uses(s,ROUTINE) || sound_routine(s,o))
+        (!uses(s,ROUTINE) || sound_routine(s,o)) && (!uses(s,ACTING) || sound_acting(s,o))
 }

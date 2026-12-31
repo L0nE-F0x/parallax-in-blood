@@ -8,7 +8,37 @@ pub struct Skeleton {
     pub inverse:Vec<f32> = []   // 16 numbers a joint, by columns
 }
 
-priv fn skeleton_of(doc:std.json.Cursor,book:Book,joints:Vec<Joint>) -> Skeleton fails { std.json.Bad } {
+/// A stiff part that hangs on a bone and never moves by itself is that bone: it has its pivot, its name and its
+/// place among the others. `moves` says for each node whether a skin or a clip uses it as a bone. One that no clip
+/// moves is a bone too if it has a place of its own and nothing to draw. The name of the part follows after a tab. Of several parts on a bone only the largest is, so eyes keep their place on a head.
+priv fn on_bone(book:Book,moves:Vec<bool>,joint:Joint) -> Joint {
+    if moves[joint.limb] { return Joint { limb:joint.limb,inverse:joint.inverse } }
+    let limb=joint.limb
+    let inverse=joint.inverse
+    while !moves[limb] && (limb==joint.limb || !is_pivot(book.limbs[limb])) {
+        let l=book.limbs[limb]
+        if l.parent<0 { return Joint { limb:joint.limb,inverse:joint.inverse } }
+        inverse=mul4(if l.fixed { l.matrix } else { trs_matrix(l.trs) },inverse) catch { Invalid { .. } => return Joint { limb:joint.limb,inverse:joint.inverse } }
+        limb=l.parent.to_u64()
+    }
+    Joint { limb,inverse }
+}
+
+priv fn is_pivot(l:Limb) -> bool {
+    let (x,y,z)=if l.fixed { (l.matrix[12],l.matrix[13],l.matrix[14]) } else { (l.trs[0],l.trs[1],l.trs[2]) }
+    l.mesh<0 && x*x+y*y+z*z>1e-12
+}
+
+priv fn skeleton_of(doc:std.json.Cursor,book:Book,parts:Vec<Joint>,moves:Vec<bool>,points:Vec<u64>) -> Skeleton fails { std.json.Bad } {
+    let joints:Vec<Joint> = [on_bone(book,moves,j) for j in parts]
+    let seats:Vec<u64> = [j.limb for j in joints]
+    for i in 0u64..parts.len() {
+        if moves[parts[i].limb] { continue }
+        for k in 0u64..parts.len() {
+            if moves[parts[k].limb] || seats[k]!=seats[i] { continue }
+            if points[k]>points[i] || points[k]==points[i] && k<i { joints[i]=Joint { limb:parts[i].limb,inverse:parts[i].inverse }; break }
+        }
+    }
     let called:Vec<str> = []
     let nodes=doc.field("nodes")?
     while nodes.next_elem()? is .Some(node) {
@@ -21,7 +51,10 @@ priv fn skeleton_of(doc:std.json.Cursor,book:Book,joints:Vec<Joint>) -> Skeleton
     let out=Skeleton {}
     for i in 0u64..joints.len() {
         let limb=joints[i].limb
-        out.names.push(if limb<called.len() { called[limb].clone() } else { "" })
+        let name=if limb<called.len() { called[limb].replace("\t"," ") } else { "" }
+        let part=parts[i].limb
+        if part!=limb && part<called.len() { name.push("\t"); name.push(called[part].replace("\t"," ")) }
+        out.names.push(move name)
         // A second skin on the same node hangs on the joint of the first.
         let up=if at[limb]==i.to_i32() { book.limbs[limb].parent } else { limb.to_i64() }
         while up>=0 && at[up.to_u64()]<0 { up=book.limbs[up.to_u64()].parent }

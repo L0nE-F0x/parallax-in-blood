@@ -67,6 +67,7 @@ class OldFbx(More):
                 out = self.open("man.fbx", samples.fbx6(text, skinned=True, clips=("Bend", "Nod")))
                 seen = self.inspect(out)
                 self.assertEqual((seen["clips"], seen["joints"]), (["Bend", "Nod"], 2))
+                self.assertIsNone(self.note["opened"]["body"], "Two bones are a thing, and the report says so")
                 self.assertEqual(self.note["opened"]["size_m"], [1, 1, 1])
                 self.bends(out)
 
@@ -152,6 +153,7 @@ class Collada(More):
                 out = self.open("man.dae", samples.dae(skinned=True, clip="Bend", **options))
                 seen = self.inspect(out)
                 self.assertEqual((seen["clips"], seen["joints"]), (["Bend"], 2))
+                self.assertIsNone(self.note["opened"]["body"])
                 self.assertEqual(self.note["opened"]["size_m"], [1, 1, 1])
                 if "up" in options:
                     self.assertEqual(self.spine(out, 0, 60)[1], [0, -1, 0], "The axis of the file points away from the viewer")

@@ -8,7 +8,7 @@ import re
 import secrets
 
 if __package__:
-    from . import font_tools, intake, intake_files, map_tools, model_kit, origins, project_mcp as pm
+    from . import font_tools, intake, intake_files, map_tools, model_kit, origins, project_mcp as pm, word_tools
 else:
     import font_tools
     import intake
@@ -17,6 +17,7 @@ else:
     import model_kit
     import origins
     import project_mcp as pm
+    import word_tools
 
 check = pm.check
 LIMIT = 128 << 20
@@ -26,13 +27,13 @@ FILE = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9 _.()+-]{0,79}/){0,3}[A-Za-z0-9][A-Z
 
 
 HOW = pm.obj({"material": {"type": "string", "maxLength": 80, "description": "The name of a material of the model."}, "normal": pm.choice("opengl", "directx"),
-              "repeat": pm.number(.01, 1000), "up": pm.choice("y", "z"),
+              "repeat": pm.number(.01, 1000), "frames": {**pm.pattern("[1-9][0-9]?x[1-9][0-9]?"), "description": "Columns x rows of a sheet"}, "fps": pm.number(.1, 120), "faces": {**pm.choice("right", "left"), "description": "Where a figure looks in a sprite drawn from the side, for a side view"}, "up": pm.choice("y", "z"),
               "inside": {"type": "string", "maxLength": 200, "description": "The name of a file in the ZIP."},
               "use": {**pm.choice("title", "text", "effect", "voice", "music", "ground"), "description": "Of a font, sound or picture"},
               "models": {"type": "object", "additionalProperties": True, "description": "Of a map or table: {word in the file: model or slot}"},
               "tile": {**pm.number(.05, 100), "description": "Metres for one tile"}, "x": pm.number(-4096, 4096), "z": pm.number(-4096, 4096),
               "rights": {"type": "string", "maxLength": 2000, "description": "Who made the file and how it may be used, for the record"},
-              "height": {**pm.number(.01, 200), "description": "Metres, for things without a height"}, "group": {"type": "string", "maxLength": 39}, "large_world": pm.BOOL})
+              "height": {**pm.number(.01, 200), "description": "Metres, for things without a height"}, "group": {"type": "string", "maxLength": 39}, "language": {"type": "string", "minLength": 2, "maxLength": 40, "description": "Of a translation: its name or its column"}, "large_world": pm.BOOL})
 
 
 def title(path):
@@ -90,7 +91,7 @@ def ready(root, project, args):
         raise ValueError(f"There is no file {args['file']} in the imports folder of {root.name}." + (f" It has {', '.join(near)}." if near else " Put the file there first."))
     path = pm.resource(root, "imports/" + args["file"], Path(args["file"]).suffix)
     pm.regular(path, LIMIT)
-    check("slot" in args or len(project.slots) < project.most_models() or kind_of(folder, args["file"])[0] in ("font", "sound", "level", "table"), f"All {project.most_models()} model slots are used. Replace a model by its slot or its name.")
+    check("slot" in args or len(project.slots) < project.most_models() or kind_of(folder, args["file"])[0] in ("font", "sound", "level", "table", "words"), f"All {project.most_models()} model slots are used. Replace a model by its slot or its name.")
     return args, pm.directory(folder)
 
 
@@ -116,8 +117,11 @@ def add_any(sdk, project, args, folder):
         check("slot" not in args and how.keys() <= {"use"} and how.get("use", "text") in font_tools.USES, "A font takes no slot, and of how only use=title or use=text. Without use it is for all texts.")
         return font_tools.add(pm, project, args, folder)
     if kind == "sound":
-        check("slot" not in args and how.keys() <= {"use"} and how.get("use", "effect") not in font_tools.USES, "A sound takes no slot, and of how only use=effect, use=voice or use=music.")
+        check("slot" not in args and how.keys() <= {"use", "rights"} and how.get("use", "effect") not in font_tools.USES, "A sound takes no slot, and of how only rights and use=effect, use=voice or use=music.")
         return add_sound(sdk, project, args, folder)
+    if kind == "words" or form in ("csv", "tsv") and word_tools.is_table(folder, args["file"], how):
+        return word_tools.add(project, args, folder, form)
+    check("language" not in how, "how.language is for translations: a PO file, or a table with a column for each language.")
     if kind in ("level", "table"):
         return map_tools.add(sdk, project, args, folder, form)
     if how.get("use") == "ground":
@@ -135,7 +139,7 @@ def add_any(sdk, project, args, folder):
 
 def add_sound(sdk, project, args, folder):
     """The same as project_sound with action add. Long sounds are music, unless how.use says otherwise."""
-    item = {"file": args["file"], "name": re.sub(r"[^ -~]+|[_\s]+", " ", Path(args["file"]).stem).strip()[:40].strip() or "Sound", "kind": args.get("how", {}).get("use") or "effect", **{k: args[k] for k in ("sha256",) if k in args}}
+    item = {"file": args["file"], "name": re.sub(r"[^ -~]+|[_\s]+", " ", Path(args["file"]).stem).strip()[:40].strip() or "Sound", "kind": args.get("how", {}).get("use") or "effect", **{k: args[k] for k in ("sha256",) if k in args}, **{k: args["how"][k] for k in ("rights",) if k in args.get("how", {})}}
     try:
         said = pm.sound_module().change(sdk, folder.parent, project, {"action": "add", "sounds": [item]})
     except pm.sounds.TooLong:

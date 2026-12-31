@@ -1,0 +1,53 @@
+namespace figures
+
+// Where to look for a part of somebody, for pictures that show it close up.
+// It follows the drawn joints, so the face of whoever lies on the ground is there.
+pub const CLOSE_BODY:u32 = 0
+pub const CLOSE_FACE:u32 = 1
+pub const CLOSE_HANDS:u32 = 2
+pub const CLOSE_FEET:u32 = 3
+
+/// The eye 0 to 2, yaw 3 and pitch 4 of the look, and the point 5 to 7 that it is on.
+/// `turn` goes round from in front of it and `lift` up from its height, in degrees, `far` is in metres.
+/// Something without a body is seen at that part of its height. Without a distance, 0, that part fills the picture.
+pub fn Stage.close_up(mut st:Stage,id:u32,at:[f64;3],yaw:f64,tall:f64,alpha:f64,part:u32,turn:f64,lift:f64,far:f64) -> [f64;8] {
+    let high=match part { CLOSE_FACE => 0.9, CLOSE_HANDS => 0.5, CLOSE_FEET => 0.06, _ => 0.5f64 }
+    let away=if far>0.0 { far } else { bound((match part { CLOSE_FACE => 0.75, CLOSE_HANDS => 1.0, CLOSE_FEET => 0.9, _ => 2.4f64 })*tall,0.05,50.0) }
+    let p=plus(at,[0.0,1.0,0.0],high*tall)
+    let rows=Vec.filled(MOST_JOINTS*12,0.0f32)
+    if st.pose(id,at[0],at[1],at[2],yaw,tall,alpha,mut rows.view_of_mut())>0 {
+        if find_fig(st.figs,id,0) is .Some(k) { if st.models[st.figs[k].slot] is .Some(m) {
+            if spot_on(m,rows.view_of(),part) is .Some(q) {
+                let (s,c)=turned(yaw)
+                p=[at[0]+(q[0]*c+q[2]*s)*tall,at[1]+q[1]*tall,at[2]+(q[2]*c-q[0]*s)*tall]
+            }
+        } }
+    }
+    let way=yaw+turn*0.017453292519943295
+    let up=lift*0.017453292519943295
+    let (s,c)=turned(way)
+    let (su,cu)=turned(up)
+    [p[0]+s*cu*away,p[1]+su*away,p[2]+c*cu*away,play.atan2(-s,c),-up,p[0],p[1],p[2]]
+}
+
+priv fn joint_now(m:Model,rows:[f32],j:u64) -> [f64;3] { carry3(load_pose(rows,j*12),m.bind[j]) }
+
+/// In model space.
+priv fn spot_on(m:Model,rows:[f32],part:u32) -> Option<[f64;3]> {
+    let hips=between3(joint_now(m,rows,m.body.legs[0].thigh),joint_now(m,rows,m.body.legs[1].thigh),0.5)
+    match part {
+        CLOSE_FACE => {
+            if m.body.head<0 { return .None }
+            let j=m.body.head.to_u64()*12
+            .Some(carry3(chain(load_pose(rows,j),undo(load_pose(m.frames.view_of(),j))),m.snout))
+        }
+        CLOSE_HANDS => {
+            if m.hands.len()!=2 { return .None }
+            let (a,b)=(joint_now(m,rows,m.body.wrists[0].to_u64()),joint_now(m,rows,m.body.wrists[1].to_u64()))
+            // Between them there is nothing to see when they are far apart.
+            .Some(if length3(less(a,b))<0.4 { between3(a,b,0.5) } else { b })
+        }
+        CLOSE_FEET => .Some(between3(joint_now(m,rows,m.body.legs[0].ankle),joint_now(m,rows,m.body.legs[1].ankle),0.5))
+        _ => .Some(if m.body.head<0 { hips } else { between3(hips,joint_now(m,rows,m.body.head.to_u64()),0.4) })
+    }
+}
