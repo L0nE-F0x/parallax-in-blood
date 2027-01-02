@@ -44,6 +44,13 @@ RELEASES = {
         'agent.txt': '98f5910cff2b8bf5c59c32738303cc65d5e0c713989f067c14138dffb36626c6',
         'command.txt': '2ba8259bf6de1abcc8ed7f52ea18a9aed8798353baf53ec149c1bfae772e1a49',
     },
+    '0.1.0-beta.4': {
+        'release.json': '3cb6b46f203e370e0f45c9362ee9fc7aa99d2dcdc8d7eecc49ebbc34f524e438',
+        'release.sig': 'ffa3d0c4974969608312cf962f6a18442b211e6b8a38a329243a6e08a1affdf9',
+        'install.py': '331465e0f75d1cdeb3ff88411cc18c4535d5ac1efe94d8a8da0c7b39945a51c0',
+        'agent.txt': '733d019f321e464163ab691d91e6112f5fb4ed5bace8d98ae4a7f2a7eaa228a4',
+        'command.txt': 'bfe61c9796c71acc86b4f5eb6a4f069a3051e49fec23cc102dae2e9749b97974',
+    },
 }
 RELEASE_HASHES = RELEASES[VERSION]
 RELEASE_FILES = (*RELEASE_HASHES, 'Parallax.tar.gz')
