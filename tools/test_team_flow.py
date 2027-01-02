@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_studio_flow import ROOT, BLOOD, copy_runtime
 import parallax_mcp as m
+import team
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux offscreen fixture")
@@ -36,6 +37,8 @@ int team_drag(int release) {
         .button=SDL_BUTTON_LEFT,.x=x,.y=y}}:(SDL_Event){.motion={.type=SDL_EVENT_MOUSE_MOTION,.x=x,.y=y}};
     return SDL_PushEvent(&e)?0:-1;
 }
+int team_test_focus(void) { return board.drawn; }
+int team_test_draft(void) { return draft_ready(); }
 int team_test_state(void) {
     if(s.pending==QUIT) return 9;
     if(!board.open) return s.handle?6:s.dirty?(s.undo==1?7:8):0;
@@ -59,14 +62,15 @@ int team_test_state(void) {
                 shutil.copy2(ROOT / "bin" / name, app / "bin" / name)
             with patch.dict(os.environ, env):
                 os.environ.pop("PARALLAX_PROPOSALS_ONLY", None)
+                os.environ.pop("PX_TEAM_KEYS", None)
                 subprocess.run([BLOOD, "build", "--release", "parallax.main", "-o", binary],
                                cwd=app, timeout=180, check=True)
                 server = m.Server()
                 server.handle({"jsonrpc": "2.0", "method": "initialize", "id": 1})
 
-                def call(tool, **args):
+                def call(tool, project="Bay", **args):
                     response = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {"name": "project_" + tool, "arguments": dict(project="Bay", **args)}})
+                        "params": {"name": "project_" + tool, "arguments": dict(project=project, **args)}})
                     self.assertFalse(response["result"].get("isError"), response.get("error"))
                     return response["result"]["structuredContent"]
 
@@ -85,10 +89,51 @@ int team_test_state(void) {
                 self.assertEqual(rows[3].split()[2:4], ["28", "340"])
                 self.assertEqual(len({(app / (k+".png")).read_bytes()
                                       for k in ("saved", "proposed", "difference")}), 3)
+
+                # Another creator's edit appears after the panel has rendered.
+                # The final lock must cover the last check, before any journal
+                # or snapshot is written. Ordinary review remains available.
+                project = library / "Keys"
+                revision = call("create", "Keys", template="harbor", world="rime")["revision"]
+                token = call("propose", "Keys", revision=revision, author="Scenery",
+                             task="Raise the lookout above the fjord", shot="wide", focus_id=1,
+                             operations=[dict(op="edit", id=2, height=28, yaw=340)])["token"]
+                call("patch", "Keys", revision=revision, operations=[dict(op="edit", id=1, yaw=52)])
+                current = call("inspect", "Keys")["revision"]
+                saved = (project / "scene.pxs").read_bytes()
+                draft = project / ".parallax-draft"
+                prepare = team.prepare
+
+                def interrupted(*args, **kwargs):
+                    candidate = prepare(*args, **kwargs)
+                    draft.write_bytes(b"interrupted draft")
+                    return candidate
+
+                with patch.object(team, "prepare", side_effect=interrupted):
+                    with self.assertRaisesRegex(ValueError, "Level 1 has a draft"):
+                        team.command([str(project), "approve", token, current, "--panel", "1"])
+                self.assertEqual(draft.read_bytes(), b"interrupted draft")
+                self.assertEqual((project / "scene.pxs").read_bytes(), saved)
+                self.assertEqual(call("proposals", "Keys")["pending"][0]["token"], token)
+                draft.unlink()
+
+                # Leave a genuine draft on a crash, inspect the disabled action,
+                # recover and undo. Only deliberate keyboard approval may apply.
+                for mode, status in (("interrupt", 9), ("keys", 0)):
+                    result = subprocess.run([binary, "--project", project, "--quality", "low",
+                        "--mute", "--fps", "60"], cwd=app, env=dict(os.environ, PX_TEAM_KEYS=mode),
+                        capture_output=True, text=True, timeout=120)
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual(draft.exists(), mode == "interrupt")
+                self.assertIn("Recovered unsaved edits", result.stderr)
+                self.assertIn("Reloaded scene", result.stderr)
+                self.assertEqual((project / "scene.pxs").read_text().splitlines(), rows)
+                self.assertEqual(call("proposals", "Keys")["pending"], [])
                 if os.getenv("PX_TEAM_CAPTURES"):
                     destination = Path(os.environ["PX_TEAM_CAPTURES"])
                     destination.mkdir(exist_ok=False)
-                    for name in ("saved.png", "proposed.png", "difference.png", "drag.png"):
+                    for name in ("saved.png", "proposed.png", "difference.png", "drag.png",
+                                 "draft-blocked.png", "approve-focus.png"):
                         shutil.copyfile(app / name, destination / name)
 
 

@@ -213,9 +213,12 @@ a fresh evidence path or omit the path for automatic cleanup.
 make all bin/player play-web regions-web
 PARALLAX_ROUTE_PROOF=../new-proof PARALLAX_MCP_GL_TEST=1 python3 -IB tools/test_route_history.py -v
 python3 -IB tools/test_studio_squares.py ../new-studio-proof
+python3 -IB tools/test_studio_far.py ../new-placement-proof
 ```
 
-The test adds a cottage, removes it and restores it. The first 300 ticks
+The placement check runs Studio beside an agent. It exercises moves between squares, a draft left by another writer, and a high placement ID followed by Duplicate. Use an empty evidence path. It also runs in `make studio-test` on Linux.
+
+The route test adds a cottage, removes it and restores it. The first 300 ticks
 collect one star only on the clear road. A second lap carries one heart.
 Repeating the controls causes a respawn. A timed heal at the start of lap
 two lets the same route finish with 80 points. The automatic pilot remains
@@ -267,7 +270,7 @@ The second line counts the things, the things that act and the rows of ground he
 * `flags` adds 1 for solid, 2 for "casts no shadow" and 4 for hidden.
 * `-` stands for no name, `~` for a space.
 
-An ID belongs to one thing in the scene and all its squares. It stays when the thing moves to another square, so rules and saves can rely on it. New things in squares count from 1,000,001.
+An ID belongs to one thing in the scene and all its squares. It stays when the thing moves to another square, so rules and saves can rely on it. New things in squares count from 1,000,001. The last placement ID is 2,147,483,646. When the next ID reaches 2,147,483,647 you can still edit and remove things. Removing a thing never frees its ID. A batch that needs more IDs than remain leaves the whole world unchanged. Studio creates copies and plants above the IDs already reserved by the current world index. Reopening can free unused temporary IDs. It cannot free IDs already used by the world.
 
 **The index** starts with `PARALLAX REGIONS 2`. The next line has the size of a square, the squares, things, things that act (0), models, rows of ground heights (65 when a square has some) and the next free ID. One line follows for each model: half width and half depth in ten-thousandths of its height, KiB of graphics memory for its shapes, KiB for its images, roughness and metal from 0 to 10 or -1 for the model's own, and the number of its solid parts. Each part has a line below its model: low corner, high corner (x y z in ten-thousandths of the height, from the middle of the foot) and 1 for a round one. Then one line for each square: position, things, things that act (0), bounds in whole metres, bytes, SHA-256 and the models it uses.
 

@@ -26,6 +26,11 @@ export function summarize(rows,samples){
     if(r&&r.tick===s.tick&&r.epoch===s.epoch&&Number.isFinite(s.sceneMs)&&s.sceneMs>=0)matched.set(r.renderId,s);
   }
   const gpu=[...matched.values()];
+  // Match the counters at submission, even when GPU readings arrive out of order.
+  const longest=gpu.reduce((a,b)=>!a||b.sceneMs>a.sceneMs||b.sceneMs===a.sceneMs&&b.tick<a.tick?b:a,null);
+  const row=longest&&byId.get(longest.renderId);
+  const slowest=row?{tick:row.tick,sceneMs:+longest.sceneMs.toFixed(4),cpuMs:+row.cpuMs.toFixed(4),
+    triangles:row.modelTriangles,full_triangles:row.fullTriangles,calls:row.modelCalls,stageBytes:row.stageBytes}:null;
   const sum=key=>rows.reduce((n,r)=>n+r[key],0);
   const peak=key=>Math.max(...rows.map(r=>r[key]));
   const costs={};
@@ -37,12 +42,13 @@ export function summarize(rows,samples){
     from:first.tick-2,to:last.tick,frames:rows.length,ticksPerFrame:2,
     over33ms:rows.filter(r=>r.intervalMs>1000/30).length,
     worstCpuTick:worst.tick,costs,
+    models:{minTriangles:Math.min(...rows.map(r=>r.modelTriangles)),peakTriangles:peak('modelTriangles'),peakCalls:peak('modelCalls')},
     uploads:{stageBytes:sum('stageBytes'),computeBytes:sum('computeBytes'),visibilityBytes:sum('visibilityBytes'),instanceBytes:sum('instanceBytes'),
       fullInstanceBytes:sum('fullBytes'),instanceWrites:sum('writes'),cacheBytes:peak('cacheBytes')},
     stream:{cullMode:last.cullMode,shadowCullMode:last.shadowCullMode,visible:distribution(rows,'visible'),peakRegions:peak('regions'),peakPlacements:peak('placements'),
       peakLayerBytes:peak('layerBytes'),blockedFrames:rows.filter(r=>r.blocked).length},
     effects:{enabled:last.compute,peakParticles:peak('particles'),waveFrames:sum('waves'),dispatches:sum('dispatches')},
-    gpu:{supported:last.supported,reason:last.reason,samples:gpu.length,unmeasured:rows.length-gpu.length}
+    gpu:{supported:last.supported,reason:last.reason,samples:gpu.length,unmeasured:rows.length-gpu.length,slowest}
   };
 }
 
@@ -52,6 +58,7 @@ export function sample(tick,stats,layer,times){
     tick,...times,renderId:p?.renderId,epoch:p?.epoch,
     bitmapPresentCpuMs:p?.bitmapPresentCpuMs,blitSubmitCpuMs:p?.blitSubmitCpuMs,
     supported:!!p?.supported,reason:p?.reason||null,
+    modelTriangles:stats.modelTriangles??0,fullTriangles:stats.fullTriangles??0,modelCalls:stats.modelCalls??0,
     stageBytes:stats.upload??0,computeBytes:stats.effects?.upload??0,instanceBytes:region?.instanceBytes??0,fullBytes:region?.instanceFullBytes??0,
     cullMode:region?(region.cullMode??'blood'):'none',shadowCullMode:region?(region.shadowCullMode??'blood'):'none',
     visibilityBytes:region?.visibilityBytes??0,

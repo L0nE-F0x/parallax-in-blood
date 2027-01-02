@@ -81,6 +81,20 @@ function instrumentation(){
   window.__pxPresent=async()=>{await present();await present();return state();};
 }
 
+// A newly presented Chrome surface can miss its first compositor read.
+// Retry just the pixels, under the same deadline, without replaying inputs or seeking.
+async function screenshot(page,path){
+  const options={path,animations:'disabled'};
+  try{
+    await page.screenshot(options);
+  }catch(error){
+    if(error.message?.split('\n')[0]!=='page.screenshot: Protocol error (Page.captureScreenshot): Unable to capture screenshot')throw error;
+    // The preview owns requestAnimationFrame. Yield on the worker's clock instead.
+    await new Promise(resolve=>setTimeout(resolve,50));
+    await page.screenshot(options);
+  }
+}
+
 async function inspect(browser,entry,retry){
   const {width,height,backend,steps}=params,entries=assets(entry);
   const context=await browser.newContext({viewport:{width,height},deviceScaleFactor:1,
@@ -118,7 +132,7 @@ async function inspect(browser,entry,retry){
     trace.push({frames,keys,...state});
   }
   const final=await page.evaluate(()=>window.__pxPresent());
-  await page.screenshot({path:'frame.png',animations:'disabled'});
+  await screenshot(page,'frame.png');
   if(failure)throw new Error(failure);
   return {browser:browser.version(),width,height,requested:backend??'saved',clockHz:60,
     firstDrawMs:initial.firstDrawMs,initialMode:initial.mode,trace,...final};
@@ -147,7 +161,9 @@ async function moments(page,failed,entry,retry){
         const {vendor,architecture,fallback}=JSON.parse(adapter);
         renderer.adapter={vendor:vendor?.slice(0,48),architecture:architecture?.slice(0,48),fallback};
       }
-      const report={...frame,renderer};
+      const {drawn,...shown}=frame;
+      Object.assign(renderer,drawn);
+      const report={...shown,renderer};
       if(id!==undefined)report.visibility=await api.visibility(id);
       if(pick){
         if(typeof api.pick!=='function')throw new Error('Pixel picking requires a current browser player.');
@@ -160,7 +176,7 @@ async function moments(page,failed,entry,retry){
       if(row.renderer.backend==='webgl2'&&!row.renderer.fallback)row.renderer.fallback=retry;
     }
     const capture=performance.now();
-    await page.screenshot({path:i+'.png',animations:'disabled'});
+    await screenshot(page,i+'.png');
     if(row.motion)row.motion.captureMs=+(performance.now()-capture).toFixed(2);
     // The page draws by itself too. A game that stopped there still answers, behind its error.
     const broken=await page.evaluate(()=>document.body.dataset.mode==='error'?document.getElementById('load')?.textContent||'The game stopped.':'');

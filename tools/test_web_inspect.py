@@ -1,6 +1,7 @@
 """Offline bridge checks. Set PARALLAX_MCP_BROWSER_TEST=1 to include real sandboxed Chrome."""
 import base64
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -136,6 +137,60 @@ class BrowserPreview(unittest.TestCase):
                     web_inspect.capture(fixtures.SDK, self.root, {})
                 self.assertNotIn("hidden", str(error.exception))
         self.assertFalse(list(self.library.glob(".view-*")))
+
+    @unittest.skipUnless(os.getenv("PARALLAX_MCP_BROWSER_TEST") == "1", "Set PARALLAX_MCP_BROWSER_TEST=1 for Chrome")
+    def test_screenshot_retry_keeps_the_same_page_and_tick(self):
+        """Only retry a lost compositor read. Never seek twice or retry unrelated errors."""
+        _, _, playwright = web_inspect.dependencies()
+        bridge = self.tmp / "playwright"
+        bridge.mkdir()
+        folder = self.library / "temporary-build"
+        folder.mkdir()
+        (folder / "index.html").write_text("""<!doctype html><body data-mode="play">
+            <canvas id="view" data-backend="webgl2"></canvas><script>
+            let count=0;
+            window.parallaxPlay={seek:async tick=>({tick,at:tick,sequence:++count})};
+            </script>""")
+        # Wrap real Playwright in the test directory. Count reads across browser restarts too.
+        module = """import {chromium as real} from MODULE;
+        import {appendFileSync} from 'node:fs';
+        export const chromium={async launch(options){
+          const browser=await real.launch(options),create=browser.newContext.bind(browser);
+          browser.newContext=async options=>{
+            const context=await create(options),open=context.newPage.bind(context);
+            context.newPage=async()=>{
+              const page=await open(),read=page.screenshot.bind(page);
+              let attempt=0;
+              page.screenshot=options=>{
+                appendFileSync(LOG,options.path+'\\n');
+                if(++attempt<=LIMIT)throw Error(REASON);
+                return read(options);
+              };
+              return page;
+            };
+            return context;
+          };
+          return browser;
+        }};"""
+        problem = "page.screenshot: Protocol error (Page.captureScreenshot): Unable to capture screenshot"
+        for limit, reason, want in ((1, problem, ["0.png", "0.png", "1.png"]),
+                                    (3, problem, ["0.png", "0.png"]),
+                                    (2, "page.screenshot: Target closed", ["0.png"])):
+            log = bridge / f"{limit}.log"
+            (bridge / "index.mjs").write_text(module.replace("MODULE", json.dumps(playwright.as_uri()))
+                .replace("LOG", json.dumps(str(log))).replace("LIMIT", str(limit)).replace("REASON", json.dumps(reason)))
+            with patch.dict(os.environ, PARALLAX_PLAYWRIGHT=str(bridge)):
+                args = (fixtures.SDK, folder, ["6", "10"], (480, 270))
+                if limit == 1:
+                    rows, images = web_inspect.frames(*args, backend="webgl2")
+                    self.assertEqual([(r["tick"], r["sequence"]) for r in rows], [(6, 1), (10, 2)])
+                    self.assertEqual(len(images), 2)
+                else:
+                    with self.assertRaises(ValueError) as error:
+                        web_inspect.frames(*args, backend="webgl2")
+                    self.assertIn(reason, str(error.exception))
+            self.assertEqual(log.read_text().splitlines(), want)
+            self.assertFalse(list(self.library.glob(".view-*")))
 
     @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("PARALLAX_MCP_BROWSER_TEST") == "1",
                          "Set PARALLAX_MCP_BROWSER_TEST=1 for Linux Chrome")

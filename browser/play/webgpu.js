@@ -190,6 +190,7 @@ function texture(gpu,image,plain){
 }
 
 export class WebGPUStage extends SceneStage{
+  static frameData(){return new Float32Array(400+4*LAYERS);}
   constructor(canvas,options,gpu){
     super(canvas,options);
     const d=gpu.device,B=GPUBufferUsage,T=GPUTextureUsage;
@@ -203,7 +204,7 @@ export class WebGPUStage extends SceneStage{
     this.dummy=blank.createView();this.noLamps=blank.createView({dimension:'2d-array'});
     this.flat=d.createTexture({size:[1,1],format:'r16sint',usage:T.TEXTURE_BINDING}).createView();
     this.maps=[new Map(),new Map()];
-    this.uniform=new Float32Array(400+4*LAYERS);
+    this.uniform=WebGPUStage.frameData();
     gpu.frameBuffer=this.buffer(this.uniform.byteLength,B.UNIFORM);
     const n=(this.cast?.joints??1)*12*(this.cast?.limit??1);
     if(n*4>d.limits.maxStorageBufferBindingSize)throw Error('Character palette exceeds the WebGPU storage limit.');
@@ -381,6 +382,10 @@ export class WebGPUStage extends SceneStage{
           const n=batch.seen[i+1];
           pass.drawIndexed(part.count,n,0,0,batch.seen[i]);
           this.stats.calls++;this.stats.triangles+=n*(part.count/3);
+          if(!near){
+            this.stats.modelCalls++;this.stats.modelTriangles+=n*(part.count/3);
+            if(part===batch.gpu.parts[0])this.stats.fullTriangles+=n*(batch.fullTriangles??batch.triangles);
+          }
         }
       }
     }
@@ -403,7 +408,7 @@ export class WebGPUStage extends SceneStage{
     const g=this.gl,{device:d,context:ctx,pipelines:p}=g,s=this.stats,land=this.land;
     if(g.closed)return null;
     this.targets();
-    s.calls=s.triangles=s.shadowCalls=s.skinned=s.upload=0;
+    s.calls=s.triangles=s.shadowCalls=s.skinned=s.upload=s.modelCalls=s.modelTriangles=s.fullTriangles=0;
     const upload=(buffer,values,n=values.length)=>{
       if(n){d.queue.writeBuffer(buffer,0,values,0,n);s.upload+=n*4;}
     };

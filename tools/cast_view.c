@@ -218,7 +218,7 @@ static void look(float *eye,float x,float y,float z,float yaw,float pitch,float 
 }
 
 // curve() of shaders/look.glsl for one channel.
-static float shown(const float *rgb,int k) {
+static float display_channel(const float *rgb,int k) {
     float x=fmaxf(0,fminf(rgb[0],fminf(rgb[1],rgb[2]))),deep=.75f*(x<.08f?x-6.25f*x*x:.04f);
     float c=fmaxf(0,rgb[k]-deep),peak=fmaxf(rgb[0],fmaxf(rgb[1],rgb[2]))-deep;
     if(peak>.76f) {
@@ -238,7 +238,7 @@ static unsigned char *grab(void) {
     glReadPixels(0,0,width,height,GL_RGB,GL_FLOAT,px);
     for(int y=0;y<height/2;y++) for(int x=0;x<width/2;x++) for(int k=0;k<3;k++) {
         float s=0;
-        for(int j=0;j<4;j++) s+=shown(px+((size_t)(height-1-2*y-j/2)*width+2*x+j%2)*3,k)/4;
+        for(int j=0;j<4;j++) s+=display_channel(px+((size_t)(height-1-2*y-j/2)*width+2*x+j%2)*3,k)/4;
         out[((size_t)y*(width/2)+x)*3+k]=(unsigned char)(255*s+.5f);
     }
     free(px);

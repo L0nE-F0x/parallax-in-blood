@@ -25,7 +25,12 @@ MODELS = [shop.box("House", [6, 7, 4], "#59657a"), shop.box("Side", [.3, 4, 24],
           {"name": "Lamp post", "parts": [{"shape": "cylinder", "size": [.14, 3.4, .14], "color": "#30343a"}, {"shape": "sphere", "size": [.5, .5, .5], "at": [0, 3.4, 0], "color": "#ffd9a0"}]}]
 WALK = {"steps": [{"ticks": 60}, {"ticks": 900, "z": -100}]}
 TICKS = [2, 4, 58, *range(120, 127), 200, 280]
-HOSTS = (dict(host="native"), dict(host="browser", backend="webgl2"), dict(host="browser", backend="webgpu"))
+HOSTS = {
+    "blood": dict(host="native", native_player="blood"),
+    "c": dict(host="native", native_player="c"),
+    "webgl2": dict(host="browser", backend="webgl2"),
+    "webgpu": dict(host="browser", backend="webgpu"),
+}
 # Left, top, right and bottom of the player in each shot.
 PLACE = {"Wet street": (.475, .38, .525, .53), "Tunnel": (.45, .42, .55, .70), "Storm": (.475, .38, .525, .53), "Portrait": (.38, .32, .62, .8)}
 LEVELS = ("Wet street", "Tunnel", "Storm", "Portrait")
@@ -75,14 +80,16 @@ class Cuts(unittest.TestCase):
 
     def test_every_shot_stays_readable_and_steady_on_every_player(self):
         films = {}
-        for host in HOSTS:
+        for player, host in HOSTS.items():
             for level, name in enumerate(LEVELS, 1):
                 got, frames = self.film([f"{level}-{t}" for t in TICKS], **host)
                 if "backend" in host:
-                    self.assertIn(host["backend"][:5], str(got["frames"][0]["renderer"]).lower())
+                    self.assertEqual({row["renderer"]["backend"] for row in got["frames"]}, {player})
+                else:
+                    self.assertEqual(got["native_player"], player)
                 if os.getenv("PX_CUTS"):
-                    Path(f"{os.environ['PX_CUTS']}-{level}-{host.get('backend', 'desktop')}.png").write_bytes(self.image)
-                films[name, host.get("backend", "desktop")] = got["digest"], frames
+                    Path(f"{os.environ['PX_CUTS']}-{level}-{player}.png").write_bytes(self.image)
+                films[name, player] = got["digest"], frames
         self.assertEqual(len({digest for digest, _ in films.values()}), 1)
         rows = {}
         for (name, host), (_, frames) in films.items():
@@ -97,7 +104,9 @@ class Cuts(unittest.TestCase):
             print(name, host, row, file=sys.stderr)
             with self.subTest(shot=name, host=host):
                 # All players are equally bright at every moment.
-                self.assertLess(max(abs(a - b) for a, b in zip(row["light"], rows[name, "desktop"]["light"])), 2)
+                for desktop in ("blood", "c"):
+                    reference = rows[name, desktop]["light"]
+                    self.assertLess(max(abs(a - b) for a, b in zip(row["light"], reference, strict=True)), 2, desktop)
                 # The first picture after a cut is as bright as the one half a second later. Only the storm grows dark, as its rule says.
                 if name == "Storm":
                     self.assertTrue(5 < row["light"][0] - row["light"][2] < 15, row)
@@ -106,10 +115,10 @@ class Cuts(unittest.TestCase):
                 self.assertLessEqual(row["step"], 1)
                 self.assertGreater(min(row["shows"], row["walking"]), .3)
         # The measure notices a player who is lost in the dark.
-        _, frames = self.film([str(t) for t in TICKS], host="native", level=2, plan=WALK, operations=[dict(op="game", dark=100, light="night")])
+        _, frames = self.film([str(t) for t in TICKS], host="native", native_player="blood", level=2, plan=WALK, operations=[dict(op="game", dark=100, light="night")])
         lost = self.shows("Tunnel", frames[2])
         print("Tunnel without light", lost, file=sys.stderr)
-        self.assertLess(lost, rows["Tunnel", "desktop"]["shows"] / 2)
+        self.assertLess(lost, rows["Tunnel", "blood"]["shows"] / 2)
 
     def shows(self, name, frame):
         """Which share of the place where the player stands differs clearly from the ground around it."""

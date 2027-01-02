@@ -1,0 +1,43 @@
+namespace codeweb
+
+// Models with fewer triangles for people and things far away, see
+// assets/fewer.blood. A page makes them in slices between its pictures.
+// Ask before the page makes any copies of the input.
+@export("px_far_cost")
+pub fn far_cost(vertices:u32,indices:u32,reserved:u32) -> u32 {
+    assets.far_cost(vertices.to_u64(),indices.to_u64(),reserved.to_u64())
+}
+
+/// `colours`, and all from `bones` on, may be empty. See assets.Whole and assets.joint_places.
+@export("px_far_open")
+pub fn far_open(vertices:[f32],indices:[u32],counts:[u32],offs:[f64],colours:[f32],bones:[u32],weights:[f32],parents:[i32],inverse:[f32],stand:[f32]) -> u64 {
+    let n=vertices.len()/8
+    if assets.far_cost(n,indices.len(),0)==0 || counts.len()>256 || offs.len()>3 ||
+       colours.len()>4*n || bones.len()>4*n || weights.len()>4*n || parents.len()>256 ||
+       inverse.len()>4096 || stand.len()>3072 { return 0 }
+    let w=assets.Whole { v:vertices.to_vec(),indices:indices.to_vec(),counts:counts.to_vec(),colours:colours.to_vec(),
+        bones:bones.to_vec(),weights:weights.to_vec(),parents:parents.to_vec(),joints:assets.joint_places(inverse,stand) }
+    if assets.shrink(move w,offs) is .Some(m) { std.hot.box_new(move m) } else { 0 }
+}
+
+/// Works for about as long as `work` corners take to be measured. 1 when all lists are there.
+@export("px_far_step")
+pub fn far_step(model:u64,work:u32) -> u32 {
+    let m=std.hot.box_take<assets.Shrink>(model)
+    let done=assets.shrink_step(mut m,work.to_u64())
+    std.hot.box_put(model,move m)
+    if done { 1 } else { 0 }
+}
+
+/// How many corners the list for a distance has. `counts` gets those of each
+/// material, `out` the corners when it has room for them.
+@export("px_far_list")
+pub fn far_list(model:u64,level:u32,mut counts:[u32],mut out:[u32]) -> u32 {
+    let m=std.hot.box_take<assets.Shrink>(model)
+    let n=assets.shrunk(m,level.to_u64(),mut counts,mut out)
+    std.hot.box_put(model,move m)
+    n.to_u32()
+}
+
+@export("px_far_close")
+pub fn far_close(model:u64) { let _=std.hot.box_into_inner<assets.Shrink>(model) }

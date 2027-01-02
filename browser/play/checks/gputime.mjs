@@ -98,7 +98,7 @@ function scene(gpu,presentation='bitmap'){
     getCurrentTexture:()=>({createView(){}}),
     present(){now+=1.25;}
   }};
-  stage.uniform=new Float32Array(392);
+  stage.uniform=WebGPUStage.frameData();
   stage.targets=stage.drawModels=()=>{};
   stage.groundMesh=[4,1];
   return (tick,epoch=1,regions=false,effects=false)=>{

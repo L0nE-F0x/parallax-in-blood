@@ -284,6 +284,28 @@ test "play pause resume stop restores the unsaved scene camera clock debris and 
     assert command(mut j,'z') && command(mut j,'z') && !project_dirty(p,j)
 }
 
+test "Play and Stop keep distance jobs and completed lists with the live model" {
+    let p=Project {}
+    let j=project_fixture()
+    project_begin(mut p,mut j)
+    let bytes=assets.far_cost(240,THIN_FEW,0)
+    assert bytes>0
+    j.editor.thin.jobs.push(ThinJob { slot:0,corners:THIN_FEW,kinds:1 })
+    j.editor.thin.reserved[0]=bytes
+    j.editor.thin.reach[0]=1.25
+    assert project_play(mut p,mut j)
+    assert p.playing is .Some(saved) && saved.editor.thin.jobs.is_empty() && saved.editor.thin.reserved[0]==0
+    assert j.editor.thin.jobs.len()==1 && j.editor.thin.reserved[0]==bytes
+    // Stand in for a completed upload without opening a graphics context.
+    j.editor.thin.jobs.clear()
+    j.editor.thin.offs[0]=[0.01f64,0.03,0.0]
+    assert project_stop(mut p,mut j) && !project_dirty(p,j)
+    assert j.editor.thin.jobs.is_empty() && j.editor.thin.offs[0][1]==0.03
+    assert project_play(mut p,mut j)
+    assert j.editor.thin.jobs.is_empty() && j.editor.thin.offs[0][0]==0.01 && j.editor.thin.reach[0]==1.25
+    assert project_stop(mut p,mut j) && j.editor.thin.reserved[0]==bytes
+}
+
 test "project save and reopen remain local, reject symlinks and preserve concurrent edits" {
     provide { std.sys.Host } {
         let root="bin/project-${std.perf.now_ns()}"
@@ -454,7 +476,7 @@ test "recovery requires matching saved inputs, a complete draft and explicit res
         assert j.editor.scene.count==0 && j.editor.undo.is_empty()
         std.sys.write_text(path,data)?
         assert draft_restore(mut next,p,mut j) && j.editor.scene.count==1 && j.settings.exposure==1
-        assert j.editor.scene.items[0].yaw==137
+        assert j.editor.scene.items[0].yaw==137 && selected_ids(j.editor.scene)==[1]
         assert command(mut j,'z') && !project_dirty(p,j) && draft_write(mut next,p,j)
         assert !std.sys.Fs.exists(path)?
         assert command(mut j,142) && draft_write(mut next,p,j)
@@ -854,6 +876,184 @@ test "scene nodes group movement and handle previews are atomic with direct keys
     assert project_rename(mut j,"Hub") && j.editor.redo.len()==1
 }
 
+priv fn combine_world_check(mixed:bool) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let root="bin/combine-world-${std.perf.now_ns()}"
+    defer { let _=try std.sys.Fs.remove_tree(root) }
+    let j=grid_fixture()
+    let .Some(p)=level_game(root,mut j) else { assert false; return }
+    if mixed {
+        assert project_select(mut j,2) && command(mut j,'n') && game_rule_begin(mut j,6)
+        assert command(mut j,'z') && command(mut j,'z')
+        assert project_select(mut j,1) && project_transform(mut j,0,-1)
+    }
+    let shifted=far_edit(91,FarThing { x:100,gone:false },FarThing { x:300,gone:false })
+    remember_scene(mut j)
+    far_write(mut j.editor.far,[shifted])
+    let d=Draft {}
+    assert draft_write(mut d,p,j)
+    let before=d.owned.clone()
+    let file="$root/${draft_name(p)}"
+    let scene="$root/scene.pxs"
+    let disk=p.original.replace("Hero","Lead")
+    std.sys.write_text(scene,disk)?
+    // A competing editor acquired the draft. A failed store changes neither side.
+    std.sys.write_text(file,"another editor")?
+    assert project_combine(mut p,mut j,mut d).contains("draft")
+    assert std.sys.Fs.read_text(file)?=="another editor" && d.owned==before && draft_data(p,j)==before
+    std.sys.write_text(file,before)?
+    assert project_combine(mut p,mut j,mut d).is_empty()
+    let steps=j.editor.undo.len()
+    // Interrupt immediately, before the next Studio frame can sync the draft.
+    let recovered=Draft {}
+    assert project_reload(mut p,mut j) && j.editor.far.is_empty()
+    assert draft_restore(mut recovered,p,mut j)
+    assert j.editor.far==[shifted] && recovered.owned==draft_data(p,j)
+    if mixed { assert j.editor.scene.items[1].x== -1 && j.editor.scene.next_id==5 && next_rule(j.editor.scene.game)==2 }
+    assert steps==1 && command(mut j,'z') && !project_dirty(p,j) && j.editor.far.is_empty()
+    assert node_name(j.editor.scene.items[0])=="Lead" && j.editor.scene.items[1].x==0
+    assert command(mut j,142) && draft_data(p,j)==recovered.owned && std.sys.Fs.read_text(scene)?==disk
+}
+
+test "live combine leaves a recoverable draft for a large world edit alone" {
+    provide { std.sys.Host } { combine_world_check(false)? }
+}
+
+test "live combine writes level and large world edits together before returning" {
+    provide { std.sys.Host } { combine_world_check(true)? }
+}
+
+test "live combine gives safe advice at the large world draft limit" {
+    let header=4096u64
+    let world=DRAFT_LIMIT-header-PROJECT_SCENE_BYTES
+    assert combine_space(header,PROJECT_SCENE_BYTES,world).is_empty()
+    let reason=combine_space(header+1,PROJECT_SCENE_BYTES,world)
+    assert reason.contains("exceeds 1 MiB") && reason.contains("Keep Studio open")
+    assert reason.contains("only edits you can repeat") && reason.contains("Reload")
+    assert !combine_space(DRAFT_LIMIT,1,0).is_empty() && !combine_space(DRAFT_LIMIT+1,0,0).is_empty()
+}
+
+test "live combine skips a redundant undo step when only reserved IDs differ" {
+    provide { std.sys.Host } {
+        let root="bin/combine-reserved-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        assert project_select(mut j,2) && command(mut j,'n') && game_rule_begin(mut j,6)
+        assert command(mut j,'z') && command(mut j,'z')
+        assert project_select(mut j,0) && project_rename(mut j,"Lead")
+        let d=Draft {}
+        assert draft_write(mut d,p,j)
+        let disk=p.original.replace("Hero","Lead")
+        std.sys.write_text("$root/scene.pxs",disk)?
+        assert project_combine(mut p,mut j,mut d).is_empty() && !project_dirty(p,j)
+        assert j.editor.undo.is_empty() && d.owned.is_empty() && !std.sys.Fs.exists("$root/${draft_name(p)}")?
+        assert p.original==disk && j.editor.scene.next_id==5 && next_rule(j.editor.scene.game)==2
+    }
+}
+
+test "draft recovery respects object and rule IDs spent by an abandoned edit" {
+    provide { std.sys.Host } {
+        for combine in [true,false] {
+            let root="bin/draft-ids-${std.perf.now_ns()}"
+            defer { let _=try std.sys.Fs.remove_tree(root) }
+            let j=grid_fixture()
+            let .Some(p)=level_game(root,mut j) else { assert false; return }
+            let prior=Draft {}
+            assert project_select(mut j,1) && project_transform(mut j,0,-1) && draft_write(mut prior,p,j)
+            let path="$root/scene.pxs"
+            if combine { std.sys.write_text(path,p.original.replace("Hero","Lead"))? }
+            assert project_reload(mut p,mut j)
+            let saved=p.original.clone()
+            // Spend object 4 and rule 1, then Undo both. The earlier draft is still untouched.
+            let d=Draft {}
+            assert project_select(mut j,2) && command(mut j,'n') && selected_id(j)==4
+            assert game_rule_begin(mut j,6) && rule_id(j.editor.scene.game,0)==1
+            assert !draft_write(mut d,p,j) && command(mut j,'z') && command(mut j,'z') && !project_dirty(p,j)
+            assert j.editor.scene.next_id==5 && next_rule(j.editor.scene.game)==2
+            assert draft_read(p,draft_name(p))==.Some(prior.owned.clone())
+            if combine { assert combine_draft(mut d,p,mut j).is_empty() }
+            else { assert draft_restore(mut d,p,mut j) }
+            assert selected_id(j)==2 && project_dirty(p,j)
+            // F10 owns exactly what it read. A competing write, even a
+            // partial one, must stop both automatic update and deletion.
+            if !combine {
+                let file="$root/${draft_name(p)}"
+                let partial="PARALLAX DRAFT 1\n"
+                assert d.owned==prior.owned
+                std.sys.write_text(file,partial)?
+                assert !draft_write(mut d,p,j) && !draft_forget(mut d,p)
+                assert std.sys.Fs.read_text(file)?==partial && d.owned==prior.owned
+                std.sys.write_text(file,prior.owned)?
+            }
+            assert draft_write(mut d,p,j) && d.owned==draft_data(p,j)
+            let reopened=Draft {}
+            assert project_reload(mut p,mut j) && draft_restore(mut reopened,p,mut j)
+            assert draft_data(p,j)==d.owned && selected_id(j)==2
+            assert command(mut j,'n') && game_rule_begin(mut j,6)
+            let ids=(selected_id(j),rule_id(j.editor.scene.game,0))
+            assert ids==(5i32,2i32)
+            // A second interruption keeps only the move, plus both reservations.
+            assert command(mut j,'z') && command(mut j,'z') && draft_write(mut reopened,p,j)
+            assert std.sys.Fs.read_text(path)?==saved && reopened.owned==draft_data(p,j)
+            let again=Draft {}
+            assert project_reload(mut p,mut j) && draft_restore(mut again,p,mut j)
+            assert selected_id(j)==2 && draft_data(p,j)==reopened.owned
+            assert project_save(mut p,j) && draft_write(mut again,p,j) && project_reload(mut p,mut j)
+            assert !project_dirty(p,j) && j.editor.scene.count==3 && j.editor.scene.game.rules.is_empty()
+            assert j.editor.scene.next_id==6 && next_rule(j.editor.scene.game)==3
+            assert node_name(j.editor.scene.items[0])==(if combine { "Lead" } else { "Hero" })
+        }
+    }
+}
+
+test "draft recovery checks the final scene against the remaining bytes before applying it" {
+    let j=game_fixture()
+    let p=Project {}
+    project_begin(mut p,mut j)
+    let moved=j.editor.scene.clone()
+    moved.items[1].x+=1
+    let text=encode_project_scene(moved,j.settings,p.slots)
+    assert game_rule_begin(mut j,6) && command(mut j,'z') && !project_dirty(p,j)
+    moved.game.next_rule_id=2
+    let expanded=encode_project_scene(moved,j.settings,p.slots)
+    assert text.starts_with("PARALLAX 4\n") && expanded.starts_with("PARALLAX 6\n") && expanded.len()>text.len()
+    // Account for the rest of the draft without allocating a large world.
+    let other=DRAFT_LIMIT-expanded.len()
+    assert draft_layout(p,j,text,other+1) is .None
+    assert !project_dirty(p,j) && j.editor.undo.is_empty() && j.editor.redo.len()==1
+    let .Some((scene,settings))=draft_layout(p,j,text,other) else { assert false; return }
+    assert encode_project_scene(scene,settings,p.slots)==expanded
+}
+
+test "draft recovery follows one changed placement across rows and leaves uncertain targets alone" {
+    let j=game_fixture()
+    let scene=j.editor.scene.clone()
+    scene.items[1]=j.editor.scene.items[2]
+    scene.items[2]=j.editor.scene.items[1]
+    draft_selection(j,mut scene)
+    assert selected_ids(scene).is_empty()
+    scene.items[1].x+=1
+    draft_selection(j,mut scene)
+    assert selected_ids(scene)==[3] && scene.selected==1
+    j.editor.hidden=[3]
+    draft_selection(j,mut scene)
+    assert selected_ids(scene).is_empty()
+    j.editor.hidden=[]
+    j.editor.locked=[3]
+    draft_selection(j,mut scene)
+    assert selected_ids(scene).is_empty()
+    j.editor.locked=[]
+    scene.items[2].x+=1
+    draft_selection(j,mut scene)
+    assert selected_ids(scene).is_empty()
+    // Replacement with unchanged row count is a removal and an addition.
+    scene.items[2]=j.editor.scene.items[1]
+    scene.items[1].id=scene.next_id
+    scene.next_id+=1
+    draft_selection(j,mut scene)
+    assert selected_ids(scene).is_empty()
+}
+
 test "scene nodes tagged recovery and save round trip preserve the loaded project and reset selection" {
     provide { std.sys.Host } {
         let root="bin/nodes-${std.perf.now_ns()}"
@@ -870,7 +1070,8 @@ test "scene nodes tagged recovery and save round trip preserve the loaded projec
         let text=encode_project_scene(j.editor.scene,j.settings,8)
         let draft=Draft {}
         assert draft_write(mut draft,p,j) && project_reload(mut p,mut j)
-        assert draft_restore(mut draft,p,mut j) && node_count(j.editor.scene)==1
+        // Two new placements do not identify a single target for the Inspector.
+        assert draft_restore(mut draft,p,mut j) && node_count(j.editor.scene)==0
         assert encode_project_scene(j.editor.scene,j.settings,8)==text && project_save(mut p,j)
         assert project_select_group(mut j,"Quay") && node_count(j.editor.scene)==2 && !project_dirty(p,j)
         assert project_reload(mut p,mut j) && node_count(j.editor.scene)==1 && j.editor.undo.is_empty()

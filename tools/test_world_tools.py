@@ -87,6 +87,32 @@ class WorldTests(unittest.TestCase):
             studio_world.change(self.root, "other.pxs", [{"op": "edit", "id": one, "x": 1}])
         self.assertEqual(project.Project(self.root).revision, revision)
 
+    def test_an_agent_restores_a_missing_id_while_studio_saves(self):
+        one, two = self.called("patch", large_world=True, include_image=False,
+                               operations=[add(5, 5, slot=0), add(9, 5, slot=0)])["added_ids"]
+        gone = self.called("patch", large_world=True, include_image=False, operations=[dict(op="remove", id=one)])
+        prepare, attempts = studio_world.prepared, []
+
+        def restore(staged, operations):
+            edits, missing = prepare(staged, operations)
+            attempts.append(missing)
+            if len(attempts) == 1:
+                # The agent restores the tree in another square after Studio looked for it.
+                self.assertEqual((edits, missing), ([], [one]))
+                self.called("revert", snapshot=gone["snapshot"])
+                self.called("patch", large_world=True, include_image=False, operations=[dict(op="edit", id=one, x=256)])
+            return edits, missing
+
+        with patch.object(studio_world, "prepared", restore):
+            answer = studio_world.change(self.root, "scene.pxs", [dict(op="edit", id=one, height=7)])
+        self.assertEqual(answer["missing"], [])
+        self.assertEqual(attempts, [[one], []])
+        # A square stores local centimetres. Query in world metres and count duplicates too.
+        rows = [r for r in self.called("query", x=128, z=5, radius=150)["matches"] if "square" in r]
+        self.assertCountEqual([r["id"] for r in rows], [one, two])
+        tree, = (r for r in rows if r["id"] == one)
+        self.assertEqual((tree["square"], tree["x"], tree["height"]), ([2, 0], 256, 7))
+
     def test_an_agent_saves_while_studio_does(self):
         one, two = self.called("patch", large_world=True, include_image=False, operations=[add(5, 5, slot=0), add(9, 5, slot=0)])["added_ids"]
         apply, times = world_tools.apply, []
@@ -318,6 +344,33 @@ class WorldTests(unittest.TestCase):
             self.called("patch", operations=[add(0, 3), add(300, 3)])
         names = [p.name for p in order if p.parent == self.root / "scene.world"]
         self.assertEqual((names[-1], names.count("index.pxr"), len(names)), ("index.pxr", 1, 3))
+
+    def test_refusal_at_the_last_world_id_preserves_the_public_revision(self):
+        # Start with one real placement, then reindex after a hand edit.
+        # The number of rows stays small even at the counter boundary.
+        placed, = self.called("patch", large_world=True, include_image=False,
+                              operations=[add(5, 5, slot=0, name="Marker")])["added_ids"]
+        last = 2_147_483_646
+        with project.lock(self.root, write=True):
+            world = self.world()
+            region, _ = world.read((0, 0))
+            item, = (item for item in region.items if item["id"] == placed)
+            item["id"] = last - 1
+            regions.write(world.folder / "0_0.pxs", region.encode())
+            world.rebuild()
+        base = self.called("inspect")["revision"]
+        batch = [dict(op="edit", id=last-1, height=3), add(12, 5, slot=0), add(19, 5, slot=0)]
+        for trial in (True, False):
+            reason = self.refused("patch", revision=base, dry_run=trial, large_world=True,
+                                  include_image=False, operations=batch)
+            self.assertIn("placement IDs", reason)
+            self.assertEqual(self.called("inspect")["revision"], base)
+        accepted = self.called("patch", revision=base, large_world=True, include_image=False, operations=batch[:2])
+        self.assertEqual(accepted["added_ids"], [last])
+        self.assertEqual(self.things()[last - 1]["height"], 300)
+        self.assertIn("placement IDs", self.refused("patch", large_world=True, operations=[batch[2]]))
+        self.called("patch", large_world=True, include_image=False, operations=[dict(op="edit", id=last, height=4)])
+        self.assertEqual(self.things()[last]["height"], 400)
 
     def test_somebody_elses_change_of_a_square_is_a_new_revision(self):
         self.called("patch", operations=[add(300.5, 0)])

@@ -68,6 +68,8 @@ static int number_action(int action) {
         if(!far_on() && (s.mode || s.kind!=2 || !s.count || s.none || action==EXACT_LIFT)) return 0;
         if(!SDL_StartTextInput(s.window)) { notice("Text entry is unavailable."); return 0; }
         s.number=action;
+        s.number_from_focus=focused_action==action;
+        focus_clear();
         s.far_number=far_on();
         s.invalid_number=false;
         s.replace_value=true;
@@ -80,6 +82,7 @@ static int number_action(int action) {
             action=SET_TRANSFORM;
         } else if(action!=CANCEL && action!=QUIT) return 0;
         SDL_StopTextInput(s.window);
+        if(s.number_from_focus && action!=QUIT) focused_action=s.number;
         s.number=0;
     }
     s.nhits=0;

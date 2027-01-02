@@ -1,0 +1,252 @@
+namespace parallax
+
+// Models with fewer triangles for whoever is far away, for both desktop
+// players. The maths is assets/fewer.blood, as in the browser. A single
+// worker prepares one model at a time while the game draws the full mesh.
+// Only the desktop thread can install the finished lists.
+
+/// How far the surface may be off, in parts of the height of the model.
+priv const THIN_OFFS:[f64;3] = [0.003,0.01,0.03]
+priv const THIN_FEW:u64 = 1200                   // corners that are worth it
+priv const THIN_TIME:u64 = 2000000               // nanoseconds for one picture
+priv const THIN_WORK:u64 = 2000                  // corners to measure in one slice
+priv const THIN_DOTS:[f64;3] = [1.3,0.9,0.6]     // of the picture that a surface may be off, by quality
+
+priv struct ThinJob { slot:u64 = 0, corners:u64 = 0, kinds:u64 = 0, whole:assets.Whole = assets.Whole {} }
+
+pub struct Thin {
+    priv reserved:[u32;24] = [0;24]              // estimated bytes in use or queued, by slot
+    priv working:u32 = 0                         // charged until the reply, even after a replacement
+    priv tickets:[u64;24] = [0;24]               // valid only for this set of uploaded models
+    priv jobs:Vec<ThinJob> = []                  // the largest last
+    priv open:Option<assets.Shrink> = .None      // of the last job
+    priv offs:[[f64;3];24] = [[0.0;3];24]        // of each list that is there, for one metre of height
+    priv reach:[f64;24] = [0.0;24]               // from the base of a model to its farthest corner
+}
+
+// A transaction stages new buffers and a fresh queue. The worker can still
+// own the old model until the next poll. Carry its cost, never its ticket.
+priv fn thin_reload(old:Thin) -> Thin { Thin { working:old.working } }
+
+/// A new model in a slot. Invalidate even a finished reply waiting for upload.
+priv fn thin_ask(mut t:Thin,slot:u64,m:assets.Model) {
+    if slot>=24 { return }
+    t.tickets[slot]=0
+    if !t.jobs.is_empty() && t.jobs[t.jobs.len()-1].slot==slot { t.open=.None }
+    let k=0u64
+    while k<t.jobs.len() { if t.jobs[k].slot==slot { let _=t.jobs.remove(k) ?? break } else { k+=1 } }
+    t.offs[slot]=[0.0;3]
+    t.reach[slot]=0.0
+    for i in 0u64..m.vertices.len()/8 {
+        let (x,y,z)=(m.vertices[i*8].to_f64(),m.vertices[i*8+1].to_f64(),m.vertices[i*8+2].to_f64())
+        t.reach[slot]=std.num.max(t.reach[slot],(x*x+y*y+z*z).sqrt())
+    }
+    t.reserved[slot]=0
+    if m.indices.len()<THIN_FEW { return }
+    let used=t.working.to_u64()
+    for bytes in t.reserved { used+=bytes.to_u64() }
+    let cost=assets.far_cost(m.vertices.len()/8,m.indices.len(),used)
+    if cost==0 { return }
+    t.reserved[slot]=cost
+    // One that is in work stays the last.
+    let at=if t.open is .Some(_) { t.jobs.len()-1 } else { t.jobs.len() }
+    while at>0 && t.jobs[at-1].corners>m.indices.len() { at-=1 }
+    t.jobs.insert(at,ThinJob { slot,corners:m.indices.len(),kinds:assets.material_counts(m).len(),whole:assets.whole_of(m) }) ?? return
+}
+
+/// Replay finishes every list before a picture. Studio captures, review
+/// and single-thread play still use the original slices between pictures.
+priv fn thin_step(mut t:Thin,long:u64) -> bool needs { Desktop } {
+    let begun=std.perf.now_ns()
+    while !t.jobs.is_empty() {
+        let last=t.jobs.len()-1
+        if t.open is .None {
+            t.open=assets.shrink(std.mem.replace(mut t.jobs[last].whole,assets.Whole {}),THIN_OFFS)
+            if t.open is .None { t.jobs.truncate(last); continue }
+        }
+        let m=std.mem.replace(mut t.open,.None) ?? return false
+        let done=assets.shrink_step(mut m,THIN_WORK)
+        if done {
+            let job=t.jobs.pop() ?? return false
+            thin_upload(mut t,job.slot,thin_pack(job,m))
+        } else { t.open=.Some(move m) }
+        if std.perf.now_ns()-begun>=long { return true }
+    }
+    true
+}
+
+priv struct ThinLists {
+    counts:Vec<i32> = []
+    all:Vec<u32> = []
+    offs:[f64;3] = [0.0;3]
+}
+
+/// Shared by the worker and replay. No window or GL access here.
+priv fn thin_pack(job:ThinJob,m:assets.Shrink) -> ThinLists {
+    let kinds=job.kinds
+    let counts:Vec<i32> = []
+    let all:Vec<u32> = []
+    let offs=[0.0f64;3]
+    let last=job.corners
+    let levels=0u64
+    for k in 0u64..THIN_OFFS.len() {
+        let each=Vec.filled(kinds,0u32)
+        let list=Vec.filled(job.corners,0u32)
+        let n=assets.shrunk(m,k,mut each.view_of_mut(),mut list.view_of_mut())
+        // One that saves little costs a draw call and gains nothing.
+        if n==0 || n*10>last*7 { continue }
+        last=n
+        offs[levels]=THIN_OFFS[k]
+        levels+=1
+        for c in each { counts.push(c.to_i32()) }
+        for i in 0u64..n { all.push(list[i]) }
+    }
+    ThinLists { counts:move counts,all:move all,offs }
+}
+
+priv fn thin_upload(mut t:Thin,slot:u64,lists:ThinLists) needs { Desktop } {
+    // The full model remains uploaded when an optional index buffer fails.
+    if lists.all.is_empty() || Desktop.thin(slot.to_i32(),lists.counts.view_of(),lists.all.view_of())!=0 { return }
+    t.offs[slot]=lists.offs
+}
+
+// The worker and these two one-place channels live for exactly one window.
+// No request borrows the editor, a scene, or the renderer. Switching from
+// Studio review to Play can hand over a partly prepared mesh.
+priv struct ThinTask { job:ThinJob, open:Option<assets.Shrink> }
+priv struct ThinWorker {
+    jobs:std.sync.Channel<ThinTask>
+    lists:std.sync.Channel<ThinLists>
+    stop:std.sync.Atomic<bool>
+    enabled:bool
+}
+
+priv fn thin_worker(enabled:bool) -> ThinWorker {
+    ThinWorker { jobs:std.sync.Channel.new<ThinTask>(1),lists:std.sync.Channel.new<ThinLists>(1),
+                 stop:std.sync.Atomic.new(false),enabled }
+}
+
+priv fn thin_close(w:ThinWorker) {
+    w.stop.store(true,.Release)
+    std.sync.Channel.close(w.jobs)
+}
+
+priv fn thin_release(move w:ThinWorker) {
+    let ThinWorker { jobs,lists,.. }=move w
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move lists)
+}
+
+priv fn thin_prepare(move task:ThinTask,stop:std.sync.Atomic<bool>) -> ThinLists {
+    if stop.load(.Acquire) { return ThinLists {} }
+    let ThinTask { job,open }=move task
+    if open is .None { open=assets.shrink(std.mem.replace(mut job.whole,assets.Whole {}),THIN_OFFS) }
+    let mesh=std.mem.replace(mut open,.None) ?? return ThinLists {}
+    while !stop.load(.Acquire) {
+        if assets.shrink_step(mut mesh,THIN_WORK) { return thin_pack(job,mesh) }
+    }
+    ThinLists {}
+}
+
+priv fn thin_run(w:ThinWorker) {
+    if !w.enabled { return }
+    loop {
+        let .Ok(task)=(try w.jobs.recv()) else { return }
+        let reply=thin_prepare(move task,w.stop)
+        if w.lists.try_send(move reply) is .Err(_) { return }
+    }
+}
+
+// The serial belongs to the window. An editor replacement clears the
+// corresponding ticket, even if it gave a new model the very same slot.
+// Wait for the worker's reply before reusing its one place or clearing stop.
+priv struct ThinFlight { slot:u64 = 24, serial:u64 = 0 }
+
+priv fn thin_dispatch(mut t:Thin,w:ThinWorker,mut f:ThinFlight) {
+    if f.slot<24 { return }
+    let job=t.jobs.pop() ?? return
+    let slot=job.slot
+    let task=ThinTask { job:move job,open:std.mem.replace(mut t.open,.None) }
+    w.stop.store(false,.Release)
+    if w.jobs.try_send(move task) is .Err(_) { return }
+    f.slot=slot
+    f.serial+=1
+    t.tickets[slot]=f.serial
+    t.working=std.mem.replace(mut t.reserved[slot],0u32)
+}
+
+priv fn thin_poll(mut t:Thin,w:ThinWorker,mut f:ThinFlight) -> Option<ThinLists> {
+    if f.slot>=24 { return .None }
+    let current=t.tickets[f.slot]==f.serial
+    if !current { w.stop.store(true,.Release) }
+    let .Ok(lists)=w.lists.try_recv() else { return .None }
+    if current {
+        t.tickets[f.slot]=0
+        t.reserved[f.slot]=t.working
+    }
+    t.working=0
+    f.slot=24
+    if current { .Some(move lists) } else { .None }
+}
+
+/// One reply and at most one new job per live picture. An editor can
+/// invalidate a slot while stopped, so poll there too, without starting work.
+priv fn thin_frame(mut t:Thin,w:ThinWorker,mut f:ThinFlight,playing:bool,live:bool) -> bool needs { Desktop } {
+    if f.slot<24 {
+        let slot=f.slot
+        if thin_poll(mut t,w,mut f) is .Some(lists) { thin_upload(mut t,slot,lists) }
+        if f.slot<24 { return true }
+    }
+    if !playing { return true }
+    if !live || !w.enabled { return thin_step(mut t,THIN_TIME) }
+    thin_dispatch(mut t,w,mut f)
+    true
+}
+
+/// What a dot of the picture is worth: how much of its distance a surface may be off.
+priv fn thin_part(quality:i32,lens:f64,lines:i32) -> f64 {
+    THIN_DOTS[std.num.clamp(quality,0i32,2i32).to_u64()]*lens*2.0/std.num.max(1.0,lines.to_f64())
+}
+
+// Only the preceding picture matters, so expired spawns cannot build up.
+// Keep the signed IDs of system rows separate from placements, and include
+// the slot so that switching models never inherits the previous model's list.
+priv struct ThinRows {
+    last:Map<i64,u8> = Map.new<i64,u8>()
+    now:Map<i64,u8> = Map.new<i64,u8>()
+}
+
+priv fn thin_begin(mut rows:ThinRows) {
+    std.mem.swap(mut rows.last,mut rows.now)
+    rows.now.clear()
+}
+
+priv fn thin_pick(mut rows:ThinRows,t:Thin,slot:u64,id:i64,m:[f32],eye:[f64;3],part:f64) -> u8 {
+    // Hands have no detail key and always use the full list.
+    if id==0 || slot>=24 || t.offs[slot][0]==0.0 { return 0 }
+    let key=id*32+slot.to_i64()
+    let level=thin_level(t,slot,m,eye,part,rows.last.lookup(key) ?? 0u8)
+    if level>0 { rows.now.insert(key,level) }
+    level
+}
+
+/// The list for a row: 0 is the whole model. `part` is thin_part.
+priv fn thin_level(t:Thin,slot:u64,m:[f32],eye:[f64;3],part:f64,was:u8) -> u8 {
+    if slot>=24 || t.offs[slot][0]==0.0 { return 0 }
+    // The longest side counts, for something that is squashed.
+    let size=0.0f64
+    for k in 0u64..3 { let l=0.0f64; for i in 0u64..3 { l+=m[k*4+i].to_f64()*m[k*4+i].to_f64() }; size=std.num.max(size,l) }
+    if size<=0.0 { return 0 }
+    size=size.sqrt()
+    let far=0.0f64
+    for i in 0u64..3 { let d=m[12+i].to_f64()-eye[i]; far+=d*d }
+    let near=far.sqrt()-t.reach[slot]*size
+    let out=0u8
+    // Wait for 10% more distance before taking a shorter list. Coming back,
+    // always respect the original pixel limit. See browser/play/view.js.
+    for k in 0u64..3 {
+        let off=t.offs[slot][k]
+        if off>0.0 && off*size*(if k<was.to_u64() { 1.0 } else { 1.1 })<=near*part { out=k.to_u8()+1 }
+    }
+    out
+}

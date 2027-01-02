@@ -240,22 +240,28 @@ static void game_dialog(void) {
         mono(x+43,y+104,15,charcoal.text,typed);
         ui_rect(x+42+ui_measure(UI_MONO,15,typed),y+103,1,22,0,charcoal.text);
     }
-    clipped(x+28,y+h-104,458,13,*s.log[0]?palette_ui->warning:palette_ui->muted,*s.log[0]?s.log[0]:trash?"":
+    const char *issue=s.name_issue?s.name_issue:*s.log[0]?s.log[0]:NULL;
+    clipped(x+28,y+h-104,458,13,issue?palette_ui->warning:palette_ui->muted,issue?issue:trash?"":
         s.asking==COPY_GAME?"Copies what is saved, without exports and history.":
-        "Start with a letter. Use letters, numbers and spaces.");
+        !*s.input?"Type a new name (up to 35 characters). Esc keeps the original.":
+        "Ctrl+Backspace clears the name. Agents use the new folder name.");
     button(x+w-344,y+h-66,130,41,"Cancel",CANCEL,false);
     if(trash) {
         button(x+w-204,y+h-66,176,41,s.task?"Moving...":"Move to the trash",s.task?0:CONFIRM,false);
         if(!s.task) ui_outline(x+w-204,y+h-66,176,41,14,1.5f,palette_ui->accent);
     } else button(x+w-204,y+h-66,176,41,s.asking==COPY_GAME?(s.task?"Copying...":"Make a copy"):"Rename",
-                  *s.input && !s.task?CONFIRM:0,true);
+                  *s.input && !s.name_issue && !s.task?CONFIRM:0,true);
 }
 static void game_ask(int what) {
     if(s.own<0 || s.own>=s.nprojects) return;
     s.asking=what; s.naming=true; s.nhits=0;
-    *s.log[0]=0; *s.input=0;
-    if(what==RENAME_GAME) SDL_strlcpy(s.input,s.projects[s.own],sizeof s.input);
-    if(what==COPY_GAME) {
+    *s.log[0]=0; *s.input=0; s.name_issue=NULL;
+    // Agent-created folder names can be 127 bytes. Never put a shortened
+    // version in Rename, where pressing Enter would change the actual path.
+    const char *old=s.projects[s.own];
+    bool simple=SDL_isalpha((unsigned char)*old) && strspn(old,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==strlen(old);
+    if(what==RENAME_GAME && simple && strlen(old)<sizeof s.input) SDL_strlcpy(s.input,old,sizeof s.input);
+    if(what==COPY_GAME && simple) {
         char base[sizeof s.input-3];
         SDL_strlcpy(base,s.projects[s.own],sizeof base-5);
         SDL_strlcat(base,"_copy",sizeof base);
@@ -279,7 +285,7 @@ static void game_answer(int a) {
     static char from[4096],to[4096];
     char name[64],line[160];
     if(a==CANCEL || a==QUIT) { *s.log[0]=0; game_asked(); return; }
-    if(a!=CONFIRM || s.task || (s.asking!=TRASH_GAME && !*s.input)) return;
+    if(a!=CONFIRM || s.task || (s.asking!=TRASH_GAME && (!*s.input || s.name_issue))) return;
     if(s.asking==RENAME_GAME && !strcmp(s.input,s.projects[s.own])) { game_asked(); return; }
     if(!game_paths(from,to,sizeof from)) return;
     // An agent or a second window may be writing to it.

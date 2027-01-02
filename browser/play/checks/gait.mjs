@@ -1,6 +1,8 @@
 // How convincingly characters move, in numbers and as film strips, without a graphics card.
 //   node browser/play/checks/gait.mjs [--engine DIR] [--model NAME=FILE:HEIGHT[:SPEED]]... [--only WORD] [--worst MM] [--trace FROM:TO [--joints WORD]] [--json OUT]
 //   node browser/play/checks/gait.mjs --film OUT.png --model ... --scene walk|turn|stop|land|start|stand [--every 6] [--frames 12]
+//   node browser/play/checks/gait.mjs --paired --crew man,tinker [--json OUT] [--film OUT.png --walker 16 --from 282 --every 5 --frames 6]
+// --paired replays crowd paths through an isolated individual solver. See SYSTEMS.md for units and contact criteria.
 // --worst also lists each step that slides further than that, and --trace every sole at every tick,
 // with --joints also the joints whose name has that word, in mm. DIR is another built engine with its own
 // character maker, so the same command gives the numbers before and after a change. Needs bin/play and play-web. Distances are metres of the
@@ -207,27 +209,42 @@ function play({c,file,height,speed},name,look){
 }
 
 // People of a crowd take their poses from a sheet, as the shaders do.
-function crowd({c,file,height,speed},pace,count=24){
+function readCrowd({c,file,height},pace,visit,count=24){
   const text=scene(2,[[0,40,height,0,0],[0,-90,1,0,1],[30,30,height,0,0],[-8,0,1,0,1],[8,0,1,0,1],[0,9,1,0,1]],[player,null,null,[15,0,0,0,0,0,100,0],[15,0,0,0,0,0,100,0],[15,0,0,0,0,0,100,0]],
     `@crowd 1\n3 ${count} 1 4 5 6 0 30 ${Math.round(pace*10)} 40 10 0 0 50 0 0\n`);
   const g=new Game(open,pack('crowd',text,file));g.cast(new Map([[0,c]]));
-  const cast=new Cast(128).add(0,{joints:c.joints,frames:c.frames,takes:c.motions}),n=c.joints*12,sheets=new Map(),known=new Set(),people=[],one=new Measure(c);
+  const cast=new Cast(128).add(0,{joints:c.joints,frames:c.frames,takes:c.motions}),n=c.joints*12,sheets=new Map(),known=new Set();
   const sheet=g.figureSheet?.(0);if(sheet)cast.sheet(0,sheet);
+  const pose=code=>{
+    const data=sheets.get(code&3840),a=(code&255)*n,b=(code>>>12&255)*n,left=(code>>>20)/16;
+    if(!data)return null;
+    const rows=new Float32Array(n);
+    for(let k=0;k<n;k++)rows[k]=left?data[a+k]*(1-left)+data[b+k]*left:data[a+k];
+    return rows;
+  };
   for(let t=0;t<900;t++){
-    g.advance(0,0,0);g.settle(true);
+    if(!g.advance(0,0,0))throw Error('crowd stopped at tick '+g.tick);
+    g.settle(true);
     for(let i=0;i<g.rows.count;i++){
       const o=g.rows.pose(i,0),size=o.size*height;if(!(size>.5*height))continue;
-      const code=g.stroll(i,cast,0,height),left=(code>>>20)/16,row=code&4095,older=(code&3840)+(code>>>12&255);
+      const code=g.stroll(i,cast,0,height);
       cast.fillSheets(known,n,(first,data)=>sheets.set(first,data.slice()));
-      const at=k=>{const first=k&3840;return [sheets.get(first),(k-first)*n];},[A,a]=at(row),[B,b]=at(older);
-      if(!A)continue;
-      const rows=new Float32Array(n);for(let k=0;k<n;k++)rows[k]=left?A[a+k]*(1-left)+B[b+k]*left:A[a+k];
-      const p=people[i]??={m:new Measure(c)},me={x:o.x,y:o.y,z:o.z,yaw:Math.atan2(2*o.qy*o.qw,1-2*o.qy*o.qy)};
-      const gone=p.was?Math.hypot(me.x-p.was.x,me.z-p.was.z):0;p.m.tick=t;
-      const steady=left===0||older===row+1||older===row-row%256+48||older===row-row%256+160,turn=p.was?Math.abs(Math.atan2(Math.sin(me.yaw-p.was.yaw),Math.cos(me.yaw-p.was.yaw)))*120:0;
-      if(t>30)p.m.add(!steady?'crowd change':turn>.3?'crowd turn':(row&255)<48?'crowd stand':'crowd straight',rows,me,size,gone);p.was=me;
+      visit(i,{tick:g.tick,x:o.x,y:o.y,z:o.z,yaw:Math.atan2(2*o.qy*o.qw,1-2*o.qy*o.qy),size,code,
+        gait:g.rows.gait[i],age:g.rows.since[i],walk:g.rows.now.data[i*12+11]*o.size},pose);
     }
   }
+  return pose;
+}
+function crowd(model,pace){
+  const {c}=model,people=[],one=new Measure(c);
+  readCrowd(model,pace,(i,me,pose)=>{
+    const {size,code}=me,t=me.tick-1,left=(code>>>20)/16,row=code&4095,older=(code&3840)+(code>>>12&255);
+    const rows=pose(code);if(!rows)return;
+    const p=people[i]??={m:new Measure(c)};
+    const gone=p.was?Math.hypot(me.x-p.was.x,me.z-p.was.z):0;p.m.tick=t;
+    const steady=left===0||older===row+1||older===row-row%256+48||older===row-row%256+160,turn=p.was?Math.abs(Math.atan2(Math.sin(me.yaw-p.was.yaw),Math.cos(me.yaw-p.was.yaw)))*120:0;
+    if(t>30)p.m.add(!steady?'crowd change':turn>.3?'crowd turn':(row&255)<48?'crowd stand':'crowd straight',rows,me,size,gone);p.was=me;
+  });
   for(const label of ['crowd straight','crowd turn','crowd change','crowd stand']){
     const R=one.row(label);
     for(const p of people){
@@ -236,6 +253,102 @@ function crowd({c,file,height,speed},pace,count=24){
     }
   }
   return one.result();
+}
+
+// ---- Two ways of drawing one path ------------------------------------------
+// A scratch instance, using the normal scene's first actor. Only the pose
+// solver reads the rewritten transforms. Never feed them back into the rules.
+function individual({c,file,height,speed},Figures){
+  const [pace,items,parts]=SCENES(speed).normal,payload=pack('normal',scene(pace,items(height),parts),file);
+  const api=open(),input=api.blood_alloc(payload.length,16),state=api.blood_alloc(api.px_abi(1),16);
+  if(!(input>0&&state>0))throw Error('no room for individual solver');
+  new Uint8Array(api.memory.buffer,input,payload.length).set(payload);
+  // ABI 2, as in host.js. Tick is word 0. Object 0 starts at byte 72
+  // with x, y, z, yaw, scale (five doubles) then ID.
+  if(api.px_abi(0)!==2||api.px_abi(2)!==56||api.px_start(state,input,payload.length,1)!==1)throw Error('expected a playable ABI 2 scene');
+  const header=new Uint32Array(api.memory.buffer,state,32);
+  if(header[7]<1||header[28]!==1)throw Error('expected player 1 in the first slot');
+  const stage=Figures.open(api,input,payload.length,new Map([[0,c]]));
+  if(!stage?.count||!c.soles.length)throw Error('paired measurement needs a legged figure with identifiable feet');
+  return ({tick,x,y,z,yaw,size},reset)=>{
+    new Uint32Array(api.memory.buffer,state,1)[0]=tick;
+    new Float64Array(api.memory.buffer,state+72,5).set([x,y,z,yaw,size/height]);
+    stage.tick(state,0n,reset);
+    return stage.pose(1,x,y,z,yaw,size,1);
+  };
+}
+function contacts(c,rows,at){
+  if(!rows)throw Error('missing pose at tick '+at.tick);
+  return c.soles.map(vs=>{
+    let best;
+    for(const v of vs){
+      const p=world(skinned(c,rows,v),at,at.size);
+      if(!best||p[1]<best.p[1])best={p,v,pressed:p[1]<.001*at.size+.0005};
+    }
+    return best;
+  });
+}
+function paired(model,Figures,film){
+  const walker=+option('walker',16),start=+option('from',282),every=+option('every',5),frames=+option('frames',6);
+  const width=+option('wide',150),height=+option('high',230),view=+option('view',20);
+  if(film){
+    if(![walker,start,every,frames].every(Number.isSafeInteger)||walker<0||walker>=24||start<1||every<1||frames<1||start+(frames-1)*every>900)
+      throw Error('choose walker 0–23 and a strip within ticks 1–900');
+    if(![width,height].every(Number.isSafeInteger)||width<1||height<1||2*width*height*frames>8388608||!Number.isFinite(view))
+      throw Error('use positive whole dimensions up to 8388608 pixels per paired strip and a finite view angle');
+  }
+  const strip=film?new Strip(frames*2,width,height,view):null;
+  const {c}=model,tracks=[],groups=new Map(),solo=individual(model,Figures);
+  const sheet=readCrowd(model,Math.max(.4,model.speed*.8),(i,at)=>(tracks[i]??=[]).push(at));
+  for(const [i,track] of tracks.entries())if(track){
+    let last,old;
+    for(const at of track){
+      const reset=!last||last.tick+1!==at.tick,poses=[sheet(at.code),solo(at,reset)],feet=poses.map(rows=>contacts(c,rows,at));
+      if(strip&&i===walker&&at.tick>=start&&(at.tick-start)%every===0&&strip.n<frames*2)
+        for(const rows of poses)strip.add(c,rows,at,at.size,[]);
+      if(!reset&&at.tick>31&&at.size===last.size&&Math.hypot(at.x,at.z)<=8){
+        const dx=at.x-last.x,dz=at.z-last.z,d=Math.hypot(dx,dz),w=at.yaw-last.yaw;
+        const s=Math.sin(w),k=Math.cos(w),rate=Math.abs(Math.atan2(s,k))*120;
+        // See TURN in rows.js. Isolate blending and stopped walkers.
+        const label=at.age<18?'change':at.gait===1?'idle':rate>2?'sharp':rate>.3?'turn':'straight';
+        for(const [m,source] of ['sheet','individual'].entries()){
+          const key=label+' '+source;
+          if(!groups.has(key))groups.set(key,{label,source,pairs:0,metres:0,phase:0,slip:[],heights:[],noSpin:0,noBoth:0});
+          const r=groups.get(key);
+          r.pairs++;r.metres+=d;r.phase+=Math.abs(d-(at.walk-last.walk));
+          r.heights.push(1000*Math.min(...feet[m].map(f=>f.p[1])));
+          for(const [j,{p,v,pressed}] of old[m].entries()){
+            if(!pressed||!feet[m][j].pressed)continue;
+            // Follow one material point, even when a different toe is now lowest.
+            const q=world(skinned(c,poses[m],v),at,at.size),x=q[0]-p[0],z=q[2]-p[2];
+            const mm=1000*Math.hypot(x,z);
+            if(!Number.isFinite(mm))throw Error('invalid sole motion at tick '+at.tick);
+            r.slip.push(mm);
+            if(!r.worst||mm>r.worst.mm)r.worst={mm,walker:i,tick:at.tick,foot:j};
+            // Remove the displacement from rotating the previous contact about
+            // the actor. Then replace actual travel with a forward step of length d.
+            const a=p[0]-last.x,b=p[2]-last.z,u=x-((k-1)*a+s*b),v2=z-((k-1)*b-s*a);
+            r.noSpin+=1000*Math.hypot(u,v2);
+            r.noBoth+=1000*Math.hypot(u-dx+d*Math.sin(at.yaw),v2-dz+d*Math.cos(at.yaw));
+          }
+        }
+      }
+      last=at;old=feet;
+    }
+  }
+  if(!groups.size)throw Error('no nearby walkers');
+  if(strip){
+    if(!strip.n||strip.n!==frames*2)throw Error('choose a visible walker and tick range');
+    strip.save(film);
+  }
+  const round=x=>+x.toFixed(3);
+  return [...groups.values()].map(({label,source,pairs,metres,phase,slip,heights,noSpin,noBoth,worst})=>{
+    const perMetre=x=>metres>.5&&slip.length?round(x/metres):null;
+    return {model:model.name,label,source,pairs,contacts:slip.length,metres:round(metres),
+      mmPerM:perMetre(slip.reduce((s,d)=>s+d,0)),p95mm:slip.length?round(rank(slip,.95)):null,lowestP95mm:round(rank(heights,.95)),
+      noSpin:perMetre(noSpin),noSpinOrSide:perMetre(noBoth),distanceErrorMmPerM:metres>.5?round(1000*phase/metres):null,
+      worst:worst?{...worst,mm:round(worst.mm)}:null};
+  });
 }
 
 // ---- Film strips ----------------------------------------------------------
@@ -281,7 +394,13 @@ try{
   const usual=option('crew',models.length?'':'man,dog');models=[...usual.split(',').filter(Boolean).map(k=>crew[k]()),...models];
   for(const m of models)m.c=character(m.file);
   const film=option('film');
-  if(film){
+  if(args.includes('--paired')){
+    const {Figures}=await from('browser/play/figures.js'),rows=[],json=option('json');
+    if(!models.length)throw Error('choose a model for paired measurement');
+    for(const m of models)rows.push(...paired(m,Figures,m===models[0]?film:null));
+    for(const r of rows)console.log(r.model,r.label,r.source,r.pairs,'pairs',r.contacts,'contacts',r.metres,'m',r.mmPerM??'-','mm/m',r.p95mm??'-','mm p95',r.lowestP95mm,'mm height p95');
+    if(json)writeFileSync(json,JSON.stringify({rows},null,1)+'\n');
+  }else if(film){
     const [name,first]=FILMS[option('scene','walk')],every=+option('every',6),frames=+option('frames',12),start=+option('from',first),m=models[0],strip=new Strip(frames,+option('wide',170),+option('high',230),+option('view',20));
     let landed=-1,flew=false;const land=option('scene')==='land';
     play(m,name,f=>{

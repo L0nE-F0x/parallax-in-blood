@@ -34,7 +34,7 @@ int px_ask(int answers,int main,const char *text,size_t n) {
     if(s.pending || answers<2 || answers>ANSWERS || main<0 || main>=answers || !text ||
        !take_lines(text,n,ask.line[0],sizeof ask.line[0],2+answers)) return -1;
     ask.n=answers; ask.main=main;
-    s.pending=ASK; s.nhits=0; s.drag=false;
+    s.pending=ASK; s.choice=main; s.nhits=0; s.drag=false;
     return 0;
 }
 static int ask_action(int a) {

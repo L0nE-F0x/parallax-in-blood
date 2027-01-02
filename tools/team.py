@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 if __package__:
     from . import project_mcp as p
@@ -250,7 +251,26 @@ def tool(sdk, root, name, args):
         return {**result, **describe(token, patch), **delta}, image if args.get("include_image", True) else None
 
 
-def decide(sdk, root, token, revision, approve, *, structured=False):
+def check_panel_drafts(project, open_level):
+    """Recheck the open and proposed scenes with the final project lock held."""
+    files = project.files()
+    p.check(1 <= open_level <= len(files), "The open level changed. Close and reload before approving.")
+    for level in dict.fromkeys((open_level, project.level)):
+        # Match draft_name in recovery.blood. A draft belongs to the scene
+        # path, even if a different level moved to its previous position.
+        name = ".parallax-draft"
+        if len(files) > 1:
+            name += "-" + str(zlib.crc32(files[level - 1].encode("utf-8")))
+        try:
+            (project.root / name).lstat()
+        except FileNotFoundError:
+            continue
+        # Never inspect, replace or unlink the creator's file, including a
+        # broken symlink. Refresh still offers Reject on the pending proposal.
+        raise ValueError(f"Level {level} has a draft. Recover it or move {name} aside.")
+
+
+def decide(sdk, root, token, revision, approve, *, structured=False, panel_level=None):
     def report(text, result_revision, snapshot=None):
         if not structured:
             return text
@@ -277,6 +297,8 @@ def decide(sdk, root, token, revision, approve, *, structured=False):
             latest = p.Project(root).expect(revision).open(current.level)
             board = load(latest)
             lookup(board, token)
+            if panel_level is not None:
+                check_panel_drafts(latest, panel_level)
             p.storage(root / ".mcp-history", available=True)
             checkpoint = p.snapshot_name(latest, ".pxs")
             board["applying"] = {"token": token, "revision": revision, "time_ns": time.time_ns(),
@@ -341,6 +363,8 @@ def command(argv):
     if argv[1] == "show" and argv[3:] in ([], ["--image"], ["--difference"], ["--panel"]):
         return show(sdk, root, int(argv[2]), len(argv) == 4,
                     argv[-1] in ("--difference", "--panel"), argv[-1] == "--panel")
+    if len(argv) == 6 and argv[1] == "approve" and argv[4] == "--panel":
+        return ["OK", decide(sdk, root, argv[2], argv[3], True, panel_level=int(argv[5]))], None
     p.check(len(argv) == 4 and argv[1] in ("approve", "reject"), "Unexpected review command.")
     return ["OK", decide(sdk, root, argv[2], argv[3], argv[1] == "approve")], None
 

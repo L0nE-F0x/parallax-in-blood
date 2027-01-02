@@ -50,6 +50,12 @@ bool geometry_place(Geometry *g,const float *matrices,GLsizei instances) {
     return true;
 }
 
+void geometry_from(const Geometry *g,size_t instance) {
+    glBindBuffer(GL_ARRAY_BUFFER,g->matrices);
+    for(unsigned i=0;i<4;i++)
+        glVertexAttribPointer(3+i,4,GL_FLOAT,GL_FALSE,16*sizeof(float),(void*)(uintptr_t)((instance*16+4*i)*sizeof(float)));
+}
+
 void geometry_range(const Geometry *g,size_t first,GLsizei count,GLsizei instances) {
     if(first+(size_t)count>(size_t)g->count) return;
     glDrawElementsInstanced(GL_TRIANGLES,count,GL_UNSIGNED_INT,(void*)(uintptr_t)(first*sizeof(unsigned)),instances);

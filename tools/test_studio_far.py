@@ -256,13 +256,159 @@ wait 90
     assert call("check", revision=call("inspect")["revision"])["ok"]
     print("PASS Studio edits a large world beside an agent:", len(before), "to", len(planted), "things")
 
+    # Move the whole grove beyond Studio's 640 m view as the creator changes one tree.
+    # A new marker in the original square tells the script when the index has changed.
+    grove, marker = things(), []
 
-def run(sdk, scratch, output):
-    sys.path.insert(0, str(sdk / "tools"))
+    def relocate():
+        marker.extend(patched(dict(op="transform", ids=list(grove), dx=1024),
+                              dict(op="add", slot=slot, x=0, z=-12, height=2, yaw=0, name="Marker"))["added_ids"])
+
+    log = studio("relocate", START + find(kind) + f"""expect things 1
+tell far
+key 4
+wait 5
+expect dirty 1
+shot now
+until world {len(grove) + 1}
+wait 60
+expect things 0
+expect dirty 1
+expect draft 1
+shot moved-away
+ctrl S
+wait 90
+expect draft 0
+expect world {len(grove) + 1}
+shot moved-saved
+""" + END, relocate)
+    tree = int(next(line for line in log.splitlines() if line.startswith("far is ")).split()[-1])
+    assert "Another program removed" not in log and len(marker) == 1, (tree, marker)
+    found = call("query", revision=call("inspect")["revision"], x=512, z=0, radius=700, limit=128)
+    rows = [r for r in found["matches"] if "square" in r]
+    ids = sorted(r["id"] for r in rows)
+    assert ids == sorted([*grove, *marker]) and gone not in ids and hit not in ids, ids
+    assert set(things()) == set(marker), things()
+    for row in rows:
+        if row["id"] in marker:
+            continue
+        prior = grove[row["id"]]
+        height = round(prior["height"] * 100)
+        if row["id"] == tree:
+            height += max(1, (height + 10) // 20)
+        assert abs(row["x"] - prior["x"] - 1024) < .001 and row["z"] == prior["z"], (prior, row)
+        assert round(row["height"] * 100) == height, (prior, row)
+    assert tree in grove and call("check", revision=call("inspect")["revision"])["ok"]
+    print("PASS Studio kept the height edit on", tree, "after an agent moved", len(grove), "things 1024 m")
+
+    # Another session left a draft. In this already-open editor, save a move
+    # first, then recover the draft's height. F10 must not move the marker back.
+    focused = START + find(kind) + f"expect things 1\nexpect far {marker[0]}\n"
+    studio("interrupted-height", focused + "key 4\nwait 5\nexpect draft 1\ndie\n", dies=True)
+    draft, = project.glob(".parallax-draft*")
+    original = draft.read_bytes()
+
+    def before_recovery():
+        assert draft.read_bytes() == original
+        row = things()[marker[0]]
+        assert (row["x"], row["z"], row["height"]) == (1, -12, 2), row
+
+    log = studio("open-recovery", focused + """key Right
+wait 5
+ctrl S
+wait 90
+expect dirty 0
+expect draft 1
+shot now
+wait 90
+key F10
+wait 60
+expect dirty 1
+shot recovered-height
+ctrl Z
+wait 5
+expect dirty 0
+ctrl Y
+wait 5
+expect dirty 1
+ctrl S
+wait 90
+expect draft 0
+shot saved-height
+""" + END, before_recovery)
+    assert "Recovered unsaved edits" in log
+    row, = things().values()
+    assert row["id"] == marker[0] and (row["x"], row["z"], row["height"]) == (1, -12, 2.1), row
+    assert not draft.exists() and call("check", revision=call("inspect")["revision"])["ok"]
+    print("PASS F10 kept the saved move and recovered the earlier height across Undo, Redo and Save")
+
+    # Hand-edit just one ID and rebuild the index as described in WORLD.md.
+    # The many digits of the ID do not need a large or dense fixture.
+    import project_mcp as pm
+    import regions as rg
+    high = 1_500_000_000
+    with pm.lock(project, write=True):
+        world = rg.Regions(project)
+        changed = 0
+        for key in world.files():
+            region, _ = world.read(key)
+            for item in region.items:
+                if item["id"] == marker[0]:
+                    item["id"] = high
+                    rg.write(world.folder / rg.filename(key), region.encode())
+                    changed += 1
+        assert changed == 1
+        world.rebuild()
+        assert world.next_id == high + 1
+    assert set(things()) == {high}
+
+    def peer():
+        # Force an index refresh and reserve the very next ID in a distant square.
+        result = patched(dict(op="edit", id=high, height=3),
+                         dict(op="add", slot=slot, x=1024, z=120, height=2, yaw=0, name="Distant"))
+        assert result["added_ids"] == [high + 1], result["added_ids"]
+
+    studio("permanent", START + find(kind) + f"""expect things 1
+expect far {high}
+key Right
+wait 5
+expect dirty 1
+shot now
+until world {len(grove) + 2}
+wait 60
+expect far {high}
+shot permanent
+key N
+wait 6
+expect far {high + 2}
+expect dirty 1
+shot temporary
+ctrl Z
+wait 6
+expect dirty 1
+ctrl Y
+wait 6
+ctrl S
+wait 90
+expect draft 0
+expect world {len(grove) + 3}
+shot permanent-pair
+""" + END, peer)
+    pair = things()
+    assert set(pair) == {high, high + 2}, pair
+    assert (pair[high]["x"], pair[high]["z"], pair[high]["height"]) == (2, -12, 3), pair
+    assert pair[high + 2]["height"] == 3 and (pair[high + 2]["x"], pair[high + 2]["z"]) != (2, -12), pair
+    assert call("check", revision=call("inspect")["revision"])["ok"]
+    print("PASS Studio kept the peer's height, the local move and a distinct copy at high IDs")
+
+
+def run(sdk, scratch, output, *, app=None):
+    if str(sdk / "tools") not in sys.path:
+        sys.path.insert(0, str(sdk / "tools"))
     from test_project_mcp import Stdio
     library = scratch / "library"
     library.mkdir()
-    output.mkdir()
+    output.mkdir(parents=True)
     env = dict(PARALLAX_HOME=str(scratch / "home"), PARALLAX_PROJECTS=str(library), PARALLAX_SKIP_WELCOME="1",
                HOME=str(scratch), TMPDIR=str(scratch), XDG_DATA_HOME=str(scratch / "data"),
                XDG_CONFIG_HOME=str(scratch / "config"), XDG_CACHE_HOME=str(scratch / "cache"),
@@ -270,10 +416,12 @@ def run(sdk, scratch, output):
                BLOOD_TOOLCHAIN="local", BLOOD_OFFLINE="1", BLOOD_NO_VERDICT_CACHE="1",
                BLOOD_CACHE_DIR=os.environ.get("BLOOD_CACHE_DIR") or str(scratch / "blood"))
     with patch.dict(os.environ, env):
-        app = scratch / "app"
-        runpy.run_path(str(sdk / "tools/test_studio_squares.py"))["build"](sdk, app)
+        if app is None:
+            app = scratch / "app"
+            runpy.run_path(str(sdk / "tools/test_studio_squares.py"))["build"](sdk, app)
         # Saving goes through the tools for agents, which ask bin/play.
-        shutil.copy2(sdk / "bin/play", app / "bin/play")
+        if not (app / "bin/play").exists():
+            shutil.copy2(sdk / "bin/play", app / "bin/play")
         case = unittest.TestCase()
         try:
             check(Stdio(case, library), app, output, library)

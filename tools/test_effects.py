@@ -1,5 +1,6 @@
 """Effects of the author's own: a shield hit, a hit and a miss each answer with their own, alike on both players."""
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
@@ -157,6 +158,70 @@ class Effects(unittest.TestCase):
         self.assertTrue(self.call("check")["ok"])
         heavy = self.call("check", operations=[dict(op="effects", index=0, count=32, trail=5)])
         self.assertEqual([i["code"] for i in heavy["issues"]], ["effect_budget"], heavy["issues"])
+
+    @unittest.skipUnless(os.getenv("PARALLAX_MCP_GL_TEST") == "1" and (SDK / "bin" / ("player" + project.EXT)).is_file()
+                         and (os.getenv("PARALLAX_CHROME") or shutil.which("google-chrome-stable")),
+                         "Set PARALLAX_MCP_GL_TEST=1. Needs both desktop players and Chrome.")
+    def test_shield_break_shot_direction_and_hit_read_across_four_renderers(self):
+        try:
+            from PIL import Image, ImageStat
+        except ImportError:
+            self.skipTest("Needs Pillow")
+        self.build()
+        plan = self.work / "plan.json"
+        plan.write_text(json.dumps({"steps": [dict(ticks=2, x=100), dict(ticks=420, action=True)]}))
+        # In this view the protected player stands in the middle. They hit
+        # the eastern enemy at 47 and block the northern turret at 284.
+        def frames(ticks):
+            ref = None
+            args = SDK, project.Project(self.root), self.pack(), plan, 1, list(map(str, ticks)), (960, 540), self.work
+            for host in ("c", "blood", "webgl2", "webgpu"):
+                if host.startswith("web"):
+                    data = game_tools.browser_frames(*args, backend=host)
+                else:
+                    data = game_tools.native_frames(*args, player=host)
+                shots, state = {}, []
+                for row, raw in data:
+                    if host.startswith("web"):
+                        self.assertEqual(row["renderer"]["backend"], host)
+                    state.append((row["tick"], row["digest"]))
+                    with Image.open(io.BytesIO(raw)) as im:
+                        shots[row["tick"]] = im.convert("RGB")
+                self.assertEqual(list(shots), ticks, host)
+                if ref is None:
+                    ref = state
+                self.assertEqual(state, ref, host)
+                yield host, shots
+
+        def pixels(frame, area, test):
+            left, top, right, bottom = area
+            rgb = frame.load()
+            return sum(test(*rgb[x, y]) for y in range(top, bottom) for x in range(left, right))
+
+        # Broad colour ranges and a patch of the helmet away from the shot.
+        # Avoid the HUD, shadows and the pickup's temporary ground ring.
+        for host, shots in frames([24, 48, 282, 285]):
+            light = [ImageStat.Stat(shots[t].crop((761, 232, 787, 249))).mean[1] for t in (24, 48)]
+            self.assertGreater(light[1] - light[0], 60, host)
+
+            def rim(t):
+                return pixels(shots[t], (423, 244, 440, 280), lambda r, g, b: b > 175 and b > r + 44 and b > g + 15)
+
+            self.assertGreater(rim(282), 100, host)
+            self.assertLess(rim(285), 30, host)
+            self.assertGreater(pixels(shots[282], (601, 258, 673, 267),
+                                      lambda r, g, b: r > 120 and g > 100 and b < r - 26), 110, host)
+
+        self.call("patch", operations=[dict(op="game", camera="first_person")])
+        for host, shots in frames([283, 284, 285, 289]):
+            # The incoming projectile fills the lower edge. Its trail must
+            # not paint the screen red after a block with no health loss.
+            def red(t):
+                return pixels(shots[t], (0, 535, 960, 536), lambda r, g, b: r > 190 and r > g + 32 and r > b + 30)
+
+            self.assertGreater(red(283), 120, host)
+            for tick in (284, 285, 289):
+                self.assertLess(red(tick), 30, (host, tick))
 
     def test_repeated_hits_count_what_gives_way_and_both_players_agree(self):
         self.build()

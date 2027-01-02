@@ -322,7 +322,30 @@ static bool draw_gates(const float *pose, float time) {
     return true;
 }
 
+// The Hub and Workbench recreate the SDL window on every transition. Keep
+// its logical size for this process only. The drawable may be denser.
+static SDL_Point studio_window;
+
+static void studio_open_size(int *w,int *h) {
+    // Offscreen windows have no desktop work area to fit.
+    if(!strcmp(SDL_GetCurrentVideoDriver(),"offscreen")) return;
+    if(studio_window.x) { *w=studio_window.x; *h=studio_window.y; }
+    // A compositor may send its first resize only after the first swap.
+    SDL_DisplayID display=SDL_GetPrimaryDisplay();
+    SDL_Rect area;
+    if(display && (SDL_GetDisplayUsableBounds(display,&area) || SDL_GetDisplayBounds(display,&area))) {
+        *w=SDL_max(800,SDL_min(*w,area.w));
+        *h=SDL_max(450,SDL_min(*h,area.h));
+    }
+}
+
 void px_close(void) {
+    if(app.window && app.windowed && studio_active() &&
+       !(SDL_GetWindowFlags(app.window)&(SDL_WINDOW_FULLSCREEN|SDL_WINDOW_MINIMIZED))) {
+        int w,h;
+        if(SDL_GetWindowSize(app.window,&w,&h) && w>=800 && h>=450)
+            studio_window=(SDL_Point){SDL_min(w,3840),SDL_min(h,2160)};
+    }
     passes_close(app.passes);
     if(app.present) {
         present_report(app.present,stderr);
@@ -389,7 +412,10 @@ int px_open(int mode,int quality,int cap,int width,int height,const float *stars
     SDL_WindowFlags flags=SDL_WINDOW_OPENGL;
     if(!app.windowed) flags|=SDL_WINDOW_HIDDEN;
     if(interactive) flags|=SDL_WINDOW_RESIZABLE;
-    if(mode==3) flags|=SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if(mode==3) {
+        flags|=SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        studio_open_size(&width,&height);
+    }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,4);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,force_gl41?1:3);
     app.window=SDL_CreateWindow("Parallax",width,height,flags);
@@ -1142,6 +1168,11 @@ upload_panel:
     ui_end();
     app.hud_key=key;
     return true;
+}
+
+int px_lines(void) {
+    int w=0,h=0;
+    return SDL_GetWindowSizeInPixels(app.window,&w,&h) && h>0?h:1080;
 }
 
 double px_aspect(void) {

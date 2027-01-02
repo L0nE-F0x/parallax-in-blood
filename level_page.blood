@@ -223,8 +223,17 @@ priv fn level_ask(mut t:Sheet,w:LevelWish,main:i32,lines:Vec<str>) needs { Deskt
     else { notify_studio("Finish the open question first. Nothing was changed.") }
 }
 
+// Presence is a hint, never permission to apply a draft. The recovery
+// commands still lock and validate both versions before changing the scene.
+priv fn draft_hint(p:Project) -> bool needs { std.sys.Fs } {
+    let file=std.sys.Fs.lstat(std.path.join(p.root,draft_name(p))) ?? return false
+    (file.kind is .File) && file.len>0 && file.len<=DRAFT_LIMIT
+}
+
 priv fn draft_tell(p:Project) needs { Desktop,std.sys.Fs } {
-    if (try std.sys.Fs.lstat(std.path.join(p.root,draft_name(p)))) is .Ok {
+    let available=draft_hint(p)
+    Desktop.draft_available(if available { 1i32 } else { 0i32 })
+    if available {
         notify_studio("Local draft found. {recover} restores matching edits. {undo} undoes recovery.")
     }
 }

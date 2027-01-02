@@ -65,7 +65,9 @@ function envelope(magic,payload){
     unwrap(bytes,least=0,extra=0){
       if(!(bytes instanceof Uint8Array)||bytes.length<=HEAD+least||bytes.length>HEAD+least+extra+MAX_STATE)return null;
       for(let i=0;i<8;i++)if(bytes[i]!==magic.charCodeAt(i))return null;
-      const rest=bytes.slice(HEAD),digest=seal(rest);
+      // A Node Buffer's slice aliases its parent, sometimes with a nonzero
+      // offset. Own the validated bytes just as we do for a browser array.
+      const rest=new Uint8Array(bytes.subarray(HEAD)),digest=seal(rest);
       for(let i=0;i<32;i++)if(bytes[8+i]!==digest[i])return null;
       return rest;
     }
@@ -261,63 +263,109 @@ const SPARES=5;
 export function vault(name,form,storage=()=>globalThis.localStorage){
   const key='parallax.play.'+name+'.save',facts='parallax.play.'+name+'.profile';
   const attempt=(fn,otherwise)=>{try{return fn(storage())??otherwise;}catch{return otherwise;}};
-  const stored=()=>{
-    const out={best:0,wins:0,bestTime:0,muted:false};
-    attempt(s=>{
-      const saved=JSON.parse(s.getItem(facts));
-      for(const k of ['best','wins','bestTime'])if(Number.isSafeInteger(saved?.[k])&&saved[k]>=0)out[k]=saved[k];
-      if(typeof saved?.muted==='boolean')out.muted=saved.muted;
-    });
+  const blank=()=>({best:0,wins:0,bestTime:0,muted:false});
+  const stored=()=>attempt(s=>{
+    // A missing or malformed profile can start fresh. A failed read could
+    // hide a valid record from a different tab, so never write over it.
+    const text=s.getItem(facts),out=blank();
+    let saved;
+    try{saved=JSON.parse(text);}catch{return out;}
+    for(const k of ['best','wins','bestTime'])if(Number.isSafeInteger(saved?.[k])&&saved[k]>=0)out[k]=saved[k];
+    if(typeof saved?.muted==='boolean')out.muted=saved.muted;
     return out;
-  };
+  },null);
   // Another tab may play the same game. Its records join ours, and its wins are
   // added to ours. Sound is a choice of this tab until this tab changes it.
-  const profile=stored();
-  let known={...profile};
+  const profile=stored()??blank();
+  let known={...profile},recordWarning='',mutePending=false;
   const refresh=()=>{
     const now=stored(),faster=(a,b)=>a&&b?Math.min(a,b):a||b;
-    profile.wins=Math.max(profile.wins,now.wins+profile.wins-known.wins);
+    if(!now)return null;
+    // Keep local wins outside the confirmed total until setItem succeeds.
+    // Repeated refreshes after a full disk must neither lose nor count them twice.
+    const pending=profile.wins-known.wins;
+    known.wins=Math.max(known.wins,now.wins);
+    profile.wins=Math.min(Number.MAX_SAFE_INTEGER,known.wins+pending);
     profile.best=Math.max(profile.best,now.best);profile.bestTime=faster(profile.bestTime,now.bestTime);
-    known={...known,wins:profile.wins};
     return now;
   };
   // The volumes belong to the person: every game of this site shares them, in
   // the text that the desktop player keeps, four numbers from 0 to 10.
   const loud='parallax.play.volumes',four=/^(?:(?:10|\d) ){3}(?:10|\d)$/;
-  let locked=false;
+  // A tab may still be playing or paused when another tab saves or
+  // finishes. Only change the bytes we saw. null means an empty slot,
+  // undefined means a failed read or conflict until the next title check.
+  let seen=null,warning='';
+  const get=s=>s.getItem(key)||null;
+  const current=s=>{
+    if(get(s)===seen)return true;
+    seen=undefined;
+    warning='The save changed elsewhere. Reopen this game for the latest run.';
+    return false;
+  };
+  const update=(prepare,failure)=>{
+    if(seen===undefined)return false;
+    warning=failure;
+    return attempt(s=>{
+      if(!current(s))return false;
+      const next=prepare(s);
+      // A backup may have needed several storage calls.
+      if(!current(s))return false;
+      if(next===null)s.removeItem(key);else s.setItem(key,next);
+      seen=next;warning='';
+      return true;
+    },false);
+  };
   return {
     profile,refresh,
+    get warning(){return warning;},
     volumes:attempt(s=>{const text=s.getItem(loud);return four.test(text)?text.split(' ').map(Number):null;},[10,10,10,10]),
     keepVolumes(values){attempt(s=>s.setItem(loud,values.join(' ')));},
+    get recordWarning(){return recordWarning;},
     remember(){
-      const now=refresh(),muted=profile.muted===known.muted?now.muted:profile.muted;
-      attempt(s=>s.setItem(facts,JSON.stringify({...profile,muted})));known={...profile};
-    },
-    write(state){return !locked&&attempt(s=>{s.setItem(key,encode(form.pack(state)));return true;},false);},
-    read(){return attempt(s=>{const text=s.getItem(key);return text&&form.unpack(decode(text));},null);},
-    clear(){if(!locked)attempt(s=>s.removeItem(key));},
-    owns:name=>name===key,
-    // Put a save nobody could open where no later save reaches it. True when
-    // there was one. Storage may be full, so the text moves instead of being
-    // copied, and if even that fails this visit saves nothing at all.
-    setAside(){
-      return attempt(s=>{
-        const text=s.getItem(key);
-        if(!text)return false;
-        const spares=Array.from({length:SPARES},(_,i)=>key+'.kept.'+(i+1));
-        if(spares.some(k=>s.getItem(k)===text)){s.removeItem(key);return true;}
-        locked=true;
-        let free=spares.findIndex(k=>s.getItem(k)===null);
-        if(free<0){
-          // Every update of a game can leave one behind. The oldest goes.
-          const rest=spares.slice(1).map(k=>s.getItem(k));
-          for(const k of spares)s.removeItem(k);
-          rest.forEach((t,i)=>s.setItem(spares[i],t));free=SPARES-1;
-        }
-        s.removeItem(key);
-        try{s.setItem(spares[free],text);locked=false;}catch{s.setItem(key,text);}
+      // Two toggles across a failed write can bring us back to the last
+      // confirmed value. That is still an explicit choice in this tab.
+      if(profile.muted!==known.muted)mutePending=true;
+      const now=refresh();
+      if(now&&attempt(s=>{
+        const muted=mutePending?profile.muted:now.muted;
+        s.setItem(facts,JSON.stringify({...profile,muted}));
         return true;
-      },false);
+      },false)){
+        known={...profile};recordWarning='';mutePending=false;return true;
+      }
+      recordWarning='Records not saved. Check site storage and return to the title to retry.';
+      return false;
+    },
+    write(state){return update(()=>encode(form.pack(state)),'Progress not saved. Allow site storage or free space, then pause again.');},
+    read(){
+      seen=undefined;warning='Cannot read your save. Allow site storage and reopen this game.';
+      return attempt(s=>{
+        seen=get(s);warning='';
+        return seen&&form.unpack(decode(seen));
+      },null);
+    },
+    clear(){return update(()=>null,'Cannot clear the finished run. Check site storage.');},
+    owns:name=>name===key,
+    // Move only what read() just refused. Copy before clearing the slot.
+    // On failure leave the original in place and stop writing over it.
+    setAside(){
+      if(!seen)return false;
+      const moved=update(s=>{
+        const spares=Array.from({length:SPARES},(_,i)=>key+'.kept.'+(i+1));
+        const old=spares.map(k=>s.getItem(k));
+        if(!old.includes(seen)){
+          // Shift toward the oldest slot, overwriting only the oldest or
+          // an entry already copied. A retry collapses any duplicate left
+          // by an interrupted shift before deciding what to retire.
+          const keep=[...new Set(old.filter(v=>v!==null)),seen].slice(-SPARES);
+          keep.forEach((v,i)=>{if(old[i]!==v)s.setItem(spares[i],v);});
+        }
+        return null;
+      },'Earlier save kept. Free site storage and reopen this game to save again.');
+      if(seen===undefined)return false; // Another tab changed it.
+      if(!moved)seen=undefined;
+      return true;
     }
   };
 }

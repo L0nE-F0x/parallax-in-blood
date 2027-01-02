@@ -149,6 +149,15 @@ priv fn stable_scene(text:str) -> bool {
     text.starts_with("PARALLAX 4\n") || text.starts_with("PARALLAX 5\n") || text.starts_with("PARALLAX 6\n")
 }
 
+// A newer saved scene can leave less room for local world edits. Check
+// before joining the strings so this failure has its own recovery advice.
+priv fn combine_space(header:u64,scene:u64,world:u64) -> str {
+    if header>DRAFT_LIMIT || scene>DRAFT_LIMIT-header || world>DRAFT_LIMIT-header-scene {
+        return "Draft exceeds 1 MiB. Keep Studio open. Undo only edits you can repeat by hand, then Reload."
+    }
+    ""
+}
+
 // The caller holds the same lock as Save and MCP. Only the draft changes
 // on disk. A successful Combine establishes a new undo boundary at the exact
 // version read here, so Undo cannot roll back the other editor's work.
@@ -174,20 +183,29 @@ priv fn project_combine(mut p:Project,mut j:Journey,mut draft:Draft) -> str need
     if validated_layout(j,text,true,p.slots) is .None || !valid_game_scene(p.manifest,result.scene) {
         return "These edits would make an invalid scene. Review the changes and retry."
     }
-    // Selection and the ID high water mark are not edits.
+    // Keep unsaved world edits in the same draft and Undo step, even if
+    // every local level edit is already on disk.
+    let far=far_draft(p,j)
+    // Compare with both ID reservations in place. Keep the saved counters
+    // themselves faithful to the file when establishing the new base.
     saved.scene.selected=result.scene.selected
     saved.scene.none=result.scene.none
     saved.scene.active=result.scene.active
     let saved_next=saved.scene.next_id
-    saved.scene.next_id=result.scene.next_id
-    let changed=text!=encode_project_scene(saved.scene,settings,p.slots)
+    let saved_rule=saved.scene.game.next_rule_id
+    retain_scene_ids(result.scene,mut saved.scene)
+    let changed= !far.is_empty() || text!=encode_project_scene(saved.scene,settings,p.slots)
     saved.scene.next_id=saved_next
+    saved.scene.game.next_rule_id=saved_rule
     if !project_matches(p) || project_text(p.root,p.scene,PROJECT_SCENE_BYTES)!=.Some(original.clone()) {
         return "The project changed again. Retry Combine."
     }
     if changed {
         let data=draft_base(p,original)
+        let problem=combine_space(data.len(),text.len(),far.len())
+        if !problem.is_empty() { return problem }
         data.push(text)
+        data.push(far)
         if !draft_store(mut draft,p,move data) { return "Cannot update the draft. Check for another editor or a full disk." }
     } else {
         // Even when all local changes have landed, never silently accept a

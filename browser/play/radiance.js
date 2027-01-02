@@ -56,11 +56,14 @@ fn covered(low:f32,high:f32,part:f32)->u32 {
   let own=normalOf(q);
   let n=normalize(own+v*max(0.,.15-dot(own,v)));
   let far=metresAway(depth);
-  let wide=min(.5*size.y*REACH_M/(length(frame.rays[1].xyz)*far),.25*size.y);
+  // One texel in metres at the receiving surface.
+  let fine=2.*far*length(frame.rays[1].xyz)/size.y;
+  // The search stops at a quarter of the picture height. In close-ups
+  // a bright edge much farther back must not light the foreground.
+  let reach=min(REACH_M,.25*size.y*fine);
+  let wide=reach/fine;
   if(wide<2.){textureStore(result,q,vec4f(0.,0.,0.,1.));return;}
   let grain=lattice(q);
-  // What is thinner than a texel comes and goes. It must not darken anything.
-  let fine=2.*far*length(frame.rays[1].xyz)/size.y;
   let brightest=6./exposure();
   var open=0.;
   var weight=0.;
@@ -87,7 +90,10 @@ fn covered(low:f32,high:f32,part:f32)->u32 {
         let long2=dot(gap,gap);
         if(long2<1e-6){continue;}
         let away=sqrt(long2);
-        let keep=(1.-smoothstep(.45*REACH_M,REACH_M,away))*smoothstep(1.,3.5,away/fine);
+        // A surface can still block the sky beyond the range of its
+        // reflected light. Keep that coverage stable as the camera moves.
+        let cover=1.-smoothstep(.45*REACH_M,REACH_M,away);
+        let keep=cover*smoothstep(1.,3.5,away/fine);
         if(keep<=0.){continue;}
         let front=acos(clamp(dot(gap,v)/away,-1.,1.));
         let behind=gap-v*THICK_M;
@@ -98,7 +104,10 @@ fn covered(low:f32,high:f32,part:f32)->u32 {
           // A surface only lights what its front can see.
           let faces=smoothstep(0.,.2,-dot(normalOf(p),gap)/away);
           let sent=textureLoad(nearLight,p,0).rgb;
-          light+=long*f32(countOneBits(sectors))/32.*faces*min(sent,vec3f(brightest));
+          // The sector already includes cover. Replace its distance
+          // falloff for light only. keep > 0 guarantees cover > 0.
+          let bounce=(1.-smoothstep(.45*reach,reach,away))/cover;
+          light+=bounce*long*f32(countOneBits(sectors))/32.*faces*min(sent,vec3f(brightest));
           taken|=sectors;
         }
       }

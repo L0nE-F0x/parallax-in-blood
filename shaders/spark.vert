@@ -2,7 +2,7 @@
 // Game effects. Three vec4 per instance: centre and size, colour and
 // strength, then kind, angle and stretch. Kinds: 0 light, 1 shard, 2 ground
 // ring, 3 ground glow, 4 beam, 5 smoke, 6 droplet, 7 landing ripple,
-// 10 broken ring, 11 padlock, 12 tapered spark.
+// 10 broken ring, 11 padlock, 12 tapered spark, 13 shield, 14 shot trail.
 uniform mat3 basis;
 uniform vec3 eye;
 uniform float aspect,lens;
@@ -36,7 +36,7 @@ void main() {
     // side, or the ground would cut them off in a straight line. Marks on the
     // ground take a depth 12 cm nearer, or a thin carpet or meadow in the same
     // place would make them flicker.
-    float near=kind==0 || kind==5?a.w:kind==2 || kind==3 || kind==7 || kind==10?.12:0.;
+    float near=kind==0 || kind==5 || kind==13 || kind==14?a.w:kind==2 || kind==3 || kind==7 || kind==10?.12:0.;
     float pull=p.z>.5?p.z/max(p.z-near,.21):1.;
     gl_Position=vec4(p.x/(aspect*lens),p.y/lens,p.z*1.00002-.20*pull,p.z);
 }

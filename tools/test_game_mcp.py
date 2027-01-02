@@ -2229,7 +2229,7 @@ class PlayTests(GameCase):
     def test_a_game_is_measured_while_it_runs(self):
         """An exported game was once told that it has no running game."""
         spread = {"median": 1.5, "p95": 4.0, "max": 9.0}
-        told = {"load_ms": 80, "frames": 270, "digest": "x", "rules_ms": {**spread, "p95": 1.0}, "draw_ms": spread, "gpu_ms": None}
+        told = {"load_ms": 80, "frames": 270, "digest": "x", "rules_ms": {**spread, "median": .5, "p95": 1.0}, "draw_ms": spread, "gpu_ms": None}
         rev, seen = self.call("inspect")["revision"], []
 
         def run(command, **_):
@@ -2241,9 +2241,40 @@ class PlayTests(GameCase):
                 self.assertEqual((result["frames"], result["frame_ms"], result["camera"]), (270, spread, {"shot": "play"}))
                 self.assertEqual(result["renderer"], "GL 4.6 Test card")
                 self.assertTrue(result["within_budget"])
+                self.assertNotIn("idle_frames", result)  # Earlier report without a tick count or status.
             self.assertFalse(self.call("profile", revision=rev, budget_ms=4)["within_budget"])  # Rules and drawing together
-            told["draw_ms"] = None
-            self.assertIn("could not measure", self.refuse("profile", revision=rev))
+            with patch.dict(told, ticks=120, status="lost"):
+                old = self.call("profile", revision=rev, budget_ms=4)
+                self.assertEqual((old["idle_frames"], old["within_budget"]), (240, False))
+                self.assertIn("within_budget", old["budget_note"])
+            # One game's two p95s add up to 5 but they occur in different frames.
+            told.update(ticks=600, status="playing", combined_ms=dict(median=2, p95=4, p99=8, max=18), hitches_over_16_67_ms=1,
+                        renderer=dict(triangles=1432, calls=4, full_triangles=3200))
+            current = self.call("profile", revision=rev, budget_ms=4)
+            self.assertTrue(current["within_budget"])
+            self.assertEqual(current["combined_ms"], told["combined_ms"])
+            self.assertEqual(current["hitches_over_16_67_ms"], 1)
+            self.assertEqual(current["last_frame_models"], told["renderer"])
+            self.assertFalse(self.call("profile", revision=rev, budget_ms=3)["within_budget"])
+            self.assertEqual(current["idle_frames"], 0)
+            self.assertNotIn("budget_note", current)
+            for ticks, status, idle in ((1, "won", 270), (60, "lost", 270), (61, "won", 269),
+                                        (598, "lost", 1), (599, "won", 0), (600, "lost", 0)):
+                with patch.dict(told, ticks=ticks, status=status):
+                    row = self.call("profile", revision=rev, budget_ms=4)
+                    self.assertEqual((row["ticks"], row["status"], row["idle_frames"]), (ticks, status, idle))
+                    self.assertEqual((row["frames"], row["within_budget"]), (270, True))
+                    self.assertEqual("budget_note" in row, ticks < 600)
+                    if ticks < 600:
+                        self.assertIn("within_budget", row["budget_note"])
+            for key, bad in (("draw_ms", None), ("combined_ms", {"p95": 4}), ("hitches_over_16_67_ms", 271),
+                             ("ticks", True), ("ticks", -1), ("ticks", 601), ("ticks", 599), ("status", "unknown"),
+                             ("renderer", {"triangles": 800, "calls": 3, "full_triangles": 799}),
+                             ("frames", True), ("load_ms", float("inf")), ("gpu_ms", {**spread, "max": float("nan")}),
+                             ("draw_ms", {**spread, "p99": 3}), ("load_ms", 10 ** 400),
+                             ("renderer", {"triangles": -1, "calls": 0}), ("renderer", {"triangles": 2**32, "calls": 0})):
+                with patch.dict(told, {key: bad}):
+                    self.assertIn("could not measure", self.refuse("profile", revision=rev))
         self.assertEqual({c[1] for c in seen}, {"--game-report"})
         self.assertIn("1920x1080", seen[2])
 
@@ -2750,8 +2781,11 @@ class ExportTests(GameCase):
 
     def test_the_release_lists_every_file_the_tools_load(self):
         self.assertEqual(pack.unreachable(SDK, pack.REQUIRED), [])
+        # Build the last name in parts so this test itself cannot satisfy the
+        # check for the SDK-relative path used by test_code_tools.py.
         for name in ("tools/game_scene.py", "tools/play_check.mjs", "tools/web_inspect.mjs", "browser/crew/glb.js",
-                     "browser/arcade/index.html", "browser/guest/vale.wasm"):
+                     "browser/arcade/index.html", "browser/guest/vale.wasm",
+                     "browser/play/checks/" + "land-restart.cjs"):
             self.assertEqual(pack.unreachable(SDK, [n for n in pack.REQUIRED if n != name]), [name])
 
     def test_the_release_names_no_home_folder(self):
@@ -2840,6 +2874,20 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual((motion["from"], motion["to"], motion["frames"]), (12, 36, 12))
         self.assertEqual(motion["costs"]["intervalMs"]["n"], 11)
         self.assertEqual(motion["costs"]["cpuMs"]["n"], 12)
+        models = motion["models"]
+        self.assertLessEqual(models["minTriangles"], browser["renderer"]["triangles"])
+        self.assertGreaterEqual(models["peakTriangles"], browser["renderer"]["triangles"])
+        slowest = motion["gpu"]["slowest"]
+        if motion["gpu"]["samples"]:
+            self.assertIn(slowest["tick"], range(14, 37, 2))
+            self.assertEqual(slowest["sceneMs"], motion["costs"]["sceneMs"]["max"])
+            self.assertLessEqual(models["minTriangles"], slowest["triangles"])
+            self.assertLessEqual(slowest["triangles"], models["peakTriangles"])
+            self.assertLessEqual(slowest["triangles"], slowest["full_triangles"])
+            self.assertLessEqual(slowest["calls"], models["peakCalls"])
+            self.assertGreater(slowest["stageBytes"], 0)
+        else:
+            self.assertIsNone(slowest)
         self.assertTrue(seen["inspect"]["checkpoint"]["browser"]["same_bytes"])
         self.assertEqual(self.call("inspect")["revision"], self.base["revision"])
 

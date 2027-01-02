@@ -58,7 +58,7 @@ It excludes personal imports, other layouts, editor saves, build products, model
 
 ## Rebuild from a clean extraction
 
-Blood 0.0.26 warns about optimized builds with Clang 23.1.5. Linux Beta 3 was built with Clang 22.1.8. On a system with several versions, set `BLOOD_CC` to the absolute path of the chosen Clang driver and put that same driver first on `PATH` for the C checks. Keep the driver version fixed for byte comparisons of native and Wasm builds.
+Blood 0.0.26 warns about optimized builds with Clang 23.1.5. Linux Beta 4 uses Clang 22.1.8. On a system with several versions, set `BLOOD_CC` to the absolute path of the chosen Clang driver and put that same driver first on `PATH` for the C checks. Keep the driver version fixed for byte comparisons of native and Wasm builds.
 
 Use an empty destination. The Linux build needs Blood 0.0.26 with its matching standard library, GNU Make, Clang, SDL3, OpenGL 4.1 or later and the corresponding development headers. The archive does not bundle the compiler. Point `CACHE` to a writable directory **outside the entire Git checkout**. Blood refuses a cache inside a checkout, including one under `bin/`. Replace both paths with your own.
 

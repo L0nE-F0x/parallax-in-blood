@@ -217,9 +217,7 @@ priv fn history_stage(p:Project,mut j:Journey,mut draft:Draft,older:str) -> str 
         return "Show and unlock object #${item.id} in the Outliner before changing it."
     }
     combine_selection(j.editor.scene,mut scene)
-    // Undo, redo and a crash-recovered draft must all keep both ID ranges.
-    scene.next_id=std.num.max(scene.next_id,j.editor.scene.next_id)
-    scene.game.next_rule_id=std.num.max(next_rule(scene.game),next_rule(j.editor.scene.game))
+    retain_scene_ids(j.editor.scene,mut scene)
     let text=encode_project_scene(scene,settings,p.slots)
     if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None {
         return "The snapshot cannot be saved with the current model slots and object IDs."

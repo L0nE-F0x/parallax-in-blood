@@ -57,6 +57,15 @@ export class Batch{
     data.set(this.data);this.data=data;this.capacity*=2;
     if(this.ids){const ids=new Uint32Array(this.ids.length*2);ids.set(this.ids);this.ids=ids;}
   }
+  // If a shorter list cannot hold this frame, keep its rows on the full model.
+  append(other){
+    const first=this.count;
+    while(first+other.count>this.capacity)this.grow();
+    this.data.set(other.data.subarray(0,other.count*ROW),first*ROW);
+    if(this.ids)this.ids.set(other.ids.subarray(0,other.count*2),first*2);
+    if(other.bearer>=0)this.bearer=first+other.bearer;
+    this.count+=other.count;
+  }
 }
 // Sprites and floor marks. A full pool drops new ink instead of growing.
 export class Ink{
@@ -315,7 +324,7 @@ export class Stage extends SceneStage{
     this.filter=this.aniso?Math.min(4,gl.getParameter(this.aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)):1;
     for(const ink of [this.decals,this.sprites])this.#ink(ink);
     this.#scatter();
-    for(const batch of this.batches)this.#upload(batch);
+    this.batches=this.batches.filter(batch=>this.#upload(batch));
     if(this.stats.profile)this.timer=new SceneTimer(gl,this.stats.profile);
   }
   // Light, haze and lamps as on the desktop. Phones and the lowest quality keep the plain picture.
@@ -395,7 +404,8 @@ export class Stage extends SceneStage{
   }
   add(batch){
     if(this.cinema){batch.box=boxOf(batch.parts);batch.posed=batch.parts.some(p=>p.geometry.skin);}
-    this.#upload(batch);this.batches.push(batch);return batch;}
+    if(!this.#upload(batch))return null;
+    this.batches.push(batch);return batch;}
   // How far the wind bends this model, 1 as usual.
   bend(batch,sway){batch.sway=sway;}
   // Hollows are rare. The ground, its grass and the water learn of them with the first,
@@ -452,10 +462,29 @@ export class Stage extends SceneStage{
     gl.depthMask(true);gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);gl.depthMask(false);
     s.upload+=count*QUAD*4;s.calls++;s.triangles+=2*count;
   }
+  #release({arrays,buffers}){
+    const gl=this.gl;
+    gl.bindVertexArray(null);gl.bindBuffer(gl.ARRAY_BUFFER,null);
+    for(const vao of arrays)gl.deleteVertexArray(vao);
+    for(const buffer of buffers)gl.deleteBuffer(buffer);
+  }
+  #failed(batch,error,drawing=false){
+    if(!batch.unavailable)throw error;
+    batch.gpu=null;batch.unavailable(drawing);
+    console.warn('Keeping the available model detail. '+error.message);
+    return false;
+  }
   #upload(batch){
-    // Prepare all maps before allocating geometry. A later failure releases
-    // only this batch's new textures, preserving those already in use.
-    const gl=this.gl,added=[],maps=[];
+    // Publish only a complete batch. On failure keep shared maps and the
+    // original model, including during context restoration.
+    const gl=this.gl,added=[],maps=[],arrays=[],buffers=[];
+    const take=(list,object)=>{
+      if(!object){
+        const error=gl.getError(),why=error===gl.NO_ERROR?'':'WebGL error '+error+'. ';
+        throw new Error(why+'Cannot create model geometry. Use fewer or smaller models.');
+      }
+      list.push(object);return object;
+    };
     try{
       for(const {material:m} of batch.parts){
         const color=m.map&&this.#texture(m.map,false,added);
@@ -465,26 +494,31 @@ export class Stage extends SceneStage{
         const mask=(color?1:0)|(normal?2:0)|(surface?4:0)|(emission?8:0)|(color&&m.holes?16:0);
         maps.push({color,normal,surface,emission,mask});
       }
+      const buffer=take(buffers,gl.createBuffer()),bytes=batch.data.byteLength;
+      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,bytes,gl.DYNAMIC_DRAW);
+      const parts=batch.parts.map(({geometry,material},i)=>{
+        const {skin}=geometry,{vertices,indices}=vertexData(skin?{...geometry,p:skin.p,n:skin.n}:geometry);
+        const vao=take(arrays,gl.createVertexArray()),shape=take(buffers,gl.createBuffer());
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER,shape);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
+        for(const [j,n,o] of [[0,3,0],[1,3,12],[2,3,24],[3,2,36]]){gl.enableVertexAttribArray(j);gl.vertexAttribPointer(j,n,gl.FLOAT,false,44,o);}
+        gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+        for(let j=0;j<5;j++){gl.enableVertexAttribArray(j+4);gl.vertexAttribPointer(j+4,4,gl.FLOAT,false,ROW*4,j*16);gl.vertexAttribDivisor(j+4,1);}
+        rows(gl,80,ROW*4);if(skin)take(buffers,attach(gl,skin));
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,take(buffers,gl.createBuffer()));gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+        return {vao,material,count:indices.length,type:indices.BYTES_PER_ELEMENT===2?gl.UNSIGNED_SHORT:gl.UNSIGNED_INT,...maps[i]};
+      });
+      const error=gl.getError();
+      if(error!==gl.NO_ERROR)throw new Error('WebGL error '+error+' loading model geometry. Use fewer or smaller models.');
+      batch.gpu={buffer,bytes,parts,arrays,buffers};
+      this.stats.geometries+=parts.length;this.stats.textures+=added.length;
+      return true;
     }catch(error){
+      this.#release({arrays,buffers});
       for(const [cache,image,t] of added){cache.delete(image);gl.deleteTexture(t);}
-      throw error;
+      return this.#failed(batch,error);
     }
-    this.stats.textures+=added.length;
-    const buffer=gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,batch.data.byteLength,gl.DYNAMIC_DRAW);
-    batch.gpu={buffer,bytes:batch.data.byteLength,parts:batch.parts.map(({geometry,material},i)=>{
-      const {skin}=geometry,{vertices,indices}=vertexData(skin?{...geometry,p:skin.p,n:skin.n}:geometry),vao=gl.createVertexArray(),shape=gl.createBuffer();
-      gl.bindVertexArray(vao);
-      gl.bindBuffer(gl.ARRAY_BUFFER,shape);gl.bufferData(gl.ARRAY_BUFFER,vertices,gl.STATIC_DRAW);
-      for(const [j,n,o] of [[0,3,0],[1,3,12],[2,3,24],[3,2,36]]){gl.enableVertexAttribArray(j);gl.vertexAttribPointer(j,n,gl.FLOAT,false,44,o);}
-      gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
-      for(let j=0;j<5;j++){gl.enableVertexAttribArray(j+4);gl.vertexAttribPointer(j+4,4,gl.FLOAT,false,ROW*4,j*16);gl.vertexAttribDivisor(j+4,1);}
-      rows(gl,80,ROW*4);if(skin)attach(gl,skin);
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
-      gl.bindVertexArray(null);
-      this.stats.geometries++;
-      return {vao,material,count:indices.length,type:indices.BYTES_PER_ELEMENT===2?gl.UNSIGNED_SHORT:gl.UNSIGNED_INT,...maps[i]};
-    })};
   }
   #texture(image,linear,added){
     const textures=linear?this.linearTextures:this.textures;
@@ -541,7 +575,7 @@ export class Stage extends SceneStage{
   render(){
     const gl=this.gl,s=this.stats;
     if(gl.isContextLost()){this.timer?.lost();return null;}
-    s.calls=s.triangles=s.shadowCalls=0;
+    s.calls=s.triangles=s.shadowCalls=s.modelCalls=s.modelTriangles=s.fullTriangles=0;
     // Dynamic frame, instance, pose and effect payloads only. Region traffic
     // and static geometry are separate, as in WebGPUStage.render().
     s.upload=this.frame.byteLength;
@@ -551,10 +585,25 @@ export class Stage extends SceneStage{
     this.frame[glsl.LOOK_FLOATS+glsl.SHINING*12+3]=this.rich?1:0; // LINEAR in programs.js
     this.moved=!!this.palette&&(this.palette.empty||this.cast.dirty);
     gl.bindBuffer(gl.UNIFORM_BUFFER,this.block);gl.bufferSubData(gl.UNIFORM_BUFFER,0,this.frame);
-    for(const batch of this.batches){
+    // Full batches come first. Upload their rows last, in case a reduced
+    // batch needs to return its instances to the original on this frame.
+    for(let i=this.batches.length-1;i>=0;i--){
+      const batch=this.batches[i];
       if(!batch.count)continue;
       gl.bindBuffer(gl.ARRAY_BUFFER,batch.gpu.buffer);
-      if(batch.gpu.bytes<batch.data.byteLength)gl.bufferData(gl.ARRAY_BUFFER,batch.gpu.bytes=batch.data.byteLength,gl.DYNAMIC_DRAW);
+      if(batch.gpu.bytes<batch.data.byteLength){
+        gl.bufferData(gl.ARRAY_BUFFER,batch.data.byteLength,gl.DYNAMIC_DRAW);
+        const error=gl.getError();
+        // The context can disappear during growth. Keep every batch for restore().
+        if(error===gl.CONTEXT_LOST_WEBGL||gl.isContextLost()){this.timer?.lost();return null;}
+        if(error!==gl.NO_ERROR){
+          this.#release(batch.gpu);this.stats.geometries-=batch.parts.length;
+          this.batches.splice(i,1);
+          this.#failed(batch,new Error('WebGL error '+error+' growing the instance buffer. Use fewer instances.'),true);
+          continue;
+        }
+        batch.gpu.bytes=batch.data.byteLength;
+      }
       gl.bufferSubData(gl.ARRAY_BUFFER,0,batch.data,0,batch.count*ROW);
       s.upload+=batch.count*ROW*4;
     }
@@ -678,6 +727,8 @@ export class Stage extends SceneStage{
       }
       gl.bindVertexArray(part.vao);gl.drawElementsInstanced(gl.TRIANGLES,part.count,part.type,0,batch.count);
       s.calls++;s.triangles+=part.count/3*batch.count;
+      s.modelCalls++;s.modelTriangles+=part.count/3*batch.count;
+      if(part===batch.gpu.parts[0])s.fullTriangles+=(batch.fullTriangles??batch.triangles)*batch.count;
     }
     gl.disable(gl.CULL_FACE);
     if(this.options.grass){

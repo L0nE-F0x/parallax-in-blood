@@ -10,6 +10,7 @@ import {initPlay,PLAYING,WON} from '../host.js';
 import {moment,Run} from '../levels.js';
 import {player,readPlan,readRun} from '../plan.js';
 import {View} from '../view.js';
+import {Rows} from '../rows.js';
 
 let maxSide=16;
 const answers={getError:'NO_ERROR',isContextLost:false,checkFramebufferStatus:'FRAMEBUFFER_COMPLETE',getShaderParameter:true,getUniformBlockIndex:0,getExtension:null};
@@ -41,7 +42,7 @@ async function pictures(name,seed,steps,order){
   const {payload,project}=name==='trail'?levels(wasm):samples.includes(name)?sample(name,wasm):game(name,wasm);
   const run=new Run(initPlay(wasm),payload,seed),g=run.game,parts=run.several?readRun({levels:steps,seed},run.count).parts:[readPlan({steps,seed})];
   const controls=parts.map(player),out={};
-  const v=await View.open({width:0,height:0,getContext:()=>gl},project,g,{load,keep:true});
+  const v=await View.open({width:0,height:0,getContext:()=>gl},{...project,replay:true},g,{load,keep:true});
   v.aspect=960/540;v.stage.resize(960,540,1);
   let fresh=false,stage=1;
   const arrive=()=>{
@@ -68,10 +69,10 @@ async function pictures(name,seed,steps,order){
       forward(to.tick??Infinity);
       if(ends&&g.status!==PLAYING){v.enter(g.status===WON?'won':'lost');for(let i=0;i<130;i++)v.advance(TICK);}
     }
-    g.settle(true);v.draw();
+    g.settle(true);v.resetDetail();v.draw();
     const s=v.stage,sent={digest:g.digest(),frame:hash(s.frame),sky:hash(s.frame.subarray(36,68)),basis:hash(s.basis),weather:hash(s.weather)+hash(s.weatherInk)};
     sent.party=String(v.party[0]);
-    v.models.forEach(({batch},i)=>{sent['model '+i]=batch.count+':'+hash(batch.data.subarray(0,batch.count*21));});
+    s.batches.forEach((batch,i)=>{sent['batch '+i]=batch.count+':'+hash(batch.data.subarray(0,batch.count*21));});
     for(const k of ['decals','sprites'])sent[k]=s[k].count+':'+hash(s[k].data.subarray(0,s[k].count*12));
     // Rows of the palette that no object uses keep old numbers. Nobody reads them.
     if(s.palette)for(const [id,{row}] of v.cast.list){const n=v.cast.joints*12;sent['pose of '+id]=row+':'+hash(s.palette.data.subarray(row*n,row*n+n));}
@@ -87,6 +88,91 @@ maxSide=4096;
 answers.getError='OUT_OF_MEMORY';
 await assert.rejects(pictures('pack',2,walk,[0]),/WebGL error OUT_OF_MEMORY loading/);
 answers.getError='NO_ERROR';
+
+// WebGL reports failed storage through getError. Fail a reduced character
+// after its shared textures are in use. No partial batch may enter the frame.
+{
+  const {payload,project}=game('pack',wasm),g=new Run(initPlay(wasm),payload,1).game;
+  const owned=new Set(),messages=[],errors=new Set();
+  let give,count=0,fail='',arrayBuffer=null,loseAt=null,lost=false;
+  g.far=(_,put)=>{give=put;};
+  const device=new Proxy(gl,{get(target,key){
+    if(key==='createBuffer'||key==='createVertexArray')return ()=>{
+      if(key===fail||(fail==='skin'&&key==='createBuffer'&&!--count)){fail='';errors.add(gl.OUT_OF_MEMORY);return null;}
+      const handle={};owned.add(handle);return handle;
+    };
+    if(key==='deleteBuffer'||key==='deleteVertexArray')return h=>assert(owned.delete(h));
+    if(key==='bindBuffer')return (kind,handle)=>{if(kind===gl.ARRAY_BUFFER)arrayBuffer=handle;};
+    if(key==='isContextLost')return ()=>lost;
+    if(key==='bufferData')return (kind,bytes)=>{
+      if(kind===gl.ARRAY_BUFFER){
+        if(!arrayBuffer)errors.add(gl.INVALID_OPERATION);
+        else if(arrayBuffer===loseAt){lost=true;errors.add(gl.CONTEXT_LOST_WEBGL);}
+      }
+      if((kind===gl.ELEMENT_ARRAY_BUFFER&&fail==='index'&&!--count)||(kind===gl.ARRAY_BUFFER&&bytes===fail)){
+        fail='';errors.add(gl.OUT_OF_MEMORY);
+      }
+    };
+    if(key==='getError')return ()=>{const result=errors.values().next().value;errors.delete(result);return result??gl.NO_ERROR;};
+    return target[key];
+  }});
+  const canvas=()=>({width:0,height:0,getContext:()=>device});
+  const v=await View.open(canvas(),{...project,replay:true},g,{load,keep:true});
+  const {model:m,id}=v.hero,whole=v.models.reduce((n,s)=>n+s.parts.length,0);
+  const add=()=>give(m,{off:.001,parts:m.parts});
+  const base=new Set(owned),textures=v.stage.stats.textures,warn=console.warn;
+  console.warn=message=>messages.push(message);
+  const safe=()=>{
+    assert.equal(fail,'');assert.equal(errors.size,0);assert.equal(m.far.length,0);
+    assert.equal(v.stage.batches.length,v.models.length);
+    assert.equal(v.stage.stats.geometries,whole);assert.equal(v.stage.stats.textures,textures);
+    assert.equal(owned.size,base.size);
+  };
+  try{
+    assert(m.parts[0].geometry.skin);
+    for(const kind of ['index','createBuffer','createVertexArray','skin']){
+      // The first skin follows the instance buffer and the first shape.
+      fail=kind;count=kind==='skin'?3:m.parts.length;add();safe();
+      assert.deepEqual([...owned],[...base]);
+    }
+    // Both recovery paths load all full models before optional lists.
+    for(const restore of [()=>v.stage.restore(),()=>v.fallback(canvas())]){
+      add();assert.equal(m.far.length,1);
+      owned.clear();count=whole+m.parts.length;fail='index';restore();safe();
+    }
+    // A larger crowd needs room for more rows. Keep this frame and its IDs.
+    v.stage.resize(960,540,1);v.enter('play',true);g.settle(true);v.draw(960/540);
+    add();
+    const b=m.far[0].batch;
+    b.grow();b.count=1;b.bearer=0;b.ids[0]=4321;b.ids[1]=id;b.data[3]=37;
+    const first=m.batch.count;
+    fail=b.data.byteLength;v.stage.render();safe();
+    assert.equal(m.batch.count,first+1);assert.equal(m.batch.bearer,first);
+    assert.deepEqual([...m.batch.ids.subarray(first*2,first*2+2)],[4321,id]);
+    assert.equal(m.batch.data[first*21+3],37);
+    assert(messages.some(s=>s.includes('OUT_OF_MEMORY')));
+    v.draw();assert(m.batch.count>0);
+    // Lose the context inside bufferData, after render's entry check. Both
+    // the original and the optional list must be ready for the next context.
+    add();
+    const far=m.far[0].batch;
+    far.append(m.batch);
+    const submitted=v.stage.render().modelTriangles;
+    assert(submitted>0);
+    for(const batch of [m.batch,far]){
+      const rows=batch.count,ids=batch.ids.slice(0,rows*2);
+      batch.grow();loseAt=batch.gpu.buffer;
+      assert.equal(v.stage.render(),null);assert(lost);
+      assert(v.stage.batches.includes(batch));assert.equal(m.far[0].batch,far);
+      lost=false;owned.clear();v.stage.restore();
+      assert.notEqual(batch.gpu.buffer,loseAt);
+      assert.equal(batch.gpu.bytes,batch.data.byteLength);
+      assert.equal(batch.count,rows);assert.deepEqual(batch.ids.slice(0,rows*2),ids);
+      assert.equal(v.stage.render().modelTriangles,submitted);
+    }
+    assert(v.draw().modelTriangles>0);
+  }finally{console.warn=warn;v.dispose();}
+}
 
 for(const [name,seed] of [['meadow',1],['rich',7],['cliff',3],['pack',2]]){
   const steps=name==='cliff'?walk.map(s=>({...s,jump:true,x:100})):walk;
@@ -107,5 +193,43 @@ for(const [name,seed] of [['meadow',1],['rich',7],['cliff',3],['pack',2]]){
     const other=await pictures('trail',5,steps,order);
     for(const at of Object.keys(other))assert.deepEqual(other[at],first[at],'trail at '+at+' in the order '+order.join());
   }
+}
+// The same crowd model on either side of a detail threshold. Keep rendering
+// the real instance rows, with a second batch in place of a simplified list.
+{
+  const {payload,project}=game('eyes',wasm),g=new Run(initPlay(wasm),payload,1).game;
+  g.far=(models,put)=>{for(const [m,parts] of models)put(m,{off:.01,parts});};
+  const v=await View.open({width:0,height:0,getContext:()=>gl},{...project,replay:true},g,{load,keep:true});
+  v.stage.resize(960,540,1);v.enter('play',true);g.settle(true);v.draw(960/540);
+  g.rows=new Rows();
+  const {model:m,unit,id}=v.hero,[x,y,z]=v.eye,level=m.far[0];
+  const distance=level.off*unit*v.stage.projection[5]*540*.5/.6;
+  const person=(n,ratio)=>[x,y,z-unit*m.reach-ratio*distance,0,0,0,1,1,id,-4000000-n,1,0];
+  const step=(...rows)=>{
+    g.rows.take(Float32Array.from(rows.flat()),rows.length,g.now);
+    v.draw();
+    assert.equal(m.batch.count+level.batch.count,rows.length);
+    return level.batch.count;
+  };
+  const wave=[.99,1.01,.99,1.01,1.2,1.01,.99,1.01].map(r=>step(person(1,r)));
+  assert.deepEqual(wave,[0,0,0,0,1,1,0,0]);
+  assert.equal(step(person(1,1.2),person(2,.9)),1);
+  assert.equal(step(person(2,1.04),person(1,1.04)),1);
+  assert.equal(step(person(2,1.04)),0);
+  assert.equal(step(person(1,1.04)),0);
+  assert.equal(step(person(1,1.2)),1);
+  v.resetDetail();
+  assert.equal(step(person(1,1.04)),0);
+  assert.equal(step(person(1,1.2)),1);
+  v.reset();v.enter('play',true);
+  assert.equal(step(person(1,1.04)),0);
+  // A held prop always goes in the full batch, even when very small.
+  const held=v.styles.get(v.settings.held);
+  g.hand=()=>[x,y,z-1,0,0,.001];
+  v.draw();
+  const contains=(batch,id)=>batch.ids.subarray(0,2*batch.count).includes(id);
+  assert(contains(held.model.batch,held.id));
+  assert(!contains(held.model.far[0].batch,held.id));
+  v.dispose();
 }
 console.log('PASS no buffer of the view depends on the way to a tick');

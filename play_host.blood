@@ -51,6 +51,26 @@ priv struct Seen {
     clip:i32 = 0
     since:i32 = 0
     speed:i32 = 0
+    struck_at:u32 = 0       // last tick of visible HURT, for the fade on this instance
+}
+
+// Cosmetic samples use their own ring. Bursts, authored effects and game
+// markers keep all their slots even when many shots cross the scene.
+priv const TRAIL_CAP:u64 = 96
+priv const TRAIL_TICKS:u64 = 24
+priv struct ShotDot {
+    x:f64
+    y:f64
+    z:f64
+    size:f64
+    ink:[f64;3]
+    tick:u64
+}
+
+priv struct ShotTrail {
+    dots:Vec<ShotDot> = []
+    next:u64 = 0
+    tick:u64 = 0
 }
 
 priv struct Spark {
@@ -111,10 +131,13 @@ pub struct PlayHost {
     // The run in the save file: how far it got, whether it had reached a
     // checkpoint, and whether it is an older run than the one being played.
     disk:u64 = 0
+    disk_hash:Option<[u8;32]> = .None   // the exact save seen by this window, or an empty slot
     marked:bool = false
     kept:bool = false
-    // A file that could be neither used nor moved. Nothing may replace it.
+    // A file that could be neither used nor moved, or changed in another
+    // window. Nothing here may replace it until we return to the title.
     hold:bool = false
+    retry_card:bool = false // A real save attempt on the level card failed.
     news:str = ""
     muted:bool = false
     volumes:[i32;4] = [10;4]    // music, effects, voices, ambience, 0 to 10
@@ -180,6 +203,7 @@ pub struct PlayHost {
     priv sway:f64 = 0.0
     priv shake:f64 = 0.0
     priv sparks:Vec<Spark> = []
+    priv trail:ShotTrail = ShotTrail {}
     priv bursts:play.BurstTrack = play.BurstTrack {}
     priv effects:play.EffectTrack = play.EffectTrack {}
     priv has_effects:bool = false
@@ -210,6 +234,7 @@ pub struct PlayHost {
     priv aim_was:Aim = Aim {}
     priv foes:Vec<u32> = []
     priv extras:HostExtras = HostExtras {}
+    priv detail:ThinRows = ThinRows {}
 }
 
 @derive(Copy)
@@ -330,6 +355,7 @@ priv fn host_settle(mut h:PlayHost) {
     h.was=0
     h.now=[Seen {};128]
     h.sparks=[]
+    h.trail=ShotTrail {}
     h.has_bursts=false
     for r in h.doc.rules { if r[3]==play.PARTICLE_BURST { h.has_bursts=true; break } }
     h.has_story=play.has_story(h.state)
@@ -345,6 +371,7 @@ priv fn host_settle(mut h:PlayHost) {
     h.shake=0.0
     h.hurt=0
     h.say=0
+    h.retry_card=false
     h.heard=[]
     h.said=""
     h.said_slot=0
@@ -364,6 +391,7 @@ priv fn host_settle(mut h:PlayHost) {
 
 /// Everything is where the state says, and nothing slides there from elsewhere.
 priv fn host_begin(mut h:PlayHost) {
+    h.detail=ThinRows {}
     host_read(mut h)
     figures_tick(mut h,true)
     h.before=h.now
@@ -433,12 +461,23 @@ priv fn host_read(mut h:PlayHost) {
         let o=h.state.objects[i]
         let old=h.before[i]
         let next=Seen { id:o.id,source:o.source,flags:o.flags,x:o.x,y:o.y,z:o.z,yaw:o.yaw,scale:o.scale }
-        if i<h.was && old.id==o.id && old.source==o.source { next.part=old.part; next.place=old.place }
+        if i<h.was && old.id==o.id && old.source==o.source {
+            next.part=old.part
+            next.place=old.place
+            if (old.flags&1)==0 { next.struck_at=old.struck_at }
+        }
         else {
             let id=o.source.to_i32()
             next.part=if h.doc.find(id) is .Some(k) { k.to_i32() } else { -1i32 }
             next.place=find_place(h.doc,id)
+            // A save can resume during the fade. The simulation stores the
+            // first tick without HURT, including for spawned actors.
+            let until=h.state.flash[i]
+            if h.was==0 && until>0 && until<=h.state.tick { next.struck_at=until-1 }
         }
+        if (o.flags&1)!=0 { next.struck_at=0 }
+        else if (o.flags&4)!=0 && (h.state.status==play.PLAYING ||
+                (i==h.state.player.to_u64() && h.state.last_hit_tick==h.state.tick)) { next.struck_at=h.state.tick }
         next.clip=((o.flags/256)%16).to_i32()
         if next.clip>7 { next.clip=0 }
         if i<h.was && old.id==o.id && (old.flags&1)==0 {
@@ -772,6 +811,25 @@ priv fn shot_ink(h:PlayHost,s:Seen) -> [f64;3] {
     if hostile(h,s) { DANGER } else if h.doc.components[s.part.to_u64()][14]>=0 { ink_of(h,s.id) } else { GOLD }
 }
 
+priv fn trail_remember(mut trail:ShotTrail,move dot:ShotDot) {
+    if trail.dots.is_empty() { trail.dots=Vec.with_capacity(TRAIL_CAP) }
+    if trail.dots.len()<TRAIL_CAP { trail.dots.push(move dot) }
+    else { trail.dots[trail.next]=move dot }
+    trail.next=(trail.next+1)%TRAIL_CAP
+}
+
+// Record actual positions after the events have identified hostile fire.
+// A trail can survive a block, but cannot draw ahead of a moving projectile.
+priv fn trail_tick(mut h:PlayHost) {
+    for i in h.order {
+        let s=h.now[i.to_u64()]
+        if role_of(h,s)!=play.SHOT { continue }
+        let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+        let dot=ShotDot { x:s.x,y:s.y+surface.GRID_Y+0.5*size,z:s.z,size,ink:shot_ink(h,s),tick:h.trail.tick }
+        trail_remember(mut h.trail,move dot)
+    }
+}
+
 // A short arc in front of the player.
 priv fn swipe(mut h:PlayHost,ink:[f64;3]) {
     let p=h.now[player_row(h)]
@@ -871,8 +929,21 @@ priv fn host_event(mut h:PlayHost,e:play.Event) {
         ring(mut h,x,y,z,1.7,ink,54)
         flash(mut h,x,y+0.5,z,1.6,ink,24)
     } else if code==15 { burst(mut h,x,y+0.4,z,7,[0.55,0.54,0.58],1.6,0.8,0.30,52,5) }
-    else if code==16 { burst(mut h,x,y+0.05,z,5,[1.6,1.2,0.6],2.4,1.6,0.07,28,0) }
-    else if code==17 {
+    else if code==16 {
+        // A rule can finish the run on this strike. HURT alone may be
+        // left over from an earlier tick. Blocks spark on the player,
+        // misses on the shot, and only the struck actor should light up.
+        if h.state.status!=play.PLAYING {
+            if row_by_id(h,e.id) is .Some(i) {
+                let s=h.now[i]
+                let role=role_of(h,s)
+                if (s.flags&4)!=0 && hit_actor(role) && role!=play.PLAYER && drawn(h,s) {
+                    h.now[i].struck_at=h.state.tick
+                }
+            }
+        }
+        burst(mut h,x,y+0.05,z,5,[1.6,1.2,0.6],2.4,1.6,0.07,28,0)
+    } else if code==17 {
         h.said=""
         h.said_slot=e.id
         h.say=SAY_TICKS
@@ -927,6 +998,7 @@ priv fn effects_tick(mut h:PlayHost) {
 pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
     let running=h.menu==MENU_NONE && h.state.status==play.PLAYING
     let health=h.state.health
+    let before_checkpoint=h.state.checkpoint
     h.waiting=false
     if running && h.own {
         h.state=h.given.pop() ?? return false
@@ -941,10 +1013,12 @@ pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
     }
     h.age=std.num.min(h.age+1,1000000i32)
     if held_menu(h.menu) { return true }
+    h.trail.tick+=1
     if running {
         h.health=health
         let told=h.checkpointed
-        h.checkpointed=false
+        // A flag still counts if the tick's 32 events filled before contact.
+        h.checkpointed=h.state.checkpoint!=0 && h.state.checkpoint!=before_checkpoint
         host_read(mut h)
         figures_tick(mut h,false)
         if h.has_bursts { play.burst_tick(mut h.bursts,h.state,false) }
@@ -965,7 +1039,10 @@ pub fn host_tick(mut h:PlayHost,x:i32,z:i32,buttons:u32) -> bool {
             let e=h.state.events[i]
             host_event(mut h,e)
         }
-        if h.checkpointed && has_levels(h) && h.state.status==play.PLAYING { host_mark(mut h) }
+        trail_tick(mut h)
+        // A terminal contact cannot replace a playable flag from an earlier tick.
+        if h.state.status!=play.PLAYING { h.checkpointed=false }
+        else if h.checkpointed && has_levels(h) { host_mark(mut h) }
         if told { h.checkpointed=true }
         let left=h.state.time_left
         if h.doc.settings[17]>0 && h.doc.settings[18]==0 && left>0 && left<=1200 && left%120==0 { h.cues.push((21,0.0,0)) }
@@ -1396,7 +1473,15 @@ priv fn put_spark(mut out:Vec<f32>,x:f64,y:f64,z:f64,size:f64,ink:[f64;3],streng
 }
 
 // Steady marks that tell the player what a thing is for.
-priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
+priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64,calm:bool) {
+    if h.state.shield>0 && !in_head(h) {
+        let s=between(h,player_row(h),alpha)
+        if role_of(h,s)==play.PLAYER && drawn(h,s) {
+            let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
+            let rim=if calm { 0.5 } else { 0.5+0.1*(seconds*6.0).sin() }
+            put_spark(mut out,s.x,s.y+surface.GRID_Y+0.5*size,s.z,1.15*size,power_ink(2),rim,13,0.0,1.0)
+        }
+    }
     let pulse=0.5+0.5*(seconds*3.2).sin()
     let accent=scale3(h.looks.accent,1.3)
     let glows=0i32
@@ -1434,7 +1519,6 @@ priv fn host_marks(h:PlayHost,mut out:Vec<f32>,alpha:f64,seconds:f64) {
             put_spark(mut out,s.x,s.y+surface.GRID_Y+0.5*size,s.z,0.45+0.5*size,ink,0.9,0,0.0,1.0)
             put_spark(mut out,s.x,floor,s.z,0.9+size,ink,0.30,3,0.0,1.0)
         } else if role==play.PLAYER {
-            if h.state.shield>0 { put_spark(mut out,s.x,s.y+surface.GRID_Y+0.5*size,s.z,0.95*size+0.2,[0.30,0.80,1.7],0.45+0.15*pulse,0,0.0,1.0) }
             if h.state.haste>0 { put_spark(mut out,s.x,base,s.z,1.0,[1.6,1.1,0.2],0.4,3,0.0,1.0) }
         }
     }
@@ -1462,9 +1546,37 @@ priv fn put_particles(mut out:Vec<f32>,data:[f32],n:u32) {
     }
 }
 
-priv fn host_sparks(h:PlayHost,alpha:f64,seconds:f64,calm:bool) -> Vec<f32> {
+// Spend only spare rows, newest first. The current tick can still be in
+// front of the interpolated model. Start with the previous tick instead.
+priv fn trail_draw(trail:ShotTrail,alpha:f64,eye:Option<[f64;3]>,mut out:Vec<f32>) {
+    let at=trail.next
+    for _ in 0u64..trail.dots.len() {
+        if out.len()>=2304 { break }
+        at=if at==0 { TRAIL_CAP-1 } else { at-1 }
+        let dot=trail.dots[at]
+        let age=trail.tick-dot.tick
+        if age>TRAIL_TICKS { break }
+        if age==0 { continue }
+        let t=((age-1).to_f64()+alpha)/TRAIL_TICKS.to_f64()
+        if t>=1.0 { break }
+        let fade=1.0
+        if eye is .Some(p) {
+            // A trail in the lens can look like damage even on a block.
+            // Fade only the trace, from six initial dot radii to twelve.
+            let dx=dot.x-p[0]
+            let dy=dot.y-p[1]
+            let dz=dot.z-p[2]
+            let near=std.num.max(1.5,3.3*dot.size)
+            fade=std.num.clamp((dx*dx+dy*dy+dz*dz).sqrt()/near-1.0,0.0,1.0)
+            if fade==0.0 { continue }
+        }
+        put_spark(mut out,dot.x,dot.y,dot.z,dot.size*mix(0.55,0.1,t),dot.ink,0.5*(1.0-t)*fade,14,0.0,1.0)
+    }
+}
+
+priv fn host_sparks(h:PlayHost,alpha:f64,seconds:f64,calm:bool,eye:Option<[f64;3]>) -> Vec<f32> {
     let out:Vec<f32> = Vec.with_capacity(2304)
-    host_marks(h,mut out,alpha,seconds)
+    host_marks(h,mut out,alpha,seconds,calm)
     if water_surface(h) && h.wake.strike_age<36 {
         let drops=[0.0f32;256]
         let n=play.spray_rows(h.wake,h.doc.settings[play.IMPACT_SPRAY],mut drops)
@@ -1485,6 +1597,7 @@ priv fn host_sparks(h:PlayHost,alpha:f64,seconds:f64,calm:bool) -> Vec<f32> {
         put_spark(mut out,s.x+s.vx*back,s.y+s.vy*back,s.z+s.vz*back,mix(s.from,s.to,ease),s.ink,
                   s.strength*std.num.min(1.0,(1.0-t)*1.8),s.kind,s.angle,s.stretch)
     }
+    if !calm { trail_draw(h.trail,alpha,eye,mut out) }
     out
 }
 
@@ -1578,7 +1691,14 @@ priv fn host_lines(h:PlayHost,mut n:[i32;62]) -> str {
             n[19]=100
         }
     }
-    let lines="$clean\n${goal_text(h)}\n${h.doc.line(2,h.alternate).trim()}\n$ending\n${h.doc.line(5,h.alternate)}\n$last\n${level_name(h,h.at.level)}\n${level_name(h,h.at.level+1)}\n${name[0]}\n${name[1]}\n${name[2]}\n$home"
+    // The title description is free on the result and pause screens. A
+    // storage warning there must not displace a loss tip or the level name.
+    let detail=if n[0]==MENU_TITLE { h.doc.line(5,h.alternate) }
+        else if h.studio { "" }
+        else if h.hold { h.news.clone() }
+        else if h.retry_card && h.begun && n[0]==MENU_CARD { "Progress not saved yet. Retrying." }
+        else { "" }
+    let lines="$clean\n${goal_text(h)}\n${h.doc.line(2,h.alternate).trim()}\n$ending\n$detail\n$last\n${level_name(h,h.at.level)}\n${level_name(h,h.at.level+1)}\n${name[0]}\n${name[1]}\n${name[2]}\n$home"
     if n[40]!=0 {
         for i in 0u64..4u64 {
             let label=h.doc.item_name(i,h.alternate)
@@ -1642,12 +1762,33 @@ priv fn opens(role:i32) -> bool {
         role==play.GOAL || role==play.CHECKPOINT || role==play.SWITCH || role==play.SPAWNER
 }
 
+priv fn hit_actor(role:i32) -> bool {
+    role==play.PLAYER || role==play.ENEMY || role==play.TURRET
+}
+
+// Actors never open around the camera. With the two cutaway bits clear,
+// the five shade bits carry a hit instead. Both desktop players keep them
+// with the instance when sorting by detail. See prop.vert and browser/play/view.js.
+priv fn hit_tint(role:i32,tint:i32,last:u32,tick:u32,over:i32,calm:bool) -> i32 {
+    if !hit_actor(role) { return tint }
+    if last==0 || tick<last || tick-last>=18 || over>=18 { return tint }
+    // Fade at seven units per second. The rules stop on a win or loss,
+    // while the ending animation continues for 'over' more ticks.
+    let left=120-7*((tick-last).to_i32()+over)
+    if left<=0 { return tint }
+    let peak=if role==play.PLAYER { if calm { 3i32 } else { 6i32 } } else if calm { 14i32 } else { 31i32 }
+    let amount=(peak*left+60)/120
+    if amount==0 { return tint }
+    (if tint<0 { 0xffffffi32 } else { tint })+0x4000000i32*amount
+}
+
 // Once per tick. Characters learn their pose from ticks, never from frames.
 priv fn host_send(mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
     let ids:Vec<i32> = Vec.with_capacity(h.order.len()*2)
     let actors:Vec<i32> = Vec.with_capacity(h.order.len()*4)
     let tints:Vec<i32> = Vec.with_capacity(h.order.len())
     let tall:Vec<f32> = Vec.with_capacity(h.order.len())
+    let calm=h.story_calm || Desktop.reduced_motion()!=0
     for i in h.order {
         let s=h.now[i.to_u64()]
         ids.push(h.doc.items[s.place.to_u64()].slot)
@@ -1656,14 +1797,18 @@ priv fn host_send(mut h:PlayHost,scene:Layout) -> bool needs { Desktop } {
         for v in [s.id.to_i32(),s.clip,s.since,s.speed] { actors.push(v) }
         let tint=if s.part<0 { -1i32 } else { h.doc.components[s.part.to_u64()][14] }
         if s.part>=0 && hostile(h,s) { tint=0xff4a35 }
-        if (s.flags&4)!=0 && h.state.tick%14<7 { tint=0xff7a68 }
-        else if role_of(h,s)==play.PLAYER && h.state.invulnerable>0.0 && h.state.dash<=0.0 && h.state.tick>0 &&
+        let role=role_of(h,s)
+        tint=hit_tint(role,tint,s.struck_at,h.state.tick,h.over,calm)
+        // Keep the old HURT cue for all other roles. Walls and spawners,
+        // in particular, already use their shade bits for cutaways.
+        if !hit_actor(role) && (s.flags&4)!=0 && h.state.tick%14<7 { tint=0xff7a68 }
+        else if role==play.PLAYER && tint<0x1000000 && h.state.invulnerable>0.0 && h.state.dash<=0.0 && h.state.tick>0 &&
                 h.state.status==play.PLAYING && h.state.tick%16<7 { tint=0x7c8ca8 }
         // High byte 1 opens around the player, 2 also dims the goal. Above these
         // two bits it says in 31 steps how far something is gone, see host_shade.
-        let gate=role_of(h,s)==play.GOAL && (h.gate&play.GATE_CLOSED)!=0
+        let gate=role==play.GOAL && (h.gate&play.GATE_CLOSED)!=0
         let tag=if gate { 0x2000000i32 } else { 0x1000000i32 }
-        tints.push(if opens(role_of(h,s)) { (if tint<0 { 0xffffffi32 } else { tint })+tag+0x4000000i32*squares.shade_of(h.shade,s.id) } else { tint })
+        tints.push(if opens(role) { (if tint<0 { 0xffffffi32 } else { tint })+tag+0x4000000i32*squares.shade_of(h.shade,s.id) } else { tint })
     }
     if held_item(h) is .Some(k) {
         let item=h.doc.items[k]
@@ -1798,14 +1943,15 @@ priv fn close_camera(mut h:PlayHost,alpha:f64,b:f64,sway:f64) -> Option<[f64;8]>
 
 /// Everything one picture needs, `alpha` of the way through the last tick.
 priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool needs { Desktop,WorldView } {
-    if h.has_story && Desktop.reduced_motion()!=0 { h.story_calm=true }
+    let calm=Desktop.reduced_motion()!=0
+    if h.has_story && calm { h.story_calm=true }
     host_weather(mut h,j.settings)
     let alpha=if held_menu(h.menu) { 1.0 } else { part }
     if h.sent.is_empty() && !h.order.is_empty() && !host_send(mut h,j.editor.scene) { return false }
     let seconds=(h.state.tick.to_f64()+(if h.menu==MENU_NONE { 0.0 } else { h.age.to_f64() })+alpha)/120.0
     let b=flight(h,alpha)
     let aspect=Desktop.aspect()
-    let sway=if b<1.0 && Desktop.reduced_motion()==0 { h.sway } else { 0.0f64 }
+    let sway=if b<1.0 && !calm { h.sway } else { 0.0f64 }
     let title=play.title_camera(h.portrait,aspect,sway)
     let lens=host_lens(h,b,title)
     let camera=host_camera(h,alpha,title)
@@ -1819,6 +1965,7 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
     let models:Vec<f32> = Vec.with_capacity((h.order.len()+1)*16)
     host_shadow(mut models,h,camera[5],surface.GRID_Y,camera[7],lens)
     let figs=FigureRows {}
+    let whole=[false;128]
     // What the player holds is drawn with it, and may come before it in the list.
     h.figs.draws(0,0.0,0.0,0.0,0.0,0.0)
     for i in h.order {
@@ -1831,9 +1978,12 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
         let size=h.doc.items[s.place.to_u64()].height.to_f64()*s.scale
         // Whoever is seen from inside is put far below the ground.
         let y=if role_of(h,s)==play.PLAYER && in_head(h) { -900.0 } else { s.y+surface.GRID_Y }
+        // A hidden player has no distance to remember.
+        if y< -800.0 { whole[i.to_u64()]=true }
         // A thing in somebody's hands is where the hands are.
         let hold=[0.0f64;7]
         if h.figs.thing(s.id,alpha,mut hold) {
+            whole[i.to_u64()]=true
             for v in turned([hold[0],hold[1],hold[2],hold[3],hold[4],hold[5],hold[6],0.0],surface.GRID_Y,size) { models.push(v) }
             continue
         }
@@ -1843,6 +1993,7 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
     }
     if !host_extras(mut h,alpha) { return false }
     if held_item(h) is .Some(k) { for v in held_matrix(h,k,camera,alpha) { models.push(v) } }
+    if !host_thin(mut h,j.editor.thin,whole,models.view_of(),[camera[0],camera[1],camera[2]],thin_part(s.quality,lens,Desktop.lines())) { return false }
     if Desktop.figures(figs.ids.view_of(),figs.rows.view_of())!=0 { return false }
     j.stage=GameStage { active:true,models:move models }
     let numbers=host_numbers(h)
@@ -1856,14 +2007,43 @@ priv fn host_frame(mut h:PlayHost,mut j:Journey,mut s:Surround,part:f64) -> bool
         if Desktop.play_words(page.0,page.1)!=0 { return false }
         h.worded=move said
     }
+    let eye:Option<[f64;3]> = if in_head(h) { .Some([camera[0],camera[1],camera[2]]) } else { .None }
     let rows=host_stage(h,seconds,alpha,camera,lens)
     if !surround_sways(mut s,h.doc.systems,j.editor.leafy) { return false }
     host_shade(mut h,j.editor,rows.view_of(),camera,aspect,lens) &&
         surround_game(mut s,h.state,mut rows,[camera[0],camera[1],camera[2],camera[3],camera[4]],lens,aspect,camera[5],camera[7]) &&
         Desktop.play_stage(rows)==0 && Desktop.soils(play.soil_rows(h.doc.systems).view_of())==0 && host_lights(mut h,alpha,seconds,[camera[5],camera[6],camera[7]],sight_of(camera,lens,aspect)) &&
-        Desktop.play_sparks(host_sparks(h,alpha,seconds,(h.bursts.active>0 || h.effects.active>0) && Desktop.reduced_motion()!=0))==0 &&
+        Desktop.play_sparks(host_sparks(h,alpha,seconds,calm,eye))==0 &&
         Desktop.play_pool(play.pool_mesh(h.state))==0 &&
         Desktop.play_hud(numbers,lines)==0 && Desktop.play_shop(shop.0,shop.1)==0
+}
+
+/// Which list of triangles everything in this picture is drawn with.
+priv fn host_thin(mut h:PlayHost,t:Thin,whole:[bool],models:[f32],eye:[f64;3],part:f64) -> bool needs { Desktop } {
+    thin_begin(mut h.detail)
+    let out:Vec<u8> = Vec.with_capacity(h.order.len()+1+h.extras.ids.len())
+    // The camera of the light comes first. What the player holds is the last placement.
+    for k in 1u64..models.len()/16 {
+        if k>h.order.len() { out.push(0u8); continue }
+        let i=h.order[k-1].to_u64()
+        let o=h.now[i]
+        // Preserve the row (and hence every pose index) while omitting the
+        // unseen first-person body from the instanced draw on both hosts.
+        if whole[i] && in_head(h) && role_of(h,o)==play.PLAYER { out.push(255u8); continue }
+        if o.place<0 || whole[i] { out.push(0u8); continue }
+        let slot=h.doc.items[o.place.to_u64()].slot.to_u64()
+        out.push(thin_pick(mut h.detail,t,slot,o.id.to_i64(),models[16*k..16*k+16],eye,part))
+    }
+    if h.extras.sent {
+        for k in 0u64..h.extras.ids.len() {
+            // The signed ID fits a float. Put all system rows below the
+            // positive object IDs, including the negative IDs of people.
+            let id= -16777217i64-h.extras.ids[k].to_i64()
+            let slot=h.extras.heads[2*k].to_u64()
+            out.push(thin_pick(mut h.detail,t,slot,id,h.extras.models[16*k..16*k+16],eye,part))
+        }
+    }
+    Desktop.thin_rows(out.view_of())==0
 }
 
 priv fn held_size(h:PlayHost,k:u64) -> f64 {
@@ -1896,6 +2076,7 @@ priv fn host_close(mut j:Journey) needs { Desktop } {
     let _=Desktop.play_capture(0)
     j.stage=GameStage {}
     let _=Desktop.play_stage([])
+    let _=Desktop.thin_rows([])
 }
 
 // Input follows the gameplay camera. Skip the remaining title orbit
@@ -2117,30 +2298,35 @@ priv fn save_path(h:PlayHost) -> Option<(str,str)> needs { Desktop,std.sys.Fs } 
 /// another name, so an autosave can never replace it, and the player is told.
 priv fn save_look(mut h:PlayHost,mut c:Code) needs { Desktop,std.sys.Fs,std.sys.Process } {
     h.saved=false
+    h.disk_hash=.None
     h.hold=false
     h.ask=false
     h.news=""
     let (dir,path)=save_path(h) ?? return
     if (try std.sys.Fs.lstat(path)) is .Err { return }
-    if save_read(h) is .Some(trial) {
+    let rejected:Option<[u8;32]> = .None
+    if save_file(path) is .Some(trial) {
         // Try it first, so Continue never offers a damaged file.
         if own_probe(mut h,mut c,trial.view_of()) is .Some(found) {
-            h.saved=true
-            h.disk=found.0.tick.to_u64()
-            h.disk_level=found.1.level
-            h.marked=found.0.checkpoint!=0
+            save_seen(mut h,trial.view_of(),found.0.tick,found.1.level,found.0.checkpoint)
             // A new game after this one uses another seed.
             if has_levels(h) { h.seed=found.0.seed }
             return
         }
         // The file may be fine. Leave it alone and save nothing over it.
         if code_gone(h,c) { h.hold=true; return }
+        rejected=.Some(std.crypto.sha256(trial.view_of()))
     }
     h.hold=true
     h.news="Your earlier save cannot be used or moved. This run will not be saved."
     let lock=Desktop.project_lock(dir)
     if lock<0 { return }
     defer Desktop.project_unlock(lock)
+    // The probe can run the project's own code. Recheck under the lock
+    // before renaming anything, including a formerly unreadable path.
+    if rejected is .Some(_) {
+        if !save_matches(path,rejected) { return }
+    } else if save_file(path) is .Some(_) { return }
     let k=set_aside(path)
     if k>0 {
         h.hold=false
@@ -2161,27 +2347,66 @@ priv fn set_aside(path:str) -> i32 needs { std.sys.Fs } {
 
 priv fn save_read(h:PlayHost) -> Option<Vec<u8>> needs { Desktop,std.sys.Fs } {
     let (_,path)=save_path(h) ?? return .None
-    // As much as a page takes: water and a project's own code come to 162 KB.
+    save_file(path)
+}
+
+priv fn save_file(path:str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    // The same size limit and no-follow rule for reading and rechecking.
     let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,play.WIRE_MOST.to_u64()) ?? return .None
     .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// The title, Continue and every successful save establish a new base.
+/// A restart keeps that base until this run earns the right to replace it.
+priv fn save_seen(mut h:PlayHost,data:[u8],tick:u32,level:u32,checkpoint:u32) {
+    h.disk_hash=.Some(std.crypto.sha256(data))
+    h.saved=true
+    h.disk=tick.to_u64()
+    h.disk_level=level
+    h.marked=checkpoint!=0
+    h.kept=false
+}
+
+/// Under the folder lock. An unreadable slot is never an empty slot.
+priv fn save_matches(path:str,seen:Option<[u8;32]>) -> bool needs { std.sys.Fs } {
+    if seen is .Some(hash) {
+        let data=save_file(path) ?? return false
+        return std.crypto.sha256(data.view_of())==hash
+    }
+    if (try std.sys.Fs.lstat(path)) is .Err(e) { return e.kind is .NotFound }
+    false
+}
+
+priv fn save_current(mut h:PlayHost,path:str) -> bool needs { std.sys.Fs } {
+    if save_matches(path,h.disk_hash) { return true }
+    h.hold=true
+    h.news="Save changed or unreadable. Saving is off. Reopen the game."
+    h.said=h.news.clone()
+    h.say=SAY_TICKS
+    false
 }
 
 priv fn save_write(mut h:PlayHost,mut c:Code) -> bool needs { Desktop,std.sys.Fs,std.sys.Process } {
     // The start of the next level is saved at once, also over an older run.
     let begun=h.begun
-    if h.hold || (!begun && (h.state.status!=play.PLAYING || h.state.tick==0 || !save_ripe(h))) { return false }
+    // The automatic save uses the same bytes as Continue. By the end of
+    // the frame the player may already have lost on a later tick.
+    let from_back=begun || (h.checkpointed && has_levels(h) && h.back_tick>0)
+    if h.hold || (!from_back && h.state.status!=play.PLAYING) { return false }
+    if !begun && (h.state.tick==0 || !save_ripe(h)) { return false }
     let (dir,path)=save_path(h) ?? return false
-    let data=if begun { h.back.clone() } else { own_save(h,mut c) ?? return false }
+    let data=if from_back { h.back.clone() } else { own_save(h,mut c) ?? return false }
+    if data.is_empty() { return false }
     let lock=Desktop.project_lock(dir)
     if lock<0 { return false }
     defer Desktop.project_unlock(lock)
+    if !save_current(mut h,path) { return false }
     if (try std.sys.Fs.write_atomic(path,data)) is .Err { return false }
     h.begun=false
-    h.saved=true
-    h.disk_level=if begun { h.at.level+1 } else { h.at.level }
-    h.disk=h.state.tick.to_u64()
-    h.marked=h.state.checkpoint!=0
-    h.kept=false
+    h.retry_card=false
+    let tick=if from_back { h.back_tick } else { h.state.tick }
+    let level=if begun { h.at.level+1 } else { h.at.level }
+    save_seen(mut h,data.view_of(),tick,level,if begun { 0u32 } else { h.state.checkpoint })
     true
 }
 
@@ -2199,6 +2424,7 @@ priv fn save_anew(mut h:PlayHost,mut c:Code) needs { Desktop,std.sys.Fs,std.sys.
 }
 
 priv fn save_told(mut h:PlayHost) {
+    if h.hold { h.said=h.news.clone(); h.say=SAY_TICKS; return }
     if !h.kept { return }
     h.said="A new run. Your last one is kept until the next checkpoint."
     h.say=SAY_TICKS
@@ -2208,8 +2434,13 @@ priv fn save_told(mut h:PlayHost) {
 // finishes it: whoever loses goes on from `back`, which is what the file has.
 priv fn save_remove(mut h:PlayHost) needs { Desktop,std.sys.Fs } {
     if has_levels(h) && !(h.state.status==play.WON && last_level(h)) { return }
-    if h.hold || h.kept { return }
-    h.saved=false
-    let (_,path)=save_path(h) ?? return
+    if h.hold || h.kept || h.disk_hash is .None { return }
+    let (dir,path)=save_path(h) ?? return
+    let lock=Desktop.project_lock(dir)
+    if lock<0 { return }
+    defer Desktop.project_unlock(lock)
+    if !save_current(mut h,path) { return }
     std.sys.Fs.remove(path) ?? return
+    h.saved=false
+    h.disk_hash=.None
 }

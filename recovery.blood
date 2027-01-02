@@ -50,10 +50,14 @@ priv fn draft_write(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys
     let name=draft_name(p)
     // The first added level gives the open scene another draft name.
     if !draft.owned.is_empty() && draft.file!=name && !draft_forget(mut draft,p) { return false }
+    draft_store(mut draft,p,draft_data(p,j))
+}
+
+priv fn draft_data(p:Project,j:Journey) -> str {
     let data=draft_header(p)
     data.push(encode_project_scene(j.editor.scene,j.settings,p.slots))
     data.push(far_draft(p,j))
-    draft_store(mut draft,p,move data)
+    move data
 }
 
 // Combine must be able to write a draft based on the new saved scene before
@@ -73,20 +77,65 @@ priv fn draft_store(mut draft:Draft,p:Project,move data:str) -> bool needs { std
     true
 }
 
+// A draft records placements, not a cursor. Only point the Inspector at a
+// single changed or added placement. A deletion, even beside an addition,
+// must never select whoever happens to occupy the old row.
+priv fn draft_selection(j:Journey,mut scene:Layout) {
+    scene.selected=0
+    scene.active=[false;128]
+    scene.none=scene.count!=0
+    let target=MAX_PLACEMENTS
+    let kept=0u64
+    for i in 0u64..scene.count {
+        let item=scene.items[i]
+        if combine_row(j.editor.scene,item.id) is .Some(k) {
+            kept+=1
+            if j.editor.scene.items[k]==item { continue }
+        }
+        if target!=MAX_PLACEMENTS || listed(j.editor.hidden,item.id) || listed(j.editor.locked,item.id) { return }
+        target=i
+    }
+    if kept==j.editor.scene.count && target!=MAX_PLACEMENTS {
+        scene.selected=target
+        scene.none=false
+    }
+}
+
+// The header, original scene and large-world edits share the draft budget.
+// Validate the replacement before changing the editor or claiming the file.
+priv fn draft_layout(p:Project,j:Journey,text:str,other_bytes:u64) -> Option<(Layout,Settings)> {
+    if other_bytes>DRAFT_LIMIT { return .None }
+    let room=std.num.min(PROJECT_SCENE_BYTES,DRAFT_LIMIT-other_bytes)
+    if text.len()>room || !stable_scene(text) { return .None }
+    let (scene,settings)=validated_layout(j,text,true,p.slots) ?? return .None
+    if scene.next_id<p.saved.scene.next_id || encode_project_scene(scene,settings,p.slots)!=text { return .None }
+    // A clean editor can have spent IDs since opening this level. Check the
+    // original bytes first, then make sure the larger counters still fit.
+    if scene.next_id<j.editor.scene.next_id || next_rule(scene.game)<next_rule(j.editor.scene.game) {
+        retain_scene_ids(j.editor.scene,mut scene)
+        let held=encode_project_scene(scene,settings,p.slots)
+        if held.len()>room || validated_layout(j,held,true,p.slots) is .None { return .None }
+    }
+    .Some((move scene,settings))
+}
+
 priv fn draft_restore(mut draft:Draft,p:Project,mut j:Journey) -> bool needs { std.sys.Fs } {
     if p.mode!=0 || project_dirty(p,j) || !project_current(p) { return false }
     let name=draft_name(p)
     let data=draft_read(p,name) ?? return false
-    let (scene_text,far)=far_drafted(data.strip_prefix(draft_header(p)) ?? return false,p.slots) ?? return false
-    if scene_text.len()>PROJECT_SCENE_BYTES || !stable_scene(scene_text) { return false }
-    let (scene,settings)=validated_layout(j,scene_text,true,p.slots) ?? return false
-    if scene.next_id<p.saved.scene.next_id || encode_project_scene(scene,settings,p.slots)!=scene_text { return false }
+    let header=draft_header(p)
+    let (scene_text,far)=far_drafted(data.strip_prefix(header) ?? return false,p.slots) ?? return false
+    let other=if far_rebase_draft(mut far,p.saved.far) { header.len()+far_lines(far).len() } else { data.len()-scene_text.len() }
+    let (scene,settings)=draft_layout(p,j,scene_text,other) ?? return false
+    draft_selection(j,mut scene)
     remember_scene(mut j)
     j.settings.exposure=settings.exposure
     j.settings.sun=settings.sun
     j.settings.cover=settings.cover
     apply_edit(mut j,move scene)
     far_regain(mut j,far)
+    // Own the bytes we read. Normal draft sync checks those exact bytes
+    // before publishing updated counters or world edits under the project lock.
     draft.owned=move data
     draft.file=move name
     true
@@ -152,6 +201,7 @@ priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { st
     let text=encode_project_scene(result.scene,view,p.slots)
     if text.len()>PROJECT_SCENE_BYTES || validated_layout(j,text,true,p.slots) is .None ||
         !valid_game_scene(p.manifest,result.scene) { return "These changes would make an invalid scene." }
+    let _=far_rebase_draft(mut far,p.saved.far)
     if text==p.original && far.is_empty() { return "The saved scene already contains these edits." }
     let updated=draft_header(p)
     updated.push(text)
@@ -165,6 +215,8 @@ priv fn combine_draft(mut draft:Draft,p:Project,mut j:Journey) -> str needs { st
     let next=Draft { owned:move data,file:move name }
     if !project_current(p) || !draft_store(mut next,p,move updated) { return "Draft or project changed. Check the saved files." }
     draft=move next
+    // Compare with the open scene so another writer's changes don't count.
+    draft_selection(j,mut result.scene)
     remember_scene(mut j)
     restore_edit(mut j,move result)
     far_regain(mut j,far)
@@ -194,7 +246,8 @@ priv fn sync_draft(mut draft:Draft,p:Project,j:Journey,discard:bool) needs { Des
 /// also covers a project that changed on disk, and an earlier draft that nobody
 /// recovered: that one is kept under its own name first.
 priv fn draft_last(mut draft:Draft,p:Project,j:Journey) -> bool needs { Desktop,std.sys.Fs,std.sys.Clock,std.sys.Stdio } {
-    // Play works on a copy. The draft was written before it began.
+    // The caller restores the authoring snapshot before leaving Play.
+    // Never use the running game as the source of a recovery file.
     if p.root.is_empty() || p.mode!=0 { return true }
     let lock= -1i32
     for _ in 0u64..40 {
@@ -202,17 +255,35 @@ priv fn draft_last(mut draft:Draft,p:Project,j:Journey) -> bool needs { Desktop,
         if lock>=0 { break }
         std.sys.Clock.sleep(std.time.nanos(25000000))
     }
-    let done=draft_end(mut draft,p,j)
-    if lock>=0 { Desktop.project_unlock(lock) }
-    done
+    if lock<0 { return draft_emergency(p,j) }
+    defer Desktop.project_unlock(lock)
+    draft_end(mut draft,p,j)
 }
 
+/// Another writer may be checking the regular draft before approval. Without
+/// the lock even an owned draft must stay in place, including after Undo.
+priv fn draft_emergency(p:Project,j:Journey) -> bool needs { std.sys.Fs,std.sys.Stdio } {
+    if !project_dirty(p,j) { return true }
+    let root=std.path.resolve(p.root) ?? return false
+    if root!=p.root { return false }
+    let name=draft_name(p)
+    let data=draft_data(p,j)
+    if data.len()>DRAFT_LIMIT { return false }
+    if draft_read(p,name) is .Some(old) { if old==data { return true } }
+    let copy=".parallax-emergency-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}"
+    // Link a complete file exclusively. A retry may find the same copy.
+    if draft_read(p,copy) is .Some(old) {
+        if old!=data { return false }
+    } else if !history_write(std.path.join(root,copy),data) { return false }
+    std.sys.Stdio.eprintln("Studio | Project busy. Unsaved edits are in $copy. In a separate project copy, move any $name aside and copy $copy to $name for recovery.")
+    true
+}
+
+/// The caller holds the project lock.
 priv fn draft_end(mut draft:Draft,p:Project,j:Journey) -> bool needs { std.sys.Fs,std.sys.Stdio } {
     if !project_dirty(p,j) { return draft_forget(mut draft,p) }
     let name=draft_name(p)
-    let data=draft_header(p)
-    data.push(encode_project_scene(j.editor.scene,j.settings,p.slots))
-    data.push(far_draft(p,j))
+    let data=draft_data(p,j)
     if draft.owned.is_empty() && draft_read(p,name) is .Some(old) {
         if old==data { return true }
         let prior=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(old)))}"

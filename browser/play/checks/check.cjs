@@ -84,6 +84,23 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
     },[a,b]);
   }
   const frame=p=>p.evaluate(()=>window.seen.frame);
+  // The mode may change while the title picture is still on screen. Judge
+  // Continue by its first gameplay frame, before a fresh run could catch up.
+  async function firstPlay(p){
+    await p.evaluate(()=>{
+      const observe=window.__pxObserve;
+      window.first=null;
+      window.__pxObserve=o=>{
+        observe(o);
+        if(document.body.dataset.mode==='play'){
+          window.first=[o.level??1,o.tick,o.status,o.digest];
+          window.__pxObserve=observe;
+        }
+      };
+    });
+    await p.keyboard.press('Enter');await p.waitForFunction(()=>window.first!==null);
+    return p.evaluate(()=>window.first);
+  }
   const until=(p,mode,timeout=20000)=>p.waitForFunction(m=>document.body.dataset.mode===m,mode,{timeout});
   // Steer with real keys until the player is close to a point.
   async function walk(p,x,z,near=.8,limit=12000){
@@ -158,6 +175,93 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       await p.click('#home');assert.equal(await is(p),'menu');
       await p.reload();await until(p,'menu');assert.equal(await p.getAttribute('#sound','aria-pressed'),'false','mute is remembered');
       await c.close();
+    },
+    // A small desktop window still uses the keyboard. A button can be on
+    // screen and yet be clipped by the scrolling pause card.
+    async compact(){
+      const c=await context({viewport:{width:480,height:270},reducedMotion:'reduce'});
+      try{
+        const p=await visit(c,file('meadow').at),focus=()=>p.evaluate(()=>document.activeElement.id);
+        const visible=async(shot,...ids)=>{
+          const clipped=await p.evaluate(async ids=>{
+            await new Promise(done=>requestAnimationFrame(done));
+            const bad=[];
+            for(const id of ids){
+              const e=document.getElementById(id),r=e.getBoundingClientRect();
+              let left=0,top=0,right=innerWidth,bottom=innerHeight;
+              for(let a=e.parentElement;a;a=a.parentElement){
+                const s=getComputedStyle(a),b=a.getBoundingClientRect(),x=b.left+a.clientLeft,y=b.top+a.clientTop;
+                if(s.overflowX!=='visible'){left=Math.max(left,x);right=Math.min(right,x+a.clientWidth);}
+                if(s.overflowY!=='visible'){top=Math.max(top,y);bottom=Math.min(bottom,y+a.clientHeight);}
+              }
+              // Scroll offsets and client sizes round to whole CSS pixels.
+              if(!r.width||!r.height||(e.matches('button')&&r.height<44)||getComputedStyle(e).visibility!=='visible'||!e.textContent.trim()||
+                  r.left<left-1||r.top<top-1||r.right>right+1||r.bottom>bottom+1)
+                bad.push({id,bounds:[r.left,r.top,r.right,r.bottom],clip:[left,top,right,bottom]});
+            }
+            return bad;
+          },ids);
+          if(shot)await png(p,'compact-'+shot);
+          assert.deepEqual(clipped,[]);
+        };
+        const menu=['title','start','how','titleControls'];
+        await p.waitForFunction(()=>window.seen.frame);
+        assert.equal(await focus(),'start');await visible('title',...menu);
+        await p.keyboard.press('Enter');await until(p,'play');
+        await p.waitForFunction(()=>window.seen.frame?.tick>0);
+        await p.keyboard.press('Escape');await until(p,'paused');
+        assert.equal(await focus(),'resume');await visible('pause','resume','again');
+        // Include a language choice when the project offers one. Use the
+        // button identities so the labels can change without changing the test.
+        const buttons=await p.$$eval('#card nav button:not([hidden])',list=>list.map(b=>b.id));
+        assert(buttons.includes('home')&&buttons.includes('pauseControls'));
+        const tab=async(id,key='Tab')=>{await p.keyboard.press(key);assert.equal(await focus(),id);await visible(null,id);};
+        for(const id of buttons.slice(1))await tab(id);
+        await png(p,'compact-focus');
+        await p.keyboard.press('Enter');await until(p,'controls');
+        await p.keyboard.press('Escape');await until(p,'paused');
+        assert.equal(await focus(),'pauseControls');await visible(null,'pauseControls');
+        // The narrow portrait layout must still leave usable volume tracks.
+        await p.setViewportSize({width:270,height:480});
+        await visible('portrait','pauseControls');
+        const tracks=await p.$$eval('#mix input',list=>list.map(el=>el.getBoundingClientRect().width));
+        assert.ok(tracks.length===2&&tracks.every(w=>w>=64),'volume tracks: '+tracks);
+        await p.setViewportSize({width:480,height:270});
+        await visible(null,'pauseControls');
+        for(let i=buttons.length-2;i>=buttons.indexOf('home');i--)await tab(buttons[i],'Shift+Tab');
+        await p.keyboard.press('Enter');await until(p,'menu');
+        assert.equal(await focus(),'continue');await visible('continue','continue',...menu);
+      }finally{await c.close();}
+    },
+    // A hybrid can show keyboard help while the player taps Resume.
+    // Check where the finger landed before Chrome synthesizes the click.
+    async hybrid(){
+      for(const viewport of [DESK.viewport,{width:480,height:270}]){
+        const c=await context({viewport,hasTouch:true,reducedMotion:'reduce'});
+        try{
+          const p=await visit(c,file('waves').at);
+          await p.tap('#start');await until(p,'play');
+          await p.keyboard.press('KeyD');await p.keyboard.press('Escape');await until(p,'paused');
+          assert.match(await p.textContent('#keys'),/WASD or arrows/);
+          await p.evaluate(()=>{
+            window.targets=[];
+            for(const type of ['pointerdown','pointerup','click'])addEventListener(type,e=>{
+              window.targets.push([type,e.target.closest('button')?.id]);
+            },true);
+          });
+          await p.tap('#resume');
+          await p.waitForFunction(()=>window.targets.some(([event])=>event==='click'),null,{timeout:3000});
+          assert.deepEqual(await p.evaluate(()=>window.targets),['pointerdown','pointerup','click'].map(t=>[t,'resume']));
+          assert.equal(await is(p),'play');
+          await p.tap('#pause');await until(p,'paused');
+          assert.match(await p.textContent('#keys'),/Left thumb/);
+          await p.keyboard.press('ArrowDown');
+          assert.match(await p.textContent('#keys'),/WASD or arrows/);
+          await p.tap('#pauseControls');await until(p,'controls',3000);
+          await p.keyboard.press('Escape');await until(p,'paused');
+          assert.equal(await p.evaluate(()=>document.activeElement.id),'pauseControls');
+        }finally{await c.close();}
+      }
     },
     async guidance(){
       const c=await context({...PHONE,deviceScaleFactor:1});
@@ -260,10 +364,11 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal((await frame(p)).flyIn,false,'continue opens on gameplay');
       const first=await p.evaluate(()=>window.first);assert.ok(first>=before.tick&&first<before.tick+30,'continued at '+first+' after '+before.tick);
       // A checkpoint saves by itself, without a pause.
-      await p.keyboard.press('KeyR');await p.evaluate(k=>localStorage.removeItem(k),key);
+      await p.keyboard.press('KeyR');const earlier=await p.evaluate(k=>localStorage.getItem(k),key);
       for(const [x,z] of [[0,4],[1,0],[2,-3]])if(!await walk(p,x,z))break;
-      await wait(100);assert.ok(await p.evaluate(k=>localStorage.getItem(k),key),'no save at the checkpoint, '+JSON.stringify(await frame(p)));
-      const good=await p.evaluate(k=>localStorage.getItem(k),key);await p.close();
+      await wait(100);const good=await p.evaluate(k=>localStorage.getItem(k),key);
+      assert.ok(good&&good!==earlier,'no new save at the checkpoint, '+JSON.stringify(await frame(p)));
+      await p.close();
       assert.equal(Buffer.from(good,'base64').subarray(0,8).toString(),'PXSAVE02');
       for(const [what,text] of [['garbage','not base64 %%%'],['cut short',good.slice(0,4000)],['empty',''],['changed',good.slice(0,200)+'zzzzzzzz'+good.slice(208)]]){
         const q=await visit(c,at);await q.evaluate(([k,v])=>localStorage.setItem(k,v),[key,text]);
@@ -278,23 +383,60 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
         await q.evaluate(k=>localStorage.removeItem(k),key);await q.close();
       }
       await c.close();
+      // A refused save and a quota error on its backup. The old bytes stay
+      // protected until the title can move them. A pause can retry a new save.
+      const d=await context(DESK);
+      await d.addInitScript(key=>{
+        const put=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(k,v){
+          if(window.blocked&&k.startsWith(key))throw new DOMException('Full','QuotaExceededError');
+          return put.call(this,k,v);
+        };
+        if(!localStorage.getItem(key))localStorage.setItem(key,'broken');
+        window.blocked=true;
+      },key);
+      const q=await visit(d,at),read=k=>q.evaluate(k=>localStorage.getItem(k),k);
+      assert.match(await q.textContent('#lost'),/storage/);assert.ok(await q.isVisible('#lost'));
+      await png(q,'save-held');assert.deepEqual(await layout(q),[]);
+      await q.click('#start');await until(q,'play');await q.waitForFunction(()=>window.seen.frame?.tick>0);
+      await q.keyboard.press('Escape');await until(q,'paused');
+      assert.match(await q.textContent('#copy'),/storage/);assert.equal(await read(key),'broken');
+      await q.evaluate(()=>{window.blocked=false;});await q.click('#home');await until(q,'menu');
+      assert.equal(await read(key),null);assert.equal(await read(key+'.kept.1'),'broken');
+      await q.click('#start');await until(q,'play');await wait(300);await q.keyboard.press('Escape');await until(q,'paused');
+      const prior=await read(key);assert.ok(prior);
+      await q.evaluate(()=>{window.blocked=true;});await q.click('#resume');await wait(300);
+      await q.keyboard.press('Escape');await until(q,'paused');
+      assert.equal(await read(key),prior);assert.match(await q.textContent('#copy'),/storage/);
+      await png(q,'save-full');assert.deepEqual(await layout(q),[]);
+      await q.evaluate(()=>{window.blocked=false;});await q.click('#resume');await wait(300);
+      await q.keyboard.press('Escape');await until(q,'paused');
+      assert.notEqual(await read(key),prior);assert.doesNotMatch(await q.textContent('#copy'),/storage/);
+      await d.close();
     },
     // One save, and no way to lose it by accident.
     async keep(){
       const c=await context(DESK),{at}=file('meadow'),p=await visit(c,at),key='parallax.play.Checkmeadow.save',facts='parallax.play.Checkmeadow.profile';
       const text=()=>p.evaluate(k=>localStorage.getItem(k),key),tick=async()=>(await frame(p)).tick,button=()=>p.textContent('#resume');
-      await p.keyboard.press('Enter');await wait(1500);await p.keyboard.press('Escape');const far=await tick(),old=await text();assert.ok(old&&far>120);
+      const continued=async bytes=>{
+        const {report}=replay(initPlay(wasm),file('meadow').payload,{steps:[{ticks:1}]},{resume:Buffer.from(bytes,'base64')});
+        assert.equal(report.status,'playing');
+        assert.deepEqual(await firstPlay(p),[1,report.ticks,report.status,report.digest]);
+        return report.ticks;
+      };
+      await p.keyboard.press('Enter');await p.waitForFunction(()=>window.seen.frame?.tick>140);
+      await p.keyboard.press('Escape');const far=await tick(),old=await text();assert.ok(old&&far>120);
       await p.click('#home');
       // How to play leads back into the saved run.
-      await p.click('#how');assert.equal((await button()).trim(),'Continue');await p.keyboard.press('Enter');await until(p,'play');await wait(100);
-      assert.ok(await tick()>=far,'help starts a new game over the save');
+      await p.click('#how');assert.equal((await button()).trim(),'Continue');
+      assert.ok(await continued(old)>=far,'help starts a new game over the save');
       // R starts again, and the way back stays while the new run is shorter.
       await wait(200);await p.keyboard.press('KeyR');await wait(300);assert.ok(await tick()<far);assert.match(await p.textContent('#toast'),/last one is kept until this one has lasted longer/);
-      const kept=await text(),length=await p.evaluate(k=>Uint8Array.from(atob(localStorage.getItem(k)),c=>c.charCodeAt(0)).slice(40,44).reduce((s,v,i)=>s+v*256**i,0),key);
+      const kept=await text();
       await p.keyboard.press('Escape');assert.equal(await text(),kept,'pausing a new run overwrites the save');
       assert.match(await p.textContent('#copy'),/last one is kept until this one has lasted longer/);await png(p,'paused-new-run');assert.deepEqual(await layout(p),[]);
       await p.reload();await until(p,'menu');assert.equal(await text(),kept,'leaving a new run overwrites the save');
-      await p.keyboard.press('Enter');await until(p,'play');await wait(100);assert.ok(await tick()>=length,'the kept run continues');
+      const length=await continued(kept);
       // No checkpoint in either run, and the new one lasts longer.
       await p.keyboard.press('KeyR');await p.waitForFunction(n=>window.seen.frame.tick>n+60&&window.seen.frame.tick<n+3000,length,{timeout:40000});
       await p.keyboard.press('Escape');assert.notEqual(await text(),kept,'a longer run is never saved');assert.doesNotMatch(await p.textContent('#copy'),/last one/);
@@ -326,7 +468,63 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await read(a),wrote,'the save does not reach the other window');
       await play(a);const mine=await frame(a);
       assert.ok(mine.tick>=newer.tick&&mine.tick<newer.tick+60,'the title continues tick '+mine.tick+' instead of '+newer.tick);
+      // A paused tab must not autosave over the newer run when it wakes.
+      await wait(300);await a.keyboard.press('Escape');await until(a,'paused');
+      const latest=await read(a);assert.notEqual(latest,wrote);
+      await b.waitForFunction(([k,v])=>localStorage.getItem(k)===v,[key,latest]);
+      await b.click('#resume');await wait(150);await b.keyboard.press('Escape');await until(b,'paused');
+      assert.equal(await read(b),latest);assert.match(await b.textContent('#copy'),/changed/);
+      await png(b,'save-changed');assert.deepEqual(await layout(b),[]);
+      await b.click('#home');await until(b,'menu');assert.equal(await read(b),latest);
+      await play(b);assert.ok((await frame(b)).tick>newer.tick);
       await two.close();
+    },
+    async mute(){
+      const c=await context(DESK),{at}=file('minimal'),a=await visit(c,at),b=await visit(c,at);
+      const on=p=>p.getAttribute('#sound','aria-pressed');
+      await a.evaluate(()=>{
+        const put=Storage.prototype.setItem;
+        window.full=true;
+        Storage.prototype.setItem=function(k,v){
+          if(window.full&&k.endsWith('.profile'))throw new DOMException('Full','QuotaExceededError');
+          return put.call(this,k,v);
+        };
+      });
+      await a.bringToFront();await a.keyboard.press('KeyM');assert.equal(await on(a),'false');
+      await b.bringToFront();await b.keyboard.press('KeyM');assert.equal(await on(b),'false');
+      await a.bringToFront();await a.evaluate(()=>{window.full=false;});
+      await a.keyboard.press('KeyM');assert.equal(await on(a),'true');
+      await a.reload();await until(a,'menu');
+      assert.equal(await on(a),'true','the second sound choice did not survive a reload');
+      await c.close();
+    },
+    async records(){
+      // The run can finish while only the much smaller records write is blocked.
+      const c=await context(DESK),{at,payload}=file('minimal'),q=await visit(c,at);
+      await q.evaluate(()=>{
+        const store=Storage.prototype.setItem;
+        window.full=true;
+        Storage.prototype.setItem=function(k,v){
+          if(k.endsWith('.profile')){
+            window.recordKey=k;
+            if(window.full)throw new DOMException('Full','QuotaExceededError');
+          }
+          return store.call(this,k,v);
+        };
+      });
+      await q.keyboard.press('Enter');
+      const {placements,components}=readPayload(payload),of=r=>placements.filter(o=>components.get(o.id)?.roleName===r);
+      for(const o of [...of('pickup'),...of('goal')])if(!await walk(q,o.x,o.z,.5))break;
+      await until(q,'won',5000);
+      assert.match(await q.textContent('#copy'),/records.*storage/i);
+      assert.ok(await q.evaluate(()=>!!window.recordKey&&!localStorage.getItem(window.recordKey)));
+      await png(q,'records-held');assert.deepEqual(await layout(q),[]);
+      await q.evaluate(()=>{window.full=false;});
+      await q.click('#home');await until(q,'menu');
+      assert.equal(await q.evaluate(()=>JSON.parse(localStorage.getItem(window.recordKey)).wins),1);
+      assert.equal(await q.isVisible('#lost'),false);
+      await q.reload();await until(q,'menu');assert.match(await q.textContent('#record'),/1 win /);
+      await c.close();
     },
     async endings(){
       const c=await context(DESK),p=await visit(c,file('waves').at);
@@ -427,6 +625,163 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
         await p.keyboard.press('Escape');await until(p,'paused');assert.ok(!(await keys()).includes('Jump'));await c.close();
       }
     },
+    // A card can earn a new save while storage is full. There is no
+    // checkpoint in level 1 and we stay at the start of level 2.
+    async card(){
+      const {at}=file('trail'),key='parallax.play.Checktrail.save',c=await context(DESK),p=await visit(c,at);
+      const saved=()=>p.evaluate(k=>localStorage.getItem(k),key);
+      const block=on=>p.evaluate(on=>{window.full=on;},on);
+      const enter=async()=>{
+        await p.keyboard.press('Enter');await until(p,'play');
+        await p.waitForFunction(()=>window.seen.frame?.level===2&&window.seen.frame.tick>0);
+      };
+      const pause=async()=>{await p.keyboard.press('Escape');await until(p,'paused');};
+      const restart=async()=>{await p.keyboard.press('KeyR');await until(p,'play');};
+      const home=async()=>{await p.click('#home');await until(p,'menu');};
+      const back=async()=>{await p.keyboard.press('Escape');await until(p,'menu');};
+      const notice=async(hasSave,shot)=>{
+        if(shot)await png(p,'card-title-'+shot);
+        assert.ok(await p.isVisible('#lost'),'returning to the title hid the failed save');
+        const words=await p.textContent('#lost');
+        assert.match(words,/progress.*not saved/i);
+        assert.equal(await p.isVisible('#continue'),hasSave);
+        assert.equal(/Continue opens the last saved run/i.test(words),hasSave);
+        assert.ok(await p.evaluate(()=>{
+          const r=document.getElementById('lost').getBoundingClientRect(),menu=document.getElementById('menu').getBoundingClientRect();
+          return r.top>=Math.max(0,menu.top)&&r.bottom<=Math.min(innerHeight,menu.bottom);
+        }),'the save notice is clipped');
+        assert.deepEqual(await layout(p),[]);
+      };
+      const pass=async()=>{
+        await p.click('#start');
+        if(await is(p)==='ask')await p.click('#again');
+        await until(p,'play');await p.waitForFunction(()=>window.seen.frame?.level===1&&window.seen.frame.tick>0);
+        await walk(p,0,-1,.4);await until(p,'next');
+      };
+      await p.evaluate(key=>{
+        const put=Storage.prototype.setItem;
+        Storage.prototype.setItem=function(k,v){
+          if(window.full&&k===key)throw new DOMException('Full','QuotaExceededError');
+          return put.call(this,k,v);
+        };
+      },key);
+      await pass();const older=await saved();assert.ok(older);
+      await back();
+      // Both runs reached level 2. Tell the player which one Continue opens.
+      await block(true);await pass();await back();
+      assert.equal(await saved(),older);await notice(true,'kept');
+      await p.setViewportSize({width:480,height:270});await notice(true,'compact');
+      await p.setViewportSize(DESK.viewport);
+      await p.evaluate(()=>document.dispatchEvent(new Event('visibilitychange')));
+      await notice(true);
+      await enter();await pause();await home();await notice(true);assert.equal(await saved(),older);
+      await block(true);await pass();
+      assert.equal(await saved(),older);assert.match(await p.textContent('#copy'),/storage/);
+      await png(p,'card-full');assert.deepEqual(await layout(p),[]);
+      await enter();await pause();
+      assert.equal(await saved(),older);assert.match(await p.textContent('#copy'),/storage/);
+      await block(false);await enter();await pause();
+      const newer=await saved();
+      assert.ok(newer&&newer!==older,'a pause after freeing space must save level 2 before its first checkpoint');
+      assert.doesNotMatch(await p.textContent('#copy'),/storage|last save/);
+      // Restart protects a successful save of this level, even before the flag.
+      await restart();await pause();
+      assert.equal(await saved(),newer);assert.match(await p.textContent('#copy'),/last save is kept/);
+      await home();assert.match(await p.textContent('#saved'),/Level 2 of 3/);assert.equal(await p.isVisible('#lost'),false);
+      // A prior run saved on the same level is not this run's checkpoint.
+      await block(true);await pass();await enter();await pause();await restart();
+      assert.equal(await saved(),newer);await block(false);await pause();
+      const restarted=await saved();assert.ok(restarted&&restarted!==newer,'restart prevented a retry');
+      await home();
+      // If space returns at the card, retry on exit even without entering level 2.
+      await block(true);await pass();await block(false);await back();
+      const title=await saved();assert.ok(title&&title!==restarted,'leaving for the title did not retry');
+      await block(true);await pass();await block(false);
+      await p.evaluate(()=>window.dispatchEvent(new Event('pagehide')));
+      const leaving=await saved();assert.ok(leaving&&leaving!==title,'leaving the page did not retry');
+      await back();
+      // Another tab replaces the save while this card cannot write.
+      await block(true);await pass();
+      assert.equal(await saved(),leaving);assert.match(await p.textContent('#copy'),/storage/);
+      const q=await visit(c,at);
+      await q.evaluate(([k,v])=>localStorage.setItem(k,v),[key,older]);
+      await p.waitForFunction(([k,v])=>localStorage.getItem(k)===v,[key,older]);
+      await p.bringToFront();await block(false);await enter();await pause();
+      assert.equal(await saved(),older);assert.match(await p.textContent('#copy'),/changed/);
+      // If there is no run, the notice must not promise a Continue button.
+      await home();await q.evaluate(k=>localStorage.removeItem(k),key);
+      await p.waitForFunction(()=>document.getElementById('continue').hidden);
+      await block(true);await pass();await back();await notice(false,'empty');
+      await c.close();
+    },
+    // The second flag ends the attempt on contact. Continue must return
+    // to the live first flag, just as host_tick does in the desktop player.
+    async checkpoint(){
+      const {project,payload}=levels(wasm,stages=>{
+        const cave=stages[1],flag=cave.rows.find(row=>row.role==='checkpoint'),id=cave.rows.length+1;
+        cave.rows.push({...flag,id,z:-2});
+        cave.rules=[[6,id,0,10,0,0,0]]; // enter this checkpoint -> lose
+      });
+      const at=name=>path.join(out,'checkpoint.'+name),idle={steps:[{ticks:1}]},plan={levels:[idle,idle,idle]};
+      fs.writeFileSync(at('html'),bundle(project));
+      const c=await context(DESK),p=await visit(c,at('html'));
+      const saved=async()=>Buffer.from(await p.evaluate(()=>localStorage.getItem('parallax.play.Checktrail.save')),'base64');
+      await p.keyboard.press('Enter');await until(p,'play');
+      await p.waitForFunction(()=>window.seen.frame?.tick>0);
+      await walk(p,0,-1,.4);await until(p,'next');
+      const entry=await saved();
+      await p.keyboard.press('Enter');await until(p,'play');
+      await p.waitForFunction(()=>window.seen.frame?.level===2&&window.seen.frame.tick>0);
+      assert.ok(await walk(p,0,1.6,.5));
+      const live=await saved();assert.ok(!live.equals(entry),'first flag did not save');
+      await walk(p,0,-2,.3);await until(p,'lost',5000);
+      const after=await saved();
+      // These same bytes can be checked with bin/play replay --resume.
+      for(const [name,data] of Object.entries({payload,json:JSON.stringify(plan),live,after}))fs.writeFileSync(at(name),data);
+      const {report}=replay(initPlay(wasm),payload,plan,{resume:new Uint8Array(live)});
+      assert.equal(report.status,'playing');assert.equal(report.level,2);
+      await p.reload();await until(p,'menu');assert.ok(await p.isVisible('#continue'));
+      const first=await firstPlay(p);
+      assert.deepEqual(first,[report.level,report.levels[0].ticks,report.status,report.digest]);
+      assert.ok(after.equals(live),'a terminal checkpoint replaced the last playable state');
+      await p.waitForFunction(t=>window.seen.frame?.level===2&&window.seen.frame.status==='playing'&&window.seen.frame.tick>t+15,first[1]);
+      await png(p,'checkpoint-restored');
+      console.log('      Continue at level '+first[0]+' tick '+first[1]+' '+first[2]+' '+first[3]);
+      await c.close();
+    },
+    // The flag is live on tick 1. The loss on tick 12 can share its frame,
+    // but must leave exactly the same save as twelve separate frames.
+    async checkpointCadence(){
+      const {project,payload}=levels(wasm,([edge,cave])=>{
+        const flag=cave.rows.find(r=>r.role==='checkpoint'),player=edge.rows.find(r=>r.role==='player');
+        edge.rows.push({...flag,id:edge.rows.length+1,x:player.x,z:player.z});
+        edge.rules=[[9,0,1,10,0,0,0]]; // lose after one tenth of a second
+      });
+      const at=path.join(out,'checkpoint-cadence.html'),plan={levels:[{steps:[{ticks:1}]}]};
+      fs.writeFileSync(at,bundle(project));
+      const {report,saved}=replay(initPlay(wasm),payload,plan,{saveAt:'1-1'});
+      assert.deepEqual([report.status,report.levels[0].events.checkpoint],['playing',1]);
+      for(const ticks of [1,12]){
+        const c=await context(DESK);
+        await c.addInitScript(ticks=>{
+          const real=window.requestAnimationFrame.bind(window);
+          let last=-1,clock=0;
+          window.requestAnimationFrame=f=>real(now=>{
+            if(last!==now){last=now;clock+=ticks*1000/120;}
+            f(clock);
+          });
+        },ticks);
+        const p=await visit(c,at);
+        await p.keyboard.press('Enter');await until(p,'lost');
+        assert.equal((await frame(p)).tick,12);
+        const after=await p.evaluate(()=>localStorage.getItem('parallax.play.Checktrail.save'));
+        const first=await firstPlay(p);
+        await c.close();
+        console.log('      '+ticks+' ticks per frame, resumed '+first.join(' '));
+        assert.deepEqual(first,[report.level,report.ticks,report.status,report.digest]);
+        assert.ok(Buffer.from(after,'base64').equals(Buffer.from(saved)),'checkpoint bytes differ at '+ticks+' ticks per frame');
+      }
+    },
     // Three levels with real keys: the cards, the save, a loss and the way back.
     async levels(){
       const {at}=file('trail'),key='parallax.play.Checktrail.save',c=await context(DESK),p=await visit(c,at);
@@ -442,7 +797,9 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       await p.keyboard.press('KeyR');assert.equal(await is(p),'next','R does nothing at the card');
       // Leaving at the card loses nothing.
       await p.keyboard.press('Escape');await until(p,'menu');assert.match(await text('saved'),/Level 2 of 3/);await png(p,'level-title');
-      await p.reload();await until(p,'menu');await p.keyboard.press('Enter');await until(p,'play');await wait(200);
+      await p.reload();await until(p,'menu');await p.keyboard.press('Enter');await until(p,'play');
+      // When a new level loads the last observed frame can still be the title.
+      await p.waitForFunction(()=>window.seen.frame?.tick>0,null,{timeout:5000});
       let f=await frame(p);assert.deepEqual([f.level,f.score,f.health],[2,10,3]);assert.equal(await p.$$eval('#hearts svg',n=>n.length),4,'the heart from level 1 came along');
       await p.keyboard.press('Escape');await until(p,'paused');assert.equal(await text('eyebrow'),'Level 2 of 3: Crystal cave');await png(p,'level-paused');
       await p.keyboard.press('Escape');await until(p,'play');
@@ -489,9 +846,15 @@ const wait=ms=>new Promise(done=>setTimeout(done,ms));
       // seek with levels gives the numbers of the replay, and says why when it cannot.
       const d=await context({viewport:{width:960,height:540}}),s=await visit(d,won),seek=at=>s.evaluate(at=>window.parallaxPlay.seek(at),at);
       const {report}=replay(initPlay(wasm),file('trail').payload,{seed:5,levels:rest},{trace:60}),shot=async at=>{const r=await seek(at);return [r,(await s.screenshot()).toString('base64')];};
-      const end=await seek('end');assert.deepEqual(end,{at:'end',level:3,tick:report.levels[2].ticks,status:'won',score:report.score,digest:report.digest});
-      const [a,one]=await shot('2-60');assert.deepEqual(a,{at:'2-60',level:2,tick:60,status:'playing',score:10,digest:report.levels[1].trace.find(t=>t.tick===60).digest});
-      await seek('3-30');await seek('1-card');const [,two]=await shot('2-60'),far=await difference(one,two);console.log('      2-60 again: '+far.pixels+' pixels, step '+far.step);
+      function state({drawn,...result}){
+        assert.deepEqual(Object.keys(drawn).sort(),['calls','full_triangles','triangles']);
+        for(const count of Object.values(drawn))assert.ok(Number.isSafeInteger(count)&&count>0);
+        assert.ok(drawn.triangles<=drawn.full_triangles);
+        return result;
+      }
+      const end=await seek('end');assert.deepEqual(state(end),{at:'end',level:3,tick:report.levels[2].ticks,status:'won',score:report.score,digest:report.digest});
+      const [a,one]=await shot('2-60');assert.deepEqual(state(a),{at:'2-60',level:2,tick:60,status:'playing',score:10,digest:report.levels[1].trace.find(t=>t.tick===60).digest});
+      await seek('3-30');await seek('1-card');const [again,two]=await shot('2-60'),far=await difference(one,two);assert.deepEqual(again,a);console.log('      2-60 again: '+far.pixels+' pixels, step '+far.step);
       assert.ok(far.pixels<=20&&far.step<=1);
       for(const [at,why] of [['4-1',/no level 4/],['3-card',/last one/],[60,/LEVEL-TICK/]])await assert.rejects(seek(at),why);
       const t=await visit(d,dead);await assert.rejects(t.evaluate(()=>window.parallaxPlay.seek('3-1')),/is lost in level 2 at tick \d+ and never reaches level 3/);

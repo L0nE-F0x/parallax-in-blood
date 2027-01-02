@@ -1,5 +1,7 @@
 # Parallax · Engine roadmap
 
+**Parallax Studio Beta 4, 2 January 2027.** [Recover and combine drafts](STUDIO.md#recover-after-an-interruption) from the project menu. Review team decisions with the keyboard. Campaigns protect progress when two windows are open. Compact browser menus keep the focused action visible. Distant crowds use simpler models and players show a clearer block when a shield stops a hit.
+
 **Parallax Studio Beta 3, 31 December 2026.** Two people hand things over, talk, fall and get up. Characters made elsewhere get steady feet and hands. Replays look closely at a face or a hand, and sprites, drawings, fonts, maps and translations of other programs open.
 
 **Parallax Studio Beta 2, 31 December 2026.** Crowds with timetables, gated and flooding brooks, floors that carry, story lighting, effects for hits and blocks, editable menus and keys, and five more model formats join the first beta. The [new abilities](README.md) are listed in the readme.

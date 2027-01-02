@@ -78,6 +78,7 @@ int px_play_stage(const float *v,size_t n) {
         px_tints(NULL,0);
         px_actors(NULL,0);
         px_extras(NULL,0,NULL,0);
+        px_thin_rows(NULL,0);
         return 0;
     }
     play_copy_stage(v,n);
@@ -1055,7 +1056,16 @@ static bool play_overlay(void) {
             if(*said=='<') ui_triangle(x+14,top+18,x+25,top+11,x+25,top+25,play_accent());
             if(*said=='>') ui_triangle(x+wide-14,top+18,x+wide-25,top+11,x+wide-25,top+25,play_accent());
         }
-    } else play_screens(l,t,w,h,scale);
+    } else {
+        play_screens(l,t,w,h,scale);
+        // A persistent storage notice. Leave all menu buttons in place.
+        if(v[P_MENU]>=SCREEN_PAUSED && v[P_MENU]<=SCREEN_CARD && *play.text[4]) {
+            float size=play_fitting(UI_BOLD,19,12,w-100,play.text[4]);
+            float wide=ui_measure(UI_BOLD,size,play.text[4])+40;
+            ui_rect(l+(w-wide)*.5f,t+h-41,wide,36,14,0x0a1019f0);
+            play_centre(UI_BOLD,l+w*.5f,t+h-16,size,GOLDEN,play.text[4]);
+        }
+    }
     ui_game_fonts(false);
     ui_end();
     return true;

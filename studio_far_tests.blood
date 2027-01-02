@@ -105,6 +105,326 @@ test "what another program saves joins the edits of Studio, field by field" {
     assert far_operations([],j.editor.undo[0].far,mut made)=="[]"
 }
 
+// An agent changed the world while a local height edit was open. The old
+// square still contains #11. The other square has not arrived yet.
+@inline(never)
+priv fn far_peer_fixture(mut s:Surround,mut p:Project,mut j:Journey) -> bool {
+    let w=regions.new_world()
+    w[0].regions=2
+    w[0].placements=2
+    w[0].slots=1
+    w[0].next_id=20
+    w[0].max_rx=1
+    for row in 0u64..2u64 {
+        w[0].rows[row]=regions.Row { rx:row.to_i32(),count:1 }
+        w[0].at[regions.square(row.to_i32(),0)]=(row+1).to_u16()
+    }
+    let h=RegionHost { world:w.pop() ?? return false,stream:regions.Stream {},root:"",folder:"",models:[],
+        items:Vec.filled(2*regions.CELL_ITEMS,regions.Item {}),waiting:[],land:[[],[]],codes:[],
+        read_jobs:RegionJobs { tickets:[] },build_jobs:RegionJobs { tickets:[] },
+        scratch:[],shown:[],cast:[],lawn:regions.Lawn {},plants:[] }
+    h.stream.state[0]=regions.LIVE
+    h.stream.cell[0]=1u16
+    h.stream.placements=1
+    h.items[0]=regions.Item { id:11,x:200 }
+    s.hosts.push(move h)
+    project_begin(mut p,mut j)
+    let old=FarThing { x:100,gone:false }
+    j.editor.far=[far_edit(9,old,old)]
+    remember_scene(mut j)
+    j.editor.far[0].now.height=300
+    remember_scene(mut j)
+    j.editor.far[0].now.yaw=90
+    command(mut j,'z')
+}
+
+priv fn far_peer_arrives(mut s:Surround,id:i32) {
+    s.hosts[0].stream.state[1]=regions.LIVE
+    s.hosts[0].stream.cell[1]=2u16
+    s.hosts[0].stream.placements+=1
+    s.hosts[0].items[regions.CELL_ITEMS]=regions.Item { id,x:regions.SIZE*100 }
+}
+
+priv fn far_peer_unload(mut s:Surround) {
+    s.hosts[0].stream.state[0]=regions.ABSENT
+    s.hosts[0].stream.cell[0]=0u16
+    s.hosts[0].stream.placements-=1
+}
+
+test "large world watch keeps a height edit when another writer moves the same ID to a delayed square" {
+    for delay in 0i32..3i32 {
+        let s=Surround {}
+        let p=Project {}
+        let j=grid_fixture()
+        let w=FarWatch {}
+        assert far_peer_fixture(mut s,mut p,mut j)
+        let before=far_draft(p,j)
+        far_preview(mut w,p,mut j,mut s)
+        assert s.far.is_empty() && j.editor.far_open==1
+        if delay>0 {
+            assert far_watch(mut w,mut p,mut j,s)==0
+            assert !before.is_empty() && far_draft(p,j)==before
+            if delay==2 { far_peer_unload(mut s) }
+        }
+        far_peer_arrives(mut s,9)
+        assert far_watch(mut w,mut p,mut j,s)==0
+        let made:Vec<i32> = []
+        assert far_operations(p.saved.far,j.editor.far,mut made)=="[{\"op\":\"edit\",\"id\":9,\"height\":3.00}]"
+        assert j.editor.far[0].now.x==12800 && j.editor.far[0].now.height==300
+        far_preview(mut w,p,mut j,mut s)
+        far_lay(mut s.hosts[0],s.far,s.far_turn)
+        assert s.hosts[0].world.rows[0].count==1 && s.hosts[0].items[0].id==11
+        assert s.hosts[0].world.rows[1].count==1 && s.hosts[0].items[regions.CELL_ITEMS].height==300
+        assert command(mut j,'z') && !project_dirty(p,j) && j.editor.far[0].now.x==12800
+        assert command(mut j,142) && command(mut j,142)
+        let t=j.editor.far[0].now
+        assert t.x==12800 && t.height==300 && t.yaw==90
+    }
+}
+
+test "large world watch recognizes a genuine removal without bringing it back on redo" {
+    for delay in 0i32..3i32 {
+        let s=Surround {}
+        let p=Project {}
+        let j=grid_fixture()
+        let w=FarWatch {}
+        assert far_peer_fixture(mut s,mut p,mut j)
+        if delay>0 {
+            assert far_watch(mut w,mut p,mut j,s)==0 && project_dirty(p,j)
+            if delay==2 { far_peer_unload(mut s) }
+        }
+        far_peer_arrives(mut s,17)
+        assert far_watch(mut w,mut p,mut j,s)==1
+        assert !project_dirty(p,j) && far_draft(p,j).is_empty()
+        assert command(mut j,'z') && command(mut j,142) && command(mut j,142)
+        let made:Vec<i32> = []
+        assert !project_dirty(p,j) && far_operations(p.saved.far,j.editor.far,mut made)=="[]"
+        assert far_watch(mut w,mut p,mut j,s)==0
+    }
+}
+
+test "large world watch never combines visits from different revisions or removes newly edited things" {
+    let s=Surround {}
+    let p=Project {}
+    let j=grid_fixture()
+    let w=FarWatch {}
+    assert far_peer_fixture(mut s,mut p,mut j)
+    assert far_watch(mut w,mut p,mut j,s)==0
+    far_peer_unload(mut s)
+    s.hash[0]=1u8
+    far_peer_arrives(mut s,17)
+    assert far_watch(mut w,mut p,mut j,s)==0 && project_dirty(p,j)
+    let t=FarThing { x:12800,gone:false }
+    j.editor.far.push(far_edit(17,t,t))
+    j.editor.far[1].now.height=250
+    j.editor.revision+=1
+    s.hosts[0].stream.state[0]=regions.LIVE
+    s.hosts[0].stream.cell[0]=1u16
+    assert far_watch(mut w,mut p,mut j,s)==1
+    let made:Vec<i32> = []
+    assert far_operations([],j.editor.far,mut made)=="[{\"op\":\"edit\",\"id\":17,\"height\":2.50}]"
+}
+
+test "large world watch defers removal in a partially visited world until Save confirms it" {
+    let s=Surround {}
+    let p=Project {}
+    let j=grid_fixture()
+    let w=FarWatch {}
+    assert far_peer_fixture(mut s,mut p,mut j)
+    // The full index fits in the ordinary world. Only two cells have storage.
+    s.hosts[0].world.regions=regions.MAX_REGIONS.to_u32()
+    s.hosts[0].world.placements=regions.MAX_REGIONS.to_u32()
+    s.hosts[0].land=[]
+    for i in 0u64..regions.MAX_REGIONS {
+        let rx=(i%regions.SPAN.to_u64()).to_i32()+regions.FIRST
+        let rz=(i/regions.SPAN.to_u64()).to_i32()+regions.FIRST
+        s.hosts[0].world.rows[i]=regions.Row { rx,rz,count:1 }
+        s.hosts[0].world.at[i]=(i+1).to_u16()
+        s.hosts[0].land.push([])
+    }
+    let row=regions.square(0,0)
+    far_peer_unload(mut s)
+    for _ in 0u64..3u64 {
+        s.hosts[0].stream.state[row]=regions.LIVE
+        s.hosts[0].stream.cell[row]=1u16
+        assert far_watch(mut w,mut p,mut j,s)==0
+        s.hosts[0].stream.state[row]=regions.ABSENT
+        assert far_watch(mut w,mut p,mut j,s)==0
+    }
+    assert w.remaining==regions.MAX_REGIONS-1 && !far_draft(p,j).is_empty()
+    let done=FarSaved {}
+    far_missing(mut p,mut j,mut done,9)
+    assert done.lost==1 && !project_dirty(p,j)
+    assert command(mut j,'z') && command(mut j,142) && command(mut j,142)
+    let made:Vec<i32> = []
+    assert !project_dirty(p,j) && far_operations(p.saved.far,j.editor.far,mut made)=="[]"
+}
+
+// A writes a height, a move and a second height into its recovery file.
+// B saves a move, a height and a deletion before adopting A's draft.
+priv fn far_open_draft_check(combine:bool) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let root="bin/draft-far-open-${std.perf.now_ns()}"
+    defer { let _=try std.sys.Fs.remove_tree(root) }
+    let j=grid_fixture()
+    let .Some(p)=level_game(root,mut j) else { assert false; return }
+    let a=FarThing { x:100,gone:false }
+    let b=FarThing { x:200,gone:false }
+    let c=FarThing { x:300,gone:false }
+    let tall=a
+    tall.height=310
+    let moved=b
+    moved.x=2400
+    let lost=c
+    lost.height=430
+    j.editor.far=[far_edit(91,a,tall),far_edit(92,b,moved),far_edit(93,c,lost)]
+    let old=Draft {}
+    assert draft_write(mut old,p,j)
+    assert project_reload(mut p,mut j)
+    let d=Draft {}
+    if combine { assert project_select(mut j,0) && project_rename(mut j,"Lead") }
+    let shifted=a
+    shifted.x=25600
+    let raised=b
+    raised.height=700
+    let gone=c
+    gone.gone=true
+    let saved=[far_edit(91,a,shifted),far_edit(92,b,raised),far_edit(93,c,gone)].to_vec()
+    remember_scene(mut j)
+    j.editor.far=saved.clone()
+    assert !draft_write(mut d,p,j) && d.owned.is_empty()
+    if combine { assert project_save(mut p,j) }
+    // The state left by a successful far_save without running the desktop adapter.
+    for i in 0u64..j.editor.undo.len() { far_settle(mut j.editor.undo[i].far,saved,[]) }
+    p.saved.far=saved.clone()
+    assert !project_dirty(p,j) && draft_write(mut d,p,j) && draft_read(p,old.file)==.Some(old.owned.clone())
+    let disk=p.original.clone()
+    let steps=j.editor.undo.len()
+    if combine { assert combine_draft(mut d,p,mut j).is_empty() }
+    else { assert draft_restore(mut d,p,mut j) }
+    let made:Vec<i32> = []
+    let wish="[{\"op\":\"edit\",\"id\":91,\"height\":3.10},{\"op\":\"edit\",\"id\":92,\"x\":24.00}]"
+    assert far_operations(p.saved.far,j.editor.far,mut made)==wish && made.is_empty()
+    tall.x=shifted.x
+    moved.height=raised.height
+    let pending=[far_edit(91,shifted,tall),far_edit(92,raised,moved)].to_vec()
+    assert j.editor.far[0].now==tall && j.editor.far[1].now==moved && j.editor.far[2].now.gone
+    assert p.saved.far==saved && far_draft(p,j)==far_lines(pending)
+    if combine {
+        let backup=".parallax-prior-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(old.owned)))}"
+        assert draft_read(p,backup)==.Some(old.owned.clone())
+    } else {
+        assert d.owned==old.owned
+        let path="$root/${d.file}"
+        std.sys.write_text(path,"another writer")?
+        assert !draft_write(mut d,p,j) && !draft_forget(mut d,p)
+        assert std.sys.Fs.read_text(path)?=="another writer" && d.owned==old.owned
+        std.sys.write_text(path,old.owned)?
+        assert draft_write(mut d,p,j)
+    }
+    assert d.owned==draft_data(p,j) && j.editor.undo.len()==steps+1
+    assert command(mut j,'z') && !project_dirty(p,j) && j.editor.far==saved
+    assert command(mut j,142) && far_operations(p.saved.far,j.editor.far,mut made)==wish && made.is_empty()
+    // A crash before any further sync must leave only the two pending fields.
+    let next=Draft {}
+    assert project_reload(mut p,mut j) && draft_restore(mut next,p,mut j)
+    assert next.owned==d.owned && j.editor.far==pending && std.sys.Fs.read_text("$root/scene.pxs")?==disk
+    assert far_operations(p.saved.far,j.editor.far,mut made)==wish && made.is_empty()
+    assert command(mut j,'z') && !project_dirty(p,j) && command(mut j,142) && j.editor.far==pending
+}
+
+test "large world draft recovery in an open session keeps a later move, height and removal" {
+    provide { std.sys.Host } { far_open_draft_check(false)? }
+}
+
+test "large world draft recovery with Combine keeps a later move, height and removal" {
+    provide { std.sys.Host } { far_open_draft_check(true)? }
+}
+
+test "large world draft recovery keeps an explicit Undo of a saved removal" {
+    provide { std.sys.Host } {
+        let root="bin/draft-far-undo-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let a=FarThing { x:100,gone:false }
+        j.editor.far=[far_edit(91,a,a)]
+        remember_scene(mut j)
+        j.editor.far[0].now.gone=true
+        p.saved.far=j.editor.far.clone()
+        let old=Draft {}
+        assert command(mut j,'z') && draft_write(mut old,p,j)
+        assert command(mut j,142) && !project_dirty(p,j)
+        let d=Draft {}
+        assert draft_restore(mut d,p,mut j)
+        let made:Vec<i32> = []
+        assert far_operations(p.saved.far,j.editor.far,mut made).starts_with("[{\"op\":\"add\",") && made==[91]
+    }
+}
+
+test "large world temporary ID at the counter limit is refused before draft recovery changes the editor" {
+    provide { std.sys.Host } {
+        let root="bin/draft-far-limit-${std.perf.now_ns()}"
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let j=grid_fixture()
+        let .Some(p)=level_game(root,mut j) else { assert false; return }
+        let file="$root/${draft_name(p)}"
+        let draft=Draft {}
+        let row=FarEdit { id:ID_LIMIT,now:FarThing { x:100,gone:false } }
+        let header=draft_data(p,j)
+        let bad="$header${far_lines([row])}"
+        std.sys.write_text(file,bad)?
+        // Check the reader first. Never perform an overflowing increment.
+        assert far_drafted(bad,p.slots) is .None
+        let prior=j.editor.far_next
+        assert !draft_restore(mut draft,p,mut j) && draft.owned.is_empty()
+        assert j.editor.far.is_empty() && j.editor.far_next==prior && j.editor.undo.is_empty()
+        assert !project_dirty(p,j) && std.sys.Fs.read_text(file)?==bad
+        row.id=ID_LIMIT-1
+        let good="$header${far_lines([row])}"
+        std.sys.write_text(file,good)?
+        assert draft_restore(mut draft,p,mut j) && j.editor.far_next==ID_LIMIT
+        assert j.editor.far==[row] && draft.owned==good && draft_data(p,j)==good
+    }
+}
+
+test "large world temporary ID exhaustion refuses a whole copy or brush batch and permits the last ID" {
+    for plant in [false,true] {
+        let s=Surround {}
+        let p=Project {}
+        let j=grid_fixture()
+        assert far_peer_fixture(mut s,mut p,mut j)
+        j.editor.far_next=ID_LIMIT-1
+        let t=FarThing { x:200,gone:false }
+        let item=far_edit(11,t,t)
+        let plants=Plants { on:PLANT_PLACE,kinds:[0] }
+        let brush=PlantStroke { habits:[PlantHabit {}] }
+        let before=far_draft(p,j)
+        let prior=j.editor.undo.len()
+        if plant {
+            // Separate the dabs by more than the brush radius so both need an ID.
+            assert plant_paint(mut brush,plants,mut j,s.hosts[0],[(2.0,2.0),(20.0,20.0)]).is_empty()
+            assert brush.why==FAR_ID_LIMIT
+        } else {
+            let other=j.editor.far[0]
+            assert far_copy(mut j,s.hosts[0],[other,item])==FAR_ID_LIMIT
+        }
+        assert j.editor.far_next==ID_LIMIT-1 && j.editor.undo.len()==prior && far_draft(p,j)==before
+        if plant {
+            brush.why=""
+            let one=plant_paint(mut brush,plants,mut j,s.hosts[0],[(2.0,2.0)])
+            assert one.len()==1 && one[0].id==ID_LIMIT-1 && brush.why.is_empty()
+            assert far_commit(mut j,s.hosts[0],one,false).is_empty()
+        } else {
+            assert far_copy(mut j,s.hosts[0],[item]).is_empty() && j.editor.far_pick==ID_LIMIT-1
+        }
+        let after=far_draft(p,j)
+        assert after!=before && j.editor.far_next==ID_LIMIT
+        assert far_copy(mut j,s.hosts[0],[item])==FAR_ID_LIMIT
+        assert plant_paint(mut brush,plants,mut j,s.hosts[0],[(3.0,3.0)]).is_empty() && brush.why==FAR_ID_LIMIT
+        assert j.editor.far_next==ID_LIMIT && j.editor.undo.len()==prior+1 && far_draft(p,j)==after
+    }
+}
+
 test "new things get their real ids everywhere" {
     let names:Vec<(i32,i32)> = []
     for i in 0i32..500 { names.push((FAR_NEW+i,2000+i)) }
@@ -130,4 +450,76 @@ test "the recovery draft holds the large world, and a damaged one is refused" {
     far_regain(mut next,read.1)
     assert far_same(next.editor.far,j.editor.far) && next.editor.far_next==FAR_NEW+3
     assert far_drafted(text,3) is .None && far_drafted(text.replace(" 200 "," 0 "),4) is .None && far_drafted("${text}8 0 1\n",4) is .None
+}
+
+test "large world high IDs survive copying and planting over a pending edit" {
+    for plant in [false,true] {
+        let s=Surround {}
+        let p=Project {}
+        let j=grid_fixture()
+        assert far_peer_fixture(mut s,mut p,mut j)
+        // The index reserves even the IDs in squares that are not here yet.
+        s.hosts[0].world.next_id=FAR_NEW+3
+        s.hosts[0].items[0].id=FAR_NEW
+        let old=FarThing { x:200,gone:false }
+        let mine=old
+        mine.height=300
+        j.editor.far.push(far_edit(FAR_NEW,old,mine))
+        let before=far_draft(p,j)
+        if plant {
+            let brush=PlantStroke { habits:[PlantHabit {}] }
+            let one=plant_paint(mut brush,Plants { on:PLANT_PLACE,kinds:[0] },mut j,s.hosts[0],[(2.0,2.0)])
+            assert one.len()==1 && far_commit(mut j,s.hosts[0],one,false).is_empty()
+        } else {
+            assert far_copy(mut j,s.hosts[0],[far_edit(FAR_NEW,mine,mine)]).is_empty()
+        }
+        assert j.editor.far.len()==3 && j.editor.far[1].now==mine && j.editor.far[2].id==FAR_NEW+3
+        let made:Vec<i32> = []
+        let wish=far_operations(p.saved.far,j.editor.far,mut made)
+        assert made==[FAR_NEW+3] && wish.contains("{\"op\":\"edit\",\"id\":1500000000,\"height\":3.00}")
+        let after=far_draft(p,j)
+        let .Some(read)=far_drafted("scene\n$after",1) else { assert false; return }
+        assert far_lines(read.1)==after
+        assert command(mut j,'z') && far_draft(p,j)==before && j.editor.far_next==FAR_NEW+4
+        assert command(mut j,142) && far_draft(p,j)==after
+    }
+}
+
+test "large world high IDs at the end of the index leave no room for a temporary item" {
+    let s=Surround {}
+    let p=Project {}
+    let j=grid_fixture()
+    assert far_peer_fixture(mut s,mut p,mut j)
+    s.hosts[0].world.next_id=ID_LIMIT-1
+    let before=far_draft(p,j)
+    let item=j.editor.far[0]
+    assert far_copy(mut j,s.hosts[0],[item,item])==FAR_GROUP_LIMIT
+    s.hosts[0].world.next_id=ID_LIMIT
+    assert far_copy(mut j,s.hosts[0],[item])==FAR_IDS_SPENT
+    let brush=PlantStroke { habits:[PlantHabit {}] }
+    assert plant_paint(mut brush,Plants { on:PLANT_PLACE,kinds:[0] },mut j,s.hosts[0],[(2.0,2.0)]).is_empty()
+    assert brush.why==FAR_IDS_SPENT && j.editor.far_next==0 && far_draft(p,j)==before
+}
+
+test "large world high IDs follow the file in current, saved, undo and redo edits" {
+    let p=Project {}
+    let j=grid_fixture()
+    let old=FarThing { x:200,gone:false }
+    let mine=old
+    mine.height=300
+    // A copy still has no original placement after Save, but it has a file ID.
+    p.saved.far=[FarEdit { id:FAR_NEW+1,like:11,now:old }]
+    j.editor.far=[far_edit(FAR_NEW,old,mine),FarEdit { id:FAR_NEW+1,like:11,now:mine }]
+    let undo=edit_state(j)
+    undo.far.push(far_edit(FAR_NEW+2,old,mine))
+    let redo=edit_state(j)
+    redo.far.push(far_edit(FAR_NEW+3,old,mine))
+    j.editor.undo.push(move undo)
+    j.editor.redo.push(move redo)
+    j.editor.far.push(FarEdit { id:FAR_NEW+4,like:11,now:mine })
+    let known=far_known(p,j)
+    assert known.len()==4
+    for i in 0u64..4u64 { assert known[i].id==FAR_NEW+i.to_i32() && known[i].was==old }
+    assert !far_temporary(p,j,FAR_NEW) && !far_temporary(p,j,FAR_NEW+1)
+    assert far_temporary(p,j,FAR_NEW+4) && !far_temporary(p,j,FAR_NEW+5)
 }

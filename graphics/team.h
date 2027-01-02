@@ -9,7 +9,7 @@ enum {
 };
 static struct {
     bool open,valid,conflict;
-    int index,total,command,pane,page,lines;
+    int index,total,command,pane,page,lines,focus,drawn;
     char token[65],revision[65],author[161],task[161],status[32],message[256];
     char text[1200][42];
     GLuint image[3];
@@ -24,6 +24,7 @@ static void team_release(void) {
     free(board.reply); board.reply=NULL; board.used=0;
     if(board.process) SDL_DestroyProcess(board.process);
     board.process=NULL; board.valid=false;
+    board.focus=board.drawn=0;
 }
 static void team_close(void) {
     team_release();
@@ -83,7 +84,7 @@ static void team_start(int action,int index) {
     team_release();
     board.command=action; board.page=board.lines=0; board.conflict=false;
     board.author[0]=board.task[0]=board.message[0]=board.status[0]=0;
-    char tool[4096],number[24];
+    char tool[4096],number[24],level[24];
     const char *base=SDL_GetBasePath(),*py=SDL_getenv("PARALLAX_PYTHON");
     if(!py || !*py) py="python3";
     if(!base || SDL_snprintf(tool,sizeof(tool),"%s../tools/team.py",base)>=(int)sizeof(tool)) {
@@ -91,8 +92,10 @@ static void team_start(int action,int index) {
     }
     bool read=action==TEAM_REFRESH;
     SDL_snprintf(number,sizeof(number),"%d",index);
+    SDL_snprintf(level,sizeof level,"%d",levels.n?levels.at+1:1);
     const char *args[]={py,"-I","-B",tool,s.root,read?"show":action==TEAM_APPROVE?"approve":"reject",
-                        read?number:board.token,read?"--panel":board.revision,NULL};
+                        read?number:board.token,read?"--panel":board.revision,
+                        action==TEAM_APPROVE?"--panel":NULL,action==TEAM_APPROVE?level:NULL,NULL};
     board.reply=malloc(TEAM_LIMIT);
     if(!board.reply || !(board.process=SDL_CreateProcess(args,true))) team_fail("Check Python 3 and the local SDK.");
 }
@@ -163,7 +166,32 @@ static int team_poll(void) {
     }
     return 0;
 }
-static bool team_clean(void) { return !s.mode && !s.dirty && !s.external && *s.root; }
+static bool team_clean(void) { return !s.mode && !s.dirty && !s.external && !s.draft && *s.root; }
+// A decision has no direct shortcut. Enter only runs a button that had a
+// visible focus ring on the last draw of the same review.
+static int team_key(const SDL_KeyboardEvent *e) {
+    SDL_Keycode k=e->key;
+    if(k==SDLK_ESCAPE || k==SDLK_F4) return CANCEL;
+    if(board.process || e->repeat || (e->mod&(SDL_KMOD_CTRL|SDL_KMOD_GUI|SDL_KMOD_ALT))) return 0;
+    if(k==SDLK_TAB) {
+        int at=-1;
+        bool back=(e->mod&SDL_KMOD_SHIFT)!=0;
+        for(int i=0;i<s.nhits;i++) if(s.hits[i].action==board.focus) at=i;
+        if(s.nhits) {
+            if(at<0 && back) at=0;
+            board.focus=s.hits[(at+s.nhits+(back?-1:1))%s.nhits].action;
+        }
+        board.drawn=0;
+        return 0;
+    }
+    if(k==SDLK_RETURN || k==SDLK_KP_ENTER || k==SDLK_SPACE) return board.focus==board.drawn?board.focus:0;
+    if(k==SDLK_LSHIFT || k==SDLK_RSHIFT) return 0;
+    board.focus=board.drawn=0;
+    if(k==SDLK_LEFT || k==SDLK_RIGHT) return k==SDLK_LEFT?TEAM_PREV:TEAM_NEXT;
+    if(k==SDLK_PAGEUP || k==SDLK_PAGEDOWN) return k==SDLK_PAGEUP?TEAM_UP:TEAM_DOWN;
+    if(k>='1' && k<='3') return TEAM_OLD+(int)k-'1';
+    return k==SDLK_R?TEAM_REFRESH:0;
+}
 static int team_action(int a) {
     if(board.process && (board.command!=TEAM_REFRESH || (a!=CANCEL && a!=QUIT))) return 0;
     if(a==CANCEL || a==QUIT) { team_close(); s.nhits=0; return a==QUIT?QUIT:0; }
@@ -210,7 +238,7 @@ static void team_draw(void) {
              preview?palette_ui->text:palette_ui->disabled,panes[i]);
         hit(px,y+540,124,39,preview?TEAM_OLD+i:0);
     }
-    mono(x+467,y+551,12,palette_ui->muted,"1 / 2 / 3    Compare at the same camera");
+    mono(x+448,y+551,12,palette_ui->muted,preview?"1 / 2 / 3   Compare at the same camera":"R   Refresh     Esc   Close");
     ui_rect(r,y+73,314,506,12,palette_ui->canvas);
     ui_outline(r,y+73,314,506,12,1,palette_ui->line);
     if(board.valid) {
@@ -241,10 +269,22 @@ static void team_draw(void) {
         button(r+196,y+521,45,34,"<",board.page?TEAM_UP:0,false);
         button(r+248,y+521,45,34,">",board.page+1<pages?TEAM_DOWN:0,false);
     }
-    const char *note=s.dirty?"Save your edits before approving.":s.external?"Project changed on disk. Close and reload before approval.":
-        board.conflict?"Conflicting changes cannot be approved.":"Approval saves a recovery snapshot and reloads the scene.";
-    clipped(x+26,y+610,790,14,team_clean()?palette_ui->muted:palette_ui->warning,note);
+    const char *note=busy?"":!board.valid?"Refresh to check for proposals, or close to return to the scene.":
+        board.conflict?"Conflict. Ask the agent to revise this proposal or reject it.":
+        s.external?"Project changed on disk. Close and reload before approval.":
+        s.dirty?"Save or undo your edits before approving.":
+        s.draft?"Close and recover or combine the local draft. Save to keep it or undo to discard it.":
+        "Approval saves a recovery snapshot and reloads the scene.";
+    clipped(x+26,y+594,790,14,board.valid && (!team_clean() || board.conflict)?palette_ui->warning:palette_ui->text,note);
+    if(!busy) mono(x+26,y+622,12,palette_ui->muted,"Tab   Move focus     Enter   Choose     Esc   Close     Arrows   Proposals     R   Refresh");
     button(r,y+599,123,42,"Reject",board.valid?TEAM_REJECT:0,false);
     if(board.valid) ui_outline(r,y+599,123,42,11,1,0xff786872);
     button(r+134,y+599,180,42,"Approve",preview && team_clean()?TEAM_APPROVE:0,true);
+    board.drawn=0;
+    for(int i=0;i<s.nhits;i++) if(s.hits[i].action==board.focus) {
+        Hit h=s.hits[i];
+        key_ring(h.x,h.y,h.w,h.h,10);
+        board.drawn=board.focus;
+    }
+    if(!board.drawn) board.focus=0;
 }

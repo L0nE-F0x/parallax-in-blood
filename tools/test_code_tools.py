@@ -313,6 +313,9 @@ class CodeTests(unittest.TestCase):
             with self.subTest(**args):
                 done = self.called("export", replay=plan, **args)
                 self.assertEqual(done["checked"]["digest"], want["digest"])
+                if args["target"] == "browser" and os.environ.get("PARALLAX_CHROME") and os.environ.get("PARALLAX_PLAYWRIGHT"):
+                    subprocess.run(["node", SDK / "browser/play/checks/land-restart.cjs",
+                                    (self.library / done["player"]).parent], check=True, timeout=100)
         # Studio and the desktop players ask a second process, which got its
         # crash here from copies on its stack. Half of a usual stack has to do.
         now = project.Project(self.root)

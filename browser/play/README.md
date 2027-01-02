@@ -79,11 +79,19 @@ R restarts and M mutes. F3 shows frame time, pixels and draw calls. A game pause
 
 A clock shows only in games with a time limit. It counts down in whole seconds, rounded up. Result screens show the played time with tenths, rounded down, from the tick count. The desktop player prints the same text.
 
-The page saves at every checkpoint, on pause and when it closes. Continue appears only for a save the rules accept. There is one save. A run that starts over keeps the older one until it reaches a checkpoint, or until it has lasted longer than an older run that never reached any. The page says so at the start and on the pause card. The desktop has the same rule. A save that cannot be opened never blocks a new game. Its bytes move to `parallax.play.<name>.save.kept.1` to `.5`, the title says so, and later saves never touch them. Only a sixth refused save drops the oldest. Best score, wins and mute are kept apart from the save.
+The page saves at every checkpoint, on pause and when it closes. Continue appears only for a save the rules accept. There is one save. In a single level, a run that starts over keeps the older one until it reaches a checkpoint, or until it has lasted longer than an older run that never reached any. The page says so at the start and on the pause card. The desktop has the same rule. A save that cannot be opened never blocks a new game. Its bytes move to `parallax.play.<name>.save.kept.1` to `.5`, the title says so, and later saves never touch them. Only a sixth refused save drops the oldest. Best score, wins and mute are kept apart from the save.
+
+If the browser cannot store a backup, the original stays in its slot. Play can continue with saving disabled. Allow site storage or make space without clearing this game's data, then reopen the game. A failed ordinary save can be retried by resuming and pausing. If another tab changed or finished the run, return to the title for the latest save. The page checks the bytes again before replacing, clearing or moving a save. Browser storage has no atomic comparison across tabs, so use one active tab for each game.
+
+Returning to the title from Pause or a level card retries a failed save. If it still fails, the title warns that recent progress was not saved. Continue opens the last saved run, even if it shows the same level. Without a saved run, only a new game is available.
 
 ### Levels
 
-A won level shows a card with its score and time, the total and the name of the next level. The next level is saved at that moment, so closing the page at the card loses nothing. After a loss, Continue goes back to the last checkpoint and says how much time is left there. Restart level, also with R, begins the level again and keeps the save until the next checkpoint. New game asks once when the save is in level 2 or later. The corner shows the points of the whole run. A game in which nothing gives points shows no score at all.
+A won level shows a card with its score and time, the total and the name of the next level. The page saves the start of the next level as soon as it is ready. If storage is full, the card shows a warning. Make space while the card is open. The page retries when you choose Next level, return to the title or leave the page. If the warning persists, enter the next level and pause again after making space. This works even before its first checkpoint. Until a save succeeds, closing the page can lose your progress.
+
+When Play Again returns to a level with streamed terrain and custom Blood code, the browser waits for the starting ground before saving the entry state. Losing before the first checkpoint still offers Restart level.
+
+After a loss, Continue goes back to the last playable checkpoint and says how much time is left there. The browser takes the checkpoint on the exact simulation tick when you reach it. With storage available, losing on a later tick in the same frame still lets you Continue from that checkpoint. If a restarted level cannot write its new checkpoint, the older protected save stays available. If touching it ends the attempt on the same tick, the previous checkpoint or level start stays available. Restart level, also with R, begins the level again and keeps the save until the next checkpoint or level. New game asks once when the save is in level 2 or later. A new run can replace the old one at its first checkpoint or on reaching level 2. The corner shows the points of the whole run. A game in which nothing gives points shows no score at all.
 
 ### New abilities
 
@@ -180,7 +188,7 @@ For timings on an idle machine only, use `node browser/play/checks/lamp.cjs NEW_
 
 With `backend: "webgpu"` corners and the feet of objects darken, coloured surfaces throw light on what stands beside them, bright things glow and the lamps that objects carry throw shadows. Set `gpu_light: false` in the export, or open the page with `?backend=webgpu&light=plain`, for the picture without them. WebGL 2 and the native players never draw them. Rules, saves and digests never depend on them.
 
-The solid scene is drawn once more at half width (`nearMs`), then compute passes gather light within three metres and build the glow (`gatherMs`). Only what the camera sees takes part. No earlier frame is used, so nothing trails and a seek always gives the same picture. The four lamps nearest to the focus, weighed by reach, throw shadows (`lampsMs`). Each has a cube of 256 x 256 maps that is drawn again only when something in its light moves. Medium quality takes two thirds of the samples and two lamps. Low quality leaves out all of it and frees the pictures. Streamed scenery and grass throw no lamp shadows. `data-light` on the canvas says `gathered`, `plain` or what failed.
+The solid scene is drawn once more at half width (`nearMs`), then compute passes gather light within three metres and build the glow (`gatherMs`). In a close-up the search for reflected colour is limited to the distance spanned by a quarter of the picture height at that surface. A surface farther back can still block the sky. Only what the camera sees takes part. No earlier frame is used, so nothing trails and a seek always gives the same picture. The four lamps nearest to the focus, weighed by reach, throw shadows (`lampsMs`). Each has a cube of 256 x 256 maps that is drawn again only when something in its light moves. Medium quality takes two thirds of the samples and two lamps. Low quality leaves out all of it and frees the pictures. Streamed scenery and grass throw no lamp shadows. `data-light` on the canvas says `gathered`, `plain` or what failed.
 
 ### Streamed scenery visibility
 
@@ -214,6 +222,8 @@ A model file with a skeleton or clips is found by its content and needs no mark 
 Add `?profile=1` to enable optional GPU timing and press F3. The device can refuse timestamps. The game still runs and reports unavailable timing. The last reading includes its simulation tick because GPU results arrive later. WebGL 2 measures the scene with a disjoint timer query. WebGPU collects timestamps across active scene passes. WebGL includes the final blit. WebGPU excludes queue writes and the bitmap transfer. The final screenshot sits outside both intervals. Neither clock measures display latency.
 
 On a private single-level replay page with profiling enabled, `await window.parallaxPlay.motion(300,120)` warms at tick 60 and draws two simulation ticks per animation frame until 300. Use [project_replay](../../tools/MCP.md#profile-motion-in-a-replay) for a project comparison and final screenshot. A motion call only reports available results. It never waits for a missing GPU timestamp.
+
+For a slow window, inspect `motion.gpu.slowest`. It pairs the slowest valid device timestamp with its original tick, CPU time, dynamic stage bytes and main model draw counts. A missing measurement gives `null`. Check `motion.models` for the range of triangles and peak draw calls, then seek to the reported tick to look at the scene. The screenshot and any extra seek are outside the measurement.
 
 Run `node browser/play/checks/motion.cjs CASE NEW_OUTPUT 300 120` with the same files as the GPU check above, including tick 300 in the native trace. It checks both backends at 800 × 450. Append a repeat count from 1 to 8 to alternate backend order. Set `PARALLAX_GPU_EFFECTS=1` on a wet level to repeat a window after another run and compare compute activity and final pixels. Save the browser version, flags, GPU, resolution and window with comparisons. Keep the timing machine idle.
 
@@ -293,7 +303,11 @@ In Node, `replay.mjs` runs a plan through the same host without a page, and `sav
 ```sh
 node browser/play/checks/test.mjs            # rules, saves, plans, pacing. No browser
 node browser/play/checks/orders.mjs          # a seek sends the same picture whichever way it is reached. No browser
+node browser/play/checks/far.mjs             # imported rig, memory limits, interrupted uploads
+node browser/play/checks/gltime.mjs          # simulated WebGL counters and timing
+node browser/play/checks/gputime.mjs         # simulated WebGPU counters and timing
 node browser/play/checks/check.cjs ../Shots  # real Chrome: scenes, menus, saves, levels, new abilities, held keys, HUD, touch, sound, flicker, previews
+node browser/play/checks/check.cjs ../Small compact hybrid  # keyboard and touch, rotation, pause and Continue
 node browser/play/checks/perf.cjs ../Shots   # frame pacing and garbage
 python3 -I -B tools/test_live.py -v -k input -k focus_cancel # Linux and Chrome exports at simulated 30, 60 and 144 Hz. Build both desktop players first.
 python3 -I -B tools/test_web_shop.py -v      # shop and bag: keys, a gamepad, touch, small screens, own game code. PARALLAX_PICTURES keeps the pictures

@@ -141,6 +141,35 @@ what it moves in the last millimetres before it lands, as it leaves and when it 
 Soles that hang on the shin as well slide under every step, whatever the feet do. Give the skin below an ankle to the foot
 alone, as `create_character` does.
 
+### Comparing foot contact on one route
+
+With `bin/play`, `bin/character` and `play-web` built, run the following from the engine directory.
+
+    node browser/play/checks/gait.mjs --paired --crew man,tinker --json contacts.json
+    node browser/play/checks/gait.mjs --paired --crew man --film turn.png --walker 16 --from 282 --every 5 --frames 6
+
+The probe records 24 walkers for 900 ticks at 120 Hz in the normal crowd scene. It reads the same two pose rows and
+blend as the browser player. It also gives each recorded path, facing and size to a separate copy of the individual
+figure solver on flat ground. Each strip pair shows the shared pose on the left and the individual pose on the right
+for the first model. `walker` counts from zero and `from` is the game tick. Keep the whole strip within 8,388,608
+pixels (two images per frame times `wide` times `high`). These are software views of the skinned
+mesh. The individual uses its own gait phase and supporting foot. This measures the motion of the feet, without
+testing a switch between the two poses, camera visibility, hardware drawing or frame cost.
+
+The table counts adjacent tick pairs after the first 31 ticks, at constant size, ending within 8 m of the origin.
+It groups them by the crowd's current motion. `change` covers gait blends, `idle` standing, `straight` up to 0.3 rad/s,
+`turn` up to 2 rad/s and `sharp` faster turns. A contact counts one foot pressed on both ticks, with its lowest sole
+vertex below 0.1% of body height plus 0.5 mm. The probe follows the previous lowest vertex across that pair.
+
+* `p95mm` measures the 95th percentile of horizontal contact movement. `mmPerM` sums it over all pressed feet and
+  divides by the distance the walkers covered in the group. Per-metre figures need over 0.5 m of travel.
+* Check `contacts` alongside `pairs` and `lowestP95mm`, the 95th percentile height of the lowest sole in mm.
+  A foot that spends more time in the air can register less sliding.
+* The JSON gives `worst` with walker, foot and ending tick. `noSpin` removes the displacement caused by turning the
+  old contact about the walker. `noSpinOrSide` also replaces the travel vector with a forward step of the same length.
+  Both are estimates in mm/m. `distanceErrorMmPerM` sums the absolute difference between each distance used to advance
+  the gait and the distance actually travelled, in mm per metre.
+
 ## atmosphere
 
 One row for the light of a level: where the sun stands, haze, sunbeams and tone. `light`, `fog` and the sky colours of the
@@ -239,8 +268,31 @@ A figure with a skeleton takes its steps from the metres it has covered, as the 
 one glides. All people of a model share 256 poses that the host makes once.
 
 Limits: 512 people in 16 groups. They walk on the ground and never on floors above it, find ways up to 200 m, and rest when
-their group is more than 150 m from the player. Shots, switches and zones do not notice them. They are drawn with all their
-triangles at any distance.
+their group is more than 150 m from the player. Shots, switches and zones do not notice them.
+
+## Distance detail
+
+During play the two desktop players, WebGL 2 and WebGPU can draw several copies of a model at different detail levels
+in the same frame. The original, its placement IDs, collisions and animation stay unchanged. A game replay prepares the lists
+before the first capture. Live play begins with the full model available.
+
+On a desktop with more than one Blood task slot, Studio Play, the exported grid game and `--game-report` prepare
+one model at a time on a worker. The drawing thread checks for a finished list once per frame and uploads it there.
+Stop and Play keep work for unchanged model buffers. Replacing a model or reloading the project invalidates its old
+result. The worker's memory still counts until that result is collected. Closing the window cancels the worker.
+Studio replay review, desktop captures, recording, fixed-view benchmarks and single-thread play still prepare lists
+in short slices on the drawing thread. The frame when detail first changes can vary during live play.
+
+For a model with at least 400 triangles, the engine tries surface offsets of 0.3%, 1% and 3% of its height. It checks
+material boundaries, colour, normals, texture coordinates and joint motion. A list has to save at least 30% of the previous
+list's triangles. Close objects and objects in hand keep the full model. A distant model may stay whole if no list qualifies
+or the estimated preparation cost exceeds 64 MiB per model or 128 MiB across slots. These estimates are separate from
+texture memory. To check a GLB before importing it, run `bin/character far tools/rigs/ray.glb` in the kit.
+
+Detail changes with projected size. At high, balanced and low quality the target error at original corners is 0.6, 0.9 and
+1.3 pixels respectively. The camera must move an extra 10% away before the model loses detail. On approach it regains
+detail at the original threshold. These targets do not bound changes to every pixel in a moving silhouette or a shadow.
+See [how to compare frames](tools/MCP.md#search-a-level-and-check-its-frame-budget).
 
 ## routine
 

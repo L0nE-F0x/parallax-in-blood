@@ -46,6 +46,14 @@ int px_extras(const int *heads,size_t nh,const float *models,size_t nm);
 // 256 poses for the crowds of a slot, made of its clips by figures/sheet.blood, and
 // the way of a walk and a run loop. Nothing for the clips as they are.
 int px_crowd_poses(int slot,const float *rows,size_t nr,const float *ways,size_t nw);
+// Shorter lists of triangles for the model of a slot, at most three, for whoever is
+// far away: how many corners each material has, list after list, and the corners.
+int px_thin(int slot,const int *counts,size_t n,const unsigned *indices,size_t ni);
+// Which list each placement and then each extra row is drawn with, until the
+// next call. 0 is the whole model. 255 hides the first-person body.
+int px_thin_rows(const unsigned char *levels,size_t n);
+// Model triangles, calls and triangles at full detail in the main colour pass.
+int px_drawn(unsigned *out,size_t n);
 
 // Follow px_prop for the same slot. The first adds joints and motions, the
 // second gives an index range its own material. shown is how many clips the

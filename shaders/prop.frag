@@ -18,6 +18,7 @@ in vec2 tex;
 flat in int activeProp;
 flat in float foot;
 flat in int opens;
+flat in float hitFlash;
 flat in int plank;
 flat in vec3 tint;
 in vec3 pigment;
@@ -150,6 +151,8 @@ void main() {
         if(CINEMA && kind==0) thin=.8*smoothstep(.02,.3,1.-textureLod(albedoMap,tex,log2(float(textureSize(albedoMap,0).x))-5.).a);
         vec3 up=vec3(0.,1.,0.),c=surfaceLight(pos-up,N,V,base.rgb,maps.g,m,cavity,foot-1.);
         c=(opens&3)==2?waitingGoal(c,glow):c+glow;
+        // A hit stays visible on dark paint and in shadow. Match the web player.
+        if(hitFlash>0.) c=mix(c,mix(vec3(1.),vec3(1.,.24,.2),.45)*1.25,clamp(hitFlash,0.,1.)*.82);
         if(activeProp!=0) c+=vec3(.03,.54,.46)*(.08+pow(1.-nv,3.)*.67);
         color=vec4(hazed(c,pos-up),float(surfaceTag));
         return;

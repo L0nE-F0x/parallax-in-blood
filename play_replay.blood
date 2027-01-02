@@ -219,15 +219,18 @@ priv fn shoot(mut h:PlayHost,mut j:Journey,mut s:Surround,reads:std.sync.Channel
     let file="${m.name}.png"
     let why=surround_settle(mut s,h.focus[0],h.focus[2],reads,builds,parcels)
     if !why.is_empty() { std.sys.Stdio.eprintln(why); return false }
-    if !host_send(mut h,j.editor.scene) || !host_frame(mut h,mut j,mut s,1.0) || !draw(mut j,net) ||
-       Desktop.save(std.path.join(folder,file))!=0 { return false }
+    // Every list is there before a picture, with no history from an earlier seek.
+    h.detail=ThinRows {}
+    let made=[0u32;3]
+    if !thin_step(mut j.editor.thin,18446744073709551615) || !host_send(mut h,j.editor.scene) || !host_frame(mut h,mut j,mut s,1.0) || !draw(mut j,net) ||
+       Desktop.drawn(mut made)!=0 || Desktop.save(std.path.join(folder,file))!=0 { return false }
     let score=play.run_score(h.at,h.state)
     let level=if has_levels(h) { "\"level\":${h.at.level}," } else { "" }
     let spot=spot_json(h)
     if close_seen(mut h) is .Some(seen) { spot.push("\"close_up\":$seen,") }
     let weather=weather_json(h)
     weather.push(story_json(h))
-    m.line="{\"at\":\"${m.name}\",$level$spot$weather\"tick\":${h.state.tick},\"status\":\"${status_word(h.state.status)}\",\"score\":$score,\"digest\":\"${digest_word(h)}\",\"file\":\"$file\"}"
+    m.line="{\"at\":\"${m.name}\",$level$spot$weather\"tick\":${h.state.tick},\"status\":\"${status_word(h.state.status)}\",\"score\":$score,\"digest\":\"${digest_word(h)}\",\"renderer\":{\"triangles\":${made[0]},\"calls\":${made[1]},\"full_triangles\":${made[2]}},\"file\":\"$file\"}"
     m.done=true
     true
 }
@@ -239,7 +242,7 @@ priv fn code_end_tool(c:Code,h:PlayHost) -> u8 needs { std.sys.Stdio } {
     3
 }
 
-priv fn game_tool(o:Options,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>) -> u8 needs { Desktop,WorldView,Pictures,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+priv fn game_tool(o:Options,detail:ThinWorker,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>) -> u8 needs { Desktop,WorldView,Pictures,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio,std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
     let began=std.perf.now_ns()
     let report=o.mode is .GameReport
     let steps:Vec<PlanStep> = []
@@ -289,7 +292,7 @@ priv fn game_tool(o:Options,reads:std.sync.Channel<RegionJob>,builds:std.sync.Ch
     let _=level_show(mut h,mut j)
     let s=Surround { quality:o.quality }
     if !tool_world(mut s,mut h,p) { return 3 }
-    if report { return game_report(mut h,mut code,mut j,mut s,reads,builds,parcels,net,began)? }
+    if report { return game_report(mut h,mut code,mut j,mut s,detail,reads,builds,parcels,net,began)? }
     if has_levels(h) { return levels_tool(o,p,mut h,mut code,mut j,mut s,reads,builds,parcels,net,plans,mut moments)? }
     for i in 0u64..moments.len() {
         if moments[i].kind!=0 { continue }
@@ -342,10 +345,10 @@ priv fn spread(mut samples:Vec<u64>) -> str {
     if samples.is_empty() { return "null" }
     samples.sort()
     let n=samples.len()
-    let ms=[samples[n/2],samples[(n*95+99)/100-1],samples[n-1]]
+    let ms=[samples[n/2],samples[(n*95+99)/100-1],samples[(n*99+99)/100-1],samples[n-1]]
     let out="{\"median\":"
-    for i in 0u64..3u64 {
-        if i>0 { out.push(if i==1 { ",\"p95\":" } else { ",\"max\":" }) }
+    for i in 0u64..4u64 {
+        if i>0 { out.push(if i==1 { ",\"p95\":" } else if i==2 { ",\"p99\":" } else { ",\"max\":" }) }
         let us=ms[i]/1000
         let part="${us%1000+1000}"
         out.push("${us/1000}.${part[1..4]}")
@@ -356,15 +359,19 @@ priv fn spread(mut samples:Vec<u64>) -> str {
 
 // Five seconds of the same walk on every machine: a slow square with every
 // button, two ticks a frame.
-priv fn game_report(mut h:PlayHost,mut c:Code,mut j:Journey,mut s:Surround,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,net:Network,began:u64) -> u8 needs { Desktop,WorldView,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+priv fn game_report(mut h:PlayHost,mut c:Code,mut j:Journey,mut s:Surround,detail:ThinWorker,reads:std.sync.Channel<RegionJob>,builds:std.sync.Channel<ModelJob>,parcels:std.sync.Channel<RegionParcel>,net:Network,began:u64) -> u8 needs { Desktop,WorldView,std.sys.Clock,std.sys.Stdio,std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
     let why=surround_settle(mut s,h.focus[0],h.focus[2],reads,builds,parcels)
     if !why.is_empty() { std.sys.Stdio.eprintln(why); return 1 }
     let ready=std.perf.now_ns()-began
     let rules:Vec<u64> = []
     let frames:Vec<u64> = []
     let gpu:Vec<u64> = []
+    let combined:Vec<u64> = []
+    let slow=0u64
+    let made=[0u32;3]
     let peak=0u64
     let digest=digest_word(h)
+    let flight=ThinFlight {}
     for i in 0u64..300u64 {
         let side=i/75
         let before=std.perf.now_ns()
@@ -379,17 +386,23 @@ priv fn game_report(mut h:PlayHost,mut c:Code,mut j:Journey,mut s:Surround,reads
         h.cues.clear()
         h.told.clear()
         let middle=std.perf.now_ns()
-        if !surround_step(mut s,h.focus[0],h.focus[2],reads,builds,parcels).is_empty() || !host_frame(mut h,mut j,mut s,1.0) || !draw(mut j,net) { return 1 }
+        if !surround_step(mut s,h.focus[0],h.focus[2],reads,builds,parcels).is_empty() ||
+           !thin_frame(mut j.editor.thin,detail,mut flight,true,true) || !host_frame(mut h,mut j,mut s,1.0) || !draw(mut j,net) { return 1 }
         let done=std.perf.now_ns()
         peak=std.num.max(peak,h.order.len())
         // The first frames compile shaders and warm the driver.
         if i<30 { continue }
         rules.push(middle-before)
         frames.push(done-middle)
+        // The slowest rule step and the slowest draw need not be the same frame.
+        combined.push(done-before)
+        if done-before>16666666 { slow+=1 }
         let ns=Desktop.gpu_time_ns()
         if ns>0 { gpu.push(ns) }
     }
-    std.sys.Stdio.write_out("{\"load_ms\":${ready/1000000},\"frames\":${frames.len()},\"objects\":$peak,\"ticks\":${h.state.tick},\"status\":\"${status_word(h.state.status)}\",\"score\":${h.state.score.to_i32()},\"digest\":\"$digest\",\"rules_ms\":${spread(mut rules)},\"draw_ms\":${spread(mut frames)},\"gpu_ms\":${spread(mut gpu)}}\n")?
+    if Desktop.drawn(mut made)!=0 { return 1 }
+    let costs="\"combined_ms\":${spread(mut combined)},\"hitches_over_16_67_ms\":$slow,\"renderer\":{\"triangles\":${made[0]},\"calls\":${made[1]},\"full_triangles\":${made[2]}}"
+    std.sys.Stdio.write_out("{$costs,\"load_ms\":${ready/1000000},\"frames\":${frames.len()},\"objects\":$peak,\"ticks\":${h.state.tick},\"status\":\"${status_word(h.state.status)}\",\"score\":${h.state.score.to_i32()},\"digest\":\"$digest\",\"rules_ms\":${spread(mut rules)},\"draw_ms\":${spread(mut frames)},\"gpu_ms\":${spread(mut gpu)}}\n")?
     0
 }
 

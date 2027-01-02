@@ -152,6 +152,84 @@ class PlayFlow(unittest.TestCase):
         self.assertEqual(run.returncode, 9 if dies else 0, run.stderr[-3000:])
         return run.stderr
 
+    def _fresh_hub(self, name, *tools):
+        """A new library and preferences, and only the helpers this journey needs."""
+        for item in ("bin/play", "bin/character", *tools):
+            target = self.app / item
+            if not target.exists():
+                if item.startswith("bin/") and not (ROOT / item).is_file():
+                    self.skipTest(f"Run make {item} first")
+                shutil.copy2(ROOT / item, target)
+                self.addCleanup(target.unlink)
+        library, home = self.scratch / (name + " games"), self.scratch / (name + " preferences")
+        library.mkdir()
+        home.mkdir()
+        self.project = library / name
+        self.env = dict(self.env, PARALLAX_PROJECTS=str(library), PARALLAX_HOME=str(home),
+                        PARALLAX_PYTHON=sys.executable, PARALLAX_THEME="ink")
+
+    def test_hub_wide_valley_one_click_and_first_steps(self):
+        # The last starter used to share the dismiss button's action number.
+        self._fresh_hub("Wide_Valley", "bin/forge")
+        self.play("--hub", "wait 6\nexpect kind 1\nexpect faults 0\ntap 3096\nuntil kind 2\nwait 12\n"
+                  "expect faults 0\nexpect dirty 0\nnone 3098\nshot wide-created\n"
+                  "key F5\nwait 14\nexpect playing 1\nshot wide-play\nclick 202\nwait 4\n"
+                  "expect playing 0\nexpect faults 0\nshot wide-stopped\nclick 3098\nwait 4\nexpect picked 1\n"
+                  "click 3097\nwait 3\nnone 3097\nexpect dirty 0\nquit\nwait 4\n")
+        self.assertTrue((self.project / "scene.world/index.pxr").is_file())
+        self.assertIn(b"\n0 Wide~Valley\n", (self.project / "scene.pxs").read_bytes())
+
+    def test_studio_creation_edit_play_and_desktop_export_retry(self):
+        import player
+        self._fresh_hub("Orchard_Run", "bin/parallax", "graphics/ui_font_license.txt", "THIRD_PARTY_LICENSES.md")
+        # Choose Fox Garden, move the fox one metre up the path and try the unsaved game.
+        find = "ctrl F\nwait 2\ntype Fox\nwait 2\nkey Return\nwait 5\nexpect picked 1\n"
+        desktop = "tap 3301\nwait 3\ntap 205\nwait 2\nuntil task 0\nwait 2\n"
+        log = self.play("--hub",
+                        "wait 5\nexpect kind 1\nkey N\nwait 3\nkey Down\nkey Down\ntype Orchard_Run\nwait 3\n"
+                        "expect faults 0\nshot orchard-create\nkey Return\nuntil kind 2\nwait 10\n"
+                        "expect dirty 0\nexpect faults 0\nshot orchard-scene\n" + find +
+                        "expect z 11\nkey Up\nwait 4\nexpect z 10\nexpect undo 1\nexpect draft 1\nshot orchard-edit\n"
+                        "key F5\nwait 4\nexpect playing 1\ndown W\nwait 12\nup W\nshot orchard-play\n"
+                        "key Escape\nwait 14\nexpect menu 2\nshot orchard-pause\nkey F5\nwait 5\nexpect menu 0\n"
+                        "key Escape\nwait 4\nexpect menu 2\nclick 202\nwait 5\n"
+                        "expect playing 0\nexpect picked 1\nexpect z 10\nexpect dirty 1\nshot orchard-stop\n"
+                        "ctrl Z\nwait 4\nexpect z 11\nexpect dirty 0\nctrl Y\nwait 4\nexpect z 10\nexpect dirty 1\n" +
+                        desktop + "expect dirty 1\nexpect draft 1\nshot orchard-save-first\n"
+                        "ctrl S\nwait 5\nexpect dirty 0\nexpect draft 0\nshot orchard-saved\n"
+                        "key Escape\nuntil kind 1\nwait 6\ntap 600\nuntil kind 2\nwait 5\n" + find +
+                        "expect z 10\nexpect dirty 0\nexpect undo 0\nquit\nwait 5\n")
+        self.assertIn("Studio | Save your scene before building.", log)
+        self.assertEqual(self.saves(), [])
+        scene, builds = self.project / "scene.pxs", self.project / "builds"
+        saved = scene.read_bytes()
+        self.assertRegex(saved, rb"\n0 10 \d+ 180 0 \d+ Fox -\n")
+        self.assertFalse(builds.exists())
+
+        # An ordinary file blocks the output directory. A failed export must
+        # keep it intact and release the lock so the editor can still save.
+        builds.write_bytes(b"keep this file")
+        self.env["PARALLAX_THEME"] = "proof"
+        failed = self.play("--project", "wait 5\n" + desktop + "shot orchard-blocked\n"
+                           "ctrl S\nwait 4\nexpect dirty 0\nquit\nwait 4\n", size="1280x720")
+        self.assertIn("Studio | Desktop export failed", failed)
+        self.assertNotIn("Studio | Exported builds/", failed)
+        self.assertIn("Studio | Saved scene", failed)
+        self.assertEqual(builds.read_bytes(), b"keep this file")
+        self.assertEqual(scene.read_bytes(), saved)
+        builds.unlink()
+        done = self.play("--project", "wait 5\ntap 3301\nwait 3\nkey Down\nwait 3\nshot orchard-export\n"
+                         "key Return\nwait 2\nuntil task 0\nwait 3\nexpect dirty 0\nexpect faults 0\n"
+                         "shot orchard-done\nquit\nwait 4\n", size="1280x720")
+        folder, = builds.iterdir()
+        self.assertIn("Studio | Exported builds/" + folder.name, done)
+        self.assertEqual(scene.read_bytes(), saved)
+        self.assertEqual((folder / "project/scene.pxs").read_bytes(), saved)
+        self.assertFalse((folder / "project/.mcp-history").exists())
+        self.assertFalse((folder / "project/.parallax-draft").exists())
+        self.assertEqual((folder / "bin/orchard_run").read_bytes(), (ROOT / "bin/parallax").read_bytes())
+        player.verify(folder)  # Every file and receipt in this build, including the licences.
+
     def saves(self):
         return sorted((self.scratch / "data").rglob("*.pxsave"))
 
@@ -706,6 +784,63 @@ class PlayFlow(unittest.TestCase):
                 call("revert", revision=made["revision"], snapshot=made["snapshot"])
                 (start / "levels/new.pxs").unlink()
 
+    def test_invalid_place_and_name_stay_open_before_save_or_play(self):
+        self.play("--project", "wait 5\nclick 301\nwait 2\nkey Right\nwait 3\nexpect dirty 1\nexpect x 1\n"
+                  "ctrl T\nwait 2\ntype 1999\nctrl S\nwait 4\nexpect typing 1\nexpect dirty 1\nexpect draft 1\n"
+                  "key F5\nwait 3\nexpect typing 1\nexpect playing 0\nexpect x 1\nexpect faults 0\nshot fix-position\n"
+                  "ctrl A\ntype 9\nctrl S\nwait 5\nexpect typing 0\nexpect dirty 0\nexpect x 9\n"
+                  "click 1020\nwait 2\ntype Red/\nkey F5\nwait 4\nexpect playing 0\nexpect typing 1\n"
+                  "ctrl S\nwait 4\nexpect typing 1\nexpect faults 0\nshot fix-name\n"
+                  "key Backspace\ntype Gem\nctrl S\nwait 5\nexpect typing 0\nexpect dirty 0\nquit\nwait 4\n")
+        self.assertIn("\n9 -4 1 0 1 2 RedGem -\n", (self.project / "scene.pxs").read_text())
+
+    def test_settings_keeps_scale_shortcuts_separate_from_camera_speed(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.scratch)))
+        self.enterContext(unittest.mock.patch.dict(self.env, PARALLAX_HOME=str(home)))
+        # Resize on General, Updates and About. Shift+Tab goes back a page.
+        self.play("--project", "wait 5\nctrl ,\nwait 3\nctrl =\nwait 4\nexpect size 110\nshot settings-larger\n"
+                  "shift Tab\nwait 3\ntap 806\nwait 3\nctrl -\nwait 4\nexpect size 100\n"
+                  "shift Tab\nwait 3\nctrl =\nwait 4\nexpect size 110\nctrl 0\nwait 4\nexpect size 100\n"
+                  "shift /\nwait 3\nexpect faults 0\nshot settings-keys\ntap 3104\nwait 3\nkey Escape\nwait 3\n"
+                  "ctrl ,\nwait 3\ntap 3100\nwait 3\ntap 3104\nwait 3\nkey Escape\nwait 3\nexpect dirty 0\nquit\nwait 4\n",
+                  size="1920x1080")
+        self.assertIn("\nspeed 4\n", (home / "studio-settings.txt").read_text())
+        # Reassigned shortcuts also work. The old size binding cannot move the camera setting.
+        (home / "studio-keys.txt").write_text("PARALLAX KEYS 1\nkeys Ctrl+J\nsize-up Ctrl+U\n")
+        self.play("--project", "wait 5\nctrl ,\nwait 3\nctrl =\nwait 4\nexpect size 100\nctrl U\nwait 4\nexpect size 110\n"
+                  "ctrl J\nwait 3\ntap 3104\nwait 3\nkey Escape\nwait 3\nquit\nwait 4\n", size="1920x1080")
+        self.assertIn("\nspeed 4\n", (home / "studio-settings.txt").read_text())
+
+    def test_keyboard_menu_keeps_focus_and_leaves_the_scene_alone(self):
+        private = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.scratch)))
+        (private / "home").mkdir()
+        self.enterContext(unittest.mock.patch.dict(self.env, PARALLAX_HOME=str(private / "home"),
+                                                   PARALLAX_PROJECTS=str(private / "games")))
+        (private / "games").mkdir()
+        # Leave the pointer over the third project command before opening by keyboard.
+        # Three Tabs must still reach Follow, with the same object selected and unmoved.
+        self.play("--project", "wait 5\nclick 301\nwait 3\nmotion 360 170\nback 3300\nkey Return\nwait 3\n"
+                  "key Tab\nkey Tab\nkey Tab\nwait 3\nshot project-menu-keys\nkey Return\nwait 3\nexpect following 1\n"
+                  "tab 3300\nkey Return\nwait 3\nkey Down\nkey Right\nkey Right\nkey Space\nwait 3\nexpect following 0\n"
+                  "expect selected 1\nexpect x 0\nexpect dirty 0\nexpect undo 0\n"
+                  "tab 3302\nkey Return\nwait 3\nkey End\nshift Tab\nshift Tab\nkey Space\nwait 3\nexpect dressed 0\n"
+                  "tab 3302\nkey Return\nwait 3\nkey Home\nwait 3\nexpect faults 0\nshot view-menu-keys\n"
+                  "key Escape\nwait 3\nexpect focused 3302\nctrl M\nwait 3\nexpect focused 501\nkey M\nwait 3\n"
+                  "key Down\nkey Escape\nwait 3\nexpect focused 501\nkey Escape\nwait 3\nexpect focused 0\nquit\nwait 4\n")
+        shutil.copytree(self.project, private / "games/Garden")
+        self.play("--hub", "wait 8\nmotion 10 10\ntab 3430\nkey Return\nwait 3\nkey Home\nwait 3\n"
+                  "expect faults 0\nshot hub-menu-keys\nkey Escape\nwait 3\nexpect focused 3430\nquit\nwait 4\n")
+
+    def test_place_steps_repeat_and_return_to_the_value_at_small_size(self):
+        self.play("--project", "wait 5\nkey Tab\nwait 3\nexpect picked 1\nresize 800 450\nwait 8\ntab 128\n"
+                  "key Tab\nwait 2\nexpect focused 1010\nkey Tab\nwait 2\nexpect focused 129\n"
+                  "key Return\nwait 3\nexpect focused 129\nkey Space\nwait 3\nexpect x 2\nexpect undo 2\n"
+                  "expect focused 129\nexpect faults 0\nshot place-step\nshift Tab\nkey Return\nwait 3\n"
+                  "expect typing 1\ntype -5\nkey Return\nwait 4\nexpect x -5\nexpect focused 1010\nshot place-value\n"
+                  "key Return\nwait 2\nkey Escape\nwait 3\nexpect focused 1010\nkey Escape\nwait 2\nexpect focused 0\n"
+                  "ctrl Z\nwait 3\nexpect x 2\nctrl Z\nwait 3\nctrl Z\nwait 3\nexpect dirty 0\nquit\nwait 4\n")
+        self.assertEqual((self.project / "scene.pxs").read_text(), SCENE)
+
     def test_level_copy_keeps_streamed_squares_and_ground_or_rolls_back(self):
         import regions
         self.checker()
@@ -749,6 +884,31 @@ class PlayFlow(unittest.TestCase):
             self.assertEqual(source.read_text(), original)
             self.assertEqual((self.project / f"levels/level-{index}.pxs").read_text(), report["text"])
 
+    def test_keyboard_reloads_or_leaves_without_an_accidental_discard(self):
+        scene = self.project / "scene.pxs"
+        original = scene.read_bytes()
+        edit = "wait 5\nclick 301\nwait 2\nkey Left\nwait 4\nexpect dirty 1\nexpect draft 1\n"
+        for size in ("800x450", "1440x864"):
+            with self.subTest(size=size):
+                self.play("--project", edit +
+                          "ctrl O\nwait 3\nexpect choice_action 236\nexpect faults 0\nkey Tab\nwait 2\nexpect choice_action 232\n"
+                          "shift Tab\nwait 2\nexpect choice_action 236\nkey Left\nwait 2\nexpect choice_action 231\n"
+                          "key Return\nwait 2\nexpect choice_action 0\nexpect dirty 1\nexpect draft 1\n"
+                          "key Escape\nwait 3\nexpect choice_action 231\nkey Return\nwait 3\nexpect kind 2\nexpect dirty 1\n"
+                          "quit\nwait 3\nexpect choice_action 231\nexpect faults 0\nkey Right\nwait 2\nexpect choice_action 232\n"
+                          "refocus\nwait 3\nexpect choice_action 231\nkey Tab\nwait 2\nkey Escape\nwait 2\nexpect choice_action 0\n"
+                          "expect dirty 1\nexpect draft 1\nquit\nwait 3\nexpect choice_action 231\nshift Tab\nwait 2\n"
+                          "expect choice_action 232\nkey Return\nwait 4\n", size=size)
+                self.assertEqual(scene.read_bytes(), original)
+                self.assertFalse(self.draft())
+
+        self.three_levels()
+        self.play("--project", edit + "click 3310\nwait 2\nclick 3321\nwait 3\nexpect choice_action 3341\n"
+                  "shift Tab\nwait 3\nexpect choice_action 3343\nkey Return\nwait 4\nexpect open 1\nexpect dirty 1\n"
+                  "click 3310\nwait 2\nclick 3321\nwait 3\nexpect choice_action 3341\nkey Tab\nwait 3\n"
+                  "expect choice_action 3342\nkey Return\nwait 5\nexpect open 2\nexpect dirty 0\nquit\nwait 4\n")
+        self.assertEqual(scene.read_bytes(), original)
+
     def test_unsaved_edits_ask_before_another_level_opens(self):
         self.three_levels()
         before = self.files()
@@ -771,8 +931,9 @@ class PlayFlow(unittest.TestCase):
     def test_a_crash_keeps_the_edits_of_the_level_they_belong_to(self):
         self.three_levels()
         self.play("--project", "wait 5\nclick 3310\nwait 2\nclick 3321\nwait 5\nclick 301\nwait 2\nkey Left\nwait 5\nexpect draft 1\ndie\n", dies=True)
-        log = self.play("--project", "wait 5\nexpect open 1\nkey F10\nwait 3\nexpect dirty 0\nclick 3310\nwait 2\nclick 3321\nwait 5\n"
-                        "key F10\nwait 3\nexpect dirty 1\nctrl S\nwait 5\nexpect draft 0\nquit\nwait 3\n")
+        log = self.play("--project", "wait 5\nexpect open 1\nexpect recoverable 0\nkey F10\nwait 3\nexpect dirty 0\nclick 3310\nwait 2\nclick 3321\nwait 5\n"
+                        "expect recoverable 1\nkey F10\nwait 3\nexpect dirty 1\nexpect recoverable 0\nexpect picked 1\nexpect selected 1\nexpect x -1\n"
+                        "ctrl S\nwait 5\nexpect draft 0\nexpect recoverable 0\nquit\nwait 3\n")
         self.assertLess(log.index("Recovery refused"), log.index("Local draft found"), "level 1 has nothing to restore, level 2 says that it has")
         self.assertIn("Recovered unsaved edits", log)
 
@@ -985,6 +1146,38 @@ class PlayFlow(unittest.TestCase):
         listing = {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()}
         self.assertIn("Missing file Sail.bin", drop())
         self.assertEqual(listing, {p: p.read_bytes() for p in self.project.rglob("*") if p.is_file()})
+
+    def test_drop_collada_with_its_texture_imports_one_model(self):
+        import intake
+        for name in ("character", "picture"):
+            shutil.copy2(ROOT / "bin" / name, self.app / "bin" / name)
+        folder = self.scratch / "Collada pair"
+        folder.mkdir()
+        source, texture = folder / "Wood Shed.dae", folder / "wood base.png"
+        model_bytes, picture_bytes = intake_samples.dae(picture=True), intake_samples.png()
+        source.write_bytes(model_bytes)
+        texture.write_bytes(picture_bytes)
+
+        def tray():
+            return {self.project / v for v in self.manifest().values() if isinstance(v, str) and v.endswith(".glb")}
+
+        before = tray()
+        log = self.play("--project", f"wait 5\ndrop-pair {source}\t{texture}\nwait 5\nkey Return\nwait 20\nquit\nwait 3\n")
+        after = tray()
+        self.assertEqual(sorted(p.name for p in after - before), ["Wood Shed.glb"], log[-1500:])
+        self.assertTrue(before <= after)
+        self.assertIn("in the tray now", log)
+        made, = after - before
+        raw = made.read_bytes()
+        self.assertEqual(test_adopt_glb.inspect(raw)["triangles"], 12)
+        doc = intake.adopt_glb.Glb(raw).doc
+        wood, = [m for m in doc["materials"] if m["name"] == "Wood"]
+        index = wood["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+        self.assertEqual(doc["textures"][index]["source"], 0)
+        self.assertEqual(test_adopt_glb.pictures_of(raw), [("image/png", picture_bytes)])
+        with zipfile.ZipFile(str(made) + ".source.zip") as z:
+            self.assertEqual(z.read(source.name), model_bytes)
+            self.assertEqual(z.read(texture.name), picture_bytes)
 
     def test_dropped_collada_3mf_and_old_fbx_arrive_and_a_recording_joins_a_person(self):
         import intake
@@ -2108,6 +2301,33 @@ class PlayFlow(unittest.TestCase):
         if os.getenv("PX_PLAY_SHOTS"):
             shutil.copytree(shots, os.environ["PX_PLAY_SHOTS"], dirs_exist_ok=True)
 
+    def test_the_next_edit_retires_snapshot_advice_with_a_full_undo_stack(self):
+        history = self.project / ".mcp-history"
+        history.mkdir()
+        (history / "1798506164896929871-da39805f3f1c.pxs").write_text(
+            SCENE.replace("0 -4 1 0 1 2 Gem", "-1 -4 1 0 1 2 Gem"))
+        # Return to the saved positions without rewinding the 64 edits.
+        moves = "key Left\nwait 2\nkey Right\nwait 2\n" * 32
+        self.play("--project", "wait 5\nclick 301\nwait 3\n" + moves +
+                  "expect dirty 0\nexpect undo 64\nclick 1031\nwait 3\nclick 1050\nwait 3\n"
+                  "click 1055\nwait 3\nclick 1055\nwait 3\nclick 1057\nwait 4\n"
+                  "expect dirty 1\nexpect undo 64\nexpect notice 1\nexpect x -1\n"
+                  "key Left\nwait 3\nexpect x -2\nexpect undo 64\nexpect notice 0\n"
+                  "ctrl Z\nwait 3\nexpect x -1\nctrl Z\nwait 3\nexpect x 0\nexpect dirty 0\nquit\nwait 3\n",
+                  size="1280x760")
+
+    def test_undo_retires_draft_advice_without_erasing_a_later_warning(self):
+        edit = "wait 5\nclick 301\nwait 2\nkey Left\nwait 4\nexpect draft 1\ndie\n"
+        self.play("--project", edit, dies=True)
+        recover = "wait 5\nkey F10\nwait 4\nexpect dirty 1\nexpect notice 1\n"
+        log = self.play("--project", recover + "ctrl Z\nwait 3\nexpect dirty 0\nexpect notice 0\nshot draft-undone\n"
+                        "ctrl Y\nwait 3\nexpect dirty 1\nexpect notice 0\nshot draft-redone\ndie\n", dies=True, size="854x480")
+        self.assertIn("Recovered unsaved edits", log)
+        # Repeated F10 is refused with edits in progress. That warning has its own lifetime.
+        log = self.play("--project", recover + "key F10\nwait 3\nexpect notice 1\nctrl Z\nwait 3\n"
+                        "expect dirty 0\nexpect notice 1\nexpect draft 0\nquit\nwait 3\n")
+        self.assertIn("Recovery refused", log)
+
     @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "make all to check live MCP changes")
     def test_combine_live_mcp_patch_and_studio_edit(self):
         self.combine_live([], 3)
@@ -2252,6 +2472,94 @@ class PlayFlow(unittest.TestCase):
         # And it is still a game that can be won.
         self.assertIn('"won"', json.dumps(agent.ok("playtest", styles=["expert"], seeds=2)))
 
+    def test_recovery_selects_the_moved_fox(self):
+        import project_mcp as pm
+        self._fresh_hub("Garden")
+        self.play("--hub", "wait 5\nkey N\nwait 3\nkey Down\nkey Down\ntype Garden\nwait 3\nkey Return\nuntil kind 2\nwait 10\n"
+                  "ctrl F\nwait 2\ntype Fox\nwait 2\nkey Return\nwait 5\nexpect picked 1\nexpect z 11\n"
+                  "key Up\nwait 5\nexpect z 10\nexpect draft 1\nshot fox-edit\ndie\n", size="854x480", dies=True)
+        saved = pm.Project(self.project)
+        places = saved.scene.instances
+        fox, = [i for i, p in enumerate(places) if p.get("name") == "Fox"]
+        self.assertEqual(places[fox]["z"], 11)
+        self.assertGreater(fox, 0)
+        # No search after F10. The next edit would affect exactly what the Inspector shows.
+        recovered = f"expect picked 1\nexpect selected {fox}\nexpect z 10\nexpect dirty 1\nexpect undo 1\n"
+        self.play("--project", "wait 6\nexpect picked 0\nexpect recoverable 1\nkey F10\nwait 5\nshot fox-recovered\n" + recovered +
+                  "ctrl Z\nwait 5\nexpect picked 0\nexpect dirty 0\nexpect draft 0\nctrl Y\nwait 5\nshot fox-redone\n" + recovered +
+                  "ctrl S\nwait 5\nexpect dirty 0\nexpect draft 0\nexpect faults 0\nquit\nwait 4\n", size="854x480")
+        places[fox]["z"] = 10
+        self.assertEqual(pm.Project(self.project).scene.instances, places)
+
+    def test_recovery_after_delete_leaves_no_object_selected(self):
+        self.play("--project", "wait 5\nclick 302\nwait 2\nkey Delete\nwait 4\nexpect count 2\nexpect draft 1\ndie\n", dies=True)
+        # A local edit blocks recovery. Undo it before retrying with the gem selected.
+        log = self.play("--project", "wait 5\nclick 301\nwait 2\nkey Left\nwait 4\nkey F10\nwait 4\n"
+                        "expect count 3\nexpect selected 1\nexpect x -1\nexpect dirty 1\nexpect undo 1\nctrl Z\nwait 4\n"
+                        "expect x 0\nexpect dirty 0\nexpect draft 1\nkey F10\nwait 5\nexpect count 2\nexpect picked 0\n"
+                        "ctrl Z\nwait 4\nexpect count 3\nexpect picked 1\nexpect selected 1\nexpect dirty 0\n"
+                        "ctrl Y\nwait 4\nexpect picked 0\nkey Left\nwait 3\nexpect undo 1\nctrl S\nwait 5\nexpect draft 0\nquit\nwait 4\n")
+        self.assertIn("Recovery refused", log)
+        expected = SCENE.replace("\n3 2 0 1\n", "\n2 2 0 1\n").replace("6 0 1 0 0 3 Block -\n", "")
+        self.assertEqual((self.project / "scene.pxs").read_text(), expected)
+
+    @unittest.skipUnless((ROOT / "bin/play").is_file() and (ROOT / "bin/parallax").is_file(), "make all for MCP edits")
+    def test_recovery_keeps_ids_for_the_next_agent_edit(self):
+        from test_project_mcp import Stdio
+        self.play("--project", "wait 5\nclick 301\nwait 2\nkey Left\nwait 4\nexpect draft 1\ndie\n", dies=True)
+        # Spend object 4 and rule 1 before recovering the move. Interrupt again
+        # before Save to verify that the regular draft sync carried both IDs.
+        self.play("--project", "wait 6\nclick 302\nwait 2\nkey N\nwait 4\nexpect count 4\nctrl 3\nwait 3\npress Rules\nwait 3\n"
+                  "press + Add a rule\nwait 3\nchip Lightning and thunder\nwait 4\nexpect undo 2\nctrl Z\nwait 3\nctrl Z\nwait 4\n"
+                  "ctrl 1\nwait 3\nexpect count 3\nexpect dirty 0\nkey F10\nwait 5\nexpect selected 1\nexpect x -1\nexpect draft 1\ndie\n", dies=True)
+        self.assertEqual((self.project / "scene.pxs").read_text(), SCENE)
+        self.play("--project", "wait 5\nkey F10\nwait 5\nexpect x -1\nctrl S\nwait 5\nexpect dirty 0\nexpect draft 0\nquit\nwait 3\n")
+        agent = Stdio(self, self.scratch)
+        rev = agent.call("inspect", project="garden")["structuredContent"]["revision"]
+        reply = agent.call("patch", project="garden", revision=rev, operations=[
+            dict(op="add", name="Beacon", x=9, z=7, height=2, yaw=0, slot=0),
+            dict(op="rule", index=0, event="start", action="flash")])
+        self.assertFalse(reply.get("isError"), reply)
+        saved = agent.call("inspect", project="garden")["structuredContent"]
+        self.assertEqual([p["id"] for p in saved["instances"]], [1, 2, 3, 5])
+        self.assertEqual(saved["instances"][1]["x"], -1)
+        self.assertEqual([r["rule_id"] for r in saved["game"]["rules"]], [2])
+        self.play("--project", "wait 5\nctrl F\nwait 3\ntype #5\nwait 2\nkey Return\nwait 4\nexpect picked 1\nexpect x 9\n"
+                  "ctrl 3\nwait 3\npress Rules\nwait 3\nsaid flash lightning and play thunder\nshot recovered-agent\nquit\nwait 4\n")
+
+    def test_recovery_is_visible_for_the_current_scene_until_resolved(self):
+        scene = self.project / "scene.pxs"
+        begin = "wait 6\nexpect recoverable 0\nclick 301\nwait 2\nkey Left\nwait 5\nexpect draft 1\nexpect recoverable 0\ndie\n"
+        self.play("--project", begin, dies=True)
+        prior = self.draft()
+        draft = self.project / ".parallax-draft"
+        saved = self.project / "saved-draft"
+        draft.rename(saved)
+        draft.symlink_to(saved)
+        self.play("--project", "wait 5\nexpect recoverable 0\nclick 3300\nwait 3\nnone 208\nnone 237\nkey Escape\nwait 3\nquit\nwait 3\n")
+        self.assertEqual(saved.read_text(), prior)
+        draft.unlink()
+        saved.rename(draft)
+        # A second writer can retire the draft while Enter points at it.
+        self.play("--project", "wait 6\nexpect recoverable 1\nclick 3300\nwait 3\nkey Up\nwait 3\n"
+                  "lose .parallax-draft\nuntil recoverable 0\nwait 4\nnone 208\nnone 237\nkey Return\nwait 5\n"
+                  "expect kind 2\nexpect dirty 0\nkey Escape\nwait 3\nquit\nwait 4\n")
+        draft.write_text(prior)
+        self.play("--project", "wait 6\nexpect recoverable 1\nctrl K\nwait 3\ntype recover draft\nwait 3\n"
+                  "lose .parallax-draft\nuntil recoverable 0\nwait 4\nnone 1500\nkey Escape\nwait 3\nquit\nwait 4\n")
+        draft.write_text(prior)
+        self.play("--project", "wait 290\nexpect recoverable 1\nshot draft-idle\nclick 3300\nwait 3\nexpect faults 0\nshot draft-menu\n"
+                  "click 208\nwait 4\nexpect recoverable 0\nexpect dirty 1\nexpect undo 1\nctrl S\nwait 6\n"
+                  "expect dirty 0\nexpect draft 0\nexpect recoverable 0\nclick 3300\nwait 3\nnone 208\nnone 237\n"
+                  "key Escape\nwait 3\nquit\nwait 3\n", size="1280x720")
+        self.assertIn("-1 -4 1 0 1 2 Gem", scene.read_text())
+        self.play("--project", begin, dies=True)
+        scene.write_text(scene.read_text().replace("Gem", "Ruby"))
+        self.play("--project", "wait 6\nexpect recoverable 1\nctrl K\nwait 2\ntype combine draft\nwait 3\n"
+                  "shot draft-search\nkey Return\nwait 5\nexpect dirty 1\nexpect recoverable 0\nexpect undo 1\n"
+                  "ctrl S\nwait 4\nexpect dirty 0\nexpect draft 0\nquit\nwait 3\n")
+        self.assertIn("-2 -4 1 0 1 2 Ruby", scene.read_text())
+
     def test_combine_interrupted_draft_with_newer_scene(self):
         # The writer changed the object name after our local move. The
         # editor died before it could combine either author's edits.
@@ -2264,7 +2572,7 @@ class PlayFlow(unittest.TestCase):
         self.assertIn("Draft base differs", refused)
         self.assertEqual(self.draft(), prior)
         log = self.play("--project", "wait 5\nctrl F10\nwait 4\nexpect dirty 1\nexpect undo 1\nexpect draft 1\n"
-                        "click 301\nwait 3\nexpect x -1\nshot recovered-rename\nctrl Z\nwait 4\nexpect dirty 0\n"
+                        "expect picked 1\nexpect selected 1\nexpect x -1\nshot recovered-rename\nctrl Z\nwait 4\nexpect dirty 0\n"
                         "expect draft 0\nctrl Y\nwait 4\nexpect dirty 1\nexpect draft 1\ndie\n", dies=True)
         self.assertIn("Draft combined", log)
         old, = self.project.glob(".parallax-prior-*")
@@ -2583,6 +2891,16 @@ class PlayFlow(unittest.TestCase):
                   "press Player\nwait 3\nclick 7000\nwait 3\nquit\nwait 5\nclick 232\nwait 5\n")
         self.assertEqual(self.manifest()["play"], "game")
         self.assertEqual((self.project / "scene.pxs").read_text(), plain, "an unsaved role stays out of the file")
+
+    @unittest.skipUnless(all((ROOT / "bin" / name).is_file() for name in ("play", "forge")), "Build project tools")
+    def test_recovery_of_large_world_placements_with_another_writer(self):
+        # Use the same live event injector as the rest of PlayFlow. The
+        # agent and Studio have their own fresh profile and game library.
+        import test_studio_far
+        with tempfile.TemporaryDirectory(prefix="world-", dir=self.scratch) as root:
+            pictures = os.environ.get("PX_PLAY_SHOTS")
+            out = Path(pictures).resolve() / "world-recovery" if pictures else Path(root) / "shots"
+            test_studio_far.run(ROOT, Path(root), out, app=self.app)
 
 
 if __name__ == "__main__":

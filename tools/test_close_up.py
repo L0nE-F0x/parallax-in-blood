@@ -17,7 +17,7 @@ import test_acting
 from test_bodies import Yard, box, tool
 
 try:
-    from PIL import Image, ImageChops
+    from PIL import Image, ImageChops, ImageStat
 except ImportError:
     Image = None
 
@@ -93,6 +93,35 @@ class CloseUp(Base):
         self.call("patch", operations=y.ops)
         rows = [p["id"] for p in project.Project(self.root).scene.instances]
         return dict(zip(y.ids, rows[-len(y.ids):]))
+
+    @unittest.skipUnless(Image and os.getenv("PARALLAX_MCP_GL_TEST") == "1", "Needs Pillow, Chrome and PARALLAX_MCP_GL_TEST=1")
+    def test_only_the_near_strip_casts_red_light_on_the_panel(self):
+        # Two lit strips over a grey panel. The left one almost touches it.
+        # The right one floats 29 cm clear, beyond the search in this close-up.
+        y = self.yard(dict(name="Panel", parts=[
+            dict(shape="box", size=[2, 1, .02], color="#c0c0c0"),
+            dict(shape="box", size=[.04, 1, .2], at=[.21, 0, .4], color="#ff1410", glow=.85),
+            dict(shape="box", size=[.04, 1, .08], at=[-.22, 0, .06], color="#ff1410", glow=.85),
+        ]), camera="first_person", camera_fov=50)
+        y.add("panel", "panel", 0, 0, 1, role="scenery")
+        shot = dict(id=self.put(y)["panel"], turn=0, lift=0, distance_cm=85)
+        report, data = self.pictures("300", host="browser", size="960x540", backend="webgpu", close_up=shot)
+        frame = report["frames"][0]
+        self.assertTrue(report["digests_match"])
+        self.assertTrue(frame["close_up"])
+        if frame["renderer"]["backend"] != "webgpu":
+            self.skipTest("WebGPU unavailable on this device")
+        panel = Image.open(io.BytesIO(data)).convert("RGB")
+
+        # Compare red minus green on the panel. With glow alone the near
+        # patch measures 22 steps. With bounce it measures 37. The distant
+        # patch used to jump to 31 and now measures 7.
+        def red(x):
+            r, g, _ = ImageStat.Stat(panel.crop((x, 80, x + 20, 240))).mean
+            return r - g
+
+        self.assertLess(red(560), 15, "The distant strip leaves a red band on the panel")
+        self.assertGreater(red(340), 30, "The near strip no longer bounces red light")
 
     @unittest.skipUnless(Image, "Needs Pillow")
     def test_who_stands_behind_it_opens_nothing(self):

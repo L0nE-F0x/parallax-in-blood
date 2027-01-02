@@ -1407,9 +1407,58 @@ def measure(sdk, project, args):
                          cwd=sdk, timeout=90, env=pm.runtime_env(), stdin=subprocess.DEVNULL, capture_output=True)
     try:
         data = json.loads(run.stdout)
-        draw, rules = ({k: float(data[part][k]) for k in ("median", "p95", "max")} for part in ("draw_ms", "rules_ms"))
-        load, frames, gpu = float(data["load_ms"]), int(data["frames"]), data["gpu_ms"]
-    except (ValueError, KeyError, TypeError):
+        if run.returncode or not isinstance(data, dict):
+            raise ValueError
+
+        def milliseconds(value):
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError
+            return float(value)
+
+        def times(part):
+            keys = ("median", "p95", "p99", "max") if "p99" in data[part] else ("median", "p95", "max")
+            values = {k: milliseconds(data[part][k]) for k in keys}
+            if sorted(values.values()) != list(values.values()):
+                raise ValueError
+            return values
+
+        draw, rules = times("draw_ms"), times("rules_ms")
+        load, frames = milliseconds(data["load_ms"]), data["frames"]
+        if type(frames) is not int or frames <= 0:
+            raise ValueError
+        gpu = None if data["gpu_ms"] is None else times("gpu_ms")
+        extra = {}
+        if "ticks" in data or "status" in data:
+            # game_report draws every frame, even after the last tick of the level.
+            # The first 30 frames warm up the renderer. A frame with one tick still counts as play.
+            ticks, status = data["ticks"], data["status"]
+            planned = 2 * (frames + 30)
+            if type(ticks) is not int or not 0 <= ticks <= planned or status not in ("playing", "won", "lost"):
+                raise ValueError
+            if status == "playing" and ticks != planned:
+                raise ValueError
+            idle = min(frames, (planned - ticks) // 2)
+            extra.update(ticks=ticks, status=status, idle_frames=idle)
+            if ticks < planned:
+                extra["budget_note"] = (f"Play ended at tick {ticks} of {planned}. Timings and within_budget cover "
+                                        f"all {frames} measured frames. {idle} of them had no gameplay ticks.")
+        # Earlier players report just the two distributions.
+        p95 = draw["p95"] + rules["p95"]
+        if "combined_ms" in data:
+            combined = times("combined_ms")
+            p95 = combined["p95"]
+            slow = data["hitches_over_16_67_ms"]
+            models = {k: data["renderer"][k] for k in ("triangles", "calls")}
+            if "full_triangles" in data["renderer"]:
+                models["full_triangles"] = data["renderer"]["full_triangles"]
+            if type(slow) is not int or not 0 <= slow <= frames:
+                raise ValueError
+            if any(type(n) is not int or not 0 <= n <= 0xffffffff for n in models.values()):
+                raise ValueError
+            if models.get("full_triangles", models["triangles"]) < models["triangles"]:
+                raise ValueError
+            extra.update(combined_ms=combined, hitches_over_16_67_ms=slow, last_frame_models=models)
+    except (ValueError, KeyError, TypeError, OverflowError):
         raise ValueError("The desktop player could not measure this game. Check bin/parallax and offscreen OpenGL, and that "
                          "project_check finds no issue." + pm.reason(run.stderr, sdk, project.root)) from None
     budget = args.get("budget_ms", 1000 / 60)
@@ -1417,7 +1466,7 @@ def measure(sdk, project, args):
     return {"frames": frames, "size": size, "quality": quality, "camera": {"shot": "play"}, "renderer": renderer,
             "measurement": "running_game_offscreen", "proposed": "operations" in args, "load_ms": load,
             "frame_ms": draw, "rules_ms": rules, "gpu_ms": gpu, "p95_budget_ms": budget,
-            "within_budget": draw["p95"] + rules["p95"] <= budget}
+            "within_budget": p95 <= budget, **extra}
 
 
 def no_checkpoint(scene, seconds, several=False):

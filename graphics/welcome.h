@@ -268,10 +268,10 @@ static void samples(float x,float y) {
 enum { STARTERS=6 };
 static const struct { const char *kind,*name,*title,*line,*brief; } starters[STARTERS]={
     {"valley","Beacon_Valley","Beacon Valley","Six lights, one sunset, a beacon to light","A walk at sunset"},
-    {"escape","Fox_Garden","Fox Garden","Collect everything, slip past the slimes","Collect and escape"},
+    {"escape","Fox_Garden","Fox Garden","Collect everything, slip past the slimes","Find the key"},
     {"arena","Slime_Yard","Slime Yard","Hold the yard against every wave","Fight every wave"},
     {"climb","Sky_Climb","Sky Climb","Jump from island to island to the flag","Jump to the flag"},
-    {"runner","Trail_Run","Trail Run","Leap the logs, dodge the rocks","Run, jump and dodge"},
+    {"runner","Trail_Run","Trail Run","Leap the logs, dodge the rocks","Jump the logs"},
     {"wide","Wide_Valley","Wide Valley","Follow the road through a large world","A large world"}};
 
 // A name nobody uses yet in the library: Fox_Garden, Fox_Garden_2, ...
@@ -280,10 +280,32 @@ static bool free_name(char *out,size_t cap,const char *base) {
         char path[4200];
         SDL_PathInfo info;
         SDL_snprintf(out,cap,i>1?"%s_%d":"%s",base,i);
-        if(SDL_snprintf(path,sizeof path,"%s/%s",s.directory,out)>=(int)sizeof path) return false;
+        if(SDL_snprintf(path,sizeof path,"%s/%s",s.directory,out)>=(int)sizeof path) break;
         if(!SDL_GetPathInfo(path,&info)) return true;
     }
+    *out=0;
     return false;
+}
+
+// Each text event is one edit. Never turn an invalid name into a different
+// project by deleting the first character, stripping punctuation or truncating.
+static void game_type(const char *text) {
+    char name[sizeof s.input];
+    size_t n=SDL_strlcpy(name,s.input,sizeof name);
+    for(;*text;++text) {
+        unsigned char c=(unsigned char)*text;
+        if(n+1>=sizeof name) { s.name_issue="Use up to 35 characters. Ctrl+Backspace clears the name."; return; }
+        if(!n && !SDL_isalpha(c)) { s.name_issue="Start the name with a letter from A to Z."; return; }
+        if(c>=128 || (!SDL_isalnum(c) && c!='_' && c!='-' && c!=' ')) {
+            s.name_issue="Use letters A to Z, numbers, spaces, hyphens and underscores.";
+            return;
+        }
+        name[n++]=c==' '?'_':(char)c;
+    }
+    name[n]=0;
+    SDL_strlcpy(s.input,name,sizeof s.input);
+    s.name_issue=NULL;
+    *s.log[0]=0;
 }
 
 static GLuint starter_art;
@@ -317,10 +339,10 @@ static void new_project(void) {
     horizon_panel(x,y,w,h,14);
     ui_label(UI_DISPLAY,x+28,y+49,29,palette_ui->text,"New project");
     float field=y+(s.options?75:305);
-    char guess[64]="Untitled";
-    if(s.starter) free_name(guess,sizeof guess,starters[s.starter-1].name);
+    char guess[64]="Type a name";
+    bool suggested=s.starter && !*s.input && free_name(guess,sizeof guess,starters[s.starter-1].name);
     if(!s.options) {
-        label(x+204,y+29,14,palette_ui->muted,"Start with a finished game and change it, or build from nothing.");
+        label(x+204,y+29,14,palette_ui->muted,"Use Up and Down to choose a game or the empty grid.");
         const float step=1030.f/(STARTERS+1),card=step-10;
         for(int i=0;i<STARTERS;i++) {
             starter_card(i,x+28+step*i,y+72,card,210,s.starter==i+1);
@@ -333,7 +355,7 @@ static void new_project(void) {
         bold(xx+14,y+236,15,palette_ui->text,"Empty grid");
         clipped(xx+14,y+257,card-20,12,palette_ui->muted,"Five shapes");
         hit(xx,y+72,card,210,STARTER);
-    }
+    } else label(x+204,y+29,14,palette_ui->muted,"Tab   Template      Left / Right   Island");
     mono(x+28,field,13,palette_ui->muted,"PROJECT NAME");
     horizon_well(x+28,field+25,458,43,true);
     mono(x+43,field+36,15,*s.input?charcoal.text:charcoal.muted,*s.input?s.input:guess);
@@ -348,13 +370,15 @@ static void new_project(void) {
         const char *worlds[]={"Cape Aster","Rime Sound","Ember Cay"};
         for(int i=0;i<3;i++) home_choice(x+28+155*i,y+254,148,40,worlds[i],REGION+i,s.region==i);
         button(x+28,y+308,458,39,s.classic?"Look    /    Classic":"Look    /    Cinematic",LOOK,false);
-        button(x+28,y+359,458,34,"Return to games and the grid",OPTIONS,false);
+        button(x+28,y+359,458,34,"Back to games and the grid    Shift+Tab",OPTIONS,false);
     }
     float foot=y+h-(s.options?100:48);
-    clipped(x+28,foot,s.options?458:w-380,13,*s.log[0]?palette_ui->warning:palette_ui->muted,
-        *s.log[0]?s.log[0]:"Start with a letter. Use letters, numbers and underscores.");
-    button(x+w-(s.options?486:344),y+h-70,130,41,"Cancel",CANCEL,false);
-    button(x+w-204,y+h-70,176,41,s.task?"Creating...":"Create project",(*s.input || s.starter) && !s.task?CONFIRM:0,true);
+    const char *issue=s.name_issue?s.name_issue:*s.log[0]?s.log[0]:
+        s.starter && !*s.input && !suggested?"The suggested names are taken. Type a project name.":NULL;
+    clipped(x+28,foot,s.options?458:w-380,13,issue?palette_ui->warning:palette_ui->muted,
+        issue?issue:"Start with a letter. Spaces become underscores. Up to 35 characters.");
+    button(x+w-(s.options?486:344),y+h-70,130,41,"Cancel   Esc",CANCEL,false);
+    button(x+w-204,y+h-70,176,41,s.task?"Creating...":"Create project   Enter",(*s.input || suggested) && !s.name_issue && !s.task?CONFIRM:0,true);
 }
 static void game_card(int i,float x,float y,float w,float h);
 static void game_dialog(void);

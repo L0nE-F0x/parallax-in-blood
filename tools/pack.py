@@ -45,8 +45,8 @@ engine/bodies.blood engine/bodies_contact.blood engine/bodies_save.blood engine/
 tests/bodies/check.py tests/bodies/check.cjs tests/bodies/demo.blood tests/bodies/package.blood
 engine/crowd.blood engine/crowd_save.blood engine/crowd_step.blood engine/crowd_tests.blood
 tests/crowd/check.py tests/crowd/check.cjs tests/crowd/demo.blood tests/crowd/package.blood tests/crowd/save.blood
-browser/play/README.md browser/play/checks/bundle.mjs browser/play/checks/check.cjs
-browser/play/checks/demo.mjs browser/play/checks/hollow.mjs browser/play/checks/perf.cjs browser/play/checks/orders.mjs browser/play/checks/controls.mjs browser/play/checks/samples.mjs browser/play/checks/shapes.mjs
+browser/play/README.md browser/play/checks/bundle.mjs browser/play/checks/check.cjs browser/play/checks/land-restart.cjs
+browser/play/checks/demo.mjs browser/play/checks/hollow.mjs browser/play/checks/perf.cjs browser/play/checks/orders.mjs browser/play/checks/far.mjs browser/play/checks/controls.mjs browser/play/checks/samples.mjs browser/play/checks/shapes.mjs
 browser/play/checks/test.mjs browser/play/embed.mjs browser/play/light.js browser/play/effects.js browser/play/host.js browser/play/index.html browser/play/levels.js
 browser/play/mixer.js browser/play/limit.js browser/play/ears.js playweb/ears.blood codeweb/ears.blood browser/play/checks/mixer.mjs browser/play/checks/heard.cjs browser/play/checks/replay-audio.cjs browser/play/checks/code.cjs browser/play/checks/shop.cjs browser/play/checks/cadence.cjs browser/play/checks/lamp.cjs tools/test_web_sounds.py tools/test_web_code.py tools/test_web_shop.py
 browser/play/input.js browser/play/look.js browser/play/main.js browser/play/pace.js browser/play/plan.js
@@ -62,7 +62,7 @@ graphics/studio_sheet.h graphics/studio_keys.h graphics/studio_menu.h graphics/s
 graphics/studio_levels.h
 studio_lights.blood studio_lights_tests.blood studio_history.blood studio_history_land.blood studio_history_tests.blood studio_consequences.blood
 studio_sheet.blood studio_sheet_tests.blood studio_line.blood studio_line_tests.blood
-tools/test_play_flow.py
+tools/test_play_flow.py tools/test_save_conflict.py
 play/check_placed.blood play/footing_tests.blood play/footsteps.blood play/footsteps_tests.blood
 playtest/goals.blood playtest/pilot.blood playtest/plan.blood playtest/replay.blood playtest/heard.blood playtest/run.blood
 playtest/search.blood playtest/terrain.blood play/scout.blood playtest/landing.blood playtest/leaps.blood playtest/effort.blood
@@ -117,7 +117,9 @@ codeweb/figure.blood codeweb/land.blood tools/test_code_worlds.py playtest/figur
 browser/play/rows.js browser/play/checks/rows.mjs figures/gait.blood figures/shift.blood figures/life.blood browser/play/checks/gait.mjs tools/test_atmosphere.py tools/test_ground.py
 figures/sheet.blood play/shades.blood play/shades_tests.blood
 play/acting.blood play/acting_tests.blood play/acting_more_tests.blood figures/hands.blood figures/things.blood figures/things_tests.blood figures/rise.blood figures/voice.blood figures/topple.blood figures/close.blood
-tools/test_acting.py tools/test_close_up.py
+tools/test_acting.py tools/test_close_up.py tools/test_far_models.py
+assets/fewer.blood assets/fewer_tests.blood play_thin.blood play_thin_tests.blood
+playweb/far.blood codeweb/far.blood browser/play/far.js
 play_code_tests.blood GAMECODE.md tools/test_code_desktop.py tools/test_game_guide.py
 browser/skin/keeper.glb browser/skin/test_parts.mjs browser/host/levels.js
 tools/web_campaign.py tools/test_web_campaign.py browser/levels/README.md browser/levels/test.mjs browser/levels/check.cjs
@@ -231,7 +233,7 @@ tools/blood_watch.py tools/test_blood_watch.py tools/connect.py tools/test_conne
 tools/direct_terminal.py tools/direct_input.py tools/direct_context.py tools/test_direct_context.py tools/test_direct_terminal.py
 tools/generate.py tools/test_generate.py
 tools/sounds.py tools/sound_tools.py tools/test_sounds.py tools/test_sound_tools.py tests/sounds/lists.json
-tools/build_player.py tools/test_blood_player.py tools/test_live.py tools/test_live.c tools/try_devices.py
+tools/build_player.py tools/test_blood_player.py tools/test_live.py tools/test_live_checkpoint.py tools/test_live.c tools/try_devices.py
 host/package.blood host/window.blood host/gl.blood host/program.blood host/image.blood host/font.blood host/ui.blood
 host/screen.blood host/input.blood host/actors.blood host/models.blood host/regions.blood host/player.blood host/host_tests.blood
 player/package.blood player/calls.blood
@@ -288,7 +290,7 @@ def unlisted(root, names):
 
 
 TOOL = re.compile(r"""["'](?:tools/)?(\w+\.(?:py|mjs))["']""")
-PAGE = re.compile(r"""["']((?:checks|crew|guest|play|runner|skin)/[\w./-]+\.\w+)["']""")
+PAGE = re.compile(r"""["'](?:browser/)?((?:checks|crew|guest|play|runner|skin)/[\w./-]+\.\w+)["']""")
 IMPORT = re.compile(r"^\s*(?:from \.?(\w*) import (.+)|import (.+))$", re.M)
 LINK = re.compile(r"""(?:from\s*|import\s*\(?\s*|url\(\s*|src=|href=)["']?(\.{1,2}/[\w./-]+)""")
 

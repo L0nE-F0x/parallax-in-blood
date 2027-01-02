@@ -23,7 +23,7 @@ const project=window.parallax,$=id=>document.getElementById(id),SEED=1;
 // place a loss goes back to, and `ahead` the next level while its card waits.
 const stages=project?.levels??[project];
 let run,game,view,ui,input,sound,ears,store,pace,monitor,mode='boot',previous=0,saved=null,lost=false,closed=false,helpFrom='menu',controlsFrom='menu',lastSecond=0,shown=null,before=null;
-let stage=0,seed=0,point=null,ahead=null;
+let stage=0,seed=0,point=null,ahead=null,unsavedLevel=false;
 // Why the save is not touched yet: 'run', it is an older one, or 'level', the
 // player began this level again. Empty when every save may replace it.
 let kept='',recovering=null,displayRevision=0,rendered=null,replayTier=null;
@@ -108,13 +108,20 @@ function resize(){
   const scale=view.stage.gl.presentation==='readback'?Math.min(ratio,Math.sqrt(2090000/(w*h))):ratio;
   view.aspect=w/h;view.stage.resize(w,h,scale);view.stage.retier(replayTier??pace.tier);ui.fit();
 }
-function write(record){if(record&&store.write(record)){saved=record;kept='';}}
+function write(record){
+  if(!record)return;
+  const warning=store.warning;
+  if(store.write(record)){
+    saved=record;kept='';unsavedLevel=false;
+    if(warning)ui.tell('');
+  }else ui.tell(store.warning,game.tick+360);
+}
 // There is one save. While `kept` it holds the run before this one. With levels
 // that also covers a level begun again, and the start of a level is saved too.
-function autosave(){
+function autosave(record){
   if(project.replay||game.status!==PLAYING||!run.several&&!game.tick)return;
   if(kept&&!(run.several?game.checkpoint:ripe(game,stand(saved.state))))return;
-  write(run.record);
+  write(record??run.record);
 }
 const until=()=>run.several?kept==='run'?'until this one reaches a checkpoint or level 2.':'until the next checkpoint.':
   stand(saved.state).checkpoint?'until the next checkpoint.':'until this one has lasted longer.';
@@ -142,9 +149,17 @@ function look(){
   if(!saved||!run.load(saved))refuse();
   else seed=game.seed;
 }
+let missedSave=false;
 function menu(){
+  if(mode==='next')saveCard();
+  // Reading the slot clears the write warning. Preserve the outcome of
+  // the last retry through title refreshes, even if both runs say level 2.
+  if(mode==='next'||mode==='paused')missedSave=!!store.warning;
   look();outset(SEED);arrive();
-  store.refresh();ui.record(store.profile,saved&&(run.several?'Level '+saved.level+' of '+run.count:'From your last save'),lost);
+  if(store.recordWarning)store.remember();else store.refresh();
+  const notice=missedSave&&!lost?'Progress not saved. '+(saved?'Continue opens the last saved run.':'No saved run is available.'):'';
+  ui.record(store.profile,saved&&(run.several?'Level '+saved.level+' of '+run.count:'From your last save'),lost,
+    store.warning||[notice,store.recordWarning].filter(Boolean).join(' '));
   change('menu');
 }
 // A save that does not open never blocks a new game, but it may be hours of
@@ -154,15 +169,16 @@ function refuse(){saved=null;lost=store.setAside()||lost;}
 function go(continued=false){
   // Only a fresh, stationary start can afford the title camera's fly-in.
   const cut=continued||mode!=='menu'||game.settings.control===2;
-  ui.tell(news());arrive();change('play');previous=0;
+  ui.tell(store.warning||news());arrive();change('play');previous=0;
   if(cut)view.blend=1;
 }
 function begin(from){
   sound.unlock();
   if(!from)outset(run.several?seed%MOST+1:SEED);
   else if(!run.load(from)){refuse();menu();return;}
-  lost=false;seed=game.seed;
+  lost=false;missedSave=false;seed=game.seed;
   // A save at the very start of a game with levels is nothing to keep.
+  if(!from||from===saved)unsavedLevel=false;
   if(!from)kept=saved&&(!run.several||saved.level>1||stand(saved.state).tick)?'run':'';
   else if(from===saved)kept='';
   point=from??run.record;
@@ -174,15 +190,22 @@ function again(){
   sound.unlock();
   if(mode==='play')autosave();
   run.again();
-  if(!kept&&saved&&(saved.level!==run.at.level||stand(saved.state).tick))kept='level';
+  if(!kept&&!unsavedLevel&&saved&&(saved.level!==run.at.level||stand(saved.state).tick))kept='level';
   go();
 }
 function proceed(){
   sound.unlock();sound.cue(20);
+  saveCard();
   if(!ahead||!run.load(ahead))run.next();
+  // Passing a level earns a new save even when the slot is full. A pause
+  // can retry it. Restart must not treat the older slot as this level's checkpoint.
+  kept='';unsavedLevel=!!ahead&&saved!==ahead;
   point=run.record;go();
 }
-function paused(){change('paused',{note:!kept?'':kept==='level'?'Your last save is kept '+until():'This run is not saved yet. Your last one is kept '+until()});}
+function paused(){
+  const note=!kept?'':kept==='level'?'Your last save is kept '+until():'This run is not saved yet. Your last one is kept '+until();
+  change('paused',{note:store.warning||note});
+}
 function pause(){
   if(mode==='play'){autosave();paused();}
   else if(mode==='paused')accept();
@@ -268,7 +291,8 @@ async function returned(revision){
   draw();previous=0;
 }
 function mute(){
-  store.profile.muted=!store.profile.muted;store.remember();
+  store.profile.muted=!store.profile.muted;
+  if(!store.remember()&&mode==='play'&&!store.warning)ui.tell('Sound choice not saved. Check site storage.',game.tick+360);
   sound.mute(store.profile.muted);ui.sound(!store.profile.muted);
 }
 // Volumes from the pause menu, 0 to 10 for music, effects, voices and ambience.
@@ -279,15 +303,17 @@ function heard(){
   return [levels.some(l=>l.settings.music||l.settings.soundtrack)||files.some(f=>f.kind==='music'),true,files.some(f=>f.kind==='voice'),
     levels.some(l=>l.systems.get(10)?.[0].slice(3,7).some(v=>v>0))];
 }
-// The place of a checkpoint or the start of a level.
-function mark(){if(run.several)point=run.record;}
-// The next level is saved as soon as this one is won, so that nothing is lost
-// when the page is closed at the card.
-function pass(){ahead=run.ahead();if(!project.replay)write(ahead);}
+// Contact can both reach a checkpoint and end the attempt. As in host_tick,
+// keep the last playable point when the rules have already stopped.
+function mark(){if(run.several&&game.status===PLAYING)point=run.record;}
+// Save the start while the won level is still visible. Retry on leaving
+// the card only if that exact record has not already been written.
+function saveCard(){if(!project.replay&&ahead&&saved!==ahead)write(ahead);}
+function pass(){ahead=run.ahead();saveCard();}
 function finish(){
   const won=game.status===WON,{ticks,score}=run.total;
   if(won&&run.at.level<run.count){
-    change('next',{score:game.score,time:result(game.tick),total:score});
+    change('next',{score:game.score,time:result(game.tick),total:score,warning:store.warning});
     return;
   }
   if(!project.replay)store.refresh();
@@ -302,11 +328,15 @@ function finish(){
     // the last checkpoint, since a pause may have saved the moment before the
     // end. A save from before the level was begun again is still a good place.
     if(!won&&run.several){if(kept==='level')point=saved;else if(!kept)write(point);}
-    else if(!kept||run.several){store.clear();saved=null;}
+    else if(!kept||run.several){
+      // Finishing can free enough room to keep records after a quota failure.
+      if(store.clear()&&store.recordWarning)store.remember();
+      saved=null;
+    }
   }
-  const goes=!won&&run.several&&(point.level!==run.at.level||stand(point.state).tick>0);
+  const goes=!won&&run.several&&!!point&&(point.level!==run.at.level||stand(point.state).tick>0);
   const reason=game.lossReason(ui.words.say);
-  change(won?'won':'lost',{score,time:result(ticks),profile:p,broken,reason,go:goes,left:goes&&game.settings.time_limit?countdown(stand(point.state).timeLeft):''});
+  change(won?'won':'lost',{score,time:result(ticks),profile:p,broken,reason,warning:store.warning||store.recordWarning,go:goes,left:goes&&game.settings.time_limit?countdown(stand(point.state).timeLeft):''});
 }
 
 // Left and right follow the screen, metres count from the player.
@@ -340,7 +370,6 @@ function listen(){
     const {pan}=side(e.x,e.y,e.z);
     sound.cue(e.code,pan,chain);
     if(binding.captions){const at=game.find(e.id);hear(e.code,at<0||game.info.components.get(game.now.source[at])?.role===1,pan);}
-    if(e.code===12){mark();autosave();}
   }
   if(game.settings.time_limit&&!game.settings.time_wins){
     const left=Math.ceil(game.timeLeft/120);
@@ -376,6 +405,13 @@ function frame(now){
   try{
     const gap=previous?now-previous:0;previous=now;
     let dt=Math.min(.25,Math.max(0,gap/1000));
+    // Play Again can return to a streamed first level before its ground
+    // arrives. Only now can the project's code supply a playable entry
+    // save. Capture tick zero before a turn, purchase or simulation step.
+    if(mode==='play'&&run.several&&!point&&game.tick===0&&game.stand()&&game.status===PLAYING){
+      point=run.record;
+      if(!kept&&!project.replay)write(point);
+    }
     const c=input.poll(),turning=mode==='play'&&game.turns,l=input.look?.();
     input.turns=turning;
     if(turning)game.gaze(l,dt);
@@ -481,6 +517,8 @@ function previews(open,payload,worlds){
   const stops=()=>'The run '+(game.status===PLAYING?'stops':'is lost')+' in level '+run.at.level+' at tick '+game.tick;
   // Resolve after the browser has shown the frame. The timer covers hidden pages.
   const shown=()=>new Promise(done=>{const t=setTimeout(done,250);requestAnimationFrame(()=>requestAnimationFrame(()=>{clearTimeout(t);done();}));});
+  // Match Desktop.drawn. Only model submissions in the main colour pass count.
+  const drawn=stats=>({triangles:stats.modelTriangles,calls:stats.modelCalls,full_triangles:stats.fullTriangles});
   async function seek(at){
     if(recovering)await recovering;
     if(!run.several)check(at==='title'||at==='end'||Number.isInteger(at)&&at>=0,'seek takes a tick number, "title" or "end"');
@@ -506,13 +544,14 @@ function previews(open,payload,worlds){
     game.settle(true);
     ui.update(view);
     await view.loaded(true);
+    view.resetDetail();
     const stats=draw();
     check(stats,'The graphics device was lost');
     ui.update(view);
     await view.stage.gl.context?.flush?.();
     await shown();
     fresh=!ends&&at!=='title';
-    return {at,...(run.several?{level:run.at.level}:{}),...(stats.shadow_lamp?{shadow_lamp:stats.shadow_lamp}:{}),
+    return {at,...(run.several?{level:run.at.level}:{}),drawn:drawn(stats),...(stats.shadow_lamp?{shadow_lamp:stats.shadow_lamp}:{}),
       ...(stats.story_light?{story_light:stats.story_light}:{}),...(project.close_up?{close_up:stats.close_up}:{}),
       ...(stats.weather_transition?{weather_transition:stats.weather_transition}:{}),
       tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest()};
@@ -568,7 +607,7 @@ function previews(open,payload,worlds){
     // One last nonblocking poll after presentation, outside the CPU window.
     samples.push(...stage.collectProfile());
     const motion={width,height,tier:stage.tier,...summarize(rows,samples)};
-    return {at,tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest(),motion,...(finalLamp?{shadow_lamp:finalLamp}:{}),
+    return {at,tick:game.tick,status:['playing','won','lost'][game.status],score:run.total.score,digest:game.digest(),motion,drawn:drawn(stage.stats),...(finalLamp?{shadow_lamp:finalLamp}:{}),
       ...(finalStory?{story_light:finalStory}:{}),
       ...(finalWeather?{weather_transition:finalWeather}:{})};
   }
@@ -653,6 +692,9 @@ async function start(){
   run.parts.forEach((part,i)=>validate(stages[i],readPayload(part)));
   if(still)document.body.dataset.still='1';
   if(touch)document.body.dataset.touch='1';
+  // At low frame rates the next step can lose this attempt before the
+  // player sees the flag. Keep the exact playable tick for both retries.
+  if(!project.replay)game.onCheckpoint=()=>{mark();autosave(run.several?point:null);};
   store=vault(project.name,format(payload,run.count));pace=new Pace(touch&&!still);
   sound=new Sound(game.settings,{muted:store.profile.muted||still,sounds:project.sounds,cues:project.cues});
   ears=new Ears(game,side);sound.source={bed:kind=>game.bed(kind),echo:(space,rate)=>game.echo(space,rate)};sound.level(game.settings,game.room);
@@ -758,14 +800,16 @@ async function start(){
   window.addEventListener('touchstart',()=>{
     document.body.dataset.touch='1';
     delete document.body.dataset.keyboard;
-    ui.guidance();
   },{passive:true});
   // The title has music too, from the first press anywhere.
   for(const e of ['pointerdown','pointerup','keydown'])window.addEventListener(e,()=>{if(!closed)sound.unlock();},{capture:true,passive:true});
   document.addEventListener('visibilitychange',()=>{sound.sleep(document.hidden);if(!document.hidden&&mode==='menu')menu();});
   // The title of a second window follows what the first one saves.
   window.addEventListener('storage',e=>{if(mode==='menu'&&store.owns(e.key))menu();});
-  window.addEventListener('pagehide',()=>{if(mode==='play'||mode==='shop')autosave();});
+  window.addEventListener('pagehide',()=>{
+    if(ahead)saveCard();
+    else if(mode==='play'||mode==='shop')autosave();
+  });
   menu();
   if(view.stage.gl.isContextLost?.())stopped();
   requestAnimationFrame(frame);

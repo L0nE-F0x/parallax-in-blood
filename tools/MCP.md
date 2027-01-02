@@ -693,6 +693,8 @@ Use one numeric ending tick and 1–240 frames. Select a single level for a camp
 
 * `motion.costs` gives milliseconds as median, p95, p99 and max with sample count `n`. Callback intervals have one fewer sample. `over33ms` counts intervals longer than 1/30 s. `worstCpuTick` identifies a moment to inspect.
 * `cpuMs` includes Blood rules, drawing and the HUD. Draw time includes stream and culling work. Subsets overlap. `captureMs` measures the final browser screenshot separately. This controlled two-tick cadence does not measure end-user frame rate.
+* `motion.gpu.slowest` gives the slowest measured scene's `tick`, `sceneMs`, `cpuMs`, `stageBytes` and main model pass `triangles`, `full_triangles` and `calls`. Use that tick in `moments` to inspect it. Delayed readings match the original submission. Ties use the earliest tick. With no valid GPU readings the value is `null`.
+* `motion.models` gives `minTriangles`, `peakTriangles` and `peakCalls` over all drawn frames in the window, including any without a device reading. Compare those with the slow tick before changing a model. Clock changes and other GPU work can also affect the time.
 * `gpu` explains missing timestamps. `sceneMs` is device time. WebGPU can also report individual passes. Compare the same backend and presentation mode across changes. Treat missing or quantized samples with care.
 * `uploads` separates base stage, compute and streamed instance writes. These counts exclude initial assets and region uniforms. `fullInstanceBytes` estimates resending all active rows each draw. `stream` gives visible counts, peak live regions and placements, estimated layer bytes and frames flagged blocked by the layer. Replay preloads source data. These values cannot establish live loading stalls or total device memory.
 * `effects` shows active compute, maximum particle count, frames with water and dispatches. Check actual activity even when requested.
@@ -990,7 +992,26 @@ In a game, a large world or any scene on the grid `project_audit_site` asks the 
 
 Call `project_audit_site` with `{"project":"fjord","revision":"REV","id":2}` to check a placement and its local +Z approach. The Blood survey measures the rotated model footprint and an 8 × 2 m approach over actual terrain triangles. For each area check `low`, `high`, `grade`, `flooded`, `steep`, `blocker` (zero or the lowest intersecting ID) and `clear`. Set `length` (1–48 m) and `width` (1–20 m) in whole metres. Optional `operations` apply in a temporary copy, including for proposal-only workers. Use the inspected `next_id` for a proposed addition. Check the [worked example and placement limits](../SITE.md) before interpreting the result. This query needs `bin/survey` and has a 30-second process limit. It leaves project files, history and proposals unchanged.
 
-Call `project_profile` with the inspected revision. A game is measured while it runs: 270 frames of walking and acting, with the time for its rules and for drawing apart. Another `shot` or a `focus_id` measures the editor's view instead. To test proposed edits privately, pass the same `operations` array as in the proposal. For a queued edit, copy the operations, camera fields and current revision from `project_review`.
+Call `project_profile` with the inspected revision. The game player draws 300 offscreen frames. It walks and acts for up to two ticks per frame, stopping at a win or loss. After 30 warm-up frames the player measures the remaining 270 frames. Another `shot` or a `focus_id` measures the editor's view instead. To test proposed edits privately, pass the same `operations` array as in the proposal. For a queued edit, copy the operations, camera fields and current revision from `project_review`.
+
+For a saved grid game, compare the cost of the same view before and after a proposed edit. Use `project_profile` with
+`{"project":"Yard","revision":"REV","size":"1280x720","quality":"high","budget_ms":16}`. The running game reports
+`rules_ms`, `frame_ms` (drawing) and `combined_ms` (rules and drawing timed together) with median, p95, p99 and maximum.
+`within_budget` uses the combined p95. Older players supply separate times only, so their two p95 values are added.
+Check `ticks` (including warm-up) and `status` (`playing`, `won` or `lost`) before comparing games. When play ends before
+tick 600, `budget_note` explains that timings and `within_budget` include the rest of the draws. `idle_frames` counts
+measured frames with no gameplay ticks. A win at tick 60 leaves all 270 measurements idle, so the result tells you
+only how fast the final view draws. Older reports without ticks and status omit this information.
+`hitches_over_16_67_ms` counts combined samples over one sixtieth of a second, independent of the requested budget.
+`last_frame_models` counts triangles and calls for the last frame's models. GPU samples may be unavailable.
+Window latency and startup are outside this timing.
+
+For a specific moment use `project_replay` with `{"project":"Yard","revision":"REV","host":"both","size":"1280x720","plan":{"steps":[{"ticks":240}]},"moments":["200"]}`.
+Each image's `frames[].renderer.triangles` and `calls` count submitted model triangles and draws in the main colour pass.
+`full_triangles` counts the same instances at full detail. Subtract `triangles` to see how much distance detail saved
+in this frame. The same counts appear in `last_frame_models` for `project_profile`.
+These exclude shadow, light, terrain and overlay passes. Visibility culling can differ between backends.
+Compare at the same tick, lens, resolution and quality. See [distance detail](../SYSTEMS.md#distance-detail).
 
 ```json
 {

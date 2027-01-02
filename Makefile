@@ -148,6 +148,7 @@ bin/player: $(INPUTS) tools/build_player.py Makefile | prepare
 parity: $(APP) bin/player
 	python3 -B tools/test_blood_player.py
 	python3 -B tools/test_live.py
+	python3 -IB tools/test_live_checkpoint.py
 # The light of a game, one shader text for both players.
 .PHONY: play-look
 play-look:
@@ -177,6 +178,9 @@ web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/soun
 	node browser/play/embed.mjs --check
 	node browser/play/checks/test.mjs
 	node browser/play/checks/orders.mjs
+	node browser/play/checks/far.mjs
+	node browser/play/checks/gltime.mjs
+	node browser/play/checks/gputime.mjs
 	node browser/play/checks/controls.mjs
 	node browser/play/checks/light.mjs
 	node browser/play/checks/figures.mjs
@@ -193,11 +197,14 @@ web-test: prepare $(APP) bin/forge bin/character bin/cast_view bin/play bin/soun
 	python3 -I -B tools/test_two_writers.py -v
 	python3 -I -B tools/test_world_tools.py -v
 	python3 -I -B tools/test_site.py -v
-	python3 -I -B tools/test_effects.py -v
+	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_effects.py -v
 	python3 -I -B tools/test_bodies.py -v
 	python3 -I -B tools/test_voyage.py -v
 	python3 -I -B tools/test_travel.py -v
 	python3 -I -B tools/test_town.py -v
+	python3 -I -B tools/test_acting.py -v
+	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_close_up.py -v
+	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_far_models.py -v
 	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_workshop.py -v
 	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_cuts.py -v
 	python3 -I -B tools/test_land.py -v
@@ -248,6 +255,7 @@ studio-test: $(APP) bin/player bin/forge bin/survey bin/play bin/character bin/p
 	python3 -I -B tools/test_sound_tools.py -v
 	BLOOD="$(BLOOD)" python3 -B tools/test_studio_flow.py -v
 	BLOOD="$(BLOOD)" python3 -B tools/test_play_flow.py -v
+	BLOOD="$(BLOOD)" python3 -IB tools/test_save_conflict.py -v
 	BLOOD="$(BLOOD)" python3 -B tools/test_code_desktop.py -v
 	BLOOD="$(BLOOD)" python3 -I -B tools/test_team_flow.py -v
 	PARALLAX_MCP_GL_TEST=1 python3 -I -B tools/test_project_mcp.py -v

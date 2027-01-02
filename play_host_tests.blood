@@ -229,6 +229,101 @@ test "shots at the player are red unless the author chose a colour" {
     }
 }
 
+test "combat cues sample both teams on tick boundaries and stop on pause or restart" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        let mine=false
+        let theirs=false
+        for _ in 0i32..600i32 {
+            assert host_tick(mut h,0,0,play.ACTION)
+            assert h.trail.dots.len()<=TRAIL_CAP
+            for dot in h.trail.dots {
+                if dot.tick!=h.trail.tick { continue }
+                if dot.ink==DANGER { theirs=true }
+                if dot.ink==GOLD { mine=true }
+                let located=false
+                for i in h.order {
+                    let s=h.now[i.to_u64()]
+                    if role_of(h,s)==play.SHOT && s.x==dot.x && s.z==dot.z && shot_ink(h,s)==dot.ink { located=true }
+                }
+                assert located
+            }
+            if mine && theirs { break }
+        }
+        assert mine && theirs && host_tick(mut h,0,0,play.ACTION)
+        let rows:Vec<f32> = []
+        trail_draw(h.trail,1.0,.None,mut rows)
+        assert !rows.is_empty() && rows[8]==14.0
+        let normal=host_sparks(h,1.0,0.0,false,.None)
+        let calm=host_sparks(h,1.0,0.0,true,.None)
+        assert normal.len()>calm.len() && normal.len()<=2304
+        for i in 0u64..calm.len() { assert normal[i]==calm[i] }
+        h.menu=MENU_PAUSED
+        let stamp=h.trail.tick
+        assert walk(mut h,30) && h.trail.tick==stamp && host_sparks(h,1.0,0.0,false,.None)==normal
+        assert host_restart(mut h,1) && h.trail.dots.is_empty() && h.trail.next==0
+    }
+}
+
+test "combat cues keep the newest samples in spare rows and expire after a fifth of a second" {
+    let trail=ShotTrail {}
+    for i in 0u64..TRAIL_CAP+3 {
+        trail_remember(mut trail,ShotDot { x:i.to_f64(),y:0.0,z:0.0,size:1.0,ink:DANGER,tick:0 })
+    }
+    assert trail.dots.len()==TRAIL_CAP && trail.next==3
+    let out:Vec<f32> = []
+    trail_draw(trail,1.0,.None,mut out)
+    assert out.is_empty()
+    trail.tick=1
+    trail_draw(trail,1.0,.None,mut out)
+    assert out.len()==12*TRAIL_CAP && out[0]==(TRAIL_CAP+2).to_f32() && out[out.len()-12]==3.0
+    let full:Vec<f32> = []
+    for _ in 0i32..191i32 { put_spark(mut full,1.0,0.0,0.0,1.0,GOLD,1.0,12,0.0,1.0) }
+    trail_draw(trail,1.0,.None,mut full)
+    assert full.len()==2304 && full[2288]==12.0 && full[2292]==out[0] && full[2300]==14.0
+    trail.tick=TRAIL_TICKS
+    let done:Vec<f32> = []
+    trail_draw(trail,1.0,.None,mut done)
+    assert done.is_empty()
+    trail_draw(trail,0.0,.None,mut done)
+    assert done.len()==out.len() && done[3]<out[3] && done[7]<out[7]
+}
+
+test "combat cues fade only the near part of an incoming first person trail" {
+    let trail=ShotTrail { tick:1 }
+    for z in [3.0f64,2.25,1.5] {
+        trail_remember(mut trail,ShotDot { x:0.0,y:1.0,z,size:0.4,ink:DANGER,tick:0 })
+    }
+    let inside:Vec<f32> = []
+    let outside:Vec<f32> = []
+    trail_draw(trail,1.0,.Some([0.0f64,1.0,0.0]),mut inside)
+    trail_draw(trail,1.0,.None,mut outside)
+    assert inside.len()==24 && outside.len()==36
+    assert inside[2]==2.25 && inside[7]*2.0==outside[19]
+    assert inside[14]==3.0 && inside[19]==outside[31]
+}
+
+test "combat cues keep one quiet shield rim and hide it inside the player" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("minimal") else { assert false; return }
+        let at=player_row(h)
+        h.order=[at.to_i32()]
+        h.state.shield=30
+        let steady=host_sparks(h,0.5,0.25,true,.None)
+        assert steady.len()==12 && steady[8]==13.0 && steady[7]==0.5
+        assert host_sparks(h,0.5,1.0,true,.None)==steady
+        let moving=host_sparks(h,0.5,0.25,false,.None)
+        assert moving.len()==12 && moving[7]>0.59
+        h.doc.settings[26]=play.FIRST_PERSON
+        h.blend=1.0
+        assert host_sparks(h,0.5,0.25,false,.None).is_empty()
+        h.near=h.now[at].id.to_i32()
+        assert host_sparks(h,0.5,0.25,true,.None)==steady
+        h.state.shield=0
+        assert host_sparks(h,0.5,0.25,true,.None).is_empty()
+    }
+}
+
 test "the ground follows the interpolated player without a second sprite underfoot" {
     provide { std.sys.Host } {
         let .Some(h)=sample_host("minimal") else { assert false; return }
@@ -239,13 +334,13 @@ test "the ground follows the interpolated player without a second sprite underfo
         let floor=host_stage(h,0.0,0.5,camera,0.5)
         assert floor[44]==(h.before[at].x+0.5).to_f32() && floor[75]>0.0
         let marks:Vec<f32> = []
-        host_marks(h,mut marks,0.5,0.0)
+        host_marks(h,mut marks,0.5,0.0,false)
         assert marks.is_empty()
         // Shield and haste still have their own effects.
         h.state.shield=30
         h.state.haste=30
-        host_marks(h,mut marks,0.5,0.0)
-        assert marks.len()==24 && marks[8]==0.0 && marks[20]==3.0
+        host_marks(h,mut marks,0.5,0.0,false)
+        assert marks.len()==24 && marks[8]==13.0 && marks[20]==3.0
         h.doc.settings[26]=play.FIRST_PERSON
         assert host_stage(h,0.0,0.5,camera,0.5)[75]==0.0
         h.doc.settings[26]=1
@@ -559,5 +654,143 @@ test "story flashes pause with the desktop clock and thunder does not repeat on 
         assert host_restart(mut h,1)
         host_weather(mut h,j.settings)
         assert h.story.current==[0i32,0,1000] && h.looks.lantern==0.0
+    }
+}
+
+test "combat cues preserve paint and cutaway flags and dim hits in reduced motion" {
+    let paint=0x143ae5i32
+    for role in [play.ENEMY,play.TURRET,play.PLAYER] {
+        let lit=hit_tint(role,paint,47,47,0,false)
+        let soft=hit_tint(role,paint,47,47,0,true)
+        assert lit>soft && soft>paint
+        assert (lit&0x3ffffff)==paint && (soft&0x3ffffff)==paint
+        assert (lit>>26)==(if role==play.PLAYER { 6i32 } else { 31i32 })
+        assert (soft>>26)==(if role==play.PLAYER { 3i32 } else { 14i32 })
+        assert hit_tint(role,-1,0,0,0,false)== -1
+        assert (hit_tint(role,-1,47,47,0,false)&0x3ffffff)==0xffffff
+        assert hit_tint(role,-1,47,65,0,false)== -1
+        assert hit_tint(role,-1,47,46,0,false)== -1
+    }
+    for role in [play.WALL,play.SPAWNER,play.GOAL,play.SCENERY,play.DOOR,play.SHOT] {
+        assert hit_tint(role,paint,47,47,0,false)==paint && hit_tint(role,-1,47,47,0,false)== -1
+    }
+    // Frozen rules at the end of a run. The cue still fades with the ending.
+    let last=32i32
+    for over in 0i32..20 {
+        let now=hit_tint(play.ENEMY,paint,47,47,over,false)>>26
+        assert now<=last && now==(hit_tint(play.ENEMY,paint,47,47+over.to_u32(),0,false)>>26)
+        last=now
+    }
+    assert last==0
+}
+
+test "combat cues follow only the struck actor through a sustained hit and its tail" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        let i=row_by_id(h,13) ?? { assert false; return }
+        let k=row_by_id(h,14) ?? { assert false; return }
+        assert role_of(h,h.now[i])==play.TURRET && role_of(h,h.now[k])==play.TURRET
+        // The Range replay hits at 257 and the HURT flag lasts through 270.
+        h.state.objects[i].flags=4
+        for tick in 257u32..271 {
+            h.state.tick=tick
+            host_read(mut h)
+            assert h.now[i].struck_at==tick && h.now[k].struck_at==0
+        }
+        h.state.objects[i].flags=0
+        for (tick,amount) in [(282u32,9i32),(285,4),(288,0)] {
+            h.state.tick=tick
+            host_read(mut h)
+            assert (hit_tint(play.TURRET,0,h.now[i].struck_at,tick,0,false)>>26)==amount
+        }
+        // A hidden row, a new ID and a new source each end that instance's cue.
+        for change in 0i32..3 {
+            h.state.tick+=1
+            h.state.objects[i].flags=4
+            host_read(mut h)
+            assert h.now[i].struck_at==h.state.tick
+            h.state.tick+=1
+            h.state.objects[i].flags=if change==0 { 1u32 } else { 0u32 }
+            if change==1 { h.state.objects[i].id=903 }
+            if change==2 { h.state.objects[i].source=14 }
+            host_read(mut h)
+            assert h.now[i].struck_at==0 && h.now[k].struck_at==0
+        }
+    }
+}
+
+test "combat cues terminal strike lights the surviving target of the winning shot" {
+    provide { std.sys.Host } {
+        let text=std.sys.Fs.read_text("play/samples/waves.pxs") ?? { assert false; return }
+        let j=grid_fixture()
+        j.editor.slots=4
+        assert install_layout(mut j,text,true)
+        // Bring the east Watcher within one shot. Win on a hit, before it dies.
+        j.editor.scene.items[12].x=4
+        j.editor.scene.items[12].z=0
+        j.editor.scene.game.rules.push([play.STRUCK,0,1,9,0,0,0])
+        let h=host_open_in(j,"Range",false,"",[0u8;32]) ?? { assert false; return }
+        let i=row_by_id(h,13) ?? { assert false; return }
+        let k=row_by_id(h,14) ?? { assert false; return }
+        for _ in 0i32..60 {
+            assert host_tick(mut h,100,0,play.ACTION)
+            if h.state.status!=play.PLAYING { break }
+        }
+        assert h.state.status==play.WON && (h.now[i].flags&5)==4
+        let spark=false
+        for n in 0u64..h.state.event_count.to_u64() {
+            let e=h.state.events[n]
+            if e.code==play.EVENT_SPARK && e.id==13 { spark=true }
+        }
+        assert spark
+        let tick=h.state.tick
+        assert h.now[i].struck_at==tick && h.now[k].struck_at==0
+        assert hit_tint(play.TURRET,-1,h.now[i].struck_at,tick,h.over,false)>0
+        assert walk(mut h,18) && h.state.tick==tick
+        assert hit_tint(play.TURRET,-1,h.now[i].struck_at,tick,h.over,false)== -1
+    }
+}
+
+test "combat cues terminal strike ignores shield blocks, missed shots and hidden targets" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        let me=player_row(h)
+        let i=row_by_id(h,13) ?? { assert false; return }
+        let k=row_by_id(h,14) ?? { assert false; return }
+        h.state.tick=39
+        h.state.status=play.LOST
+        h.now[me].flags=4
+        h.now[i].flags=4
+        h.now[k].flags=0
+        // A shield spark while the player is still flashing and a vanished
+        // shot must leave the other wounded actor alone too.
+        for (id,event) in [(h.now[me].id,play.BLOCKED),(h.state.next_id,play.MISSED)] {
+            let e=play.Event { code:play.EVENT_SPARK,id }
+            assert play.impact_of(h.state,e).event==event
+            host_event(mut h,e)
+        }
+        host_event(mut h,play.Event { code:play.EVENT_SPARK,id:14 })
+        h.now[i].flags=5
+        host_event(mut h,play.Event { code:play.EVENT_SPARK,id:13 })
+        assert h.now[me].struck_at==0 && h.now[i].struck_at==0 && h.now[k].struck_at==0
+    }
+}
+
+test "combat cues survive a save during a real hit fade and clear on restart" {
+    provide { std.sys.Host } {
+        let .Some(h)=sample_host("waves") else { assert false; return }
+        let me=player_row(h)
+        for _ in 0i32..1200 {
+            assert host_tick(mut h,0,0,0)
+            if (h.now[me].flags&4)!=0 { break }
+        }
+        assert h.state.status==play.PLAYING && h.now[me].struck_at>0
+        let until=h.state.flash[me]
+        while h.state.tick<until+5 { assert host_tick(mut h,0,0,0) && h.state.status==play.PLAYING }
+        let last=h.now[me].struck_at
+        let file=host_save(h)
+        assert last+1==until && hit_tint(play.PLAYER,-1,last,h.state.tick,0,false)>0
+        assert host_load(mut h,file.view_of()) && h.now[me].struck_at==last
+        assert host_restart(mut h,1) && h.now[me].struck_at==0
     }
 }

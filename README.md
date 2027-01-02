@@ -1,8 +1,10 @@
-# Parallax Studio Beta 3
+# Parallax Studio Beta 4
 
 **Linux x86-64** · [Run the prebuilt Studio](tools/PACK.md#run-the-prebuilt-linux-studio) · [Watch saved changes](STUDIO.md#watch-an-agent-from-studio) · [Work from a harness](tools/MCP.md#work-in-the-background-or-alongside-a-creator)
 
 **Make a game with your coding agent.** Copy the prompt from `./start --message` into your usual agent along with your idea. Or run `./start` in a terminal. [Choose access and check the connection](ONBOARDING.md)
+
+**New in Beta 4.** After an interruption, open the project menu and choose [Recover draft](STUDIO.md#recover-after-an-interruption). If you moved just one visible, unlocked object in the level, the Inspector selects it. If an agent also saved changes, use **Combine draft** to review both edits together. **Ctrl+Z** undoes recovery. **Ctrl+S** saves the result. Studio checks for local drafts before approving a proposal. In multi-level games, desktop and browser players keep the last playable checkpoint even when a slow frame ends in defeat.
 
 **New in Beta 3.** People can [act a scene together](SYSTEMS.md#acting): they walk up to each other, hand something over, talk with a moving mouth, fall and get up again. Characters made elsewhere, also robots of stiff parts, get steady feet and hands that grasp. An agent can look closely at a face or a hand in a replay. The [importer](tools/MCP.md) opens Aseprite sprites, sprite sheets, SVG drawings, WOFF2 fonts, hexagonal maps and translations from PO files and tables.
 

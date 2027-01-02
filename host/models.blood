@@ -6,6 +6,8 @@ namespace host
 pub const SLOTS:u64 = 24
 pub const LIMIT:u64 = 128
 pub const EXTRAS:u64 = 2048 // rows drawn beyond the placements
+priv const THINS:u64 = 3      // shorter lists of triangles that a model may have
+priv const HIDDEN_ROW:u8 = 255 // hidden first-person body, still owns its pose row
 priv const PARTS:u64 = 16
 priv const JOINT_UNIT:u32 = 14
 // RGBA8 maps with their mip levels. Terrain, targets and meshes are apart.
@@ -22,7 +24,8 @@ pub struct Part {
 // One uploaded model. `count` is 0 for an empty slot.
 pub struct Asset {
     array:u32 = 0
-    buffers:[u32;4] = [0;4] // vertices, indices, placements, joints
+    buffers:[u32;5] = [0;5] // vertices, indices, placements, joints, shorter indices
+    ranges:Vec<(u64,i32)> = [] // first and count of each material in those, list after list
     count:i32 = 0
     room:u64 = 0            // placements the third buffer holds
     parts:Vec<Part> = []
@@ -183,6 +186,10 @@ pub struct Models {
     extra_slots:Vec<i32> = []
     extras:Vec<f32> = []
     changed:bool = false
+    levels:Vec<u8> = []  // the list of triangles for each placement and extra row, 0 is the whole model
+    which:Vec<u8> = []   // the same for the rows in `packed`
+    group:Vec<f32> = []
+    shown:[u32;3] = [0;3] // triangles, calls and the same instances at full detail
     used:u32 = 0   // slots in use, and those with a rest pose
     rested:u32 = 0
     sheets:i32 = 0      // poses that crowds share, behind the other rows
@@ -308,7 +315,7 @@ priv fn mesh(g:Gl,v:[f32],tri:[u32]) -> Option<Asset> needs { GL } {
 }
 
 priv fn release(g:Gl,mut a:Asset) needs { GL } {
-    GL.drop(g.delete_buffers,4,a.buffers)
+    GL.drop(g.delete_buffers,5,a.buffers)
     GL.drop(g.delete_arrays,1,[a.array])
     // Parts may share a map. GL ignores a name that is already gone.
     for p in a.parts { GL.drop(g.delete_textures,4,p.maps) }
@@ -860,6 +867,95 @@ priv fn Models.fill_sheets(mut m:Models) needs { GL } {
     }
 }
 
+/// Shorter lists of triangles for the model of a slot, for whoever is far away:
+/// how many corners of each material, list after list, and the corners.
+pub fn Models.thin(mut m:Models,slot:i32,counts:[i32],indices:[u32]) -> bool needs { GL } {
+    if slot<0 || slot>=SLOTS.to_i32() { return false }
+    let s=slot.to_u64()
+    let kinds=m.live[s].parts.len()
+    if m.live[s].count==0 || kinds==0 || indices.is_empty() || counts.is_empty() || counts.len()%kinds!=0 || counts.len()/kinds>THINS { return false }
+    let ranges:Vec<(u64,i32)> = []
+    let at=0u64
+    for n in counts {
+        if n<0 || n%3!=0 { return false }
+        ranges.push((at,n))
+        at+=n.to_u64()
+    }
+    if at!=indices.len() { return false }
+    let limit=(m.live[s].floats/8).to_u32()
+    for i in indices { if i>=limit { return false } }
+    let g=m.g
+    let next=one(g.gen_buffers)
+    if next!=0 {
+        GL.enums2(g.bind_buffer,ARRAY,next)
+        GL.words(g.buffer,ARRAY,(at*4).to_i64(),indices,STATIC)
+    }
+    if !clean(g) || next==0 {
+        if next!=0 { GL.drop(g.delete_buffers,1,[next]) }
+        return false
+    }
+    let old=m.live[s].buffers[4]
+    if old!=0 { GL.drop(g.delete_buffers,1,[old]) }
+    m.live[s].buffers[4]=next
+    m.live[s].ranges=move ranges
+    true
+}
+
+/// Which list each placement and then each extra row is drawn with, until the next call.
+pub fn Models.thin_rows(mut m:Models,levels:[u8]) -> bool {
+    if levels.len()>LIMIT+EXTRAS { return false }
+    for v in levels { if v!=HIDDEN_ROW && v.to_u64()>THINS { return false } }
+    if m.levels.view_of()==levels { return true }
+    // A still scene keeps its shadows, but not those of a coarser model.
+    m.changed=true
+    m.levels=levels.to_vec()
+    true
+}
+
+/// Triangles and draw calls of the models in the last picture, without shadows.
+pub fn Models.drawn(m:Models,mut out:[u32]) -> bool {
+    if out.len()!=3 { return false }
+    out[0]=m.shown[0]
+    out[1]=m.shown[1]
+    out[2]=m.shown[2]
+    true
+}
+
+priv fn Models.level_of(m:Models,slot:u64,row:u64) -> u8 {
+    if m.levels.len()!=m.slots.len()+m.extra_slots.len() || m.live[slot].ranges.is_empty() { return 0 }
+    std.num.min(m.levels[row],(m.live[slot].ranges.len()/m.live[slot].parts.len()).to_u8())
+}
+
+/// First corner and number of them for a material in one of the lists.
+priv fn range_of(a:Asset,part:u64,level:u64) -> (u64,i32) {
+    if level==0 { (a.parts[part].first,a.parts[part].count) } else { a.ranges[(level-1)*a.parts.len()+part] }
+}
+
+/// Puts the packed rows of a slot in the order of their lists. Returns how many each list has.
+/// A placement gets its pose and colour into its bottom row like an extra one, since its number changes.
+priv fn Models.sort_rows(mut m:Models,slot:u64,placed:u64,dye:[u32;128]) -> [u64;4] {
+    let out=[0u64;4]
+    for v in m.which { if v!=HIDDEN_ROW { out[v.to_u64()]+=1 } }
+    if out[0]==m.which.len() { return out }
+    let first=if m.live[slot].rig.joints>0 { m.first_row[slot] } else { 0i32 }
+    for i in 0u64..placed {
+        m.packed[16*i+3]=(dye[i]&0xffffffu32).to_f32()+1.0
+        m.packed[16*i+7]=(dye[i]>>24).to_f32()
+        m.packed[16*i+11]=(first+i.to_i32()).to_f32()
+    }
+    m.group.clear()
+    for level in 0u8..4u8 {
+        for i in 0u64..m.which.len() { if m.which[i]==level { for k in 16*i..16*(i+1) { m.group.push(m.packed[k]) } } }
+    }
+    std.mem.swap(mut m.packed,mut m.group)
+    out
+}
+
+/// From which of the placed rows on the next draw takes its matrices.
+priv fn rows_from(g:Gl,n:u64) needs { GL } {
+    for i in 0u32..4u32 { GL.attribute(g.attribute,3+i,4,FLOATS,0,64,n*64+(16*i).to_u64()) }
+}
+
 // Draw each model once with all of its placements.
 priv fn Models.each(mut m:Models,batch:[f32],shadow:bool,local:bool) needs { GL } {
     let g=m.g
@@ -869,11 +965,14 @@ priv fn Models.each(mut m:Models,batch:[f32],shadow:bool,local:bool) needs { GL 
         let used=0u64
         let omit=0i32
         m.packed.clear()
+        m.which.clear()
         for i in 0u64..m.slots.len() {
             if m.slots[i]!=slot.to_i32() { continue }
             if local && i.to_i32()==m.spot.bearer { omit=used.to_i32()+1 }
             for k in 16*(i+1)..16*(i+2) { m.packed.push(batch[k]) }
             if i<m.tints.len() { dye[used]=m.tints[i] }
+            let hidden= !local && m.levels.len()==m.slots.len()+m.extra_slots.len() && m.levels[i]==HIDDEN_ROW
+            m.which.push(if hidden { HIDDEN_ROW } else if local { 0u8 } else { m.level_of(slot,i) })
             used+=1
         }
         let placed=used
@@ -881,6 +980,7 @@ priv fn Models.each(mut m:Models,batch:[f32],shadow:bool,local:bool) needs { GL 
             for i in 0u64..m.extra_slots.len() {
                 if m.extra_slots[i]!=slot.to_i32() { continue }
                 for k in 16*i..16*(i+1) { m.packed.push(m.extras[k]) }
+                m.which.push(if local { 0u8 } else { m.level_of(slot,m.slots.len()+i) })
                 used+=1
             }
         }
@@ -894,18 +994,36 @@ priv fn Models.each(mut m:Models,batch:[f32],shadow:bool,local:bool) needs { GL 
             GL.u2f(g.u2f,m.at.change,m.materials[slot*2].to_f32()*0.1,m.materials[slot*2+1].to_f32()*0.1)
             if placed>0 { GL.uvectors(g.u4uiv,m.at.tints,((placed+3)/4).to_i32(),dye) }
         }
-        place(g,mut m.live[slot],m.packed.view_of(),used)
-        for p in m.live[slot].parts {
-            if shadow { put_float(g,m.alpha_shadow,p.factors[3]) }
-            else {
-                GL.vectors(g.u4fv,m.at.base,1,p.factors)
-                GL.vectors(g.u4fv,m.at.surface,1,p.factors[4..8])
-                GL.vectors(g.u3fv,m.at.emission,1,p.factors[8..11])
+        let each=m.sort_rows(slot,placed,dye)
+        if m.packed.is_empty() { continue }
+        let visible=m.packed.len()/16
+        place(g,mut m.live[slot],m.packed.view_of(),visible)
+        if !shadow { m.shown[2]+=(m.live[slot].count/3).to_u32()*visible.to_u32() }
+        let from=0u64
+        for level in 0u64..4 {
+            let n=each[level]
+            if n==0 { continue }
+            if from>0 { rows_from(g,from) }
+            if level>0 { GL.enums2(g.bind_buffer,ELEMENTS,m.live[slot].buffers[4]) }
+            for k in 0u64..m.live[slot].parts.len() {
+                let p=m.live[slot].parts[k]
+                let (first,count)=range_of(m.live[slot],k,level)
+                if count==0 { continue }
+                if shadow { put_float(g,m.alpha_shadow,p.factors[3]) }
+                else {
+                    GL.vectors(g.u4fv,m.at.base,1,p.factors)
+                    GL.vectors(g.u4fv,m.at.surface,1,p.factors[4..8])
+                    GL.vectors(g.u3fv,m.at.emission,1,p.factors[8..11])
+                    m.shown[0]+=(count/3).to_u32()*n.to_u32()
+                    m.shown[1]+=1
+                }
+                for i in 0u32..(if shadow { 1u32 } else { 4u32 }) { bind_unit(g,if i==3 { 8u32 } else { 3+i },p.maps[i.to_u64()]) }
+                GL.draw_many(g.draw_many,TRIANGLES,count,WORDS,first*4,n.to_i32())
+                if local { m.spot.draws+=1 }
             }
-            for i in 0u32..(if shadow { 1u32 } else { 4u32 }) { bind_unit(g,if i==3 { 8u32 } else { 3+i },p.maps[i.to_u64()]) }
-            GL.draw_many(g.draw_many,TRIANGLES,p.count,WORDS,p.first*4,used.to_i32())
-            if local { m.spot.draws+=1 }
+            from+=n
         }
+        if each[0]!=used { rows_from(g,0); GL.enums2(g.bind_buffer,ELEMENTS,m.live[slot].buffers[1]) }
         GL.enums(g.active,TEXTURE0)
     }
     put_int(g,rig_at,-1)
@@ -999,6 +1117,7 @@ priv fn Models.shade(mut m:Models,batch:[f32],lamp:u64,posed:bool,draw:u32) -> [
         let used=0u64
         let last=0u64
         let sides=0u32
+        let level=THINS.to_u8() // the finest that anybody here needs
         m.packed.clear()
         for i in 0u64..n+m.extra_slots.len() {
             let extra=i>=n
@@ -1009,7 +1128,7 @@ priv fn Models.shade(mut m:Models,batch:[f32],lamp:u64,posed:bool,draw:u32) -> [
                 if bones && posed { moving|=own }
                 for k in 0u64..6u64 {
                     if (own&(1u32<<k.to_u32()))==0 { continue }
-                    let sum=((sums[k]^slot).wrapping_mul(0x100000001b3u64)^i).wrapping_mul(0x100000001b3u64)
+                    let sum=((sums[k]^slot).wrapping_mul(0x100000001b3u64)^(i*4+m.level_of(slot,i).to_u64())).wrapping_mul(0x100000001b3u64)
                     sums[k]=mixed(sum,if extra { m.extras[at..at+16] } else { batch[at..at+16] })
                 }
                 continue
@@ -1022,22 +1141,26 @@ priv fn Models.shade(mut m:Models,batch:[f32],lamp:u64,posed:bool,draw:u32) -> [
             else if bones && !extra { for _ in 0u64..16u64 { m.packed.push(0.0) } }
             else { continue }
             used+=1
-            if own!=0 { last=used }
+            if own!=0 { last=used; level=std.num.min(level,m.level_of(slot,i)) }
         }
         if last==0 { continue }
         put_int(g,m.rig_shadow,if bones { m.first_row[slot] } else { -1i32 })
         if bones { bind_unit(g,JOINT_UNIT,m.joints) }
         place(g,mut m.live[slot],m.packed.view_of(),last)
+        if level>0 { GL.enums2(g.bind_buffer,ELEMENTS,m.live[slot].buffers[4]) }
         for side in 0u64..6u64 {
             if (sides&(1u32<<side.to_u32()))==0 { continue }
             GL.viewport(g.viewport,side.to_i32()*m.shades.side,lamp.to_i32()*m.shades.side,m.shades.side,m.shades.side)
             GL.matrix(g.m4,m.light_shadow,1,0,m.shades.rows[from+8+16*side..from+24+16*side])
-            for p in m.live[slot].parts {
-                put_float(g,m.alpha_shadow,p.factors[3])
-                bind_unit(g,3,p.maps[0])
-                GL.draw_many(g.draw_many,TRIANGLES,p.count,WORDS,p.first*4,last.to_i32())
+            for k in 0u64..m.live[slot].parts.len() {
+                let (first,count)=range_of(m.live[slot],k,level.to_u64())
+                if count==0 { continue }
+                put_float(g,m.alpha_shadow,m.live[slot].parts[k].factors[3])
+                bind_unit(g,3,m.live[slot].parts[k].maps[0])
+                GL.draw_many(g.draw_many,TRIANGLES,count,WORDS,first*4,last.to_i32())
             }
         }
+        if level>0 { GL.enums2(g.bind_buffer,ELEMENTS,m.live[slot].buffers[1]) }
         GL.enums(g.active,TEXTURE0)
     }
     for k in 0u64..6u64 { sums[k]=if (moving&(1u32<<k.to_u32()))!=0 { 0u64 } else { sums[k]|1 } }
@@ -1203,6 +1326,7 @@ pub fn Models.draw(mut m:Models,pose:[f32],batch:[f32],sun:f32,aspect:f32,second
     put_int(g,at.kind,0)
     put_int(g,at.tag,0)
     if at.selected>=0 { GL.uvectors(g.u4uiv,at.selected,1,[0u32;4]) }
+    m.shown=[0u32;3]
     m.each(batch,false,false)
     let offset=0u64
     for i in 0u64..6u64 {

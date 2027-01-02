@@ -84,14 +84,18 @@ def attempt(root, scene, operations):
             before = seal(current)
         staged = pm.Project(stage).open(level)
         operations, missing = prepared(staged, operations)
-        if not operations:
-            return {"ok": True, "added": [], "missing": missing, "before": before, "said": {}}
-        said = world_tools.apply(staged, operations, True)
-        candidate = pm.Project(stage).open(level)
+        candidate = None
+        if operations:
+            said = world_tools.apply(staged, operations, True)
+            candidate = pm.Project(stage).open(level)
         with pm.lock(root, True):
             original = pm.Project(root)
             if original.revision != current.revision:
                 raise Overtaken
+            # Studio retires missing IDs from its edit history. A peer can
+            # restore one while we search even when no changes remain to write.
+            if candidate is None:
+                return {"ok": True, "added": [], "missing": missing, "before": before, "said": {}}
             original.open(level)
             token = pm.commit(original, candidate, False, None, None)
     return {"ok": True, "added": said.pop("added_ids", []), "missing": missing, "before": before, "snapshot": token, "said": said}

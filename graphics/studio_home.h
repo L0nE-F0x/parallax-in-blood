@@ -16,25 +16,30 @@ static GLuint prepare_illustration(void) {
 // After a finished game was made in the Hub: the four steps from playing to
 // changing it. They tick themselves off. Kept outside of `s`, because the
 // editor starts with a fresh one.
-enum { FIRST_CLOSE=3096 };
+// The last starter is Wide Valley. Its one-click action must stay independent
+// of the tutorial, including as more starters are added.
+enum { FIRST_CLOSE=STARTER+STARTERS+1, FIRST_PICK, FIRST_CARD=-2 };
+CODES_FIT(FIRST_CLOSE,2,KEYS);
 static struct { bool on; int done,undo; } first;
 static void first_steps(float x,float floor,float room) {
-    if(!first.on || s.kind!=2) return;
+    if(!first.on || s.kind!=2 || s.review[0]) return;
     // Each step counts only after the one before it.
     if(first.done==0 && s.mode==1) first.done=1;
     // A game opens with nothing selected, so any selection was made by hand.
     bool picked=!s.none && s.count;
-    if(first.done==1 && !s.mode && (picked || sheet.tab==1)) first.done=2;
+    if(first.done==1 && !s.mode && picked) first.done=2;
     if(first.done==2) { if(!first.undo) first.undo=s.undo+1; else if(s.undo>=first.undo) first.done=3; }
     if(first.done==3 && s.mode==1) first.done=4;
-    if(s.mode) return;
-    static const char *steps[]={"Play it","Select something in the level","Change it in Behavior","Play your version"};
-    static const char *names[]={"{play}","","{behavior-page}","{play}"};
-    static const int go[]={PLAY,0,SHEET_TAB+1,PLAY};
+    // A playtest counts even though its whole frame belongs to the game.
+    if(s.mode || s.maximized || s.handle) return;
+    static const char *steps[]={"Play it","Select an object","Change it in Behavior","Play your version"};
+    static const char *names[]={"{play}","{next}","{behavior-page}","{play}"};
+    const int go[]={PLAY,s.count?FIRST_PICK:0,SHEET_TAB+1,PLAY};
     // A low view shows only the step that is next, or the card would hide the level.
     bool all=room>=560;
     float h=all?184:78,y=floor-h;
     horizon_panel(x,y,308,h,12);
+    hit(x,y,308,h,FIRST_CARD); // Blank space must not select the scene behind it.
     char title[48];
     SDL_snprintf(title,sizeof title,all || first.done==4?"%s":"%s   %d / 4",first.done==4?"That is the whole loop":"Make it yours",first.done+1);
     bold(x+18,y+14,15,palette_ui->text,title);
@@ -48,7 +53,9 @@ static void first_steps(float x,float floor,float room) {
         if(done) { ui_line(x+22,yy+9,x+26,yy+13,2,0xffffffff); ui_line(x+26,yy+13,x+32,yy+5,2,0xffffffff); }
         (now?bold:label)(x+48,yy,14,done?palette_ui->muted:palette_ui->text,steps[i]);
         const char *key=with_keys(names[i]);
-        mono(x+288-ui_measure(UI_MONO,12,key),yy+2,12,palette_ui->muted,key);
+        float width=ui_measure(UI_MONO,12,key);
+        if(width+ui_measure(now?UI_BOLD:UI_SANS,14,steps[i])<=228)
+            mono(x+288-width,yy+2,12,palette_ui->muted,key);
         if(now && go[i]) hit(x+8,yy-4,292,28,go[i]);
     }
 }

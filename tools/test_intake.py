@@ -462,16 +462,39 @@ def Mesh "Stone" {
 
     @unittest.skipUnless(sys.platform.startswith("linux") and Path("/usr/bin/true").is_file(), "Linux loader")
     def test_blender_missing_library_is_named_without_mounting_the_import(self):
+        # A user namespace can map root to 65534. Model only the converter's owner.
+        program = Path("/usr/bin/true").resolve()
+        info = unittest.mock.Mock(st_uid=0)
+        real_stat = Path.stat
+
+        def stat(path, **options):
+            return info if path == program else real_stat(path, **options)
+
         def missing(cmd, **args):
-            self.assertIn("LD_TRACE_LOADED_OBJECTS=1", cmd)
+            self.assertEqual(cmd[-2:], [str(program), "--version"])
             self.assertNotIn("/files", cmd)
             self.assertNotIn("/opt", cmd)
             args["stdout"].write(b"\tlibRigMissing.so.7 => not found\n")
             return subprocess.CompletedProcess(cmd, 0)
-        with unittest.mock.patch.object(intake.shutil, "which", return_value="/usr/bin/true"), \
-             unittest.mock.patch.object(intake, "library_cache", return_value={}), \
-             unittest.mock.patch.object(intake.subprocess, "run", missing):
+
+        with unittest.mock.patch.object(intake.shutil, "which", return_value=str(program)), \
+             unittest.mock.patch.object(Path, "stat", stat), \
+             unittest.mock.patch.object(intake, "library_cache", return_value={}) as cache, \
+             unittest.mock.patch.object(intake.subprocess, "run", side_effect=missing) as probe:
             self.assertIn("libRigMissing.so.7", self.refuse("file.blend", b"BLENDER"))
+            probe.assert_called_once()
+            self.assertIn("LD_TRACE_LOADED_OBJECTS=1", probe.call_args.args[0])
+            cache.assert_called_once_with()
+
+            # The same output from a non-root binary must never select libraries.
+            info.st_uid = 65534
+            probe.reset_mock()
+            cache.reset_mock()
+            with tempfile.TemporaryDirectory() as work:
+                self.assertEqual(intake.blender_runtime(work, "blend"), (str(program), [], []))
+            probe.assert_called_once()
+            self.assertNotIn("LD_TRACE_LOADED_OBJECTS", " ".join(map(str, probe.call_args.args[0])))
+            cache.assert_not_called()
         self.assertIsNone(intake.trusted_library(self.put("libRigMissing.so.7", b"elf"), "libRigMissing.so.7"))
         self.assertIsNone(intake.trusted_library(Path("/opt/etc/config"), "../config"))
 

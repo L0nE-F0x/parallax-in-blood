@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,7 +81,7 @@ class StudioFlow(unittest.TestCase):
             PARALLAX_SKIP_WELCOME="1",
         )
         for key in ("PARALLAX_THEME", "PARALLAX_UPDATE_KEY", "PARALLAX_SHOW_WELCOME",
-                    "PX_TEST_THEME", "PX_TEST_GRID", "PX_TEST_CONTROLS", "PX_TEST_WEB", "PX_TEST_PREVIEW",
+                    "PX_TEST_WINDOW", "PX_TEST_THEME", "PX_TEST_GRID", "PX_TEST_CONTROLS", "PX_TEST_WEB", "PX_TEST_PREVIEW",
                     "PX_TEST_POSE", "PX_TEST_NODES", "PX_TEST_REVIEW", "PX_TEST_ONBOARD", "PX_TEST_DRAFT", "PX_TEST_CHECKPOINT", "PX_TEST_FEED"):
             env.pop(key, None)
         subprocess.run([BLOOD, "build", "--release", "parallax.main", "-o", binary],
@@ -94,6 +95,38 @@ class StudioFlow(unittest.TestCase):
             destination.mkdir(parents=True, mode=0o700, exist_ok=True)
             env["PX_TEST_SCREENSHOTS"] = tempfile.mkdtemp(prefix=label + "-", dir=destination)
             print(label, "flow screenshots in", env["PX_TEST_SCREENSHOTS"], file=sys.stderr)
+
+    def test_first_frame_fits_small_display_and_resized_hub(self):
+        # A finished starter needs the runtime schema and rig reader.
+        for helper in ("bin/play", "bin/character"):
+            target = self.app / helper
+            if not target.exists():
+                shutil.copy2(ROOT / helper, target)
+                self.addCleanup(target.unlink)
+        home, library = self.scratch / "Window profile", self.scratch / "Window library"
+        home.mkdir()
+        library.mkdir()
+        env = dict(self.env, PARALLAX_HOME=str(home), PARALLAX_PROJECTS=str(library), PX_TEST_WINDOW="1")
+        self._captures(env, "window")
+
+        def launch(*args):
+            try:
+                run = subprocess.run([self.binary, *args, "--quality", "low", "--mute", "--fps", "30"],
+                                     cwd=self.app, env=env, capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired as error:
+                self.fail(f"{error}\n{(error.stderr or b'').decode(errors='replace')}")
+            self.assertEqual(run.returncode, 0, run.stderr)
+            if "--capture" not in args:
+                self.assertIn("Window flow complete", run.stderr)
+
+        launch("--hub")
+        project = library / "garden"
+        self.assertTrue((project / "parallax.json").is_file())
+        launch("--project", project)
+        # A requested offscreen capture stays larger than the simulated display.
+        shot = home / "capture.png"
+        launch("--project", project, "--capture", shot, "--size", "960x540")
+        self.assertEqual(struct.unpack_from(">II", shot.read_bytes(), 16), (960, 540))
 
     def test_first_launch_welcome_settings_and_guided_tour(self):
         home = self.scratch / "Welcome profile"
@@ -141,6 +174,34 @@ class StudioFlow(unittest.TestCase):
         launch("fallback")
         self.assertTrue(settings.is_symlink())
         self.assertEqual(target.read_bytes(), normal)
+
+    def test_direct_cancels_pending_copy_and_previews_a_long_path(self):
+        # A first-run folder can be missing. Neither preview nor switching
+        # windows should create anything or replace the clipboard.
+        library = self.scratch / "New library"
+        deep = library.joinpath(*(["a-long-directory-" * 12] * 9), "Games")
+        env = dict(self.env, PARALLAX_PROJECTS=str(deep), PX_TEST_ONBOARD="direct")
+        self._captures(env, "direct")
+        run = subprocess.run([self.binary, "--hub", "--quality", "low", "--mute", "--fps", "60"],
+                             cwd=self.app, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Welcome flow complete", run.stderr)
+        self.assertFalse(library.exists())
+
+    def test_rename_keeps_long_project_keys_until_explicit_input(self):
+        library = self.scratch / "Long project names"
+        project = library / ("Agent_" + "a" * 121)
+        project.mkdir(parents=True)
+        manifest = b'{"project":"test"}\n'
+        (project / "parallax.json").write_bytes(manifest)
+        env = dict(self.env, PARALLAX_PROJECTS=str(library), PX_TEST_ONBOARD="rename")
+        self._captures(env, "rename")
+        run = subprocess.run([self.binary, "--hub", "--quality", "low", "--mute", "--fps", "60"],
+                             cwd=self.app, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("Welcome flow complete", run.stderr)
+        self.assertEqual(list(library.iterdir()), [library / "New_Title"])
+        self.assertEqual((library / "New_Title/parallax.json").read_bytes(), manifest)
 
     def test_cancel_offline_update(self):
         home = self.scratch / "Update profile"

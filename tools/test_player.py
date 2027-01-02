@@ -43,6 +43,32 @@ class Player(unittest.TestCase):
         self.out = self.work / "output"
         self.invoke(*PX, "new", self.project, "--name", "gull", "--template", "harbor")
 
+    def test_studio_reports_only_the_new_build_and_a_safe_reason_for_failure(self):
+        project = self.work / "Kebun hujan 京都"
+        self.project.rename(project)
+        builds = project / "builds"
+        builds.write_bytes(b"keep me")
+        failed = self.invoke(*BUILD, project, "--studio", ok=False)
+        self.assertIn("Desktop export failed. Check that builds is a folder", failed.stdout)
+        self.assertIn("Player build failed.", failed.stderr)
+        self.assertEqual(builds.read_bytes(), b"keep me")
+        builds.unlink()
+        names = set()
+        for _ in range(2):
+            result = self.invoke(*BUILD, project, "--studio")
+            self.assertRegex(result.stdout, r"^Exported builds/gull-[0-9-]+/\n$")
+            folder = project / result.stdout.split(maxsplit=1)[1].strip()
+            self.assertTrue((folder / "REVIEW.json").is_file())
+            self.assertTrue((folder / "bin" / ("gull" + EXT)).is_file())
+            names.add(folder)
+        self.assertEqual(len(names), 2)
+        for line in (result.stdout, failed.stdout):
+            self.assertTrue(line.isascii())
+            self.assertLess(len(line), 256)
+            self.assertNotIn(str(self.work), line)
+        self.invoke(*BUILD, project, "--out", self.out, "--studio", ok=False)
+        self.assertFalse(self.out.exists())
+
     def test_relocated_player_matches_project_without_source_or_sdk(self):
         before = self.work / "before.png"
         after = self.work / "after.png"

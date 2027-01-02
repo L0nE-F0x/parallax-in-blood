@@ -1,6 +1,6 @@
 // Short-lived visual effects. They read events and never touch the rules.
 // Fixed arrays and a seeded generator keep every seek identical.
-const POOL=720;
+const POOL=720,TRAIL=2;
 export const GLOW=0,DISC=1,RING=2,SPARK=3,FLARE=4,PUFF=5,FLAKE=6,BEAM=7,SHADE=8,SIGIL=9,ARCS=10,PADLOCK=11,STREAK=12,DUST=13;
 
 export class Effects{
@@ -39,11 +39,24 @@ export class Effects{
       i++;
     }
   }
-  draw(decals,sprites){
+  // Retain the same random draws in reduced motion. Filter only when drawing.
+  trail(x,y,z,h,c){this.emit(x,y,z,0,0,0,.2,h*.55,h*.1,c,.5,GLOW,1,TRAIL);}
+  draw(decals,sprites,eye=null,calm=false){
     for(let i=0;i<this.count;i++){
       const t=this.age[i]/this.life[i],ease=1-(1-t)*(1-t),size=this.from[i]+(this.to[i]-this.from[i])*ease;
-      const alpha=this.a[i]*Math.min(1,(1-t)*(this.shape[i]===FLAKE?6:1.9));
-      (this.mode[i]===1?decals:sprites).add(this.x[i],this.y[i],this.z[i],size,this.r[i],this.g[i],this.b[i],alpha,this.shape[i],this.light[i],this.mode[i],this.turn[i]);
+      let alpha=this.a[i]*Math.min(1,(1-t)*(this.shape[i]===FLAKE?6:1.9)),mode=this.mode[i];
+      if(mode===TRAIL){
+        if(calm)continue;
+        if(eye){
+          // A blocked shot passing the lens must not read as a red damage flash.
+          const d=Math.hypot(this.x[i]-eye[0],this.y[i]-eye[1],this.z[i]-eye[2]);
+          const near=Math.max(1.5,6*this.from[i]);
+          if(d<=near)continue;
+          alpha*=Math.min(1,d/near-1);
+        }
+        mode=0;
+      }
+      (mode===1?decals:sprites).add(this.x[i],this.y[i],this.z[i],size,this.r[i],this.g[i],this.b[i],alpha,this.shape[i],this.light[i],mode,this.turn[i]);
     }
   }
   burst(x,y,z,n,c,{speed=3,up=2,life=.6,size=.12,shape=SPARK,pull=7,drag=1.4,light=1,spread=.1,alpha=1}={}){

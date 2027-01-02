@@ -9,7 +9,13 @@
 //   hold X Y | touch X Y | lift X Y   the mouse or a finger, down and up
 //   pad on | pad off | stick X Y (-100..100) | button NAME 1 | button NAME 0
 //   type TEXT | wipe N | shot NAME | expect FIELD LOW [HIGH] | until FIELD VALUE | none ID | reach ID BY
+//   hud ROW [TEXT] | lock RELATIVE_DIRECTORY | unlock | terminate
+//   drop PATH | drop-pair PATH<TAB>PATH   one batch, with spaces allowed in each path
 #include <SDL3/SDL.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -114,6 +120,9 @@ static int draft(void) {
 }
 static int field(const char *name) {
     if(!strcmp(name,"dirty")) return px_studio_state(0);
+    if(!strcmp(name,"choice_action")) return px_studio_state(45);
+    if(!strcmp(name,"recoverable")) return px_studio_state(47);
+    if(!strcmp(name,"notice")) return px_studio_state(48);
     if(!strcmp(name,"undo")) return px_studio_state(1);
     if(!strcmp(name,"count")) return px_studio_state(2);
     if(!strcmp(name,"typing")) return px_studio_state(3);
@@ -132,6 +141,7 @@ static int field(const char *name) {
     if(!strcmp(name,"things")) return px_studio_state(41);
     if(!strcmp(name,"world")) return px_studio_state(42);
     if(!strcmp(name,"brush")) return px_studio_state(43);
+    if(!strcmp(name,"task")) return px_studio_state(44);
     if(!strcmp(name,"focused")) return px_studio_state(22);
     if(!strcmp(name,"first")) return px_studio_state(23);
     if(!strcmp(name,"faults")) return px_studio_state(6);
@@ -199,6 +209,7 @@ static void sweep_one(char *line);
 static bool sweeping(void);
 static void swept_last(void);
 static void run_line(char *line) {
+    static int busy=-1;
     char word[32]="",a[64]="",b[64]="",c[64]="";
     int n=0;
     sscanf(line,"%31s %n%63s %63s %63s",word,&n,a,b,c);
@@ -255,6 +266,12 @@ static void run_line(char *line) {
         wanted=code; frames_left=2;
     }
     else if(!strcmp(word,"said")) { if(px_sheet_code(line+n,4)<0) fail("the sheet does not say that"); }
+    else if(!strcmp(word,"hud")) {
+        int i=atoi(a);
+        const char *want=strchr(line+n,' ');
+        if(i<0 || i>=PLAY_TEXTS || strcmp(want?want+1:"",play.text[i])) fail("wrong HUD text");
+        if(i==5 && play.info[P_MENU]==SCREEN_NONE && want && !play.info[P_SAY]) fail("hidden HUD text");
+    }
     else if(!strcmp(word,"line")) {
         // A line that the menus were given, see px_play_words. "line 4 Paused"
         const int i=atoi(a);
@@ -294,10 +311,21 @@ static void run_line(char *line) {
         push((SDL_Event){.button={.type=*word=='l'?SDL_EVENT_MOUSE_BUTTON_UP:SDL_EVENT_MOUSE_BUTTON_DOWN,.which=*word=='t'?SDL_TOUCH_MOUSEID:0,
              .button=SDL_BUTTON_LEFT,.down=*word!='l',.x=(float)atof(a),.y=(float)atof(b)}});
     }
-    else if(!strcmp(word,"drop")) {
+    else if(!strcmp(word,"drop") || !strcmp(word,"drop-pair")) {
         static char file[4096]; // SDL keeps only the pointer.
         SDL_strlcpy(file,line+n,sizeof file);
+        char *second=NULL;
+        if(!strcmp(word,"drop-pair")) {
+            second=strchr(file,'\t');
+            if(!second || second==file || !second[1] || strchr(second+1,'\t')) fail("expected two tab-separated paths");
+            *second++='\0';
+            push((SDL_Event){.drop={.type=SDL_EVENT_DROP_BEGIN}});
+        }
         push((SDL_Event){.drop={.type=SDL_EVENT_DROP_FILE,.data=file}});
+        if(second) {
+            push((SDL_Event){.drop={.type=SDL_EVENT_DROP_FILE,.data=second}});
+            push((SDL_Event){.drop={.type=SDL_EVENT_DROP_COMPLETE}});
+        }
     }
     else if(!strcmp(word,"wheel")) {
         push((SDL_Event){.motion={.type=SDL_EVENT_MOUSE_MOTION,.x=(float)atof(a),.y=(float)atof(b)}});
@@ -339,7 +367,21 @@ static void run_line(char *line) {
         SDL_snprintf(from,sizeof from,"%s/../staged",SDL_getenv("PX_PLAY_PROJECT"));
         if(*word=='s'?rename(from,path):remove(path)) fail("could not change the file");
     }
+    else if(!strcmp(word,"lock")) {
+        char path[4200];
+        SDL_snprintf(path,sizeof path,"%s/%s",SDL_getenv("PX_PLAY_PROJECT"),a);
+        if(busy>=0 || (busy=open(path,O_RDONLY))<0 || flock(busy,LOCK_EX|LOCK_NB)) fail("cannot hold the folder");
+    }
+    else if(!strcmp(word,"unlock")) {
+        if(busy<0 || close(busy)) fail("cannot unlock the folder");
+        busy=-1;
+    }
+    else if(!strcmp(word,"terminate")) raise(SIGTERM);
     else if(!strcmp(word,"die")) _Exit(9);
+    else if(!strcmp(word,"refocus")) {
+        push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_LOST});
+        push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_GAINED});
+    }
     else if(!strcmp(word,"quit")) push((SDL_Event){.type=SDL_EVENT_QUIT});
     else fail("unknown word");
 }

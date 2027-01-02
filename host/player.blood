@@ -244,6 +244,7 @@ pub fn Player.set_stage(mut p:Player,v:[f32]) -> bool needs { Sdl } {
         p.models.lens=0.0
         let _=p.models.set_tints([])
         let _=p.models.set_extras([],[])
+        let _=p.models.thin_rows([])
         let _=p.models.actors([])
         return true
     }
@@ -377,6 +378,9 @@ pub fn Player.entities(mut p:Player,pairs:[i32],materials:[i32]) -> bool { p.mod
 pub fn Player.heights(mut p:Player,metres:[f32]) -> bool { p.models.set_heights(metres) }
 pub fn Player.tints(mut p:Player,rgb:[i32]) -> bool { p.models.set_tints(rgb) }
 pub fn Player.crowd_poses(mut p:Player,slot:i32,rows:[f32],ways:[f32]) -> bool { p.models.crowd_poses(slot,rows,ways) }
+pub fn Player.thin(mut p:Player,slot:i32,counts:[i32],indices:[u32]) -> bool needs { GL } { p.models.thin(slot,counts,indices) }
+pub fn Player.thin_rows(mut p:Player,levels:[u8]) -> bool { p.models.thin_rows(levels) }
+pub fn Player.drawn(p:Player,mut out:[u32]) -> bool { p.models.drawn(mut out) }
 pub fn Player.extras(mut p:Player,heads:[i32],models:[f32]) -> bool { p.models.set_extras(heads,models) }
 pub fn Player.actors(mut p:Player,rows:[i32]) -> bool { p.models.actors(rows) }
 pub fn Player.figures(mut p:Player,pairs:[i32],rows:[f32]) -> bool { p.models.figures(pairs,rows) }
@@ -405,6 +409,13 @@ pub fn Player.aspect(p:Player) -> f64 needs { Sdl } {
     let h=0i32
     if p.window.id==0 || !Sdl.pixels(p.window.id,mut w,mut h) || w<1 || h<1 { return 16.0/9.0 }
     w.to_f64()/h.to_f64()
+}
+
+/// How many dots high the picture is.
+pub fn Player.lines(p:Player) -> i32 needs { Sdl } {
+    let w=0i32
+    let h=0i32
+    if p.window.id==0 || !Sdl.pixels(p.window.id,mut w,mut h) || h<1 { 1080 } else { h }
 }
 
 // ---- One frame ----------------------------------------------------------

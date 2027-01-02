@@ -4,7 +4,10 @@ namespace parallax
 // remove, one or many at once. studio_plants.blood adds new ones. A change is a
 // line in a list and not in a file, so undo works as in the scene. The list lies over the squares that are loaded, and Save sends the
 // difference to tools/studio_world.py, which goes the way of project_patch.
-priv const FAR_NEW:i32 = 1500000000     // from here on: IDs of things that no file has yet
+priv const FAR_NEW:i32 = 1500000000     // usual start of the temporary IDs
+priv const FAR_ID_LIMIT:str = "Too few temporary IDs. Try a smaller edit or save and reopen the level."
+priv const FAR_IDS_SPENT:str = "All placement IDs in this world are used. You can still edit existing things."
+priv const FAR_GROUP_LIMIT:str = "Too few placement IDs left in this world. Select fewer things or use a smaller brush."
 priv const FAR_MOST:u64 = 4000          // changes between two saves, a call of project_patch takes 4096
 priv const FAR_GROUP:u64 = 1000         // selected at once
 
@@ -305,8 +308,23 @@ priv fn far_box(mut j:Journey,h:RegionHost,x0:f64,y0:f64,x1:f64,y1:f64,add:bool)
     if j.editor.far_more.is_empty() { "" } else { "${j.editor.far_more.len()+1} things of the large world are selected." }
 }
 
+// The index reserves every lower ID, including those in unloaded squares.
+// Undo and draft recovery can also have reserved IDs above the index.
+priv fn far_first(j:Journey,h:RegionHost) -> i32 {
+    std.num.max(FAR_NEW,std.num.max(h.world.next_id,j.editor.far_next))
+}
+
+// Reopening can clear temporary reservations, never permanent IDs.
+priv fn far_id_problem(h:RegionHost,count:u64) -> str {
+    if h.world.next_id>=ID_LIMIT { return FAR_IDS_SPENT }
+    if count>(ID_LIMIT-h.world.next_id).to_u64() { return FAR_GROUP_LIMIT }
+    FAR_ID_LIMIT
+}
+
 /// Copies of all that is selected, beside it.
 priv fn far_copy(mut j:Journey,h:RegionHost,picks:Vec<FarEdit>) -> str {
+    let first=far_first(j,h)
+    if picks.len()>(ID_LIMIT-first).to_u64() { return far_id_problem(h,picks.len()) }
     let (left,right,up,down)=(2147483647i32,-2147483647i32,2147483647i32,-2147483647i32)
     for e in picks {
         if far_acts(e.now) { return "$FAR_ACTS. Ask your agent for more of them." }
@@ -318,7 +336,6 @@ priv fn far_copy(mut j:Journey,h:RegionHost,picks:Vec<FarEdit>) -> str {
         down=std.num.max(down,e.now.z+half)
     }
     let (wide,long)=(std.num.max(50i32,right-left),std.num.max(50i32,down-up))
-    let first=std.num.max(FAR_NEW,j.editor.far_next)
     let why=""
     for (dx,dz) in [(wide,0i32),(-wide,0),(0,long),(0,-long)] {
         let new:Vec<FarEdit> = []
@@ -527,6 +544,14 @@ priv struct FarView {
     missing:i32 = 0         // frames without something that is selected
 }
 
+// A pick sees the preview. Only the edit list records how the file had it,
+// and after a save even a copy with was.gone has a permanent ID.
+priv fn far_temporary(p:Project,j:Journey,id:i32) -> bool {
+    if far_at(p.saved.far,id) is .Some(i) { return p.saved.far[i].now.gone }
+    if far_at(j.editor.far,id) is .Some(i) { return j.editor.far[i].was.gone }
+    false
+}
+
 /// Show what is selected in the Inspector, with its handles and frames.
 priv fn far_show(mut view:FarView,p:Project,mut j:Journey,s:Surround) needs { Desktop } {
     let shown=[0i32;9]
@@ -554,7 +579,7 @@ priv fn far_show(mut view:FarView,p:Project,mut j:Journey,s:Surround) needs { De
     let e=picks[0]
     let t=e.now
     let acts=for v in picks { if far_acts(v.now) { break true } } else { false }
-    shown=[e.id,t.slot,t.x,t.height,t.z,t.yaw,t.y,(if e.id>=FAR_NEW { 1i32 } else { 0i32 })+(if acts { 2i32 } else { 0i32 }),picks.len().to_i32()]
+    shown=[e.id,t.slot,t.x,t.height,t.z,t.yaw,t.y,(if far_temporary(p,j,e.id) { 1i32 } else { 0i32 })+(if acts { 2i32 } else { 0i32 }),picks.len().to_i32()]
     let spots:Vec<f32> = []
     for i in 0u64..std.num.min(picks.len(),FAR_FRAMES+1) {
         let (_,q)=far_item(h,picks[i].id) ?? continue

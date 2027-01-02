@@ -15,6 +15,20 @@ void main() {
         return;
     }
     float r=length(at),width=max(.045,1.6*fwidth(r)),m;
+    if(kind==13) {
+        // Match the two browser layers in one row. Keep the middle clear
+        // enough to see the player even when a shot crosses the rim.
+        float d=r*(1.15/.82);
+        float rim=1.-smoothstep(0.,clamp(width*(1.15/.82),.10,.19),abs(d-.86));
+        rim+=.16*smoothstep(.2,.86,d)*step(d,.86);
+        m=rim*ink.a+.2*pow(max(0.,1.-r),2.2);
+        color=vec4(ink.rgb*m,0.);
+        return;
+    }
+    if(kind==14) {
+        color=vec4(ink.rgb*ink.a*pow(max(0.,1.-r),2.2),0.);
+        return;
+    }
     if(kind==1) {
         m=1.-smoothstep(.86,1.,max(abs(at.x),abs(at.y)));
         color=vec4(ink.rgb*(.72+.28*at.y),1.)*m*ink.a;

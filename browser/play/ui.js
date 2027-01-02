@@ -115,6 +115,7 @@ export class UI{
     this.game=game;this.points=points;this.actions=actions;this.cache=new Map();this.mode='boot';this.popups=[];this.streak=0;this.told='';this.known=new Set();
     // The name of the game and its first goal come from level 1.
     this.stages=project.levels??[project];this.alternate=false;this.binding=actions.binding;
+    this.saveNotice=$('lost').textContent;
     this.captions=new Captions($('captions'));
     Object.assign(this,entitle(project));this.level(1);
     for(let i=0;i<8;i++){const b=document.createElement('b');$('notes').append(b);this.popups.push({node:b,x:0,y:0,z:0,at:-1e9});}
@@ -132,6 +133,9 @@ export class UI{
         actions.tick();
       }
     };
+    // A touch on a keyboard-guided card can shorten the hint list. Wait
+    // until the click has reached its target before moving the controls.
+    $('card').addEventListener('click',()=>{if(touchGuidance())this.guidance();});
     $('titleLanguage').addEventListener('click',translate);
     $('pauseLanguage').addEventListener('click',translate);
     this.controls=new ControlsPage($('controls'),this.binding,{say:(name,word)=>this.say(name,word),done:actions.settled,tick:actions.tick,
@@ -259,7 +263,14 @@ export class UI{
   text(id,value){if(this.cache.get(id)!==value){this.cache.set(id,value);$(id).textContent=value;}}
   style(id,name,value){const k=id+name;if(this.cache.get(k)!==value){this.cache.set(k,value);$(id).style[name]=value;}}
   toggle(id,name,on){const k=id+'.'+name;if(this.cache.get(k)!==on){this.cache.set(k,on);$(id).classList.toggle(name,on);}}
-  fit(){enlarge(this.lines);}
+  // Keep the focused action reachable after a resize or a change of scene.
+  // Leave help at its first line so the player can read the instructions.
+  #reveal(){
+    if(this.mode!=='menu'&&this.mode!=='paused')return;
+    const screen=$(this.mode==='menu'?'menu':'card'),on=document.activeElement;
+    if(screen.scrollHeight>screen.clientHeight&&screen.contains(on))on.scrollIntoView({block:'nearest'});
+  }
+  fit(){enlarge(this.lines);this.#reveal();}
   // Replay only. Map the CSS boxes of the game's panels to pixel centres
   // in the draw buffer. A box can include a rounded or transparent corner.
   panelsAt(canvas,{x,y,width,height}){
@@ -306,11 +317,14 @@ export class UI{
     if(menu||mode==='paused')this.#languages();
     if(card)this.#card(mode,facts);
     // Focus the main choice, so Enter, Space and a gamepad work at once.
-    if(menu||card)(menu?($('continue').hidden?$('start'):$('continue')):$('resume')).focus({preventScroll:true});
-    else document.activeElement?.blur?.();
+    if(menu||card){
+      $(menu?'menu':'card').scrollTop=0;
+      (menu?($('continue').hidden?$('start'):$('continue')):$('resume')).focus({preventScroll:true});
+      this.#reveal();
+    }else document.activeElement?.blur?.();
   }
   // Back from the controls to the button that led there.
-  returned(from){$(from==='paused'?'pauseControls':'titleControls').focus({preventScroll:true});}
+  returned(from){$(from==='paused'?'pauseControls':'titleControls').focus({preventScroll:true});this.#reveal();}
   // The offers as they stand, after opening and after every purchase.
   wares(place,open=false){
     const g=this.game,page=g.choicePage(place,this.stageTexts.slice(0,100),this.alternate);
@@ -346,13 +360,13 @@ export class UI{
     if(mode==='ask')set(w.title,'Start a new game?','Your run is in level '+facts.level+' of '+this.stages.length+'. A new one replaces it at its first checkpoint or in level 2.','Continue level '+facts.level,'New game');
     if(mode==='stopped')set(w.title,'The picture stopped','The browser took the graphics away. They usually return by themselves in a moment. If not, load the page again.','Load again','');
     if(mode==='broken')set(w.title,'The game stopped',(facts.overBudget?'The game code took too long.':'There is a mistake in '+(facts.own?'the code of this game':'the rules of this game')+'.')+(facts.saved?' Your last save is kept.':''),'Start again','');
-    if(mode==='won')set(w.title,w.win,'',this.say('play_again','Play again'),'');
+    if(mode==='won')set(w.title,w.win,facts.warning||'',this.say('play_again','Play again'),'');
     if(mode==='next'){
-      set(this.place,this.called||'Level complete',w.cheer,this.say('next_level','Next level'),'');
+      set(this.place,this.called||'Level complete',facts.warning||w.cheer,this.say('next_level','Next level'),'');
       $('facts').append(...score(facts.score),line(this.say('time','Time'),facts.time),...(this.points?[line(this.say('total','Total'),number(facts.total))]:[]));
     }
     // Continue goes back to a checkpoint. Without one, only the start is left.
-    if(mode==='lost')set(here||w.title,w.lose,facts.reason??'',facts.go?this.say('continue','Continue')+(facts.left?', '+filled(this.say('time_left','# left'),facts.left):''):this.place?restart:this.say('try_again','Try again'),facts.go?restart:'');
+    if(mode==='lost')set(here||w.title,w.lose,[facts.reason,facts.warning].filter(Boolean).join(' '),facts.go?this.say('continue','Continue')+(facts.left?', '+filled(this.say('time_left','# left'),facts.left):''):this.place?restart:this.say('try_again','Try again'),facts.go?restart:'');
     if(mode==='won'||mode==='lost'){
       $('facts').append(...score(facts.score),line(this.say('elapsed','Elapsed'),facts.time));
       $('best').append(...records(facts.profile,facts.broken,(name,word)=>this.say(name,word)).flatMap(([words,fresh],i)=>{
@@ -376,9 +390,10 @@ export class UI{
     if(!touch){add('Esc',this.say('pause','Pause'));add('R',this.place?this.say('restart_level','Restart level'):this.say('restart','Restart'));}
     $('keys').replaceChildren(...rows.map(([k,v])=>{const li=document.createElement('li'),b=document.createElement('b'),t=document.createElement('span');if(k[0]==='#')b.innerHTML='<svg viewBox="0 0 24 24"><use href="'+k+'"/></svg>';else b.textContent=k;t.textContent=v;li.append(b,t);return li;}));
   }
-  record(profile,saved,lost=false){
-    this.recorded=[profile,saved,lost];
-    $('lost').hidden=!lost;
+  record(profile,saved,lost=false,warning=''){
+    this.recorded=[profile,saved,lost,warning];
+    $('lost').hidden=!lost&&!warning;
+    $('lost').textContent=warning||this.saveNotice;
     $('record').textContent=records(profile,{},(name,word)=>this.say(name,word)).map(([words])=>words).join(' / ');
     $('continue').hidden=!saved;$('start').firstElementChild.textContent=saved?this.say('new_game','New game'):this.say('start','Play');
     if(saved)$('saved').textContent=saved;
@@ -527,7 +542,7 @@ export class UI{
       line.append(cap,words);box.append(line);
     }
   }
-  tell(words){this.told=words;}
+  tell(words,until=360){this.told=words;this.toldUntil=until;}
   #toast(){
     const g=this.game,age=g.tick-g.messageTick;let words='';
     const hint=finalHint(g);
@@ -538,7 +553,7 @@ export class UI{
       return;
     }
     $('toast').hidden=false;
-    if(hint==='live'&&this.told&&g.tick<360)words=this.told;
+    if(hint==='live'&&this.told&&g.tick<this.toldUntil)words=this.told;
     else if(g.message&&age<420)words=g.guidance(this.words.say[g.message]??'');
     else{
       const offer=this.itemMask?g.inventoryShortage:0;

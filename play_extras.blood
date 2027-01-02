@@ -12,6 +12,7 @@ pub struct HostExtras {
     gaits:Vec<Gait> = []
     like:Vec<i32> = [] // whose model a row borrows, -1 for none and for an object itself
     heads:Vec<i32> = []
+    ids:Vec<i32> = [] // stable system IDs of drawn rows, after filtering
     models:Vec<f32> = []
     sent:bool = false
     posed:u32 = 0       // slots whose crowd poses the renderer has
@@ -129,6 +130,7 @@ priv fn own_matrix(e:HostExtras,i:u64,height:f64,alpha:f64) -> Option<[f32;16]> 
 priv fn extras_draw(mut e:HostExtras,slots:[i32],tints:[i32],heights:[f64],alpha:f64) -> bool needs { Desktop } {
     if e.now.is_empty() && !e.sent { return true }
     e.heads.clear()
+    e.ids.clear()
     e.models.clear()
     for i in 0u64..e.like.len() {
         if e.like[i]<0 { continue }
@@ -136,6 +138,7 @@ priv fn extras_draw(mut e:HostExtras,slots:[i32],tints:[i32],heights:[f64],alpha
         if slots[k]<0 { continue }
         let p=extra_pose(e,i,.Some(i),alpha)
         if p[7]<=0.0 { continue }
+        e.ids.push(e.now[i*play.EXTRA+9].to_i32())
         e.heads.push(slots[k])
         e.heads.push(tints[k])
         let m=turned(p,surface.GRID_Y,p[7]*heights[k])

@@ -368,6 +368,7 @@ def read_meadow(line):
 
 
 def encode_index(models, rows, next_id, meadows=(), land=False):
+    whole(next_id, 1, FIELDS["id"][1] + 1, "The next ID")
     check(len(models) <= SLOTS, f"A project has at most {SLOTS} models.")
     total = sum(r[0] for r in rows.values())
     check(total <= PLACEMENTS, f"A world holds at most {PLACEMENTS} things.")
@@ -596,6 +597,10 @@ class Regions:
             check(isinstance(op, dict) and op.get("op") in ("add", "edit", "remove"), "Use the operations add, edit and remove.")
             check(op.keys() <= {"op", *(("id",) if op["op"] != "add" else ()), *(EDITS if op["op"] != "remove" else ())},
                   f"Unknown field for {op['op']}. Things in squares have {', '.join(EDITS)}.")
+        # A removal never frees an ID. The index must still hold the next ID after every add.
+        remaining = FIELDS["id"][1] + 1 - self.next_id
+        check(sum(op["op"] == "add" for op in operations) <= remaining,
+              f"Too few placement IDs left in this world ({remaining}). Add fewer things or start another world.")
         added, homes = [], {}
         old = {op.get("id") for op in operations if op["op"] != "add"}
         check(all(type(i) is int for i in old), "Name the thing by its ID.")

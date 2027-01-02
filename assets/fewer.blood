@@ -1,0 +1,708 @@
+namespace assets
+
+// The same model with fewer triangles, for when it is far away. One corner
+// after the other moves onto a neighbour, first the ones that change the
+// surface least (the quadrics of Garland and Heckbert). Only the list of
+// triangles gets shorter, the corners stay: a host needs no second skin, no
+// other pictures and no other shading. Every host gets the same lists.
+//
+// Each corner of the first model always hangs on a triangle that stands for
+// it. Before a move all of them around are measured against the new triangles:
+// how far they lie away, how far their picture slides, whether shading and
+// colour go on, and how far they would be off when a joint bends. If one of
+// them has no triangle left, nothing moves. So thin things, knees, painted
+// spots and small parts stay for as long as one can see them.
+pub struct Fewer {
+    pub indices:Vec<u32> = []
+    pub counts:Vec<u32> = []        // of each material, one after the other
+    pub off:f64 = 0.0               // how far a corner may be from it, in units of the model
+}
+
+/// A model as it is given. Only the first three lists have to be there.
+pub struct Whole {
+    pub v:Vec<f32> = []             // 8 numbers for each corner: position, normal and place in the picture
+    pub indices:Vec<u32> = []
+    pub counts:Vec<u32> = []        // of each material
+    pub colours:Vec<f32> = []       // 4 for each corner, or none
+    pub bones:Vec<u32> = []         // 4 for each corner, or none
+    pub weights:Vec<f32> = []
+    pub joints:Vec<f64> = []        // 3 for each joint: where it is while the model stands as in `v`
+    pub parents:Vec<i32> = []
+}
+
+priv const GONE:u32 = 4294967295
+priv const SAME:f64 = 0.001         // of a picture. Two corners that differ by less show one colour
+priv const RIM:f64 = 10.0           // how much more an open edge counts than a surface
+// Optional work may stop before emitting a list. A fan or a cluster of
+// colliding position keys should never turn preparation into a quadratic scan.
+priv const SEARCH_LIMIT:u64 = 256
+priv const MANY:u64 = 48            // triangles around a place that may still move
+priv const LOAD:u64 = 1500          // corners that hang around it. A list that coarse is short enough
+priv const TRIES:u64 = 4            // neighbours that a place asks, the best first
+// For the first list, the second and all after it.
+priv const SHADE:[f64;3] = [0.92,0.87,0.80]     // the cosine by which shading may turn
+priv const PALE:[f64;3] = [0.05,0.08,0.12]      // by which a colour may change, as the eye sees it
+priv const BEND:f64 = 1.5           // times the distance, when joints bend by about 60 degrees
+
+priv const PLACES:u32 = 0
+priv const TRIANGLES:u32 = 1
+priv const PLANES:u32 = 2
+priv const LOOK:u32 = 3
+priv const MOVE:u32 = 4
+priv const LIST:u32 = 5
+priv const READY:u32 = 6
+
+// Everything about one model while it shrinks. A place is all corners at one
+// position, named after the first of them: they differ in shading or colour.
+// Lists that hang on something hold a number + 1, and 0 at their end.
+pub struct Shrink {
+    priv w:Whole = Whole {}
+    priv offs:Vec<f64> = []
+    priv done:Vec<Fewer> = []
+    priv phase:u32 = 0
+    priv at:u64 = 0
+    priv kind:u64 = 0
+    priv upto:u64 = 0                   // corners of the list up to this material
+    priv place:Vec<u32> = []
+    priv table:Vec<u32> = []
+    priv planes:Vec<f64> = []           // of each place 11: what its surfaces were, and their size
+    priv long:Vec<f32> = []             // of each corner: metres of surface, and of picture beside it
+    priv wide:Vec<f32> = []
+    priv tri:Vec<u32> = []
+    priv of:Vec<u32> = []               // material of each triangle, GONE when it is no more
+    priv head:Vec<u32> = []             // of each place: the corners of triangles there
+    priv chain:Vec<u32> = []
+    priv hang:Vec<u32> = []             // of each triangle: the corners that it stands for
+    priv link:Vec<u32> = []
+    priv depth:Vec<u32> = []            // of each joint
+    priv goal:Vec<u32> = []             // where each place would go, GONE when it has to stay
+    priv cost:Vec<u32> = []             // bits of the number, GONE when it does not wait
+    priv stale:Vec<bool> = []           // its surroundings changed since then
+    priv heap:Vec<u64> = []             // cost and place, the least first
+    priv f:Fan = Fan {}
+}
+
+// What is around the place that is looked at.
+priv struct Fan {
+    near:Vec<u32> = []                  // its corners of triangles
+    ring:Vec<u32> = []
+    costs:Vec<f64> = []
+    stay:Vec<u32> = []                  // corners of triangles that go along
+    news:Vec<u32> = []                  // and what they become
+    dead:Vec<u32> = []                  // triangles that vanish
+    at:Vec<[f64;3]> = []                // of what stays, three for each
+    fits:Vec<u32> = []                  // a corner that hangs here, and which of them takes it
+}
+
+/// Budget only the optional distance geometry. Leave larger models whole.
+/// Includes the eight floats, skin, copies, place tables, quadrics, heap,
+/// triangle links, three index lists and room for the host's reduced batches.
+/// This is an estimate, not the resident size. Bound both factors before multiplying.
+pub fn far_cost(vertices:u64,indices:u64,reserved:u64) -> u32 {
+    if vertices==0 || vertices>131072 || indices==0 || indices>1048576 || indices%3!=0 || reserved>134217728 { return 0 }
+    let bytes=vertices*512+indices*64
+    if bytes>67108864 || reserved+bytes>134217728 { 0 } else { bytes.to_u32() }
+}
+
+/// All that counts about a model of a desktop host.
+pub fn whole_of(m:Model) -> Whole {
+    if far_cost(m.vertices.len()/8,m.indices.len(),0)==0 { return Whole {} }
+    let w=Whole { v:m.vertices.clone(),indices:m.indices.clone(),counts:material_counts(m) }
+    let (n,s)=(w.v.len()/8,m.skin.skeleton.parents.len())
+    // Without a picture it does not matter where in it a corner lies.
+    let first=0u64
+    for k in 0u64..w.counts.len() {
+        let last=first+w.counts[k].to_u64()
+        let bare=if k==0 { m.albedo.is_empty() && m.normal.is_empty() && m.orm.is_empty() && m.emissive.is_empty() }
+            else { let part=m.skin.parts[k]; part.same==[-1i32;4] && part.albedo.is_empty() && part.normal.is_empty() && part.orm.is_empty() && part.emissive.is_empty() }
+        if bare { for i in first..last { let c=w.indices[i].to_u64()*8; if c+8<=w.v.len() { w.v[c+6]=0.0f32; w.v[c+7]=0.0f32 } } }
+        first=last
+    }
+    let b=m.skin.binding.view_of()
+    if n==0 || b.len()!=n*20 { return move w }
+    for i in 0u64..n { for k in 0u64..4 { w.colours.push(two_bytes(b,i*20+12+k*2)) } }
+    if s==0 || m.skin.motions.is_empty() || m.skin.skeleton.inverse.len()!=s*16 { return move w }
+    let first=m.skin.motions[0].first*s*12
+    if m.skin.frames.len()<first+s*12 { return move w }
+    for i in 0u64..n { for k in 0u64..4 { w.bones.push(b[i*20+k].to_u32()); w.weights.push(two_bytes(b,i*20+4+k*2)) } }
+    w.parents=m.skin.skeleton.parents.clone()
+    w.joints=joint_places(m.skin.skeleton.inverse.view_of(),m.skin.frames[first..first+s*12])
+    move w
+}
+priv fn two_bytes(b:[u8],i:u64) -> f32 { (b[i].to_u32()+b[i+1].to_u32()*256).to_f32()/65535.0f32 }
+
+/// Where joints are. `inverse` has 16 numbers for each by columns, `stand` the three rows of the pose.
+pub fn joint_places(inverse:[f32],stand:[f32]) -> Vec<f64> {
+    let out:Vec<f64> = []
+    for j in 0u64..std.num.min(inverse.len()/16,stand.len()/12) {
+        let c=[[0.0f64;3];4]
+        for k in 0u64..4 { for i in 0u64..3 { c[k][i]=inverse[j*16+k*4+i].to_f64() } }
+        // The point that the matrix takes to the middle.
+        let all=inner(c[0],outer(c[1],c[2]))
+        let p=[0.0f64;3]
+        if all.abs()>1e-30 { p=[-inner(c[3],outer(c[1],c[2]))/all,-inner(c[3],outer(c[2],c[0]))/all,-inner(c[3],outer(c[0],c[1]))/all] }
+        for r in 0u64..3 { out.push(stand[j*12+r*4].to_f64()*p[0]+stand[j*12+r*4+1].to_f64()*p[1]+stand[j*12+r*4+2].to_f64()*p[2]+stand[j*12+r*4+3].to_f64()) }
+    }
+    out
+}
+
+/// Lists for the distances `offs`, small ones first, or nothing for a malformed model.
+pub fn fewer(move w:Whole,offs:[f64]) -> Vec<Fewer> {
+    let m=shrink(move w,offs) ?? return []
+    while !shrink_step(mut m,1000000) {}
+    let Shrink { done,.. }=move m
+    done
+}
+
+/// The same in slices, for a host that has a picture to draw in the meantime.
+pub fn shrink(move w:Whole,offs:[f64]) -> Option<Shrink> {
+    let n=w.v.len()/8
+    if far_cost(n,w.indices.len(),0)==0 || w.counts.is_empty() || w.counts.len()>256 || offs.is_empty() || offs.len()>3 { return .None }
+    let previous=0.0f64
+    for off in offs {
+        if !off.is_finite() || off<=previous { return .None }
+        previous=off
+    }
+    let total=0u64
+    for c in w.counts { if c%3!=0 { return .None }; total+=c.to_u64() }
+    if n==0 || w.v.len()%8!=0 || total!=w.indices.len() { return .None }
+    if !w.colours.is_empty() && w.colours.len()!=n*4 { return .None }
+    let joints=w.parents.len()
+    if joints>256 { return .None }
+    if !w.bones.is_empty() || !w.weights.is_empty() {
+        if w.bones.len()!=n*4 || w.weights.len()!=n*4 || w.joints.len()!=joints*3 { return .None }
+        for b in w.bones { if b.to_u64()>=joints { return .None } }
+    }
+    // Reject a cycle or bad parent before it can index the joint tables.
+    let depth:Vec<u32> = []
+    for j in 0u64..joints {
+        let (d,up)=(0u32,w.parents[j])
+        while up>=0 {
+            if up.to_u64()>=joints || d>=joints.to_u32() { return .None }
+            d+=1
+            up=w.parents[up.to_u64()]
+        }
+        depth.push(d)
+    }
+    let size=16u64
+    while size<n*2 { size*=2 }
+    let m=Shrink { offs:offs.to_vec(),place:Vec.filled(n,0u32),table:Vec.filled(size,0u32),planes:Vec.filled(n*11,0.0f64),
+        long:Vec.filled(n,0.0f32),wide:Vec.filled(n,0.0f32),head:Vec.filled(n,0u32),link:Vec.filled(n,GONE),
+        goal:Vec.filled(n,GONE),cost:Vec.filled(n,GONE),stale:Vec.filled(n,false) }
+    m.depth=move depth
+    m.w=move w
+    .Some(move m)
+}
+
+/// Works for about as long as `work` corners take to be measured. True when all lists are there.
+pub fn shrink_step(mut m:Shrink,work:u64) -> bool {
+    let spent=0u64
+    while m.phase!=READY {
+        spent+=if m.phase==PLACES { next_place(mut m) } else if m.phase==TRIANGLES { next_triangle(mut m) }
+            else if m.phase==PLANES { next_planes(mut m) } else if m.phase==LOOK { next_look(mut m) }
+            else if m.phase==MOVE { next_move(mut m) } else { next_list(mut m) }
+        if spent>=work { return m.phase==READY }
+    }
+    true
+}
+
+/// The list for one distance, once it is there. Returns its length, and gives
+/// the corners of each material and the list to whoever has room for them.
+pub fn shrunk(m:Shrink,k:u64,mut counts:[u32],mut out:[u32]) -> u64 {
+    if k>=m.done.len() { return 0 }
+    let n=m.done[k].indices.len()
+    let kinds=m.done[k].counts.len()
+    if counts.len()>=kinds { for i in 0u64..kinds { counts[i]=m.done[k].counts[i] } }
+    if out.len()>=n { for i in 0u64..n { out[i]=m.done[k].indices[i] } }
+    n
+}
+
+priv fn spot(v:[f32],i:u32) -> [f64;3] {
+    let a=i.to_u64()*8
+    [v[a].to_f64(),v[a+1].to_f64(),v[a+2].to_f64()]
+}
+priv fn less(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[0]-b[0],a[1]-b[1],a[2]-b[2]] }
+priv fn inner(a:[f64;3],b:[f64;3]) -> f64 { a[0]*b[0]+a[1]*b[1]+a[2]*b[2] }
+priv fn outer(a:[f64;3],b:[f64;3]) -> [f64;3] { [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]] }
+priv fn apart(a:[f64;3],b:[f64;3]) -> f64 { let d=less(a,b); inner(d,d) }
+
+// ---- What the model is made of -------------------------------------------
+
+/// Corners at one position find each other through a table that is at most half full.
+priv fn next_place(mut m:Shrink) -> u64 {
+    let i=m.at
+    if i>=m.place.len() { m.table=[]; m.at=0; m.phase=TRIANGLES; return 1 }
+    m.at+=1
+    for k in 0u64..8 { if !m.w.v[i*8+k].is_finite() { m.phase=READY; return 1 } }
+    // The eye sees light by its square root, more or less.
+    if !m.w.colours.is_empty() { for k in i*4..i*4+4 { let c=m.w.colours[k]; m.w.colours[k]=if c>0.0f32 && c.is_finite() { c.sqrt() } else { 0.0f32 } } }
+    let me=i.to_u32()
+    let key=2166136261u64
+    // Minus zero is zero.
+    for k in 0u64..3 { key=((key^(m.w.v[i*8+k]+0.0f32).to_bits().to_u64())*16777619)%4294967296 }
+    let last=m.table.len()-1
+    let at=(key^(key>>15))&last
+    let here=spot(m.w.v.view_of(),me)
+    let tried=1u64
+    while m.table[at]!=0 && spot(m.w.v.view_of(),m.table[at]-1)!=here {
+        if tried>=SEARCH_LIMIT { m.phase=READY; return tried }
+        at=(at+1)&last
+        tried+=1
+    }
+    if m.table[at]==0 { m.table[at]=me+1 }
+    m.place[i]=m.table[at]-1
+    tried
+}
+
+priv fn next_triangle(mut m:Shrink) -> u64 {
+    let i=m.at*3
+    if i>=m.w.indices.len() { m.at=0; m.phase=PLANES; return 1 }
+    m.at+=1
+    while i>=m.upto+m.w.counts[m.kind].to_u64() { m.upto+=m.w.counts[m.kind].to_u64(); m.kind+=1 }
+    let c=[m.w.indices[i],m.w.indices[i+1],m.w.indices[i+2]]
+    for k in c { if k.to_u64()>=m.place.len() { m.phase=READY; return 1 } }
+    let p=[m.place[c[0].to_u64()],m.place[c[1].to_u64()],m.place[c[2].to_u64()]]
+    if p[0]==p[1] || p[1]==p[2] || p[2]==p[0] { return 1 }
+    let t=m.of.len()
+    m.of.push(m.kind.to_u32())
+    m.hang.push(0u32)
+    for k in 0u64..3 {
+        let (at,q)=(c[k].to_u64(),p[k].to_u64())
+        m.tri.push(c[k])
+        m.chain.push(m.head[q])
+        m.head[q]=(t*3+k).to_u32()+1
+        if m.link[at]==GONE { m.link[at]=m.hang[t]; m.hang[t]=c[k]+1 }
+        let next=c[(k+1)%3].to_u64()
+        let v=m.w.v.view_of()
+        let way=apart(spot(v,c[k]),spot(v,next.to_u32())).sqrt().to_f32()
+        let (du,dv)=(v[at*8+6]-v[next*8+6],v[at*8+7]-v[next*8+7])
+        let picture=(du*du+dv*dv).sqrt()
+        for e in [at,next] { m.long[e]+=way; m.wide[e]+=picture }
+    }
+    2
+}
+
+priv fn next_planes(mut m:Shrink) -> u64 {
+    let t=m.at
+    if t>=m.of.len() { m.at=0; m.phase=if m.offs.is_empty() { READY } else { LOOK }; return 1 }
+    m.at+=1
+    let c=[m.tri[t*3],m.tri[t*3+1],m.tri[t*3+2]]
+    let at=[spot(m.w.v.view_of(),c[0]),spot(m.w.v.view_of(),c[1]),spot(m.w.v.view_of(),c[2])]
+    let up=outer(less(at[1],at[0]),less(at[2],at[0]))
+    let size=inner(up,up).sqrt()
+    if !(size>0.0) { return 1 }
+    let normal=[up[0]/size,up[1]/size,up[2]/size]
+    for k in c { add_plane(mut m,k,normal,at[0],size*0.5) }
+    let work=1u64
+    // An open edge has a wall of its own, or it would wander.
+    for k in 0u64..3 {
+        let (a,b)=(c[k],c[(k+1)%3])
+        let (many,seen)=shared(m,a,b) ?? { m.phase=READY; return work+SEARCH_LIMIT }
+        work+=seen
+        if many!=1 { continue }
+        let way=less(at[(k+1)%3],at[k])
+        let wall=outer(way,normal)
+        let l=inner(wall,wall).sqrt()
+        if !(l>0.0) { continue }
+        for i in [a,b] { add_plane(mut m,i,[wall[0]/l,wall[1]/l,wall[2]/l],at[k],inner(way,way)*RIM) }
+    }
+    work
+}
+
+priv fn add_plane(mut m:Shrink,i:u32,n:[f64;3],p:[f64;3],w:f64) {
+    let d=-inner(n,p)
+    let more=[n[0]*n[0],n[0]*n[1],n[0]*n[2],n[1]*n[1],n[1]*n[2],n[2]*n[2],n[0]*d,n[1]*d,n[2]*d,d*d,1.0]
+    let a=m.place[i.to_u64()].to_u64()
+    for k in 0u64..11 { m.planes[a*11+k]+=more[k]*w }
+}
+
+/// How many triangles have both places, up to two of them, and how many it looked at.
+priv fn shared(m:Shrink,a:u32,b:u32) -> Option<(u32,u64)> {
+    let q=m.place[b.to_u64()]
+    let (n,seen)=(0u32,0u64)
+    let s=m.head[m.place[a.to_u64()].to_u64()]
+    while s!=0 && n<2 {
+        if seen>=SEARCH_LIMIT { return .None }
+        let i=(s-1).to_u64()
+        seen+=1
+        if corner_of(m,i/3,q)<3 { n+=1 }
+        s=m.chain[i]
+    }
+    .Some((n,seen/8))
+}
+
+/// Which corner of triangle t is at place q, 3 for none.
+priv fn corner_of(m:Shrink,t:u64,q:u32) -> u64 {
+    for c in 0u64..3 { if m.place[m.tri[t*3+c].to_u64()]==q { return c } }
+    3
+}
+
+/// The square of how far a point is from the surfaces that came together at a place, as a mean.
+priv fn away(q:[f64],p:[f64;3]) -> f64 {
+    let (x,y,z)=(p[0],p[1],p[2])
+    let sum=q[0]*x*x+2.0*q[1]*x*y+2.0*q[2]*x*z+q[3]*y*y+2.0*q[4]*y*z+q[5]*z*z+2.0*(q[6]*x+q[7]*y+q[8]*z)+q[9]
+    if q[10]>0.0 { std.num.max(0.0,sum/q[10]) } else { 0.0 }
+}
+
+// ---- One after the other --------------------------------------------------
+
+priv fn next_look(mut m:Shrink) -> u64 {
+    let p=m.at
+    if p>=m.place.len() { m.at=0; m.phase=MOVE; return 1 }
+    m.at+=1
+    if m.head[p]==0 { return 1 }
+    look_around(mut m,p)
+}
+
+priv fn next_move(mut m:Shrink) -> u64 {
+    let key=take_least(mut m.heap) ?? { m.at=0; m.phase=LIST; return 1 }
+    let p=key%4294967296
+    if m.head[p]==0 || m.cost[p].to_u64()!=key/4294967296 { return 1 }
+    if m.stale[p] { return look_around(mut m,p) }
+    m.cost[p]=GONE
+    let q=m.goal[p]
+    if !around(mut m,p) { return 2 }
+    let (fine,work)=fits(mut m,p,q)
+    if fine { go(mut m,p,q) }
+    work+4
+}
+
+priv fn next_list(mut m:Shrink) -> u64 {
+    let level=Fewer { off:m.offs[m.done.len()],counts:Vec.filled(m.w.counts.len(),0u32) }
+    for t in 0u64..m.of.len() {
+        if m.of[t]==GONE { continue }
+        for c in 0u64..3 { level.indices.push(m.tri[t*3+c]) }
+        level.counts[m.of[t].to_u64()]+=3
+    }
+    m.done.push(move level)
+    m.phase=if m.done.len()<m.offs.len() { LOOK } else { READY }
+    m.of.len()/8+1
+}
+
+/// The best way for place p, if there is one.
+priv fn look_around(mut m:Shrink,p:u64) -> u64 {
+    m.goal[p]=GONE
+    m.cost[p]=GONE
+    m.stale[p]=false
+    if !around(mut m,p) { return 6 }
+    let off=m.offs[m.done.len()]
+    let here=spot(m.w.v.view_of(),p.to_u32())
+    m.f.costs.clear()
+    for q in m.f.ring {
+        let there=spot(m.w.v.view_of(),q)
+        let far=away(m.planes[p*11..p*11+11],there)
+        // Of ways that cost the same, a short one leaves better triangles.
+        m.f.costs.push(if far<=off*off { far+0.0001*apart(here,there) } else { -1.0 })
+    }
+    let work=4u64
+    for _ in 0u64..TRIES {
+        let best=m.f.ring.len()
+        for k in 0u64..m.f.ring.len() { if m.f.costs[k]>=0.0 && (best==m.f.ring.len() || m.f.costs[k]<m.f.costs[best]) { best=k } }
+        if best==m.f.ring.len() { break }
+        let (q,cost)=(m.f.ring[best],m.f.costs[best])
+        m.f.costs[best]=-1.0
+        let (fine,more)=fits(mut m,p,q)
+        work+=more
+        if !fine { continue }
+        m.goal[p]=q
+        m.cost[p]=cost.to_f32().to_bits()
+        put_key(mut m.heap,m.cost[p].to_u64()*4294967296+p)
+        break
+    }
+    work
+}
+
+/// The triangles and places around p. False when there are too many to move it.
+priv fn around(mut m:Shrink,p:u64) -> bool {
+    m.f.near.clear()
+    m.f.ring.clear()
+    let (s,last)=(m.head[p],GONE)
+    while s!=0 {
+        let i=s-1
+        let next=m.chain[i.to_u64()]
+        if m.of[(i/3).to_u64()]==GONE {
+            if last==GONE { m.head[p]=next } else { m.chain[last.to_u64()]=next }
+        } else {
+            if m.f.near.len()>=MANY { return false }
+            m.f.near.push(i)
+            last=i
+            for c in [i/3*3,i/3*3+1,i/3*3+2] {
+                let q=m.place[m.tri[c.to_u64()].to_u64()]
+                if q.to_u64()==p { continue }
+                let seen=false
+                for r in m.f.ring { if r==q { seen=true; break } }
+                if !seen { m.f.ring.push(q) }
+            }
+        }
+        s=next
+    }
+    !m.f.near.is_empty()
+}
+
+/// Can place p move onto q, with what `around` found? The fan gets all that changes.
+priv fn fits(mut m:Shrink,p:u64,q:u32) -> (bool,u64) {
+    m.f.stay.clear()
+    m.f.news.clear()
+    m.f.dead.clear()
+    m.f.at.clear()
+    m.f.fits.clear()
+    for i in m.f.near { if corner_of(m,(i/3).to_u64(),q)<3 { m.f.dead.push(i) } else { m.f.stay.push(i) } }
+    // The last triangles of something stay.
+    if m.f.dead.is_empty() || m.f.stay.is_empty() { return (false,2) }
+    let there=spot(m.w.v.view_of(),q)
+    for i in m.f.stay {
+        let (t,c)=((i/3).to_u64(),(i%3).to_u64())
+        let me=m.tri[i.to_u64()]
+        let v=m.w.v.view_of()
+        let (b,d)=(m.tri[t*3+(c+1)%3],m.tri[t*3+(c+2)%3])
+        let (at,ab,ad)=(spot(v,me),spot(v,b),spot(v,d))
+        // A triangle may not turn over, and not away from its own shading.
+        let (was,now)=(outer(less(ab,at),less(ad,at)),outer(less(ab,there),less(ad,there)))
+        let (l,k)=(inner(was,was).sqrt(),inner(now,now).sqrt())
+        if !(inner(was,now)>0.2*l*k) { return (false,4) }
+        let to=goes_on(m,i,q)
+        if to==GONE { return (false,6) }
+        for e in [to,b,d] {
+            let n=lit(v,e)
+            let was_=inner(n,was)/l
+            if inner(n,now)/k<std.num.min(0.2,was_-0.05) { return (false,6) }
+        }
+        m.f.news.push(to)
+        for x in [there,ab,ad] { m.f.at.push(x) }
+    }
+    // Everything that hangs on these triangles needs one of the new ones.
+    let work=6u64
+    for list in 0u64..2 {
+        let many=if list==0 { m.f.dead.len() } else { m.f.stay.len() }
+        for k in 0u64..many {
+            let i=if list==0 { m.f.dead[k] } else { m.f.stay[k] }
+            let kind=m.of[(i/3).to_u64()]
+            let r=m.hang[(i/3).to_u64()]
+            while r!=0 {
+                let me=r-1
+                r=m.link[me.to_u64()]
+                let (taker,tries)=taker_of(m,me,kind,if list==0 { 0u64 } else { k })
+                work+=tries
+                if taker==GONE || m.f.fits.len()>=LOAD*2 { return (false,work) }
+                m.f.fits.push(me)
+                m.f.fits.push(taker)
+            }
+        }
+    }
+    (true,work)
+}
+
+/// What the corner i of a triangle becomes at place q: the corner there that goes on
+/// with its picture and colours. A triangle that loses its edge shows which one that is.
+priv fn goes_on(m:Shrink,i:u32,q:u32) -> u32 {
+    let me=m.tri[i.to_u64()]
+    let kind=m.of[(i/3).to_u64()]
+    let (found,like)=(GONE,-9.0f64)
+    for j in m.f.dead {
+        let t=(j/3).to_u64()
+        if m.of[t]!=kind || !alike(m,me,m.tri[j.to_u64()]) { continue }
+        let to=m.tri[t*3+corner_of(m,t,q)]
+        let near=shade(m,me,to)
+        if near>like { found=to; like=near }
+        // Others there with the same colours may have better shading.
+        let s=m.head[q.to_u64()]
+        for _ in 0u64..MANY {
+            if s==0 { break }
+            let k=(s-1).to_u64()
+            s=m.chain[k]
+            if m.of[k/3]!=kind { continue }
+            let near_=shade(m,me,m.tri[k])
+            if near_>like && alike(m,to,m.tri[k]) { found=m.tri[k]; like=near_ }
+        }
+    }
+    found
+}
+
+priv fn alike(m:Shrink,a:u32,b:u32) -> bool {
+    if a==b { return true }
+    let (i,k)=(a.to_u64(),b.to_u64())
+    let v=m.w.v.view_of()
+    if (v[i*8+6]-v[k*8+6]).abs().to_f64()>SAME || (v[i*8+7]-v[k*8+7]).abs().to_f64()>SAME { return false }
+    if !m.w.colours.is_empty() { for c in 0u64..4 { if (m.w.colours[i*4+c]-m.w.colours[k*4+c]).abs()>0.01f32 { return false } } }
+    if !m.w.bones.is_empty() { for c in 0u64..4 { if (m.w.weights[i*4+c]-m.w.weights[k*4+c]).abs()>0.02f32 || m.w.weights[i*4+c]>0.02f32 && m.w.bones[i*4+c]!=m.w.bones[k*4+c] { return false } } }
+    true
+}
+priv fn lit(v:[f32],i:u32) -> [f64;3] {
+    let a=i.to_u64()*8
+    [v[a+3].to_f64(),v[a+4].to_f64(),v[a+5].to_f64()]
+}
+priv fn shade(m:Shrink,a:u32,b:u32) -> f64 { inner(lit(m.w.v.view_of(),a),lit(m.w.v.view_of(),b)) }
+
+/// Moves p onto q, as `fits` has found it.
+priv fn go(mut m:Shrink,p:u64,q:u32) {
+    for i in m.f.dead { m.of[(i/3).to_u64()]=GONE; m.hang[(i/3).to_u64()]=0 }
+    for k in 0u64..m.f.stay.len() {
+        let i=m.f.stay[k].to_u64()
+        m.tri[i]=m.f.news[k]
+        m.chain[i]=m.head[q.to_u64()]
+        m.head[q.to_u64()]=i.to_u32()+1
+        m.hang[i/3]=0
+    }
+    m.head[p]=0
+    for k in 0u64..m.f.fits.len()/2 {
+        let (r,t)=(m.f.fits[k*2],(m.f.stay[m.f.fits[k*2+1].to_u64()]/3).to_u64())
+        m.link[r.to_u64()]=m.hang[t]
+        m.hang[t]=r+1
+    }
+    for k in 0u64..11 { m.planes[q.to_u64()*11+k]+=m.planes[p*11+k] }
+    for r in m.f.ring {
+        let k=r.to_u64()
+        m.stale[k]=true
+        // One that had to stay may be free now.
+        if m.cost[k]==GONE { m.cost[k]=0; put_key(mut m.heap,k) }
+    }
+}
+
+// ---- Who stands for a corner ----------------------------------------------
+
+/// Which of the new triangles stands for corner r, GONE for none. `first` is a good guess.
+priv fn taker_of(m:Shrink,r:u32,kind:u32,first:u64) -> (u32,u64) {
+    let n=m.f.stay.len()
+    for j in 0u64..n {
+        let k=(first+j)%n
+        if m.of[(m.f.stay[k]/3).to_u64()]==kind && stands_for(m,r,k) { return (k.to_u32(),j+1) }
+    }
+    (GONE,n)
+}
+
+priv fn stands_for(m:Shrink,r:u32,k:u64) -> bool {
+    let i=m.f.stay[k].to_u64()
+    let c=[m.f.news[k],m.tri[i/3*3+(i+1)%3],m.tri[i/3*3+(i+2)%3]]
+    if r==c[0] || r==c[1] || r==c[2] { return true }
+    let off=m.offs[m.done.len()]
+    let p=spot(m.w.v.view_of(),r)
+    let (a,b,d)=(m.f.at[k*3],m.f.at[k*3+1],m.f.at[k*3+2])
+    let w=nearest(p,a,b,d)
+    let to=[a[0]*w[0]+b[0]*w[1]+d[0]*w[2],a[1]*w[0]+b[1]*w[1]+d[1]*w[2],a[2]*w[0]+b[2]*w[1]+d[2]*w[2]]
+    let far=apart(p,to)
+    if !(far<=off*off) { return false }
+    if looks_like(m,r,c,w,far,off) { return true }
+    // Or it has what it needs right beside it.
+    for (e,at) in [(0u64,a),(1u64,b),(2u64,d)] {
+        let gap=apart(p,at)
+        let whole=[0.0f64;3]
+        whole[e]=1.0
+        if gap<=off*off && looks_like(m,r,c,whole,gap,off) { return true }
+    }
+    false
+}
+
+/// Does the point with the shares `w` of the corners c look like corner r, whose distance squared is `far`?
+priv fn looks_like(m:Shrink,r:u32,c:[u32;3],w:[f64;3],far:f64,off:f64) -> bool {
+    let level=std.num.min(m.done.len(),2u64)
+    let v=m.w.v.view_of()
+    let mix:[f64;5] = [0.0;5]
+    for e in 0u64..3 { for k in 0u64..5 { mix[k]+=w[e]*v[c[e].to_u64()*8+3+k].to_f64() } }
+    let (n,up)=([mix[0],mix[1],mix[2]],lit(v,r))
+    let (l,own)=(inner(n,n),inner(up,up))
+    if own>0.25 && !(inner(n,up)>=SHADE[level]*(l*own).sqrt()) { return false }
+    let i=r.to_u64()
+    let (du,dv)=(mix[3]-v[i*8+6].to_f64(),mix[4]-v[i*8+7].to_f64())
+    let slide=(du*du+dv*dv).sqrt()
+    if slide>SAME {
+        // How far the picture slides over the surface.
+        if !(m.wide[i]>0.0f32) { return false }
+        let way=slide*m.long[i].to_f64()/m.wide[i].to_f64()
+        if far+way*way>off*off { return false }
+    }
+    if !m.w.colours.is_empty() {
+        for k in 0u64..4 {
+            let sum=-m.w.colours[i*4+k].to_f64()
+            for e in 0u64..3 { sum+=w[e]*m.w.colours[c[e].to_u64()*4+k].to_f64() }
+            if sum.abs()>PALE[level] { return false }
+        }
+    }
+    m.w.bones.is_empty() || bent(m,r,c,w)<=BEND*off
+}
+
+/// How far corner r would come from that point when the joints around them bend. Everything on a joint
+/// turns around it with all that hangs on it. So for each joint count the share that turns with it, and
+/// where that share is: a long triangle over a knee has the right shares in its middle, but not there.
+priv fn bent(m:Shrink,r:u32,c:[u32;3],w:[f64;3]) -> f64 {
+    let (joint,part,n)=([0u32;17],[[0.0f64;4];17],0u64)
+    let here=spot(m.w.v.view_of(),r)
+    for e in 0u64..4 {
+        let (who,share)=(if e==0 { r } else { c[e-1] },if e==0 { -1.0 } else { w[e-1] })
+        if share==0.0 { continue }
+        let at_=less(spot(m.w.v.view_of(),who),here)
+        for k in who.to_u64()*4..who.to_u64()*4+4 {
+            let x=share*m.w.weights[k].to_f64()
+            if x==0.0 { continue }
+            let at=0u64
+            while at<n && joint[at]!=m.w.bones[k] { at+=1 }
+            if at==n { joint[n]=m.w.bones[k]; part[n]=[0.0f64;4]; n+=1 }
+            part[at]=[part[at][0]+x,part[at][1]+x*at_[0],part[at][2]+x*at_[1],part[at][3]+x*at_[2]]
+        }
+    }
+    let open=[true;17]
+    let sum=0.0f64
+    for _ in 0u64..4096 {
+        let best=17u64
+        for k in 0u64..n { if open[k] && (best==17 || m.depth[joint[k].to_u64()]>m.depth[joint[best].to_u64()]) { best=k } }
+        if best==17 { break }
+        let (j,x)=(joint[best].to_u64(),part[best])
+        let way=less([m.w.joints[j*3],m.w.joints[j*3+1],m.w.joints[j*3+2]],here)
+        let off=[x[1]-x[0]*way[0],x[2]-x[0]*way[1],x[3]-x[0]*way[2]]
+        sum+=inner(off,off).sqrt()
+        open[best]=false
+        let up=m.w.parents[j]
+        if up<0 || m.depth[j]==0 { continue }
+        let at=0u64
+        while at<n && !(open[at] && joint[at]==up.to_u32()) { at+=1 }
+        // Its own entry is free now.
+        if at==n { at=best; joint[at]=up.to_u32(); part[at]=[0.0f64;4]; open[at]=true }
+        for k in 0u64..4 { part[at][k]+=x[k] }
+    }
+    sum
+}
+
+/// The point of a triangle that is nearest to p, as shares of its corners (Ericson).
+priv fn nearest(p:[f64;3],a:[f64;3],b:[f64;3],c:[f64;3]) -> [f64;3] {
+    let (ab,ac,ap)=(less(b,a),less(c,a),less(p,a))
+    let (d1,d2)=(inner(ab,ap),inner(ac,ap))
+    if d1<=0.0 && d2<=0.0 { return [1.0,0.0,0.0] }
+    let bp=less(p,b)
+    let (d3,d4)=(inner(ab,bp),inner(ac,bp))
+    if d3>=0.0 && d4<=d3 { return [0.0,1.0,0.0] }
+    let vc=d1*d4-d3*d2
+    if vc<=0.0 && d1>=0.0 && d3<=0.0 { let k=d1/(d1-d3); return [1.0-k,k,0.0] }
+    let cp=less(p,c)
+    let (d5,d6)=(inner(ab,cp),inner(ac,cp))
+    if d6>=0.0 && d5<=d6 { return [0.0,0.0,1.0] }
+    let vb=d5*d2-d1*d6
+    if vb<=0.0 && d2>=0.0 && d6<=0.0 { let k=d2/(d2-d6); return [1.0-k,0.0,k] }
+    let va=d3*d6-d5*d4
+    if va<=0.0 && d4-d3>=0.0 && d5-d6>=0.0 { let k=(d4-d3)/((d4-d3)+(d5-d6)); return [0.0,1.0-k,k] }
+    let all=va+vb+vc
+    if !(all>0.0) { return [1.0,0.0,0.0] }
+    [1.0-(vb+vc)/all,vb/all,vc/all]
+}
+
+// ---- The queue. The keys differ, so every host gets one order -------------
+
+priv fn put_key(mut h:Vec<u64>,key:u64) {
+    let k=h.len()
+    h.push(key)
+    while k>0 && h[(k-1)/2]>key { h[k]=h[(k-1)/2]; k=(k-1)/2 }
+    h[k]=key
+}
+
+priv fn take_least(mut h:Vec<u64>) -> Option<u64> {
+    let last=h.pop() ?? return .None
+    if h.is_empty() { return .Some(last) }
+    let (out,n,k)=(h[0],h.len(),0u64)
+    while k*2+1<n {
+        let c=k*2+1
+        if c+1<n && h[c+1]<h[c] { c+=1 }
+        if h[c]>=last { break }
+        h[k]=h[c]
+        k=c
+    }
+    h[k]=last
+    .Some(out)
+}

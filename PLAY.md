@@ -152,6 +152,13 @@ that touches nothing is no miss.
 A game counts them only when a rule listens. Without one its saves and digests stay as they were. `inspect` shows the
 counts under `blows`.
 
+In both players a shield puts a blue rim around the player until it breaks or expires. The rim stays out of
+first person. A projectile leaves a tapered trace of its path for up to 24 ticks. Its colour follows the shot,
+including a colour chosen by the author. A trace near the first-person camera fades so a block cannot tint the
+whole view. Hits briefly lighten the struck actor. Reduced motion keeps the shield steady and hides the traces.
+On desktop, traces use spare rows after markers, authored effects and impacts. A busy fight can shorten them
+without affecting the collision or the event.
+
 ### Footsteps
 
 Use event 22, `footstep`, to play an effect, change a counter or trigger
@@ -609,6 +616,17 @@ Every `pilot` report has `"unused":[ids]`: doors, keys, switches and platforms w
 
 `PXSAVE02` + 32-byte SHA-256 of the payload bytes followed by the State bytes + State bytes, so one changed bit anywhere is found. Reject a wrong hash or size, or a failed `load`, and say why: `play.save_error(file, payload)` has the sentence. `PXSAVE01` hashed only the payload, was never shipped and is refused. A save the game wrote always loads: whatever `step` can reach, `load` accepts. A desktop save must load in the browser and the reverse. Autosave at checkpoints. Write atomically on desktop, `localStorage` (base64) in the browser. A damaged save must never block starting a new game.
 
+### Playing in two windows
+
+On Linux the desktop player remembers the save it inspected or continued. Before writing, deleting or moving that file,
+it checks the current bytes again under the folder lock. If another window changed the save, this window keeps playing
+with saving suspended. Close it and reopen the game to continue the stored run. A restart in an older window cannot
+discard a newer run. This protection uses the existing save format.
+
+The pause screen and the level and result cards keep the warning visible while saving is off. A busy folder
+can also delay saving the next level. In that case the level card reports retries and clears the notice on success.
+If you leave the card before it succeeds, the next level tells you the starting point was not saved.
+
 ### Records
 
 A player remembers the best score, the number of wins and the best time of a game: `{"best", "wins", "bestTime"}`, with `bestTime` in ticks and 0 for none yet. They belong to the name of the game and not to its payload, so an update keeps them. The price: two different games with the same name share their records on one computer, and in the browser at one web address. Give each game a name of its own.
@@ -617,6 +635,7 @@ A player remembers the best score, the number of wins and the best time of a gam
 * When a run ends, the host reads the stored records again and adds to them, because a second window or tab may play the same game.
 * The end screen and the title show them in one line, "Best 1,240 / 3 wins / Best time 0:38.2", and the end screen says which are new.
 * The desktop keeps them as JSON in `play-<name>.records` beside the saves, where `<name>` is the first 32 hex digits of the SHA-256 of the game's name. A damaged file is renamed like a damaged save and the records start at zero. The browser keeps them in `localStorage`.
+* If a browser cannot read the records it leaves the stored copy alone. After a failed write it keeps the win in this tab, retries when a finished save frees space and tries again on return to the title. Check site storage before closing a tab that still shows a records warning.
 * Studio, `--game-replay` and `seek` neither read nor write them. An `end` picture shows the records of a first run.
 
 ## 12. MCP operations
@@ -657,7 +676,7 @@ Desktop, also from an exported player folder:
 
 ```
 parallax --game-replay DIR --plan FILE --frames title,240,end --out FOLDER [--size WxH] [--seed N]
-{"frames":[{"at":"240","tick":240,"status":"playing","score":30,"digest":"<16 lowercase hex>","file":"240.png"}],
+{"frames":[{"at":"240","tick":240,"status":"playing","score":30,"digest":"<16 lowercase hex>","renderer":{"triangles":1234,"calls":3},"file":"240.png"}],
  "ticks":N,"status":"won","score":N,"digest":"<hex>"}
 ```
 
@@ -666,10 +685,10 @@ parallax --game-replay DIR --plan FILE --frames title,240,end --out FOLDER [--si
 Browser, only when the project object has `replay: {seed, steps}`:
 
 ```
-await window.parallaxPlay.seek(240 | "title" | "end")  →  {at, tick, status, score, digest}
+await window.parallaxPlay.seek(240 | "title" | "end")  →  {at, tick, status, score, digest, drawn: {triangles, calls}}
 ```
 
-It steps forward from tick 0, or restarts when the tick is behind, draws, and resolves after the draw. The digest equals the desktop one.
+It steps forward from tick 0, or restarts when the tick is behind, draws, and resolves after the draw. The digest equals the desktop one. The desktop's `renderer` and the page's `drawn` count model submissions in the main colour pass. MCP puts these counts in `frames[].renderer` for both. They can vary with distance and the backend's visibility tests. The counts never enter a save or a digest.
 
 ## 14. Levels
 

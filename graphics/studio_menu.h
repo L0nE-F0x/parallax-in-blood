@@ -166,19 +166,26 @@ static int menu_rows(MenuRow *r) {
     if(s.menu==MENU_SHAPE) return shape_rows(r);
     if(s.menu==MENU_GAME) return game_rows(r);
     if(s.menu==MENU_PROJECT) {
-        r[n++]=(MenuRow){SAVE,"Save","Write the scene to its project folder.",idle && saved && !s.external,false};
-        r[n++]=(MenuRow){RELOAD,"Reload from disk","Read the project again, for example after another tool changed it.",idle && saved,false};
+        r[n++]=(MenuRow){SAVE,"Save",s.external?"The project changed. Review it with Reload first.":
+            "Write the scene to its project folder.",idle && saved && !s.external,false};
+        r[n++]=(MenuRow){RELOAD,"Reload from disk",s.dirty?"Review how to combine your edits with the saved scene.":
+            "Read the latest scene and models.",idle && saved,false};
         r[n++]=(MenuRow){FOLLOW_EDITS,s.following?"Stop following saved edits":"Follow saved edits",
             "Watch updates from other editors and agents.",idle && saved,s.following!=0};
         r[n++]=(MenuRow){TEAM_OPEN,"Review agent edits","Compare what an agent proposes with your scene.",idle && saved,false};
-        if(sheet.on) r[n++]=(MenuRow){REVIEW_OPEN,"Inspect replay...","Choose a JSON recording to check damage, one hit at a time.",idle && saved,false};
+        if(sheet.on) r[n++]=(MenuRow){REVIEW_OPEN,"Inspect replay...","Review damage in a JSON recording, hit by hit.",idle && saved,false};
         r[n++]=(MenuRow){HOME,"All projects","Back to the Hub.",true,false};
+        if(draft_ready()) {
+            r[n++]=(MenuRow){RECOVER,"Recover draft","Restore unsaved changes for review before saving.",true,false};
+            r[n++]=(MenuRow){COMBINE_DRAFT,"Combine draft","Check for compatible edits if the saved scene changed.",true,false};
+        }
     } else if(s.menu==MENU_EXPORT) {
         bool can=idle && saved && !s.external && !s.task;
-        r[n++]=(MenuRow){BUILD,"Desktop game",s.dirty?"Save first. Then it makes a folder that runs on its own.":"A folder with your game that runs on its own.",can,false};
+        const char *why=s.external?with_keys("Reload first.   {reload}"):s.dirty?with_keys("Save your changes first.   {save}"):NULL;
+        r[n++]=(MenuRow){BUILD,"Desktop game",why?why:"Create a standalone game in this project's builds folder.",can,false};
         if(s.grid) {
-            r[n++]=(MenuRow){BUILD_WEB,"Web game",s.dirty?"Save first. Then it makes a page for any browser.":"A page for any browser and phone.",can,false};
-            r[n++]=(MenuRow){PLAY_WEB,"Try it in the browser","Open a fresh copy next to Studio.",can,false};
+            r[n++]=(MenuRow){BUILD_WEB,"Web game",why?why:"Export a page or folder using Web options.",can,false};
+            r[n++]=(MenuRow){PLAY_WEB,"Try it in the browser",why?why:"Open a fresh copy next to Studio.",can,false};
             r[n++]=(MenuRow){WEB_TRAY,"Web options","One file or a folder, and which renderer.",idle,false};
         }
     } else {
@@ -235,7 +242,9 @@ static void menu_draw(void) {
     const StudioPalette *previous=palette_ui,*p=palette_ui=&charcoal;
     float w=at.w,h=at.h,x=at.x,y=at.y,step=menu_step();
     horizon_panel(x,y,w,h,14);
-    s.menu_at=SDL_clamp(s.menu_at,-1,n-1);
+    // A draft can disappear while this menu is open. Do not turn Enter on
+    // a vanished recovery row into a request to leave for All projects.
+    if(!s.menu_keyboard || s.menu_at>=n) s.menu_at=-1;
     if(s.menu==MENU_HERE && s.here_view) ui_rect(x+12,y+5.5f+step*2,w-24,1,0,p->line);
     if(s.menu==MENU_LEVELS && levels.n) ui_rect(x+12,y+5.5f+step*levels.n,w-24,1,0,p->line);
     for(int i=0;i<n;i++) {
@@ -279,13 +288,15 @@ static void menu_draw(void) {
     }
     palette_ui=previous;
 }
-// Arrows and Enter work in an open menu. Any other key closes it and then
-// does what it always does.
-static int menu_key(SDL_Keycode k) {
-    if(k==SDLK_ESCAPE) return MENU_CLOSE;
-    if(k==SDLK_UP) return MENU_UP;
-    if(k==SDLK_DOWN) return MENU_DOWN;
-    if(k==SDLK_RETURN || k==SDLK_KP_ENTER) return MENU_RUN;
+// A menu owns navigation until it closes. Tab must not select the next
+// scene object, nor may the horizontal arrows move the selection.
+static int menu_key(SDL_Keycode k,bool shift) {
+    if(k==SDLK_ESCAPE) { focused_action=s.menu_from; return MENU_CLOSE; }
+    if(k==SDLK_TAB) return shift?MENU_UP:MENU_DOWN;
+    if(k==SDLK_HOME || k==SDLK_END) { s.menu_at=-1; return k==SDLK_HOME?MENU_DOWN:MENU_UP; }
+    if(k==SDLK_UP || k==SDLK_LEFT) return MENU_UP;
+    if(k==SDLK_DOWN || k==SDLK_RIGHT) return MENU_DOWN;
+    if(k==SDLK_RETURN || k==SDLK_KP_ENTER || k==SDLK_SPACE) return MENU_RUN;
     return 0;
 }
 // The action to go on with, or 0 when the menu used it up.
@@ -293,6 +304,11 @@ static int menu_action(int a) {
     if(s.kind==1 && a>=GAME_MENU && a<GAME_MENU+s.nprojects) { // the dots on a game
         s.own=a-GAME_MENU;
         s.menu_x[6]=s.mx-8; s.menu_y[6]=s.my+14;
+        if(focused_action==a) for(int i=0;i<s.nhits;i++) if(s.hits[i].action==a) {
+            Hit dots=s.hits[i];
+            s.menu_x[6]=dots.x+dots.w-menu_wide(); s.menu_y[6]=dots.y+dots.h+4;
+            break;
+        }
         a=MENU_GAME;
     }
     if(in_slots(a,SHAPE_MENU)) { // the dots on a picture
@@ -304,7 +320,9 @@ static int menu_action(int a) {
     }
     if(is_menu(a)) {
         s.menu=s.menu==a?0:a;
-        s.menu_at=-1; s.menu_keyboard=false; s.nhits=0; s.drag=false;
+        s.menu_from=focused_action;
+        focus_clear();
+        s.menu_at=-1; s.menu_keyboard=s.menu_from!=0; s.nhits=0; s.drag=false;
         MenuRow rows[MENU_ROWS];
         if(s.menu) menu_hits(rows,menu_rows(rows));
         return 0;
@@ -312,6 +330,7 @@ static int menu_action(int a) {
     if(!s.menu) return a;
     MenuRow rows[MENU_ROWS];
     int n=menu_rows(rows);
+    if(a==MENU_RUN && (s.menu_at<0 || s.menu_at>=n || !rows[s.menu_at].on)) a=MENU_DOWN;
     if(a==MENU_UP || a==MENU_DOWN) {
         s.menu_keyboard=true;
         for(int i=0,at=s.menu_at;i<n;i++) {
@@ -321,7 +340,7 @@ static int menu_action(int a) {
         return 0;
     }
     if(a==-1) return 0;
-    if(a==MENU_RUN) a=s.menu_at>=0 && s.menu_at<n && rows[s.menu_at].on?rows[s.menu_at].action:0;
+    if(a==MENU_RUN) a=rows[s.menu_at].action;
     s.menu=0; s.nhits=0;
     return a==MENU_CLOSE?0:a;
 }

@@ -9,6 +9,12 @@ static void focus_models(void) {
 }
 // Controls that are used again and again keep the highlight after Enter.
 static bool focus_stays(int a) {
+    // Let menus and exact values remember the control that opened them.
+    if(is_menu(a) || in_slots(a,SHAPE_MENU) || (a>=GAME_MENU && a<GAME_MENU+s.nprojects)) return true;
+    if((a>=EXACT_X && a<=EXACT_YAW) || a==EXACT_LIFT) return true;
+    // Place, light and surface step buttons in the Object inspector.
+    if((a>=128 && a<=131) || (a>='1' && a<='4') || a==LIFT_DOWN || a==LIFT_UP ||
+       (a>=240 && a<=243) || (a>0 && a<128 && strchr(",.-+[]",a))) return true;
     return sheet_place(a).row>=0 || (a>=ENTITY && a<ENTITY+PROP_LIMIT) || (a>=BRANCH && a<FOLD+BRANCH_LIMIT) || a>=HIDE_OBJECT;
 }
 static bool shelf_focused(void) {
@@ -101,7 +107,7 @@ static bool focus_key(const SDL_KeyboardEvent *e,int *action) {
                    key==SDLK_HOME?6:key==SDLK_END?7:key==SDLK_PAGEUP?8:key==SDLK_PAGEDOWN?9:menu?10:0;
         if(intent) {
             int next=px_shelf_nav(&s.shelf,focused_action,intent);
-            if(menu && next) { *action=next; focus_clear(); }
+            if(menu && next) *action=next;
             else if(next) focused_action=next;
             return true;
         }

@@ -45,6 +45,7 @@ test "a dropped model is added unless it lies on an object, and Enter never repl
 
 test "a dropped folder of files gives its models, and what belongs to them stays with them" {
     assert drop_files(["/m/Crate.obj","/m/Crate.mtl","/m/Crate.png","/m/tex/Side.jpg","/n/Sign.png","/m/data.bin"])==["/m/Crate.obj","/n/Sign.png"]
+    assert drop_files(["/m/Crate.dae","/m/Crate.png","/m/Walk.bvh"])==["/m/Crate.dae","/m/Walk.bvh"]
     assert drop_files(["/m/Crate.mtl"]).is_empty() && drop_files(["/m/a.glb","/m/b.png"]).len()==2
     assert is_picture("x/y.WebP") && !is_picture("x/y.glb") && !is_picture("png")
     assert plain_line("Bäume.glb",40).ends_with("ume.glb") && plain_line("abcdef",3)=="abc.."
@@ -107,5 +108,56 @@ test "an end without a question keeps the edits, also beside an earlier draft or
         std.sys.Fs.remove("$root/$name")?
         std.sys.write_text("$root/${p.scene}","$NODE_HEADER$NODE_BODY\n")?
         assert !project_current(p) && draft_end(mut (Draft {}),p,j) && std.sys.Fs.exists("$root/$name")?
+    }
+}
+
+test "a forced close without the lock leaves every regular draft alone and saves new edits separately" {
+    provide { std.sys.Host } {
+        let root="bin/busy-${std.perf.now_ns()}"
+        std.sys.Fs.create_dir(root)?
+        defer { let _=try std.sys.Fs.remove_tree(root) }
+        let .Some(p)=parse_project(GRID_PROJECT) else { assert false; return }
+        p.root=std.path.resolve(root)?
+        std.sys.write_text("$root/parallax.json",GRID_PROJECT)?
+        std.sys.write_text("$root/${p.scene}","$NODE_HEADER$NODE_BODY")?
+        let j=grid_fixture()
+        project_begin(mut p,mut j)
+        assert project_reload(mut p,mut j)
+        let path="$root/${draft_name(p)}"
+        assert draft_emergency(p,j) && !std.sys.Fs.exists(path)?
+
+        // A matching owned draft needs no duplicate. After another edit,
+        // the earlier draft and the scene on disk must both survive.
+        let d=Draft {}
+        assert project_select(mut j,0) && command(mut j,'2') && draft_write(mut d,p,j)
+        let first="$root/.parallax-emergency-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(d.owned)))}"
+        assert draft_emergency(p,j) && !std.sys.Fs.exists(first)?
+        assert command(mut j,'2')
+        let data=draft_data(p,j)
+        let copy="$root/.parallax-emergency-${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(data)))}"
+        assert data!=d.owned && draft_emergency(p,j)
+        assert std.sys.Fs.read_text(path)?==d.owned && std.sys.Fs.read_text(copy)?==data && project_current(p)
+        std.sys.Fs.remove(path)?
+        assert draft_emergency(p,j) && !std.sys.Fs.exists(path)?
+
+        // A later writer owns the regular file. A retry reuses only an exact
+        // emergency copy and refuses a different file or link at that name.
+        std.sys.write_text(path,"another editor")?
+        assert draft_emergency(p,j) && std.sys.Fs.read_text(path)?=="another editor"
+        std.sys.write_text(copy,"keep me")?
+        assert !draft_emergency(p,j) && std.sys.Fs.read_text(copy)?=="keep me"
+        if std.os.linux() {
+            std.sys.Fs.remove(copy)?
+            std.sys.Fs.symlink("missing",copy)?
+            assert !draft_emergency(p,j) && std.sys.Fs.lstat(copy)?.kind is .Symlink
+            assert !std.sys.Fs.exists("$root/missing")?
+        }
+        // Simulate recovering the separate file on a clean project copy.
+        assert project_reload(mut p,mut j) && draft_emergency(p,j) && std.sys.Fs.read_text(path)?=="another editor"
+        std.sys.write_text(path,data)?
+        let next=Draft {}
+        assert draft_restore(mut next,p,mut j) && draft_data(p,j)==data
+        assert project_reload(mut p,mut j) && draft_emergency(p,j) && std.sys.Fs.read_text(path)?==data
+        assert draft_end(mut next,p,j) && !std.sys.Fs.exists(path)?
     }
 }

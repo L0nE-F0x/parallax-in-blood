@@ -482,12 +482,39 @@ def export(root, out=None, host="c", *, shadow_lamp=None, weather_transition=Non
     return out / "bin" / binary.name
 
 
+def studio_failure(error):
+    """Keep local paths and raw tool output out of the editor's one-line report."""
+    if isinstance(error, OSError):
+        if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            return "Free some disk space and try again."
+        if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return "Check read and write access in the project folder."
+        if error.errno in (errno.ENOTDIR, errno.EEXIST):
+            return "Check that builds is a folder and the destination is free."
+        if error.errno == errno.ENOENT:
+            return "Check that the project files and Studio tools are still in place."
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "The player took too long to start. Try Play before exporting again."
+    if isinstance(error, ValueError):
+        detail = str(error)
+        if detail == "Invalid builds directory":
+            return "Use a builds folder inside this project without links."
+        if detail.startswith("Missing bin/"):
+            return "The player is missing. Check the Studio installation."
+        if detail.startswith(("Project changed", "Project moved", "Project or output", "The code in game/")):
+            return "Check the latest saved project before trying again."
+        if detail.startswith("The packaged player could not draw"):
+            return "The player could not draw the scene. Check Play and the graphics driver."
+    return "Check the project files and the terminal log."
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--verify", action="store_true", help="Check an exported directory against REVIEW.json.")
     action.add_argument("--out", type=Path, help="New directory. Defaults to a fresh folder under PROJECT/builds.")
+    action.add_argument("--studio", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--host", choices=HOSTS, default="c",
                         help="The program to ship: c (default), or blood for grid projects, still on trial.")
     parser.add_argument("--weather-transition", help="Single grid game. start,duration,light,rain,fog,dark,cover")
@@ -496,6 +523,12 @@ if __name__ == "__main__":
     if args.verify and (args.shadow_lamp is not None or args.weather_transition is not None):
         parser.error("Lamp and weather settings are export options.")
     try:
-        print(verify(args.project) if args.verify else export(args.project, args.out, args.host, shadow_lamp=args.shadow_lamp, weather_transition=args.weather_transition))
+        target = verify(args.project) if args.verify else export(
+            args.project, args.out, args.host, shadow_lamp=args.shadow_lamp, weather_transition=args.weather_transition)
+        # The default builds folder uses a portable name and timestamp. Only
+        # report it once the packaged game has rendered and passed verification.
+        print(f"Exported builds/{target.parent.parent.name}/" if args.studio else target)
     except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        if args.studio:
+            print("Desktop export failed. " + studio_failure(exc), flush=True)
         sys.exit(f"Player build failed. {exc}")

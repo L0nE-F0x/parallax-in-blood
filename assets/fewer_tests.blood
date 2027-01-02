@@ -1,0 +1,318 @@
+namespace assets
+
+priv fn few(v:[f32],tri:[u32],counts:[u32],offs:[f64]) -> Vec<Fewer> {
+    fewer(Whole { v:v.to_vec(),indices:tri.to_vec(),counts:counts.to_vec() },offs)
+}
+
+// A sheet of n by n squares, 1 m wide. `lift` gives its height.
+priv fn sheet(n:u64,flat:bool) -> (Vec<f32>,Vec<u32>) {
+    let (v,tri):(Vec<f32>,Vec<u32>)=([],[])
+    for z in 0u64..n+1 { for x in 0u64..n+1 {
+        let (a,b)=(x.to_f32()/n.to_f32(),z.to_f32()/n.to_f32())
+        let y=if flat { 0.0f32 } else { 0.4f32*a*(1.0f32-a)*b }
+        for f in [a,y,b,0.0f32,1.0,0.0,a,b] { v.push(f) }
+    } }
+    let w=(n+1).to_u32()
+    for z in 0u32..n.to_u32() { for x in 0u32..n.to_u32() {
+        let i=z*w+x
+        for k in [i,i+w,i+1,i+1,i+w,i+w+1] { tri.push(k) }
+    } }
+    (move v,move tri)
+}
+
+/// A ball of radius 1 with a seam, as every tool unwraps it.
+priv fn ball(rows:u64,columns:u64) -> (Vec<f32>,Vec<u32>) {
+    let (v,tri):(Vec<f32>,Vec<u32>)=([],[])
+    for r in 0u64..rows+1 { for c in 0u64..columns+1 {
+        let (up,round)=(r.to_f64()/rows.to_f64()*3.141592653589793,(c%columns).to_f64()/columns.to_f64()*6.283185307179586)
+        let wide=if r==0 || r==rows { 0.0 } else { up.sin() }
+        let p=[(wide*round.cos()).to_f32(),up.cos().to_f32(),(wide*round.sin()).to_f32()]
+        for f in [p[0],p[1],p[2],p[0],p[1],p[2],c.to_f32()/columns.to_f32(),r.to_f32()/rows.to_f32()] { v.push(f) }
+    } }
+    let w=(columns+1).to_u32()
+    for r in 0u32..rows.to_u32() { for c in 0u32..columns.to_u32() {
+        let i=r*w+c
+        for k in [i,i+1,i+w,i+1,i+w+1,i+w] { tri.push(k) }
+    } }
+    (move v,move tri)
+}
+
+priv fn area_of(v:[f32],tri:[u32]) -> f64 {
+    let sum=0.0f64
+    for t in 0u64..tri.len()/3 {
+        let (a,b,c)=(spot(v,tri[t*3]),spot(v,tri[t*3+1]),spot(v,tri[t*3+2]))
+        let n=outer(less(b,a),less(c,a))
+        sum+=inner(n,n).sqrt()*0.5
+    }
+    sum
+}
+
+test "a flat sheet needs two triangles and keeps its outline" {
+    let (v,tri)=sheet(24,true)
+    let l=few(v.view_of(),tri.view_of(),[tri.len().to_u32()],[0.0001])
+    assert l.len()==1 && l[0].indices.len()==6 && l[0].counts[0]==6
+    assert (area_of(v.view_of(),l[0].indices.view_of())-1.0).abs()<0.000001
+}
+
+test "a ball stays round within the distance that was asked for" {
+    let (v,tri)=ball(48,96)
+    let offs=[0.005f64,0.02,0.05]
+    let l=few(v.view_of(),tri.view_of(),[tri.len().to_u32()],offs)
+    assert l.len()==3
+    let last=tri.len()
+    for k in 0u64..3 {
+        let list=l[k].indices.clone()
+        assert list.len()>60 && list.len()*10<last*7
+        last=list.len()
+        for t in 0u64..list.len()/3 {
+            let (a,b,c)=(spot(v.view_of(),list[t*3]),spot(v.view_of(),list[t*3+1]),spot(v.view_of(),list[t*3+2]))
+            let mid=[(a[0]+b[0]+c[0])/3.0,(a[1]+b[1]+c[1])/3.0,(a[2]+b[2]+c[2])/3.0]
+            // Corners lie within the distance. The middle of a triangle is a little farther from the ball.
+            assert 1.0-inner(mid,mid).sqrt()<offs[k]*1.6
+            // Nothing turned over and nothing crosses the seam of the picture.
+            assert inner(outer(less(b,a),less(c,a)),mid)>0.0
+            let (x,y,z)=(v[list[t*3].to_u64()*8+6],v[list[t*3+1].to_u64()*8+6],v[list[t*3+2].to_u64()*8+6])
+            let poles=mid[1].abs()>0.9
+            assert poles || std.num.max(x,std.num.max(y,z))-std.num.min(x,std.num.min(y,z))<0.45f32
+        }
+    }
+    // The same again, to the last corner.
+    let again=few(v.view_of(),tri.view_of(),[tri.len().to_u32()],offs)
+    assert again[2].indices==l[2].indices
+}
+
+test "materials keep their triangles, and colours do not run into each other" {
+    let (v,tri)=sheet(16,true)
+    // Two halves of one sheet that share no corner, then one of another colour in a picture of plain colours.
+    let half=tri.len()/2
+    let two=v.clone()
+    for x in v { two.push(x) }
+    let n=(v.len()/8).to_u32()
+    let list:Vec<u32> = []
+    for i in 0u64..tri.len() { list.push(if i<half { tri[i] } else { tri[i]+n }) }
+    let l=few(two.view_of(),list.view_of(),[half.to_u32(),half.to_u32()],[0.0001])
+    assert l[0].counts[0]>=6 && l[0].counts[1]>=6 && l[0].counts[0]+l[0].counts[1]==l[0].indices.len().to_u32()
+    for k in 0u64..l[0].indices.len() { assert (l[0].indices[k]>=n)==(k>=l[0].counts[0].to_u64()) }
+    for i in 0u64..two.len()/8 { two[i*8+6]=if i<n.to_u64() { 0.1f32 } else { 0.9f32 }; two[i*8+7]=0.5f32 }
+    let c=few(two.view_of(),list.view_of(),[list.len().to_u32()],[0.0001])
+    for t in 0u64..c[0].indices.len()/3 {
+        let (a,b,d)=(c[0].indices[t*3],c[0].indices[t*3+1],c[0].indices[t*3+2])
+        assert two[a.to_u64()*8+6]==two[b.to_u64()*8+6] && two[b.to_u64()*8+6]==two[d.to_u64()*8+6]
+    }
+    assert (area_of(two.view_of(),c[0].indices.view_of())-1.0).abs()<0.000001 && c[0].indices.len()<60
+}
+
+test "corners without shared shading come together too" {
+    let (v,tri)=ball(24,48)
+    let (own,list):(Vec<f32>,Vec<u32>)=([],[])
+    for t in 0u64..tri.len()/3 {
+        let (a,b,c)=(spot(v.view_of(),tri[t*3]),spot(v.view_of(),tri[t*3+1]),spot(v.view_of(),tri[t*3+2]))
+        let up=outer(less(b,a),less(c,a))
+        let l=inner(up,up).sqrt()
+        for p in [a,b,c] {
+            list.push((own.len()/8).to_u32())
+            for f in [p[0],p[1],p[2]] { own.push(f.to_f32()) }
+            for f in up { own.push(if l>0.0 { (f/l).to_f32() } else { 0.0f32 }) }
+            own.push(0.0f32)
+            own.push(0.0f32)
+        }
+    }
+    let l=few(own.view_of(),list.view_of(),[list.len().to_u32()],[0.02])
+    assert l[0].indices.len()*4<list.len()
+}
+
+test "a malformed model gives nothing" {
+    let (v,tri)=sheet(2,false)
+    assert few(v.view_of(),tri.view_of(),[3],[0.1]).is_empty()
+    assert few(v[0..v.len()-1],tri.view_of(),[tri.len().to_u32()],[0.1]).is_empty()
+    tri[0]=9999
+    assert few(v.view_of(),tri.view_of(),[tri.len().to_u32()],[0.1]).is_empty()
+    assert few([],[],[],[0.1]).is_empty()
+}
+
+/// Adds a box with four corners of its own on each side, its middle at (x, y, z).
+priv fn box_into(mut v:Vec<f32>,mut tri:Vec<u32>,at:[f64;3],half:[f64;3]) {
+    for side in 0u64..6 {
+        let (a,up)=(side/2,if side%2==0 { 1.0f64 } else { -1.0 })
+        let (b,c)=((a+1)%3,(a+2)%3)
+        let first=(v.len()/8).to_u32()
+        for k in [[-1.0f64,-1.0],[1.0,-1.0],[1.0,1.0],[-1.0,1.0]] {
+            let (p,n)=(at,[0.0f64;3])
+            p[a]+=up*half[a]
+            p[b]+=k[0]*half[b]
+            p[c]+=k[1]*half[c]
+            n[a]=up
+            for x in p { v.push(x.to_f32()) }
+            for x in n { v.push(x.to_f32()) }
+            v.push(0.0f32)
+            v.push(0.0f32)
+        }
+        for k in (if up>0.0 { [0u32,1,2,0,2,3] } else { [0u32,2,1,0,3,2] }) { tri.push(first+k) }
+    }
+}
+
+/// How far the point p is from a list.
+priv fn gap_to(v:[f32],tri:[u32],p:[f64;3]) -> f64 {
+    let best=1e18
+    for t in 0u64..tri.len()/3 {
+        let (a,b,c)=(spot(v,tri[t*3]),spot(v,tri[t*3+1]),spot(v,tri[t*3+2]))
+        let w=nearest(p,a,b,c)
+        best=std.num.min(best,apart(p,[a[0]*w[0]+b[0]*w[1]+c[0]*w[2],a[1]*w[0]+b[1]*w[1]+c[1]*w[2],a[2]*w[0]+b[2]*w[1]+c[2]*w[2]]))
+    }
+    best.sqrt()
+}
+
+test "every corner stays within the distance, also on small parts" {
+    let (v,tri):(Vec<f32>,Vec<u32>)=([],[])
+    box_into(mut v,mut tri,[0.0,0.5,0.0],[0.5,0.5,0.5])
+    // A railing of thin rods on top.
+    for k in 0u64..12 { box_into(mut v,mut tri,[k.to_f64()*0.08-0.44,1.1,0.4],[0.006,0.1,0.006]) }
+    box_into(mut v,mut tri,[0.0,1.2,0.4],[0.5,0.006,0.006])
+    let l=few(v.view_of(),tri.view_of(),[tri.len().to_u32()],[0.003,0.01,0.03])
+    let full=area_of(v.view_of(),tri.view_of())
+    for level in l {
+        for i in 0u64..v.len()/8 { assert gap_to(v.view_of(),level.indices.view_of(),spot(v.view_of(),i.to_u32()))<=level.off+0.000001 }
+        assert area_of(v.view_of(),level.indices.view_of())>full*0.9
+    }
+}
+
+test "a sheet with its own back stays, and so does each leaf" {
+    let (v,tri)=sheet(4,true)
+    let n=(v.len()/8).to_u32()
+    let two=v.clone()
+    for i in 0u64..v.len()/8 { for k in 0u64..8 { two.push(if k==4 { -1.0f32 } else { v[i*8+k] }) } }
+    let list=tri.clone()
+    for t in 0u64..tri.len()/3 { for k in [0u64,2,1] { list.push(tri[t*3+k]+n) } }
+    let l=few(two.view_of(),list.view_of(),[list.len().to_u32()],[0.003,0.03])
+    for level in l { assert (area_of(two.view_of(),level.indices.view_of())-2.0).abs()<0.00001 && level.indices.len()==12 }
+}
+
+test "a picture does not slide, also when it is mirrored" {
+    let (v,tri)=sheet(24,true)
+    for i in 0u64..v.len()/8 { let x=v[i*8]; v[i*8+6]=if x>0.5f32 { 2.0f32-2.0f32*x } else { 2.0f32*x } }
+    let l=few(v.view_of(),tri.view_of(),[tri.len().to_u32()],[0.01])
+    assert l[0].indices.len()*10<tri.len()
+    // Wherever one looks, the picture is where it was.
+    for a in [0.13f64,0.31,0.49,0.52,0.77,0.95] { for b in [0.22f64,0.68] {
+        let at=-1.0f64
+        for t in 0u64..l[0].indices.len()/3 {
+            let c=[l[0].indices[t*3],l[0].indices[t*3+1],l[0].indices[t*3+2]]
+            let p=[spot(v.view_of(),c[0]),spot(v.view_of(),c[1]),spot(v.view_of(),c[2])]
+            let w=nearest([a,0.0,b],p[0],p[1],p[2])
+            if apart([a,0.0,b],[p[0][0]*w[0]+p[1][0]*w[1]+p[2][0]*w[2],0.0,p[0][2]*w[0]+p[1][2]*w[1]+p[2][2]*w[2]])>1e-12 { continue }
+            at=0.0
+            for k in 0u64..3 { at+=w[k]*v[c[k].to_u64()*8+6].to_f64() }
+        }
+        assert (at-(if a>0.5 { 2.0-2.0*a } else { 2.0*a })).abs()<0.03
+    } }
+}
+
+test "painted spots and shading keep their place" {
+    let (v,tri)=sheet(24,true)
+    let paint:Vec<f32> = []
+    let red=0u64
+    for i in 0u64..v.len()/8 {
+        let on=v[i*8]>0.35f32 && v[i*8]<0.65f32 && v[i*8+2]>0.35f32 && v[i*8+2]<0.65f32
+        if on { red+=1 }
+        for c in (if on { [0.8f32,0.02,0.02,1.0] } else { [0.4f32,0.4,0.4,1.0] }) { paint.push(c) }
+    }
+    let l=fewer(Whole { v:v.clone(),indices:tri.clone(),counts:[tri.len().to_u32()],colours:paint.clone() },[0.003,0.01,0.03])
+    for level in l {
+        let sum=0.0f64
+        for t in 0u64..level.indices.len()/3 {
+            let share=0.0f64
+            for k in 0u64..3 { share+=(if paint[level.indices[t*3+k].to_u64()*4]>0.6f32 { 1.0 } else { 0.0 })/3.0 }
+            sum+=share*area_of(v.view_of(),level.indices[t*3..t*3+3])
+        }
+        // 7 of 24 squares each way are red, with a soft edge around them.
+        assert red==49 && sum>0.06 && sum<0.12 && level.indices.len()*2<tri.len()
+    }
+}
+
+/// A round leg with a knee in the middle: 1 m, 24 rings of 12, straight.
+priv fn leg_of() -> Whole {
+    let w=Whole {}
+    for r in 0u64..25 { for c in 0u64..12 {
+        let (y,round)=(1.0-r.to_f64()/24.0,c.to_f64()*0.5235987755982988)
+        for x in [0.07*round.cos(),y,0.07*round.sin(),round.cos(),0.0,round.sin(),0.0,0.0] { w.v.push(x.to_f32()) }
+        let low=std.num.clamp((0.54-y)/0.08,0.0,1.0)
+        for b in [0u32,1,0,0] { w.bones.push(b) }
+        for x in [1.0-low,low,0.0,0.0] { w.weights.push(x.to_f32()) }
+    } }
+    for r in 0u32..24 { for c in 0u32..12 {
+        let (a,b)=(r*12+c,r*12+(c+1)%12)
+        for k in [a,b,a+12,b,b+12,a+12] { w.indices.push(k) }
+    } }
+    w.counts=[w.indices.len().to_u32()]
+    w.joints=[0.0,1.0,0.0,0.0,0.5,0.0]
+    w.parents=[-1,0]
+    move w
+}
+
+test "a straight leg still has its knee when it bends" {
+    let w=leg_of()
+    let (v,bones)=(w.v.clone(),w.weights.clone())
+    let n=w.indices.len()
+    let l=fewer(move w,[0.003,0.01,0.03])
+    assert l[2].indices.len()*2<n && l[1].indices.len()>=l[2].indices.len()
+    // Bent by 60 degrees about the knee.
+    let bent_=v.clone()
+    for i in 0u64..v.len()/8 {
+        let p=spot(v.view_of(),i.to_u32())
+        let (y,z)=(p[1]-0.5,p[2])
+        let part=bones[i*4+1].to_f64()
+        let to=[p[0],0.5+y*0.5-z*0.8660254037844386,y*0.8660254037844386+z*0.5]
+        for k in 0u64..3 { bent_[i*8+k]=(p[k]+(to[k]-p[k])*part).to_f32() }
+    }
+    for level in l {
+        for i in 0u64..v.len()/8 { assert gap_to(bent_.view_of(),level.indices.view_of(),spot(bent_.view_of(),i.to_u32()))<level.off*2.5+0.004 }
+    }
+}
+
+test "materials that share a ring keep to their own corners" {
+    // A jar and its lid: two sheets side by side with corners of their own along the seam.
+    let (v,tri)=sheet(8,true)
+    let n=(v.len()/8).to_u32()
+    let (two,list)=(v.clone(),tri.clone())
+    for i in 0u64..v.len()/8 { for k in 0u64..8 { two.push(if k==0 { v[i*8]+1.0f32 } else { v[i*8+k] }) } }
+    for i in tri { list.push(i+n) }
+    let l=few(two.view_of(),list.view_of(),[tri.len().to_u32(),tri.len().to_u32()],[0.001,0.01,0.03])
+    for level in l { for k in 0u64..level.indices.len() { assert (level.indices[k]>=n)==(k>=level.counts[0].to_u64()) } }
+}
+
+test "a corner with thousands of neighbours keeps full detail within a short budget" {
+    let (v,tri):(Vec<f32>,Vec<u32>)=([0.0f32,0.2,0.0,0.0,1.0,0.0,0.0,0.0],[])
+    for k in 0u32..4000 {
+        let a=k.to_f64()*6.283185307179586/4000.0
+        for x in [a.cos(),if k%2==0 { 0.02 } else { -0.02 },a.sin(),0.0,1.0,0.0,0.0,0.0] { v.push(x.to_f32()) }
+        for i in [0u32,1+(k+1)%4000,1+k] { tri.push(i) }
+    }
+    let m=shrink(Whole { v:move v,indices:tri.clone(),counts:[tri.len().to_u32()] },[0.01,0.03]) ?? return
+    let slices=0u64
+    while !shrink_step(mut m,2000) { slices+=1; assert slices<100 }
+    assert m.done.is_empty()
+}
+
+test "distance geometry has a budget before it copies the model" {
+    assert far_cost(131071,6,0)>0
+    assert far_cost(131072,6,0)==0
+    assert far_cost(1,1048575,0)==0
+    assert far_cost(18446744073709551615,3,0)==0
+    assert far_cost(1,3,18446744073709551615)==0
+    let cost=far_cost(1000,1800,0).to_u64()
+    assert cost>0 && far_cost(1000,1800,134217728-cost)>0
+    assert far_cost(1000,1800,134217729-cost)==0
+}
+
+test "empty or unordered levels and invalid joint hierarchies stay whole" {
+    let (v,tri)=sheet(2,true)
+    let counts=[tri.len().to_u32()]
+    assert few(v.view_of(),tri.view_of(),counts,[]).is_empty()
+    assert few(v.view_of(),tri.view_of(),counts,[0.02,0.01]).is_empty()
+    assert few(v.view_of(),tri.view_of(),counts,[0.0]).is_empty()
+    assert few(v.view_of(),tri.view_of(),counts,[0.01,0.02,0.03,0.04]).is_empty()
+    for up in [0i32,1,7] {
+        let w=Whole { v:v.clone(),indices:tri.clone(),counts:[tri.len().to_u32()],parents:[up,0] }
+        assert shrink(move w,[0.01]) is .None
+    }
+}

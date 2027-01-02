@@ -855,7 +855,17 @@ pub fn Hud.draw(mut h:Hud,mut ui:Ui,wide:i32,high:i32) needs { GL } {
     if v[P_HURT]>0 { ui.shade(0.0,0.0,w,tall,true,fade(0xf0262cff,v[P_HURT].to_f32()*0.0075)) }
     if menu==MENU_NONE { h.indicator(mut ui) }
     if menu==MENU_NONE || menu==MENU_PAUSED { h.meters(mut ui,0.0,0.0,w,tall) }
-    if menu!=MENU_NONE { h.menu(mut ui,0.0,0.0,w,tall); ui.end(); return }
+    if menu!=MENU_NONE {
+        h.menu(mut ui,0.0,0.0,w,tall)
+        if menu>=MENU_PAUSED && menu<=MENU_CARD && !h.text[4].is_empty() {
+            let size=fitting(ui,.Bold,19.0,12.0,w-100.0,h.text[4])
+            let wide=ui.measure(.Bold,size,h.text[4])+40.0
+            ui.rect((w-wide)*0.5,tall-41.0,wide,36.0,14.0,0x0a1019f0)
+            ui.centre(.Bold,w*0.5,tall-16.0,size,GOLDEN,h.text[4])
+        }
+        ui.end()
+        return
+    }
     let y=tall-78.0
     if v[P_SAY]>0 && !h.text[5].is_empty() {
         let a=v[P_SAY].to_f32()/100.0

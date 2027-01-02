@@ -149,17 +149,17 @@ static int update_setup(void) {
     return tail[strspn(tail," \t\r\n")]?UPDATE_PEM:UPDATE_READY;
 }
 
-static int settings_key(SDL_Keycode k) {
+static int settings_key(SDL_Keycode k,bool shift) {
     if(k==SDLK_ESCAPE) return options_ui.menu?DISMISS_MENU:CANCEL;
     if(options_ui.menu) {
         if(k==SDLK_UP || k==SDLK_DOWN) return HIGHLIGHT_THEME;
-        if(k==SDLK_RETURN) return options_ui.highlight?SET_PROOF:SET_INK;
+        if(k==SDLK_RETURN || k==SDLK_KP_ENTER) return options_ui.highlight?SET_PROOF:SET_INK;
         return k==SDLK_T?DISMISS_MENU:0;
     }
-    if(k==SDLK_QUESTION || k==SDLK_SLASH) return KEYS;
+    if(k==SDLK_SLASH && !shift) return KEYS;
+    if(k==SDLK_TAB && shift) return s.settings==SETTINGS?UPDATES:s.settings-1;
     if(k==SDLK_TAB) return s.settings==UPDATES?SETTINGS:s.settings+1;
     if(k>=SDLK_1 && k<=SDLK_3) return SETTINGS+(int)(k-SDLK_1);
-    if(k==SDLK_F12) return s.proof?SET_INK:SET_PROOF;
     if(s.settings==SETTINGS) {
         if(k==SDLK_T) return THEME_MENU;
         if(k==SDLK_W) return TOGGLE_START;
@@ -197,8 +197,10 @@ static int settings_action(int a) {
         s.proof=theme.light=a==SET_PROOF;
         options_ui.message=theme.override?"Temporary theme override is active.":
                            store_theme()?"Theme saved.":"Theme changed for this session only.";
+    } else if(a>=SIZE_DOWN && a<=SIZE_USUAL) {
+        options_ui.message=size_step(a)?"Preferences saved.":"Changes apply to this session only.";
     } else if(a==COPY_LIBRARY || a==COPY_VERSION) {
-        const char *text=a==COPY_LIBRARY?s.directory:"Parallax Studio 0.1.0-beta.3 / Blood 0.0.26";
+        const char *text=a==COPY_LIBRARY?s.directory:"Parallax Studio 0.1.0-beta.4 / Blood 0.0.26";
         options_ui.message=SDL_SetClipboardText(text)?
             (a==COPY_LIBRARY?"Library path copied.":"Version copied."):"Clipboard unavailable.";
     } else if(s.settings==UPDATES && (a==CHECK_SETUP || a==PICK_FEED)) {
@@ -211,10 +213,6 @@ static int settings_action(int a) {
         else if(a==SPEED_DOWN && prefs.speed>1) prefs.speed--;
         else if(a==SPEED_UP && prefs.speed<8) prefs.speed++;
         else if(a==RESET_CAMERA) { prefs.speed=4; prefs.invert=false; }
-        else if(a>=SIZE_DOWN && a<=SIZE_USUAL) {
-            options_ui.message=size_step(a)?"Preferences saved.":"Changes apply to this session only.";
-            return 0;
-        }
         else return 0;
         options_ui.message=write_prefs()?"Preferences saved.":"Changes apply to this session only.";
     }
@@ -267,7 +265,7 @@ static void general_page(float x,float y) {
     char value[12];
     SDL_snprintf(value,sizeof value,"%d%%",prefs.size);
     clipped(x,y+183,400,13,p->muted,interface_full() && prefs.size>=100?"This window has no room for larger panels.":
-        with_keys("{size-up} and {size-down} work everywhere. {size-usual} is 100%."));
+        with_keys("{size-up} to enlarge, {size-down} to shrink. {size-usual} resets."));
     settings_step(x+415,y+155,value,prefs.size>75?SIZE_DOWN:0,prefs.size<200?SIZE_UP:0);
     y+=62;
     bold(x,y+162,16,p->text,"Show welcome at startup");
@@ -301,12 +299,12 @@ static void about_page(float x,float y) {
     ui_rect(x,y+91,598,153,6,charcoal.canvas);
     palette_ui=&charcoal;
     lockup(x+30,y+129,220);
-    mono(x+76,y+177,12,charcoal.muted,"STUDIO    BETA 3");
+    mono(x+76,y+177,12,charcoal.muted,"STUDIO    BETA 4");
     ui_rect(x+282,y+123,1,87,0,charcoal.line);
     mono(x+324,y+112,11,charcoal.muted,"BUILT IN");
     blood(x+320,y+135,217);
     palette_ui=p;
-    bold(x,y+282,18,p->text,"Parallax in Blood  /  Beta 3");
+    bold(x,y+282,18,p->text,"Parallax in Blood  /  Beta 4");
     label(x,y+317,15,p->muted,"A 3D game engine and scene editor for Blood projects.");
     ui_rect(x,y+371,598,1,0,p->line);
     mono(x,y+397,12,p->accent,"TOOLCHAIN");
@@ -318,7 +316,7 @@ static void updates_page(float x,float y) {
     const StudioPalette *p=palette_ui;
     bool ready=options_ui.update==UPDATE_READY;
     mono(x,y+94,12,p->accent,"RUNNING ENGINE");
-    bold(x,y+120,20,p->text,"Parallax Studio 0.1.0-beta.3");
+    bold(x,y+120,20,p->text,"Parallax Studio 0.1.0-beta.4");
     const char *base=SDL_GetBasePath();
     // Keep the slot name visible even with a long installation prefix.
     if(base && ui_width(14,base)>598) {

@@ -1,6 +1,20 @@
 // Exercise the exact native import path without an OpenGL context.
 // Compile this translation unit alone with -ffunction-sections -fdata-sections
 // and link with -Wl,--gc-sections -lSDL3 -lm to omit all GL functions.
+#include "../graphics/gl_api.h"
+// Only the optional geometry path uses these test calls. Simulate a driver
+// rejecting a new buffer without needing a live OpenGL context.
+static GLuint generated,deleted,bound;
+static GLenum failure;
+static GLenum mock_error(void) { GLenum result=failure; failure=GL_NO_ERROR; return result; }
+static void APIENTRY make_buffer(GLsizei n,GLuint *id) { if(n==1) *id=++generated; }
+static void APIENTRY drop_buffer(GLsizei n,const GLuint *id) { if(n==1) deleted=*id; }
+static void APIENTRY bind_buffer(GLenum target,GLuint id) { if(target==GL_ARRAY_BUFFER) bound=id; }
+static void APIENTRY give_buffer(GLenum target,GLsizeiptr n,const void *data,GLenum mode) {
+    if(target!=GL_ARRAY_BUFFER || !bound || !n || !data || mode!=GL_STATIC_DRAW) failure=GL_INVALID_OPERATION;
+}
+PxGL px_gl={.GenBuffers=make_buffer,.DeleteBuffers=drop_buffer,.BindBuffer=bind_buffer,.BufferData=give_buffer};
+#define glGetError mock_error
 #include "../graphics/material.c"
 
 // Single unfiltered RGBA row. Non-opaque first pixel detects premultiplication.
@@ -173,6 +187,30 @@ int main(void) {
     prop_close();
     CHECK(height_count==0);
     CHECK(prop_override(0,1)==-1 && prop_override(1,0)==-1);
+    // Omitting the hidden first-person body must preserve the pose and
+    // tint of a visible character that uses the very same model.
+    float bodies[48]={0};
+    const unsigned char which[]={HIDDEN_ROW,1,0};
+    const GLuint dye[]={3,4,5};
+    int each[THINS+1]={0};
+    bodies[16+12]=20; bodies[32+12]=30;
+    const float *visible=sort_rows(bodies,which,3,3,dye,12,each);
+    CHECK(each[0]==1 && each[1]==1 && visible[12]==30 && visible[28]==20);
+    CHECK(visible[3]==6 && visible[11]==14 && visible[19]==5 && visible[27]==13);
+    CHECK(px_thin_rows(which,3)==0 && px_thin_rows((const unsigned char[]){4},1)<0);
+    CHECK(px_thin_rows(NULL,0)==0);
+    Asset *a=&assets[0];
+    a->floats=24; a->mesh.count=3; a->part_count=0;
+    const unsigned list[]={0,1,2,0,1,2};
+    const int counts[]={3,3};
+    CHECK(px_thin(0,counts,1,list,3)<0 && !generated);
+    a->part_count=1;
+    failure=GL_OUT_OF_MEMORY;
+    CHECK(px_thin(0,counts,1,list,3)<0 && !a->thins && !a->thin && deleted==1);
+    CHECK(px_thin(0,counts,1,list,3)==0 && a->thins==1 && a->thin==2);
+    failure=GL_OUT_OF_MEMORY;
+    CHECK(px_thin(0,counts,2,list,6)<0 && a->thins==1 && a->thin==2 && deleted==3);
+    CHECK(px_thin(0,counts,2,list,6)==0 && a->thins==2 && a->thin==4 && deleted==2);
     puts("Material import passed | RGBA PNG, baseline and progressive JPEG, bounds, overrides, actors and joints");
     return 0;
 }

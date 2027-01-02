@@ -261,7 +261,7 @@ priv fn plant_paint(mut s:PlantStroke,p:Plants,mut j:Journey,h:RegionHost,dabs:V
     let new:Vec<FarEdit> = []
     let more:Vec<(i32,i32)> = []
     if s.habits.is_empty() { return new }
-    let id=std.num.max(FAR_NEW,j.editor.far_next)
+    let id=far_first(j,h)
     let rng=std.rand.seeded(id.to_u64()*7919u64+17u64)
     let place=p.on==PLANT_PLACE
     let r=p.wide.to_f64()
@@ -283,6 +283,7 @@ priv fn plant_paint(mut s:PlantStroke,p:Plants,mut j:Journey,h:RegionHost,dabs:V
             let t=plant_thing(h,j,p,k,x,z,mut rng)
             let why=far_refusal(h,FarThing {},t,mut more)
             if !why.is_empty() { s.why=move why; want-=1; continue }
+            if new.len()>=(ID_LIMIT-id).to_u64() { s.why=far_id_problem(h,new.len()+1); return [] }
             new.push(FarEdit { id:id+new.len().to_i32(),like:k.like,now:t })
             spots.push((x,z))
             want-=1

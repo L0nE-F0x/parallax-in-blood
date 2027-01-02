@@ -87,8 +87,8 @@ static struct {
     int parents[PROP_LIMIT],nbranches,nrows,nactive,node_edit;
     bool tree_dirty,reveal,bad_text,none;
     char node_text[40];
-    int kind, grid, mode, tab, selected, count, pending, scroll, page, slot;
-    bool external, dirty, wire, naming, harbor, drag, focus_lost, classic, circuit, salvage, tempest, picked_world;
+    int kind, grid, mode, tab, selected, count, pending, choice, scroll, page, slot;
+    bool external, dirty, draft, wire, naming, harbor, drag, focus_lost, classic, circuit, salvage, tempest, picked_world;
     char game[80];
     int site[10], site_state;
     float outline[384];
@@ -96,7 +96,7 @@ static struct {
     float goal[8];
     Shelf shelf;
     bool menu_keyboard;
-    int menu_slot,tree_fit,tight,starter,menu,menu_at,following;
+    int menu_slot,tree_fit,tight,starter,menu,menu_at,menu_from,following;
     char tight_text[48];
     float menu_x[7],menu_y[7];
     int own,asking; // the game in the Hub that a menu or a question is about
@@ -109,7 +109,7 @@ static struct {
     bool samples, options, proof, welcome;
     int settings;
     bool maximized,replace_value,invalid_number;
-    bool far_number; // the number belongs to a thing of the large world
+    bool far_number,number_from_focus; // large-world units and keyboard return
     int number,values[4],entered,entered_axis,disabled;
     Docks docks;
     bool docks_loaded;
@@ -121,8 +121,9 @@ static struct {
     float axis_x[3],axis_y[3],start_x,start_y,rate_x,rate_y;
     int place[4]; // X, height, Z and rotation of the pivot, as shown
     float ring[6],held_ring[6],angle,turned,swept,turn_last; // centre, then what one unit along x and z is on screen
-    int undo,redo;
-    unsigned heard; // messages so far
+    int undo,redo,revision;
+    enum { NORMAL_NOTICE, UNDO_TIP, EXPIRED_TIP } notice;
+    unsigned heard,play_intro; // messages so far, and the notice at the start of Play
     float scale,w,h,mx,my;
     int vx,vy,vw,vh;
     int invitation; char invite_lines[512];
@@ -130,14 +131,16 @@ static struct {
     int review[12],review_scroll,review_folded; char review_lines[1536]; bool review_maximized;
     char name[129], root[4096], label[PROP_SLOTS][256], title[PROP_SLOTS][256], log[4][256];
     char path[4096], projects[128][128], input[36], directory[4096];
+    const char *name_issue;
+    int previous_starter;
     int nprojects, nhits;
     Hit hits[512];
     SDL_Window *window;
     SDL_Process *task;
     int task_id,build_target;
-    char web_result[256], web_mode[32], web_role[40], web_issue[64];
+    char export_result[256], web_mode[32], web_role[40], web_issue[64];
     int saved_format, saved_backend, web_format, web_backend;
-    size_t web_used;
+    size_t export_used;
     unsigned long long last;
 } s;
 #include "studio_theme.h"
@@ -173,6 +176,7 @@ static bool copy(char *dst,size_t cap,const char *v,size_t n) {
 // waiting on a second writer. Win32 currently uses the project byte recheck.
 static int build_lock=-1;
 static bool web_task(int id) { return id==BUILD_WEB || id==PLAY_WEB; }
+static bool export_task(int id) { return id==BUILD || web_task(id); }
 int px_world_edit(const char *root,size_t a,const char *scene,size_t b,const char *wish,size_t c,char *out,size_t n);
 static int project_lock(const char *path,size_t length,bool shared) {
     char dir[4096];
@@ -235,8 +239,14 @@ int px_message(const char *v,size_t n) {
     if(strchr(s.log[0],'{')) SDL_strlcpy(s.log[0],with_keys(s.log[0]),sizeof s.log[0]);
     fprintf(stderr,"Studio | %s\n",s.log[0]);
     s.last=SDL_GetTicks();
+    s.notice=NORMAL_NOTICE;
     s.heard++;
     return 0;
+}
+// The action explains the step just installed. Keep the Console entry
+// after another edit or Undo, and let any later message stand on its own.
+void px_undo_tip(const char *v,size_t n) {
+    if(!px_message(v,n)) s.notice=UNDO_TIP;
 }
 static void notice(const char *msg) { px_message(msg,strlen(msg)); }
 static SDL_EnumerationResult SDLCALL collect(void *user,const char *dir,const char *name) {
@@ -334,8 +344,17 @@ int px_site(const int *v,size_t n,const float *outline,size_t length) {
 }
 
 void px_changed(int value) { s.external=value!=0; }
-void px_panel(int mode,int dirty,int undo,int redo,int slot) {
+void px_draft_available(int value) { s.draft=value!=0; }
+static bool draft_ready(void) {
+    return s.kind==2 && *s.root && !s.mode && !s.review[0] && s.draft && !s.dirty && !s.external && !s.task;
+}
+void px_panel(int mode,int dirty,int undo,int redo,int revision,int slot) {
     if(s.dirty && !dirty && shot_due==0) shot_due=2; // just saved
+    if(dirty) s.draft=false; // Never advertise this session's own working copy.
+    if(!s.mode && mode==1) s.play_intro=s.heard;
+    // A new step at the 64-entry limit keeps both history counts unchanged.
+    if(s.notice==UNDO_TIP && (revision!=s.revision || !dirty)) s.notice=EXPIRED_TIP;
+    s.revision=revision;
     s.mode=mode; s.dirty=dirty!=0; s.undo=undo; s.redo=redo;
     s.slot=(unsigned)slot<PROP_SLOTS?slot:0;
     if(s.none!=(slot<0)) s.tree_dirty=true;
@@ -424,6 +443,7 @@ static void blood(float x,float y,float w);
 void studio_close(void) {
     release_cursors();
     focus_clear();
+    focus_last=0;
     close_art();
     stop_painter();
     forget_shots();
@@ -716,11 +736,11 @@ static void property_row(float x,float y,const char *name,const char *buf,int le
     }
     label(x+(axis<0?0:10),y+5,14,palette_ui->muted,name);
     button(end-150,y,30,29,"−",s.mode?0:less,false);
-    button(end-30,y,30,29,"+",s.mode?0:more,false);
     bool writable=exact && !s.mode;
     horizon_well(end-116,y,82,29,writable && inside(end-116,y,82,29));
     if(writable) hit(end-116,y,82,29,exact);
     mono(end-75-ui_measure(UI_MONO,14,buf)/2,y+5,14,s.mode?0xb4bcc6ff:0xf5f5f3ff,buf);
+    button(end-30,y,30,29,"+",s.mode?0:more,false);
 }
 static void property(float x,float y,const char *name,int value,const char *unit,int less,int more) {
     int axis=less==128?0:less=='3'?1:less==130?2:less=='1'?3:-1;
@@ -911,10 +931,10 @@ static void handles(const float *at,float tall,const int *place,const float *eye
     ui_rect(px-w/2,below,w,27,5,s.proof?0xfffbf5fa:0x071520ed);
     mono(px-w/2+10,below+5,14,palette_ui->text,now);
 }
-#include "team.h"
 static void tour_mark(int action,float x,float y,float w,float h);
 #include "studio_sheet.h"
 #include "studio_levels.h"
+#include "team.h"
 #include "studio_search.h"
 #include "studio_nodes.h"
 #include "welcome.h"
@@ -929,6 +949,43 @@ static void tour_mark(int action,float x,float y,float w,float h);
 #include "studio_number.h"
 #include "studio_focus.h"
 #include "studio_browser.h"
+
+// Keep the focus inside questions about unsaved work. Only a deliberate
+// change of focus can select Discard. Import and update have separate guards.
+static int dialog_action(void) {
+    if(s.pending==ASK) return ANSWER+s.choice;
+    if(s.pending!=HOME && s.pending!=QUIT && s.pending!=RELOAD) return 0;
+    if(!s.choice) return CANCEL;
+    return s.pending==RELOAD && s.choice==1?COMBINE:DISCARD;
+}
+static void dialog_default(void) {
+    s.choice=s.pending==ASK?ask.main:s.pending==RELOAD?1:0;
+}
+static int dialog_key(const SDL_KeyboardEvent *e) {
+    SDL_Keycode key=e->key;
+    if(key==SDLK_ESCAPE) return CANCEL;
+    if(e->repeat || (e->mod&(SDL_KMOD_CTRL|SDL_KMOD_GUI|SDL_KMOD_ALT))) return 0;
+    if(key==SDLK_RETURN || key==SDLK_KP_ENTER || key==SDLK_SPACE) return dialog_action();
+    int n=s.pending==ASK?ask.n:s.pending==RELOAD?3:2;
+    if(key==SDLK_TAB || key==SDLK_LEFT || key==SDLK_RIGHT) {
+        bool back=key==SDLK_LEFT || (key==SDLK_TAB && (e->mod&SDL_KMOD_SHIFT));
+        s.choice=(s.choice+(back?n-1:1))%n;
+    }
+    return 0;
+}
+static void dialog_ring(void) {
+    int a=dialog_action();
+    if(!a || s.focus_lost) return;
+    for(int i=0;i<s.nhits;i++) if(s.hits[i].action==a) {
+        Hit r=s.hits[i];
+        key_ring(r.x,r.y,r.w,r.h,11);
+        return;
+    }
+}
+static bool recent_notice(void) {
+    return s.notice!=EXPIRED_TIP && !s.review[0] && *s.log[0] &&
+        ((s.task && export_task(s.task_id)) || SDL_GetTicks()-s.last<4500);
+}
 
 static void workspace(const int *c,const int *stats,const float *eye) {
     menu_camera(eye);
@@ -1003,7 +1060,7 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         ui_rect(scene_x,scene_floor-32,ui_measure(UI_MONO,13,buf)+24,32,6,s.proof?0xfffbf5fa:0x071520ed);
         mono(scene_x+12,scene_floor-25,13,palette_ui->accent,buf);
     }
-    if(!testing && !s.maximized && !s.handle) first_steps(scene_x,scene_floor,scene_floor-scene_y);
+    first_steps(scene_x,scene_floor,scene_floor-scene_y);
     if(!edit) ui_outline(vx+1,vy+1,s.vw/s.scale-2,s.vh/s.scale-2,2,2,palette_ui->warning);
 
     if(!s.maximized && !testing) {
@@ -1131,8 +1188,12 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         bool low=down+726+(can_start?47:0)>end;
         ui_rect(x,down+(low?553:563),257+wide,1,0,palette_ui->line);
         mono(x,down+(low?565:585),12,palette_ui->accent,"SURFACE");
-        if(held) SDL_snprintf(buf,sizeof buf,"The same on every %s",model_title(s.slot));
-        clipped(low?x+74:x,down+(low?563:614),(low?183:257)+wide,14,palette_ui->muted,held?buf:far?"It comes with the model.":"Select an object to change it.");
+        if(held) {
+            SDL_snprintf(buf,sizeof buf,"The same on every %s",model_title(s.slot));
+            if(ui_width(14,buf)>(low?183:257)+wide) SDL_strlcpy(buf,"Shared by model",sizeof buf);
+        }
+        clipped(low?x+74:x,down+(low?563:614),(low?183:257)+wide,14,palette_ui->muted,
+                held?buf:far?"From the model":low?"Select an object":"Select an object to change it.");
         if(held) {
             property(x,down+(low?593:647),"Roughness",10*prop_override(s.slot,0),"%",240,241);
             property(x,down+(low?629:687),"Metal",10*prop_override(s.slot,1),"%",242,243);
@@ -1186,24 +1247,34 @@ static void workspace(const int *c,const int *stats,const float *eye) {
     }
     palette_ui=&charcoal;
     ui_rect(0,s.h-30,s.w,30,0,palette_ui->canvas);
-    bool recent=!s.review[0] && ((s.task && web_task(s.task_id)) || SDL_GetTicks()-s.last<4500);
+    bool recent=recent_notice();
+    // Pausing immediately after Play must not leave the start instructions
+    // under the pause menu. Later messages, including save errors, still win.
+    bool paused=testing && s.mode==2;
+    if(paused && s.heard==s.play_intro) recent=false;
     float credit=footer_credit(s.w-17,s.h-24,13);
     ui_rect(credit-17,s.h-22,1,14,0,palette_ui->line);
     // Frame times belong to the Profiler. Everyone else wants to know if the
     // work is safe.
     if(s.tab==PROFILE-ASSETS) SDL_snprintf(buf,sizeof(buf),"CPU %.2f ms    GPU %.2f ms",stats[1]/1000.,stats[4]/1000.);
+    else if(draft_ready()) SDL_strlcpy(buf,s.following?"Follow paused  /  Local draft":"Local draft",sizeof buf);
     else if(s.following) SDL_strlcpy(buf,s.dirty?"Follow paused  /  Unsaved changes":
         s.following==2 || s.mode?"Follow paused":s.following==3?"Follow paused  /  Check files":
         s.external?"Following  /  Waiting":"Following edits",sizeof buf);
-    else SDL_strlcpy(buf,s.dirty?"Unsaved changes":saved?"Saved":"Ready",sizeof buf);
+    else SDL_strlcpy(buf,s.dirty?"Unsaved changes":s.external?"Changed on disk":saved?"Saved":"Ready",sizeof buf);
     float metrics=credit-34-ui_measure(UI_MONO,12,buf);
-    mono(metrics,s.h-24,12,s.tab==PROFILE-ASSETS?palette_ui->accent:s.dirty?palette_ui->warning:palette_ui->muted,buf);
-    clipped(17,s.h-24,metrics-40,13,recent || s.external?palette_ui->warning:palette_ui->muted,focus_active()?focus_hint():
+    mono(metrics,s.h-24,12,s.tab==PROFILE-ASSETS?palette_ui->accent:s.dirty || s.external || draft_ready()?palette_ui->warning:palette_ui->muted,buf);
+    bool menu_keys=s.menu && s.menu_keyboard;
+    clipped(17,s.h-24,metrics-40,13,(recent || s.external) && !menu_keys && !focus_active()?palette_ui->warning:palette_ui->muted,
+        menu_keys?"Arrows   Browse     Enter   Choose     Esc   Close menu":
+        focus_active()?focus_hint():
         s.docks.split?"Drag to resize     Release to apply     Esc to cancel":
         s.review[0]?s.review_lines+1280:
         recent?s.log[0]:
+        paused?with_keys("Paused     {play}   Resume     {stop}   Back to editor"):
         s.external && s.dirty?with_keys("Project changed on disk. Draft paused. Use Reload ({reload}) to combine scene edits."):
         s.external?with_keys("Project changed on disk. Reload ({reload}) to review the latest scene and models."):
+        draft_ready()?with_keys("Project menu     {recover}   Recover draft     {combine-draft}   Combine with newer edits"):
         with_keys(edit?s.maximized?"{expand}   Restore panels     {position}   Transform     {search}   Search     {play}   Play":
         multi?"Arrows   Move     {turn-left} / {turn-right}   Turn 90°     {group}   Group     Esc   Clear":
         "Shift-drag   Select a box     Right click   Menu     {position}   Position     {keys}   All shortcuts     {play}   Play":
@@ -1215,14 +1286,15 @@ static void workspace(const int *c,const int *stats,const float *eye) {
         s.nhits=0;
         ui_rect(0,0,s.w,s.h,0,0x020509bf);
         if(s.pending==RELOAD) {
-            x=s.w/2-254; float y=s.h/2-96;
-            horizon_panel(x,y,508,192,16);
-            bold(x+24,y+21,20,palette_ui->text,"Reload this scene?");
-            label(x+24,y+57,14,palette_ui->text,"Combine keeps independent edits as one undo step.");
-            label(x+24,y+81,14,palette_ui->muted,"Discard mine replaces your edits with the saved scene.");
-            button(x+24,y+123,112,42,"Cancel",CANCEL,false);
-            button(x+148,y+123,168,42,"Combine   Enter",COMBINE,true);
-            button(x+328,y+123,156,42,"Discard mine",DISCARD,false);
+            x=s.w/2-260; float y=s.h/2-112;
+            horizon_panel(x,y,520,224,16);
+            bold(x+24,y+20,21,palette_ui->text,"Reload this scene?");
+            label(x+24,y+60,15,palette_ui->text,"Combine keeps independent edits in one undo step.");
+            label(x+24,y+86,14,palette_ui->muted,"Discard mine replaces your edits with the saved scene.");
+            button(x+24,y+128,112,42,"Cancel",CANCEL,false);
+            button(x+152,y+128,172,42,"Combine",COMBINE,true);
+            button(x+340,y+128,156,42,"Discard mine",DISCARD,false);
+            label(x+24,y+189,13,palette_ui->muted,"Tab   Switch choice      Enter   Confirm      Esc   Cancel");
             return;
         }
         if(model_change(s.pending)) {
@@ -1233,12 +1305,16 @@ static void workspace(const int *c,const int *stats,const float *eye) {
             draw_widgets(&prompt);
             return;
         }
-        x=s.w/2-212; float y=s.h/2-96;
-        horizon_panel(x,y,424,192,16);
-        bold(x+25,y+26,20,palette_ui->text,"Discard unsaved changes?");
-        label(x+25,y+70,14,palette_ui->muted,"Cancel to return to your scene.");
-        button(x+24,y+123,169,42,"Cancel",CANCEL,true);
-        button(x+227,y+123,170,42,"Discard",DISCARD,false);
+        x=s.w/2-240; float y=s.h/2-112;
+        horizon_panel(x,y,480,224,16);
+        bold(x+24,y+20,21,palette_ui->text,s.pending==HOME?"Leave for the Hub?":"Quit Studio?");
+        clipped(x+24,y+60,432,15,palette_ui->text,*s.name?s.name:"Current scene");
+        clipped(x+24,y+86,432,14,palette_ui->muted,s.external?"Unsaved edits. Return to combine them with the saved scene.":
+                saved?with_keys("Unsaved edits. Return to save with {save} before leaving."):
+                      "Leaving this sample discards your edits.");
+        button(x+24,y+128,208,42,"Keep editing",CANCEL,true);
+        button(x+248,y+128,208,42,"Discard changes",DISCARD,false);
+        label(x+24,y+189,13,palette_ui->muted,"Tab   Switch choice      Enter   Confirm      Esc   Return");
     }
 }
 bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye) {
@@ -1250,6 +1326,7 @@ bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye
     palette_ui=body_palette();
     tour_mark(0,0,0,0,0);
     fill_outside();
+    if(s.kind==1) first.on=false; // Opening a different file must not resume a starter's guide.
     if(s.welcome) landing();
     else if(s.kind==1) hub();
     else workspace(config,stats,eye);
@@ -1268,6 +1345,7 @@ bool studio_draw(int w,int h,const int *config,const int *stats,const float *eye
     if(s.searching) search_draw();
     if(s.pending==UPDATE) update_confirm();
     if(s.pending==ASK) ask_draw();
+    dialog_ring();
     if(s.number) number_draw();
     if(s.node_edit) node_dialog();
     if(!focus_active() && !s.node_edit && !s.number && !sheet.field && !s.docks.split) hover_help();
@@ -1309,7 +1387,10 @@ static void task(int id) {
     }
     const char *args[18]={py,"-I","-B",tool};
     if(id==NEW) {
-        if(SDL_snprintf(s.path,sizeof(s.path),"%s/%s",s.directory,s.input)>=(int)sizeof(s.path)) return;
+        if(SDL_snprintf(s.path,sizeof(s.path),"%s/%s",s.directory,s.input)>=(int)sizeof(s.path)) {
+            notice("Project path too long. Use a shorter name or games folder.");
+            return;
+        }
         args[4]="new"; args[5]=s.path; args[6]="--template"; args[7]=s.starter?starters[s.starter-1].kind:s.tempest?"tempest":s.salvage?"salvage":s.circuit?"circuit":s.harbor?"harbor":"blank";
         args[8]="--world"; args[9]=!s.options || s.starter?"grid":s.region==2?"ember":s.region==1?"rime":"aster";
         args[10]="--look"; args[11]=s.options && s.classic?"classic":"cinematic";
@@ -1320,12 +1401,11 @@ static void task(int id) {
     } else if(id==SOUND_FILE) {
         SDL_snprintf(number,sizeof number,"%d",sound_id);
         args[4]=s.root; args[5]=s.path; args[6]=sound_id?"--id":"--kind"; args[7]=sound_id?number:kinds[sound_kind];
-    } else if(id==BUILD) args[4]=s.root;
+    } else if(id==BUILD) { args[4]=s.root; args[5]="--studio"; }
     else if(web_task(id)) {
         args[4]="web"; args[5]=s.root; args[6]="--studio";
         if(id==PLAY_WEB) args[7]="--preview";
         else if(s.web_format) { args[7]="--format"; args[8]=s.web_format==1?"html":"folder"; }
-        s.web_used=0;
     } else {
         const char *key=SDL_getenv("PARALLAX_UPDATE_KEY"),*home=SDL_getenv("PARALLAX_HOME");
         if(!key || !*key || !home || !*home) {
@@ -1335,7 +1415,8 @@ static void task(int id) {
         args[4]="update"; args[5]="--feed"; args[6]=s.path; args[7]="--home"; args[8]=home;
         args[9]="--public-key"; args[10]=key; args[11]="--apply";
     }
-    s.task=SDL_CreateProcess(args,web_task(id) || id==SOUND_FILE);
+    if(export_task(id)) s.export_used=0;
+    s.task=SDL_CreateProcess(args,export_task(id) || id==SOUND_FILE);
     s.task_id=id;
     if(id==UPDATE) {
         settings_action(UPDATES);
@@ -1343,7 +1424,8 @@ static void task(int id) {
         return;
     }
     notice(!s.task?"Tool unavailable. Check Python 3.":id==PLAY_WEB?"Preparing web preview...":
-           id==BUILD_WEB?"Exporting web player...":"Working...");
+           id==BUILD_WEB?"Exporting web player...":id==BUILD?"Exporting desktop game...":
+           id==NEW?"Creating project...":"Working...");
 }
 
 // Let tools/studio_world.py save changes of the large world. It reads them as
@@ -1399,19 +1481,19 @@ int px_adopt(const char *source,size_t a,const char *target,size_t b,const char 
     return fits?(int)used:-1;
 }
 
-// px web --studio writes a short ASCII line. Drain stdout incrementally so
+// Both exporters write a short ASCII line for --studio. Drain stdout incrementally so
 // even a noisy or mismatched SDK cannot fill its pipe and block the editor.
-static void web_read(void) {
+static void export_read(void) {
     SDL_IOStream *pipe=SDL_GetProcessOutput(s.task);
     if(!pipe) return;
     char chunk[1024];
     for(int i=0;i<16;i++) {
         size_t got=SDL_ReadIO(pipe,chunk,sizeof(chunk));
         if(!got) break;
-        size_t room=sizeof(s.web_result)-s.web_used;
+        size_t room=sizeof(s.export_result)-s.export_used;
         size_t n=got<room?got:room;
-        if(n) memcpy(s.web_result+s.web_used,chunk,n);
-        s.web_used+=n;
+        if(n) memcpy(s.export_result+s.export_used,chunk,n);
+        s.export_used+=n;
     }
 }
 // Accept one SDK-generated basename. The child never supplies a URL or an
@@ -1455,19 +1537,25 @@ static bool web_preview(const char *name) {
     notice(message);
     return true;
 }
-static void web_notice(int status) {
-    size_t n=s.web_used;
-    bool preview=s.task_id==PLAY_WEB && !status;
-    if(n && n<sizeof s.web_result && s.web_result[n-1]=='\n') {
-        if(--n && s.web_result[n-1]=='\r') n--;
-        s.web_result[n]=0;
+static void export_notice(int status) {
+    size_t n=s.export_used;
+    bool desktop=s.task_id==BUILD,preview=s.task_id==PLAY_WEB && !status;
+    if(n && n<sizeof s.export_result && s.export_result[n-1]=='\n') {
+        if(--n && s.export_result[n-1]=='\r') n--;
+        s.export_result[n]=0;
         bool valid=n>0;
-        for(size_t i=0;i<n;i++) if(s.web_result[i]<' ' || s.web_result[i]>'~') valid=false;
-        const char *prefix=status?"Web export failed. ":preview?"Preview builds/":"Exported builds/";
-        if(valid && SDL_strncmp(s.web_result,prefix,strlen(prefix))==0) {
-            if(!preview) { notice(s.web_result); return; }
-            if(web_preview(s.web_result+strlen(prefix))) return;
+        for(size_t i=0;i<n;i++) if(s.export_result[i]<' ' || s.export_result[i]>'~') valid=false;
+        const char *prefix=status?(desktop?"Desktop export failed. ":"Web export failed. "):
+                                  preview?"Preview builds/":"Exported builds/";
+        if(valid && SDL_strncmp(s.export_result,prefix,strlen(prefix))==0) {
+            if(!preview) { notice(s.export_result); return; }
+            if(web_preview(s.export_result+strlen(prefix))) return;
         }
+    }
+    if(desktop) {
+        notice(status?"Desktop export failed. Check the project and terminal log.":
+                      "Desktop export finished. Check the project's builds folder.");
+        return;
     }
     notice(preview?"Could not verify the preview file. Check this project's builds folder.":
            status?"Web export failed. Check the SDK and terminal log.":"Web player exported to the project's builds folder.");
@@ -1501,7 +1589,7 @@ static int activate(int a) {
         if(s.pending==RELOAD && a==COMBINE) { s.pending=0; s.nhits=0; return COMBINE; }
         if(s.pending==UPDATE && a==CONFIRM) { s.pending=0; s.nhits=0; task(UPDATE); return 0; }
         if(a==DISCARD && model_change(s.pending) && s.external) return 0;
-        if(a==DISCARD && s.pending!=UPDATE) { int v=s.pending; s.pending=0; return v; }
+        if(a==DISCARD && s.pending!=UPDATE) { int v=s.pending; s.pending=0; s.nhits=0; return v; }
         if(a==CANCEL || a==QUIT) { s.pending=0; s.nhits=0; }
         return 0;
     }
@@ -1569,7 +1657,7 @@ static int activate(int a) {
         s.drag=false;
         a=settings_action(a);
         if(a==UPDATE) { choose(UPDATE); return 0; }
-        if(a!=QUIT) return 0;
+        if(a!=QUIT && a!=KEYS) return 0;
     }
     if(s.kind==1 && !s.naming) {
         if(a==SHOW_WELCOME) {
@@ -1585,7 +1673,8 @@ static int activate(int a) {
     if(s.naming) {
         if(a>=STARTER && a<=STARTER+STARTERS) { s.starter=a-STARTER; return 0; }
         if(a==OPTIONS) {
-            s.starter=0;
+            if(!s.options) s.previous_starter=s.starter;
+            s.starter=s.options?s.previous_starter:0;
             s.options=!s.options;
             s.harbor=s.circuit=s.tempest=s.salvage=s.classic=s.picked_world=false;
             s.region=0;
@@ -1600,13 +1689,22 @@ static int activate(int a) {
         }
         else if(a>=REGION && a<REGION+3) { s.region=a-REGION; s.picked_world=true; }
         else if(a==LOOK) s.classic=!s.classic;
-        else if(a==CONFIRM && !s.task && (*s.input || s.starter)) {
-            if(!*s.input && !free_name(s.input,sizeof s.input,starters[s.starter-1].name)) return 0;
+        else if(a==CONFIRM && !s.task && !s.name_issue && (*s.input || s.starter)) {
+            if(!*s.input && !free_name(s.input,sizeof s.input,starters[s.starter-1].name)) {
+                notice("The suggested names are taken. Type a project name.");
+                return 0;
+            }
             task(NEW);
         }
         return 0;
     }
-    if((a==HOME || a==QUIT || a==RELOAD) && s.dirty) { s.pending=a; return 0; }
+    if((a==HOME || a==QUIT || a==RELOAD) && s.dirty) {
+        s.pending=a; s.nhits=0; s.drag=false;
+        dialog_default();
+        return 0;
+    }
+    if(a==FIRST_CARD) return 0;
+    if(a==FIRST_PICK) return '\t'; // The same selection command as Next object.
     if(a==FIRST_CLOSE) { first.on=false; s.nhits=0; return 0; }
     if(a==THEME) {
         theme.light=s.proof=!s.proof;
@@ -1638,18 +1736,14 @@ static int activate(int a) {
         s.guide=a==CONNECT?99:1; s.nhits=0; s.copied=0; s.drag=false;
         return 0;
     }
-    if(a>STARTER && a<=STARTER+STARTERS && s.kind==1) {
-        // One click from the Hub to a finished game in the editor.
-        if(s.task) return 0;
-        s.starter=a-STARTER;
-        s.options=false;
-        if(free_name(s.input,sizeof s.input,starters[s.starter-1].name)) task(NEW);
-        return 0;
-    }
-    if(a==NEW) {
-        s.naming=true; s.nhits=0; s.starter=0;
+    if(a==NEW || (a>STARTER && a<=STARTER+STARTERS && s.kind==1)) {
+        s.starter=a==NEW?0:a-STARTER;
         s.options=s.harbor=s.circuit=s.tempest=s.salvage=s.classic=s.picked_world=false;
         s.region=0;
+        // A Hub starter goes straight to the editor. If the suggestions
+        // are taken, keep the same game selected and let the creator name it.
+        if(s.starter && free_name(s.input,sizeof s.input,starters[s.starter-1].name)) { task(NEW); return 0; }
+        s.naming=true; s.nhits=0; s.name_issue=NULL;
         *s.input=0;
         *s.log[0]=0;
         SDL_StartTextInput(s.window);
@@ -1700,10 +1794,11 @@ static int activate(int a) {
     if(stale_import(a)) return 0;
     if(a==OPEN || a==REVIEW_OPEN || in_slots(a,IMPORT_A)) { choose(a); return 0; }
     if(a==FORGE_ADD) { s.pending=a; return 0; }
-    if(a==BUILD || web_task(a)) {
+    if(export_task(a)) {
         if(s.kind!=2 || !*s.root || s.mode || build_lock>=0 || (web_task(a) && !s.grid)) return 0;
-        if(s.external) notice("Reload the updated project before building.");
-        else if(s.dirty) notice(a==PLAY_WEB?"Save your scene before previewing.":"Save your scene before building.");
+        if(s.external) notice(s.dirty?"Project changed. Use Reload ({reload}) to combine edits before exporting.":
+                                     "Project changed. Reload ({reload}) before exporting.");
+        else if(s.dirty) notice(a==PLAY_WEB?"Save your scene before previewing.   {save}":"Save your scene before building.   {save}");
         else {
             build_lock=project_lock(s.root,strlen(s.root),true);
             if(build_lock>=0) {
@@ -1794,10 +1889,17 @@ static int typed_then(const SDL_Event *e) {
     // Names are checked here, and Blood confirms them with a message.
     later.always=s.node_edit!=0;
     if(sheet.field) a=sheet_done(true);
-    else if(s.number) a=number_action(number_valid(&value) && value!=number_now()?CONFIRM:CANCEL);
-    else {
+    else if(s.number) {
+        // A shortcut must never silently discard the field and save or play
+        // the old value. Leave invalid input in place for correction or Esc.
+        bool valid=number_valid(&value);
+        if(!valid && e->type==SDL_EVENT_KEY_DOWN) return 0;
+        a=number_action(valid && value!=number_now()?CONFIRM:CANCEL);
+    } else {
+        bool valid=node_valid();
+        if(!valid && e->type==SDL_EVENT_KEY_DOWN) return 0;
         const SceneNode *n=&s.nodes[s.selected];
-        a=node_action(node_valid() && strcmp(s.node_text,s.node_edit==RENAME_NODE?n->name:n->group)?CONFIRM:CANCEL);
+        a=node_action(valid && strcmp(s.node_text,s.node_edit==RENAME_NODE?n->name:n->group)?CONFIRM:CANCEL);
     }
     later.e=*e; later.on=true; later.heard=s.heard;
     return a;
@@ -1818,39 +1920,62 @@ static int hotkey(const SDL_KeyboardEvent *e) {
     }
     int focused;
     if(focus_key(e,&focused)) return focused;
+    if(dialog_action()) return dialog_key(e);
     SDL_Keycode k=e->key;
     bool ctrl=(e->mod&(SDL_KMOD_CTRL|SDL_KMOD_GUI))!=0;
-    if(board.open) {
-        if(k==SDLK_ESCAPE || k==SDLK_F4) return CANCEL;
-        if(k==SDLK_LEFT || k==SDLK_RIGHT) return k==SDLK_LEFT?TEAM_PREV:TEAM_NEXT;
-        if(k==SDLK_PAGEUP || k==SDLK_PAGEDOWN) return k==SDLK_PAGEUP?TEAM_UP:TEAM_DOWN;
-        if(k>='1' && k<='3') return TEAM_OLD+(int)k-'1';
-        return k==SDLK_R?TEAM_REFRESH:0;
-    }
+    if(board.open) return team_key(e);
     if(s.node_edit) return node_key(k,ctrl);
     if(s.number) return number_key(k,ctrl);
     if(sheet.field) return sheet_key(k,ctrl,(e->mod&SDL_KMOD_SHIFT)!=0);
     if(sheet.picking && k==SDLK_ESCAPE) return SHEET_ESC;
     if(s.searching) return search_key(k,ctrl);
-    if(s.settings) return settings_key(k);
+    if(s.settings) {
+        // Settings has its own single-key controls. Only match the advertised
+        // Studio commands here, without running scene shortcuts or their guards.
+        if(!options_ui.menu) {
+            Chord c=pressed(e);
+            load_keys();
+            for(int i=0;i<SHORTCUTS;i++) {
+                int a=shortcuts[i].action;
+                if(a!=KEYS && a!=THEME && !(a>=SIZE_DOWN && a<=SIZE_USUAL)) continue;
+                if(c.key && (same_chord(bound[i].now[0],c) || same_chord(bound[i].now[1],c)))
+                    return a==THEME?(s.proof?SET_INK:SET_PROOF):a;
+            }
+        }
+        if(ctrl && k!=SDLK_ESCAPE) return 0;
+        return settings_key(k,(e->mod&SDL_KMOD_SHIFT)!=0);
+    }
     if(s.guide==99) return direct_key(k);
     if(s.guide==KEYS_PAGE) return keys_key(e);
     if(s.guide) return tour_key(k);
-    if(s.menu && menu_key(k)) return menu_key(k);
+    if(s.menu) {
+        int command=menu_key(k,(e->mod&SDL_KMOD_SHIFT)!=0);
+        if(command) return command;
+    }
     if(k==SDLK_ESCAPE) return s.pending || s.naming ? CANCEL : s.mode ? STOP : s.tab==5 && s.changes[14]?1054:s.kind==1?QUIT:
         s.maximized?MAXIMIZE:far_on() && far_thing.many>1?BRUSH_ESC:s.nactive>1?ENTITY+s.selected:HOME;
-    if(s.pending==ASK) return k==SDLK_RETURN || k==SDLK_KP_ENTER?ANSWER+ask.main:0;
-    if(s.pending==RELOAD && (k==SDLK_RETURN || k==SDLK_KP_ENTER)) return COMBINE;
     if(s.pending) return k==SDLK_RETURN && model_change(s.pending)?DISCARD:0;
     if(s.naming) {
-        if(k==SDLK_BACKSPACE && *s.input) s.input[strlen(s.input)-1]=0;
+        if(ctrl && k==SDLK_V && s.asking!=TRASH_GAME) {
+            char *text=SDL_GetClipboardText();
+            if(text && *text) game_type(text);
+            else s.name_issue="Nothing to paste. Type a project name.";
+            SDL_free(text);
+            return 0;
+        }
+        if(k==SDLK_BACKSPACE) {
+            if(*s.input) s.input[ctrl?0:strlen(s.input)-1]=0;
+            s.name_issue=NULL;
+            *s.log[0]=0;
+        }
         if(s.asking) return k==SDLK_RETURN || k==SDLK_KP_ENTER?CONFIRM:0;
         if(!s.options && (k==SDLK_UP || k==SDLK_DOWN)) return STARTER+(s.starter+(k==SDLK_DOWN?1:STARTERS))%(STARTERS+1);
         if(!s.options && (k==SDLK_LEFT || k==SDLK_RIGHT || k==SDLK_TAB)) return OPTIONS;
+        if(k==SDLK_TAB && (e->mod&SDL_KMOD_SHIFT)) return OPTIONS;
         if(k==SDLK_TAB) { bool blank=!s.harbor && !s.circuit && !s.salvage && !s.tempest; s.tempest=s.salvage; if(!s.picked_world) s.region=s.tempest?1:0; s.salvage=s.circuit; s.circuit=s.harbor; s.harbor=blank; }
         if(k==SDLK_LEFT || k==SDLK_RIGHT) { s.picked_world=true; s.region=(s.region+(k==SDLK_RIGHT?1:2))%3; }
         if(s.options && k==SDLK_F2) s.classic=!s.classic;
-        return k==SDLK_RETURN?CONFIRM:0;
+        return k==SDLK_RETURN || k==SDLK_KP_ENTER?CONFIRM:0;
     }
     if(s.kind==1) {
         int a=shortcut(pressed(e),ON_HUB);
@@ -2065,7 +2190,8 @@ int px_studio_state(int what) {
                    levels.n?levels.at+1:1,levels.n,s.pending==ASK,
                    s.tree_fit,s.shelf.fit,(int)(100.f*s.vw*s.vh/(s.w*s.h*s.scale*s.scale)),(int)roundf(s.scale*100),(int)s.docks.panel[0],
                    s.place[0],s.place[1],s.place[2],s.place[3],focused_action,s.shelf.first,s.following,s.external,s.changes[1],s.changes[0],s.tab,
-                   s.review[0],s.review[1],s.review[2],s.review[3],s.review[4],s.review[5],s.mode,s.selected,s.review[6],s.invitation,s.review[11],far_thing.id,far_on()?far_thing.many:0,far_world.count,brush.mode};
+                   s.review[0],s.review[1],s.review[2],s.review[3],s.review[4],s.review[5],s.mode,s.selected,s.review[6],s.invitation,s.review[11],far_thing.id,far_on()?far_thing.many:0,far_world.count,brush.mode,
+                   s.task!=NULL,dialog_action(),direct.reader!=NULL,draft_ready(),recent_notice()};
     return (unsigned)what<SDL_arraysize(v)?v[what]:-1;
 }
 // Another program ends Studio: the desktop at logout, or kill. No question can
@@ -2108,23 +2234,27 @@ int studio_input(SDL_Window *window,float *delta) {
     }
     if(team_poll()==RELOAD) return RELOAD;
     int status;
-    if(s.task && web_task(s.task_id)) web_read();
+    if(s.task && export_task(s.task_id)) export_read();
     if(s.task && SDL_WaitProcess(s.task,false,&status)) {
-        if(web_task(s.task_id)) web_read();
+        if(export_task(s.task_id)) export_read();
         if(s.task_id==SOUND_FILE) sound_done();
         SDL_DestroyProcess(s.task); s.task=NULL;
         if(s.task_id==SOUND_FILE) {}
-        else if(web_task(s.task_id)) web_notice(status);
+        else if(export_task(s.task_id)) export_notice(status);
         else if(s.task_id==UPDATE) {
             options_ui.message=status?"Update failed. Check the bundle and trusted key.":"Verified and installed. The running editor is unchanged.";
         } else if(s.task_id==COPY_GAME || s.task_id==TRASH_GAME) game_done(status);
-        else if(status) notice(s.task_id==NEW?"Choose a new valid name. The destination must be empty.":"Tool failed. Check the terminal log.");
+        else if(status) {
+            SDL_PathInfo info;
+            notice(s.task_id==NEW && SDL_GetPathInfo(s.path,&info)?
+                   "Check the project folder. Try a new name.":
+                   "Could not create the project. Check the name, folder access and free space.");
+        }
         else if(s.task_id==NEW) {
             SDL_StopTextInput(window);
             SDL_zero(first); first.on=s.starter!=0;
             return PROJECT;
         }
-        else notice("Player exported to the project's builds directory.");
         end_build();
     }
     SDL_Event e;
@@ -2145,6 +2275,15 @@ int studio_input(SDL_Window *window,float *delta) {
            e.type==SDL_EVENT_DROP_FILE || e.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED ||
            e.type==SDL_EVENT_QUIT) s.credit_pressed=false;
         if(e.type==SDL_EVENT_MOUSE_MOTION) s.menu_keyboard=false;
+        // A switch away and back can deliver both events in one frame.
+        // Leave neither a destructive choice nor a clipboard request armed.
+        if(e.type==SDL_EVENT_WINDOW_FOCUS_LOST || e.type==SDL_EVENT_WINDOW_HIDDEN ||
+           e.type==SDL_EVENT_WINDOW_MINIMIZED) {
+            dialog_default();
+            board.focus=board.drawn=0;
+            if(s.guide==99 && s.copied==COPY_PENDING) s.copied=COPY_IDLE;
+        }
+        if(e.type==SDL_EVENT_MOUSE_BUTTON_DOWN || e.type==SDL_EVENT_MOUSE_WHEEL) board.focus=board.drawn=0;
         if(e.type==SDL_EVENT_MOUSE_MOTION || e.type==SDL_EVENT_MOUSE_BUTTON_DOWN ||
            e.type==SDL_EVENT_MOUSE_WHEEL || e.type==SDL_EVENT_DROP_FILE ||
            e.type==SDL_EVENT_WINDOW_FOCUS_LOST || e.type==SDL_EVENT_WINDOW_HIDDEN ||
@@ -2265,9 +2404,10 @@ int studio_input(SDL_Window *window,float *delta) {
             if(s.right || s.box) { pointer(e.button.x,e.button.y); a=released(e.button.button,delta); }
             break;
         case SDL_EVENT_MOUSE_WHEEL:
-            if(s.node_edit || s.number) break;
+            if(s.node_edit || s.number || s.menu) break;
             if(s.searching) { search_action(e.wheel.y<0?SEARCH_DOWN:SEARCH_UP); break; }
             if(s.guide==KEYS_PAGE) { keys_action(e.wheel.y<0?KEYS_NEXT:KEYS_BACK); break; }
+            if(s.guide==99 && direct.preview && e.wheel.y) { direct_action(e.wheel.y<0?DIRECT_NEXT:DIRECT_PREV); break; }
             if(s.settings || s.guide || s.naming || s.pending) break;
             if(board.open) { team_action(e.wheel.y<0?TEAM_DOWN:TEAM_UP); break; }
             switch(px_dock_at(&s.docks,s.mx,s.my)) {
@@ -2288,14 +2428,7 @@ int studio_input(SDL_Window *window,float *delta) {
             if(sheet.field) { sheet_type(e.text.text); break; }
             if(s.searching) { search_input(e.text.text); break; }
             if(s.guide==KEYS_PAGE) { keys_type(e.text.text); break; }
-            if(s.naming && !s.task) for(const char *p=e.text.text;*p;p++) {
-                size_t n=strlen(s.input);
-                if(n+1<sizeof(s.input) && (SDL_isalpha((unsigned char)*p) ||
-                   (n && (SDL_isdigit((unsigned char)*p) || *p=='_' || *p=='-' || *p==' ')))) {
-                    s.input[n]=*p==' '?'_':*p; // a folder without spaces, shown with them
-                    s.input[n+1]=0;
-                }
-            }
+            if(s.naming && !s.task && s.asking!=TRASH_GAME) game_type(e.text.text);
             break;
         case SDL_EVENT_KEY_DOWN:
             if(s.box && e.key.key==SDLK_ESCAPE) { s.box=0; break; }
@@ -2311,7 +2444,7 @@ int studio_input(SDL_Window *window,float *delta) {
         if(a) return a;
     }
     if((dropped.count || dropped.full) && !dropped.open) return drop_done(delta);
-    if(!s.node_edit && !s.number && !sheet.field && !s.docks.split && !s.searching && !s.settings && !s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
+    if(!s.menu && !s.node_edit && !s.number && !sheet.field && !s.docks.split && !s.searching && !s.settings && !s.guide && !s.payload && !s.handle && !board.open && s.kind==2 && !s.focus_lost && !s.pending && !waiting && !s.task) {
         const bool *keys=SDL_GetKeyboardState(NULL);
         if(!keys[SDL_SCANCODE_LCTRL] && !keys[SDL_SCANCODE_RCTRL] && !keys[SDL_SCANCODE_LGUI] && !keys[SDL_SCANCODE_RGUI]) {
             delta[3]=keys[SDL_SCANCODE_W]-keys[SDL_SCANCODE_S];

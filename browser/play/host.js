@@ -2,6 +2,7 @@
 // 120 Hz and copies State into flat arrays the view can interpolate.
 // PLAY.md sections 7 to 9 describe every offset used here.
 import {Figures,closeUp} from './figures.js';
+import {Far} from './far.js';
 import {EXTRA as ROW_FLOATS,EXTRAS,Rows} from './rows.js';
 const VERSION=2,OBJECT=56,EVENT=32,OBJECTS=72,EVENTS=7240,EXTRA=8264;
 // A project's own code keeps up to 64 KiB behind the State of the rules.
@@ -165,6 +166,8 @@ export class Game{
   #pace(reset){this.#figures?.tick(this.#state,this.#land?.handle??0n,reset);}
   // Behind a menu nothing happens, but who stands there still breathes.
   rest(ticks){if(this.#api)for(let i=Math.min(ticks,12);i>0;i--)this.#pace(false);}
+  // Models with fewer triangles for the distance, made between the pictures. See far.js.
+  far(models,put){return this.#api?new Far(this.#api,models,put):null;}
   figureSheet(slot){return this.#api?this.#figures?.sheet(slot)??null:null;}
   figure(id,x,y,z,yaw,tall,part=this.part){return this.#api?this.#figures?.pose(id,x,y,z,yaw,tall,part)??null:null;}
   #connect(){
@@ -495,6 +498,7 @@ export class Game{
     check(u[1]<=2&&count<=LIMIT&&signals<=CAPACITY&&(expected<0||u[0]===expected),'invalid state header');
     this.tick=t.tick=u[0];this.status=u[1];this.health=u[2];this.score=u[3];this.collected=u[4];this.total=u[5];this.phase=u[6];
     this.cooldown=f[6];this.dash=f[7];this.invulnerable=f[8];
+    const previousCheckpoint=this.checkpoint;
     for(let i=0;i<16;i++)this[extras[i]]=u[EXTRA/4+i];
     t.count=count;
     for(let i=0,a=OBJECTS/8,b=OBJECTS/4+10;i<count;i++,a+=7,b+=14){
@@ -505,14 +509,22 @@ export class Game{
       t.x[i]=x;t.y[i]=y;t.z[i]=z;t.yaw[i]=yaw;t.scale[i]=scale;
       t.id[i]=u[b];t.kind[i]=u[b+1];t.flags[i]=u[b+2];t.source[i]=u[b+3];
     }
-    for(let i=0,a=EVENTS/8,b=EVENTS/4+6;i<signals&&this.eventCount<QUEUE;i++,a+=4,b+=8){
+    // A full tick can omit the sound event. The checkpoint ID in the
+    // simulation still changes. An event also covers returning to the
+    // same flag after another flag in this tick.
+    let reached=this.checkpoint!==0&&this.checkpoint!==previousCheckpoint;
+    for(let i=0,a=EVENTS/8,b=EVENTS/4+6;i<signals;i++,a+=4,b+=8){
+      const code=u[b+1];
+      if(code===12)reached=true;
+      if(this.eventCount>=QUEUE)continue;
       const e=this.events[this.eventCount++];
-      e.x=f[a];e.y=f[a+1];e.z=f[a+2];e.id=u[b];e.code=u[b+1];
+      e.x=f[a];e.y=f[a+1];e.z=f[a+2];e.id=u[b];e.code=code;
     }
     // The rules own the target. Only old modules lack the query.
     this.guide=this.#api.px_guide?.(this.#state)??null;
     this.gate=this.#api.px_gate?.(this.#state,expected>0?this.gate:0)??0;
     this.#extras();
+    return reached;
   }
   #extras(){
     const api=this.#api;
@@ -678,6 +690,7 @@ export class Game{
   // a square of the large world is missing. Then nothing has changed.
   advance(x,z,buttons){
     check(this.#api,'restart required');
+    let reached;
     try{
       const l=this.#land;
       let code;
@@ -690,8 +703,7 @@ export class Game{
         if(++l.spent%RATE===0)this.#api.px_land_trim(l.handle,96);
       }
       check(code===1,'the rules rejected a tick');
-      this.#whole=false;this.#read(this.tick+1);this.#surface(false);
-      return true;
+      this.#whole=false;reached=this.#read(this.tick+1);this.#surface(false);
     }catch(error){
       // A trap leaves the instance unusable. The next restart opens a new one.
       if(this.#api?.px_remaining?.value===0){
@@ -701,6 +713,9 @@ export class Game{
       this.#api=null;error.rules=true;
       throw error;
     }
+    // Storage belongs to the page. A failed write is not a rules trap.
+    if(reached&&this.status===PLAYING)this.onCheckpoint?.();
+    return true;
   }
   // Crossing a menu or losing focus cancels buffered actions without
   // changing the simulation clock or the pose behind the menu.

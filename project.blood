@@ -102,12 +102,16 @@ pub fn project_play(mut p:Project,mut j:Journey) -> bool {
        streaming(j) || j.passage.direction!=0 { return false }
     if !valid_game_scene(p.manifest,j.editor.scene) { return false }
     p.dirty_before_play=project_dirty(p,j)
+    // The distance lists and unfinished jobs belong to the live model buffers.
+    // Leave them out of the editor snapshot, including their geometry copies.
+    let thin=std.mem.replace(mut j.editor.thin,Thin {})
     p.playing=.Some(PlayState {
         editor:j.editor.clone(), settings:j.settings, viewer:j.viewer,
         pilot:j.pilot.clone(), transit:j.transit.clone(), debris:j.debris.clone(),
         fleet:j.fleet.clone(), traffic:j.traffic.clone(),
         lantern:j.lantern, effects_only:j.effects_only
     })
+    j.editor.thin=move thin
     j.settings.open=false
     j.viewer.clock.paused=false
     p.mode=1
@@ -129,6 +133,8 @@ pub fn project_stop(mut p:Project,mut j:Journey) -> bool {
     j.effects_only=s.effects_only
     j.salvage=Salvage {}
     j.tempest=Tempest {}
+    // Keep progress made during Play in step with the buffers still on the GPU.
+    std.mem.swap(mut j.editor.thin,mut s.editor.thin)
     std.mem.swap(mut j.editor,mut s.editor)
     std.mem.swap(mut j.pilot,mut s.pilot)
     std.mem.swap(mut j.transit,mut s.transit)
@@ -489,7 +495,7 @@ pub fn project_open(mut p:Project,mut j:Journey,root:str) -> bool needs { Deskto
     if !valid_game_scene(manifest,scene) { return false }
     // Stage GPU uploads while decoding one file at a time. A bad later slot
     // rolls the entire transaction back, including earlier valid uploads.
-    let editor=Editor { scene:move scene, slots:next.slots }
+    let editor=Editor { scene:move scene, slots:next.slots, thin:thin_reload(j.editor.thin) }
     Desktop.begin_assets(1)
     for slot in 0i32..next.slots {
         let path=project_asset_path(next,slot)
@@ -699,7 +705,8 @@ priv fn bind_slot(mut p:Project,mut j:Journey,slot:i32,file:str,m:assets.Model,m
     let index=slot.to_u64()
     let editor=Editor {}
     Desktop.begin_assets(0)
-    if !upload_slot(mut editor,index,m) || !project_current(p) ||
+    // Queue distance work only on the live editor once the replacement commits.
+    if !stage_slot(mut editor,index,m) || !project_current(p) ||
        (try std.sys.Fs.rename(staged,std.path.join(p.root,"parallax.json"))) is .Err {
         Desktop.finish_assets(0)
         discard_import(staged)
@@ -712,6 +719,11 @@ priv fn bind_slot(mut p:Project,mut j:Journey,slot:i32,file:str,m:assets.Model,m
     j.editor.half_x[index]=editor.half_x[index]
     j.editor.half_z[index]=editor.half_z[index]
     keep_shape(mut j.editor,index,editor.shapes[index])
+    keep_figure(mut j.editor,index,m.skin)
+    j.editor.leafy[index]=editor.leafy[index]
+    if j.editor.matter.is_empty() { j.editor.matter=Vec.filled(24*regions.MATTER,0u32) }
+    for i in index*regions.MATTER..(index+1)*regions.MATTER { j.editor.matter[i]=editor.matter[i] }
+    thin_ask(mut j.editor.thin,index,m)
     if slot==0 { p.model=move relative }
     else if slot==1 { p.second=move relative }
     else if slot==p.slots {

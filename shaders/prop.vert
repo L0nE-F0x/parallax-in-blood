@@ -19,6 +19,7 @@ out vec2 tex;
 flat out int activeProp;
 flat out float foot; // height the object stands at
 flat out int opens;   // may be cut where it hides the player of a game
+flat out float hitFlash;
 flat out int plank;
 flat out vec3 tint;
 out vec3 pigment; // vertex colour, blended over the triangle
@@ -69,9 +70,13 @@ void main() {
     if(gl_InstanceID<128 && !extra) activeProp=int((selected[gl_InstanceID/32]>>(gl_InstanceID%32))&1u);
     tint=vec3(1.);
     opens=0;
+    hitFlash=0.;
     if(kind==0 && (extra || gl_InstanceID<128)) {
         uint rgb=extra?uint(model[0].w)-1u+(uint(model[1].w)<<24):tints[gl_InstanceID/4][gl_InstanceID%4];
         opens=int(rgb>>24); // see veiled in look.glsl
+        // Actors never open around the camera. Their shade bits carry
+        // the impact on this one instance instead of a cutaway.
+        if((opens&3)==0) { hitFlash=float(opens>>2)/31.; opens=0; }
         rgb&=0xffffffu;
         if(rgb!=0xffffffu) {
             vec3 s=vec3((rgb>>16)&255u,(rgb>>8)&255u,rgb&255u)/255.;

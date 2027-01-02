@@ -13,6 +13,7 @@ import {moment,MOST,onward,outset,Run,split,total} from '../levels.js';
 import {readSave,writeSave} from '../savefile.mjs';
 import {player,readPlan,readRun} from '../plan.js';
 import {Pace} from '../pace.js';
+import {Effects,GLOW} from '../effects.js';
 import {startTick,sample as motionSample,summarize} from '../motion.js';
 import {offerLabel,offerWords} from '../shop.js';
 import {countdown,finalHint,gainPosition,gateLabel,goalTally,goals,helpText,openingHint,records,result,streakBefore} from '../ui.js';
@@ -27,6 +28,24 @@ function test(name,fn){
   try{fn();passed++;console.log('ok    '+name);}
   catch(error){console.error('FAIL  '+name+'\n'+error.stack);process.exitCode=1;}
 }
+test('only trailing dots fade at the lens, even after recycling a particle slot',()=>{
+  const fx=new Effects(),red=[1,.1,.2],eye=[0,1,0];
+  const sample=(eye,calm=false)=>{
+    const rows=[];
+    fx.draw(null,{add(...row){rows.push(row);}},eye,calm);
+    return rows.map(a=>[a[2],a[7],a[10]]);
+  };
+  fx.emit(0,1,.5,0,0,0,.01,1,1,red,1,GLOW);
+  fx.emit(0,1,1,0,0,0,.2,1,1,red,1,GLOW);
+  for(const z of [1.5,2.25,3])fx.trail(0,1,z,.4,red);
+  fx.advance(.02);
+  const state=fx.state;
+  assert.deepEqual(sample(null),[[3,.5,0],[1,1,0],[1.5,.5,0],[2.25,.5,0]]);
+  assert.deepEqual(sample(eye),[[3,.5,0],[1,1,0],[2.25,.25,0]]);
+  assert.deepEqual(sample(eye,true),[[1,1,0]]);
+  assert.equal(fx.state,state);
+});
+
 test('motion windows bound work and match delayed GPU samples to the original frame',()=>{
   assert.equal(startTick(480,240,480),0);
   for(const args of [[482,241,482],[1,1,10],[5,1,4],[10,0,10],[10,1.25,10],['10',5,10]])
@@ -40,6 +59,25 @@ test('motion windows bound work and match delayed GPU samples to the original fr
   assert.equal(m.gpu.unmeasured,1);assert.equal(m.costs.mainMs,null);
   assert.equal(m.costs.intervalMs.n,2);assert.equal(m.over33ms,1);assert.equal(m.worstCpuTick,2);
   assert.equal(summarize(rows,[]).costs.sceneMs,null);
+  assert.equal(summarize(rows,[]).gpu.slowest,null);
+});
+
+test('motion reports the original model and upload counts at the slowest measured GPU tick',()=>{
+  const stats={profile:{renderId:11,epoch:3,supported:true},modelTriangles:700,fullTriangles:5000,modelCalls:6,upload:1440};
+  const rows=[motionSample(2,stats,null,{cpuMs:.25})];
+  // Renderer counters are reused and can change before a GPU result arrives.
+  Object.assign(stats,{modelTriangles:900,modelCalls:8,upload:1800});
+  stats.profile.renderId=12;
+  rows.push(motionSample(4,stats,null,{cpuMs:3}));
+  const first={tick:2,renderId:11,epoch:3,sceneMs:4.43291},last={tick:4,renderId:12,epoch:3,sceneMs:1.04};
+  const m=summarize(rows,[last,{...last,epoch:2,sceneMs:20},first,{...first,tick:4,sceneMs:90}]);
+  assert.deepEqual(m.gpu.slowest,{tick:2,sceneMs:4.4329,cpuMs:.25,triangles:700,full_triangles:5000,calls:6,stageBytes:1440});
+  assert.deepEqual(m.models,{minTriangles:700,peakTriangles:900,peakCalls:8});
+  assert.equal(m.gpu.slowest.sceneMs,m.costs.sceneMs.max);
+  assert.equal(m.worstCpuTick,4);
+  assert.equal(summarize(rows,[last,{...first,sceneMs:last.sceneMs}]).gpu.slowest.tick,2);
+  assert.equal(summarize(rows,[{...first,sceneMs:0}]).gpu.slowest.sceneMs,0);
+  assert.equal(summarize(rows,[{...last,sceneMs:NaN}]).gpu.slowest,null);
 });
 
 const scenes=new Map(names.map(n=>[n,game(n).payload]));
@@ -561,6 +599,39 @@ test('a gamepad button seen for one fast frame is used once and pause cancels pe
   assert.equal(g.step(1/144,0,0,0),1);
   assert.deepEqual(seen,[DASH,0,0]);g.dispose();
 });
+test('a full frame event queue cannot hide the tick of a checkpoint',()=>{
+  const {payload}=levels(undefined,([,cave])=>{
+    cave.rows.find(r=>r.role==='checkpoint').z=cave.rows.find(r=>r.role==='player').z;
+  });
+  const g=new Game(start,split(payload)[1]),seen=[];
+  try{
+    g.eventCount=g.events.length;
+    g.onCheckpoint=()=>seen.push(stand(g.save()).tick);
+    assert.equal(g.step(.25,0,0,0),30);
+    assert.equal(g.eventCount,g.events.length);
+    assert.deepEqual(seen,[1]);
+  }finally{g.dispose();}
+});
+test('a checkpoint after 32 pickups survives a full tick of events',()=>{
+  let flag;
+  const {payload}=levels(undefined,([edge,cave])=>{
+    const player=edge.rows.find(r=>r.role==='player'),gem=edge.rows.find(r=>r.role==='pickup');
+    for(let i=0;i<32;i++)edge.rows.push({...gem,id:edge.rows.length+1,x:player.x,z:player.z});
+    flag=edge.rows.length+1;
+    edge.rows.push({...cave.rows.find(r=>r.role==='checkpoint'),id:flag,x:player.x,z:player.z});
+  });
+  const g=new Game(start,split(payload)[0]),seen=[];
+  try{
+    g.onCheckpoint=()=>seen.push(stand(g.save()));
+    assert.equal(g.step(1/120,0,0,0),1);
+    assert.equal(g.eventCount,32);
+    assert.equal(g.checkpoint,flag);
+    assert.equal(g.events.slice(0,g.eventCount).some(e=>e.code===12),false);
+    const expected=stand(g.save());
+    assert.equal(g.step(2/120,0,0,0),2);
+    assert.deepEqual(seen,[expected]);
+  }finally{g.dispose();}
+});
 test('a malformed state stops the game, and restart recovers',()=>{
   const spoil={
     'NaN':f=>{f[9]=NaN;},'infinity':f=>{f[10]=Infinity;},'far away':f=>{f[11]=1e9;},'negative scale':f=>{f[13]=-1;},
@@ -685,6 +756,20 @@ test('a run is saved as PXSAVE03 and refused when a bit or its place is wrong',(
   for(const good of [at(3,MOST,MOST),{...outset(),state}])alike(form.unpack(form.pack(good)),good);
   g.dispose();
 });
+test('an agent can resume a campaign from an offset Node buffer without retaining its backing store',()=>{
+  const file=levels().payload,run=new Run(start,file,1),codec=several(file,3);
+  try{
+    run.start(1);
+    const record=run.record,bytes=codec.pack(record);
+    const slab=Buffer.alloc(bytes.length+23,0xa5),view=slab.subarray(11,11+bytes.length);
+    view.set(bytes);
+    const loaded=codec.unpack(view);
+    assert.ok(loaded,'a valid slice should start at its own byte offset');
+    slab.fill(0);
+    alike(loaded,record);
+    assert.ok(run.load(loaded));
+  }finally{run.dispose();}
+});
 test('a run adds up its levels',()=>{
   const next=onward(onward(outset(),{tick:60,score:7},placed(1,0,0).carried),{tick:80,score:3},placed(1,0,0,4).carried);
   assert.deepEqual([next.level,next.ticks,next.score,next.carried[0]],[3,140,10,4]);
@@ -794,6 +879,53 @@ test('two tabs keep the best of both records',()=>{
   // Cleared storage takes nothing from a tab that still knows.
   map.clear();old.profile.wins++;old.remember();assert.equal(read().wins,5);assert.equal(read().best,950);
 });
+test('a failed records read cannot let mute replace another tab’s scores',()=>{
+  const key='parallax.play.x.profile',map=new Map();
+  let unreadable=false;
+  const local={getItem(k){if(unreadable&&k===key)throw Error('blocked');return map.get(k)??null;},setItem:(k,v)=>map.set(k,v)};
+  const v=vault('x',single(scenes.get('meadow')),()=>local);
+  const remote={best:910,wins:4,bestTime:270,muted:false};
+  map.set(key,JSON.stringify(remote));
+  unreadable=true;
+  v.profile.muted=true;
+  v.remember();
+  assert.deepEqual(JSON.parse(map.get(key)),remote);
+  assert.match(v.recordWarning,/storage/i);
+  unreadable=false;
+  assert.ok(v.remember());
+  assert.deepEqual(JSON.parse(map.get(key)),{...remote,muted:true});
+  assert.equal(v.recordWarning,'');
+});
+test('mute changed twice while saving failed still records the final choice',()=>{
+  const key='parallax.play.x.profile',map=new Map();
+  let full=false;
+  const local={getItem:k=>map.get(k)??null,setItem(k,v){if(full)throw Error('full');map.set(k,v);}};
+  const open=()=>vault('x',single(scenes.get('meadow')),()=>local),a=open(),b=open();
+  full=true;a.profile.muted=true;assert.equal(a.remember(),false);
+  full=false;b.profile.muted=true;b.profile.wins++;assert.ok(b.remember());
+  a.profile.muted=false;assert.ok(a.remember());
+  assert.deepEqual(JSON.parse(map.get(key)),{best:0,wins:1,bestTime:0,muted:false});
+  // A later score retry must leave a newer sound setting alone.
+  full=true;a.profile.wins++;assert.equal(a.remember(),false);
+  full=false;const c=open();c.profile.muted=true;assert.ok(c.remember());
+  assert.ok(a.remember());assert.equal(open().profile.muted,true);assert.equal(open().profile.wins,2);
+});
+test('a pending win survives quota, rereads and another tab winning exactly once',()=>{
+  const key='parallax.play.x.profile',map=new Map();
+  let full=false;
+  const local={getItem:k=>map.get(k)??null,setItem(k,v){if(full)throw Error('full');map.set(k,v);}};
+  const open=()=>vault('x',single(scenes.get('meadow')),()=>local);
+  const a=open(),b=open();
+  a.profile.wins++;a.profile.best=800;a.profile.bestTime=400;
+  full=true;
+  a.remember();a.refresh();a.remember();
+  assert.equal(map.has(key),false);
+  full=false;
+  b.profile.wins++;b.profile.best=150;b.profile.bestTime=300;b.profile.muted=true;b.remember();
+  a.refresh();a.refresh();a.remember();a.remember();
+  assert.deepEqual(JSON.parse(map.get(key)),{best:800,wins:2,bestTime:300,muted:true});
+  assert.equal(a.recordWarning,'');
+});
 test('missing, full or poisoned storage never stops a game',()=>{
   const payload=scenes.get('meadow'),map=new Map(),good={getItem:k=>map.get(k)??null,setItem:(k,v)=>map.set(k,v),removeItem:k=>map.delete(k)};
   const v=vault('x',single(payload),()=>good),state=new Uint8Array(41512).map((_,i)=>i);
@@ -811,22 +943,81 @@ test('missing, full or poisoned storage never stops a game',()=>{
   for(const poison of ['','1 2 3','1 2 3 11','1 2 3 -1','[1,2,3,4]']){map.set('parallax.play.volumes',poison);assert.deepEqual(vault('x',single(payload),()=>good).volumes,[10,10,10,10],poison);}
   // A save that cannot be opened moves aside, and no later save touches it.
   const main='parallax.play.x.save',kept=()=>[...map.keys()].filter(k=>k.startsWith(main+'.kept.')).map(k=>map.get(k));
-  map.set(main,'first broken');assert.equal(v.setAside(),true);assert.equal(map.has(main),false);assert.deepEqual(kept(),['first broken']);
+  map.set(main,'first broken');assert.equal(v.read(),null);assert.equal(v.setAside(),true);assert.equal(map.has(main),false);assert.deepEqual(kept(),['first broken']);
   assert.equal(v.setAside(),false,'nothing left to keep');
   assert.equal(v.write(state),true);v.clear();assert.deepEqual(kept(),['first broken']);
-  for(let i=0;i<3;i++){map.set(main,'second broken');assert.equal(v.setAside(),true);}
+  for(let i=0;i<3;i++){map.set(main,'second broken');assert.equal(v.read(),null);assert.equal(v.setAside(),true);}
   assert.deepEqual(kept(),['first broken','second broken'],'the same bytes are kept once');
   // Only the newest five stay, and saving goes on.
-  for(let i=1;i<=6;i++){map.set(main,'number '+i);assert.equal(v.setAside(),true);}
+  for(let i=1;i<=6;i++){map.set(main,'number '+i);assert.equal(v.read(),null);assert.equal(v.setAside(),true);}
   assert.deepEqual(kept().sort(),[2,3,4,5,6].map(i=>'number '+i));assert.equal(v.write(state),true);
   // Without room for the move the save stays, and this visit saves nothing.
   for(const k of [...map.keys()])map.delete(k);
   map.set(main,'no room');
   const tight=vault('x',single(payload),()=>({...good,setItem(k,t){if(k!==main)throw new Error('quota');map.set(k,t);}}));
-  assert.equal(tight.setAside(),true);assert.equal(tight.write(state),false);tight.clear();assert.equal(map.get(main),'no room');
+  assert.equal(tight.read(),null);assert.equal(tight.setAside(),true);assert.equal(tight.write(state),false);tight.clear();assert.equal(map.get(main),'no room');
   for(const broken of [()=>{throw new Error('blocked');},()=>undefined,()=>({getItem(){throw 1;},setItem(){throw 1;},removeItem(){throw 1;}})]){
     const b=vault('x',single(payload),broken);assert.equal(b.read(),null);assert.equal(b.write(new Uint8Array(4)),false);b.remember();b.clear();assert.equal(b.setAside(),false);
   }
+});
+test('a refused save survives interruption at every write and removal, even with five earlier saves',()=>{
+  const key='parallax.play.trial.save',spares=Array.from({length:5},(_,i)=>key+'.kept.'+(i+1)),form=single(scenes.get('meadow'));
+  // A fresh tab after each fault has only the stored bytes. Resume an
+  // interrupted shift without losing a second save or keeping duplicates.
+  for(const n of [0,2,5])for(let stop=1;stop<=(n===5?6:2);stop++){
+    const map=new Map([[key,'earlier run']]),old=spares.slice(0,n).map((_,i)=>'earlier '+i);
+    old.forEach((v,i)=>map.set(spares[i],v));
+    let calls=0,blocked=true;
+    const fault=()=>{if(blocked&&++calls>=stop)throw Error('quota');};
+    const storage={getItem:k=>map.get(k)??null,setItem(k,v){fault();map.set(k,v);},removeItem(k){fault();map.delete(k);}};
+    const open=()=>vault('trial',form,()=>storage),v=open();
+    assert.equal(v.read(),null);
+    assert.equal(v.setAside(),true);
+    assert.equal(map.get(key),'earlier run','source still present at '+n+'/'+stop);
+    const expected=[...old,'earlier run'].slice(-5);
+    for(const text of expected)assert.ok([...map.values()].includes(text),'lost '+text+' at '+n+'/'+stop);
+    blocked=false;
+    assert.equal(v.write(new Uint8Array([1])),false);v.clear();
+    assert.equal(map.get(key),'earlier run','autosave cannot replace an unarchived run');
+    const again=open();
+    assert.equal(again.read(),null);assert.equal(again.setAside(),true);
+    assert.equal(map.has(key),false);
+    assert.deepEqual(spares.map(k=>map.get(k)).filter(Boolean),expected);
+    assert.equal(again.write(new Uint8Array([2])),true);
+    alike(again.read(),new Uint8Array([2]));
+  }
+});
+test('a stale tab cannot replace, remove or archive a changed save',()=>{
+  const key='parallax.play.trial.save',map=new Map(),storage={getItem:k=>map.get(k)??null,setItem:(k,v)=>map.set(k,v),removeItem:k=>map.delete(k)};
+  const open=()=>vault('trial',single(scenes.get('meadow')),()=>storage),a=open(),b=open();
+  const first=new Uint8Array([1]),second=new Uint8Array([2]);
+  assert.equal(a.read(),null);assert.equal(b.write(first),true);
+  assert.equal(a.write(second),false,'a run appeared');a.clear();alike(a.read(),first);
+  assert.equal(b.write(second),true);assert.equal(a.write(first),false);
+  assert.match(a.warning,/changed/);a.clear();alike(a.read(),second);
+  assert.equal(a.warning,'');
+  b.clear();assert.equal(a.write(first),false,'a completed run stays completed');
+  map.set(key,'damaged');assert.equal(a.read(),null);
+  map.delete(key);assert.equal(b.write(second),true);
+  a.setAside();assert.equal(map.size,1);alike(a.read(),second);
+  assert.equal(a.write(first),true,'after reviewing the latest run');
+});
+test('failed reads protect progress and transient write failures can be retried',()=>{
+  const key='parallax.play.trial.save',map=new Map([[key,'earlier run']]);
+  let denyRead=true,denyWrite=true;
+  const storage={
+    getItem(k){if(denyRead&&k===key)throw Error('blocked');return map.get(k)??null;},
+    setItem(k,v){if(denyWrite)throw Error('quota');map.set(k,v);},removeItem:k=>map.delete(k)
+  };
+  const v=vault('trial',single(scenes.get('meadow')),()=>storage),state=new Uint8Array([1]);
+  assert.equal(v.read(),null);assert.match(v.warning,/storage/);
+  denyRead=false;v.setAside();v.clear();assert.equal(v.write(state),false);
+  assert.equal(map.get(key),'earlier run');
+  denyWrite=false;assert.equal(v.read(),null);assert.equal(v.setAside(),true);
+  assert.equal(v.write(state),true);const before=map.get(key);
+  denyWrite=true;assert.equal(v.write(new Uint8Array([2])),false);
+  assert.match(v.warning,/storage/);assert.equal(map.get(key),before);
+  denyWrite=false;assert.equal(v.write(new Uint8Array([3])),true);assert.equal(v.warning,'');
 });
 test('drawing between ticks blends, and jumps snap',()=>{
   const g=open('meadow'),i=g.find(1);

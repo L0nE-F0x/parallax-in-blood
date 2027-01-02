@@ -2,8 +2,10 @@
 
 test_live.c is preloaded into the shipped C and Blood players. It attaches a
 virtual SDL gamepad, sends the same input at the same frames and records every
-frame and every sound sample. Both programs must leave equal files. Set
-PARALLAX_KEEP to a folder to look at the pictures and hear the sound of both.
+frame and every sound sample. Both programs must leave equal files. Exact
+frame comparisons use one Blood worker because the scripted clock cannot
+schedule a background mesh upload. A separate live comparison uses both
+schedules. Set PARALLAX_KEEP to inspect pictures and sound.
 """
 import json
 import math
@@ -180,7 +182,10 @@ class Live(unittest.TestCase):
         outs = []
         for host in player.HOSTS:
             program = player.export(project, self.work / f"{project.name}-export-{host}", host)
-            outs.append(self.play(program, project, script, host, *more))
+            # A frame is instantaneous on the injected clock. Let the
+            # renderer finish its slices against that same clock.
+            with patch.dict(os.environ, BLOOD_THREADS="1"):
+                outs.append(self.play(program, project, script, host, *more))
         c, blood = outs
         frames = [(out / "frames.txt").read_text().splitlines() for out in outs]
         self.assertGreater(len(frames[0]), 400)
@@ -222,7 +227,7 @@ class Live(unittest.TestCase):
         expected = None
         for hz in RATES:
             script, _ = cadence(hz)
-            with patch.dict(os.environ, LIVE_HZ=str(hz)):
+            with patch.dict(os.environ, LIVE_HZ=str(hz), BLOOD_THREADS="1"):
                 outs = [self.play(exe, folder, script, f"{host}-{hz}") for host, exe in programs.items()]
             for output in outs:
                 save = next((output / "home").rglob("*.pxsave")).read_bytes()
@@ -285,6 +290,38 @@ class Live(unittest.TestCase):
         for hz in RATES:
             save = (out / f"{hz}.pxsave").read_bytes()
             self.assertTrue(save == expected, f"browser at {hz} Hz differs from desktop at 60 Hz")
+
+    def test_background_models_keep_play_sound_and_saves(self):
+        """Start after two seconds on the title. Compare the first decision through Quit."""
+        folder = self.project("rich")
+        self.settings(folder / "scene.pxs", {38: 2})
+        start = 120
+        script = [(4, "pad", 1), (start - 1, "shot"), *key("enter", start, start + 2),
+                  *key("d", start + 5, start + 22), *hold("button", start + 15, start + 17, SOUTH),
+                  (start + 32, "shot"), (start + 45, "quit")]
+        reference = None
+        for host in player.HOSTS:
+            exe = player.export(folder, self.work / f"loading-{host}", host)
+            for width in ("1", "2"):
+                with patch.dict(os.environ, BLOOD_THREADS=width, LIVE_HZ="60"):
+                    output = self.play(exe, folder, script, f"{host}-{width}", "--sound-wait")
+                frames = (output / "frames.txt").read_text().splitlines()
+                self.assertEqual(len(frames), script[-1][0])
+                # All sounds and controls include cold loading. A worker
+                # may replace the full model during the title. Compare the
+                # ready title and every picture from the first input.
+                pictures = frames[start - 1:]
+                self.assertGreater(len({line.split()[2] for line in pictures}), 30)
+                save, = (output / "home").rglob("*.pxsave")
+                self.assertEqual(save.read_bytes()[:8], b"PXSAVE02")
+                values = {"pictures": pictures, "save": save.read_bytes(), "audio": (output / "sound.f32").read_bytes(),
+                          "mouse": (output / "mouse.txt").read_bytes()}
+                self.assertTrue(values["audio"])
+                if reference is None:
+                    reference = values
+                else:
+                    for part, data in values.items():
+                        self.assertTrue(data == reference[part], f"{host} with {width} worker(s) differs in {part}")
 
     def test_gamepad(self):
         self.both(self.project("rich"), gamepad())

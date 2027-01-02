@@ -198,6 +198,33 @@ pub fn extras(heads:[i32],models:[f32]) -> i32 {
     } }
 }
 
+@export("px_thin")
+pub fn thin(slot:i32,counts:[i32],indices:[u32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.thin(slot,counts,indices))
+    } }
+}
+
+@export("px_thin_rows")
+pub fn thin_rows(levels:[u8]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.thin_rows(levels))
+    } }
+}
+
+@export("px_drawn")
+pub fn drawn(mut out:[u32]) -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        ok(p.drawn(mut out))
+    } }
+}
+
 @export("px_crowd_poses")
 pub fn crowd_poses(slot:i32,rows:[f32],ways:[f32]) -> i32 {
     provide { std.Unsafe } { provide { host.Live } {
@@ -361,6 +388,15 @@ pub fn cube(v:[f32],indices:[u32]) -> i32 {
     } }
 }
 
+@export("px_lines")
+pub fn lines() -> i32 {
+    provide { std.Unsafe } { provide { host.Live } {
+        let p=host.take_player()
+        defer host.give_player(move p)
+        p.lines()
+    } }
+}
+
 @export("px_aspect")
 pub fn aspect() -> f64 {
     provide { std.Unsafe } { provide { host.Live } {
@@ -435,6 +471,9 @@ pub fn message(text:[u8]) -> i32 {
     provide { std.Unsafe } { provide { host.Live } { std.sys.Stdio.eprintln("Parallax | ${std.text.from_utf8_lossy(text)}") } }
     0
 }
+
+@export("px_undo_tip")
+pub fn undo_tip(_text:[u8]) {}
 
 @export("px_studio")
 pub fn studio(_kind:i32,_title:[u8],_root:[u8],_a:[u8],_b:[u8],_world:i32,_interactive:i32) -> i32 {
@@ -609,12 +648,14 @@ pub fn review_page(_meta:[i32],_lines:[u8]) -> i32 { -1 }
 pub fn follow(_status:i32) -> i32 { 0 }
 @export("px_changed")
 pub fn changed(_value:i32) {}
+@export("px_draft_available")
+pub fn draft_available(_value:i32) {}
 
 @export("px_browser_info")
 pub fn browser_info(_mode:[u8],_role:[u8],_issue:[u8],_format:i32,_backend:i32) {}
 
 @export("px_panel")
-pub fn panel(_mode:i32,_dirty:i32,_undo:i32,_redo:i32,_slot:i32) {}
+pub fn panel(_mode:i32,_dirty:i32,_undo:i32,_redo:i32,_revision:i32,_slot:i32) {}
 
 @export("px_site")
 pub fn site(_values:[i32],_outline:[f32]) -> i32 { -1 }

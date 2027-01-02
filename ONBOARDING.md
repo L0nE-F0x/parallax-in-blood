@@ -1,4 +1,4 @@
-# Parallax Studio Beta 3
+# Parallax Studio Beta 4
 
 This Linux x86-64 build needs glibc 2.43+, SDL3, desktop OpenGL 4.1+ and Python 3.11+. Keep the extracted folder together. Open a terminal in the folder containing this guide and choose how to start.
 
@@ -14,7 +14,7 @@ The prebuilt tools handle data-only games and desktop export. Browser export nee
 
 ## Coming from an earlier beta
 
-Close Studio and back up your games folder. Run the install command from the website with ` --switch` added at the end. The earlier beta stays on your computer, and its own command with ` --switch` takes you back. Then run `~/.local/bin/parallax start` once for each agent you use, with the same games folder, so that it connects to the new version. A game saved in Beta 3 may not open in an earlier beta.
+Close Studio and back up your games folder. Run the install command from the website with ` --switch` added at the end. The earlier beta stays on your computer, and its own command with ` --switch` takes you back. Then run `~/.local/bin/parallax start` once for each agent you use, with the same games folder, so that it connects to the new version. Use a copy when trying an older version. An earlier beta may not understand a game saved in Beta 4.
 
 ## One paste
 

@@ -35,7 +35,10 @@ void bend(inout vec3 p,inout vec3 n){
 
 /** Add a part's joints and weights to the bound vertex array. */
 export function attach(gl,{bones,weights}){
-  const buffer=gl.createBuffer(),data=new Uint8Array(bones.length+weights.byteLength);
+  const buffer=gl.createBuffer();
+  // Let the caller handle allocation failure before an unbound upload raises a second error.
+  if(!buffer)return null;
+  const data=new Uint8Array(bones.length+weights.byteLength);
   data.set(bones);data.set(new Uint8Array(weights.buffer,weights.byteOffset,weights.byteLength),bones.length);
   gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
   gl.enableVertexAttribArray(9);gl.vertexAttribPointer(9,4,gl.UNSIGNED_BYTE,false,4,0);

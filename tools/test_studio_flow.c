@@ -13,10 +13,24 @@ static SDL_Window *flow_window(const char *title, int w, int h, SDL_WindowFlags 
     }
     return SDL_CreateWindow(title,w,h,flags | SDL_WINDOW_HIDDEN);
 }
+// The offscreen driver has no desktop work area. Emulate the small display
+// seen by Studio, keeping the real driver check and hidden window above.
+static const char *flow_driver(void) {
+    return SDL_getenv("PX_TEST_WINDOW")?"small-display-fixture":SDL_GetCurrentVideoDriver();
+}
+static bool flow_bounds(SDL_DisplayID display,SDL_Rect *bounds) {
+    if(!SDL_getenv("PX_TEST_WINDOW")) return SDL_GetDisplayUsableBounds(display,bounds);
+    *bounds=(SDL_Rect){-854,32,854,480};
+    return true;
+}
 static bool flow_present(SDL_Window *window);
+#define SDL_GetCurrentVideoDriver flow_driver
+#define SDL_GetDisplayUsableBounds flow_bounds
 #define SDL_CreateWindow flow_window
 #define SDL_GL_SwapWindow flow_present
 #include "../desktop.c"
+#undef SDL_GetCurrentVideoDriver
+#undef SDL_GetDisplayUsableBounds
 #undef SDL_CreateWindow
 #undef SDL_GL_SwapWindow
 
@@ -117,6 +131,7 @@ static void grid_snapshot(const char *name) {
     SDL_DestroySurface(image);
 }
 static void control_center(int id,const char *description,float at[2]);
+static bool shows(int id);
 static void start_drop(int slot,float x,float y) {
     float at[2];
     control_center(500+slot,"source tile for drag",at);
@@ -277,7 +292,7 @@ static bool welcome_flow(SDL_Window *w,const char *phase) {
             require_flow(SDL_SetClipboardText(""),"clear offscreen clipboard");
             activate_button(FLOW_VERSION,"copy version"); break;
         case 8:
-            check_clipboard("Parallax Studio 0.1.0-beta.3 / Blood 0.0.26");
+            check_clipboard("Parallax Studio 0.1.0-beta.4 / Blood 0.0.26");
             activate_button(FLOW_UPDATES,"Updates tab"); break;
         case 9:
             grid_snapshot("updates");
@@ -338,6 +353,68 @@ static bool welcome_flow(SDL_Window *w,const char *phase) {
             fprintf(stderr,"Hub palette passed\n"); done=true; break;
         default: require_flow(false,"unexpected revisit frame");
         }
+    } else if(!strcmp(phase,"direct")) {
+        require_flow(hub && !px_studio_state(6),"Direct stays within the compact Hub");
+        switch(step) {
+        case 0:
+            require_flow(SDL_SetWindowSize(w,800,450),"compact Direct window");
+            require_flow(SDL_SetClipboardText("untouched"),"offscreen clipboard");
+            // Ask for the selected client before the helper can return. Both
+            // focus events arrive before Studio renders the next frame.
+            key(SDLK_F2,0); key(SDLK_RIGHT,0); key(SDLK_C,0);
+            push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_LOST});
+            push((SDL_Event){.type=SDL_EVENT_WINDOW_FOCUS_GAINED}); break;
+        case 1:
+            if(px_studio_state(46)) return SDL_GL_SwapWindow(w);
+            check_clipboard("untouched");
+            require_flow(!shows(776) && shows(813),"new folder should offer setup but not manual settings");
+            key(SDLK_P,0); break;
+        case 2:
+            check_clipboard("untouched");
+            require_flow(app.width==800 && app.height==450,"Direct compact size");
+            require_flow(shows(818),"disabled JSON shortcut changed the page");
+            grid_snapshot("manual-unavailable"); key(SDLK_V,0); break;
+        case 3:
+            require_flow(!shows(820) && shows(821),"long prompt first page");
+            grid_snapshot("prompt-first"); key(SDLK_END,0); break;
+        case 4:
+            require_flow(shows(820) && !shows(821),"End in preview");
+            grid_snapshot("prompt-last");
+            push((SDL_Event){.wheel={.type=SDL_EVENT_MOUSE_WHEEL,.y=1}}); break;
+        case 5:
+            require_flow(shows(821),"wheel in preview");
+            key(SDLK_HOME,0); break;
+        case 6:
+            require_flow(!shows(820) && shows(821),"Home in preview");
+            key(SDLK_ESCAPE,0); break;
+        case 7:
+            require_flow(shows(818),"Back from preview");
+            check_clipboard("untouched"); key(SDLK_ESCAPE,0); break;
+        case 8: done=true; break;
+        default: require_flow(false,"unexpected Direct frame");
+        }
+    } else if(!strcmp(phase,"rename")) {
+        require_flow(hub && !px_studio_state(6),"rename stays in the Hub");
+        switch(step) {
+        case 0:
+            from_menu(3430,3560); break;
+        case 1:
+            require_flow(SDL_TextInputActive(w) && px_studio_click(233)==-1,"long name prefilled a shortened rename");
+            grid_snapshot("long-project-name"); key(SDLK_RETURN,0); break;
+        case 2:
+            require_flow(SDL_TextInputActive(w),"Enter renamed a project without input");
+            type_text(w,"New/Title"); key(SDLK_RETURN,0); break;
+        case 3:
+            require_flow(SDL_TextInputActive(w) && px_studio_click(233)==-1,"invalid name was silently changed");
+            grid_snapshot("rename-invalid"); type_text(w,"New Title"); break;
+        case 4:
+            require_flow(SDL_TextInputActive(w),"correction closed Rename");
+            key(SDLK_KP_ENTER,0); break;
+        case 5:
+            require_flow(!SDL_TextInputActive(w),"keypad Enter did not finish Rename");
+            done=true; break;
+        default: require_flow(false,"unexpected rename frame");
+        }
     } else if(!strcmp(phase,"update") || !strcmp(phase,"bad-key")) {
         require_flow(hub,"update test must stay in Hub");
         switch(step) {
@@ -382,6 +459,53 @@ static bool shows(int id) {
     int code;
     for(int i=0;(code=px_studio_hit(i,NULL))>=0;i++) if(code==id) return true;
     return false;
+}
+// Check the first back buffer itself, before a compositor could resize
+// the window. Each trip through the Hub creates a fresh SDL window.
+static bool window_flow(SDL_Window *w) {
+    bool hub=px_studio_state(7)==1;
+    static int waiting;
+    if(step==3 && hub) {
+        require_flow(px_studio_state(44) && ++waiting<1800,"Fox Garden creation did not complete");
+        return SDL_GL_SwapWindow(w);
+    }
+    fprintf(stderr,"Window flow %d | %s %dx%d\n",step,SDL_GetWindowTitle(w),app.width,app.height);
+    require_flow((SDL_GetWindowFlags(w)&SDL_WINDOW_HIGH_PIXEL_DENSITY)!=0,"Studio high pixel density");
+    switch(step) {
+    case 0:
+        if(hub) {
+            grid_snapshot("first-hub");
+            require_flow(app.width==854 && app.height==480,"first Hub frame must fit the work area");
+            key(SDLK_N,0); break;
+        }
+        // A direct --project launch starts in the editor.
+        // fall through
+    case 3: case 6:
+        grid_snapshot(step==0?"first-direct":step==3?"first-new":"first-reopened");
+        require_flow(px_studio_state(7)==2 && app.placing && app.editor[1]>0,"open starter scene");
+        require_flow(app.width==(step==6?800:854) && app.height==(step==6?450:480),
+                     "first editor frame must fit the current window");
+        require_flow(shows(1001) && shows(1002) && shows(FLOW_SETTINGS) && !px_studio_state(6),
+                     "visible Inspector, shelf and settings without clipped controls");
+        if(step==3) key(SDLK_ESCAPE,0);
+        else {
+            fprintf(stderr,"Window flow complete\n");
+            push((SDL_Event){.type=SDL_EVENT_QUIT});
+        }
+        break;
+    case 1:
+        type_text(w,"garden"); key(SDLK_DOWN,0); key(SDLK_DOWN,0); break;
+    case 2: key(SDLK_RETURN,0); break;
+    case 4:
+        require_flow(hub && app.width==854 && app.height==480,"first returning Hub frame");
+        require_flow(SDL_SetWindowSize(w,800,450),"resize Hub"); break;
+    case 5:
+        require_flow(hub && app.width==800 && app.height==450,"resized Hub");
+        grid_snapshot("resized-hub"); click_on(600,"reopen Fox Garden"); break;
+    default: require_flow(false,"unexpected frame after window check");
+    }
+    ++step;
+    return SDL_GL_SwapWindow(w);
 }
 // The scene no longer changes size. Compare live divider hit positions.
 static bool workshop_size(int left,int right,int bottom) {
@@ -558,6 +682,29 @@ static bool grid_flow(SDL_Window *w) {
         require_flow(++waiting<1800,"grid creation did not complete");
         return SDL_GL_SwapWindow(w);
     }
+    // Keep the whole name when moving between landscapes and the grid.
+    static int naming;
+    if(step==2 && naming<5) {
+        require_flow(SDL_TextInputActive(w) && !px_studio_state(6),"new project input or layout");
+        switch(naming++) {
+        case 0:
+            type_text(w,"This_is_longer_than_thirty_five_characters"); break;
+        case 1:
+            require_flow(!shows(233),"overlong name was truncated");
+            grid_snapshot("new-too-long");
+            require_flow(SDL_SetClipboardText("grid test"),"offscreen clipboard");
+            key(SDLK_V,SDL_KMOD_CTRL); break;
+        case 2:
+            require_flow(shows(233),"paste was rejected");
+            key(SDLK_TAB,0); break;
+        case 3:
+            require_flow(shows(254),"landscape chooser");
+            key(SDLK_F2,0); key(SDLK_RIGHT,0); break;
+        case 4:
+            grid_snapshot("landscapes"); key(SDLK_TAB,SDL_KMOD_SHIFT); break;
+        }
+        return SDL_GL_SwapWindow(w);
+    }
     // After visiting and dismissing the first pages, replay the complete
     // editor tour, including its final Enter action, before opening F2.
     static int page;
@@ -697,8 +844,8 @@ static bool grid_flow(SDL_Window *w) {
         grid_snapshot("hub"); key(SDLK_F12,0); break;
     case 1:
         check_theme(true,true); grid_snapshot("hub-proof"); key(SDLK_N,0); break;
-    case 2: push((SDL_Event){.text={.type=SDL_EVENT_TEXT_INPUT,.text="grid_test"}}); break;
-    case 3: grid_snapshot("new"); key(SDLK_RETURN,0); break;
+    case 2: require_flow(shows(3090) && shows(233),"back to grid with the typed name"); break;
+    case 3: grid_snapshot("new"); key(SDLK_KP_ENTER,0); break;
     case 4:
         require_flow(edit && app.placing && !app.editor[1],"empty grid");
         check_theme(false,true); grid_snapshot("grid-proof"); key(SDLK_F1,0); break;
@@ -1075,6 +1222,7 @@ static bool review_flow(SDL_Window *w,const char *phase) {
 // context and starts a fresh window. Wait for actual presentation before
 // interacting with each new screen, including after the async px new process.
 static bool flow_present(SDL_Window *w) {
+    if(SDL_getenv("PX_TEST_WINDOW")) return window_flow(w);
     if(SDL_getenv("PX_TEST_REVIEW")) return review_flow(w,SDL_getenv("PX_TEST_REVIEW"));
     if(SDL_getenv("PX_TEST_POSE")) return pose_flow(w);
     if(SDL_getenv("PX_TEST_PREVIEW")) return preview_flow(w);

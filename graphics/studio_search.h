@@ -8,8 +8,10 @@ static void search_add(int action,const char *title,const char *key,const char *
     if(s.results<(int)SDL_arraysize(s.matches)) s.matches[s.results++]=(SearchResult){title,key,action};
 }
 static bool dressed(void);
+static bool search_draft;
 static void search_filter(void) {
     s.results=s.cursor=s.first=s.nhits=0;
+    search_draft=draft_ready();
     if(s.objects) {
         // A whole group by its name, ahead of what is in it.
         if(*s.query && *s.query!='#') for(int i=0;i<s.nbranches && s.results<(int)SDL_arraysize(s.matches);i++)
@@ -44,6 +46,10 @@ static void search_filter(void) {
             if(s.grid) search_add(BUILD_WEB,"Export web player","","html browser build offline folder");
             if(s.grid) search_add(WEB_TRAY,"Browser inspector","","bindings renderer package");
             if(s.grid) search_add(PLAY_WEB,"Play web preview","","open browser html standalone");
+            if(search_draft) {
+                search_add(RECOVER,"Recover draft","","restore crash unsaved edits");
+                search_add(COMBINE_DRAFT,"Combine draft","","recover merge newer scene");
+            }
         }
         search_add(PLAY,"Play scene","","run");
         if(s.grid && *s.root && !sheet.on) search_add(MAKE_GAME,"Make it a game","","player goal rules play");
@@ -142,12 +148,13 @@ static int search_action(int a) {
     }
     if(a>=SEARCH_UP && a<=SEARCH_LAST && s.results) {
         if(a==SEARCH_FIRST || a==SEARCH_LAST) s.cursor=a==SEARCH_FIRST?0:s.results-1;
+        else if(s.cursor<0) s.cursor=a==SEARCH_UP?s.results-1:0;
         else s.cursor=(s.cursor+s.results+(a==SEARCH_UP?-1:1))%s.results;
         s.first=SDL_clamp(s.first,s.cursor-SEARCH_ROWS+1,s.cursor);
         s.nhits=0;
         return 0;
     }
-    if(a==CONFIRM && s.results) a=SEARCH_ROW+s.cursor;
+    if(a==CONFIRM && s.results && s.cursor>=0) a=SEARCH_ROW+s.cursor;
     if(a>=SEARCH_ROW && a<SEARCH_ROW+s.results) a=s.matches[a-SEARCH_ROW].action;
     else if(a!=CANCEL && a!=QUIT) return 0;
     if(s.objects && a>=FRAME_OBJECT && a<FRAME_OBJECT+s.count) {
@@ -174,6 +181,14 @@ static void search_button(float x,float y) {
     search_box(x,y,190,"Search",with_keys("{search}"),SEARCH);
 }
 static void search_draw(void) {
+    if(!s.objects && search_draft!=draft_ready()) {
+        // Keep the command under Enter stable as the project is polled.
+        int selected=s.cursor>=0 && s.cursor<s.results?s.matches[s.cursor].action:0;
+        search_filter();
+        s.cursor=-1;
+        for(int i=0;i<s.results;i++) if(s.matches[i].action==selected) { s.cursor=i; break; }
+        s.first=SDL_max(0,s.cursor-SEARCH_ROWS+1);
+    }
     float x=s.w*.5f-333,y=s.h*.5f-254;
     const StudioPalette *p=palette_ui=body_palette();
     s.nhits=0;
@@ -294,7 +309,7 @@ static const char *action_help(int action) {
 static const char *disabled_help(int action) {
     if(action==PAUSE && s.mode==2) return "Already paused. Choose Resume to continue.";
     if(action==PAUSE || action==STOP) return "Nothing is playing. Play starts a copy of your scene.   {play}";
-    if(s.mode) return "Stop playback to edit your scene.   Esc";
+    if(s.mode) return "Stop playback to edit your scene.   {stop}";
     if(action=='z') return "Make an edit before using Undo.";
     if(action==142) return "Undo an edit before using Redo.";
     if(s.nactive>1 && in_slots(action,ASSIGN_A))
@@ -303,7 +318,8 @@ static const char *disabled_help(int action) {
     if(action=='n' || action=='x' || action=='b' || in_slots(action,ASSIGN_A))
         return s.count?"Click an object in the view or in the Outliner first.":"Place an object first, then select it in the Outliner.";
     if(!*s.root) return "Open or create a project in the Hub to use this control.";
-    if(s.external) return "Project changed on disk. Review your edits before reloading.";
+    if(s.external) return s.dirty?"Use Reload to combine your edits with the saved scene.   {reload}":
+                                  "Reload to see the latest saved scene.   {reload}";
     return NULL;
 }
 static void hover_help(void) {

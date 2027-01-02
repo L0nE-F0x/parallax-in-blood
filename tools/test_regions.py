@@ -213,6 +213,33 @@ class RegionTests(unittest.TestCase):
             self.world().apply([{**good, "height": 1, "slot": 7}] * 513)
         self.assertEqual(before, digests(self.folder))
 
+    def test_last_world_placement_id(self):
+        # A hand-edited square can spend all but one ID without a large world.
+        last = 2147483646
+        path = self.folder / "0_0.pxs"
+        square = rg.Region.parse(path.read_bytes())
+        square.items[-1]["id"] = last - 1
+        path.write_bytes(square.encode())
+        self.world().rebuild()
+        self.assertEqual(self.world().describe()["next_id"], last)
+
+        add = {"op": "add", "x": 128, "z": 0, "height": 2, "slot": 7}
+        before = digests(self.folder)
+        with self.assertRaisesRegex(ValueError, "placement IDs"):
+            self.world().apply([{"op": "remove", "id": last - 1}, add, add])
+        self.assertEqual(digests(self.folder), before)
+        self.assertEqual(self.world().apply([add])["added"], [last])
+        self.assertEqual(self.world().describe()["next_id"], last + 1)
+
+        self.world().apply([{"op": "edit", "id": last, "height": 3}])
+        self.assertEqual(next(p["height"] for p in self.world().find(128, 0, 1) if p["id"] == last), 3)
+        self.world().apply([{"op": "remove", "id": last}])
+        before = digests(self.folder)
+        with self.assertRaisesRegex(ValueError, "placement IDs"):
+            self.world().apply([add])
+        self.assertEqual(digests(self.folder), before)
+        self.assertEqual(self.world().problems(), [])
+
     def test_check_names_each_kind_of_damage(self):
         def expect(message):
             self.assertTrue(any(message in p for p in self.world().problems()), self.world().problems())
@@ -247,6 +274,9 @@ class RegionTests(unittest.TestCase):
         first, second, rest = text.split("\n", 2)
         index.write_text("\n".join((first, second.rsplit(" ", 1)[0] + " 1000001", rest)))
         expect("next ID in the index is too low")
+        for invalid in (0, 2147483648):
+            index.write_text("\n".join((first, second.rsplit(" ", 1)[0] + f" {invalid}", rest)))
+            expect("next ID must be")
         index.write_text(text)
         (self.folder / "ground.png").write_bytes(b"not a picture")
         expect("must be a PNG")

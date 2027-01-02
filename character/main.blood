@@ -10,6 +10,7 @@ character map SOURCE.glb TARGET.glb   Suggest unique joint pairs and list ambigu
 character retarget SOURCE.glb TARGET.glb PLAN.json NEW.glb   Append a mapped motion and bind one state.
 character layer MODEL.glb PLAN.json [NEW.glb]   Preview a masked rotation layer, or write a new GLB.
 character pin MODEL.glb PLAN.json NEW.glb   Bake fixed targets into a new GLB and report residuals.
+character far MODEL.glb [OFF ...]  Triangles left when the surface may be off by so many thousandths of its height.
 character pack MODEL.glb OUT.bin  Write the runtime form for tools/cast_view.c and tests.
 """
 
@@ -127,6 +128,25 @@ priv fn rig(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     0
 }
 
+priv fn far(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    let offs:Vec<f64> = []
+    for i in 2u64..args.len() { offs.push((std.num.parse_u64(args[i]) ?? return refuse("Use whole thousandths of the height.")).to_f64()/1000.0) }
+    if offs.is_empty() { offs=[0.003,0.01,0.03] }
+    if offs.len()>3 { return refuse("Give at most three distances.") }
+    for i in 0u64..offs.len() { if offs[i]<=0.0 || (i>0 && offs[i]<=offs[i-1]) { return refuse("Use positive, increasing distances.") } }
+    let data=std.sys.Fs.read_regular_bounded_nofollow(args[1],134217728) ?? return refuse("Expected a readable regular GLB up to 128 MiB.")
+    let model=assets.read_glb(data.view_of()).model ?? return refuse("This is no model that a scene can hold.")
+    if assets.far_cost(model.vertices.len()/8,model.indices.len(),0)==0 { return refuse("Above the distance geometry budget. The player keeps the full model.") }
+    let whole=assets.whole_of(model)
+    let begun=std.perf.now_ns()
+    let levels=assets.fewer(move whole,offs.view_of())
+    let took=(std.perf.now_ns()-begun)/1000
+    let out="{\"ok\":true,\"triangles\":${model.indices.len()/3},\"far\":["
+    for l in levels { out.push("${if l.off==offs[0] { "" } else { "," }}{\"off\":${l.off},\"triangles\":${l.indices.len()/3}}") }
+    std.sys.Stdio.write_out("$out],\"microseconds\":$took}\n") ?? return 1
+    0
+}
+
 priv fn rig_map(args:Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
     if args.len()!=3 { return refuse("Use character map SOURCE.glb TARGET.glb.") }
     let source=std.sys.Fs.read_regular_bounded_nofollow(args[1],assets.MAX_RIG_BYTES) ?? return refuse("Expected a regular source GLB up to 32 MiB.")
@@ -181,6 +201,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
     if !args.is_empty() && args[0]=="pin" { return pin(args) }
     if !args.is_empty() && args[0]=="layer" { return layer(args) }
     if !args.is_empty() && args[0]=="retarget" { return retarget(args) }
+    if args.len()>1 && args[0]=="far" { return far(args) }
     let valid=(args.len()==2 && args[0]=="inspect") || (args.len()==3 && args[0]=="pack")
     if !valid { std.sys.Stdio.eprintln(HELP); return 2 }
     let bytes=std.sys.Fs.read_regular_bounded_nofollow(args[1],134217728) ?? {

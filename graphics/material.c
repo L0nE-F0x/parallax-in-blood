@@ -24,7 +24,7 @@
 #include "stb_image.h"
 #undef STBI_ASSERT
 
-enum { PART_MAX=16, JOINT_UNIT=14 };
+enum { PART_MAX=16, JOINT_UNIT=14, THINS=3, HIDDEN_ROW=255 };
 typedef struct { size_t first; GLsizei count; GLuint maps[4]; float factors[11]; } Part;
 // What Studio's edit mode shows. The browser and the play host pose each object.
 typedef struct { int clip,shown,playing,last,ticks; bool frozen; } Preview;
@@ -40,6 +40,10 @@ typedef struct {
     float low[3],high[3];       // bounds, for the picture in Studio
     GLuint picture;
     bool pictured;
+    // Shorter lists of triangles for the distance, and the corners of each material in them.
+    GLuint thin;
+    int thins;
+    struct { size_t first; GLsizei count; } ranges[THINS][PART_MAX];
 } Asset;
 static Asset assets[PROP_SLOTS];
 static Asset pending[PROP_SLOTS];
@@ -124,6 +128,72 @@ int px_extras(const int *heads,size_t nh,const float *models,size_t nm) {
     extra_count=n;
     return 0;
 }
+
+// The list of triangles for each placement and extra row, see px_thin_rows.
+static unsigned char levels[PROP_LIMIT+EXTRA_LIMIT];
+static size_t level_count;
+static unsigned shown[3];
+int px_thin(int slot,const int *counts,size_t n,const unsigned *indices,size_t ni) {
+    if((unsigned)slot>=PROP_SLOTS || !counts || !n || (ni && !indices)) return -1;
+    Asset *a=&assets[slot];
+    if(!a->mesh.count || a->part_count<=0 || a->part_count>PART_MAX || n%(size_t)a->part_count || n/(size_t)a->part_count>THINS) return -1;
+    size_t at=0;
+    for(size_t i=0;i<n;i++) { if(counts[i]<0 || counts[i]%3) return -1; at+=(size_t)counts[i]; }
+    if(at!=ni || !ni) return -1;
+    for(size_t i=0;i<ni;i++) if(indices[i]>=a->floats/8) return -1;
+    // Keep the usable ranges and buffer together until the upload succeeds.
+    GLuint next=0;
+    glGenBuffers(1,&next);
+    if(next) {
+        glBindBuffer(GL_ARRAY_BUFFER,next);
+        glBufferData(GL_ARRAY_BUFFER,(GLsizeiptr)(ni*sizeof *indices),indices,GL_STATIC_DRAW);
+    }
+    if(glGetError()!=GL_NO_ERROR || !next) {
+        if(next) glDeleteBuffers(1,&next);
+        return -1;
+    }
+    if(a->thin) glDeleteBuffers(1,&a->thin);
+    a->thin=next;
+    at=0;
+    for(size_t i=0;i<n;i++) {
+        a->ranges[i/a->part_count][i%a->part_count].first=at;
+        a->ranges[i/a->part_count][i%a->part_count].count=counts[i];
+        at+=(size_t)counts[i];
+    }
+    a->thins=(int)(n/(size_t)a->part_count);
+    return 0;
+}
+
+int px_thin_rows(const unsigned char *v,size_t n) {
+    if(n>sizeof levels || (n && !v)) return -1;
+    for(size_t i=0;i<n;i++) if(v[i]>THINS && v[i]!=HIDDEN_ROW) return -1;
+    // A still scene keeps its shadows, but not those of a coarser model.
+    if(n!=level_count || (n && memcmp(levels,v,n))) extras_changed=true;
+    if(n) memcpy(levels,v,n);
+    level_count=n;
+    return 0;
+}
+
+int px_drawn(unsigned *out,size_t n) {
+    if(!out || n!=3) return -1;
+    memcpy(out,shown,sizeof shown);
+    return 0;
+}
+
+// `count` are the placements, `row` one of them or behind them an extra one.
+static int level_of(const Asset *a,size_t count,size_t row) {
+    if(level_count!=count+extra_count) return 0;
+    return levels[row]<a->thins?levels[row]:a->thins;
+}
+
+// Draws a material of one of the lists. Bind the list first, with draw_list.
+static void draw_part(const Asset *a,int part,int level,GLsizei rows) {
+    if(!level) { geometry_range(&a->mesh,a->parts[part].first,a->parts[part].count,rows); return; }
+    glDrawElementsInstanced(GL_TRIANGLES,a->ranges[level-1][part].count,GL_UNSIGNED_INT,
+                            (void*)(uintptr_t)(a->ranges[level-1][part].first*sizeof(unsigned)),rows);
+}
+
+static void draw_list(const Asset *a,int level) { glBindBuffer(GL_ELEMENT_ARRAY_BUFFER,level?a->thin:a->mesh.elements); }
 
 // Poses for the crowds of a model instead of its clips, or none for those.
 int px_crowd_poses(int slot,const float *rows,size_t nr,const float *ways,size_t nw) {
@@ -560,8 +630,8 @@ static unsigned char *decode(const unsigned char *data,size_t size,int *w,int *h
 }
 
 static void release_asset(Asset *a) {
-    GLuint buffers[]={a->mesh.vertices,a->mesh.elements,a->mesh.matrices,a->mesh.skin};
-    glDeleteBuffers(4,buffers);
+    GLuint buffers[]={a->mesh.vertices,a->mesh.elements,a->mesh.matrices,a->mesh.skin,a->thin};
+    glDeleteBuffers(5,buffers);
     glDeleteVertexArrays(1,&a->mesh.array);
     glDeleteTextures(1,&a->picture);
     // Parts may share a map. GL ignores a name that is already gone.
@@ -995,7 +1065,7 @@ static void shade_models(const float *models,size_t count,const float *row,int l
         const Asset *a=&assets[slot];
         if(!a->mesh.count) continue;
         bool bones=a->rig.frames!=NULL;
-        int used=0,last=0;
+        int used=0,last=0,level=THINS; // the finest list that anybody here needs
         unsigned sides=0;
         for(size_t i=0;i<count+extra_count;i++) {
             bool extra=i>=count;
@@ -1004,7 +1074,7 @@ static void shade_models(const float *models,size_t count,const float *row,int l
             unsigned own=lit_sides(a,m,row);
             if(!draw) {
                 if(bones && posed) moving|=own;
-                unsigned place[2]={(unsigned)slot,(unsigned)i};
+                unsigned place[2]={(unsigned)slot,(unsigned)i*4+(unsigned)level_of(a,count,i)};
                 for(int k=0;k<6;k++) if(own&1u<<k) sums[k]=mixed(mixed(sums[k],place,sizeof place),m,16*sizeof *m);
                 continue;
             }
@@ -1016,12 +1086,13 @@ static void shade_models(const float *models,size_t count,const float *row,int l
             else if(bones && !extra) memset(near+16*used,0,16*sizeof *m);
             else continue;
             used++;
-            if(own) last=used;
+            if(own) { int l=level_of(a,count,i); last=used; if(l<level) level=l; }
         }
         if(!last) continue;
         glUniform1i(prop_loc.sh_rig,bones?joint_rows[slot]:-1);
         if(bones) { glActiveTexture(GL_TEXTURE0+JOINT_UNIT); glBindTexture(GL_TEXTURE_2D,joint_map); }
         if(!geometry_place(&assets[slot].mesh,near,last)) continue;
+        if(level) draw_list(a,level);
         glActiveTexture(GL_TEXTURE3);
         for(int side=0;side<6;side++) if(sides&1u<<side) {
             glViewport(side*shades.side,layer*shades.side,shades.side,shades.side);
@@ -1030,9 +1101,10 @@ static void shade_models(const float *models,size_t count,const float *row,int l
                 const Part *part=&a->parts[k];
                 glUniform1f(prop_loc.sh_alphaFactor,part->factors[3]);
                 glBindTexture(GL_TEXTURE_2D,part->maps[0]);
-                geometry_range(&a->mesh,part->first,part->count,last);
+                draw_part(a,k,level,last);
             }
         }
+        if(level) draw_list(a,0);
         glActiveTexture(GL_TEXTURE0);
     }
     if(!draw) for(int k=0;k<6;k++) sums[k]=moving&1u<<k?0:sums[k]|1;
@@ -1084,13 +1156,34 @@ static void cast_shades(const float *models,size_t count,bool posed) {
     glViewport(viewport[0],viewport[1],viewport[2],viewport[3]);
 }
 
+// Puts the rows of a slot in the order of their lists. A placement gets its pose and
+// colour into its bottom row like an extra one, since its number changes.
+static float *sort_rows(float *rows,const unsigned char *which,int used,int placed,const GLuint *dye,int first,int each[THINS+1]) {
+    static float sorted[(PROP_LIMIT+EXTRA_LIMIT)*16];
+    for(int i=0;i<used;i++) if(which[i]!=HIDDEN_ROW) each[which[i]]++;
+    if(each[0]==used) return rows;
+    for(int i=0;i<placed;i++) {
+        rows[16*i+3]=(float)(dye[i]&0xffffffu)+1.f;
+        rows[16*i+7]=(float)(dye[i]>>24);
+        rows[16*i+11]=(float)(first+i);
+    }
+    int n=0;
+    for(int level=0;level<=THINS;level++) for(int i=0;i<used;i++)
+        if(which[i]==level) memcpy(sorted+16*n++,rows+16*i,16*sizeof *rows);
+    return sorted;
+}
+
 static void draw_models(const float *models,size_t count,int selected,bool depth_pass,bool local){
+    if(!depth_pass) shown[0]=shown[1]=shown[2]=0;
     for(unsigned slot=0;slot<PROP_SLOTS;slot++){
         static float transforms[(PROP_LIMIT+EXTRA_LIMIT)*16];
         // gl_InstanceID is local to this slot. Repack the editor selection
         // with the matrices, keeping a single instanced draw per mesh.
         _Static_assert(PROP_LIMIT==128,"one uvec4 selection mask");
         GLuint active[4]={0},dye[PROP_LIMIT];
+        static unsigned char which[PROP_LIMIT+EXTRA_LIMIT];
+        // The one with a lamp is left out by its number, and Studio marks by it.
+        const bool whole=local || selected>=0;
         int used=0,omit=0;
         for(size_t i=0;i<count;i++){
             if(slots[i]!=slot) continue;
@@ -1098,11 +1191,16 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
             if(selected==(int)i || (selected>=0 && highlighted[i])) active[used/32]|=1u<<(used%32);
             memcpy(transforms+used*16,models+i*16,16*sizeof(float));
             dye[used]=i<tint_count?tints[i]:0xffffffu;
+            bool hidden=!whole && level_count==count+extra_count && levels[i]==HIDDEN_ROW;
+            which[used]=hidden?HIDDEN_ROW:whole?0:(unsigned char)level_of(&assets[slot],count,i);
             used++;
         }
         const int placed=used;
         if(extra_slots&1u<<slot) for(size_t i=0;i<extra_count;i++)
-            if(extras[i].slot==(int)slot) memcpy(transforms+16*used++,extras[i].matrix,sizeof extras[i].matrix);
+            if(extras[i].slot==(int)slot) {
+                which[used]=whole?0:(unsigned char)level_of(&assets[slot],count,count+i);
+                memcpy(transforms+16*used++,extras[i].matrix,sizeof extras[i].matrix);
+            }
         if(!used || (used==1 && omit)) continue;
         if(depth_pass) glUniform1i(prop_loc.sh_omit,omit);
         const Asset *a=&assets[slot];
@@ -1115,8 +1213,19 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
             for(int i=placed;i&3;i++) dye[i]=0xffffffu;
             if(placed) glUniform4uiv(prop_loc.tints,(placed+3)/4,dye);
         }
-        if(!geometry_place(&assets[slot].mesh,transforms,used)) continue;
+        int each[THINS+1]={0};
+        const float *rows=sort_rows(transforms,which,used,placed,dye,a->rig.frames?joint_rows[slot]:0,each);
+        int visible=0;
+        for(int level=0;level<=THINS;level++) visible+=each[level];
+        if(!visible || !geometry_place(&assets[slot].mesh,rows,visible)) continue;
+        if(!depth_pass) shown[2]+=(unsigned)(a->mesh.count/3)*(unsigned)visible;
+        for(int level=0,from=0;level<=THINS;from+=each[level++]) if(each[level]) {
+        if(from) geometry_from(&a->mesh,(size_t)from);
+        if(level) draw_list(a,level);
         for(int k=0;k<a->part_count;k++) {
+            const int corners=level?a->ranges[level-1][k].count:a->parts[k].count;
+            if(!corners) continue;
+            if(!depth_pass) { shown[0]+=(unsigned)(corners/3)*(unsigned)each[level]; shown[1]++; }
             const Part *part=&a->parts[k];
             const float *f=part->factors;
             if(depth_pass) glUniform1f(prop_loc.sh_alphaFactor,f[3]);
@@ -1129,9 +1238,11 @@ static void draw_models(const float *models,size_t count,int selected,bool depth
                 glActiveTexture(m==3?GL_TEXTURE8:GL_TEXTURE3+m);
                 glBindTexture(GL_TEXTURE_2D,part->maps[m]);
             }
-            geometry_range(&a->mesh,part->first,part->count,used);
+            draw_part(a,k,level,each[level]);
             if(local) spot.draws++;
         }
+        }
+        if(each[0]!=used) { geometry_from(&a->mesh,0); draw_list(a,0); }
         glActiveTexture(GL_TEXTURE0);
     }
     glUniform1i(depth_pass?prop_loc.sh_rig:prop_loc.rig,-1);
