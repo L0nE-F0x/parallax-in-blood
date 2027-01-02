@@ -16,7 +16,7 @@ Edit the pages in `campaign/content`, shared markup in `campaign/layout.html`, a
 
 ## Downloads
 
-Parallax Studio Beta 3 is the current standalone Linux x86-64 release. Beta 1 and Beta 2 stay at their own addresses. Each versioned directory in `campaign/releases` contains the signed release manifest, signature, application archive, installer and two matching setup actions. The static builder verifies these before copying them and embedding the exact prompt and command on the homepage. Keep published releases immutable. Stage each new version under its own path, verify it at that address, and update the reviewed pins and guide together.
+Parallax Studio Beta 4 is the current standalone Linux x86-64 release. Beta 1, Beta 2 and Beta 3 stay at their own addresses. Each versioned directory in `campaign/releases` contains the signed release manifest, signature, application archive, installer and two matching setup actions. The static builder verifies these before copying them and embedding the exact prompt and command on the homepage. Keep published releases immutable. Stage each new version under its own path, verify it at that address, and update the reviewed pins and guide together.
 
 The source kit and corresponding reference pages under `archive/site` are pinned together. The site build checks the archive digest, reads the Blood version from its `workspace.blood` and verifies the compiler links on both setup pages. Keep this kit consistent with the Linux instructions and reference material. The Meridian ZIP contains a starting scene, and the screenshots show a scripted walkthrough in a newer Studio build.
 

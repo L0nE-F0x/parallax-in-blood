@@ -139,7 +139,13 @@ a,button,summary{transition:transform .135s var(--ease),opacity .135s}
 .landscape::before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,var(--base) 0%,color-mix(in srgb,var(--base) 75%,transparent) 29%,transparent 49%);mask-image:linear-gradient(transparent 20%,#000 67% 84%,transparent 100%)}
 .hero-inner{position:relative;display:flex;align-items:center;min-height:clamp(600px,46.5vw,940px);padding-block:64px 80px}
 .headline{width:56%;position:relative}
-.release-link{display:inline-flex;align-items:center;min-height:44px;gap:10px;margin-bottom:10px;font-weight:600;text-decoration:none}
+.release-links,.start .release-name{display:flex;align-items:center;flex-wrap:wrap;gap:0 24px}
+.release-links{margin-bottom:10px}
+.release-link,.changelog-link{display:inline-flex;align-items:center;min-height:44px;font-weight:600}
+.release-link{gap:10px;letter-spacing:-.015em;text-decoration:none}
+.changelog-link{font-size:1rem;text-decoration-color:var(--muted)}
+.changelog-link:hover,.changelog-link:focus-visible{color:var(--accent);text-decoration-color:currentColor}
+.changelog-link:active{opacity:.8}
 .release-link::before{content:"";width:10px;height:10px;border-radius:50%;background:var(--signal)}
 .release-link .icon{width:18px}
 .release-link:hover .icon{transform:translateX(4px)}
@@ -315,6 +321,36 @@ article table{display:block;overflow:auto;max-width:100%;font-size:1rem;border-c
 th,td{text-align:left;vertical-align:top;min-width:130px;padding:12px;border:1px solid var(--rule)}
 .digest{display:block;font-size:.9rem}
 article .back{margin-top:48px}
+/* Independent disclosures keep several releases in view for comparison. */
+.changelog{--edition-width:clamp(7.5rem,10vw,9rem);margin-top:64px}
+.changelog-heading,.changelog .release-actions{display:flex;flex-wrap:wrap;align-items:center;gap:0 24px}
+.changelog-heading{justify-content:space-between;gap:4px 12px}
+.changelog h2{margin:0;font:400 clamp(2.5rem,5vw,4rem)/1.08 var(--display);letter-spacing:-.018em;text-transform:uppercase}
+.changelog-heading+p{margin:16px 0 24px}
+.changelog .text-link{color:var(--ink)}
+.changelog .text-link:hover,.changelog .text-link:active{color:var(--accent)}
+.changelog-heading .icon{color:var(--accent)}
+.changelog summary{padding-block:20px;font-size:clamp(1.125rem,1.48vw,1.375rem);font-weight:600;color:var(--ink)}
+.changelog summary:hover,.changelog summary:active{color:var(--accent)}
+.changelog summary:focus-visible{outline-offset:3px}
+.changelog .edition{
+  flex:none;display:flex;flex-direction:column;gap:4px;width:var(--edition-width);
+  font-size:1.125rem;line-height:1.25;font-weight:650;font-variant-numeric:tabular-nums
+}
+.changelog time,.changelog small{font-size:.875rem;letter-spacing:0;font-weight:500;color:var(--muted)}
+.changelog small{display:flex;align-items:center;gap:6px;color:var(--accent);font-weight:650}
+.changelog small::before{content:"";width:16px;height:16px;background:url(/mark.svg) center/contain no-repeat}
+.changelog details>div{max-width:none;padding:0 0 24px var(--edition-width)}
+.changelog ul{margin:0 0 16px}
+.changelog li::marker{color:var(--accent)}
+.changelog .release-actions{margin-top:12px}
+.changelog .release-actions .text-link{margin:0}
+.changelog-next{padding:clamp(20px,3vw,36px);background:var(--panel);border-top:1px solid var(--rule)}
+.changelog-next h3{margin:0}
+.changelog-next p,.changelog-next a{margin-top:12px}
+@media(prefers-reduced-motion:no-preference){
+  .changelog-heading .text-link:hover .icon{transform:translateY(3px)}
+}
 @media(min-width:2020px) {
   .landscape{width:2020px;left:50%;transform:translateX(-50%);mask-image:linear-gradient(to right,transparent,black 10% 90%,transparent)}
 }
@@ -441,6 +477,13 @@ article .back{margin-top:48px}
   article{font-size:1.0625rem}
 }
 @media(max-width:520px) {
+  .release-links,.start .release-name{column-gap:16px}
+  .release-link{gap:6px}
+  .changelog-heading .text-link{gap:6px}
+  .changelog summary{flex-direction:column;align-items:start;justify-content:center;gap:6px;padding-block:16px}
+  .changelog .edition{width:auto;flex-direction:row;align-items:center;gap:12px;font-size:1rem}
+  .changelog details>div{padding-left:0}
+  .changelog .text-link{font-size:1rem}
   footer nav{display:grid;grid-template-columns:auto auto;column-gap:32px}
   .head-row{gap:4px}
   .head-row .logo{width:128px}
@@ -458,6 +501,8 @@ article .back{margin-top:48px}
   .engine h2{font-size:12vw}
 }
 @media(max-width:365px) {
+  .release-product{display:none}
+  .changelog h2{font-size:2.125rem}
   .install .strip{padding-inline:10px}
   .install .strip,.install .copy{font-size:.85rem}
   .install .copy .icon{display:none}
